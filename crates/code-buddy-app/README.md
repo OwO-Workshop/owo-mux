@@ -4,8 +4,24 @@ Native macOS Apple Silicon GPUI 4-panel desktop shell and real OS/VT adapters fo
 
 ## Adapters
 
-- `GhosttyTerminalBackend` - implements `TerminalBackend` over `libghostty-vt 1.0` (`ghostty-vt`).
-- `LocalPtySessionBackend` - implements `SessionBackend` over `portable-pty` launching the user's real login shell with zero prompt injection.
+- `GhosttyTerminalBackend` - implements `TerminalBackend` over `libghostty-vt 1.0` (`ghostty-vt`), linking the official prebuilt macOS arm64 static library.
+- `LocalPtySessionBackend` - implements `SessionBackend` over `portable-pty` launching the user's real login shell (`$SHELL -l`) with zero prompt injection, scrubbed nested-terminal env vars (`CLAUDECODE`, `TMUX`, `TMUX_PANE`, `ITERM_SESSION_ID`), and `LANG=en_US.UTF-8` fallback.
+
+## Build Notes
+
+- `gpui = "=0.2.2"` is built with `features = ["font-kit", "runtime_shaders"]` so Metal shaders compile at launch through macOS's built-in Metal framework without requiring Xcode's optional `MetalToolchain` download.
+- `Cmd+C` copies the active terminal's visible viewport text until mouse selection lands in a follow-up slice.
+
+## Keyboard Shortcuts
+
+- `Cmd+N` — spawn a new local PTY Session
+- `Cmd+W` — close the active Session
+- `Cmd+1..9` — focus Session 1..9
+- `Cmd+Option+Up` / `Cmd+Option+Down` — focus previous / next Session
+- `Cmd+Shift+U` — focus next `NeedsAttention` Session
+- `Cmd+B` / `Cmd+Shift+T` — toggle collapsible Right Tickets Panel
+- `Cmd+C` / `Cmd+V` — copy visible terminal text / paste (with bracketed paste)
+- `Cmd+Q` — quit Code Buddy
 
 ## Running locally
 
