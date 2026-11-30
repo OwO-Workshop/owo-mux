@@ -1,0 +1,17 @@
+---
+status: accepted
+---
+
+# Opt-in stdio MCP server over 0o600 Unix socket with two-tier capability boundary
+
+Code Buddy ships a built-in, strictly opt-in MCP server (`code-buddy mcp`) speaking MCP over stdio and proxying to the running GPUI app through a user-only `0o600` Unix domain socket (`~/Library/Application Support/code-buddy/control.sock`). To enable Herdr-level live customization without inheriting Herdr's unconstrained "single trust zone" across panes, tools are split into two capability tiers: a default **`customize` + `read`** tier (managing Panels, `open_artifact` for URLs and local HTML files/folders, Rust → WASM panel registration/hot-reload, themes, Buddy sprites/notes, and read-only Session/Ticket inspection + focus) and an explicitly opt-in **`orchestrate`** tier (off by default, enabled via `--allow-orchestrate` or `config.toml`) guarding cross-session mutation (`create_session`, `dispatch_ticket`, `send_keys`).
+
+## Considered Options
+
+- **Unrestricted local control socket (Herdr model):** Any agent inside any pane can send keystrokes into sibling panes, allowing an untrusted repository to hijack unrelated sessions.
+- **Auto-injecting the MCP server into `claude` / `agy` / `codex`:** Violates Code Buddy's zero-prompt-injection / iTerm2-identical fidelity guarantee.
+
+## Consequences
+
+- Agents only see Code Buddy MCP tools if the user explicitly adds `code-buddy mcp` to their MCP config.
+- `open_artifact` gives both Claude Code (URLs) and Gemini/Antigravity (local HTML files/folders) a first-class way to push reviewable Artifacts straight into a docked `wry` Artifact Panel.
