@@ -22,14 +22,7 @@ fn new_controller_registers_local_host_and_four_core_panels() {
     assert!(controller.is_panel_visible(PanelSlot::Terminal));
     assert!(controller.is_panel_visible(PanelSlot::Tickets));
     assert!(!controller.is_panel_visible(PanelSlot::Artifact));
-    assert_eq!(
-        controller.keep_alive(),
-        &KeepAliveState {
-            enabled: false,
-            on_ac_power: true,
-            external_display_connected: false,
-        }
-    );
+    assert_eq!(controller.keep_alive(), &KeepAliveState::default());
 }
 
 #[test]
@@ -162,6 +155,9 @@ fn right_tickets_panel_toggles_visibility_and_glossary_types_construct_cleanly()
     let now_visible_again = controller.toggle_panel(PanelSlot::Tickets)?;
     assert!(now_visible_again);
 
+    let remote_host = Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini");
+    assert!(remote_host.is_lid_safe);
+
     let ticket = Ticket {
         id: TicketId::new("constdecimalserrno/code-buddy#11"),
         number: 11,
@@ -171,7 +167,7 @@ fn right_tickets_panel_toggles_visibility_and_glossary_types_construct_cleanly()
         linked_session_id: None,
     };
     let artifact = Artifact {
-        id: ArtifactId::new("preview-1"),
+        id: ArtifactId::new("artifact-1"),
         title: "Architecture diagram".into(),
         target: ArtifactTarget::LocalHtmlFile("/tmp/diagram.html".into()),
     };

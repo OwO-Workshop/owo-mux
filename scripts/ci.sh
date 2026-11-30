@@ -2,11 +2,18 @@
 set -euo pipefail
 
 MODE="${1:-check}"
-if [ "$MODE" = "fix" ]; then
-    cargo fmt --all
-else
-    cargo fmt --all -- --check
-fi
+case "$MODE" in
+    fix)
+        cargo fmt --all
+        ;;
+    check)
+        cargo fmt --all -- --check
+        ;;
+    *)
+        echo "usage: $0 [check|fix]" >&2
+        exit 2
+        ;;
+esac
 
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

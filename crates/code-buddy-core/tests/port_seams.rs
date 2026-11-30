@@ -1,3 +1,5 @@
+#![cfg(feature = "sim")]
+
 use code_buddy_core::{
     CoreError, HostId, SessionBackend, SessionId, SessionOutputEvent, SessionSpawnConfig,
     SimSessionBackend, SimTerminalBackend, TerminalBackend, TerminalEvent, TerminalSize,
@@ -15,8 +17,8 @@ fn terminal_size_rejects_zero_dimensions_on_both_axes() -> Result<(), CoreError>
     );
 
     let valid = TerminalSize::new(80, 24, 8, 16)?;
-    assert_eq!(valid.cols, 80);
-    assert_eq!(valid.rows, 24);
+    assert_eq!(valid.cols(), 80);
+    assert_eq!(valid.rows(), 24);
     Ok(())
 }
 
@@ -24,6 +26,10 @@ fn terminal_size_rejects_zero_dimensions_on_both_axes() -> Result<(), CoreError>
 fn sim_terminal_backend_parses_text_bell_osc_title_clear_and_resize() -> Result<(), CoreError> {
     let initial_size = TerminalSize::new(20, 4, 8, 16)?;
     let mut terminal = SimTerminalBackend::new(initial_size);
+
+    // Unterminated OSC must not emit a bogus TitleChanged event.
+    terminal.feed_bytes(b"\x1b]0;partial")?;
+    assert!(terminal.drain_events().is_empty());
 
     terminal.feed_bytes(b"hello\r\nworld\x07\x1b]0;agy-session\x07")?;
 
@@ -55,7 +61,8 @@ fn sim_terminal_backend_parses_text_bell_osc_title_clear_and_resize() -> Result<
 }
 
 #[test]
-fn sim_session_backend_records_io_resizes_and_rejects_unknown_sessions() -> Result<(), CoreError> {
+fn sim_session_backend_records_io_resizes_and_rejects_unknown_or_duplicate_sessions()
+-> Result<(), CoreError> {
     let mut backend = SimSessionBackend::new();
     let session_id = SessionId::new(1);
     let initial_size = TerminalSize::new(80, 24, 8, 16)?;
@@ -73,14 +80,19 @@ fn sim_session_backend_records_io_resizes_and_rejects_unknown_sessions() -> Resu
         Err(CoreError::UnknownSession(session_id))
     );
 
-    backend.spawn_session(SessionSpawnConfig {
+    let spawn_config = SessionSpawnConfig {
         session_id,
         host_id: HostId::new("mbp"),
         program: Some("/bin/zsh".into()),
         args: vec!["-l".into()],
         working_directory: Some("/tmp".into()),
         initial_size,
-    })?;
+    };
+    backend.spawn_session(spawn_config.clone())?;
+    assert_eq!(
+        backend.spawn_session(spawn_config),
+        Err(CoreError::DuplicateSession(session_id))
+    );
 
     backend.write_input(session_id, b"echo hi\n")?;
     assert_eq!(backend.written_input(session_id), Some(&b"echo hi\n"[..]));

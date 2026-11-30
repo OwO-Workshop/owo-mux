@@ -21,6 +21,10 @@ pub const DEFAULT_TERMINAL_CURSOR: TerminalRgb = TerminalRgb {
     b: 0xFF,
 };
 
+/// Standard 8-column terminal horizontal tab stop interval.
+#[cfg(any(test, feature = "sim"))]
+const TAB_STOP_COLUMNS: u16 = 8;
+
 /// 24-bit sRGB color for terminal cell foregrounds, backgrounds, and cursors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalRgb {
@@ -36,13 +40,15 @@ impl TerminalRgb {
     }
 }
 
-/// Terminal viewport geometry in character cells and pixel cell dimensions.
+/// Validated non-empty terminal viewport geometry in character cells and pixel cell dimensions.
+///
+/// Fields stay private so zero-row or zero-column sizes cannot be constructed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalSize {
-    pub cols: u16,
-    pub rows: u16,
-    pub cell_width_px: u32,
-    pub cell_height_px: u32,
+    cols: u16,
+    rows: u16,
+    cell_width_px: u32,
+    cell_height_px: u32,
 }
 
 impl TerminalSize {
@@ -63,6 +69,45 @@ impl TerminalSize {
             cell_height_px,
         })
     }
+
+    /// Constructs a `TerminalSize` clamping zero values to 1 so UI layout bounds never fail.
+    pub const fn new_clamped(
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Self {
+        Self {
+            cols: if cols == 0 { 1 } else { cols },
+            rows: if rows == 0 { 1 } else { rows },
+            cell_width_px: if cell_width_px == 0 { 1 } else { cell_width_px },
+            cell_height_px: if cell_height_px == 0 {
+                1
+            } else {
+                cell_height_px
+            },
+        }
+    }
+
+    /// Returns the number of character columns (always >= 1).
+    pub const fn cols(self) -> u16 {
+        self.cols
+    }
+
+    /// Returns the number of character rows (always >= 1).
+    pub const fn rows(self) -> u16 {
+        self.rows
+    }
+
+    /// Returns the pixel width of one monospace cell.
+    pub const fn cell_width_px(self) -> u32 {
+        self.cell_width_px
+    }
+
+    /// Returns the pixel height of one monospace cell.
+    pub const fn cell_height_px(self) -> u32 {
+        self.cell_height_px
+    }
 }
 
 /// Visual styling attributes for a single rendered terminal cell.
@@ -74,23 +119,34 @@ pub struct TerminalCellStyle {
     pub italic: bool,
     pub underline: bool,
     pub inverse: bool,
+    pub invisible: bool,
 }
 
 /// A single cell in a terminal viewport snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalCell {
+    /// UTF-8 grapheme cluster for this cell. Empty string represents a blank space without heap allocation.
     pub text: String,
     pub style: TerminalCellStyle,
-    pub wide_continuation: bool,
+    /// Display column width: `1` for narrow, `2` for wide CJK/emoji lead cell, `0` for spacer continuation.
+    pub display_width: u8,
 }
 
 impl TerminalCell {
-    /// Creates an empty space cell with default styling.
-    pub fn blank() -> Self {
+    /// Creates an empty blank cell with zero heap allocation and default styling.
+    pub const fn blank() -> Self {
         Self {
-            text: " ".to_string(),
-            style: TerminalCellStyle::default(),
-            wide_continuation: false,
+            text: String::new(),
+            style: TerminalCellStyle {
+                fg: None,
+                bg: None,
+                bold: false,
+                italic: false,
+                underline: false,
+                inverse: false,
+                invisible: false,
+            },
+            display_width: 1,
         }
     }
 }
@@ -152,6 +208,8 @@ pub enum TerminalEvent {
     Bell,
     PtyWrite(Vec<u8>),
     WorkingDirectoryChanged(String),
+    DesktopNotification { title: String, body: String },
+    ProgressReport { progress: Option<u8> },
 }
 
 /// Headless virtual terminal emulation seam (`libghostty-vt 1.0`, `alacritty_terminal`, or sim).
@@ -178,10 +236,13 @@ pub trait TerminalBackend {
     fn drain_events(&mut self) -> Vec<TerminalEvent>;
 
     /// Returns whether bracketed paste mode (`DECSET 2004`) is active.
-    fn bracketed_paste_enabled(&self) -> bool;
+    fn bracketed_paste_enabled(&self) -> Result<bool, CoreError>;
 
     /// Returns whether application cursor keys (`DECCKM`, mode 1) are active.
-    fn application_cursor_keys_enabled(&self) -> bool;
+    fn application_cursor_keys_enabled(&self) -> Result<bool, CoreError>;
+
+    /// Returns whether focus event reporting (`DECSET 1004`) is active.
+    fn focus_reporting_enabled(&self) -> Result<bool, CoreError>;
 
     /// Extracts trimmed visible text lines from the current viewport snapshot.
     fn visible_text(&mut self) -> Result<String, CoreError> {
@@ -192,11 +253,16 @@ pub trait TerminalBackend {
             .map(|row| {
                 let mut line = String::new();
                 for cell in &row.cells {
-                    if !cell.wide_continuation {
+                    if cell.display_width == 0 {
+                        continue;
+                    }
+                    if cell.text.is_empty() || cell.style.invisible {
+                        line.push(' ');
+                    } else {
                         line.push_str(&cell.text);
                     }
                 }
-                line.trim_end().to_string()
+                line.trim_end_matches(' ').to_string()
             })
             .collect();
 
@@ -208,7 +274,8 @@ pub trait TerminalBackend {
     }
 }
 
-/// Minimal pure-Rust in-memory `TerminalBackend` sim shipped alongside the seam (PROG-039).
+/// Minimal pure-Rust in-memory `TerminalBackend` sim shipped behind `test` / `feature = "sim"` (PROG-039, PROG-045).
+#[cfg(any(test, feature = "sim"))]
 #[derive(Debug, Clone)]
 pub struct SimTerminalBackend {
     size: TerminalSize,
@@ -218,12 +285,14 @@ pub struct SimTerminalBackend {
     events: Vec<TerminalEvent>,
     bracketed_paste: bool,
     application_cursor_keys: bool,
+    focus_reporting: bool,
 }
 
+#[cfg(any(test, feature = "sim"))]
 impl SimTerminalBackend {
     /// Creates an empty in-memory simulated terminal with the given grid dimensions.
     pub fn new(size: TerminalSize) -> Self {
-        let grid = Self::blank_grid(size.cols, size.rows);
+        let grid = Self::blank_grid(size.cols(), size.rows());
         Self {
             size,
             grid,
@@ -232,17 +301,8 @@ impl SimTerminalBackend {
             events: Vec::new(),
             bracketed_paste: false,
             application_cursor_keys: false,
+            focus_reporting: false,
         }
-    }
-
-    /// Configures simulated bracketed paste mode for tests.
-    pub fn set_bracketed_paste_enabled(&mut self, enabled: bool) {
-        self.bracketed_paste = enabled;
-    }
-
-    /// Configures simulated application cursor key mode for tests.
-    pub fn set_application_cursor_keys_enabled(&mut self, enabled: bool) {
-        self.application_cursor_keys = enabled;
     }
 
     fn blank_grid(cols: u16, rows: u16) -> Vec<Vec<TerminalCell>> {
@@ -252,19 +312,23 @@ impl SimTerminalBackend {
     }
 
     fn clear_grid(&mut self) {
-        self.grid = Self::blank_grid(self.size.cols, self.size.rows);
+        self.grid = Self::blank_grid(self.size.cols(), self.size.rows());
         self.cursor_col = 0;
         self.cursor_row = 0;
     }
 
     fn newline(&mut self) {
-        let last_row = self.size.rows.saturating_sub(1);
+        // Clamp against 0 so even a 1-row grid stays valid.
+        let last_row = self.size.rows().saturating_sub(1);
         if self.cursor_row < last_row {
             self.cursor_row += 1;
         } else if !self.grid.is_empty() {
             self.grid.remove(0);
-            self.grid
-                .push((0..self.size.cols).map(|_| TerminalCell::blank()).collect());
+            self.grid.push(
+                (0..self.size.cols())
+                    .map(|_| TerminalCell::blank())
+                    .collect(),
+            );
         }
     }
 
@@ -274,10 +338,15 @@ impl SimTerminalBackend {
         if let Some(row) = self.grid.get_mut(row_index)
             && let Some(cell) = row.get_mut(col_index)
         {
-            cell.text = ch.to_string();
+            cell.text = if ch == ' ' {
+                String::new()
+            } else {
+                ch.to_string()
+            };
         }
+        // Saturate at u16::MAX before wrapping against self.size.cols().
         let next_col = self.cursor_col.saturating_add(1);
-        if next_col >= self.size.cols {
+        if next_col >= self.size.cols() {
             self.cursor_col = 0;
             self.newline();
         } else {
@@ -286,6 +355,7 @@ impl SimTerminalBackend {
     }
 }
 
+#[cfg(any(test, feature = "sim"))]
 impl TerminalBackend for SimTerminalBackend {
     fn feed_bytes(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
         let mut index = 0;
@@ -303,6 +373,12 @@ impl TerminalBackend for SimTerminalBackend {
                     self.newline();
                     index += 1;
                 }
+                b'\t' => {
+                    let next_stop = ((self.cursor_col / TAB_STOP_COLUMNS) + 1) * TAB_STOP_COLUMNS;
+                    // Clamp tab advancement to the final column of the current row.
+                    self.cursor_col = next_stop.min(self.size.cols().saturating_sub(1));
+                    index += 1;
+                }
                 0x08 => {
                     // Backspace clamps at column 0.
                     self.cursor_col = self.cursor_col.saturating_sub(1);
@@ -315,26 +391,39 @@ impl TerminalBackend for SimTerminalBackend {
                         let mut cursor = payload_start;
                         let mut end_index = bytes.len();
                         let mut payload_end = bytes.len();
+                        let mut terminated = false;
                         while cursor < bytes.len() {
                             if bytes[cursor] == 0x07 {
                                 payload_end = cursor;
                                 end_index = cursor + 1;
+                                terminated = true;
                                 break;
                             }
                             if bytes[cursor] == 0x1B && bytes.get(cursor + 1) == Some(&b'\\') {
                                 payload_end = cursor;
                                 end_index = cursor + 2;
+                                terminated = true;
                                 break;
                             }
                             cursor += 1;
                         }
-                        if let Ok(osc_body) =
-                            std::str::from_utf8(&bytes[payload_start..payload_end])
+                        if terminated
+                            && let Ok(osc_body) =
+                                std::str::from_utf8(&bytes[payload_start..payload_end])
                             && let Some((code, value)) = osc_body.split_once(';')
-                            && (code == "0" || code == "2")
                         {
-                            self.events
-                                .push(TerminalEvent::TitleChanged(value.to_string()));
+                            match code {
+                                "0" | "2" => {
+                                    self.events
+                                        .push(TerminalEvent::TitleChanged(value.to_string()));
+                                }
+                                "7" => {
+                                    self.events.push(TerminalEvent::WorkingDirectoryChanged(
+                                        value.to_string(),
+                                    ));
+                                }
+                                _ => {}
+                            }
                         }
                         index = end_index;
                     } else if bytes.get(index + 1) == Some(&b'[') {
@@ -358,9 +447,17 @@ impl TerminalBackend for SimTerminalBackend {
                         index += 1;
                     }
                 }
-                byte => {
+                byte if byte < 0x80 => {
+                    if !byte.is_ascii_control() {
+                        self.write_char(char::from(byte));
+                    }
+                    index += 1;
+                }
+                _ => {
+                    // Decode at most one UTF-8 scalar (up to 4 bytes) to stay O(N) on large streams.
                     let remaining = &bytes[index..];
-                    match std::str::from_utf8(remaining) {
+                    let window = &remaining[..remaining.len().min(4)];
+                    match std::str::from_utf8(window) {
                         Ok(valid) => {
                             if let Some(ch) = valid.chars().next() {
                                 if !ch.is_control() {
@@ -373,20 +470,17 @@ impl TerminalBackend for SimTerminalBackend {
                         }
                         Err(err) => {
                             if err.valid_up_to() > 0
-                                && let Ok(valid) =
-                                    std::str::from_utf8(&remaining[..err.valid_up_to()])
+                                && let Ok(valid) = std::str::from_utf8(&window[..err.valid_up_to()])
                                 && let Some(ch) = valid.chars().next()
                             {
                                 if !ch.is_control() {
                                     self.write_char(ch);
                                 }
                                 index += ch.len_utf8();
-                                continue;
+                            } else {
+                                self.write_char('\u{FFFD}');
+                                index += err.error_len().unwrap_or(1);
                             }
-                            if !byte.is_ascii_control() {
-                                self.write_char(char::from(byte));
-                            }
-                            index += 1;
                         }
                     }
                 }
@@ -396,7 +490,7 @@ impl TerminalBackend for SimTerminalBackend {
     }
 
     fn resize(&mut self, size: TerminalSize) -> Result<(), CoreError> {
-        let mut new_grid = Self::blank_grid(size.cols, size.rows);
+        let mut new_grid = Self::blank_grid(size.cols(), size.rows());
         for (row_idx, new_row) in new_grid.iter_mut().enumerate() {
             if let Some(old_row) = self.grid.get(row_idx) {
                 for (col_idx, new_cell) in new_row.iter_mut().enumerate() {
@@ -408,8 +502,9 @@ impl TerminalBackend for SimTerminalBackend {
         }
         self.size = size;
         self.grid = new_grid;
-        self.cursor_col = self.cursor_col.min(size.cols.saturating_sub(1));
-        self.cursor_row = self.cursor_row.min(size.rows.saturating_sub(1));
+        // Clamp cursor into the resized viewport bounds.
+        self.cursor_col = self.cursor_col.min(size.cols().saturating_sub(1));
+        self.cursor_row = self.cursor_row.min(size.rows().saturating_sub(1));
         Ok(())
     }
 
@@ -425,8 +520,8 @@ impl TerminalBackend for SimTerminalBackend {
             .map(|cells| TerminalRow { cells })
             .collect();
         Ok(TerminalSnapshot {
-            cols: self.size.cols,
-            rows: self.size.rows,
+            cols: self.size.cols(),
+            rows: self.size.rows(),
             rows_data,
             cursor: TerminalCursor {
                 col: self.cursor_col,
@@ -445,11 +540,15 @@ impl TerminalBackend for SimTerminalBackend {
         std::mem::take(&mut self.events)
     }
 
-    fn bracketed_paste_enabled(&self) -> bool {
-        self.bracketed_paste
+    fn bracketed_paste_enabled(&self) -> Result<bool, CoreError> {
+        Ok(self.bracketed_paste)
     }
 
-    fn application_cursor_keys_enabled(&self) -> bool {
-        self.application_cursor_keys
+    fn application_cursor_keys_enabled(&self) -> Result<bool, CoreError> {
+        Ok(self.application_cursor_keys)
+    }
+
+    fn focus_reporting_enabled(&self) -> Result<bool, CoreError> {
+        Ok(self.focus_reporting)
     }
 }

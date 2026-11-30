@@ -9,6 +9,8 @@ pub enum CoreError {
     UnknownHost(HostId),
     /// Referenced a Session that does not exist in the controller or backend.
     UnknownSession(SessionId),
+    /// Attempted to spawn a Session with an identifier already active in the backend.
+    DuplicateSession(SessionId),
     /// Referenced a Panel slot that has not been registered.
     UnknownPanel(PanelSlot),
     /// Requested a 1-based Session shortcut index outside the current Session list.
@@ -38,6 +40,9 @@ impl fmt::Display for CoreError {
         match self {
             Self::UnknownHost(host_id) => write!(f, "unknown host: {host_id}"),
             Self::UnknownSession(session_id) => write!(f, "unknown session: {session_id}"),
+            Self::DuplicateSession(session_id) => {
+                write!(f, "session already active in backend: {session_id}")
+            }
             Self::UnknownPanel(slot) => write!(f, "unknown panel slot: {slot:?}"),
             Self::SessionIndexOutOfRange { index, count } => {
                 write!(f, "session index {index} out of range for {count} sessions")

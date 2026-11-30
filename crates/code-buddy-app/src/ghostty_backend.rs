@@ -25,8 +25,8 @@ impl GhosttyTerminalBackend {
     /// Creates a new `libghostty-vt` terminal instance sized to `size`.
     pub fn new(size: TerminalSize) -> Result<Self, CoreError> {
         let mut terminal = Terminal::new(Options {
-            cols: size.cols,
-            rows: size.rows,
+            cols: size.cols(),
+            rows: size.rows(),
             max_scrollback: DEFAULT_MAX_SCROLLBACK_BYTES,
         })
         .map_err(|err| CoreError::backend("ghostty terminal init", err.to_string()))?;
@@ -42,10 +42,10 @@ impl GhosttyTerminalBackend {
             .map_err(|err| CoreError::backend("ghostty default cursor", err.to_string()))?;
         terminal
             .resize(
-                size.cols,
-                size.rows,
-                size.cell_width_px,
-                size.cell_height_px,
+                size.cols(),
+                size.rows(),
+                size.cell_width_px(),
+                size.cell_height_px(),
             )
             .map_err(|err| CoreError::backend("ghostty initial resize", err.to_string()))?;
 
@@ -82,10 +82,15 @@ impl GhosttyTerminalBackend {
                     self.queued_events
                         .push(TerminalEvent::WorkingDirectoryChanged(pwd));
                 }
-                GhosttyEvent::ClipboardWrite(_)
-                | GhosttyEvent::DesktopNotification { .. }
-                | GhosttyEvent::ProgressReport { .. }
-                | GhosttyEvent::RenderHold(_) => {}
+                GhosttyEvent::DesktopNotification { title, body } => {
+                    self.queued_events
+                        .push(TerminalEvent::DesktopNotification { title, body });
+                }
+                GhosttyEvent::ProgressReport { progress, .. } => {
+                    self.queued_events
+                        .push(TerminalEvent::ProgressReport { progress });
+                }
+                GhosttyEvent::ClipboardWrite(_) | GhosttyEvent::RenderHold(_) => {}
             }
         }
     }
@@ -101,10 +106,10 @@ impl TerminalBackend for GhosttyTerminalBackend {
     fn resize(&mut self, size: TerminalSize) -> Result<(), CoreError> {
         self.terminal
             .resize(
-                size.cols,
-                size.rows,
-                size.cell_width_px,
-                size.cell_height_px,
+                size.cols(),
+                size.rows(),
+                size.cell_width_px(),
+                size.cell_height_px(),
             )
             .map_err(|err| CoreError::backend("ghostty resize", err.to_string()))?;
         self.size = size;
@@ -174,17 +179,22 @@ impl TerminalBackend for GhosttyTerminalBackend {
                 let wide = raw_cell
                     .wide()
                     .map_err(|err| CoreError::backend("ghostty cell wide", err.to_string()))?;
-                let wide_continuation = matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead);
+                let display_width = match wide {
+                    CellWide::Narrow => 1,
+                    CellWide::Wide => 2,
+                    CellWide::SpacerTail | CellWide::SpacerHead => 0,
+                };
 
                 grapheme_buf.clear();
-                let text = if wide_continuation {
+                let text = if display_width == 0 {
                     String::new()
                 } else {
                     cell.graphemes_utf8(&mut grapheme_buf).map_err(|err| {
                         CoreError::backend("ghostty cell graphemes", err.to_string())
                     })?;
-                    if grapheme_buf.is_empty() {
-                        " ".to_string()
+                    // Leave empty/space cells as String::new() to avoid per-cell heap allocation.
+                    if grapheme_buf.is_empty() || grapheme_buf == " " {
+                        String::new()
                     } else {
                         grapheme_buf.clone()
                     }
@@ -199,7 +209,11 @@ impl TerminalBackend for GhosttyTerminalBackend {
                     .map_err(|err| CoreError::backend("ghostty cell bg", err.to_string()))?
                     .map(from_ghostty_rgb);
 
-                let style = if cell.has_styling().unwrap_or(false) {
+                let has_styling = cell.has_styling().map_err(|err| {
+                    CoreError::backend("ghostty cell has_styling", err.to_string())
+                })?;
+
+                let style = if has_styling {
                     let raw_style = cell
                         .style()
                         .map_err(|err| CoreError::backend("ghostty cell style", err.to_string()))?;
@@ -210,6 +224,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
                         italic: raw_style.italic,
                         underline: raw_style.underline != Underline::None,
                         inverse: raw_style.inverse,
+                        invisible: raw_style.invisible,
                     }
                 } else {
                     TerminalCellStyle {
@@ -222,14 +237,16 @@ impl TerminalBackend for GhosttyTerminalBackend {
                 cells.push(TerminalCell {
                     text,
                     style,
-                    wide_continuation,
+                    display_width,
                 });
             }
 
             rows_data.push(TerminalRow { cells });
         }
 
-        let _ = snapshot.clean();
+        snapshot
+            .clean()
+            .map_err(|err| CoreError::backend("ghostty snapshot clean", err.to_string()))?;
 
         Ok(TerminalSnapshot {
             cols,
@@ -255,12 +272,22 @@ impl TerminalBackend for GhosttyTerminalBackend {
         std::mem::take(&mut self.queued_events)
     }
 
-    fn bracketed_paste_enabled(&self) -> bool {
-        self.terminal.mode(Mode::BRACKETED_PASTE).unwrap_or(false)
+    fn bracketed_paste_enabled(&self) -> Result<bool, CoreError> {
+        self.terminal
+            .mode(Mode::BRACKETED_PASTE)
+            .map_err(|err| CoreError::backend("ghostty bracketed paste mode", err.to_string()))
     }
 
-    fn application_cursor_keys_enabled(&self) -> bool {
-        self.terminal.mode(Mode::DECCKM).unwrap_or(false)
+    fn application_cursor_keys_enabled(&self) -> Result<bool, CoreError> {
+        self.terminal
+            .mode(Mode::DECCKM)
+            .map_err(|err| CoreError::backend("ghostty decckm mode", err.to_string()))
+    }
+
+    fn focus_reporting_enabled(&self) -> Result<bool, CoreError> {
+        self.terminal
+            .mode(Mode::FOCUS_EVENT)
+            .map_err(|err| CoreError::backend("ghostty focus event mode", err.to_string()))
     }
 }
 

@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "sim"))]
 use std::collections::HashMap;
 
 use crate::domain::{HostId, SessionId};
@@ -34,6 +35,9 @@ pub enum SessionOutputEvent {
 }
 
 /// Transport-agnostic Session runtime seam (local native PTYs on `mbp`, `tmux -CC` on `mini`, or sim).
+///
+/// Dropping a local backend terminates owned local PTYs; remote SSH backends detach on drop so
+/// remote `tmux` sessions outlive local app restarts.
 pub trait SessionBackend {
     /// Spawns a live Session process according to `config`.
     fn spawn_session(&mut self, config: SessionSpawnConfig) -> Result<(), CoreError>;
@@ -51,27 +55,36 @@ pub trait SessionBackend {
     /// Terminates and cleans up a running Session.
     fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError>;
 
-    /// Drains any pending output, exit, or error events from active Sessions.
+    /// Drains pending output, exit, or error events from active Sessions.
     fn poll_events(&mut self) -> Vec<SessionOutputEvent>;
 }
 
+#[cfg(any(test, feature = "sim"))]
 #[derive(Debug, Clone)]
 struct SimSessionRecord {
     written_input: Vec<u8>,
     current_size: TerminalSize,
 }
 
-/// In-memory `SessionBackend` sim shipped alongside the seam (PROG-039).
+/// In-memory `SessionBackend` sim shipped behind `test` / `feature = "sim"` (PROG-039, PROG-045).
+#[cfg(any(test, feature = "sim"))]
 #[derive(Debug, Default)]
 pub struct SimSessionBackend {
     sessions: HashMap<SessionId, SimSessionRecord>,
     queued_events: Vec<SessionOutputEvent>,
+    fail_next_spawn: Option<String>,
 }
 
+#[cfg(any(test, feature = "sim"))]
 impl SimSessionBackend {
     /// Creates an empty simulated Session backend.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Injects a failure on the next `spawn_session` call for rollback testing.
+    pub fn fail_next_spawn(&mut self, message: impl Into<String>) {
+        self.fail_next_spawn = Some(message.into());
     }
 
     /// Returns all bytes written to a simulated Session so tests can assert exact input.
@@ -90,9 +103,7 @@ impl SimSessionBackend {
 
     /// Enqueues simulated output bytes as though emitted by the Session PTY.
     pub fn push_output(&mut self, session_id: SessionId, bytes: Vec<u8>) -> Result<(), CoreError> {
-        if !self.sessions.contains_key(&session_id) {
-            return Err(CoreError::UnknownSession(session_id));
-        }
+        self.require_session(session_id)?;
         self.queued_events
             .push(SessionOutputEvent::Output { session_id, bytes });
         Ok(())
@@ -104,19 +115,45 @@ impl SimSessionBackend {
         session_id: SessionId,
         exit_code: Option<i32>,
     ) -> Result<(), CoreError> {
-        if !self.sessions.contains_key(&session_id) {
-            return Err(CoreError::UnknownSession(session_id));
-        }
+        self.require_session(session_id)?;
         self.queued_events.push(SessionOutputEvent::Exited {
             session_id,
             exit_code,
         });
         Ok(())
     }
+
+    /// Enqueues a simulated backend error event.
+    pub fn push_error(
+        &mut self,
+        session_id: SessionId,
+        message: impl Into<String>,
+    ) -> Result<(), CoreError> {
+        self.require_session(session_id)?;
+        self.queued_events.push(SessionOutputEvent::Error {
+            session_id,
+            message: message.into(),
+        });
+        Ok(())
+    }
+
+    fn require_session(&self, session_id: SessionId) -> Result<(), CoreError> {
+        if !self.sessions.contains_key(&session_id) {
+            return Err(CoreError::UnknownSession(session_id));
+        }
+        Ok(())
+    }
 }
 
+#[cfg(any(test, feature = "sim"))]
 impl SessionBackend for SimSessionBackend {
     fn spawn_session(&mut self, config: SessionSpawnConfig) -> Result<(), CoreError> {
+        if let Some(message) = self.fail_next_spawn.take() {
+            return Err(CoreError::backend("sim spawn", message));
+        }
+        if self.sessions.contains_key(&config.session_id) {
+            return Err(CoreError::DuplicateSession(config.session_id));
+        }
         self.sessions.insert(
             config.session_id,
             SimSessionRecord {

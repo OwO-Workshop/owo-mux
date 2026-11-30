@@ -117,11 +117,6 @@ impl PanelId {
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
-
-    /// Returns the identifier string slice.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 /// Canonical layout slot for a modular Panel inside the Code Buddy window.
@@ -151,11 +146,6 @@ impl BuddyId {
     /// Wraps a raw numeric identifier.
     pub const fn new(value: u64) -> Self {
         Self(value)
-    }
-
-    /// Returns the underlying numeric identifier.
-    pub const fn raw(self) -> u64 {
-        self.0
     }
 }
 
@@ -217,11 +207,6 @@ impl TicketId {
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
-
-    /// Returns the identifier string slice.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 /// Grouping state for a Ticket inside the right-hand Tickets Panel.
@@ -253,11 +238,6 @@ impl ArtifactId {
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
-
-    /// Returns the identifier string slice.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 /// Backing resource of an Artifact rendered inside an Artifact Panel.
@@ -277,19 +257,9 @@ pub struct Artifact {
 }
 
 /// Current state of the workspace Keep Alive toggle and local power environment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeepAliveState {
     pub enabled: bool,
     pub on_ac_power: bool,
     pub external_display_connected: bool,
-}
-
-impl Default for KeepAliveState {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            on_ac_power: true,
-            external_display_connected: false,
-        }
-    }
 }

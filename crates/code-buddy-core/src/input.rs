@@ -1,9 +1,15 @@
+/// ASCII Escape byte (`ESC`, 0x1B) used for CSI, SS3, and Meta prefixes.
+const ASCII_ESC: u8 = 0x1B;
+/// ASCII Delete byte (`DEL`, 0x7F) sent by macOS Backspace in terminals.
+const ASCII_DEL: u8 = 0x7F;
 /// Start marker for DECSET 2004 bracketed paste payloads.
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
 /// End marker for DECSET 2004 bracketed paste payloads.
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
-/// End marker as UTF-8 str stripped from untrusted clipboard text to prevent escape injection.
-const BRACKETED_PASTE_END_STR: &str = "\x1b[201~";
+/// 7-bit CSI bracketed-paste terminator stripped from clipboard payloads to prevent breakout.
+const BRACKETED_PASTE_END_7BIT: &str = "\x1b[201~";
+/// 8-bit CSI (`U+009B`) bracketed-paste terminator stripped alongside the 7-bit form.
+const BRACKETED_PASTE_END_8BIT: &str = "\u{9b}201~";
 
 /// Modifier flags held during a keyboard event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -55,7 +61,7 @@ pub fn encode_key_input(
         && let Some(ctrl_bytes) = encode_control_key(key)
     {
         return Some(if input.modifiers.alt {
-            let mut prefixed = vec![0x1B];
+            let mut prefixed = vec![ASCII_ESC];
             prefixed.extend_from_slice(&ctrl_bytes);
             prefixed
         } else {
@@ -72,16 +78,16 @@ pub fn encode_key_input(
             b"\r".to_vec()
         }),
         "backspace" => Some(if input.modifiers.alt {
-            vec![0x1B, 0x7F]
+            vec![ASCII_ESC, ASCII_DEL]
         } else {
-            vec![0x7F]
+            vec![ASCII_DEL]
         }),
         "tab" => Some(if input.modifiers.shift {
             b"\x1b[Z".to_vec()
         } else {
             b"\t".to_vec()
         }),
-        "escape" => Some(vec![0x1B]),
+        "escape" => Some(vec![ASCII_ESC]),
         "space" => Some(if input.modifiers.alt {
             b"\x1b ".to_vec()
         } else {
@@ -121,10 +127,10 @@ pub fn encode_key_input(
         "delete" => Some(encode_tilde_key(3, input.modifiers)),
         "pageup" => Some(encode_tilde_key(5, input.modifiers)),
         "pagedown" => Some(encode_tilde_key(6, input.modifiers)),
-        "f1" => Some(encode_ss3_or_csi_f_key(b'P', input.modifiers)),
-        "f2" => Some(encode_ss3_or_csi_f_key(b'Q', input.modifiers)),
-        "f3" => Some(encode_ss3_or_csi_f_key(b'R', input.modifiers)),
-        "f4" => Some(encode_ss3_or_csi_f_key(b'S', input.modifiers)),
+        "f1" => Some(encode_cursor_key(b'P', input.modifiers, true)),
+        "f2" => Some(encode_cursor_key(b'Q', input.modifiers, true)),
+        "f3" => Some(encode_cursor_key(b'R', input.modifiers, true)),
+        "f4" => Some(encode_cursor_key(b'S', input.modifiers, true)),
         "f5" => Some(encode_tilde_key(15, input.modifiers)),
         "f6" => Some(encode_tilde_key(17, input.modifiers)),
         "f7" => Some(encode_tilde_key(18, input.modifiers)),
@@ -134,19 +140,31 @@ pub fn encode_key_input(
         "f11" => Some(encode_tilde_key(23, input.modifiers)),
         "f12" => Some(encode_tilde_key(24, input.modifiers)),
         _ => {
+            // Unrecognized Ctrl+<key> combinations must not drop Ctrl and type literal text.
+            if input.modifiers.control {
+                return None;
+            }
+            if input.modifiers.alt {
+                // On macOS, Option+key populates `key_char` with composed symbols (like `∫` for
+                // Option+b). Send ESC + the uncomposed key so Meta/readline chords work cleanly.
+                let mut ch = (key.chars().count() == 1)
+                    .then(|| key.chars().next())
+                    .flatten()?;
+                if input.modifiers.shift && ch.is_ascii_alphabetic() {
+                    ch = ch.to_ascii_uppercase();
+                }
+                let mut bytes = Vec::with_capacity(1 + ch.len_utf8());
+                bytes.push(ASCII_ESC);
+                let mut utf8_buf = [0u8; 4];
+                bytes.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
+                return Some(bytes);
+            }
             let text = input
                 .key_char
                 .as_deref()
                 .filter(|value| !value.is_empty())
                 .or_else(|| (key.chars().count() == 1).then_some(key))?;
-            if input.modifiers.alt {
-                let mut bytes = Vec::with_capacity(1 + text.len());
-                bytes.push(0x1B);
-                bytes.extend_from_slice(text.as_bytes());
-                Some(bytes)
-            } else {
-                Some(text.as_bytes().to_vec())
-            }
+            Some(text.as_bytes().to_vec())
         }
     }
 }
@@ -158,7 +176,18 @@ pub fn encode_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
         return normalized.into_bytes();
     }
 
-    let sanitized = normalized.replace(BRACKETED_PASTE_END_STR, "");
+    // Loop until fixed point so nested payloads like `\x1b[20\x1b[201~1~` cannot reassemble into a live terminator.
+    let mut sanitized = normalized;
+    loop {
+        let next = sanitized
+            .replace(BRACKETED_PASTE_END_7BIT, "")
+            .replace(BRACKETED_PASTE_END_8BIT, "");
+        if next.len() == sanitized.len() {
+            break;
+        }
+        sanitized = next;
+    }
+
     let mut output = Vec::with_capacity(
         BRACKETED_PASTE_START.len() + sanitized.len() + BRACKETED_PASTE_END.len(),
     );
@@ -171,12 +200,12 @@ pub fn encode_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
 fn encode_control_key(key: &str) -> Option<Vec<u8>> {
     match key {
         "space" | "@" | "2" => Some(vec![0x00]),
-        "[" | "3" => Some(vec![0x1B]),
+        "[" | "3" => Some(vec![ASCII_ESC]),
         "\\" | "4" => Some(vec![0x1C]),
         "]" | "5" => Some(vec![0x1D]),
         "^" | "6" => Some(vec![0x1E]),
-        "_" | "7" | "-" => Some(vec![0x1F]),
-        "?" | "8" => Some(vec![0x7F]),
+        "_" | "/" | "7" | "-" => Some(vec![0x1F]),
+        "?" | "8" => Some(vec![ASCII_DEL]),
         _ if key.len() == 1 => {
             let byte = key.as_bytes()[0].to_ascii_lowercase();
             if byte.is_ascii_lowercase() {
@@ -190,23 +219,16 @@ fn encode_control_key(key: &str) -> Option<Vec<u8>> {
 }
 
 fn encode_cursor_key(code: u8, modifiers: KeyModifiers, application_cursor_keys: bool) -> Vec<u8> {
-    if let Some(mod_param) = modifiers.xterm_parameter() {
-        return format!("\x1b[1;{mod_param}{}", char::from(code)).into_bytes();
+    if let Some(modifier_param) = modifiers.xterm_parameter() {
+        return format!("\x1b[1;{modifier_param}{}", char::from(code)).into_bytes();
     }
     let prefix = if application_cursor_keys { b'O' } else { b'[' };
-    vec![0x1B, prefix, code]
-}
-
-fn encode_ss3_or_csi_f_key(code: u8, modifiers: KeyModifiers) -> Vec<u8> {
-    if let Some(mod_param) = modifiers.xterm_parameter() {
-        return format!("\x1b[1;{mod_param}{}", char::from(code)).into_bytes();
-    }
-    vec![0x1B, b'O', code]
+    vec![ASCII_ESC, prefix, code]
 }
 
 fn encode_tilde_key(code: u8, modifiers: KeyModifiers) -> Vec<u8> {
-    if let Some(mod_param) = modifiers.xterm_parameter() {
-        return format!("\x1b[{code};{mod_param}~").into_bytes();
+    if let Some(modifier_param) = modifiers.xterm_parameter() {
+        return format!("\x1b[{code};{modifier_param}~").into_bytes();
     }
     format!("\x1b[{code}~").into_bytes()
 }

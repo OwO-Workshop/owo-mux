@@ -747,6 +747,9 @@ dependencies = [
 [[package]]
 name = "code-buddy-core"
 version = "0.1.0"
+dependencies = [
+ "code-buddy-core",
+]
 
 [[package]]
 name = "codespan-reporting"

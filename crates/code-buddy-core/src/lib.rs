@@ -16,12 +16,14 @@ pub use domain::{
 };
 pub use error::CoreError;
 pub use input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
-pub use runtime::CockpitRuntime;
-pub use session_backend::{
-    SessionBackend, SessionOutputEvent, SessionSpawnConfig, SimSessionBackend,
-};
+pub use runtime::{CockpitRuntime, TerminalFactory};
+#[cfg(any(test, feature = "sim"))]
+pub use session_backend::SimSessionBackend;
+pub use session_backend::{SessionBackend, SessionOutputEvent, SessionSpawnConfig};
+#[cfg(any(test, feature = "sim"))]
+pub use terminal::SimTerminalBackend;
 pub use terminal::{
-    DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, SimTerminalBackend,
-    TerminalBackend, TerminalCell, TerminalCellStyle, TerminalCursor, TerminalEvent,
-    TerminalPalette, TerminalRgb, TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot,
+    DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, TerminalBackend,
+    TerminalCell, TerminalCellStyle, TerminalCursor, TerminalEvent, TerminalPalette, TerminalRgb,
+    TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot,
 };

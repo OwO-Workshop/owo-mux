@@ -1,23 +1,32 @@
 //! GPUI desktop shell and real macOS adapters for Code Buddy.
 
-mod cockpit_view;
+mod cockpit_shell;
 mod ghostty_backend;
 mod local_pty;
+mod panels;
 mod terminal_canvas;
 mod theme;
 
 use gpui::{
-    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+    App, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
+    WindowOptions, actions, prelude::*, px, size,
 };
 
-pub use cockpit_view::CockpitView;
+pub use cockpit_shell::CockpitShell;
 pub use ghostty_backend::GhosttyTerminalBackend;
 pub use local_pty::LocalPtySessionBackend;
-pub use terminal_canvas::compute_terminal_size_from_pixels;
+
+actions!(code_buddy, [QuitApp]);
 
 /// Launches the native macOS GPUI 4-panel Code Buddy desktop window.
 pub fn launch_app() {
     Application::new().run(|cx: &mut App| {
+        cx.bind_keys([KeyBinding::new("cmd-q", QuitApp, None)]);
+        cx.on_action(|_: &QuitApp, cx| cx.quit());
+        cx.set_menus(vec![Menu {
+            name: "Code Buddy".into(),
+            items: vec![MenuItem::action("Quit Code Buddy", QuitApp)],
+        }]);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -45,7 +54,7 @@ pub fn launch_app() {
             },
             |window, cx| {
                 cx.activate(true);
-                cx.new(|cx| CockpitView::new(window, cx))
+                cx.new(|cx| CockpitShell::new(window, cx))
             },
         );
 

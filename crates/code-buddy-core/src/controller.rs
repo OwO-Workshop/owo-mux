@@ -1,11 +1,17 @@
 use crate::domain::{
-    Artifact, Buddy, BuddyId, BuddySpecies, Host, HostId, KeepAliveState, Panel, PanelId,
-    PanelSlot, Session, SessionId, SessionStatus, Ticket,
+    Buddy, BuddyId, BuddySpecies, Host, HostId, KeepAliveState, Panel, PanelId, PanelSlot, Session,
+    SessionId, SessionStatus, Ticket,
 };
 use crate::error::CoreError;
 
 /// Starting value for monotonically assigned Session and Buddy identifiers.
 const INITIAL_ENTITY_ID: u64 = 1;
+
+#[derive(Debug, Clone, Copy)]
+enum FocusDirection {
+    Next,
+    Previous,
+}
 
 /// Pure-Rust application state machine driving the Code Buddy 4-panel cockpit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,12 +21,9 @@ pub struct CockpitController {
     buddies: Vec<Buddy>,
     panels: Vec<Panel>,
     tickets: Vec<Ticket>,
-    artifacts: Vec<Artifact>,
     active_session_id: Option<SessionId>,
     keep_alive: KeepAliveState,
-    next_session_raw_id: u64,
-    next_buddy_raw_id: u64,
-    assigned_buddy_count: usize,
+    next_entity_raw_id: u64,
 }
 
 impl CockpitController {
@@ -65,36 +68,15 @@ impl CockpitController {
             buddies: Vec::new(),
             panels: default_panels,
             tickets: Vec::new(),
-            artifacts: Vec::new(),
             active_session_id: None,
             keep_alive: KeepAliveState::default(),
-            next_session_raw_id: INITIAL_ENTITY_ID,
-            next_buddy_raw_id: INITIAL_ENTITY_ID,
-            assigned_buddy_count: 0,
-        }
-    }
-
-    /// Registers an additional Host (such as a remote SSH `mini` Host) if not already present.
-    pub fn register_host(&mut self, host: Host) {
-        if let Some(existing) = self
-            .hosts
-            .iter_mut()
-            .find(|candidate| candidate.id == host.id)
-        {
-            *existing = host;
-        } else {
-            self.hosts.push(host);
+            next_entity_raw_id: INITIAL_ENTITY_ID,
         }
     }
 
     /// Returns all registered Hosts.
     pub fn hosts(&self) -> &[Host] {
         &self.hosts
-    }
-
-    /// Looks up a Host by identifier.
-    pub fn host(&self, host_id: &HostId) -> Option<&Host> {
-        self.hosts.iter().find(|host| &host.id == host_id)
     }
 
     /// Returns all tracked Sessions in display order.
@@ -105,12 +87,6 @@ impl CockpitController {
     /// Returns the currently focused Session identifier, if any.
     pub fn active_session_id(&self) -> Option<SessionId> {
         self.active_session_id
-    }
-
-    /// Returns the currently focused Session, if any.
-    pub fn active_session(&self) -> Option<&Session> {
-        let active_id = self.active_session_id?;
-        self.sessions.iter().find(|session| session.id == active_id)
     }
 
     /// Looks up a Session by identifier.
@@ -132,27 +108,12 @@ impl CockpitController {
             .find(|buddy| buddy.session_id == session_id)
     }
 
-    /// Returns all registered Panels.
-    pub fn panels(&self) -> &[Panel] {
-        &self.panels
-    }
-
     /// Returns whether the given Panel slot is currently visible.
     pub fn is_panel_visible(&self, slot: PanelSlot) -> bool {
         self.panels
             .iter()
             .find(|panel| panel.slot == slot)
             .is_some_and(|panel| panel.visible)
-    }
-
-    /// Returns tracked Tickets.
-    pub fn tickets(&self) -> &[Ticket] {
-        &self.tickets
-    }
-
-    /// Returns tracked Artifacts.
-    pub fn artifacts(&self) -> &[Artifact] {
-        &self.artifacts
     }
 
     /// Returns the current Keep Alive state.
@@ -175,27 +136,18 @@ impl CockpitController {
         if trimmed_title.is_empty() {
             return Err(CoreError::EmptySessionTitle);
         }
-        let next_session_raw = self
-            .next_session_raw_id
+        let current_raw_id = self.next_entity_raw_id;
+        let next_raw_id = current_raw_id
             .checked_add(1)
             .ok_or(CoreError::ArithmeticOverflow)?;
-        let next_buddy_raw = self
-            .next_buddy_raw_id
-            .checked_add(1)
-            .ok_or(CoreError::ArithmeticOverflow)?;
-        let next_buddy_count = self
-            .assigned_buddy_count
-            .checked_add(1)
-            .ok_or(CoreError::ArithmeticOverflow)?;
+        let sequence_index = usize::try_from(current_raw_id - INITIAL_ENTITY_ID)
+            .map_err(|_| CoreError::ArithmeticOverflow)?;
 
-        let session_id = SessionId::new(self.next_session_raw_id);
-        let buddy_id = BuddyId::new(self.next_buddy_raw_id);
-        let species = BuddySpecies::from_sequence(self.assigned_buddy_count);
+        let session_id = SessionId::new(current_raw_id);
+        let buddy_id = BuddyId::new(current_raw_id);
+        let species = BuddySpecies::from_sequence(sequence_index);
 
-        self.next_session_raw_id = next_session_raw;
-        self.next_buddy_raw_id = next_buddy_raw;
-        self.assigned_buddy_count = next_buddy_count;
-
+        self.next_entity_raw_id = next_raw_id;
         self.sessions.push(Session {
             id: session_id,
             title: trimmed_title.to_string(),
@@ -217,6 +169,21 @@ impl CockpitController {
         Ok(session_id)
     }
 
+    /// Undoes the most recently created Session if its backend failed to spawn, restoring prior focus and ID counter.
+    pub(crate) fn rollback_created_session(
+        &mut self,
+        session_id: SessionId,
+        previous_active_session_id: Option<SessionId>,
+    ) {
+        self.sessions.retain(|session| session.id != session_id);
+        self.buddies.retain(|buddy| buddy.session_id != session_id);
+        if self.next_entity_raw_id == session_id.raw().saturating_add(1) {
+            // Rewind the ID counter when rolling back the latest allocation so Buddy rotation stays contiguous.
+            self.next_entity_raw_id = session_id.raw();
+        }
+        self.active_session_id = previous_active_session_id;
+    }
+
     /// Removes a Session and its Buddy, shifting active focus to an adjacent Session when needed.
     pub fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
         let position = self
@@ -227,6 +194,11 @@ impl CockpitController {
 
         self.sessions.remove(position);
         self.buddies.retain(|buddy| buddy.session_id != session_id);
+        for ticket in &mut self.tickets {
+            if ticket.linked_session_id == Some(session_id) {
+                ticket.linked_session_id = None;
+            }
+        }
 
         if self.active_session_id == Some(session_id) {
             self.active_session_id = if self.sessions.is_empty() {
@@ -242,13 +214,12 @@ impl CockpitController {
 
     /// Focuses the given Session and clears its unread attention flag.
     pub fn focus_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
-        let session = self
+        let index = self
             .sessions
-            .iter_mut()
-            .find(|candidate| candidate.id == session_id)
+            .iter()
+            .position(|candidate| candidate.id == session_id)
             .ok_or(CoreError::UnknownSession(session_id))?;
-        session.unread_attention = false;
-        self.active_session_id = Some(session_id);
+        self.focus_session_at_index(index);
         Ok(())
     }
 
@@ -264,40 +235,46 @@ impl CockpitController {
                 count,
             });
         }
-        let target_id = self.sessions[one_based_index - 1].id;
-        self.focus_session(target_id)?;
+        let index = one_based_index - 1;
+        let target_id = self.sessions[index].id;
+        self.focus_session_at_index(index);
         Ok(target_id)
     }
 
     /// Advances focus to the next Session, wrapping to the first (`Cmd+Option+Down`).
     pub fn focus_next_session(&mut self) -> Option<SessionId> {
-        self.step_session_focus(1)
+        self.step_session_focus(FocusDirection::Next)
     }
 
     /// Moves focus to the previous Session, wrapping to the last (`Cmd+Option+Up`).
     pub fn focus_previous_session(&mut self) -> Option<SessionId> {
-        self.step_session_focus(-1)
+        self.step_session_focus(FocusDirection::Previous)
     }
 
     /// Cycles focus to the next Session in `NeedsAttention` status (`Cmd+Shift+U`).
     pub fn focus_next_attention_session(&mut self) -> Option<SessionId> {
-        if self.sessions.is_empty() {
+        let count = self.sessions.len();
+        if count == 0 {
             return None;
         }
-        let count = self.sessions.len();
         let start_index = self
             .active_session_id
             .and_then(|active_id| self.sessions.iter().position(|s| s.id == active_id))
             .map_or(0, |index| (index + 1) % count);
 
-        let target_id = (0..count)
-            .map(|offset| (start_index + offset) % count)
-            .find_map(|index| {
-                let candidate = &self.sessions[index];
-                (candidate.status == SessionStatus::NeedsAttention).then_some(candidate.id)
-            })?;
+        let target_index = (0..count)
+            .map(|offset| {
+                let remaining = count - start_index;
+                if offset < remaining {
+                    start_index + offset
+                } else {
+                    offset - remaining
+                }
+            })
+            .find(|&index| self.sessions[index].status == SessionStatus::NeedsAttention)?;
 
-        let _ = self.focus_session(target_id);
+        let target_id = self.sessions[target_index].id;
+        self.focus_session_at_index(target_index);
         Some(target_id)
     }
 
@@ -342,6 +319,21 @@ impl CockpitController {
         Ok(())
     }
 
+    /// Updates a Session's tracked working directory (for example from OSC 7).
+    pub fn set_session_working_directory(
+        &mut self,
+        session_id: SessionId,
+        working_directory: String,
+    ) -> Result<(), CoreError> {
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        session.working_directory = Some(working_directory);
+        Ok(())
+    }
+
     /// Returns the number of Sessions waiting on unread attention.
     pub fn unread_attention_count(&self) -> usize {
         self.sessions
@@ -352,27 +344,25 @@ impl CockpitController {
 
     /// Toggles a Panel slot's visibility and returns the new visibility state.
     pub fn toggle_panel(&mut self, slot: PanelSlot) -> Result<bool, CoreError> {
-        let panel = self
-            .panels
-            .iter_mut()
-            .find(|candidate| candidate.slot == slot)
-            .ok_or(CoreError::UnknownPanel(slot))?;
+        let panel = self.find_panel_mut(slot)?;
         panel.visible = !panel.visible;
         Ok(panel.visible)
     }
 
-    /// Sets a Panel slot's visibility explicitly.
-    pub fn set_panel_visible(&mut self, slot: PanelSlot, visible: bool) -> Result<(), CoreError> {
-        let panel = self
-            .panels
+    fn find_panel_mut(&mut self, slot: PanelSlot) -> Result<&mut Panel, CoreError> {
+        self.panels
             .iter_mut()
             .find(|candidate| candidate.slot == slot)
-            .ok_or(CoreError::UnknownPanel(slot))?;
-        panel.visible = visible;
-        Ok(())
+            .ok_or(CoreError::UnknownPanel(slot))
     }
 
-    fn step_session_focus(&mut self, delta: isize) -> Option<SessionId> {
+    fn focus_session_at_index(&mut self, index: usize) {
+        let session = &mut self.sessions[index];
+        session.unread_attention = false;
+        self.active_session_id = Some(session.id);
+    }
+
+    fn step_session_focus(&mut self, direction: FocusDirection) -> Option<SessionId> {
         let count = self.sessions.len();
         if count == 0 {
             return None;
@@ -381,14 +371,24 @@ impl CockpitController {
             .active_session_id
             .and_then(|active_id| self.sessions.iter().position(|s| s.id == active_id))
             .unwrap_or(0);
-        let next_index = if delta >= 0 {
-            (current_index + delta.unsigned_abs()) % count
-        } else {
-            let back = delta.unsigned_abs() % count;
-            (current_index + count - back) % count
+        let next_index = match direction {
+            FocusDirection::Next => {
+                if current_index + 1 < count {
+                    current_index + 1
+                } else {
+                    0
+                }
+            }
+            FocusDirection::Previous => {
+                if current_index == 0 {
+                    count - 1
+                } else {
+                    current_index - 1
+                }
+            }
         };
         let target_id = self.sessions[next_index].id;
-        let _ = self.focus_session(target_id);
+        self.focus_session_at_index(next_index);
         Some(target_id)
     }
 }
