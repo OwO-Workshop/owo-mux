@@ -1,0 +1,324 @@
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Write};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::thread;
+
+use code_buddy_core::{
+    CoreError, SessionBackend, SessionId, SessionOutputEvent, SessionSpawnConfig, TerminalSize,
+};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+/// Read buffer size (8 KiB) matching macOS kernel pipe/PTY chunk sizes for low-latency streaming.
+const PTY_READ_BUFFER_BYTES: usize = 8192;
+/// Bounded PTY output event queue size applying kernel backpressure on fast output bursts.
+const MAX_QUEUED_PTY_EVENTS: usize = 512;
+/// Maximum PTY events drained per UI tick so output bursts never starve keyboard input.
+const MAX_EVENTS_PER_POLL: usize = 128;
+/// Bounded per-session write queue so large pastes never block the GPUI main thread.
+const MAX_QUEUED_PTY_WRITES: usize = 256;
+/// Fallback login shell when `$SHELL` is unset or empty on macOS.
+const FALLBACK_LOGIN_SHELL: &str = "/bin/zsh";
+/// POSIX `EIO` (errno 5 on macOS/BSD), returned when reading a PTY master after slave exit.
+const POSIX_EIO_ERRNO: i32 = 5;
+/// POSIX `ESRCH` (errno 3 on macOS/BSD), returned when signaling an already-exited child process.
+const POSIX_ESRCH_ERRNO: i32 = 3;
+/// Parent-terminal env vars stripped so nested CLI agents (`claude`, `tmux`, etc.) launch cleanly.
+const SCRUBBED_PARENT_ENV_VARS: [&str; 5] = [
+    "CLAUDECODE",
+    "TMUX",
+    "TMUX_PANE",
+    "TERM_PROGRAM_VERSION",
+    "ITERM_SESSION_ID",
+];
+
+struct LiveLocalPtySession {
+    master: Box<dyn MasterPty + Send>,
+    write_tx: SyncSender<Vec<u8>>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+}
+
+/// Native macOS local PTY `SessionBackend` built on `portable-pty`.
+///
+/// Spawns the user's real login shell or command with zero prompt injection and zero
+/// modifications to agent CLI configs so native CLI OAuth matches iTerm2 identically.
+pub struct LocalPtySessionBackend {
+    sessions: HashMap<SessionId, LiveLocalPtySession>,
+    event_tx: SyncSender<SessionOutputEvent>,
+    event_rx: Receiver<SessionOutputEvent>,
+}
+
+impl Default for LocalPtySessionBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LocalPtySessionBackend {
+    /// Creates a new local PTY Session manager with bounded output backpressure.
+    pub fn new() -> Self {
+        let (event_tx, event_rx) = mpsc::sync_channel(MAX_QUEUED_PTY_EVENTS);
+        Self {
+            sessions: HashMap::new(),
+            event_tx,
+            event_rx,
+        }
+    }
+
+    /// Resolves the default user login shell from `$SHELL`, falling back to `/bin/zsh`.
+    pub fn default_login_shell() -> String {
+        std::env::var("SHELL")
+            .ok()
+            .filter(|shell| !shell.trim().is_empty())
+            .unwrap_or_else(|| FALLBACK_LOGIN_SHELL.to_string())
+    }
+}
+
+impl SessionBackend for LocalPtySessionBackend {
+    fn spawn_session(&mut self, config: SessionSpawnConfig) -> Result<(), CoreError> {
+        if self.sessions.contains_key(&config.session_id) {
+            return Err(CoreError::DuplicateSession(config.session_id));
+        }
+
+        let pty_system = native_pty_system();
+        let pty_pair = pty_system
+            .openpty(to_pty_size(config.initial_size))
+            .map_err(|err| CoreError::backend("open local pty", err.to_string()))?;
+
+        // Acquire reader and writer before spawning the child so setup failures cannot leak a process.
+        let mut reader = pty_pair
+            .master
+            .try_clone_reader()
+            .map_err(|err| CoreError::backend("clone pty reader", err.to_string()))?;
+        let mut writer = pty_pair
+            .master
+            .take_writer()
+            .map_err(|err| CoreError::backend("take pty writer", err.to_string()))?;
+
+        let (program, args) = match config.program {
+            Some(explicit_program) => (explicit_program, config.args),
+            None => {
+                let shell = Self::default_login_shell();
+                let mut shell_args = config.args;
+                if shell_args.is_empty() {
+                    // Start as a login shell so PATH and CLI OAuth credentials match iTerm2.
+                    shell_args.push("-l".to_string());
+                }
+                (shell, shell_args)
+            }
+        };
+
+        let mut command = CommandBuilder::new(program);
+        for arg in args {
+            command.arg(arg);
+        }
+        if let Some(dir) = config.working_directory {
+            command.cwd(dir);
+        } else if let Ok(home) = std::env::var("HOME") {
+            command.cwd(home);
+        }
+        for env_key in SCRUBBED_PARENT_ENV_VARS {
+            command.env_remove(env_key);
+        }
+        if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
+            command.env("LANG", "en_US.UTF-8");
+        }
+        command.env("TERM", "xterm-256color");
+        command.env("COLORTERM", "truecolor");
+        command.env("TERM_PROGRAM", "CodeBuddy");
+
+        let mut child = pty_pair
+            .slave
+            .spawn_command(command)
+            .map_err(|err| CoreError::backend("spawn local pty child", err.to_string()))?;
+        let killer = child.clone_killer();
+
+        // Drop the slave handle in the parent so EOF fires cleanly when the child exits.
+        drop(pty_pair.slave);
+
+        let session_id = config.session_id;
+        let (write_tx, write_rx) = mpsc::sync_channel::<Vec<u8>>(MAX_QUEUED_PTY_WRITES);
+        let write_error_tx = self.event_tx.clone();
+        let writer_thread = thread::Builder::new()
+            .name(format!("code-buddy-pty-in-{}", session_id.raw()))
+            .spawn(move || {
+                while let Ok(payload) = write_rx.recv() {
+                    if let Err(err) = writer.write_all(&payload).and_then(|()| writer.flush()) {
+                        let _ = write_error_tx.send(SessionOutputEvent::Error {
+                            session_id,
+                            message: format!("write local pty failed: {err}"),
+                        });
+                        break;
+                    }
+                }
+            });
+
+        if let Err(err) = writer_thread {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CoreError::backend(
+                "spawn pty writer thread",
+                err.to_string(),
+            ));
+        }
+
+        let read_event_tx = self.event_tx.clone();
+        let reader_thread = thread::Builder::new()
+            .name(format!("code-buddy-pty-out-{}", session_id.raw()))
+            .spawn(move || {
+                let mut buffer = [0u8; PTY_READ_BUFFER_BYTES];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(count) => {
+                            if read_event_tx
+                                .send(SessionOutputEvent::Output {
+                                    session_id,
+                                    bytes: buffer[..count].to_vec(),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            // EIO on macOS PTY masters indicates the slave side closed cleanly.
+                            if err.raw_os_error() != Some(POSIX_EIO_ERRNO) {
+                                let _ = read_event_tx.send(SessionOutputEvent::Error {
+                                    session_id,
+                                    message: err.to_string(),
+                                });
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                match child.wait() {
+                    Ok(status) => {
+                        let raw_code = status.exit_code();
+                        let exit_code = i32::try_from(raw_code).unwrap_or(1);
+                        let _ = read_event_tx.send(SessionOutputEvent::Exited {
+                            session_id,
+                            exit_code: Some(exit_code),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = read_event_tx.send(SessionOutputEvent::Error {
+                            session_id,
+                            message: format!("wait for child exit failed: {err}"),
+                        });
+                    }
+                }
+            });
+
+        if let Err(err) = reader_thread {
+            drop(write_tx);
+            let _ = killer.clone_killer().kill();
+            return Err(CoreError::backend(
+                "spawn pty reader thread",
+                err.to_string(),
+            ));
+        }
+
+        self.sessions.insert(
+            session_id,
+            LiveLocalPtySession {
+                master: pty_pair.master,
+                write_tx,
+                killer,
+            },
+        );
+
+        Ok(())
+    }
+
+    fn write_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
+        let session = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        match session.write_tx.try_send(bytes.to_vec()) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(CoreError::backend(
+                "write local pty",
+                "session input queue is full; process is not reading stdin",
+            )),
+            Err(TrySendError::Disconnected(_)) => Err(CoreError::backend(
+                "write local pty",
+                "session writer closed",
+            )),
+        }
+    }
+
+    fn resize_session(
+        &mut self,
+        session_id: SessionId,
+        size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        let session = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        session
+            .master
+            .resize(to_pty_size(size))
+            .map_err(|err| CoreError::backend("resize local pty", err.to_string()))
+    }
+
+    fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
+        let mut session = self
+            .sessions
+            .remove(&session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        drop(session.write_tx);
+        terminate_child(&mut *session.killer)
+    }
+
+    fn poll_events(&mut self) -> Vec<SessionOutputEvent> {
+        let mut events = Vec::new();
+        while events.len() < MAX_EVENTS_PER_POLL {
+            match self.event_rx.try_recv() {
+                Ok(event) => events.push(event),
+                Err(_) => break,
+            }
+        }
+        events
+    }
+}
+
+impl Drop for LocalPtySessionBackend {
+    fn drop(&mut self) {
+        for (session_id, mut session) in self.sessions.drain() {
+            drop(session.write_tx);
+            if let Err(err) = terminate_child(&mut *session.killer) {
+                eprintln!("code-buddy failed to terminate local session {session_id}: {err}");
+            }
+        }
+    }
+}
+
+fn terminate_child(killer: &mut dyn ChildKiller) -> Result<(), CoreError> {
+    match killer.kill() {
+        Ok(()) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(POSIX_ESRCH_ERRNO) => Ok(()),
+        Err(err) => Err(CoreError::backend(
+            "terminate local pty child",
+            err.to_string(),
+        )),
+    }
+}
+
+fn to_pty_size(size: TerminalSize) -> PtySize {
+    // Clamp pixel dimensions to u16::MAX because POSIX winsize stores pixel fields as u16.
+    let pixel_width = u16::try_from(u32::from(size.cols()).saturating_mul(size.cell_width_px()))
+        .unwrap_or(u16::MAX);
+    let pixel_height = u16::try_from(u32::from(size.rows()).saturating_mul(size.cell_height_px()))
+        .unwrap_or(u16::MAX);
+    PtySize {
+        rows: size.rows(),
+        cols: size.cols(),
+        pixel_width,
+        pixel_height,
+    }
+}

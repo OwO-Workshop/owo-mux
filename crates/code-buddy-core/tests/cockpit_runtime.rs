@@ -1,0 +1,197 @@
+#![cfg(feature = "sim")]
+
+use code_buddy_core::{
+    CockpitRuntime, CoreError, Host, HostId, KeyModifiers, SessionStatus, SimSessionBackend,
+    SimTerminalBackend, TerminalKeyInput, TerminalSize,
+};
+
+type SimRuntime = CockpitRuntime<SimSessionBackend, SimTerminalBackend>;
+
+fn build_sim_terminal(size: TerminalSize) -> Result<SimTerminalBackend, CoreError> {
+    Ok(SimTerminalBackend::new(size))
+}
+
+fn build_sim_runtime() -> Result<SimRuntime, CoreError> {
+    let initial_size = TerminalSize::new(40, 10, 8, 16)?;
+    Ok(CockpitRuntime::new(
+        Host::local(HostId::new("mbp"), "MacBook Pro"),
+        SimSessionBackend::new(),
+        initial_size,
+        build_sim_terminal,
+    ))
+}
+
+#[test]
+fn runtime_spawns_routes_output_updates_title_and_pwd_forwards_input_and_handles_exit()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    assert!(!runtime.send_key_to_active(&TerminalKeyInput {
+        key: "a".into(),
+        key_char: Some("a".into()),
+        modifiers: KeyModifiers::default(),
+    })?);
+    assert!(!runtime.send_paste_to_active("noop")?);
+
+    let session_id = runtime.spawn_local_session("zsh".into(), Some("/tmp".into()))?;
+
+    runtime.send_key_to_active(&TerminalKeyInput {
+        key: "l".into(),
+        key_char: Some("l".into()),
+        modifiers: KeyModifiers::default(),
+    })?;
+    runtime.send_paste_to_active("s\n")?;
+    assert_eq!(
+        runtime.session_backend().written_input(session_id),
+        Some(&b"ls\r"[..])
+    );
+
+    // BEL on the active Session must NOT stick it in NeedsAttention.
+    runtime.session_backend_mut().push_output(
+        session_id,
+        b"\x07\x1b]0;claude-code\x07\x1b]7;file://mbp/Users/dev\x07ready".to_vec(),
+    )?;
+    let changed = runtime.pump_events()?;
+    assert!(changed);
+    assert_eq!(
+        runtime.controller().session(session_id).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("claude-code")
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("file://mbp/Users/dev")
+    );
+    assert_eq!(runtime.active_visible_text()?.as_deref(), Some("ready"));
+
+    runtime
+        .session_backend_mut()
+        .push_exit(session_id, Some(0))?;
+    runtime.pump_events()?;
+    assert_eq!(
+        runtime.controller().session(session_id).map(|s| s.status),
+        Some(SessionStatus::Stopped)
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_background_bell_sets_attention_and_typing_resets_to_running() -> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let s1 = runtime.spawn_local_session("one".into(), None)?;
+    let s2 = runtime.spawn_local_session("two".into(), None)?;
+    assert_eq!(runtime.controller().active_session_id(), Some(s2));
+
+    runtime
+        .session_backend_mut()
+        .push_output(s1, b"\x07".to_vec())?;
+    runtime.pump_events()?;
+    assert_eq!(
+        runtime.controller().session(s1).map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
+    assert_eq!(runtime.controller().unread_attention_count(), 1);
+
+    assert_eq!(runtime.focus_next_attention_session(), Some(s1));
+    runtime.send_key_to_active(&TerminalKeyInput {
+        key: "enter".into(),
+        key_char: None,
+        modifiers: KeyModifiers::default(),
+    })?;
+    assert_eq!(
+        runtime.controller().session(s1).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_spawn_failure_rolls_back_focus_and_session_state_atomically() -> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let s1 = runtime.spawn_local_session("one".into(), None)?;
+    let _s2 = runtime.spawn_local_session("two".into(), None)?;
+    runtime.focus_session(s1)?;
+
+    runtime
+        .session_backend_mut()
+        .fail_next_spawn("pty limit reached");
+    let err = runtime.spawn_local_session("three".into(), None);
+    assert_eq!(
+        err,
+        Err(CoreError::backend("sim spawn", "pty limit reached"))
+    );
+    assert_eq!(runtime.controller().sessions().len(), 2);
+    assert_eq!(runtime.controller().buddies().len(), 2);
+    assert_eq!(runtime.controller().active_session_id(), Some(s1));
+    Ok(())
+}
+
+#[test]
+fn runtime_surfaces_backend_error_without_dropping_other_sessions_in_batch() -> Result<(), CoreError>
+{
+    let mut runtime = build_sim_runtime()?;
+    let s1 = runtime.spawn_local_session("one".into(), None)?;
+    let s2 = runtime.spawn_local_session("two".into(), None)?;
+
+    runtime
+        .session_backend_mut()
+        .push_error(s1, "pty read failed")?;
+    runtime
+        .session_backend_mut()
+        .push_output(s2, b"still-alive".to_vec())?;
+
+    let err = runtime.pump_events();
+    assert_eq!(
+        err,
+        Err(CoreError::backend(
+            format!("session {s1}"),
+            "pty read failed"
+        ))
+    );
+    assert_eq!(
+        runtime.controller().session(s1).map(|s| s.status),
+        Some(SessionStatus::Error)
+    );
+    assert_eq!(
+        runtime.active_visible_text()?.as_deref(),
+        Some("still-alive")
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_nonzero_exit_marks_error_and_resize_updates_all_live_sessions() -> Result<(), CoreError>
+{
+    let mut runtime = build_sim_runtime()?;
+    let s1 = runtime.spawn_local_session("one".into(), None)?;
+    let s2 = runtime.spawn_local_session("two".into(), None)?;
+
+    let new_size = TerminalSize::new(100, 30, 8, 16)?;
+    runtime.resize_viewport(new_size)?;
+    assert_eq!(runtime.session_backend().recorded_size(s1), Some(new_size));
+    assert_eq!(runtime.session_backend().recorded_size(s2), Some(new_size));
+
+    runtime.session_backend_mut().push_exit(s2, Some(1))?;
+    runtime.pump_events()?;
+    assert_eq!(
+        runtime.controller().session(s2).map(|s| s.status),
+        Some(SessionStatus::Error)
+    );
+
+    runtime.close_session(s2)?;
+    assert_eq!(runtime.controller().active_session_id(), Some(s1));
+    assert_eq!(runtime.controller().sessions().len(), 1);
+    assert_eq!(
+        runtime.close_session(s2),
+        Err(CoreError::UnknownSession(s2))
+    );
+    Ok(())
+}
