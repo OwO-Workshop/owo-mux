@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::domain::{HostId, PanelSlot, SessionId};
+use crate::domain::{HostId, PanelSlot, SessionId, TicketId};
 
 /// Typed domain errors returned across `code-buddy-core` seams.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +21,14 @@ pub enum CoreError {
     InvalidTerminalSize { cols: u16, rows: u16 },
     /// A port adapter failed while talking to its underlying engine or OS primitive.
     BackendFailure { context: String, message: String },
+    /// Referenced a Ticket that is unknown or not linked to an active Session.
+    UnknownTicket(TicketId),
+    /// Supplied repository slug did not match validated `owner/repo` syntax.
+    InvalidRepoSlug(String),
+    /// Configuration file (`~/.config/code-buddy/config.toml`) failed validation.
+    InvalidConfig { key: String, message: String },
+    /// Worktree Dispatch request failed precondition validation before running effects.
+    InvalidDispatchRequest { field: String, message: String },
     /// A monotonically increasing identifier counter overflowed.
     ArithmeticOverflow,
 }
@@ -56,6 +64,14 @@ impl fmt::Display for CoreError {
             }
             Self::BackendFailure { context, message } => {
                 write!(f, "{context}: {message}")
+            }
+            Self::UnknownTicket(ticket_id) => write!(f, "unknown or unlinked ticket: {ticket_id}"),
+            Self::InvalidRepoSlug(raw) => {
+                write!(f, "invalid repository slug `{raw}` (expected owner/repo)")
+            }
+            Self::InvalidConfig { key, message } => write!(f, "invalid config `{key}`: {message}"),
+            Self::InvalidDispatchRequest { field, message } => {
+                write!(f, "invalid dispatch request `{field}`: {message}")
             }
             Self::ArithmeticOverflow => write!(f, "identifier counter overflow"),
         }

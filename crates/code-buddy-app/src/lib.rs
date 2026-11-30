@@ -1,11 +1,13 @@
 //! GPUI desktop shell and real macOS adapters for Code Buddy.
 
 mod cockpit_shell;
+mod gh_tickets;
 mod ghostty_backend;
 mod local_pty;
 mod panels;
 mod terminal_canvas;
 mod theme;
+mod worktree_dispatch;
 
 use gpui::{
     App, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
@@ -13,8 +15,16 @@ use gpui::{
 };
 
 pub use cockpit_shell::CockpitShell;
+pub use gh_tickets::{
+    CommandOutput, GhCommandRunner, GhTicketSource, SystemGhRunner, load_tickets_config,
+    load_tickets_config_from_path, parse_gh_issue_json, parse_gh_issues_json,
+};
 pub use ghostty_backend::GhosttyTerminalBackend;
 pub use local_pty::LocalPtySessionBackend;
+pub use worktree_dispatch::{
+    DispatchSpawnCommand, PreparedWorktree, build_dispatch_spawn_command,
+    discover_git_repo_from_dir, prepare_worktree_for_host, shell_single_quote,
+};
 
 actions!(code_buddy, [QuitApp]);
 

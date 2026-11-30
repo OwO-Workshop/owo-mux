@@ -8,7 +8,7 @@ use crate::theme;
 
 pub(crate) use buddies_sliver::render_buddies_sliver_panel;
 pub(crate) use sidebar::render_sidebar_panel;
-pub(crate) use tickets::render_tickets_panel;
+pub(crate) use tickets::{TicketsPanelState, render_tickets_panel};
 
 pub(crate) const fn status_color(status: SessionStatus) -> u32 {
     match status {

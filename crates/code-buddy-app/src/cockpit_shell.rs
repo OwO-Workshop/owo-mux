@@ -1,22 +1,29 @@
 use std::time::Duration;
 
 use code_buddy_core::{
-    CockpitRuntime, CoreError, Host, HostId, KeyModifiers, PanelSlot, SessionId, TerminalKeyInput,
-    TerminalScroll, TerminalSize, TerminalSnapshot,
+    CockpitRuntime, CoreError, DEFAULT_DISPATCH_HOST, Host, HostId, KeyModifiers, PanelSlot,
+    SessionId, TerminalKeyInput, TerminalScroll, TerminalSize, TerminalSnapshot, TicketFilter,
+    TicketId, TicketRecord, TicketsConfig,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, ScrollDelta,
     ScrollWheelEvent, Task, Window, canvas, div, prelude::*, rgb,
 };
 
+use crate::gh_tickets::{GhTicketSource, load_tickets_config};
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
-use crate::panels::{render_buddies_sliver_panel, render_sidebar_panel, render_tickets_panel};
+use crate::panels::{
+    TicketsPanelState, render_buddies_sliver_panel, render_sidebar_panel, render_tickets_panel,
+};
 use crate::terminal_canvas::{
     TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, compute_terminal_size_from_pixels,
     measure_cell_width, paint_terminal_snapshot,
 };
 use crate::theme;
+use crate::worktree_dispatch::{
+    build_dispatch_spawn_command, discover_git_repo_from_dir, prepare_worktree_for_host,
+};
 
 /// Poll interval for draining live PTY output into the GPUI Metal surface (~60 Hz).
 const PTY_POLL_INTERVAL: Duration = Duration::from_millis(16);
@@ -52,6 +59,7 @@ pub struct CockpitShell {
     scroll_pixel_remainder: f32,
     next_session_label_number: u64,
     last_error: Option<String>,
+    tickets: TicketsPanelState,
     _poll_task: Task<()>,
 }
 
@@ -71,6 +79,28 @@ impl CockpitShell {
             initial_size,
             GhosttyTerminalBackend::new,
         );
+
+        let (tickets_config, config_error) = match load_tickets_config() {
+            Ok(config) => (config, None),
+            Err(err) => (TicketsConfig::default(), Some(err.to_string())),
+        };
+        runtime.register_host(Host::remote_ssh(
+            HostId::new(DEFAULT_DISPATCH_HOST),
+            "Mac Mini",
+            DEFAULT_DISPATCH_HOST,
+        ));
+        if tickets_config.default_host.as_str() != "mbp" {
+            let alias = tickets_config.default_host.as_str().to_string();
+            runtime.register_host(Host::remote_ssh(
+                tickets_config.default_host.clone(),
+                alias.clone(),
+                alias,
+            ));
+        }
+        let initial_repo = std::env::current_dir()
+            .ok()
+            .and_then(|dir| dir.to_str().and_then(discover_git_repo_from_dir));
+        let tickets = TicketsPanelState::new(tickets_config, initial_repo, config_error);
 
         let initial_title = default_shell_label();
         let last_error = runtime
@@ -102,7 +132,7 @@ impl CockpitShell {
             }
         });
 
-        Self {
+        let mut shell = Self {
             runtime,
             focus_handle,
             cached_snapshot: None,
@@ -110,8 +140,11 @@ impl CockpitShell {
             scroll_pixel_remainder: 0.0,
             next_session_label_number: INITIAL_SESSION_LABEL_NUMBER,
             last_error,
+            tickets,
             _poll_task: poll_task,
-        }
+        };
+        shell.refresh_tickets(cx);
+        shell
     }
 
     pub(crate) fn spawn_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -169,6 +202,236 @@ impl CockpitShell {
             self.last_error = None;
         }
         cx.notify();
+    }
+
+    pub(crate) fn set_ticket_filter(&mut self, filter: TicketFilter, cx: &mut Context<Self>) {
+        self.tickets.filter = filter;
+        cx.notify();
+    }
+
+    pub(crate) fn focus_ticket_by_id(
+        &mut self,
+        ticket_id: &TicketId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = self.runtime.focus_ticket_session(ticket_id) {
+            self.tickets.status_error = Some(err.to_string());
+        } else {
+            self.tickets.status_error = None;
+            self.last_error = None;
+            self.snapshot_dirty = true;
+            self.scroll_pixel_remainder = 0.0;
+            self.focus_handle.focus(window);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_dispatch_launcher(&mut self, ticket: TicketRecord, cx: &mut Context<Self>) {
+        self.discover_repos_from_sessions();
+        self.tickets.open_dispatch_launcher(ticket);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_ticket_dispatch(&mut self, cx: &mut Context<Self>) {
+        self.tickets.dispatch_launcher = None;
+        cx.notify();
+    }
+
+    pub(crate) fn select_dispatch_host(&mut self, host_id: HostId, cx: &mut Context<Self>) {
+        if let Some(launcher) = &mut self.tickets.dispatch_launcher {
+            launcher.selected_host_id = host_id;
+            launcher.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_dispatch_agent(&mut self, agent: String, cx: &mut Context<Self>) {
+        if let Some(launcher) = &mut self.tickets.dispatch_launcher {
+            launcher.selected_agent = agent;
+            launcher.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn refresh_tickets(&mut self, cx: &mut Context<Self>) {
+        self.discover_repos_from_sessions();
+        let watched_repos = self.tickets.watched_repos();
+        if watched_repos.is_empty() {
+            self.tickets.loading = false;
+            cx.notify();
+            return;
+        }
+
+        self.tickets.loading = true;
+        self.tickets.status_error = None;
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let fetch_result = cx
+                .background_executor()
+                .spawn(async move {
+                    let source = GhTicketSource::new();
+                    let mut fetched = Vec::new();
+                    let mut first_error: Option<String> = None;
+                    for repo in &watched_repos {
+                        match source.list_open_sync(repo) {
+                            Ok(mut items) => fetched.append(&mut items),
+                            Err(err) if first_error.is_none() => {
+                                first_error = Some(err.to_string());
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    (fetched, first_error)
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                let (fetched, error) = fetch_result;
+                shell.tickets.records = fetched;
+                shell.tickets.loading = false;
+                shell.tickets.status_error = error;
+                shell.sync_tickets_to_controller();
+                cx.notify();
+            });
+        });
+
+        self.tickets.refresh_task = Some(task);
+    }
+
+    pub(crate) fn confirm_ticket_dispatch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(launcher) = self.tickets.dispatch_launcher.as_mut() else {
+            return;
+        };
+        if launcher.launching {
+            return;
+        }
+        let plan = match launcher.preview_plan() {
+            Ok(plan) => plan,
+            Err(message) => {
+                launcher.error = Some(message);
+                cx.notify();
+                return;
+            }
+        };
+        let Some(host) = self
+            .runtime
+            .controller()
+            .hosts()
+            .iter()
+            .find(|candidate| candidate.id == plan.host_id)
+            .cloned()
+        else {
+            launcher.error = Some(format!("Unknown Host `{}`", plan.host_id));
+            cx.notify();
+            return;
+        };
+
+        launcher.launching = true;
+        launcher.error = None;
+        self.focus_handle.focus(window);
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let plan_for_bg = plan.clone();
+            let host_for_bg = host.clone();
+            let worktree_result = cx
+                .background_executor()
+                .spawn(async move { prepare_worktree_for_host(&plan_for_bg, &host_for_bg) })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| match worktree_result {
+                Ok(_) => {
+                    let login_shell = LocalPtySessionBackend::default_login_shell();
+                    let spawn_cmd = build_dispatch_spawn_command(&plan, &host, &login_shell);
+                    match shell.runtime.spawn_session(
+                        &plan.host_id,
+                        plan.session_title.clone(),
+                        spawn_cmd.program,
+                        spawn_cmd.args,
+                        spawn_cmd.working_directory,
+                    ) {
+                        Ok(session_id) => {
+                            if let Err(err) = shell.runtime.link_session_to_ticket(
+                                session_id,
+                                plan.ticket_id.clone(),
+                                Some(plan.buddy_note.clone()),
+                            ) {
+                                shell.tickets.status_error = Some(err.to_string());
+                            }
+                            shell.tickets.dispatch_launcher = None;
+                            shell.sync_tickets_to_controller();
+                            shell.last_error = None;
+                            shell.snapshot_dirty = true;
+                            shell.scroll_pixel_remainder = 0.0;
+
+                            // Claim the GitHub Issue asynchronously without blocking the spawned Session.
+                            let claim_repo = plan.repository.clone();
+                            let claim_number = plan.issue_number;
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ =
+                                        GhTicketSource::new().claim_sync(&claim_repo, claim_number);
+                                })
+                                .detach();
+                        }
+                        Err(err) => {
+                            if let Some(active_launcher) = &mut shell.tickets.dispatch_launcher {
+                                active_launcher.launching = false;
+                                active_launcher.error = Some(err.to_string());
+                            }
+                        }
+                    }
+                    cx.notify();
+                }
+                Err(err) => {
+                    if let Some(active_launcher) = &mut shell.tickets.dispatch_launcher {
+                        active_launcher.launching = false;
+                        active_launcher.error = Some(err.to_string());
+                    }
+                    cx.notify();
+                }
+            });
+        });
+
+        self.tickets.dispatch_task = Some(task);
+    }
+
+    fn discover_repos_from_sessions(&mut self) {
+        let active_id = self.runtime.controller().active_session_id();
+        let session_dirs: Vec<(bool, String)> = self
+            .runtime
+            .controller()
+            .sessions()
+            .iter()
+            .filter_map(|session| {
+                session
+                    .working_directory
+                    .as_ref()
+                    .map(|dir| (Some(session.id) == active_id, dir.clone()))
+            })
+            .collect();
+        for (is_active, dir) in session_dirs {
+            if let Some((slug, root)) = discover_git_repo_from_dir(&dir) {
+                self.tickets.record_discovered_repo(slug, root, is_active);
+            }
+        }
+    }
+
+    fn sync_tickets_to_controller(&mut self) {
+        let grouped = self.tickets.grouped(self.runtime.controller());
+        let domain_tickets = grouped
+            .frontier
+            .iter()
+            .chain(grouped.active.iter())
+            .chain(grouped.blocked.iter())
+            .map(|item| {
+                item.record
+                    .to_domain_ticket(item.state, item.linked_session_id)
+            })
+            .collect();
+        self.runtime.sync_tickets(domain_tickets);
     }
 
     fn resize_and_snapshot(
@@ -250,6 +513,22 @@ impl CockpitShell {
                 cx.stop_propagation();
             }
             return;
+        }
+
+        if self.tickets.has_open_dispatch_launcher() {
+            match keystroke.key.as_str() {
+                "enter" => {
+                    self.confirm_ticket_dispatch(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "escape" => {
+                    self.cancel_ticket_dispatch(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
         }
 
         let input = TerminalKeyInput {
@@ -553,7 +832,9 @@ impl Render for CockpitShell {
                     .child(render_buddies_sliver_panel(controller, cx))
                     .child(self.render_terminal_panel(is_focused, cx)),
             )
-            .when(tickets_visible, |el| el.child(render_tickets_panel()))
+            .when(tickets_visible, |el| {
+                el.child(render_tickets_panel(controller, &self.tickets, cx))
+            })
     }
 }
 
