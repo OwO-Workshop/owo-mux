@@ -1,0 +1,350 @@
+#![cfg(feature = "sim")]
+
+use code_buddy_core::{
+    BuddyId, ClamshellBehavior, CoreError, DEFAULT_KEEP_ALIVE_REASON, Host, HostId,
+    KeepAliveController, KeepAliveState, PowerAssertion, PowerAssertionHandle, PowerEnvironment,
+    PowerSource, Session, SessionId, SessionStatus, SimPowerAssertion, classify_clamshell_behavior,
+    lid_safe_badge_label,
+};
+
+#[test]
+fn toggle_acquires_and_releases_assertion_idempotently() -> Result<(), CoreError> {
+    let initial_env = PowerEnvironment {
+        source: PowerSource::Ac,
+        external_display_connected: true,
+    };
+    let sim = SimPowerAssertion::new(initial_env);
+    let observer = sim.clone();
+    let mut controller = KeepAliveController::new(sim);
+
+    assert!(!controller.is_enabled());
+    assert_eq!(controller.active_handle(), None);
+    assert_eq!(controller.state(), KeepAliveState::default());
+
+    let refreshed = controller.refresh_environment()?;
+    assert_eq!(refreshed, initial_env);
+    assert_eq!(
+        controller.state(),
+        KeepAliveState {
+            enabled: false,
+            on_ac_power: true,
+            external_display_connected: true,
+        }
+    );
+
+    // Enabling acquires exactly one assertion with the default powerd reason.
+    let state_on = controller.enable()?;
+    assert!(state_on.enabled);
+    assert!(controller.is_enabled());
+    let handle = controller.active_handle();
+    assert_eq!(handle, Some(PowerAssertionHandle::new(1)));
+    assert_eq!(observer.acquire_count()?, 1);
+    assert_eq!(observer.active_handle_count()?, 1);
+    assert_eq!(
+        observer.active_reasons()?,
+        vec![DEFAULT_KEEP_ALIVE_REASON.to_string()]
+    );
+
+    // Calling enable again must be a no-op and must not leak a second OS assertion.
+    let state_still_on = controller.enable()?;
+    assert_eq!(state_still_on, state_on);
+    assert_eq!(observer.acquire_count()?, 1);
+    assert_eq!(observer.active_handle_count()?, 1);
+
+    // Toggle turns it off and releases the exact active handle.
+    let state_off = controller.toggle()?;
+    assert!(!state_off.enabled);
+    assert!(!controller.is_enabled());
+    assert_eq!(controller.active_handle(), None);
+    assert_eq!(observer.active_handle_count()?, 0);
+    assert_eq!(observer.release_count()?, 1);
+
+    // Calling disable while already off must be a no-op.
+    let state_still_off = controller.disable()?;
+    assert_eq!(state_still_off, state_off);
+    assert_eq!(observer.release_count()?, 1);
+
+    // Toggle turns it back on with a fresh handle.
+    let state_re_enabled = controller.toggle()?;
+    assert!(state_re_enabled.enabled);
+    assert_eq!(
+        controller.active_handle(),
+        Some(PowerAssertionHandle::new(2))
+    );
+    assert_eq!(observer.acquire_count()?, 2);
+    assert_eq!(observer.active_handle_count()?, 1);
+
+    Ok(())
+}
+
+#[test]
+fn dropping_keep_alive_controller_releases_active_assertion() -> Result<(), CoreError> {
+    let sim = SimPowerAssertion::new(PowerEnvironment::default());
+    let observer = sim.clone();
+
+    {
+        let mut controller = KeepAliveController::new(sim);
+        controller.enable()?;
+        assert_eq!(observer.active_handle_count()?, 1);
+        assert_eq!(observer.release_count()?, 0);
+    }
+
+    assert_eq!(observer.active_handle_count()?, 0);
+    assert_eq!(observer.release_count()?, 1);
+
+    // Dropping a disabled controller must not call release_assertion.
+    let idle_sim = SimPowerAssertion::new(PowerEnvironment::default());
+    let idle_observer = idle_sim.clone();
+    {
+        let _controller = KeepAliveController::new(idle_sim);
+    }
+    assert_eq!(idle_observer.acquire_count()?, 0);
+    assert_eq!(idle_observer.release_count()?, 0);
+
+    Ok(())
+}
+
+#[test]
+fn acquire_and_release_failures_preserve_state_and_return_exact_error() -> Result<(), CoreError> {
+    let sim = SimPowerAssertion::new(PowerEnvironment {
+        source: PowerSource::Battery,
+        external_display_connected: false,
+    });
+    sim.fail_next_acquire("powerd refused assertion")?;
+    let observer = sim.clone();
+    let mut controller = KeepAliveController::new(sim);
+
+    assert_eq!(
+        controller.enable(),
+        Err(CoreError::BackendFailure {
+            context: "acquire_idle_sleep_assertion".into(),
+            message: "powerd refused assertion".into(),
+        })
+    );
+    assert!(!controller.is_enabled());
+    assert_eq!(controller.active_handle(), None);
+    assert_eq!(observer.active_handle_count()?, 0);
+
+    // Next enable succeeds once the transient fault clears.
+    controller.enable()?;
+    let active_handle = controller.active_handle();
+    assert_eq!(active_handle, Some(PowerAssertionHandle::new(1)));
+
+    // A release failure must leave the controller enabled so the handle is not dropped on the floor.
+    observer.fail_next_release("IOKit release timeout")?;
+    assert_eq!(
+        controller.disable(),
+        Err(CoreError::BackendFailure {
+            context: "release_assertion".into(),
+            message: "IOKit release timeout".into(),
+        })
+    );
+    assert!(controller.is_enabled());
+    assert_eq!(controller.active_handle(), active_handle);
+    assert_eq!(observer.active_handle_count()?, 1);
+
+    // Retrying disable succeeds cleanly.
+    controller.disable()?;
+    assert!(!controller.is_enabled());
+    assert_eq!(observer.active_handle_count()?, 0);
+
+    // Releasing an unknown handle directly on the adapter fails with a typed error.
+    let mut direct_sim = SimPowerAssertion::new(PowerEnvironment::default());
+    let bogus = PowerAssertionHandle::new(999);
+    assert_eq!(
+        direct_sim.release_assertion(bogus),
+        Err(CoreError::BackendFailure {
+            context: "release_assertion".into(),
+            message: "unknown power assertion handle 999".into(),
+        })
+    );
+
+    Ok(())
+}
+
+#[test]
+fn refresh_environment_updates_state_and_preserves_prior_on_probe_failure() -> Result<(), CoreError>
+{
+    let ac_env = PowerEnvironment {
+        source: PowerSource::Ac,
+        external_display_connected: true,
+    };
+    let sim = SimPowerAssertion::new(ac_env);
+    let observer = sim.clone();
+    let mut controller = KeepAliveController::new(sim);
+
+    assert_eq!(controller.refresh_environment()?, ac_env);
+    assert_eq!(controller.environment(), ac_env);
+
+    // Probe failure preserves the last known environment rather than resetting it.
+    observer.fail_next_probe("IOPS unavailable")?;
+    assert_eq!(
+        controller.refresh_environment(),
+        Err(CoreError::BackendFailure {
+            context: "probe_environment".into(),
+            message: "IOPS unavailable".into(),
+        })
+    );
+    assert_eq!(controller.environment(), ac_env);
+
+    // Unplugging AC and monitor updates live power state cleanly.
+    let battery_env = PowerEnvironment {
+        source: PowerSource::Battery,
+        external_display_connected: false,
+    };
+    observer.set_environment(battery_env)?;
+    assert_eq!(controller.refresh_environment()?, battery_env);
+    assert_eq!(
+        controller.state(),
+        KeepAliveState {
+            enabled: false,
+            on_ac_power: false,
+            external_display_connected: false,
+        }
+    );
+
+    Ok(())
+}
+
+#[test]
+fn clamshell_classification_is_honest_for_every_power_and_display_combination()
+-> Result<(), CoreError> {
+    let ac_with_display = PowerEnvironment {
+        source: PowerSource::Ac,
+        external_display_connected: true,
+    };
+    let ac_without_display = PowerEnvironment {
+        source: PowerSource::Ac,
+        external_display_connected: false,
+    };
+    let battery_with_display = PowerEnvironment {
+        source: PowerSource::Battery,
+        external_display_connected: true,
+    };
+    let battery_without_display = PowerEnvironment {
+        source: PowerSource::Battery,
+        external_display_connected: false,
+    };
+    let ups_with_display = PowerEnvironment {
+        source: PowerSource::Ups,
+        external_display_connected: true,
+    };
+    let unknown_env = PowerEnvironment::default();
+
+    assert_eq!(
+        classify_clamshell_behavior(false, ac_with_display),
+        ClamshellBehavior::IdleSleepAllowed
+    );
+    assert_eq!(
+        classify_clamshell_behavior(false, battery_without_display),
+        ClamshellBehavior::IdleSleepAllowed
+    );
+    assert_eq!(
+        classify_clamshell_behavior(true, ac_with_display),
+        ClamshellBehavior::AppleClamshellSupported
+    );
+    assert_eq!(
+        classify_clamshell_behavior(true, ac_without_display),
+        ClamshellBehavior::IdleOnlyAcNoExternalDisplay
+    );
+    assert_eq!(
+        classify_clamshell_behavior(true, battery_with_display),
+        ClamshellBehavior::IdleOnlyOnBattery
+    );
+    assert_eq!(
+        classify_clamshell_behavior(true, battery_without_display),
+        ClamshellBehavior::IdleOnlyOnBattery
+    );
+    assert_eq!(
+        classify_clamshell_behavior(true, ups_with_display),
+        ClamshellBehavior::IdleOnlyOnBattery
+    );
+    assert_eq!(
+        classify_clamshell_behavior(true, unknown_env),
+        ClamshellBehavior::IdleOnlyUnknownPower
+    );
+
+    // Verify the summary copy on battery explicitly warns that closing the lid still sleeps local Sessions.
+    let sim = SimPowerAssertion::new(battery_without_display);
+    let mut controller = KeepAliveController::new(sim);
+    controller.refresh_environment()?;
+    controller.enable()?;
+    let summary = controller.summary(&[], &[]);
+    assert_eq!(
+        summary.clamshell_behavior,
+        ClamshellBehavior::IdleOnlyOnBattery
+    );
+    assert!(summary.lid_warning.contains("battery"));
+    assert!(summary.lid_warning.contains("sleeps"));
+
+    Ok(())
+}
+
+#[test]
+fn remote_host_lid_safe_badges_and_summary_counts() -> Result<(), CoreError> {
+    let mbp = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let mini = Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini");
+    let studio = Host::remote_ssh(HostId::new("studio"), "Mac Studio", "studio");
+
+    assert_eq!(lid_safe_badge_label(&mbp), None);
+    assert_eq!(
+        lid_safe_badge_label(&mini),
+        Some("Lid-safe (mini)".to_string())
+    );
+    assert_eq!(
+        lid_safe_badge_label(&studio),
+        Some("Lid-safe (studio)".to_string())
+    );
+
+    let hosts = vec![mbp, mini, studio];
+    let sessions = vec![
+        Session {
+            id: SessionId::new(1),
+            title: "local-zsh".into(),
+            host_id: HostId::new("mbp"),
+            working_directory: None,
+            status: SessionStatus::Running,
+            buddy_id: BuddyId::new(1),
+            linked_ticket_id: None,
+            unread_attention: false,
+        },
+        Session {
+            id: SessionId::new(2),
+            title: "claude-mini-1".into(),
+            host_id: HostId::new("mini"),
+            working_directory: None,
+            status: SessionStatus::Running,
+            buddy_id: BuddyId::new(2),
+            linked_ticket_id: None,
+            unread_attention: false,
+        },
+        Session {
+            id: SessionId::new(3),
+            title: "codex-mini-2".into(),
+            host_id: HostId::new("mini"),
+            working_directory: None,
+            status: SessionStatus::NeedsAttention,
+            buddy_id: BuddyId::new(3),
+            linked_ticket_id: None,
+            unread_attention: true,
+        },
+    ];
+
+    let sim = SimPowerAssertion::new(PowerEnvironment {
+        source: PowerSource::Ac,
+        external_display_connected: false,
+    });
+    let mut controller = KeepAliveController::new(sim);
+    controller.refresh_environment()?;
+    controller.enable()?;
+
+    let summary = controller.summary(&hosts, &sessions);
+    assert_eq!(summary.remote_lid_safe_sessions, 2);
+    assert_eq!(summary.remote_lid_safe_hosts, vec!["mini".to_string()]);
+    assert_eq!(
+        summary.clamshell_behavior,
+        ClamshellBehavior::IdleOnlyAcNoExternalDisplay
+    );
+
+    Ok(())
+}

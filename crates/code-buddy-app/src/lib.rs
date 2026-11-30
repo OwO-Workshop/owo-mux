@@ -3,6 +3,7 @@
 mod cockpit_shell;
 mod ghostty_backend;
 mod local_pty;
+mod macos_power;
 mod panels;
 mod terminal_canvas;
 mod theme;
@@ -15,6 +16,7 @@ use gpui::{
 pub use cockpit_shell::CockpitShell;
 pub use ghostty_backend::GhosttyTerminalBackend;
 pub use local_pty::LocalPtySessionBackend;
+pub use macos_power::MacOsPowerAssertion;
 
 actions!(code_buddy, [QuitApp]);
 
