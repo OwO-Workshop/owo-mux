@@ -88,11 +88,7 @@ impl CockpitShell {
             .err()
             .map(|err| err.to_string());
 
-        let mut keep_alive = KeepAliveController::new(MacOsPowerAssertion::new());
-        let keep_alive_error = keep_alive
-            .refresh_environment()
-            .err()
-            .map(|err| err.to_string());
+        let keep_alive = KeepAliveController::new(MacOsPowerAssertion::new());
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
@@ -115,13 +111,18 @@ impl CockpitShell {
                         }
                     }
 
-                    // Poll power/display state every ~2s so AC/display plugs update the UI live.
-                    shell.power_poll_ticks = shell.power_poll_ticks.saturating_add(1);
-                    if shell.power_poll_ticks >= POWER_ENV_POLL_INTERVAL_TICKS {
-                        shell.power_poll_ticks = 0;
-                        if shell.poll_keep_alive_environment() {
-                            should_notify = true;
+                    // Poll power/display state every ~2s only while Keep Alive is active or the popover is visible.
+                    if shell.keep_alive.is_enabled() || shell.keep_alive_popover_open {
+                        // Clamp tick counter at u32::MAX so the >= threshold check still fires without overflowing.
+                        shell.power_poll_ticks = shell.power_poll_ticks.saturating_add(1);
+                        if shell.power_poll_ticks >= POWER_ENV_POLL_INTERVAL_TICKS {
+                            shell.power_poll_ticks = 0;
+                            if shell.poll_keep_alive_environment() {
+                                should_notify = true;
+                            }
                         }
+                    } else {
+                        shell.power_poll_ticks = 0;
                     }
 
                     if should_notify {
@@ -138,7 +139,7 @@ impl CockpitShell {
             runtime,
             keep_alive,
             keep_alive_popover_open: false,
-            keep_alive_error,
+            keep_alive_error: None,
             power_poll_ticks: 0,
             focus_handle,
             cached_snapshot: None,
@@ -209,15 +210,17 @@ impl CockpitShell {
 
     pub(crate) fn toggle_keep_alive(&mut self, cx: &mut Context<Self>) {
         match self.keep_alive.toggle() {
-            Ok(_) => {
-                self.keep_alive_error = self
-                    .keep_alive
-                    .refresh_environment()
-                    .err()
-                    .map(|err| err.to_string());
+            Ok(state) => {
+                self.last_error = None;
+                self.power_poll_ticks = 0;
+                if state.enabled || self.keep_alive_popover_open {
+                    self.poll_keep_alive_environment();
+                } else {
+                    self.keep_alive_error = None;
+                }
             }
             Err(err) => {
-                self.keep_alive_error = Some(err.to_string());
+                self.last_error = Some(err.to_string());
             }
         }
         cx.notify();
@@ -225,14 +228,10 @@ impl CockpitShell {
 
     pub(crate) fn toggle_keep_alive_popover(&mut self, cx: &mut Context<Self>) {
         self.keep_alive_popover_open = !self.keep_alive_popover_open;
+        self.power_poll_ticks = 0;
         if self.keep_alive_popover_open {
             self.poll_keep_alive_environment();
         }
-        cx.notify();
-    }
-
-    pub(crate) fn refresh_keep_alive_environment(&mut self, cx: &mut Context<Self>) {
-        self.poll_keep_alive_environment();
         cx.notify();
     }
 
@@ -572,7 +571,6 @@ impl CockpitShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {
-                    shell.keep_alive_popover_open = false;
                     shell.focus_handle.focus(window);
                     cx.notify();
                 }),
@@ -624,6 +622,15 @@ impl Render for CockpitShell {
             .id("code-buddy-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, _, _window, cx| {
+                    if shell.keep_alive_popover_open {
+                        shell.keep_alive_popover_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .size_full()
             .flex()
             .flex_row()

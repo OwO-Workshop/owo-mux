@@ -24,16 +24,25 @@ fn macos_power_assertion_acquires_visible_pmset_assertion_and_releases_cleanly()
 -> Result<(), CoreError> {
     let mut provider = MacOsPowerAssertion::new();
 
-    // Reject empty reason and unknown handle identically to SimPowerAssertion (PROG-006).
-    assert!(matches!(
+    // Reject empty reason and unknown handle with exact errors and unchanged state (PROG-006, PROG-019).
+    assert_eq!(
         provider.acquire_idle_sleep_assertion("   "),
-        Err(CoreError::BackendFailure { .. })
-    ));
+        Err(CoreError::BackendFailure {
+            context: "acquire_idle_sleep_assertion".into(),
+            message: "assertion reason cannot be empty".into(),
+        })
+    );
+    assert_eq!(provider.active_handle_count(), 0);
+
     let bogus = PowerAssertionHandle::new(u32::MAX);
-    assert!(matches!(
+    assert_eq!(
         provider.release_assertion(bogus),
-        Err(CoreError::BackendFailure { .. })
-    ));
+        Err(CoreError::BackendFailure {
+            context: "release_assertion".into(),
+            message: format!("unknown power assertion handle {}", u32::MAX),
+        })
+    );
+    assert_eq!(provider.active_handle_count(), 0);
 
     let unique_reason = format!(
         "code-buddy integration test acquire/release pid={}",
@@ -121,7 +130,6 @@ fn macos_power_probe_environment_succeeds_without_panicking() -> Result<(), Core
     let provider = MacOsPowerAssertion::new();
     let environment = provider.probe_environment()?;
 
-    // Any valid PowerSource enum variant is acceptable; on macOS desktop/AC hosts this is typically Ac.
     assert!(matches!(
         environment.source,
         PowerSource::Ac | PowerSource::Battery | PowerSource::Ups | PowerSource::Unknown

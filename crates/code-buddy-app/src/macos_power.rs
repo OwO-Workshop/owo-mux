@@ -27,9 +27,33 @@ const IOPS_UPS_POWER_KEY: &str = "UPS Power";
 #[cfg(target_os = "macos")]
 const MACOS_SUCCESS: i32 = 0;
 
+/// `kIOReturnNotFound` (`0xe00002f0`) returned by `IOPMAssertionRelease` if `powerd` already cleared the assertion.
+#[cfg(target_os = "macos")]
+const IO_RETURN_NOT_FOUND: i32 = 0xe000_02f0_u32 as i32;
+
 /// `kCFStringEncodingUTF8` from `CoreFoundation/CFString.h`.
 #[cfg(target_os = "macos")]
 const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+/// CoreFoundation `Boolean` false value (`0`).
+#[cfg(target_os = "macos")]
+const CF_BOOLEAN_FALSE: u8 = 0;
+
+/// Zero timeout instructing `IOPMAssertionCreateWithDescription` to hold the assertion until released or process exit.
+#[cfg(target_os = "macos")]
+const IOPM_NO_TIMEOUT_SECONDS: f64 = 0.0;
+
+/// `maxDisplays = 0` queries the count of online displays without populating a buffer per `CGDirectDisplay.h`.
+#[cfg(target_os = "macos")]
+const CG_QUERY_DISPLAY_COUNT_MAX: u32 = 0;
+
+/// Extra display slots reserved during `CGGetOnlineDisplayList` fetch to absorb concurrent display hot-plugs.
+#[cfg(target_os = "macos")]
+const DISPLAY_HOTPLUG_HEADROOM: u32 = 4;
+
+/// `CGDisplayIsBuiltin` returns `0` (`false`) for external displays.
+#[cfg(target_os = "macos")]
+const CG_DISPLAY_IS_EXTERNAL: std::ffi::c_int = 0;
 
 /// Stack buffer capacity in bytes for copying short IOPS power-source strings (`"AC Power"`, `"Battery Power"`, `"UPS Power"`).
 #[cfg(target_os = "macos")]
@@ -42,7 +66,7 @@ const POWER_SOURCE_CSTRING_BUF_LEN: usize = 64;
 /// AC/battery power and external display status without spawning subprocesses or requesting root.
 #[derive(Debug, Default)]
 pub struct MacOsPowerAssertion {
-    active_handles: HashSet<u32>,
+    active_handles: HashSet<PowerAssertionHandle>,
 }
 
 impl MacOsPowerAssertion {
@@ -75,8 +99,9 @@ impl PowerAssertion for MacOsPowerAssertion {
         #[cfg(target_os = "macos")]
         {
             let raw_id = macos_ffi::create_idle_sleep_assertion(trimmed)?;
-            self.active_handles.insert(raw_id);
-            Ok(PowerAssertionHandle::new(raw_id))
+            let handle = PowerAssertionHandle::new(raw_id);
+            self.active_handles.insert(handle);
+            Ok(handle)
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -89,18 +114,17 @@ impl PowerAssertion for MacOsPowerAssertion {
     }
 
     fn release_assertion(&mut self, handle: PowerAssertionHandle) -> Result<(), CoreError> {
-        let raw_id = handle.raw();
-        if !self.active_handles.contains(&raw_id) {
+        if !self.active_handles.contains(&handle) {
             return Err(CoreError::backend(
                 "release_assertion",
-                format!("unknown power assertion handle {raw_id}"),
+                format!("unknown power assertion handle {}", handle.raw()),
             ));
         }
 
         #[cfg(target_os = "macos")]
         {
-            macos_ffi::release_assertion(raw_id)?;
-            self.active_handles.remove(&raw_id);
+            macos_ffi::release_assertion(handle.raw())?;
+            self.active_handles.remove(&handle);
             Ok(())
         }
 
@@ -138,10 +162,11 @@ impl Drop for MacOsPowerAssertion {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
         {
-            for raw_id in self.active_handles.drain() {
-                if let Err(err) = macos_ffi::release_assertion(raw_id) {
+            for handle in self.active_handles.drain() {
+                if let Err(err) = macos_ffi::release_assertion(handle.raw()) {
                     eprintln!(
-                        "code-buddy failed to release macOS IOPMAssertion {raw_id} on drop: {err}"
+                        "code-buddy failed to release macOS IOPMAssertion {} on drop: {err}",
+                        handle.raw()
                     );
                 }
             }
@@ -151,13 +176,15 @@ impl Drop for MacOsPowerAssertion {
 
 #[cfg(target_os = "macos")]
 mod macos_ffi {
-    use std::ffi::{CStr, c_char, c_void};
+    use std::ffi::{CStr, c_char, c_int, c_void};
     use std::ptr;
 
     use code_buddy_core::{CoreError, PowerSource};
 
     use super::{
-        CF_STRING_ENCODING_UTF8, IOPM_ASSERT_PREVENT_USER_IDLE_SYSTEM_SLEEP, IOPS_AC_POWER_KEY,
+        CF_BOOLEAN_FALSE, CF_STRING_ENCODING_UTF8, CG_DISPLAY_IS_EXTERNAL,
+        CG_QUERY_DISPLAY_COUNT_MAX, DISPLAY_HOTPLUG_HEADROOM, IO_RETURN_NOT_FOUND,
+        IOPM_ASSERT_PREVENT_USER_IDLE_SYSTEM_SLEEP, IOPM_NO_TIMEOUT_SECONDS, IOPS_AC_POWER_KEY,
         IOPS_BATTERY_POWER_KEY, IOPS_UPS_POWER_KEY, MACOS_SUCCESS, MAX_IOPM_ASSERTION_NAME_BYTES,
         POWER_SOURCE_CSTRING_BUF_LEN,
     };
@@ -166,6 +193,7 @@ mod macos_ffi {
     type CFAllocatorRef = *const c_void;
     type CFStringRef = *const c_void;
 
+    // SAFETY: Signatures match Apple's macOS SDK headers (`IOKit/pwr_mgt/IOPMLib.h` and `IOKit/ps/IOPowerSources.h`).
     #[link(name = "IOKit", kind = "framework")]
     unsafe extern "C" {
         fn IOPMAssertionCreateWithDescription(
@@ -186,6 +214,7 @@ mod macos_ffi {
         fn IOPSGetProvidingPowerSourceType(snapshot: CFTypeRef) -> CFStringRef;
     }
 
+    // SAFETY: Signatures match Apple's macOS SDK headers (`CoreFoundation/CFString.h` and `CoreFoundation/CFBase.h`).
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFStringCreateWithBytes(
@@ -206,6 +235,7 @@ mod macos_ffi {
         fn CFRelease(cf: CFTypeRef);
     }
 
+    // SAFETY: Signatures match Apple's macOS SDK headers (`CoreGraphics/CGDirectDisplay.h` and `CGDisplayConfiguration.h`).
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGGetOnlineDisplayList(
@@ -214,7 +244,7 @@ mod macos_ffi {
             display_count: *mut u32,
         ) -> i32;
 
-        fn CGDisplayIsBuiltin(display: u32) -> u32;
+        fn CGDisplayIsBuiltin(display: u32) -> c_int;
     }
 
     /// RAII wrapper around an owned `CFTypeRef` ensuring `CFRelease` always runs on scope exit.
@@ -250,7 +280,13 @@ mod macos_ffi {
             .map_err(|_| CoreError::backend(context, "string length exceeds CFIndex range"))?;
         // SAFETY: `text.as_ptr()` is valid for `len` UTF-8 bytes; passing null allocator selects `kCFAllocatorDefault`.
         let raw = unsafe {
-            CFStringCreateWithBytes(ptr::null(), text.as_ptr(), len, CF_STRING_ENCODING_UTF8, 0)
+            CFStringCreateWithBytes(
+                ptr::null(),
+                text.as_ptr(),
+                len,
+                CF_STRING_ENCODING_UTF8,
+                CF_BOOLEAN_FALSE,
+            )
         };
         OwnedCfRef::from_raw(raw, context)
     }
@@ -276,17 +312,18 @@ mod macos_ffi {
         let cf_details = create_cf_string(reason, "IOPMAssertionCreateWithDescription")?;
         let mut assertion_id: u32 = 0;
 
-        // SAFETY: All non-null CFStringRef arguments are owned by `OwnedCfRef` for the duration of the call,
-        // optional arguments (`localization_bundle_path`, `timeout_action`) are explicitly documented nullable in `IOPMLib.h`,
-        // and `assertion_id` points to valid initialized stack storage.
+        // SAFETY: All non-null CFStringRef arguments are owned by `OwnedCfRef` for the duration of the call.
+        // Both `human_readable_reason` and `localization_bundle_path` are passed as NULL together per `IOPMLib.h`
+        // (which requires a bundle path whenever a localized human-readable reason is supplied), `timeout_action`
+        // is nullable when `timeout == 0.0`, and `assertion_id` points to valid initialized stack storage.
         let status = unsafe {
             IOPMAssertionCreateWithDescription(
                 assertion_type.as_raw(),
                 cf_name.as_raw(),
                 cf_details.as_raw(),
-                cf_details.as_raw(),
                 ptr::null(),
-                0.0,
+                ptr::null(),
+                IOPM_NO_TIMEOUT_SECONDS,
                 ptr::null(),
                 &mut assertion_id,
             )
@@ -305,13 +342,15 @@ mod macos_ffi {
     pub(super) fn release_assertion(assertion_id: u32) -> Result<(), CoreError> {
         // SAFETY: `assertion_id` was returned by `IOPMAssertionCreateWithDescription` and tracked as active.
         let status = unsafe { IOPMAssertionRelease(assertion_id) };
-        if status != MACOS_SUCCESS {
-            return Err(CoreError::backend(
-                "IOPMAssertionRelease",
-                format!("IOKit returned error code 0x{status:08x} for handle {assertion_id}"),
-            ));
+        // If `powerd` already cleared or invalidated the tracked handle (e.g. after daemon restart),
+        // treat `kIOReturnNotFound` as released so Keep Alive cannot wedge permanently enabled.
+        if status == MACOS_SUCCESS || status == IO_RETURN_NOT_FOUND {
+            return Ok(());
         }
-        Ok(())
+        Err(CoreError::backend(
+            "IOPMAssertionRelease",
+            format!("IOKit returned error code 0x{status:08x} for handle {assertion_id}"),
+        ))
     }
 
     pub(super) fn probe_power_source() -> Result<PowerSource, CoreError> {
@@ -339,14 +378,19 @@ mod macos_ffi {
                 CF_STRING_ENCODING_UTF8,
             )
         };
-        if copied == 0 {
-            return Ok(PowerSource::Unknown);
+        if copied == CF_BOOLEAN_FALSE {
+            return Err(CoreError::backend(
+                "CFStringGetCString",
+                "failed to copy IOPS power source string into UTF-8 buffer",
+            ));
         }
 
         // SAFETY: `CFStringGetCString` guarantees a NUL-terminated C string within `buffer` when returning non-zero.
         let source_str = unsafe { CStr::from_ptr(buffer.as_ptr()) }
             .to_str()
-            .unwrap_or("");
+            .map_err(|err| {
+                CoreError::backend("IOPSGetProvidingPowerSourceType", err.to_string())
+            })?;
 
         Ok(match source_str {
             IOPS_AC_POWER_KEY => PowerSource::Ac,
@@ -359,8 +403,13 @@ mod macos_ffi {
     pub(super) fn probe_external_display_connected() -> Result<bool, CoreError> {
         let mut display_count: u32 = 0;
         // SAFETY: Passing `max_displays = 0` and a null output pointer queries the online display count per `CGDirectDisplay.h`.
-        let count_status =
-            unsafe { CGGetOnlineDisplayList(0, ptr::null_mut(), &mut display_count) };
+        let count_status = unsafe {
+            CGGetOnlineDisplayList(
+                CG_QUERY_DISPLAY_COUNT_MAX,
+                ptr::null_mut(),
+                &mut display_count,
+            )
+        };
         if count_status != MACOS_SUCCESS {
             return Err(CoreError::backend(
                 "CGGetOnlineDisplayList",
@@ -371,14 +420,15 @@ mod macos_ffi {
             return Ok(false);
         }
 
-        let capacity = usize::try_from(display_count).map_err(|_| {
+        let requested_slots = display_count.saturating_add(DISPLAY_HOTPLUG_HEADROOM);
+        let capacity = usize::try_from(requested_slots).map_err(|_| {
             CoreError::backend("CGGetOnlineDisplayList", "display count exceeds usize")
         })?;
         let mut displays = vec![0u32; capacity];
         let mut fetched_count: u32 = 0;
-        // SAFETY: `displays` has length `display_count`, matching `max_displays`, and `fetched_count` is valid stack storage.
+        // SAFETY: `displays` has length `requested_slots`, matching `max_displays`, and `fetched_count` is valid stack storage.
         let list_status = unsafe {
-            CGGetOnlineDisplayList(display_count, displays.as_mut_ptr(), &mut fetched_count)
+            CGGetOnlineDisplayList(requested_slots, displays.as_mut_ptr(), &mut fetched_count)
         };
         if list_status != MACOS_SUCCESS {
             return Err(CoreError::backend(
@@ -391,9 +441,10 @@ mod macos_ffi {
             .unwrap_or(displays.len())
             .min(displays.len());
 
+        // Virtual/AirPlay displays also report `CGDisplayIsBuiltin == 0`; v1 treats any non-builtin online display as external.
         let has_external = displays[..count_to_inspect].iter().any(|&display_id| {
             // SAFETY: `display_id` was returned by `CGGetOnlineDisplayList`.
-            unsafe { CGDisplayIsBuiltin(display_id) == 0 }
+            unsafe { CGDisplayIsBuiltin(display_id) == CG_DISPLAY_IS_EXTERNAL }
         });
 
         Ok(has_external)

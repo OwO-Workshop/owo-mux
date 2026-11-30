@@ -1,12 +1,15 @@
 #[cfg(any(test, feature = "sim"))]
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::domain::{Host, HostKind, KeepAliveState, Session};
+use crate::domain::{Host, HostKind, KeepAliveState, Session, SessionStatus};
 use crate::error::CoreError;
 
 /// Default human-readable reason registered with macOS IOKit `powerd` (`pmset -g assertions`).
 pub const DEFAULT_KEEP_ALIVE_REASON: &str =
     "Code Buddy Keep Alive prevents idle sleep for active Sessions";
+
+/// Fallback host label used when a remote lid-safe Host carries neither an alias nor an ID.
+const FALLBACK_REMOTE_HOST_LABEL: &str = "remote";
 
 /// Starting identifier issued by `SimPowerAssertion` for synthetic OS assertion handles.
 #[cfg(any(test, feature = "sim"))]
@@ -76,13 +79,6 @@ pub struct PowerEnvironment {
     pub external_display_connected: bool,
 }
 
-impl PowerEnvironment {
-    /// Returns true when Apple official Closed-Display (Clamshell) Mode prerequisites are met.
-    pub const fn supports_apple_clamshell_mode(self) -> bool {
-        self.source.is_ac() && self.external_display_connected
-    }
-}
-
 /// Honest classification of what happens to local Sessions if the laptop lid closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClamshellBehavior {
@@ -106,10 +102,11 @@ pub struct KeepAliveSummary {
     pub external_display_connected: bool,
     pub clamshell_behavior: ClamshellBehavior,
     pub button_label: String,
-    pub headline: String,
-    pub lid_warning: String,
+    pub headline: &'static str,
+    pub lid_warning: &'static str,
     pub remote_lid_safe_sessions: usize,
     pub remote_lid_safe_hosts: Vec<String>,
+    pub remote_persistence_note: String,
 }
 
 /// Port seam wrapping OS idle-sleep assertions and local power/display probes.
@@ -175,11 +172,6 @@ impl<P: PowerAssertion> KeepAliveController<P> {
         }
     }
 
-    /// Returns a read-only reference to the underlying `PowerAssertion` adapter.
-    pub const fn provider(&self) -> &P {
-        &self.provider
-    }
-
     /// Enables Keep Alive idempotently by acquiring a single OS idle-sleep assertion.
     pub fn enable(&mut self) -> Result<KeepAliveState, CoreError> {
         if self.active_handle.is_some() {
@@ -217,30 +209,27 @@ impl<P: PowerAssertion> KeepAliveController<P> {
         Ok(probed)
     }
 
-    /// Builds an honest Keep Alive status summary for the UI, including remote lid-safe Sessions.
+    /// Builds an honest Keep Alive status summary for the UI, including live remote lid-safe Sessions.
     pub fn summary(&self, hosts: &[Host], sessions: &[Session]) -> KeepAliveSummary {
-        let mut remote_lid_safe_sessions: usize = 0;
-        let mut remote_lid_safe_hosts: Vec<String> = Vec::new();
-
-        for session in sessions {
-            let Some(host) = hosts
-                .iter()
-                .find(|candidate| candidate.id == session.host_id)
-            else {
-                continue;
-            };
-            if host.is_lid_safe {
-                // Clamp at usize::MAX rather than panicking; Session counts fit trivially in usize.
-                remote_lid_safe_sessions = remote_lid_safe_sessions.saturating_add(1);
-                let host_name = remote_host_display_name(host);
-                if !remote_lid_safe_hosts
+        let (remote_lid_safe_sessions, remote_lid_safe_hosts) = sessions
+            .iter()
+            .filter(|session| is_live_session_status(session.status))
+            .filter_map(|session| {
+                hosts
                     .iter()
-                    .any(|existing| existing == host_name)
-                {
-                    remote_lid_safe_hosts.push(host_name.to_string());
-                }
-            }
-        }
+                    .find(|candidate| candidate.id == session.host_id && candidate.is_lid_safe)
+            })
+            .fold(
+                (0usize, Vec::<String>::new()),
+                |(count, mut names), host| {
+                    let host_name = remote_host_display_name(host);
+                    if !names.iter().any(|existing| existing == host_name) {
+                        names.push(host_name.to_string());
+                    }
+                    // Clamp count at usize::MAX rather than panicking; Session counts fit trivially in usize.
+                    (count.saturating_add(1), names)
+                },
+            );
 
         build_keep_alive_summary(
             self.is_enabled(),
@@ -279,8 +268,22 @@ pub const fn classify_clamshell_behavior(
     }
 }
 
-/// Builds the honest human-readable summary for the Keep Alive toggle button and status popover.
-pub fn build_keep_alive_summary(
+/// Returns the explicit `"Lid-safe (<host>)"` badge label for remote lid-safe Hosts, or `None` for local Hosts.
+pub fn lid_safe_badge_label(host: &Host) -> Option<String> {
+    if !host.is_lid_safe {
+        return None;
+    }
+    Some(format!("Lid-safe ({})", remote_host_display_name(host)))
+}
+
+const fn is_live_session_status(status: SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Running | SessionStatus::NeedsAttention
+    )
+}
+
+fn build_keep_alive_summary(
     enabled: bool,
     environment: PowerEnvironment,
     remote_lid_safe_hosts: Vec<String>,
@@ -293,32 +296,47 @@ pub fn build_keep_alive_summary(
         "Keep Alive: Off".to_string()
     };
 
-    let (headline, lid_warning) = match clamshell_behavior {
-        ClamshellBehavior::IdleSleepAllowed => (
-            "Inactive — macOS idle sleep is enabled".to_string(),
-            "Local Sessions pause if macOS idles to sleep or you close the MacBook lid."
-                .to_string(),
+    let (headline, lid_warning) = match (clamshell_behavior, environment.source) {
+        (ClamshellBehavior::IdleSleepAllowed, _) => (
+            "Inactive — macOS idle sleep is enabled",
+            "Local Sessions pause if macOS idles to sleep or you close the MacBook lid.",
         ),
-        ClamshellBehavior::AppleClamshellSupported => (
-            "Active — Clamshell Mode supported (AC + external display)".to_string(),
-            "Preventing idle sleep via unprivileged IOKit assertion. Closing the lid keeps local Sessions awake while on AC power with an external display."
-                .to_string(),
+        (ClamshellBehavior::AppleClamshellSupported, _) => (
+            "Active — Clamshell Mode supported (AC + external display)",
+            "Preventing idle sleep via unprivileged IOKit assertion. Closing the lid keeps local Sessions awake while on AC power with an external display.",
         ),
-        ClamshellBehavior::IdleOnlyAcNoExternalDisplay => (
-            "Active (idle only) — AC power, no external display".to_string(),
-            "Prevents idle sleep while the lid stays open. Closing the MacBook lid still sleeps local Sessions because macOS requires an external display for Clamshell Mode."
-                .to_string(),
+        (ClamshellBehavior::IdleOnlyAcNoExternalDisplay, _) => (
+            "Active (idle only) — AC power, no external display",
+            "Prevents idle sleep while the lid stays open. Closing the MacBook lid still sleeps local Sessions without an external display — dispatch long-running work to a remote Host (such as mini) for lid-safe persistence.",
         ),
-        ClamshellBehavior::IdleOnlyOnBattery => (
-            "Active (idle only) — running on battery".to_string(),
-            "Prevents idle sleep while the lid stays open, but closing the MacBook lid sleeps local Sessions on battery. macOS requires AC power plus an external display for Clamshell Mode."
-                .to_string(),
+        (ClamshellBehavior::IdleOnlyOnBattery, PowerSource::Ups) => (
+            "Active (idle only) — running on UPS power",
+            "Prevents idle sleep while the lid stays open, but closing the MacBook lid sleeps local Sessions on UPS power. macOS requires AC power plus an external display for Clamshell Mode — dispatch long-running work to mini for lid-safe persistence.",
         ),
-        ClamshellBehavior::IdleOnlyUnknownPower => (
-            "Active (idle only) — power source unavailable".to_string(),
-            "Prevents idle sleep while the lid stays open. Power source could not be verified, so closing the MacBook lid may still sleep local Sessions."
-                .to_string(),
+        (ClamshellBehavior::IdleOnlyOnBattery, _) => (
+            "Active (idle only) — running on battery",
+            "Prevents idle sleep while the lid stays open, but closing the MacBook lid sleeps local Sessions on battery. macOS requires AC power plus an external display for Clamshell Mode — dispatch long-running work to mini for lid-safe persistence.",
         ),
+        (ClamshellBehavior::IdleOnlyUnknownPower, _) => (
+            "Active (idle only) — power source unavailable",
+            "Prevents idle sleep while the lid stays open. Power source could not be verified, so closing the MacBook lid may still sleep local Sessions.",
+        ),
+    };
+
+    let remote_persistence_note = if remote_lid_safe_sessions == 0 {
+        "Remote Host Sessions (for example ssh mini) display a Lid-safe badge and persist independently when the MacBook Pro lid closes."
+            .to_string()
+    } else {
+        let hosts_joined = remote_lid_safe_hosts.join(", ");
+        if remote_lid_safe_sessions == 1 {
+            format!(
+                "1 active remote Session on {hosts_joined} stays alive even when the MacBook Pro lid closes."
+            )
+        } else {
+            format!(
+                "{remote_lid_safe_sessions} active remote Sessions on {hosts_joined} stay alive even when the MacBook Pro lid closes."
+            )
+        }
     };
 
     KeepAliveSummary {
@@ -331,21 +349,21 @@ pub fn build_keep_alive_summary(
         lid_warning,
         remote_lid_safe_sessions,
         remote_lid_safe_hosts,
+        remote_persistence_note,
     }
-}
-
-/// Returns the explicit `"Lid-safe (<host>)"` badge label for remote lid-safe Hosts, or `None` for local Hosts.
-pub fn lid_safe_badge_label(host: &Host) -> Option<String> {
-    if !host.is_lid_safe {
-        return None;
-    }
-    Some(format!("Lid-safe ({})", remote_host_display_name(host)))
 }
 
 fn remote_host_display_name(host: &Host) -> &str {
     match &host.kind {
-        HostKind::RemoteSsh { alias } if !alias.trim().is_empty() => alias.as_str(),
-        _ => host.id.as_str(),
+        HostKind::RemoteSsh { alias } if !alias.trim().is_empty() => alias.trim(),
+        _ => {
+            let trimmed_id = host.id.as_str().trim();
+            if trimmed_id.is_empty() {
+                FALLBACK_REMOTE_HOST_LABEL
+            } else {
+                trimmed_id
+            }
+        }
     }
 }
 

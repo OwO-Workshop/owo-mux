@@ -7,10 +7,13 @@ use crate::cockpit_shell::CockpitShell;
 use crate::panels::status_color;
 use crate::theme;
 
-/// Width in logical pixels of the top-right Keep Alive status popover card.
+/// Width in logical pixels of the top-right Keep Alive popover (wide enough to display honest clamshell copy without cramped line wraps).
 const KEEP_ALIVE_POPOVER_WIDTH_PX: f32 = 344.0;
+/// Vertical gap in logical pixels separating the Keep Alive popover from the Buddies sliver bottom border.
+const KEEP_ALIVE_POPOVER_VERTICAL_GAP_PX: f32 = 6.0;
 /// Vertical offset placing the Keep Alive popover cleanly below the Buddies sliver border.
-const KEEP_ALIVE_POPOVER_TOP_OFFSET_PX: f32 = theme::BUDDIES_SLIVER_HEIGHT_PX + 6.0;
+const KEEP_ALIVE_POPOVER_TOP_OFFSET_PX: f32 =
+    theme::BUDDIES_SLIVER_HEIGHT_PX + KEEP_ALIVE_POPOVER_VERTICAL_GAP_PX;
 /// Horizontal inset aligning the Keep Alive popover with the top-right chrome padding.
 const KEEP_ALIVE_POPOVER_RIGHT_OFFSET_PX: f32 = 12.0;
 
@@ -98,19 +101,7 @@ pub(crate) fn render_buddies_sliver_panel(
                         .child(session.title.clone()),
                 )
                 .when_some(lid_safe_badge, |el, badge_label| {
-                    el.child(
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(rgb(theme::BG_PANEL))
-                            .border_1()
-                            .border_color(rgb(theme::STATUS_RUNNING))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::STATUS_RUNNING))
-                            .child(badge_label),
-                    )
+                    el.child(render_lid_safe_badge(badge_label))
                 }),
         );
     }
@@ -173,6 +164,7 @@ pub(crate) fn render_buddies_sliver_panel(
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|shell, _, _window, cx| {
+                                        cx.stop_propagation();
                                         shell.toggle_keep_alive(cx);
                                     }),
                                 )
@@ -214,6 +206,7 @@ pub(crate) fn render_buddies_sliver_panel(
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|shell, _, _window, cx| {
+                                        cx.stop_propagation();
                                         shell.toggle_keep_alive_popover(cx);
                                     }),
                                 )
@@ -256,7 +249,7 @@ pub(crate) fn render_buddies_sliver_panel(
 /// honest macOS clamshell behavior, and remote Host Lid-safe persistence status.
 pub(crate) fn render_keep_alive_popover(
     keep_alive: &KeepAliveSummary,
-    keep_alive_error: Option<&str>,
+    keep_alive_probe_error: Option<&str>,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let accent = clamshell_accent_color(keep_alive.clamshell_behavior);
@@ -270,24 +263,15 @@ pub(crate) fn render_keep_alive_popover(
     } else {
         "Inactive (unprivileged IOKit)"
     };
-    let remote_hosts_joined = keep_alive.remote_lid_safe_hosts.join(", ");
-    let remote_description = if keep_alive.remote_lid_safe_sessions > 0 {
-        let noun = if keep_alive.remote_lid_safe_sessions == 1 {
-            "Session"
-        } else {
-            "Sessions"
-        };
-        format!(
-            "{} remote {noun} on {remote_hosts_joined} stay alive even when the MacBook Pro lid closes.",
-            keep_alive.remote_lid_safe_sessions
-        )
+    let remote_badge = if keep_alive.remote_lid_safe_hosts.is_empty() {
+        "Lid-safe (remote)".to_string()
     } else {
-        "Remote Host Sessions (for example ssh mini) display a Lid-safe badge and persist independently when the MacBook Pro lid closes."
-            .to_string()
+        format!("Lid-safe ({})", keep_alive.remote_lid_safe_hosts.join(", "))
     };
 
     div()
         .id("keep-alive-popover")
+        .occlude()
         .absolute()
         .top(px(KEEP_ALIVE_POPOVER_TOP_OFFSET_PX))
         .right(px(KEEP_ALIVE_POPOVER_RIGHT_OFFSET_PX))
@@ -351,6 +335,7 @@ pub(crate) fn render_keep_alive_popover(
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|shell, _, _window, cx| {
+                                cx.stop_propagation();
                                 shell.toggle_keep_alive_popover(cx);
                             }),
                         )
@@ -372,13 +357,13 @@ pub(crate) fn render_keep_alive_popover(
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::TEXT_PRIMARY))
-                        .child(keep_alive.headline.clone()),
+                        .child(keep_alive.headline),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child(keep_alive.lid_warning.clone()),
+                        .child(keep_alive.lid_warning),
                 ),
         )
         .child(
@@ -413,23 +398,7 @@ pub(crate) fn render_keep_alive_popover(
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(theme::BG_PANEL))
-                                .border_1()
-                                .border_color(rgb(theme::STATUS_RUNNING))
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme::STATUS_RUNNING))
-                                .child(if remote_hosts_joined.is_empty() {
-                                    "Lid-safe (remote)".to_string()
-                                } else {
-                                    format!("Lid-safe ({remote_hosts_joined})")
-                                }),
-                        )
+                        .child(render_lid_safe_badge(remote_badge))
                         .child(
                             div()
                                 .text_xs()
@@ -442,84 +411,76 @@ pub(crate) fn render_keep_alive_popover(
                     div()
                         .text_xs()
                         .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child(remote_description),
+                        .child(keep_alive.remote_persistence_note.clone()),
                 ),
         )
-        .when_some(keep_alive_error.map(str::to_string), |el, error_msg| {
-            el.child(
-                div()
-                    .p_2()
-                    .rounded_md()
-                    .bg(rgb(theme::BG_WINDOW))
-                    .border_1()
-                    .border_color(rgb(theme::STATUS_ERROR))
-                    .text_xs()
-                    .text_color(rgb(theme::STATUS_ERROR))
-                    .child(error_msg),
-            )
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
+        .when_some(
+            keep_alive_probe_error.map(str::to_string),
+            |el, error_msg| {
+                el.child(
                     div()
-                        .id("popover-toggle-keep-alive")
-                        .px_2p5()
-                        .py_1()
+                        .p_2()
                         .rounded_md()
-                        .cursor_pointer()
-                        .bg(if keep_alive.enabled {
-                            rgb(theme::BG_SURFACE_ACTIVE)
-                        } else {
-                            rgb(theme::ACCENT_PRIMARY)
-                        })
-                        .hover(|style| {
-                            style.bg(if keep_alive.enabled {
-                                rgb(theme::BG_SURFACE_HOVER)
-                            } else {
-                                rgb(theme::ACCENT_PRIMARY_HOVER)
-                            })
-                        })
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme::TEXT_PRIMARY))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, _window, cx| {
-                                shell.toggle_keep_alive(cx);
-                            }),
-                        )
-                        .child(if keep_alive.enabled {
-                            "Turn Off Keep Alive"
-                        } else {
-                            "Turn On Keep Alive"
-                        }),
-                )
-                .child(
-                    div()
-                        .id("popover-refresh-power-status")
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(rgb(theme::BG_SURFACE))
+                        .bg(rgb(theme::BG_WINDOW))
                         .border_1()
-                        .border_color(rgb(theme::BORDER_SUBTLE))
-                        .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+                        .border_color(rgb(theme::STATUS_ERROR))
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, _window, cx| {
-                                shell.refresh_keep_alive_environment(cx);
-                            }),
-                        )
-                        .child("Refresh"),
-                ),
+                        .text_color(rgb(theme::STATUS_ERROR))
+                        .child(error_msg),
+                )
+            },
         )
+        .child(
+            div().flex().items_center().justify_end().child(
+                div()
+                    .id("popover-toggle-keep-alive")
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if keep_alive.enabled {
+                        rgb(theme::BG_SURFACE_ACTIVE)
+                    } else {
+                        rgb(theme::ACCENT_PRIMARY)
+                    })
+                    .hover(|style| {
+                        style.bg(if keep_alive.enabled {
+                            rgb(theme::BG_SURFACE_HOVER)
+                        } else {
+                            rgb(theme::ACCENT_PRIMARY_HOVER)
+                        })
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, _, _window, cx| {
+                            cx.stop_propagation();
+                            shell.toggle_keep_alive(cx);
+                        }),
+                    )
+                    .child(if keep_alive.enabled {
+                        "Turn Off Keep Alive"
+                    } else {
+                        "Turn On Keep Alive"
+                    }),
+            ),
+        )
+}
+
+fn render_lid_safe_badge(label: String) -> impl IntoElement {
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .bg(rgb(theme::BG_PANEL))
+        .border_1()
+        .border_color(rgb(theme::STATUS_RUNNING))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(theme::STATUS_RUNNING))
+        .child(label)
 }
 
 fn render_status_row(label: &'static str, value: &'static str) -> impl IntoElement {

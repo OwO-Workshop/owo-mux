@@ -264,27 +264,37 @@ fn clamshell_classification_is_honest_for_every_power_and_display_combination()
         ClamshellBehavior::IdleOnlyUnknownPower
     );
 
-    // Verify the summary copy on battery explicitly warns that closing the lid still sleeps local Sessions.
-    let sim = SimPowerAssertion::new(battery_without_display);
-    let mut controller = KeepAliveController::new(sim);
-    controller.refresh_environment()?;
-    controller.enable()?;
-    let summary = controller.summary(&[], &[]);
+    // Battery summary explicitly warns that closing the lid sleeps local Sessions.
+    let battery_sim = SimPowerAssertion::new(battery_without_display);
+    let mut battery_controller = KeepAliveController::new(battery_sim);
+    battery_controller.refresh_environment()?;
+    battery_controller.enable()?;
+    let battery_summary = battery_controller.summary(&[], &[]);
     assert_eq!(
-        summary.clamshell_behavior,
+        battery_summary.clamshell_behavior,
         ClamshellBehavior::IdleOnlyOnBattery
     );
-    assert!(summary.lid_warning.contains("battery"));
-    assert!(summary.lid_warning.contains("sleeps"));
+    assert!(battery_summary.lid_warning.contains("battery"));
+    assert!(battery_summary.lid_warning.contains("sleeps"));
+
+    // UPS summary states UPS power accurately instead of claiming battery.
+    let ups_sim = SimPowerAssertion::new(ups_with_display);
+    let mut ups_controller = KeepAliveController::new(ups_sim);
+    ups_controller.refresh_environment()?;
+    ups_controller.enable()?;
+    let ups_summary = ups_controller.summary(&[], &[]);
+    assert_eq!(ups_summary.button_label, "Keep Alive: On (UPS)");
+    assert!(ups_summary.headline.contains("UPS"));
+    assert!(ups_summary.lid_warning.contains("UPS"));
 
     Ok(())
 }
 
 #[test]
-fn remote_host_lid_safe_badges_and_summary_counts() -> Result<(), CoreError> {
+fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Result<(), CoreError> {
     let mbp = Host::local(HostId::new("mbp"), "MacBook Pro");
-    let mini = Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini");
-    let studio = Host::remote_ssh(HostId::new("studio"), "Mac Studio", "studio");
+    let mini = Host::remote_ssh(HostId::new("mini"), "Mac Mini", " mini ");
+    let blank_remote = Host::remote_ssh(HostId::new("   "), "Unnamed", "   ");
 
     assert_eq!(lid_safe_badge_label(&mbp), None);
     assert_eq!(
@@ -292,12 +302,12 @@ fn remote_host_lid_safe_badges_and_summary_counts() -> Result<(), CoreError> {
         Some("Lid-safe (mini)".to_string())
     );
     assert_eq!(
-        lid_safe_badge_label(&studio),
-        Some("Lid-safe (studio)".to_string())
+        lid_safe_badge_label(&blank_remote),
+        Some("Lid-safe (remote)".to_string())
     );
 
-    let hosts = vec![mbp, mini, studio];
-    let sessions = vec![
+    let hosts = vec![mbp, mini];
+    let one_live_plus_stopped = vec![
         Session {
             id: SessionId::new(1),
             title: "local-zsh".into(),
@@ -320,13 +330,23 @@ fn remote_host_lid_safe_badges_and_summary_counts() -> Result<(), CoreError> {
         },
         Session {
             id: SessionId::new(3),
-            title: "codex-mini-2".into(),
+            title: "stopped-mini".into(),
             host_id: HostId::new("mini"),
             working_directory: None,
-            status: SessionStatus::NeedsAttention,
+            status: SessionStatus::Stopped,
             buddy_id: BuddyId::new(3),
             linked_ticket_id: None,
-            unread_attention: true,
+            unread_attention: false,
+        },
+        Session {
+            id: SessionId::new(4),
+            title: "errored-mini".into(),
+            host_id: HostId::new("mini"),
+            working_directory: None,
+            status: SessionStatus::Error,
+            buddy_id: BuddyId::new(4),
+            linked_ticket_id: None,
+            unread_attention: false,
         },
     ];
 
@@ -338,12 +358,32 @@ fn remote_host_lid_safe_badges_and_summary_counts() -> Result<(), CoreError> {
     controller.refresh_environment()?;
     controller.enable()?;
 
-    let summary = controller.summary(&hosts, &sessions);
-    assert_eq!(summary.remote_lid_safe_sessions, 2);
-    assert_eq!(summary.remote_lid_safe_hosts, vec!["mini".to_string()]);
+    let singular = controller.summary(&hosts, &one_live_plus_stopped);
+    assert_eq!(singular.remote_lid_safe_sessions, 1);
+    assert_eq!(singular.remote_lid_safe_hosts, vec!["mini".to_string()]);
     assert_eq!(
-        summary.clamshell_behavior,
-        ClamshellBehavior::IdleOnlyAcNoExternalDisplay
+        singular.remote_persistence_note,
+        "1 active remote Session on mini stays alive even when the MacBook Pro lid closes."
+    );
+
+    let mut two_live = one_live_plus_stopped;
+    two_live.push(Session {
+        id: SessionId::new(5),
+        title: "codex-mini-2".into(),
+        host_id: HostId::new("mini"),
+        working_directory: None,
+        status: SessionStatus::NeedsAttention,
+        buddy_id: BuddyId::new(5),
+        linked_ticket_id: None,
+        unread_attention: true,
+    });
+
+    let plural = controller.summary(&hosts, &two_live);
+    assert_eq!(plural.remote_lid_safe_sessions, 2);
+    assert_eq!(plural.remote_lid_safe_hosts, vec!["mini".to_string()]);
+    assert_eq!(
+        plural.remote_persistence_note,
+        "2 active remote Sessions on mini stay alive even when the MacBook Pro lid closes."
     );
 
     Ok(())
