@@ -1,0 +1,16 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+*.xcuserstate
+
+# Local scratch / env
+.env
+.env.*
+!.env.example
+.scratch/
