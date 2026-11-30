@@ -1,0 +1,295 @@
+use std::fmt;
+
+/// Unique identifier for a Host (`mbp`, `mini`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HostId(String);
+
+impl HostId {
+    /// Creates a new Host identifier from any string-like value.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Returns the identifier string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for HostId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Transport kind for a Host capable of running coding agent Sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostKind {
+    /// The local MacBook Pro running direct native PTYs.
+    Local,
+    /// A remote SSH Host (such as `mini`) reached via `tmux -CC`.
+    RemoteSsh { alias: String },
+}
+
+/// A machine capable of running coding agent terminals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Host {
+    pub id: HostId,
+    pub label: String,
+    pub kind: HostKind,
+    pub is_lid_safe: bool,
+}
+
+impl Host {
+    /// Builds a local Host whose Sessions obey macOS hardware clamshell sleep.
+    pub fn local(id: HostId, label: impl Into<String>) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            kind: HostKind::Local,
+            is_lid_safe: false,
+        }
+    }
+
+    /// Builds a remote SSH Host whose Sessions persist independently when the local lid closes.
+    pub fn remote_ssh(id: HostId, label: impl Into<String>, ssh_alias: impl Into<String>) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            kind: HostKind::RemoteSsh {
+                alias: ssh_alias.into(),
+            },
+            is_lid_safe: true,
+        }
+    }
+}
+
+/// Unique identifier for a persistent terminal Session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionId(u64);
+
+impl SessionId {
+    /// Wraps a raw numeric identifier.
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Returns the underlying numeric identifier.
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "session-{}", self.0)
+    }
+}
+
+/// Live lifecycle status for a Session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStatus {
+    Running,
+    NeedsAttention,
+    Stopped,
+    Error,
+}
+
+/// A single persistent terminal process running on a Host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub id: SessionId,
+    pub title: String,
+    pub host_id: HostId,
+    pub working_directory: Option<String>,
+    pub status: SessionStatus,
+    pub buddy_id: BuddyId,
+    pub linked_ticket_id: Option<TicketId>,
+    pub unread_attention: bool,
+}
+
+/// Unique identifier for a dockable Panel inside the Code Buddy window.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PanelId(String);
+
+impl PanelId {
+    /// Creates a new Panel identifier.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Returns the identifier string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Canonical layout slot for a modular Panel inside the Code Buddy window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PanelSlot {
+    Sidebar,
+    BuddiesSliver,
+    Terminal,
+    Tickets,
+    Artifact,
+}
+
+/// A modular, dockable UI region inside the Code Buddy window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Panel {
+    pub id: PanelId,
+    pub slot: PanelSlot,
+    pub title: String,
+    pub visible: bool,
+}
+
+/// Unique identifier for an animated pixel-art animal Buddy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BuddyId(u64);
+
+impl BuddyId {
+    /// Wraps a raw numeric identifier.
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Returns the underlying numeric identifier.
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// Supported pixel-art animal species for a Buddy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuddySpecies {
+    RedPanda,
+    Cat,
+    Frog,
+    Fox,
+    Capybara,
+    Owl,
+}
+
+impl BuddySpecies {
+    /// Fixed rotation order used when assigning a Buddy to each newly created Session.
+    pub const ALL: [Self; 6] = [
+        Self::RedPanda,
+        Self::Cat,
+        Self::Frog,
+        Self::Fox,
+        Self::Capybara,
+        Self::Owl,
+    ];
+
+    /// Picks a deterministic species for a zero-based sequence index.
+    pub const fn from_sequence(sequence_index: usize) -> Self {
+        Self::ALL[sequence_index % Self::ALL.len()]
+    }
+
+    /// Short plain label shown in the placeholder sliver until Metal sprite sheets land.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RedPanda => "Red Panda",
+            Self::Cat => "Cat",
+            Self::Frog => "Frog",
+            Self::Fox => "Fox",
+            Self::Capybara => "Capybara",
+            Self::Owl => "Owl",
+        }
+    }
+}
+
+/// The animated pixel-art animal representing a single Session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Buddy {
+    pub id: BuddyId,
+    pub session_id: SessionId,
+    pub species: BuddySpecies,
+    pub note: Option<String>,
+}
+
+/// Unique identifier for a tracked Ticket (for example `owner/repo#11`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TicketId(String);
+
+impl TicketId {
+    /// Creates a new Ticket identifier.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Returns the identifier string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Grouping state for a Ticket inside the right-hand Tickets Panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketState {
+    Frontier,
+    Active,
+    Blocked,
+    Closed,
+}
+
+/// A tracked unit of work shown in the Tickets Panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ticket {
+    pub id: TicketId,
+    pub number: u64,
+    pub repository: String,
+    pub title: String,
+    pub state: TicketState,
+    pub linked_session_id: Option<SessionId>,
+}
+
+/// Unique identifier for a reviewable Artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ArtifactId(String);
+
+impl ArtifactId {
+    /// Creates a new Artifact identifier.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Returns the identifier string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Backing resource of an Artifact rendered inside an Artifact Panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtifactTarget {
+    Url(String),
+    LocalHtmlFile(String),
+    LocalHtmlDirectory(String),
+}
+
+/// A reviewable output produced by a coding agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Artifact {
+    pub id: ArtifactId,
+    pub title: String,
+    pub target: ArtifactTarget,
+}
+
+/// Current state of the workspace Keep Alive toggle and local power environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepAliveState {
+    pub enabled: bool,
+    pub on_ac_power: bool,
+    pub external_display_connected: bool,
+}
+
+impl Default for KeepAliveState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            on_ac_power: true,
+            external_display_connected: false,
+        }
+    }
+}

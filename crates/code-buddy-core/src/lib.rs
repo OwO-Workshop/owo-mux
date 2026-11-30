@@ -1,0 +1,27 @@
+//! Pure-Rust domain model, state machine, and port traits for Code Buddy.
+
+mod controller;
+mod domain;
+mod error;
+mod input;
+mod runtime;
+mod session_backend;
+mod terminal;
+
+pub use controller::CockpitController;
+pub use domain::{
+    Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies, Host, HostId, HostKind,
+    KeepAliveState, Panel, PanelId, PanelSlot, Session, SessionId, SessionStatus, Ticket, TicketId,
+    TicketState,
+};
+pub use error::CoreError;
+pub use input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
+pub use runtime::CockpitRuntime;
+pub use session_backend::{
+    SessionBackend, SessionOutputEvent, SessionSpawnConfig, SimSessionBackend,
+};
+pub use terminal::{
+    DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, SimTerminalBackend,
+    TerminalBackend, TerminalCell, TerminalCellStyle, TerminalCursor, TerminalEvent,
+    TerminalPalette, TerminalRgb, TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot,
+};

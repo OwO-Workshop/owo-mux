@@ -1,0 +1,181 @@
+use code_buddy_core::{
+    Artifact, ArtifactId, ArtifactTarget, BuddySpecies, CockpitController, CoreError, Host, HostId,
+    HostKind, KeepAliveState, PanelSlot, SessionStatus, Ticket, TicketId, TicketState,
+};
+
+fn local_host() -> Host {
+    Host::local(HostId::new("mbp"), "MacBook Pro")
+}
+
+#[test]
+fn new_controller_registers_local_host_and_four_core_panels() {
+    let controller = CockpitController::new(local_host());
+
+    assert_eq!(controller.hosts().len(), 1);
+    assert_eq!(controller.hosts()[0].id, HostId::new("mbp"));
+    assert_eq!(controller.hosts()[0].kind, HostKind::Local);
+    assert!(!controller.hosts()[0].is_lid_safe);
+    assert!(controller.sessions().is_empty());
+    assert_eq!(controller.active_session_id(), None);
+    assert!(controller.is_panel_visible(PanelSlot::Sidebar));
+    assert!(controller.is_panel_visible(PanelSlot::BuddiesSliver));
+    assert!(controller.is_panel_visible(PanelSlot::Terminal));
+    assert!(controller.is_panel_visible(PanelSlot::Tickets));
+    assert!(!controller.is_panel_visible(PanelSlot::Artifact));
+    assert_eq!(
+        controller.keep_alive(),
+        &KeepAliveState {
+            enabled: false,
+            on_ac_power: true,
+            external_display_connected: false,
+        }
+    );
+}
+
+#[test]
+fn create_session_assigns_buddy_focuses_it_and_rejects_unknown_host() -> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+
+    let err = controller.create_session(&HostId::new("mini"), "shell".into(), None);
+    assert_eq!(err, Err(CoreError::UnknownHost(HostId::new("mini"))));
+    assert!(controller.sessions().is_empty());
+
+    let empty_title_err = controller.create_session(&HostId::new("mbp"), "   ".into(), None);
+    assert_eq!(empty_title_err, Err(CoreError::EmptySessionTitle));
+    assert!(controller.sessions().is_empty());
+
+    let first_id =
+        controller.create_session(&HostId::new("mbp"), "zsh".into(), Some("/Users/dev".into()))?;
+    assert_eq!(controller.active_session_id(), Some(first_id));
+    assert_eq!(controller.sessions().len(), 1);
+    assert_eq!(controller.sessions()[0].status, SessionStatus::Running);
+    assert_eq!(
+        controller.sessions()[0].working_directory.as_deref(),
+        Some("/Users/dev")
+    );
+    assert_eq!(controller.buddies().len(), 1);
+    assert_eq!(controller.buddies()[0].session_id, first_id);
+    assert_eq!(controller.buddies()[0].species, BuddySpecies::RedPanda);
+
+    let second_id = controller.create_session(&HostId::new("mbp"), "claude".into(), None)?;
+    assert_eq!(controller.active_session_id(), Some(second_id));
+    assert_eq!(controller.buddies().len(), 2);
+    assert_eq!(controller.buddies()[1].species, BuddySpecies::Cat);
+    Ok(())
+}
+
+#[test]
+fn session_keyboard_navigation_supports_one_based_jump_and_wrap_around() -> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    assert_eq!(controller.focus_next_session(), None);
+    assert_eq!(controller.focus_previous_session(), None);
+
+    let s1 = controller.create_session(&HostId::new("mbp"), "one".into(), None)?;
+    let s2 = controller.create_session(&HostId::new("mbp"), "two".into(), None)?;
+    let s3 = controller.create_session(&HostId::new("mbp"), "three".into(), None)?;
+    assert_eq!(controller.active_session_id(), Some(s3));
+
+    // Boundary check on both sides for Cmd+1..9
+    assert_eq!(
+        controller.focus_session_by_number(0),
+        Err(CoreError::SessionIndexOutOfRange { index: 0, count: 3 })
+    );
+    assert_eq!(
+        controller.focus_session_by_number(4),
+        Err(CoreError::SessionIndexOutOfRange { index: 4, count: 3 })
+    );
+    assert_eq!(controller.active_session_id(), Some(s3));
+
+    assert_eq!(controller.focus_session_by_number(1)?, s1);
+    assert_eq!(controller.active_session_id(), Some(s1));
+
+    // Cmd+Option+Up wraps from first to last
+    assert_eq!(controller.focus_previous_session(), Some(s3));
+    assert_eq!(controller.active_session_id(), Some(s3));
+
+    // Cmd+Option+Down wraps from last to first
+    assert_eq!(controller.focus_next_session(), Some(s1));
+    assert_eq!(controller.focus_next_session(), Some(s2));
+    assert_eq!(controller.active_session_id(), Some(s2));
+    Ok(())
+}
+
+#[test]
+fn close_session_updates_active_focus_and_removes_buddy() -> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    let s1 = controller.create_session(&HostId::new("mbp"), "one".into(), None)?;
+    let s2 = controller.create_session(&HostId::new("mbp"), "two".into(), None)?;
+    let s3 = controller.create_session(&HostId::new("mbp"), "three".into(), None)?;
+    controller.focus_session(s2)?;
+
+    controller.close_session(s2)?;
+    assert_eq!(controller.sessions().len(), 2);
+    assert_eq!(controller.buddies().len(), 2);
+    assert_eq!(controller.active_session_id(), Some(s3));
+
+    controller.close_session(s3)?;
+    assert_eq!(controller.active_session_id(), Some(s1));
+
+    controller.close_session(s1)?;
+    assert_eq!(controller.active_session_id(), None);
+    assert!(controller.buddies().is_empty());
+
+    assert_eq!(
+        controller.close_session(s1),
+        Err(CoreError::UnknownSession(s1))
+    );
+    Ok(())
+}
+
+#[test]
+fn attention_status_tracks_unread_and_cycles_on_jump() -> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    let s1 = controller.create_session(&HostId::new("mbp"), "one".into(), None)?;
+    let s2 = controller.create_session(&HostId::new("mbp"), "two".into(), None)?;
+    let s3 = controller.create_session(&HostId::new("mbp"), "three".into(), None)?;
+    controller.focus_session(s1)?;
+
+    controller.set_session_status(s2, SessionStatus::NeedsAttention)?;
+    controller.set_session_status(s3, SessionStatus::NeedsAttention)?;
+    assert_eq!(controller.unread_attention_count(), 2);
+
+    assert_eq!(controller.focus_next_attention_session(), Some(s2));
+    assert_eq!(controller.active_session_id(), Some(s2));
+    assert_eq!(controller.unread_attention_count(), 1);
+
+    assert_eq!(controller.focus_next_attention_session(), Some(s3));
+    assert_eq!(controller.active_session_id(), Some(s3));
+    assert_eq!(controller.unread_attention_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn right_tickets_panel_toggles_visibility_and_glossary_types_construct_cleanly()
+-> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    assert!(controller.is_panel_visible(PanelSlot::Tickets));
+
+    let now_visible = controller.toggle_panel(PanelSlot::Tickets)?;
+    assert!(!now_visible);
+    assert!(!controller.is_panel_visible(PanelSlot::Tickets));
+
+    let now_visible_again = controller.toggle_panel(PanelSlot::Tickets)?;
+    assert!(now_visible_again);
+
+    let ticket = Ticket {
+        id: TicketId::new("constdecimalserrno/code-buddy#11"),
+        number: 11,
+        repository: "constdecimalserrno/code-buddy".into(),
+        title: "Build: Runnable GPUI 4-panel shell".into(),
+        state: TicketState::Active,
+        linked_session_id: None,
+    };
+    let artifact = Artifact {
+        id: ArtifactId::new("preview-1"),
+        title: "Architecture diagram".into(),
+        target: ArtifactTarget::LocalHtmlFile("/tmp/diagram.html".into()),
+    };
+    assert_eq!(ticket.number, 11);
+    assert_eq!(artifact.title, "Architecture diagram");
+    Ok(())
+}

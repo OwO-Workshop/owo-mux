@@ -1,0 +1,281 @@
+use code_buddy_core::{
+    CoreError, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, TerminalBackend,
+    TerminalCell, TerminalCellStyle, TerminalCursor, TerminalEvent, TerminalPalette, TerminalRgb,
+    TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot,
+};
+use ghostty_vt::render::{CellIterator, RenderState, RowIterator};
+use ghostty_vt::screen::CellWide;
+use ghostty_vt::style::{RgbColor, Underline};
+use ghostty_vt::terminal::{Event as GhosttyEvent, Mode, Options, ScrollViewport, Terminal};
+
+/// Default scrollback memory cap per Session terminal (~10 MB, matching Ghostty defaults).
+const DEFAULT_MAX_SCROLLBACK_BYTES: usize = 10 * 1024 * 1024;
+
+/// `TerminalBackend` adapter backed by `libghostty-vt 1.0` (`ghostty-vt`).
+pub struct GhosttyTerminalBackend {
+    terminal: Terminal,
+    render_state: RenderState,
+    row_iter: RowIterator,
+    cell_iter: CellIterator,
+    size: TerminalSize,
+    queued_events: Vec<TerminalEvent>,
+}
+
+impl GhosttyTerminalBackend {
+    /// Creates a new `libghostty-vt` terminal instance sized to `size`.
+    pub fn new(size: TerminalSize) -> Result<Self, CoreError> {
+        let mut terminal = Terminal::new(Options {
+            cols: size.cols,
+            rows: size.rows,
+            max_scrollback: DEFAULT_MAX_SCROLLBACK_BYTES,
+        })
+        .map_err(|err| CoreError::backend("ghostty terminal init", err.to_string()))?;
+
+        terminal
+            .set_default_fg_color(Some(to_ghostty_rgb(DEFAULT_TERMINAL_FG)))
+            .map_err(|err| CoreError::backend("ghostty default fg", err.to_string()))?;
+        terminal
+            .set_default_bg_color(Some(to_ghostty_rgb(DEFAULT_TERMINAL_BG)))
+            .map_err(|err| CoreError::backend("ghostty default bg", err.to_string()))?;
+        terminal
+            .set_default_cursor_color(Some(to_ghostty_rgb(DEFAULT_TERMINAL_CURSOR)))
+            .map_err(|err| CoreError::backend("ghostty default cursor", err.to_string()))?;
+        terminal
+            .resize(
+                size.cols,
+                size.rows,
+                size.cell_width_px,
+                size.cell_height_px,
+            )
+            .map_err(|err| CoreError::backend("ghostty initial resize", err.to_string()))?;
+
+        let render_state = RenderState::new()
+            .map_err(|err| CoreError::backend("ghostty render state init", err.to_string()))?;
+        let row_iter = RowIterator::new()
+            .map_err(|err| CoreError::backend("ghostty row iterator init", err.to_string()))?;
+        let cell_iter = CellIterator::new()
+            .map_err(|err| CoreError::backend("ghostty cell iterator init", err.to_string()))?;
+
+        Ok(Self {
+            terminal,
+            render_state,
+            row_iter,
+            cell_iter,
+            size,
+            queued_events: Vec::new(),
+        })
+    }
+
+    fn collect_terminal_events(&mut self) {
+        for event in self.terminal.events() {
+            match event {
+                GhosttyEvent::TitleChanged(title) => {
+                    self.queued_events.push(TerminalEvent::TitleChanged(title));
+                }
+                GhosttyEvent::Bell => {
+                    self.queued_events.push(TerminalEvent::Bell);
+                }
+                GhosttyEvent::PtyWrite(bytes) => {
+                    self.queued_events.push(TerminalEvent::PtyWrite(bytes));
+                }
+                GhosttyEvent::PwdChanged(pwd) => {
+                    self.queued_events
+                        .push(TerminalEvent::WorkingDirectoryChanged(pwd));
+                }
+                GhosttyEvent::ClipboardWrite(_)
+                | GhosttyEvent::DesktopNotification { .. }
+                | GhosttyEvent::ProgressReport { .. }
+                | GhosttyEvent::RenderHold(_) => {}
+            }
+        }
+    }
+}
+
+impl TerminalBackend for GhosttyTerminalBackend {
+    fn feed_bytes(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
+        self.terminal.vt_write(bytes);
+        self.collect_terminal_events();
+        Ok(())
+    }
+
+    fn resize(&mut self, size: TerminalSize) -> Result<(), CoreError> {
+        self.terminal
+            .resize(
+                size.cols,
+                size.rows,
+                size.cell_width_px,
+                size.cell_height_px,
+            )
+            .map_err(|err| CoreError::backend("ghostty resize", err.to_string()))?;
+        self.size = size;
+        Ok(())
+    }
+
+    fn size(&self) -> TerminalSize {
+        self.size
+    }
+
+    fn snapshot(&mut self) -> Result<TerminalSnapshot, CoreError> {
+        let snapshot = self
+            .render_state
+            .update(&self.terminal)
+            .map_err(|err| CoreError::backend("ghostty render update", err.to_string()))?;
+
+        let cols = snapshot
+            .cols()
+            .map_err(|err| CoreError::backend("ghostty snapshot cols", err.to_string()))?;
+        let rows = snapshot
+            .rows()
+            .map_err(|err| CoreError::backend("ghostty snapshot rows", err.to_string()))?;
+        let colors = snapshot
+            .colors()
+            .map_err(|err| CoreError::backend("ghostty snapshot colors", err.to_string()))?;
+        let ghostty_cursor = snapshot
+            .cursor()
+            .map_err(|err| CoreError::backend("ghostty snapshot cursor", err.to_string()))?;
+
+        let cursor = match ghostty_cursor.viewport {
+            Some(viewport) => TerminalCursor {
+                col: viewport.x,
+                row: viewport.y,
+                visible: ghostty_cursor.visible,
+            },
+            None => TerminalCursor {
+                col: 0,
+                row: 0,
+                visible: false,
+            },
+        };
+
+        let palette = TerminalPalette {
+            default_fg: from_ghostty_rgb(colors.foreground),
+            default_bg: from_ghostty_rgb(colors.background),
+            cursor: colors.cursor.map(from_ghostty_rgb),
+        };
+
+        let mut rows_data = Vec::with_capacity(usize::from(rows));
+        let mut row_iteration = self
+            .row_iter
+            .update(&snapshot)
+            .map_err(|err| CoreError::backend("ghostty row iter", err.to_string()))?;
+
+        let mut grapheme_buf = String::new();
+        while let Some(row) = row_iteration.next() {
+            let mut cells = Vec::with_capacity(usize::from(cols));
+            let mut cell_iteration = self
+                .cell_iter
+                .update(row)
+                .map_err(|err| CoreError::backend("ghostty cell iter", err.to_string()))?;
+
+            while let Some(cell) = cell_iteration.next() {
+                let raw_cell = cell
+                    .raw_cell()
+                    .map_err(|err| CoreError::backend("ghostty raw cell", err.to_string()))?;
+                let wide = raw_cell
+                    .wide()
+                    .map_err(|err| CoreError::backend("ghostty cell wide", err.to_string()))?;
+                let wide_continuation = matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead);
+
+                grapheme_buf.clear();
+                let text = if wide_continuation {
+                    String::new()
+                } else {
+                    cell.graphemes_utf8(&mut grapheme_buf).map_err(|err| {
+                        CoreError::backend("ghostty cell graphemes", err.to_string())
+                    })?;
+                    if grapheme_buf.is_empty() {
+                        " ".to_string()
+                    } else {
+                        grapheme_buf.clone()
+                    }
+                };
+
+                let fg = cell
+                    .fg_color()
+                    .map_err(|err| CoreError::backend("ghostty cell fg", err.to_string()))?
+                    .map(from_ghostty_rgb);
+                let bg = cell
+                    .bg_color()
+                    .map_err(|err| CoreError::backend("ghostty cell bg", err.to_string()))?
+                    .map(from_ghostty_rgb);
+
+                let style = if cell.has_styling().unwrap_or(false) {
+                    let raw_style = cell
+                        .style()
+                        .map_err(|err| CoreError::backend("ghostty cell style", err.to_string()))?;
+                    TerminalCellStyle {
+                        fg,
+                        bg,
+                        bold: raw_style.bold,
+                        italic: raw_style.italic,
+                        underline: raw_style.underline != Underline::None,
+                        inverse: raw_style.inverse,
+                    }
+                } else {
+                    TerminalCellStyle {
+                        fg,
+                        bg,
+                        ..TerminalCellStyle::default()
+                    }
+                };
+
+                cells.push(TerminalCell {
+                    text,
+                    style,
+                    wide_continuation,
+                });
+            }
+
+            rows_data.push(TerminalRow { cells });
+        }
+
+        let _ = snapshot.clean();
+
+        Ok(TerminalSnapshot {
+            cols,
+            rows,
+            rows_data,
+            cursor,
+            palette,
+        })
+    }
+
+    fn scroll_viewport(&mut self, scroll: TerminalScroll) -> Result<(), CoreError> {
+        let viewport_scroll = match scroll {
+            TerminalScroll::Delta(delta) => ScrollViewport::Delta(delta),
+            TerminalScroll::Top => ScrollViewport::Top,
+            TerminalScroll::Bottom => ScrollViewport::Bottom,
+        };
+        self.terminal.scroll_viewport(viewport_scroll);
+        Ok(())
+    }
+
+    fn drain_events(&mut self) -> Vec<TerminalEvent> {
+        self.collect_terminal_events();
+        std::mem::take(&mut self.queued_events)
+    }
+
+    fn bracketed_paste_enabled(&self) -> bool {
+        self.terminal.mode(Mode::BRACKETED_PASTE).unwrap_or(false)
+    }
+
+    fn application_cursor_keys_enabled(&self) -> bool {
+        self.terminal.mode(Mode::DECCKM).unwrap_or(false)
+    }
+}
+
+const fn to_ghostty_rgb(color: TerminalRgb) -> RgbColor {
+    RgbColor {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+    }
+}
+
+const fn from_ghostty_rgb(color: RgbColor) -> TerminalRgb {
+    TerminalRgb {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+    }
+}
