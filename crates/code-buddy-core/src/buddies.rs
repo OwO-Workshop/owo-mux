@@ -116,9 +116,13 @@ impl std::error::Error for BuddyError {}
 /// remain invariant after construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomSpriteGrid {
+    /// Validated horizontal pixel count (`1..=MAX_CUSTOM_SPRITE_DIM`).
     width: u32,
+    /// Validated vertical pixel count (`1..=MAX_CUSTOM_SPRITE_DIM`).
     height: u32,
+    /// Tightly packed RGBA8 pixel bytes (`width * height * 4` bytes).
     rgba: Vec<u8>,
+    /// Precomputed 64-bit FNV-1a hash of `(width, height, rgba)` for renderer texture cache keys.
     content_hash: u64,
 }
 
@@ -190,25 +194,39 @@ pub enum BuddySpriteOverride {
     CustomGrid(CustomSpriteGrid),
 }
 
+/// Per-Session sprite and note overrides set via MCP or restored from `sessions.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct BuddyCustomization {
+    /// Optional built-in species or custom pixel grid replacing the Session's default Buddy species.
     sprite_override: Option<BuddySpriteOverride>,
+    /// Optional short status note overriding any Ticket-derived Buddy note.
     note_override: Option<String>,
 }
 
-/// Deterministic render-ready projection for a single Buddy in the top-middle sliver.
+/// Deterministic render-ready projection for a single Buddy in the Sidebar row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuddyViewState {
+    /// Owning Session identifier for this projected Buddy.
     pub session_id: SessionId,
+    /// Effective built-in Fitness Frenzy species used when `custom_sprite` is `None`.
     pub species: BuddySpecies,
+    /// Validated custom RGBA pixel grid when an agent overrode the Buddy sprite via MCP.
     pub custom_sprite: Option<CustomSpriteGrid>,
+    /// Live lifecycle status of the owning Session.
     pub status: SessionStatus,
+    /// Animation pose derived from `status`.
     pub pose: BuddyPose,
+    /// Deterministic zero-based animation frame index for the current `now_ms`.
     pub frame_index: usize,
+    /// True when the owning Session is currently focused in the cockpit.
     pub is_active: bool,
+    /// True when the owning Session has unacknowledged `NeedsAttention` status.
     pub unread_attention: bool,
+    /// Compact Ticket, project basename, or Session title label shown beside the Buddy.
     pub pill_label: String,
+    /// Compact optional status note rendered beneath or alongside the Buddy.
     pub note: Option<String>,
+    /// Remote lid-safe badge label (for example `mini`), or `None` for local Sessions.
     pub lid_safe_badge: Option<String>,
 }
 
@@ -218,6 +236,7 @@ pub struct BuddyViewState {
 /// and holds optional per-Session sprite/note overrides for MCP customization.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuddyStateController {
+    /// Active sprite and note overrides keyed by `SessionId` and pruned when Sessions close.
     customizations: BTreeMap<SessionId, BuddyCustomization>,
 }
 
@@ -373,6 +392,7 @@ impl BuddyStateController {
         hash
     }
 
+    /// Projects a single `Session` and any active overrides into its deterministic `BuddyViewState` at `now_ms`.
     fn project_single_buddy(
         &self,
         controller: &CockpitController,
@@ -527,6 +547,7 @@ pub fn compact_pill_label(session: &Session) -> String {
     truncate_with_ellipsis(session.title.trim(), MAX_PILL_LABEL_CHARS)
 }
 
+/// Extracts the `#number` suffix from a canonical Ticket identifier (`owner/repo#13` -> `#13`), falling back to the trimmed raw string.
 fn compact_ticket_tag(raw_ticket_id: &str) -> String {
     let trimmed = raw_ticket_id.trim();
     if let Some(hash_index) = trimmed.rfind('#') {
@@ -538,6 +559,7 @@ fn compact_ticket_tag(raw_ticket_id: &str) -> String {
     trimmed.to_string()
 }
 
+/// Returns the final non-empty path component of `path` across Unix (`/`) and Windows (`\`) separators.
 fn extract_project_basename(path: &str) -> Option<&str> {
     path.trim()
         .trim_end_matches(['/', '\\'])
@@ -546,6 +568,7 @@ fn extract_project_basename(path: &str) -> Option<&str> {
         .filter(|segment| !segment.is_empty())
 }
 
+/// Trims `raw_note`, strips a redundant leading `#ticket` prefix if present, and truncates to `MAX_BUDDY_NOTE_DISPLAY_CHARS`.
 fn compact_display_note(raw_note: &str, redundant_ticket_prefix: Option<&str>) -> Option<String> {
     let mut trimmed = raw_note.trim();
     if let Some(prefix) = redundant_ticket_prefix
@@ -563,6 +586,7 @@ fn compact_display_note(raw_note: &str, redundant_ticket_prefix: Option<&str>) -
     ))
 }
 
+/// Truncates `label` to at most `max_chars` Unicode scalar values, appending `…` when characters were dropped.
 fn truncate_with_ellipsis(label: &str, max_chars: usize) -> String {
     let char_count = label.chars().count();
     if char_count <= max_chars {
@@ -575,15 +599,18 @@ fn truncate_with_ellipsis(label: &str, max_chars: usize) -> String {
     truncated
 }
 
+/// Folds a 64-bit little-endian integer into a running FNV-1a frame signature hash.
 fn fnv1a_u64(hash: u64, value: u64) -> u64 {
     fnv1a_bytes(hash, &value.to_le_bytes())
 }
 
+/// Folds a length-prefixed UTF-8 string into a running FNV-1a frame signature hash.
 fn fnv1a_str(hash: u64, text: &str) -> u64 {
     let hash = fnv1a_u64(hash, text.len() as u64);
     fnv1a_bytes(hash, text.as_bytes())
 }
 
+/// Folds an optional string with a presence tag byte (`0` or `1`) into a running FNV-1a hash.
 fn fnv1a_opt_str(hash: u64, text: Option<&str>) -> u64 {
     match text {
         None => fnv1a_bytes(hash, &[0]),
@@ -594,6 +621,7 @@ fn fnv1a_opt_str(hash: u64, text: Option<&str>) -> u64 {
     }
 }
 
+/// Folds raw bytes into a 64-bit FNV-1a hash state using wrapping multiplication.
 fn fnv1a_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     for &byte in bytes {
         hash ^= u64::from(byte);

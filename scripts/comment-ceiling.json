@@ -1,5 +1,5 @@
 {
-  "ceiling": 133,
+  "ceiling": 137,
   "files": [
     "crates/code-buddy-app/src/cockpit_shell.rs",
     "crates/code-buddy-app/src/control_socket.rs",
@@ -13,6 +13,7 @@
     "crates/code-buddy-app/src/panels/sidebar.rs",
     "crates/code-buddy-app/src/panels/tickets.rs",
     "crates/code-buddy-app/src/remote_tmux.rs",
+    "crates/code-buddy-app/src/sidebar_rename.rs",
     "crates/code-buddy-app/src/terminal_canvas.rs",
     "crates/code-buddy-app/src/theme.rs",
     "crates/code-buddy-app/src/worktree_dispatch.rs",
@@ -20,6 +21,8 @@
     "crates/code-buddy-app/tests/control_socket.rs",
     "crates/code-buddy-app/tests/gh_tickets.rs",
     "crates/code-buddy-app/tests/remote_tmux.rs",
+    "crates/code-buddy-app/tests/sidebar_rename.rs",
+    "crates/code-buddy-core/src/buddies.rs",
     "crates/code-buddy-core/src/control.rs",
     "crates/code-buddy-core/src/controller.rs",
     "crates/code-buddy-core/src/domain.rs",
@@ -29,6 +32,7 @@
     "crates/code-buddy-core/src/runtime.rs",
     "crates/code-buddy-core/src/selection.rs",
     "crates/code-buddy-core/src/session_backend.rs",
+    "crates/code-buddy-core/src/session_persistence.rs",
     "crates/code-buddy-core/src/state_detector.rs",
     "crates/code-buddy-core/src/terminal.rs",
     "crates/code-buddy-core/src/tickets.rs",
@@ -38,6 +42,7 @@
     "crates/code-buddy-core/tests/control.rs",
     "crates/code-buddy-core/tests/host_config.rs",
     "crates/code-buddy-core/tests/port_seams.rs",
+    "crates/code-buddy-core/tests/session_persistence.rs",
     "crates/code-buddy-core/tests/terminal_selection.rs",
     "crates/code-buddy-core/tests/tickets.rs",
     "crates/code-buddy-core/tests/tmux_control.rs"
