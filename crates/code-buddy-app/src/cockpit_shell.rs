@@ -2463,6 +2463,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         if apply_session_switch_direction(&mut self.runtime, direction).is_some() {
+            self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
             self.sync_active_session_repo(cx);
@@ -3195,11 +3196,6 @@ mod tests {
 
     type SimRuntime = CockpitRuntime<SimSessionBackend, SimTerminalBackend>;
 
-    /// Builds an in-memory simulated terminal backend for shortcut regression tests.
-    fn build_sim_terminal(size: TerminalSize) -> Result<SimTerminalBackend, CoreError> {
-        Ok(SimTerminalBackend::new(size))
-    }
-
     /// Builds an in-memory `CockpitRuntime` backed by simulated Session and Terminal ports.
     fn build_sim_runtime() -> Result<SimRuntime, CoreError> {
         let initial_size = TerminalSize::new(80, 24, 8, 16)?;
@@ -3207,12 +3203,12 @@ mod tests {
             Host::local(HostId::new("mbp"), "MacBook Pro"),
             SimSessionBackend::new(),
             initial_size,
-            build_sim_terminal,
+            |size| Ok(SimTerminalBackend::new(size)),
         ))
     }
 
     /// Constructs `KeyModifiers` with explicit flags for table-driven shortcut tests.
-    const fn mods(platform: bool, control: bool, alt: bool, shift: bool) -> KeyModifiers {
+    const fn key_modifiers(platform: bool, control: bool, alt: bool, shift: bool) -> KeyModifiers {
         KeyModifiers {
             control,
             alt,
@@ -3224,7 +3220,7 @@ mod tests {
     /// Verifies `Cmd+Up` and `Cmd+Down` resolve to `Previous` and `Next` Session switching.
     #[test]
     fn cmd_up_and_down_resolve_to_previous_and_next() {
-        let cmd_only = mods(true, false, false, false);
+        let cmd_only = key_modifiers(true, false, false, false);
         assert_eq!(
             resolve_session_switch_shortcut("up", cmd_only),
             Some(SessionSwitchDirection::Previous)
@@ -3238,7 +3234,7 @@ mod tests {
     /// Verifies legacy `Cmd+Option+Up` and `Cmd+Option+Down` shortcuts continue to resolve.
     #[test]
     fn cmd_option_up_and_down_resolve_to_previous_and_next() {
-        let cmd_option = mods(true, false, true, false);
+        let cmd_option = key_modifiers(true, false, true, false);
         assert_eq!(
             resolve_session_switch_shortcut("up", cmd_option),
             Some(SessionSwitchDirection::Previous)
@@ -3253,23 +3249,25 @@ mod tests {
     #[test]
     fn non_session_switch_shortcuts_resolve_to_none() {
         let rejected_cases = [
-            ("up", mods(false, false, false, false)),
-            ("down", mods(false, false, false, false)),
-            ("up", mods(false, false, true, false)),
-            ("down", mods(false, false, true, false)),
-            ("up", mods(false, true, false, false)),
-            ("down", mods(false, true, false, false)),
-            ("up", mods(true, true, false, false)),
-            ("down", mods(true, true, false, false)),
-            ("up", mods(true, false, false, true)),
-            ("down", mods(true, false, false, true)),
-            ("up", mods(true, true, true, false)),
-            ("down", mods(true, false, true, true)),
-            ("left", mods(true, false, false, false)),
-            ("right", mods(true, false, false, false)),
-            ("n", mods(true, false, false, false)),
-            ("left", mods(true, false, true, false)),
-            ("n", mods(true, false, true, false)),
+            ("up", key_modifiers(false, false, false, false)),
+            ("down", key_modifiers(false, false, false, false)),
+            ("up", key_modifiers(false, false, true, false)),
+            ("down", key_modifiers(false, false, true, false)),
+            ("up", key_modifiers(false, true, false, false)),
+            ("down", key_modifiers(false, true, false, false)),
+            ("up", key_modifiers(false, false, false, true)),
+            ("down", key_modifiers(false, false, false, true)),
+            ("up", key_modifiers(true, true, false, false)),
+            ("down", key_modifiers(true, true, false, false)),
+            ("up", key_modifiers(true, false, false, true)),
+            ("down", key_modifiers(true, false, false, true)),
+            ("up", key_modifiers(true, true, true, false)),
+            ("down", key_modifiers(true, false, true, true)),
+            ("left", key_modifiers(true, false, false, false)),
+            ("right", key_modifiers(true, false, false, false)),
+            ("n", key_modifiers(true, false, false, false)),
+            ("left", key_modifiers(true, false, true, false)),
+            ("n", key_modifiers(true, false, true, false)),
         ];
 
         for (key, modifiers) in rejected_cases {
@@ -3282,7 +3280,7 @@ mod tests {
     }
 
     /// Verifies end-to-end `Cmd+Up`/`Cmd+Down` and `Cmd+Option+Up`/`Cmd+Option+Down` Session wraparound,
-    /// empty-runtime safety, and plain arrow forwarding to the active PTY without changing active focus.
+    /// empty and single-session safety, and plain arrow forwarding to the active PTY without changing active focus.
     #[test]
     fn session_switch_shortcuts_wrap_and_plain_arrows_forward_to_active_pty()
     -> Result<(), CoreError> {
@@ -3298,50 +3296,43 @@ mod tests {
         );
 
         let s1 = runtime.spawn_local_session("one".into(), None)?;
+        assert_eq!(
+            apply_session_switch_direction(&mut runtime, SessionSwitchDirection::Previous),
+            Some(s1)
+        );
+        assert_eq!(
+            apply_session_switch_direction(&mut runtime, SessionSwitchDirection::Next),
+            Some(s1)
+        );
+        assert_eq!(runtime.controller().active_session_id(), Some(s1));
+
         let s2 = runtime.spawn_local_session("two".into(), None)?;
         let s3 = runtime.spawn_local_session("three".into(), None)?;
         runtime.focus_session(s1)?;
         assert_eq!(runtime.controller().active_session_id(), Some(s1));
 
-        let cmd_only = mods(true, false, false, false);
-        let cmd_option = mods(true, false, true, false);
-        let plain = mods(false, false, false, false);
+        let cmd_only = key_modifiers(true, false, false, false);
+        let cmd_option = key_modifiers(true, false, true, false);
+        let plain = key_modifiers(false, false, false, false);
 
-        for expected_id in [s3, s2, s1] {
-            let direction = resolve_session_switch_shortcut("up", cmd_only)
-                .ok_or_else(|| CoreError::backend("test", "Cmd+Up did not resolve"))?;
+        for (key, modifiers, expected_id) in [
+            ("up", cmd_only, s3),
+            ("up", cmd_only, s2),
+            ("up", cmd_only, s1),
+            ("down", cmd_only, s2),
+            ("down", cmd_only, s3),
+            ("down", cmd_only, s1),
+            ("up", cmd_option, s3),
+            ("down", cmd_option, s1),
+        ] {
+            let direction = resolve_session_switch_shortcut(key, modifiers)
+                .ok_or_else(|| CoreError::backend("test", "shortcut did not resolve"))?;
             assert_eq!(
                 apply_session_switch_direction(&mut runtime, direction),
                 Some(expected_id)
             );
             assert_eq!(runtime.controller().active_session_id(), Some(expected_id));
         }
-
-        for expected_id in [s2, s3, s1] {
-            let direction = resolve_session_switch_shortcut("down", cmd_only)
-                .ok_or_else(|| CoreError::backend("test", "Cmd+Down did not resolve"))?;
-            assert_eq!(
-                apply_session_switch_direction(&mut runtime, direction),
-                Some(expected_id)
-            );
-            assert_eq!(runtime.controller().active_session_id(), Some(expected_id));
-        }
-
-        let legacy_prev = resolve_session_switch_shortcut("up", cmd_option)
-            .ok_or_else(|| CoreError::backend("test", "Cmd+Option+Up did not resolve"))?;
-        assert_eq!(
-            apply_session_switch_direction(&mut runtime, legacy_prev),
-            Some(s3)
-        );
-        assert_eq!(runtime.controller().active_session_id(), Some(s3));
-
-        let legacy_next = resolve_session_switch_shortcut("down", cmd_option)
-            .ok_or_else(|| CoreError::backend("test", "Cmd+Option+Down did not resolve"))?;
-        assert_eq!(
-            apply_session_switch_direction(&mut runtime, legacy_next),
-            Some(s1)
-        );
-        assert_eq!(runtime.controller().active_session_id(), Some(s1));
 
         assert_eq!(resolve_session_switch_shortcut("up", plain), None);
         assert_eq!(resolve_session_switch_shortcut("down", plain), None);
