@@ -246,6 +246,11 @@ where
         self.controller.toggle_panel(slot)
     }
 
+    /// Explicitly sets visibility of a modular Panel slot.
+    pub fn set_panel_visible(&mut self, slot: PanelSlot, visible: bool) -> Result<bool, CoreError> {
+        self.controller.set_panel_visible(slot, visible)
+    }
+
     /// Synchronizes open Tickets into controller state while preserving Session bindings.
     pub fn sync_tickets(&mut self, tickets: Vec<Ticket>) {
         self.controller.sync_tickets(tickets);
@@ -288,13 +293,34 @@ where
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(false);
         };
-        let bracketed = match self.terminals.get(&active_id) {
+        self.send_paste_to_session(active_id, text)?;
+        Ok(true)
+    }
+
+    /// Encodes pasted text for `session_id` (respecting bracketed paste) and writes it to its PTY.
+    pub fn send_paste_to_session(
+        &mut self,
+        session_id: SessionId,
+        text: &str,
+    ) -> Result<usize, CoreError> {
+        if self.controller.session(session_id).is_none() {
+            return Err(CoreError::UnknownSession(session_id));
+        }
+        let bracketed = match self.terminals.get(&session_id) {
             Some(terminal) => terminal.bracketed_paste_enabled()?,
             None => false,
         };
         let bytes = encode_paste_bytes(text, bracketed);
-        self.write_user_input(active_id, &bytes)?;
-        Ok(true)
+        self.write_user_input(session_id, &bytes)?;
+        Ok(bytes.len())
+    }
+
+    /// Writes raw keystroke bytes to `session_id`, snapping scrollback and updating state detection.
+    pub fn send_raw_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
+        if self.controller.session(session_id).is_none() {
+            return Err(CoreError::UnknownSession(session_id));
+        }
+        self.write_user_input(session_id, bytes)
     }
 
     /// Scrolls the active Session's terminal viewport.

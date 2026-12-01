@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use code_buddy_core::{
     CockpitController, DispatchPlan, DispatchRequest, GroupedTicket, GroupedTickets, HostId,
-    HostKind, RepoSlug, TicketFilter, TicketId, TicketRecord, TicketSource, TicketsConfig,
-    group_tickets, merge_watched_repos, plan_worktree_dispatch,
+    HostKind, RepoSlug, ThemeColors, TicketFilter, TicketId, TicketRecord, TicketSource,
+    TicketsConfig, group_tickets, merge_watched_repos, plan_worktree_dispatch,
 };
 use gpui::{Context, MouseButton, SharedString, Task, div, prelude::*, px, rgb};
 
@@ -213,6 +213,7 @@ impl TicketsPanelState {
 pub(crate) fn render_tickets_panel(
     controller: &CockpitController,
     state: &TicketsPanelState,
+    colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let grouped = &state.cached_grouped;
@@ -235,15 +236,15 @@ pub(crate) fn render_tickets_panel(
         .gap_3();
 
     if let Some(launcher) = &state.dispatch_launcher {
-        content = content.child(render_dispatch_launcher(controller, launcher, cx));
+        content = content.child(render_dispatch_launcher(controller, launcher, colors, cx));
     }
 
     if let Some(config_err) = &state.config_error {
-        content = content.child(render_error_banner(config_err));
+        content = content.child(render_error_banner(config_err, colors));
     }
 
     if let Some(status_err) = &state.status_error {
-        content = content.child(render_error_banner(status_err));
+        content = content.child(render_error_banner(status_err, colors));
     }
 
     if watched_repos.is_empty() && !state.loading {
@@ -251,9 +252,9 @@ pub(crate) fn render_tickets_panel(
             div()
                 .p_3()
                 .rounded_md()
-                .bg(rgb(theme::BG_SURFACE))
+                .bg(rgb(colors.bg_surface))
                 .border_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(colors.border_subtle))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -261,13 +262,13 @@ pub(crate) fn render_tickets_panel(
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .text_color(rgb(colors.text_primary))
                         .child("No watched repositories yet"),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .text_color(rgb(colors.text_secondary))
                         .child("Open a GitHub repo Session or add watched_repos to ~/.config/code-buddy/config.toml."),
                 ),
         );
@@ -283,40 +284,49 @@ pub(crate) fn render_tickets_panel(
             div()
                 .p_3()
                 .rounded_md()
-                .bg(rgb(theme::BG_SURFACE))
+                .bg(rgb(colors.bg_surface))
                 .border_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(colors.border_subtle))
                 .text_xs()
-                .text_color(rgb(theme::TEXT_SECONDARY))
+                .text_color(rgb(colors.text_secondary))
                 .child(empty_hint),
         );
     } else {
         content = content
             .child(render_section(
-                "FRONTIER",
-                theme::STATUS_RUNNING,
+                SectionDisplay {
+                    title: "FRONTIER",
+                    accent_color: colors.status_running,
+                    show_repo_badge,
+                    kind: SectionKind::Frontier,
+                    colors,
+                },
                 &grouped.frontier,
                 controller,
-                show_repo_badge,
-                SectionKind::Frontier,
                 cx,
             ))
             .child(render_section(
-                "ACTIVE",
-                theme::BORDER_ACCENT,
+                SectionDisplay {
+                    title: "ACTIVE",
+                    accent_color: colors.border_accent,
+                    show_repo_badge,
+                    kind: SectionKind::Active,
+                    colors,
+                },
                 &grouped.active,
                 controller,
-                show_repo_badge,
-                SectionKind::Active,
                 cx,
             ))
             .child(render_section(
-                "BLOCKED",
-                theme::STATUS_ATTENTION,
+                SectionDisplay {
+                    title: "BLOCKED",
+                    accent_color: colors.status_attention,
+                    show_repo_badge,
+                    kind: SectionKind::Blocked,
+                    colors,
+                },
                 &grouped.blocked,
                 controller,
-                show_repo_badge,
-                SectionKind::Blocked,
                 cx,
             ));
     }
@@ -327,9 +337,9 @@ pub(crate) fn render_tickets_panel(
         .h_full()
         .flex()
         .flex_col()
-        .bg(rgb(theme::BG_PANEL))
+        .bg(rgb(colors.bg_panel))
         .border_l_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(colors.border_subtle))
         .child(
             div()
                 .flex_shrink_0()
@@ -339,7 +349,7 @@ pub(crate) fn render_tickets_panel(
                 .items_center()
                 .justify_between()
                 .border_b_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(colors.border_subtle))
                 .child(
                     div()
                         .flex()
@@ -349,13 +359,13 @@ pub(crate) fn render_tickets_panel(
                             div()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .text_color(rgb(colors.text_primary))
                                 .child("Tickets"),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .text_color(rgb(colors.text_muted))
                                 .child(format!("{}", grouped.total_count())),
                         ),
                 )
@@ -371,12 +381,12 @@ pub(crate) fn render_tickets_panel(
                                 .py_0p5()
                                 .rounded_sm()
                                 .cursor_pointer()
-                                .bg(rgb(theme::BG_SURFACE))
+                                .bg(rgb(colors.bg_surface))
                                 .border_1()
-                                .border_color(rgb(theme::BORDER_SUBTLE))
-                                .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+                                .border_color(rgb(colors.border_subtle))
+                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
                                 .text_xs()
-                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .text_color(rgb(colors.text_primary))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|shell, _, _window, cx| {
@@ -388,7 +398,7 @@ pub(crate) fn render_tickets_panel(
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .text_color(rgb(colors.text_muted))
                                 .child("⌘B"),
                         ),
                 ),
@@ -402,8 +412,9 @@ pub(crate) fn render_tickets_panel(
                 .items_center()
                 .gap_1p5()
                 .border_b_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(colors.border_subtle))
                 .child(render_filter_pill(
+                    colors,
                     "tickets-filter-current",
                     &current_repo_label,
                     state.filter == TicketFilter::CurrentRepo,
@@ -411,6 +422,7 @@ pub(crate) fn render_tickets_panel(
                     cx,
                 ))
                 .child(render_filter_pill(
+                    colors,
                     "tickets-filter-all",
                     &format!("All Repos ({})", watched_repos.len()),
                     state.filter == TicketFilter::AllWatchedRepos,
@@ -421,19 +433,20 @@ pub(crate) fn render_tickets_panel(
         .child(content)
 }
 
-fn render_error_banner(message: &str) -> impl IntoElement {
+fn render_error_banner(message: &str, colors: ThemeColors) -> impl IntoElement {
     div()
         .p_2()
         .rounded_md()
-        .bg(rgb(theme::BG_SURFACE))
+        .bg(rgb(colors.bg_surface))
         .border_1()
-        .border_color(rgb(theme::STATUS_ERROR))
+        .border_color(rgb(colors.status_error))
         .text_xs()
-        .text_color(rgb(theme::STATUS_ERROR))
+        .text_color(rgb(colors.status_error))
         .child(message.to_string())
 }
 
 fn render_filter_pill(
+    colors: ThemeColors,
     id: &'static str,
     label: &str,
     selected: bool,
@@ -449,21 +462,21 @@ fn render_filter_pill(
         .cursor_pointer()
         .border_1()
         .border_color(if selected {
-            rgb(theme::BORDER_ACCENT)
+            rgb(colors.border_accent)
         } else {
-            rgb(theme::BORDER_SUBTLE)
+            rgb(colors.border_subtle)
         })
         .bg(if selected {
-            rgb(theme::BG_SURFACE_ACTIVE)
+            rgb(colors.bg_surface_active)
         } else {
-            rgb(theme::BG_SURFACE)
+            rgb(colors.bg_surface)
         })
-        .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
         .text_xs()
         .text_color(if selected {
-            rgb(theme::TEXT_PRIMARY)
+            rgb(colors.text_primary)
         } else {
-            rgb(theme::TEXT_SECONDARY)
+            rgb(colors.text_secondary)
         })
         .truncate()
         .on_mouse_down(
@@ -482,15 +495,27 @@ enum SectionKind {
     Blocked,
 }
 
-fn render_section(
-    title: &str,
+struct SectionDisplay<'a> {
+    title: &'a str,
     accent_color: u32,
-    tickets: &[GroupedTicket],
-    controller: &CockpitController,
     show_repo_badge: bool,
     kind: SectionKind,
+    colors: ThemeColors,
+}
+
+fn render_section(
+    display: SectionDisplay<'_>,
+    tickets: &[GroupedTicket],
+    controller: &CockpitController,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
+    let SectionDisplay {
+        title,
+        accent_color,
+        show_repo_badge,
+        kind,
+        colors,
+    } = display;
     let mut section = div().flex().flex_col().gap_1p5().child(
         div()
             .flex()
@@ -512,7 +537,7 @@ fn render_section(
                         div()
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .text_color(rgb(colors.text_secondary))
                             .child(format!("{title} ({})", tickets.len())),
                     ),
             ),
@@ -524,7 +549,7 @@ fn render_section(
                 .px_2()
                 .py_1()
                 .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(colors.text_muted))
                 .child("None"),
         );
         return section;
@@ -536,6 +561,7 @@ fn render_section(
             controller,
             show_repo_badge,
             kind,
+            colors,
             cx,
         ));
     }
@@ -548,6 +574,7 @@ fn render_ticket_row(
     controller: &CockpitController,
     show_repo_badge: bool,
     kind: SectionKind,
+    colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let record = &ticket.record;
@@ -560,7 +587,7 @@ fn render_ticket_row(
         div()
             .text_xs()
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(rgb(theme::TEXT_MUTED))
+            .text_color(rgb(colors.text_muted))
             .child(format!("#{}", record.number)),
     );
 
@@ -569,9 +596,9 @@ fn render_ticket_row(
             div()
                 .px_1()
                 .rounded_sm()
-                .bg(rgb(theme::BG_PANEL))
+                .bg(rgb(colors.bg_panel))
                 .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(colors.text_muted))
                 .child(record.repository.name().to_string()),
         );
     }
@@ -581,9 +608,9 @@ fn render_ticket_row(
             div()
                 .px_1()
                 .rounded_sm()
-                .bg(rgb(theme::BG_SURFACE_ACTIVE))
+                .bg(rgb(colors.bg_surface_active))
                 .text_xs()
-                .text_color(rgb(theme::STATUS_RUNNING))
+                .text_color(rgb(colors.status_running))
                 .child("ready"),
         );
     }
@@ -593,9 +620,9 @@ fn render_ticket_row(
             div()
                 .px_1()
                 .rounded_sm()
-                .bg(rgb(theme::BG_PANEL))
+                .bg(rgb(colors.bg_panel))
                 .text_xs()
-                .text_color(rgb(theme::TEXT_SECONDARY))
+                .text_color(rgb(colors.text_secondary))
                 .child(format!(
                     "{}/{} sub",
                     record.sub_issue_completed, record.sub_issue_total
@@ -607,7 +634,7 @@ fn render_ticket_row(
         meta_row = meta_row.child(
             div()
                 .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(colors.text_muted))
                 .child(format!("↳ #{parent}")),
         );
     }
@@ -617,9 +644,9 @@ fn render_ticket_row(
             div()
                 .px_1()
                 .rounded_sm()
-                .bg(rgb(theme::BG_PANEL))
+                .bg(rgb(colors.bg_panel))
                 .text_xs()
-                .text_color(rgb(theme::STATUS_ATTENTION))
+                .text_color(rgb(colors.status_attention))
                 .child(format!("{} blocked", ticket.active_blocker_count)),
         );
     }
@@ -631,12 +658,12 @@ fn render_ticket_row(
         )))
         .p_2()
         .rounded_md()
-        .bg(rgb(theme::BG_SURFACE))
+        .bg(rgb(colors.bg_surface))
         .border_1()
         .border_color(if kind == SectionKind::Active {
-            rgb(theme::BORDER_ACCENT)
+            rgb(colors.border_accent)
         } else {
-            rgb(theme::BORDER_SUBTLE)
+            rgb(colors.border_subtle)
         })
         .flex()
         .flex_col()
@@ -645,7 +672,7 @@ fn render_ticket_row(
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(theme::TEXT_PRIMARY))
+                .text_color(rgb(colors.text_primary))
                 .child(record.title.clone()),
         );
 
@@ -653,7 +680,7 @@ fn render_ticket_row(
         let focus_ticket_id = ticket_id.clone();
         row = row
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |shell, _, window, cx| {
@@ -670,12 +697,12 @@ fn render_ticket_row(
                         div()
                             .size(px(TICKET_STATUS_DOT_PX))
                             .rounded_full()
-                            .bg(rgb(status_color(session.status))),
+                            .bg(rgb(status_color(session.status, colors))),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .text_color(rgb(colors.text_secondary))
                             .truncate()
                             .child(format!("Focus {}", session.title)),
                     ),
@@ -693,11 +720,11 @@ fn render_ticket_row(
                     .py_0p5()
                     .rounded_sm()
                     .cursor_pointer()
-                    .bg(rgb(theme::ACCENT_PRIMARY))
-                    .hover(|style| style.bg(rgb(theme::ACCENT_PRIMARY_HOVER)))
+                    .bg(rgb(colors.accent_primary))
+                    .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
                     .text_xs()
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .text_color(rgb(colors.text_primary))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |shell, _, window, cx| {
@@ -714,6 +741,7 @@ fn render_ticket_row(
 }
 
 fn render_selector_pill(
+    colors: ThemeColors,
     id: String,
     label: String,
     selected: bool,
@@ -733,17 +761,17 @@ fn render_selector_pill(
         .cursor_pointer()
         .border_1()
         .border_color(if selected {
-            rgb(theme::BORDER_ACCENT)
+            rgb(colors.border_accent)
         } else {
-            rgb(theme::BORDER_SUBTLE)
+            rgb(colors.border_subtle)
         })
         .bg(if selected {
-            rgb(theme::BG_SURFACE_ACTIVE)
+            rgb(colors.bg_surface_active)
         } else {
-            rgb(theme::BG_PANEL)
+            rgb(colors.bg_panel)
         })
         .text_xs()
-        .text_color(rgb(theme::TEXT_PRIMARY))
+        .text_color(rgb(colors.text_primary))
         .on_mouse_down(MouseButton::Left, cx.listener(on_click))
         .child(label)
 }
@@ -751,6 +779,7 @@ fn render_selector_pill(
 fn render_dispatch_launcher(
     controller: &CockpitController,
     launcher: &DispatchLauncherState,
+    colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let mut host_row = div().flex().items_center().flex_wrap().gap_1();
@@ -759,6 +788,7 @@ fn render_dispatch_launcher(
         let label = host.id.as_str().to_string();
         let selected = launcher.selected_host_id == host_id;
         host_row = host_row.child(render_selector_pill(
+            colors,
             format!("dispatch-host-{label}"),
             label,
             selected,
@@ -785,6 +815,7 @@ fn render_dispatch_launcher(
         let selected = launcher.selected_agent == agent;
         let agent_for_click = agent.clone();
         agent_row = agent_row.child(render_selector_pill(
+            colors,
             format!("dispatch-agent-{agent}"),
             agent,
             selected,
@@ -799,9 +830,9 @@ fn render_dispatch_launcher(
         .id("tickets-dispatch-launcher")
         .p_2p5()
         .rounded_md()
-        .bg(rgb(theme::BG_SURFACE_ACTIVE))
+        .bg(rgb(colors.bg_surface_active))
         .border_1()
-        .border_color(rgb(theme::BORDER_ACCENT))
+        .border_color(rgb(colors.border_accent))
         .flex()
         .flex_col()
         .gap_2()
@@ -814,20 +845,20 @@ fn render_dispatch_launcher(
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .text_color(rgb(colors.text_primary))
                         .child(format!("Dispatch #{}", launcher.ticket.number)),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(colors.text_muted))
                         .child("↵ Go · Esc"),
                 ),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(theme::TEXT_SECONDARY))
+                .text_color(rgb(colors.text_secondary))
                 .child(launcher.ticket.title.clone()),
         )
         .child(
@@ -838,7 +869,7 @@ fn render_dispatch_launcher(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(colors.text_muted))
                         .child("Host"),
                 )
                 .child(host_row),
@@ -851,7 +882,7 @@ fn render_dispatch_launcher(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(colors.text_muted))
                         .child("Agent"),
                 )
                 .child(agent_row),
@@ -863,21 +894,21 @@ fn render_dispatch_launcher(
                 div()
                     .p_1p5()
                     .rounded_sm()
-                    .bg(rgb(theme::BG_PANEL))
+                    .bg(rgb(colors.bg_panel))
                     .flex()
                     .flex_col()
                     .gap_0p5()
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .text_color(rgb(colors.text_secondary))
                             .truncate()
                             .child(format!("Branch: {}", plan.branch_name)),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(colors.text_muted))
                             .truncate()
                             .child(format!("Worktree: {}", plan.worktree_path)),
                     ),
@@ -886,7 +917,7 @@ fn render_dispatch_launcher(
                 panel = panel.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::STATUS_ERROR))
+                        .text_color(rgb(colors.status_error))
                         .child(error.clone()),
                 );
             }
@@ -895,7 +926,7 @@ fn render_dispatch_launcher(
             panel = panel.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::STATUS_ERROR))
+                    .text_color(rgb(colors.status_error))
                     .child(reason.clone()),
             );
         }
@@ -914,11 +945,11 @@ fn render_dispatch_launcher(
                     .py_1()
                     .rounded_sm()
                     .cursor_pointer()
-                    .bg(rgb(theme::BG_PANEL))
+                    .bg(rgb(colors.bg_panel))
                     .border_1()
-                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .border_color(rgb(colors.border_subtle))
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .text_color(rgb(colors.text_secondary))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|shell, _, _window, cx| {
@@ -934,11 +965,11 @@ fn render_dispatch_launcher(
                     .py_1()
                     .rounded_sm()
                     .cursor_pointer()
-                    .bg(rgb(theme::ACCENT_PRIMARY))
-                    .hover(|style| style.bg(rgb(theme::ACCENT_PRIMARY_HOVER)))
+                    .bg(rgb(colors.accent_primary))
+                    .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
                     .text_xs()
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .text_color(rgb(colors.text_primary))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|shell, _, window, cx| {

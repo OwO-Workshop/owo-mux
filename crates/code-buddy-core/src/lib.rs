@@ -2,6 +2,7 @@
 
 mod artifacts;
 mod buddies;
+mod control;
 mod controller;
 mod domain;
 mod error;
@@ -27,6 +28,22 @@ pub use buddies::{
     MAX_PILL_LABEL_CHARS, SNOOZING_FRAME_DURATION_MS, TYPING_FRAME_DURATION_MS,
     WAVING_FRAME_DURATION_MS, compact_pill_label, frame_index_at, frame_index_for_session,
     parse_species_name, pose_for_status, species_index,
+};
+#[cfg(any(test, feature = "sim"))]
+pub use control::SimControlServer;
+pub use control::{
+    BuddySpriteCommand, CapabilityTier, ControlCommand, ControlError, ControlServer,
+    DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, JSONRPC_CAPABILITY_DENIED, JSONRPC_EXECUTION_ERROR,
+    JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonValue, LayoutPreset,
+    MAX_CONTROL_MESSAGE_BYTES, MAX_JSON_DEPTH, MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES,
+    MAX_WASM_PANEL_ID_LEN, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer,
+    RegisteredWasmPanel, ThemeColors, ThemeOverrides, ThemePreset, apply_buddy_note_command,
+    apply_buddy_sprite_command, apply_layout_to_runtime, artifact_kind_wire_name, decode_base64,
+    decode_control_socket_response, default_app_control_socket_path, encode_control_socket_request,
+    handle_control_socket_line, parse_json, parse_mcp_config, serialize_panels_payload,
+    serialize_session_payload, serialize_tickets_payload, session_id_to_json,
+    validate_unix_socket_path,
 };
 pub use controller::CockpitController;
 pub use domain::{

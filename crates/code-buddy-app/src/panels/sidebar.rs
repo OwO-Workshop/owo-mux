@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use code_buddy_core::{CockpitController, HostKind, SessionId, SessionStatus};
+use code_buddy_core::{CockpitController, HostKind, SessionId, SessionStatus, ThemeColors};
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, MouseButton, SharedString, div, prelude::*,
     pulsating_between, px, rgb,
@@ -15,8 +15,12 @@ const MAX_NUMBERED_SESSION_SHORTCUTS: usize = 9;
 
 /// Renders a color-coded Sidebar status ring: emerald (`Running`), pulsing amber
 /// (`NeedsAttention`), dimmed hollow ring (`Stopped`), or red (`Error`).
-fn render_status_ring(session_id: SessionId, status: SessionStatus) -> AnyElement {
-    let ring_color = status_color(status);
+fn render_status_ring(
+    session_id: SessionId,
+    status: SessionStatus,
+    colors: ThemeColors,
+) -> AnyElement {
+    let ring_color = status_color(status, colors);
     let base_ring = div()
         .flex_shrink_0()
         .size(px(theme::SIDEBAR_STATUS_RING_PX))
@@ -58,6 +62,7 @@ fn render_status_ring(session_id: SessionId, status: SessionStatus) -> AnyElemen
 /// Renders the Left Sidebar Panel listing Hosts and live Sessions.
 pub(crate) fn render_sidebar_panel(
     controller: &CockpitController,
+    colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let active_id = controller.active_session_id();
@@ -106,19 +111,19 @@ pub(crate) fn render_sidebar_panel(
         let host_badge = session.host_id.to_string();
 
         let row_border_color = if is_active {
-            theme::BORDER_ACCENT
+            colors.border_accent
         } else if session.unread_attention {
-            theme::STATUS_ATTENTION
+            colors.status_attention
         } else if session.status == SessionStatus::Error {
-            theme::STATUS_ERROR
+            colors.status_error
         } else {
-            theme::BG_PANEL
+            colors.bg_panel
         };
 
         let title_color = if session.status == SessionStatus::Stopped {
-            theme::TEXT_MUTED
+            colors.text_muted
         } else {
-            theme::TEXT_PRIMARY
+            colors.text_primary
         };
 
         let row = div()
@@ -137,11 +142,11 @@ pub(crate) fn render_sidebar_panel(
             .border_1()
             .border_color(rgb(row_border_color))
             .bg(if is_active {
-                rgb(theme::BG_SURFACE_ACTIVE)
+                rgb(colors.bg_surface_active)
             } else {
-                rgb(theme::BG_PANEL)
+                rgb(colors.bg_panel)
             })
-            .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |shell, _, window, cx| {
@@ -155,7 +160,7 @@ pub(crate) fn render_sidebar_panel(
                     .gap_2()
                     .flex_1()
                     .min_w_0()
-                    .child(render_status_ring(session_id, session.status))
+                    .child(render_status_ring(session_id, session.status, colors))
                     .child(
                         div()
                             .text_sm()
@@ -179,15 +184,15 @@ pub(crate) fn render_sidebar_panel(
                                 .py_0p5()
                                 .rounded_sm()
                                 .bg(rgb(if host_is_remote {
-                                    theme::BG_SURFACE_ACTIVE
+                                    colors.bg_surface_active
                                 } else {
-                                    theme::BG_SURFACE
+                                    colors.bg_surface
                                 }))
                                 .text_xs()
                                 .text_color(rgb(if host_is_remote {
-                                    theme::BORDER_ACCENT
+                                    colors.border_accent
                                 } else {
-                                    theme::TEXT_SECONDARY
+                                    colors.text_secondary
                                 }))
                                 .child(host_badge),
                         )
@@ -195,7 +200,7 @@ pub(crate) fn render_sidebar_panel(
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(colors.text_muted))
                             .child(shortcut_hint),
                     )
                     .child(
@@ -207,11 +212,11 @@ pub(crate) fn render_sidebar_panel(
                             .px_1()
                             .rounded_sm()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(colors.text_muted))
                             .hover(|style| {
                                 style
-                                    .bg(rgb(theme::BG_SURFACE))
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .bg(rgb(colors.bg_surface))
+                                    .text_color(rgb(colors.text_primary))
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -232,9 +237,9 @@ pub(crate) fn render_sidebar_panel(
             div()
                 .p_3()
                 .rounded_md()
-                .bg(rgb(theme::BG_SURFACE))
+                .bg(rgb(colors.bg_surface))
                 .text_xs()
-                .text_color(rgb(theme::TEXT_SECONDARY))
+                .text_color(rgb(colors.text_secondary))
                 .child("No active Sessions. Press ⌘N or click + New."),
         );
     }
@@ -245,9 +250,9 @@ pub(crate) fn render_sidebar_panel(
         .h_full()
         .flex()
         .flex_col()
-        .bg(rgb(theme::BG_PANEL))
+        .bg(rgb(colors.bg_panel))
         .border_r_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(colors.border_subtle))
         .child(
             div()
                 .flex_shrink_0()
@@ -257,7 +262,7 @@ pub(crate) fn render_sidebar_panel(
                 .px_3()
                 .h(px(theme::BUDDIES_SLIVER_HEIGHT_PX))
                 .border_b_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(colors.border_subtle))
                 .child(
                     div()
                         .flex()
@@ -266,13 +271,13 @@ pub(crate) fn render_sidebar_panel(
                             div()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .text_color(rgb(colors.text_primary))
                                 .child("Code Buddy"),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .text_color(rgb(colors.text_muted))
                                 .child(host_summary),
                         ),
                 )
@@ -282,12 +287,12 @@ pub(crate) fn render_sidebar_panel(
                         .px_2p5()
                         .py_1()
                         .rounded_md()
-                        .bg(rgb(theme::ACCENT_PRIMARY))
-                        .hover(|style| style.bg(rgb(theme::ACCENT_PRIMARY_HOVER)))
+                        .bg(rgb(colors.accent_primary))
+                        .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
                         .cursor_pointer()
                         .text_xs()
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .text_color(rgb(colors.text_primary))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|shell, _, window, cx| {
@@ -307,7 +312,7 @@ pub(crate) fn render_sidebar_panel(
                 .px_3()
                 .py_1p5()
                 .border_b_1()
-                .border_color(rgb(theme::BORDER_SUBTLE));
+                .border_color(rgb(colors.border_subtle));
             for remote_host in &remote_hosts {
                 let host_id = remote_host.id.clone();
                 let button_label = format!("+ {}", remote_host.id);
@@ -320,13 +325,13 @@ pub(crate) fn render_sidebar_panel(
                         .px_2()
                         .py_0p5()
                         .rounded_md()
-                        .bg(rgb(theme::BG_SURFACE))
-                        .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+                        .bg(rgb(colors.bg_surface))
+                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
                         .border_1()
-                        .border_color(rgb(theme::BORDER_SUBTLE))
+                        .border_color(rgb(colors.border_subtle))
                         .cursor_pointer()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .text_color(rgb(colors.text_primary))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |shell, _, window, cx| {
@@ -351,7 +356,7 @@ pub(crate) fn render_sidebar_panel(
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .text_color(rgb(colors.text_secondary))
                         .child(format!("SESSIONS ({})", sessions.len())),
                 )
                 .when(unread_count > 0, |el| {
@@ -361,11 +366,11 @@ pub(crate) fn render_sidebar_panel(
                             .px_1p5()
                             .py_0p5()
                             .rounded_full()
-                            .bg(rgb(theme::STATUS_ATTENTION))
+                            .bg(rgb(colors.status_attention))
                             .cursor_pointer()
                             .text_xs()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(theme::BG_WINDOW))
+                            .text_color(rgb(colors.bg_window))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|shell, _, window, cx| {
@@ -383,9 +388,9 @@ pub(crate) fn render_sidebar_panel(
                 .px_3()
                 .py_2()
                 .border_t_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(colors.border_subtle))
                 .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(colors.text_muted))
                 .child("⌘1..9 • ⌘⌥↑↓ • ⌘⇧U • ⌘N • ⌘B"),
         )
 }

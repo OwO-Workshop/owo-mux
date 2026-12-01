@@ -122,6 +122,11 @@ impl CockpitController {
             .find(|buddy| buddy.session_id == session_id)
     }
 
+    /// Returns all registered modular Panels in display order.
+    pub fn panels(&self) -> &[Panel] {
+        &self.panels
+    }
+
     /// Returns whether the given Panel slot is currently visible.
     pub fn is_panel_visible(&self, slot: PanelSlot) -> bool {
         self.panels
@@ -459,6 +464,13 @@ impl CockpitController {
     pub fn toggle_panel(&mut self, slot: PanelSlot) -> Result<bool, CoreError> {
         let panel = self.find_panel_mut(slot)?;
         panel.visible = !panel.visible;
+        Ok(panel.visible)
+    }
+
+    /// Explicitly sets a Panel slot's visibility and returns the applied state.
+    pub fn set_panel_visible(&mut self, slot: PanelSlot, visible: bool) -> Result<bool, CoreError> {
+        let panel = self.find_panel_mut(slot)?;
+        panel.visible = visible;
         Ok(panel.visible)
     }
 

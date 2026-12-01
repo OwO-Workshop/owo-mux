@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use code_buddy_core::{
-    ArtifactError, ArtifactResolver, CoreError, ResolvedArtifact, WebViewBounds,
+    ArtifactError, ArtifactResolver, CoreError, ResolvedArtifact, ThemeColors, WebViewBounds,
     is_allowed_navigation_url,
 };
 use gpui::{Bounds, Context, MouseButton, Pixels, Window, canvas, div, prelude::*, px, rgb};
@@ -13,7 +13,6 @@ use crate::artifact_server::{
     materialize_sample_wasm_artifact,
 };
 use crate::cockpit_shell::CockpitShell;
-use crate::theme;
 
 /// Maximum logical width of the non-overlapping docked Artifact / WASM leaf Panel (fits charts and
 /// diagrams beside the Terminal while shrinking cleanly on narrow windows so it never overlaps Tickets).
@@ -72,7 +71,6 @@ impl ArtifactPanelHost {
     }
 
     /// Returns the active resolved URL (remote `http(s)://` or loopback `http://127.0.0.1:...`).
-    #[cfg(test)]
     pub fn active_url(&self) -> Option<&str> {
         self.active_url.as_deref()
     }
@@ -309,6 +307,7 @@ impl Default for ArtifactPanelHost {
 /// ever overlaps native AppKit `WKWebView` bounds.
 pub(crate) fn render_artifact_panel(
     host: &ArtifactPanelHost,
+    colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let active_artifact = host.active_artifact();
@@ -341,9 +340,9 @@ pub(crate) fn render_artifact_panel(
         .min_h_0()
         .flex()
         .flex_col()
-        .bg(rgb(theme::BG_PANEL))
+        .bg(rgb(colors.bg_panel))
         .border_l_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(colors.border_subtle))
         .child(
             div()
                 .flex_shrink_0()
@@ -353,7 +352,7 @@ pub(crate) fn render_artifact_panel(
                 .px_3()
                 .py_2p5()
                 .border_b_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(colors.border_subtle))
                 .child(
                     div()
                         .flex()
@@ -373,11 +372,11 @@ pub(crate) fn render_artifact_panel(
                                         .px_1p5()
                                         .py_0p5()
                                         .rounded_sm()
-                                        .bg(rgb(theme::BG_SURFACE_ACTIVE))
+                                        .bg(rgb(colors.bg_surface_active))
                                         .border_1()
-                                        .border_color(rgb(theme::BORDER_ACCENT))
+                                        .border_color(rgb(colors.border_accent))
                                         .text_xs()
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .text_color(rgb(colors.text_primary))
                                         .child(badge_text),
                                 )
                                 .child(
@@ -387,7 +386,7 @@ pub(crate) fn render_artifact_panel(
                                         .truncate()
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .text_color(rgb(colors.text_primary))
                                         .child(title_text),
                                 )
                                 .when_some(revision_text, |el, revision_label| {
@@ -395,7 +394,7 @@ pub(crate) fn render_artifact_panel(
                                         div()
                                             .flex_shrink_0()
                                             .text_xs()
-                                            .text_color(rgb(theme::STATUS_RUNNING))
+                                            .text_color(rgb(colors.status_running))
                                             .child(revision_label),
                                     )
                                 }),
@@ -410,7 +409,8 @@ pub(crate) fn render_artifact_panel(
                                     "artifact-reload-button",
                                     "Reload",
                                     false,
-                                    theme::TEXT_PRIMARY,
+                                    colors.text_primary,
+                    colors,
                                     cx.listener(|shell, _, _window, cx| {
                                         shell.reload_artifact_panel(cx);
                                     }),
@@ -419,7 +419,8 @@ pub(crate) fn render_artifact_panel(
                                     "artifact-close-button",
                                     "Close",
                                     false,
-                                    theme::TEXT_SECONDARY,
+                                    colors.text_secondary,
+                    colors,
                                     cx.listener(|shell, _, window, cx| {
                                         shell.close_artifact_panel(window, cx);
                                     }),
@@ -435,7 +436,8 @@ pub(crate) fn render_artifact_panel(
                             "artifact-open-sample-wasm",
                             "Sample WASM",
                             true,
-                            theme::TEXT_PRIMARY,
+                            colors.text_primary,
+                    colors,
                             cx.listener(|shell, _, _window, cx| {
                                 shell.open_sample_wasm_artifact(cx);
                             }),
@@ -444,7 +446,8 @@ pub(crate) fn render_artifact_panel(
                             "artifact-open-sample-html",
                             "Sample HTML",
                             false,
-                            theme::TEXT_PRIMARY,
+                            colors.text_primary,
+                    colors,
                             cx.listener(|shell, _, _window, cx| {
                                 shell.open_sample_html_artifact(cx);
                             }),
@@ -453,7 +456,8 @@ pub(crate) fn render_artifact_panel(
                             "artifact-open-clipboard",
                             "Paste URL / Path",
                             false,
-                            theme::TEXT_PRIMARY,
+                            colors.text_primary,
+                    colors,
                             cx.listener(|shell, _, _window, cx| {
                                 shell.open_clipboard_artifact(cx);
                             }),
@@ -465,9 +469,9 @@ pub(crate) fn render_artifact_panel(
                             .px_2()
                             .py_1()
                             .rounded_sm()
-                            .bg(rgb(theme::STATUS_ERROR))
+                            .bg(rgb(colors.status_error))
                             .text_xs()
-                            .text_color(rgb(theme::BG_WINDOW))
+                            .text_color(rgb(colors.bg_window))
                             .child(message),
                     )
                 }),
@@ -477,7 +481,7 @@ pub(crate) fn render_artifact_panel(
                 .flex_1()
                 .w_full()
                 .min_h_0()
-                .bg(rgb(theme::BG_WINDOW))
+                .bg(rgb(colors.bg_window))
                 .child(webview_slot)
         } else {
             div()
@@ -490,18 +494,18 @@ pub(crate) fn render_artifact_panel(
                 .justify_center()
                 .gap_2()
                 .px_5()
-                .bg(rgb(theme::BG_WINDOW))
+                .bg(rgb(colors.bg_window))
                 .child(
                     div()
                         .text_sm()
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .text_color(rgb(colors.text_primary))
                         .child("WebKit unmounted"),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(colors.text_muted))
                         .child(
                             "Open Sample WASM, Sample HTML, or copy an http(s) URL / local HTML folder path and click Paste URL / Path.",
                         ),
@@ -514,17 +518,18 @@ fn artifact_toolbar_button(
     label: &'static str,
     primary: bool,
     text_color: u32,
+    colors: ThemeColors,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let background = if primary {
-        theme::ACCENT_PRIMARY
+        colors.accent_primary
     } else {
-        theme::BG_SURFACE
+        colors.bg_surface
     };
     let hover_background = if primary {
-        theme::ACCENT_PRIMARY_HOVER
+        colors.accent_primary_hover
     } else {
-        theme::BG_SURFACE_HOVER
+        colors.bg_surface_hover
     };
 
     div()
@@ -535,7 +540,7 @@ fn artifact_toolbar_button(
         .cursor_pointer()
         .bg(rgb(background))
         .when(!primary, |el| {
-            el.border_1().border_color(rgb(theme::BORDER_SUBTLE))
+            el.border_1().border_color(rgb(colors.border_subtle))
         })
         .hover(move |style| style.bg(rgb(hover_background)))
         .text_xs()

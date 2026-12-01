@@ -3,6 +3,7 @@
 pub mod artifact_server;
 pub mod buddy_sprites;
 mod cockpit_shell;
+pub mod control_socket;
 mod gh_tickets;
 mod ghostty_backend;
 mod local_pty;
@@ -12,6 +13,8 @@ mod remote_tmux;
 mod terminal_canvas;
 mod theme;
 mod worktree_dispatch;
+
+use std::path::PathBuf;
 
 use gpui::{
     App, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
@@ -38,9 +41,23 @@ pub use worktree_dispatch::{
 
 actions!(code_buddy, [QuitApp, JumpNextAttention]);
 
-/// Launches the native macOS GPUI 4-panel Code Buddy desktop window.
+/// Runtime launch options controlling the desktop app's `0o600` Unix control socket.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchOptions {
+    /// Explicitly opts into `orchestrate` MCP tools on the desktop app's control socket.
+    pub allow_orchestrate: bool,
+    /// Optional override for the control Unix domain socket path.
+    pub socket_path: Option<PathBuf>,
+}
+
+/// Launches the native macOS GPUI 4-panel Code Buddy desktop window with default options.
 pub fn launch_app() {
-    Application::new().run(|cx: &mut App| {
+    launch_app_with_options(LaunchOptions::default());
+}
+
+/// Launches the native macOS GPUI 4-panel Code Buddy desktop window with explicit `LaunchOptions`.
+pub fn launch_app_with_options(options: LaunchOptions) {
+    Application::new().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("cmd-shift-u", JumpNextAttention, None),
@@ -80,7 +97,7 @@ pub fn launch_app() {
             },
             |window, cx| {
                 cx.activate(true);
-                cx.new(|cx| CockpitShell::new(window, cx))
+                cx.new(|cx| CockpitShell::new_with_options(options.clone(), window, cx))
             },
         );
 
