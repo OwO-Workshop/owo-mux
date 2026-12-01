@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use code_buddy_core::{
@@ -94,13 +94,27 @@ pub(crate) struct TicketsPanelState {
     pub config: TicketsConfig,
     /// Local filesystem checkout roots discovered from local Sessions, keyed by `RepoSlug`.
     pub local_discovered_repo_paths: BTreeMap<RepoSlug, String>,
-    /// Cache mapping local working directory strings to discovered `RepoSlug` (or `None`).
-    pub dir_repo_cache: HashMap<String, Option<RepoSlug>>,
+    /// Repositories discovered across local Sessions, remote Hosts, or `[repos]` matching.
+    pub discovered_repos: BTreeSet<RepoSlug>,
+    /// Cache mapping `(host_id, normalized_working_dir)` to discovered `RepoSlug` (or `None`).
+    pub dir_repo_cache: HashMap<(HostId, String), Option<RepoSlug>>,
+    /// Repositories whose open Tickets have been successfully fetched at least once.
+    pub fetched_repos: HashSet<RepoSlug>,
+    /// Repositories with an active background `TicketSource::list_open` request.
+    pub in_flight_repo_fetches: HashSet<RepoSlug>,
+    /// Repositories currently covered by an in-flight `refresh_tickets` sweep.
+    pub refreshing_repos: HashSet<RepoSlug>,
+    /// Monotonic fetch generation per repo so slower background fetches never clobber newer records.
+    pub repo_fetch_generations: HashMap<RepoSlug, u64>,
+    pub next_fetch_generation: u64,
+    /// `(host_id, normalized_working_dir)` keys with an active background git/SSH probe.
+    pub in_flight_dir_lookups: HashSet<(HostId, String)>,
     pub current_repo: Option<RepoSlug>,
     pub filter: TicketFilter,
     pub records: Vec<TicketRecord>,
     /// Cached grouped view rebuilt only when tickets, filter, `current_repo`, or Session links change.
     pub cached_grouped: GroupedTickets,
+    pub refresh_in_flight: bool,
     pub loading: bool,
     /// Persistent error from parsing `~/.config/code-buddy/config.toml` (never wiped by refresh).
     pub config_error: Option<String>,
@@ -119,11 +133,19 @@ impl TicketsPanelState {
             source: Arc::new(GhTicketSource::new()),
             config,
             local_discovered_repo_paths: BTreeMap::new(),
+            discovered_repos: BTreeSet::new(),
             dir_repo_cache: HashMap::new(),
+            fetched_repos: HashSet::new(),
+            in_flight_repo_fetches: HashSet::new(),
+            refreshing_repos: HashSet::new(),
+            repo_fetch_generations: HashMap::new(),
+            next_fetch_generation: 0,
+            in_flight_dir_lookups: HashSet::new(),
             current_repo: None,
             filter: TicketFilter::AllWatchedRepos,
             records: Vec::new(),
             cached_grouped: GroupedTickets::default(),
+            refresh_in_flight: false,
             loading: false,
             config_error,
             status_error: None,
@@ -134,14 +156,41 @@ impl TicketsPanelState {
         }
     }
 
+    /// Allocates and records the next fetch generation for `repo` so older responses are ignored.
+    pub(crate) fn bump_repo_fetch_generation(&mut self, repo: &RepoSlug) -> u64 {
+        self.next_fetch_generation = self.next_fetch_generation.wrapping_add(1);
+        let generation = self.next_fetch_generation;
+        self.repo_fetch_generations.insert(repo.clone(), generation);
+        generation
+    }
+
+    /// Recomputes `loading` from full refresh, per-repo auto-fetch, and active-session lookup state.
+    pub(crate) fn update_loading_flag(&mut self, active_lookup_key: Option<&(HostId, String)>) {
+        let active_lookup_in_flight =
+            active_lookup_key.is_some_and(|key| self.in_flight_dir_lookups.contains(key));
+        self.loading = self.refresh_in_flight
+            || !self.in_flight_repo_fetches.is_empty()
+            || (self.filter == TicketFilter::CurrentRepo
+                && self.current_repo.is_none()
+                && active_lookup_in_flight);
+    }
+
     /// Returns whether the Enter-to-go Dispatch launcher is currently open.
     pub(crate) fn has_open_dispatch_launcher(&self) -> bool {
         self.dispatch_launcher.is_some()
     }
 
-    /// Returns deduplicated watched repos from `config.toml` plus locally discovered Session git remotes.
+    /// Returns deduplicated watched repos from `config.toml` plus discovered local/remote Session repos.
     pub(crate) fn watched_repos(&self) -> Vec<RepoSlug> {
-        let discovered: Vec<RepoSlug> = self.local_discovered_repo_paths.keys().cloned().collect();
+        let mut discovered: Vec<RepoSlug> = self
+            .local_discovered_repo_paths
+            .keys()
+            .chain(self.discovered_repos.iter())
+            .cloned()
+            .collect();
+        if let Some(current) = &self.current_repo {
+            discovered.push(current.clone());
+        }
         merge_watched_repos(&self.config.watched_repos, &discovered)
     }
 
@@ -981,4 +1030,58 @@ fn render_dispatch_launcher(
                     }),
             ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use code_buddy_core::{CoreError, HostId, RepoSlug, TicketFilter, TicketsConfig};
+
+    use super::TicketsPanelState;
+
+    #[test]
+    fn watched_repos_includes_remote_discovered_repos_without_polluting_local_paths()
+    -> Result<(), CoreError> {
+        let mut state = TicketsPanelState::new(TicketsConfig::default(), None);
+        let remote_repo = RepoSlug::parse("constdecimalserrno/remote-only")?;
+        state.discovered_repos.insert(remote_repo.clone());
+
+        assert_eq!(state.watched_repos(), vec![remote_repo.clone()]);
+        assert_eq!(
+            state.resolve_repo_root_for_host(&remote_repo, Some(&code_buddy_core::HostKind::Local)),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn update_loading_flag_tracks_only_active_session_lookup_in_current_repo_mode()
+    -> Result<(), CoreError> {
+        let mut state = TicketsPanelState::new(TicketsConfig::default(), None);
+        state.filter = TicketFilter::CurrentRepo;
+
+        let active_key = (
+            HostId::new("mini"),
+            "/Volumes/Tabletop/Office/a".to_string(),
+        );
+        let other_key = (
+            HostId::new("mini"),
+            "/Volumes/Tabletop/Office/b".to_string(),
+        );
+        state.in_flight_dir_lookups.insert(other_key);
+
+        // Background lookup for a different session does not keep the active session loading.
+        state.update_loading_flag(Some(&active_key));
+        assert!(!state.loading);
+
+        // Lookup for the active session sets loading until resolved.
+        state.in_flight_dir_lookups.insert(active_key.clone());
+        state.update_loading_flag(Some(&active_key));
+        assert!(state.loading);
+
+        // Once current_repo resolves, loading clears unless a ticket fetch is in flight.
+        state.current_repo = Some(RepoSlug::parse("constdecimalserrno/a")?);
+        state.update_loading_flag(Some(&active_key));
+        assert!(!state.loading);
+        Ok(())
+    }
 }

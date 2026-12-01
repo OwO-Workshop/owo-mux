@@ -35,8 +35,9 @@ pub use remote_tmux::{
 };
 pub use worktree_dispatch::{
     DispatchSpawnCommand, PreparedWorktree, build_dispatch_spawn_command,
-    build_remote_worktree_script, decode_working_directory_path, discover_git_repo_from_dir,
-    prepare_worktree_for_host, shell_single_quote,
+    build_remote_git_probe_command, build_remote_git_probe_ssh_args, build_remote_worktree_script,
+    classify_remote_git_probe_output, decode_working_directory_path, discover_git_repo_from_dir,
+    discover_remote_git_repo_from_dir, prepare_worktree_for_host, shell_single_quote,
 };
 
 actions!(code_buddy, [QuitApp, JumpNextAttention, ResetLayout]);

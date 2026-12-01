@@ -57,8 +57,9 @@ pub use error::CoreError;
 pub use host_config::{
     CodeBuddyConfig, DEFAULT_CONTROL_PERSIST_SECS, DEFAULT_SERVER_ALIVE_COUNT_MAX,
     DEFAULT_SERVER_ALIVE_INTERVAL_SECS, DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
-    DEFAULT_TMUX_SESSION_NAME, HostConfigError, MAX_CONTROL_PATH_BYTES, RemoteHostConfig,
-    build_remote_tmux_command, build_ssh_control_args, default_control_socket_path,
+    DEFAULT_TMUX_SESSION_NAME, HostConfigError, MAX_CONTROL_PATH_BYTES,
+    REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig, build_remote_tmux_command,
+    build_ssh_control_args, default_control_socket_path,
 };
 pub use input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
 pub use json::{
@@ -71,7 +72,7 @@ pub use power::{
     PowerAssertion, PowerAssertionHandle, PowerEnvironment, PowerSource,
     classify_clamshell_behavior, lid_safe_badge_label,
 };
-pub use runtime::{CockpitRuntime, TerminalFactory};
+pub use runtime::{CockpitRuntime, TerminalFactory, WORKING_DIRECTORY_POLL_INTERVAL_MS};
 #[cfg(any(test, feature = "sim"))]
 pub use session_backend::SimSessionBackend;
 pub use session_backend::{
@@ -94,12 +95,14 @@ pub use theme::{ThemeColors, ThemeOverrides, ThemePreset};
 #[cfg(any(test, feature = "sim"))]
 pub use tickets::SimTicketSource;
 pub use tickets::{
-    CONFIG_RELATIVE_PATH, DEFAULT_DISPATCH_AGENT, DEFAULT_DISPATCH_HOST, DispatchPlan,
-    DispatchRequest, FALLBACK_BRANCH_SLUG, GroupedTicket, GroupedTickets, MAX_BRANCH_SLUG_LEN,
-    READY_FOR_AGENT_LABEL, RepoSlug, TicketFilter, TicketFuture, TicketRecord, TicketSource,
-    TicketsConfig, WORKTREE_SETUP_HOOK_RELATIVE_PATH, build_agent_invocation, default_config_path,
-    extract_fallback_blockers, extract_fallback_parent, group_tickets, merge_watched_repos,
-    parse_github_remote_url, parse_tickets_config, plan_worktree_dispatch, slugify_issue_title,
+    ActiveRepoResolution, CONFIG_RELATIVE_PATH, DEFAULT_DISPATCH_AGENT, DEFAULT_DISPATCH_HOST,
+    DispatchPlan, DispatchRequest, FALLBACK_BRANCH_SLUG, GroupedTicket, GroupedTickets,
+    MAX_BRANCH_SLUG_LEN, READY_FOR_AGENT_LABEL, RepoSlug, TicketFilter, TicketFuture, TicketRecord,
+    TicketSource, TicketsConfig, WORKTREE_SETUP_HOOK_RELATIVE_PATH, build_agent_invocation,
+    decode_working_directory_path, default_config_path, extract_fallback_blockers,
+    extract_fallback_parent, group_tickets, match_configured_repo_for_dir,
+    merge_repo_ticket_records, merge_watched_repos, parse_github_remote_url, parse_tickets_config,
+    plan_worktree_dispatch, resolve_active_session_repo, slugify_issue_title,
 };
 pub use tmux_control::{
     DEFAULT_PAUSE_AFTER_SECS, TmuxCommandBlock, TmuxControlEvent, TmuxControlParser,

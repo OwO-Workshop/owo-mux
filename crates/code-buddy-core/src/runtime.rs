@@ -11,9 +11,12 @@ use crate::state_detector::{
 use crate::terminal::{
     TerminalBackend, TerminalEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
 };
+use crate::tickets::decode_working_directory_path;
 
 /// Minimum interval between Layer 2 OS foreground process liveness polls (`tcgetpgrp`).
 const LIVENESS_POLL_INTERVAL_MS: u64 = 500;
+/// Minimum interval between OS/transport working-directory polls (`proc_pidinfo` / remote `tmux`).
+pub const WORKING_DIRECTORY_POLL_INTERVAL_MS: u64 = 1_000;
 
 /// Factory function creating a `TerminalBackend` sized to the current viewport.
 pub type TerminalFactory<T> = fn(TerminalSize) -> Result<T, CoreError>;
@@ -34,12 +37,14 @@ where
     terminals: HashMap<SessionId, T>,
     detectors: HashMap<SessionId, SessionStateDetector>,
     reported_focus: HashMap<SessionId, bool>,
+    last_backend_working_directories: HashMap<SessionId, String>,
     deferred_errors: Vec<CoreError>,
     terminal_factory: TerminalFactory<T>,
     viewport_size: TerminalSize,
     window_focused: bool,
     last_timestamp_ms: u64,
     last_liveness_poll_ms: Option<u64>,
+    last_working_directory_poll_ms: Option<u64>,
 }
 
 impl<S, T> CockpitRuntime<S, T>
@@ -62,12 +67,14 @@ where
             terminals: HashMap::new(),
             detectors: HashMap::new(),
             reported_focus: HashMap::new(),
+            last_backend_working_directories: HashMap::new(),
             deferred_errors: Vec::new(),
             terminal_factory,
             viewport_size,
             window_focused: true,
             last_timestamp_ms: 0,
             last_liveness_poll_ms: None,
+            last_working_directory_poll_ms: None,
         }
     }
 
@@ -103,10 +110,13 @@ where
         title: String,
         working_directory: Option<String>,
     ) -> Result<SessionId, CoreError> {
+        let normalized_dir = working_directory
+            .as_deref()
+            .and_then(decode_working_directory_path);
         let previous_active = self.controller.active_session_id();
         let session_id = self
             .controller
-            .create_session(host_id, title, working_directory)?;
+            .create_session(host_id, title, normalized_dir)?;
 
         let terminal = match (self.terminal_factory)(self.viewport_size) {
             Ok(terminal) => terminal,
@@ -133,10 +143,13 @@ where
         args: Vec<String>,
         working_directory: Option<String>,
     ) -> Result<SessionId, CoreError> {
+        let normalized_dir = working_directory
+            .as_deref()
+            .and_then(decode_working_directory_path);
         let previous_active = self.controller.active_session_id();
-        let session_id =
-            self.controller
-                .create_session(host_id, title, working_directory.clone())?;
+        let session_id = self
+            .controller
+            .create_session(host_id, title, normalized_dir.clone())?;
 
         let terminal = match (self.terminal_factory)(self.viewport_size) {
             Ok(terminal) => terminal,
@@ -152,7 +165,7 @@ where
             host_id: host_id.clone(),
             program,
             args,
-            working_directory,
+            working_directory: normalized_dir,
             initial_size: self.viewport_size,
         });
 
@@ -186,6 +199,7 @@ where
         self.terminals.remove(&session_id);
         self.detectors.remove(&session_id);
         self.reported_focus.remove(&session_id);
+        self.last_backend_working_directories.remove(&session_id);
         let close_result = match self.session_backend.close_session(session_id) {
             Ok(()) | Err(CoreError::UnknownSession(_)) => Ok(()),
             Err(err) => Err(err),
@@ -439,6 +453,24 @@ where
         }
     }
 
+    /// Immediately probes the active Session's OS/transport working directory without waiting for the poll interval.
+    ///
+    /// Forces synchronization with the live backend directory even if an earlier OSC 7 sequence diverged.
+    /// Returns `Ok(true)` if the active Session's tracked `working_directory` changed.
+    pub fn refresh_active_session_working_directory(&mut self) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        if self
+            .detectors
+            .get(&active_id)
+            .is_some_and(SessionStateDetector::is_exited)
+        {
+            return Ok(false);
+        }
+        self.poll_session_working_directory(active_id, true)
+    }
+
     /// Captures a renderable snapshot for the currently focused Session, if any.
     pub fn active_snapshot(&mut self) -> Result<Option<TerminalSnapshot>, CoreError> {
         match self.active_terminal_mut() {
@@ -569,6 +601,13 @@ where
             self.last_liveness_poll_ms = Some(now_ms);
         }
 
+        let should_poll_working_directory = self
+            .last_working_directory_poll_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= WORKING_DIRECTORY_POLL_INTERVAL_MS);
+        if should_poll_working_directory {
+            self.last_working_directory_poll_ms = Some(now_ms);
+        }
+
         let session_ids: Vec<SessionId> = self
             .controller
             .sessions()
@@ -579,13 +618,26 @@ where
         let mut changed = false;
         let mut first_error: Option<CoreError> = None;
         for session_id in session_ids {
+            let is_exited = self
+                .detectors
+                .get(&session_id)
+                .is_some_and(SessionStateDetector::is_exited);
+            if is_exited {
+                continue;
+            }
+
+            if should_poll_working_directory {
+                match self.poll_session_working_directory(session_id, false) {
+                    Ok(updated) => changed |= updated,
+                    Err(err) if first_error.is_none() => first_error = Some(err),
+                    Err(_) => {}
+                }
+            }
+
             let next_status = {
                 let Some(detector) = self.detectors.get_mut(&session_id) else {
                     continue;
                 };
-                if detector.is_exited() {
-                    continue;
-                }
                 if should_poll_liveness
                     && let Some(liveness) = self.session_backend.session_liveness(session_id)
                 {
@@ -605,6 +657,57 @@ where
             Some(err) => Err(err),
             None => Ok(changed),
         }
+    }
+
+    fn poll_session_working_directory(
+        &mut self,
+        session_id: SessionId,
+        force: bool,
+    ) -> Result<bool, CoreError> {
+        let Some(raw_dir) = self.session_backend.session_working_directory(session_id) else {
+            return Ok(false);
+        };
+        let Some(normalized) = decode_working_directory_path(&raw_dir) else {
+            return Ok(false);
+        };
+
+        let backend_changed = self
+            .last_backend_working_directories
+            .get(&session_id)
+            .map(String::as_str)
+            != Some(normalized.as_str());
+        let controller_missing = self
+            .controller
+            .session(session_id)
+            .is_some_and(|session| session.working_directory.is_none());
+
+        if !force && !backend_changed && !controller_missing {
+            return Ok(false);
+        }
+
+        self.last_backend_working_directories
+            .insert(session_id, normalized.clone());
+        self.sync_session_working_directory(session_id, normalized)
+    }
+
+    fn sync_session_working_directory(
+        &mut self,
+        session_id: SessionId,
+        normalized: String,
+    ) -> Result<bool, CoreError> {
+        let already_matches = self
+            .controller
+            .session(session_id)
+            .and_then(|session| session.working_directory.as_deref())
+            == Some(normalized.as_str());
+        if already_matches {
+            return Ok(false);
+        }
+        ignore_unknown_session(
+            self.controller
+                .set_session_working_directory(session_id, normalized),
+        )?;
+        Ok(self.controller.session(session_id).is_some())
     }
 
     fn write_user_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
@@ -665,10 +768,14 @@ where
                 TerminalEvent::PtyWrite(reply_bytes) => ignore_unknown_session(
                     self.session_backend.write_input(session_id, &reply_bytes),
                 ),
-                TerminalEvent::WorkingDirectoryChanged(pwd) => ignore_unknown_session(
-                    self.controller
-                        .set_session_working_directory(session_id, pwd),
-                ),
+                TerminalEvent::WorkingDirectoryChanged(pwd) => {
+                    if let Some(normalized) = decode_working_directory_path(&pwd) {
+                        self.sync_session_working_directory(session_id, normalized)
+                            .map(|_| ())
+                    } else {
+                        Ok(())
+                    }
+                }
                 TerminalEvent::Bell
                 | TerminalEvent::DesktopNotification { .. }
                 | TerminalEvent::ProgressReport { .. }
