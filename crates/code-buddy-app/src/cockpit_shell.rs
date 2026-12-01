@@ -472,21 +472,40 @@ impl CockpitShell {
         self._control_listener = None;
     }
 
+    /// Verifies that the main Code Buddy GPUI window is still open before mutating state (`PROG-064`).
+    fn ensure_window_activatable(&self, cx: &Context<Self>) -> Result<(), ControlError> {
+        if !cx.windows().contains(&self.window_handle) {
+            return Err(ControlError::ExecutionFailed(
+                "failed to activate Code Buddy window: window not found".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Raises Code Buddy to the macOS foreground, makes the window key, and focuses the active terminal pane.
+    ///
+    /// Defers `cx.activate(true)` (`[NSApp activateIgnoringOtherApps:YES]`) onto the next foreground
+    /// turn after `window_handle.update` returns so synchronous AppKit `windowDidBecomeKey:` callbacks
+    /// never re-enter GPUI while `AppCell` is mutably borrowed by `poll_task`.
     fn activate_foreground_window(&mut self, cx: &mut Context<Self>) -> Result<(), ControlError> {
+        self.ensure_window_activatable(cx)?;
         let focus_handle = self.focus_handle.clone();
         self.window_handle
-            .update(cx, |_root, window, cx| {
-                cx.activate(true);
-                window.activate_window();
+            .update(cx, |_root, window, _cx| {
                 focus_handle.focus(window);
+                window.activate_window();
                 window.refresh();
             })
             .map_err(|err| {
                 ControlError::ExecutionFailed(format!(
                     "failed to activate Code Buddy window: {err}"
                 ))
-            })
+            })?;
+        cx.spawn(async move |_this, cx| {
+            let _ = cx.update(|cx| cx.activate(true));
+        })
+        .detach();
+        Ok(())
     }
 
     /// Restores the default Panel visibility layout (`Cmd+Shift+0`) so hidden Sidebar/Buddies can always return.
@@ -801,6 +820,15 @@ impl CockpitShell {
                 session_id,
                 activate,
             } => {
+                if self.runtime.controller().session(session_id).is_none() {
+                    return (
+                        Err(ControlError::Core(CoreError::UnknownSession(session_id))),
+                        false,
+                    );
+                }
+                if activate && let Err(err) = self.ensure_window_activatable(cx) {
+                    return (Err(err), false);
+                }
                 if let Err(err) = self.runtime.focus_session(session_id) {
                     return (Err(ControlError::Core(err)), false);
                 }
@@ -850,6 +878,9 @@ impl CockpitShell {
                 args,
                 activate,
             } => {
+                if activate && let Err(err) = self.ensure_window_activatable(cx) {
+                    return (Err(err), false);
+                }
                 let target_host = host_id.unwrap_or_else(|| HostId::new(LOCAL_HOST_ID));
                 let label_number = self.next_session_label_number;
                 let session_title =

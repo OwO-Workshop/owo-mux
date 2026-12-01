@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(any(test, feature = "sim"))]
@@ -1189,7 +1189,10 @@ impl ControlCommand {
                 activate,
             } => {
                 map.insert("session_id".into(), session_id_to_json(*session_id));
-                map.insert("activate".into(), JsonValue::Bool(*activate));
+                // Omit default `activate: true` on the wire so newer CLI clients remain compatible with older listeners.
+                if !*activate {
+                    map.insert("activate".into(), JsonValue::Bool(false));
+                }
             }
             Self::Activate => {}
             Self::ListTickets { state, repository } => {
@@ -1226,7 +1229,10 @@ impl ControlCommand {
                         JsonValue::Array(args.iter().cloned().map(JsonValue::String).collect()),
                     );
                 }
-                map.insert("activate".into(), JsonValue::Bool(*activate));
+                // Omit default `activate: true` on the wire so newer CLI clients remain compatible with older listeners.
+                if !*activate {
+                    map.insert("activate".into(), JsonValue::Bool(false));
+                }
             }
             Self::DispatchTicket {
                 ticket_id,
@@ -2106,49 +2112,11 @@ pub struct HealthReport {
 }
 
 impl HealthReport {
-    /// Builds a `not_running` report for a missing or refused control socket.
-    pub fn not_running(socket_path: String, detail: String) -> Self {
+    /// Builds a diagnostic `HealthReport` for client-side or non-`ok` probe states (`not_running`,
+    /// `disabled`, `ui_stalled`, or `error`) with a human-readable `detail` message.
+    pub fn with_detail(status: HealthStatus, socket_path: String, detail: String) -> Self {
         Self {
-            status: HealthStatus::NotRunning,
-            pid: None,
-            socket_path,
-            heartbeat_age_ms: None,
-            allow_orchestrate: None,
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            detail: Some(detail),
-        }
-    }
-
-    /// Builds a `disabled` report when the control socket is unconfigured or does not expose `"health"`.
-    pub fn disabled(socket_path: String, detail: String) -> Self {
-        Self {
-            status: HealthStatus::Disabled,
-            pid: None,
-            socket_path,
-            heartbeat_age_ms: None,
-            allow_orchestrate: None,
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            detail: Some(detail),
-        }
-    }
-
-    /// Builds a `ui_stalled` report when a live socket failed to reply within the probe timeout.
-    pub fn ui_stalled_probe(socket_path: String, detail: String) -> Self {
-        Self {
-            status: HealthStatus::UiStalled,
-            pid: None,
-            socket_path,
-            heartbeat_age_ms: None,
-            allow_orchestrate: None,
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            detail: Some(detail),
-        }
-    }
-
-    /// Builds an `error` report for unsafe socket paths, invalid configuration, or protocol failures.
-    pub fn error(socket_path: String, detail: String) -> Self {
-        Self {
-            status: HealthStatus::Error,
+            status,
             pid: None,
             socket_path,
             heartbeat_age_ms: None,
@@ -2173,6 +2141,7 @@ impl HealthReport {
             JsonValue::String(self.socket_path.clone()),
         );
         if let Some(age_ms) = self.heartbeat_age_ms {
+            // Clamp age telemetry at i64::MAX (~292 million years) because JsonValue::Integer is signed (`PROG-072`).
             obj.insert(
                 "heartbeat_age_ms".into(),
                 JsonValue::Integer(i64::try_from(age_ms).unwrap_or(i64::MAX)),
@@ -2276,16 +2245,13 @@ impl HealthReport {
     }
 }
 
-/// Returns the current wall-clock Unix epoch timestamp in milliseconds, clamped to `[1, u64::MAX]`.
-///
-/// A minimum of `1` ensures any recorded heartbeat is distinct from the uninitialized `0` sentinel
-/// stored inside `UiHeartbeat`'s `AtomicU64`.
+/// Returns the current wall-clock Unix epoch timestamp in milliseconds, clamped to `u64::MAX`.
 pub fn current_epoch_ms() -> u64 {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis());
-    // Clamp epoch milliseconds to u64::MAX (~584 million years) and >= 1 to stay distinct from uninitialized 0.
-    u64::try_from(millis).unwrap_or(u64::MAX).max(1)
+    // Clamp epoch milliseconds to u64::MAX (~584 million years) so timestamps never overflow (`PROG-072`).
+    u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
 /// Pure UI-loop heartbeat watchdog evaluator (`RULE-024`, `PROG-039`, `PROG-013`).
@@ -2313,9 +2279,12 @@ pub fn evaluate_ui_heartbeat(
 /// Lock-free GPUI main-thread heartbeat tracker shared between `CockpitShell::poll_task` and
 /// the `control.sock` client thread (`PROG-013`, `PROG-077`).
 ///
-/// Internally stores `0` to denote "no heartbeat recorded yet" and maps it to `None` at the API boundary (`PROG-055`).
+/// Tracks presence explicitly with `has_beat: AtomicBool` so `0` is never overloaded as a magic
+/// sentinel (`PROG-055`). `record_beat` writes `last_beat_epoch_ms` before setting `has_beat`
+/// (`Release`), and `last_beat_epoch_ms` reads `has_beat` (`Acquire`) before reading the timestamp.
 #[derive(Debug)]
 pub struct UiHeartbeat {
+    has_beat: AtomicBool,
     last_beat_epoch_ms: AtomicU64,
     stall_threshold_ms: u64,
 }
@@ -2323,13 +2292,17 @@ pub struct UiHeartbeat {
 impl UiHeartbeat {
     /// Constructs a `UiHeartbeat` with an explicit initial beat and stall threshold in milliseconds.
     pub const fn new(initial_epoch_ms: Option<u64>, stall_threshold_ms: u64) -> Self {
-        let initial = match initial_epoch_ms {
-            Some(ms) => ms,
-            None => 0,
-        };
-        Self {
-            last_beat_epoch_ms: AtomicU64::new(initial),
-            stall_threshold_ms,
+        match initial_epoch_ms {
+            Some(ms) => Self {
+                has_beat: AtomicBool::new(true),
+                last_beat_epoch_ms: AtomicU64::new(ms),
+                stall_threshold_ms,
+            },
+            None => Self {
+                has_beat: AtomicBool::new(false),
+                last_beat_epoch_ms: AtomicU64::new(0),
+                stall_threshold_ms,
+            },
         }
     }
 
@@ -2343,8 +2316,8 @@ impl UiHeartbeat {
 
     /// Records a UI-loop heartbeat timestamp in epoch milliseconds without taking any lock.
     pub fn record_beat(&self, epoch_ms: u64) {
-        self.last_beat_epoch_ms
-            .store(epoch_ms.max(1), Ordering::Release);
+        self.last_beat_epoch_ms.store(epoch_ms, Ordering::Release);
+        self.has_beat.store(true, Ordering::Release);
     }
 
     /// Records the current wall-clock epoch millisecond timestamp as the latest UI-loop heartbeat.
@@ -2354,13 +2327,10 @@ impl UiHeartbeat {
 
     /// Reads the latest recorded heartbeat epoch millisecond timestamp, or `None` if never recorded.
     pub fn last_beat_epoch_ms(&self) -> Option<u64> {
-        let raw = self.last_beat_epoch_ms.load(Ordering::Acquire);
-        if raw == 0 { None } else { Some(raw) }
-    }
-
-    /// Returns the stall threshold in milliseconds configured on this tracker.
-    pub const fn stall_threshold_ms(&self) -> u64 {
-        self.stall_threshold_ms
+        if !self.has_beat.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.last_beat_epoch_ms.load(Ordering::Acquire))
     }
 
     /// Evaluates a read-only `HealthReport` at an explicit `now_epoch_ms` value seam (`PROG-039`).
@@ -2478,20 +2448,25 @@ pub fn encode_control_health_request(id: i64) -> String {
     JsonValue::Object(req).to_json_string()
 }
 
-/// Parses and validates a JSON-RPC 2.0 `"health"` response line returned by `UnixControlListener`.
-pub fn decode_control_health_response(
+/// Shared JSON-RPC 2.0 response envelope parser for `control.sock` replies (`RULE-027`).
+enum JsonRpcResponsePayload {
+    Result(JsonValue),
+    Error { code: i64, message: String },
+}
+
+fn decode_jsonrpc_response_envelope(
     expected_id: i64,
     line: &str,
-) -> Result<HealthReport, ControlError> {
+) -> Result<JsonRpcResponsePayload, ControlError> {
     let parsed = parse_json(line.trim())?;
     let Some(obj) = parsed.as_object() else {
         return Err(ControlError::ParseError(
-            "control socket health response must be a JSON object".into(),
+            "control socket response must be a JSON object".into(),
         ));
     };
     if obj.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
         return Err(ControlError::ParseError(
-            "control socket health response missing `jsonrpc: \"2.0\"`".into(),
+            "control socket response missing `jsonrpc: \"2.0\"`".into(),
         ));
     }
     if let Some(error_obj) = obj.get("error").and_then(JsonValue::as_object) {
@@ -2502,22 +2477,33 @@ pub fn decode_control_health_response(
         let message = error_obj
             .get("message")
             .and_then(JsonValue::as_str)
-            .unwrap_or("control socket health error")
+            .unwrap_or("control socket error")
             .to_string();
-        return Err(match code {
-            JSONRPC_METHOD_NOT_FOUND => ControlError::MethodNotFound(message),
-            _ => ControlError::ExecutionFailed(message),
-        });
+        return Ok(JsonRpcResponsePayload::Error { code, message });
     }
     if obj.get("id").and_then(JsonValue::as_i64) != Some(expected_id) {
         return Err(ControlError::ParseError(format!(
-            "control socket health response id did not match expected request id {expected_id}"
+            "control socket response id did not match expected request id {expected_id}"
         )));
     }
-    let result = obj.get("result").ok_or_else(|| {
-        ControlError::ParseError("control socket health response missing `result`".into())
+    let result = obj.get("result").cloned().ok_or_else(|| {
+        ControlError::ParseError("control socket response missing `result`".into())
     })?;
-    HealthReport::from_json(result)
+    Ok(JsonRpcResponsePayload::Result(result))
+}
+
+/// Parses and validates a JSON-RPC 2.0 `"health"` response line returned by `UnixControlListener`.
+pub fn decode_control_health_response(
+    expected_id: i64,
+    line: &str,
+) -> Result<HealthReport, ControlError> {
+    match decode_jsonrpc_response_envelope(expected_id, line)? {
+        JsonRpcResponsePayload::Result(result) => HealthReport::from_json(&result),
+        JsonRpcResponsePayload::Error { code, message } => Err(match code {
+            JSONRPC_METHOD_NOT_FOUND => ControlError::MethodNotFound(message),
+            _ => ControlError::ExecutionFailed(message),
+        }),
+    }
 }
 
 /// Builds a compact JSON-RPC 2.0 `tools/call` request line for `UnixControlClient`.
@@ -2541,28 +2527,9 @@ pub fn decode_control_socket_response(
     tier: CapabilityTier,
     line: &str,
 ) -> Result<JsonValue, ControlError> {
-    let parsed = parse_json(line.trim())?;
-    let Some(obj) = parsed.as_object() else {
-        return Err(ControlError::ParseError(
-            "control socket response must be a JSON object".into(),
-        ));
-    };
-    if obj.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
-        return Err(ControlError::ParseError(
-            "control socket response missing `jsonrpc: \"2.0\"`".into(),
-        ));
-    }
-    if let Some(error_obj) = obj.get("error").and_then(JsonValue::as_object) {
-        let code = error_obj
-            .get("code")
-            .and_then(JsonValue::as_i64)
-            .unwrap_or(JSONRPC_INTERNAL_ERROR);
-        let message = error_obj
-            .get("message")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("control socket error")
-            .to_string();
-        return Err(match code {
+    match decode_jsonrpc_response_envelope(expected_id, line)? {
+        JsonRpcResponsePayload::Result(result) => Ok(result),
+        JsonRpcResponsePayload::Error { code, message } => Err(match code {
             JSONRPC_CAPABILITY_DENIED => ControlError::CapabilityDenied {
                 tool: tool_name.into(),
                 tier,
@@ -2573,16 +2540,8 @@ pub fn decode_control_socket_response(
                 message,
             },
             _ => ControlError::ExecutionFailed(message),
-        });
+        }),
     }
-    if obj.get("id").and_then(JsonValue::as_i64) != Some(expected_id) {
-        return Err(ControlError::ParseError(format!(
-            "control socket response id did not match expected request id {expected_id}"
-        )));
-    }
-    obj.get("result")
-        .cloned()
-        .ok_or_else(|| ControlError::ParseError("control socket response missing `result`".into()))
 }
 
 /// Formats a compact, RFC 8259-escaped JSON-RPC 2.0 error response line.

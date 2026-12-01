@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use code_buddy_core::{
     ControlCommand, ControlError, ControlServer, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH,
-    HealthReport, JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR, JsonValue,
+    HealthReport, HealthStatus, JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR, JsonValue,
     MAX_CONTROL_MESSAGE_BYTES, McpConfig, McpPolicy, McpServer, UiHeartbeat,
     decode_control_health_response, decode_control_socket_response, encode_control_health_request,
     encode_control_socket_request, handle_control_socket_line_with_health, jsonrpc_error_line,
@@ -26,8 +26,11 @@ const CONTROL_SOCKET_MODE: u32 = 0o600;
 const POSIX_STICKY_BIT: u32 = 0o1000;
 /// POSIX group/other permission bits that must be zero on user-only sockets.
 const GROUP_AND_OTHER_BITS: u32 = 0o077;
-/// Maximum simultaneous client connections accepted by `UnixControlListener` so no rogue caller can exhaust threads.
+/// Maximum simultaneous general client connections accepted by `UnixControlListener` so no rogue caller can exhaust threads.
 const MAX_CONCURRENT_CONTROL_CLIENTS: usize = 16;
+/// Reserved overflow slots exclusively serving one-shot `"health"`/`"ping"` probes when all general
+/// slots are saturated by blocked `tools/call` clients during a UI stall (`PROG-013`).
+const MAX_HEALTH_OVERFLOW_CLIENTS: usize = 4;
 /// Per-operation read/write timeout on `control.sock` streams so a stalled client never blocks cleanup.
 const CONTROL_SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tight read/write timeout for `code-buddy health` probes so a wedged listener can never hang the CLI (`PROG-013`).
@@ -42,7 +45,7 @@ const MAX_EOL_BYTES: usize = 2;
 pub enum CliError {
     /// A flag requiring a path value was missing its argument or followed by another flag.
     MissingValue(&'static str),
-    /// An unrecognized argument was passed to `code-buddy` or `code-buddy mcp`.
+    /// An unrecognized argument was passed to `code-buddy`, `code-buddy mcp`, or `code-buddy health`.
     UnknownArgument {
         command: &'static str,
         argument: String,
@@ -280,6 +283,7 @@ impl UnixControlListener {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let active_clients = Arc::new(AtomicUsize::new(0));
+        let health_overflow_clients = Arc::new(AtomicUsize::new(0));
         let dispatch_arc: DispatchFn = Arc::new(dispatcher);
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_socket_path = Arc::new(socket_path.clone());
@@ -295,6 +299,7 @@ impl UnixControlListener {
                     dispatch_arc,
                     thread_shutdown,
                     active_clients,
+                    health_overflow_clients,
                 );
             })
             .map_err(|err| {
@@ -473,9 +478,9 @@ impl Drop for ActiveClientGuard {
     }
 }
 
-fn try_acquire_client_slot(counter: &Arc<AtomicUsize>) -> Option<ActiveClientGuard> {
+fn try_acquire_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Option<ActiveClientGuard> {
     let mut current = counter.load(Ordering::SeqCst);
-    while current < MAX_CONCURRENT_CONTROL_CLIENTS {
+    while current < limit {
         match counter.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => {
                 return Some(ActiveClientGuard {
@@ -488,6 +493,7 @@ fn try_acquire_client_slot(counter: &Arc<AtomicUsize>) -> Option<ActiveClientGua
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn accept_loop(
     listener: UnixListener,
     policy: McpPolicy,
@@ -496,6 +502,7 @@ fn accept_loop(
     dispatcher: DispatchFn,
     shutdown: Arc<AtomicBool>,
     active_clients: Arc<AtomicUsize>,
+    health_overflow_clients: Arc<AtomicUsize>,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
@@ -503,34 +510,62 @@ fn accept_loop(
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                let Some(slot_guard) = try_acquire_client_slot(&active_clients) else {
-                    let mut busy_stream = stream;
-                    let busy_line = jsonrpc_error_line(
-                        JsonValue::Null,
-                        JSONRPC_INTERNAL_ERROR,
-                        "control socket busy: too many concurrent clients",
-                    );
-                    let _ = writeln!(busy_stream, "{busy_line}");
+                if let Some(slot_guard) =
+                    try_acquire_slot(&active_clients, MAX_CONCURRENT_CONTROL_CLIENTS)
+                {
+                    let client_dispatch = Arc::clone(&dispatcher);
+                    let client_socket_path = Arc::clone(&socket_path);
+                    let client_heartbeat = Arc::clone(&heartbeat);
+                    let spawn_result = thread::Builder::new()
+                        .name("code-buddy-control-client".into())
+                        .spawn(move || {
+                            let _guard = slot_guard;
+                            handle_client_stream(
+                                stream,
+                                policy,
+                                client_socket_path,
+                                client_heartbeat,
+                                client_dispatch,
+                            );
+                        });
+                    if let Err(err) = spawn_result {
+                        eprintln!("code-buddy failed to spawn control client thread: {err}");
+                    }
                     continue;
-                };
-                let client_dispatch = Arc::clone(&dispatcher);
-                let client_socket_path = Arc::clone(&socket_path);
-                let client_heartbeat = Arc::clone(&heartbeat);
-                let spawn_result = thread::Builder::new()
-                    .name("code-buddy-control-client".into())
-                    .spawn(move || {
-                        let _guard = slot_guard;
-                        handle_client_stream(
-                            stream,
-                            policy,
-                            client_socket_path,
-                            client_heartbeat,
-                            client_dispatch,
-                        );
-                    });
-                if let Err(err) = spawn_result {
-                    eprintln!("code-buddy failed to spawn control client thread: {err}");
                 }
+
+                // When all general client slots are occupied (e.g. blocked `tools/call` requests during
+                // a UI stall), use a dedicated overflow pool to serve one-shot `"health"`/`"ping"` probes
+                // while rejecting `tools/call` as busy (`PROG-013`).
+                if let Some(overflow_guard) =
+                    try_acquire_slot(&health_overflow_clients, MAX_HEALTH_OVERFLOW_CLIENTS)
+                {
+                    let client_socket_path = Arc::clone(&socket_path);
+                    let client_heartbeat = Arc::clone(&heartbeat);
+                    let spawn_result = thread::Builder::new()
+                        .name("code-buddy-health-overflow".into())
+                        .spawn(move || {
+                            let _guard = overflow_guard;
+                            handle_health_overflow_stream(
+                                stream,
+                                policy,
+                                client_socket_path,
+                                client_heartbeat,
+                            );
+                        });
+                    if let Err(err) = spawn_result {
+                        eprintln!("code-buddy failed to spawn health overflow thread: {err}");
+                    }
+                    continue;
+                }
+
+                let mut busy_stream = stream;
+                let busy_line = jsonrpc_error_line(
+                    JsonValue::Null,
+                    JSONRPC_INTERNAL_ERROR,
+                    "control socket busy: too many concurrent clients",
+                );
+                let _ = writeln!(busy_stream, "{busy_line}");
             }
             Err(err) => {
                 if shutdown.load(Ordering::SeqCst) {
@@ -539,6 +574,52 @@ fn accept_loop(
                 eprintln!("code-buddy control socket accept error: {err}");
             }
         }
+    }
+}
+
+fn handle_health_overflow_stream(
+    stream: UnixStream,
+    policy: McpPolicy,
+    socket_path: Arc<PathBuf>,
+    heartbeat: Arc<UiHeartbeat>,
+) {
+    if stream.set_read_timeout(Some(HEALTH_PROBE_TIMEOUT)).is_err()
+        || stream
+            .set_write_timeout(Some(HEALTH_PROBE_TIMEOUT))
+            .is_err()
+    {
+        return;
+    }
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    match read_bounded_line_raw(&mut reader, MAX_CONTROL_MESSAGE_BYTES, false) {
+        Ok(Some(line)) if !line.trim().is_empty() => {
+            let response = handle_control_socket_line_with_health(
+                &line,
+                policy,
+                || {
+                    heartbeat
+                        .snapshot_now(std::process::id(), &socket_path, policy.allow_orchestrate)
+                        .to_json()
+                },
+                |_cmd| {
+                    Err(ControlError::Io {
+                        context: "control socket busy".into(),
+                        message: "too many concurrent clients".into(),
+                    })
+                },
+            );
+            let _ = writeln!(writer, "{response}");
+            let _ = writer.flush();
+        }
+        Err(ReadLineError::Parse(msg)) => {
+            let err_line = jsonrpc_error_line(JsonValue::Null, JSONRPC_PARSE_ERROR, &msg);
+            let _ = writeln!(writer, "{err_line}");
+            let _ = writer.flush();
+        }
+        _ => {}
     }
 }
 
@@ -663,26 +744,28 @@ pub fn probe_control_socket_health_with_timeout(
 ) -> HealthReport {
     let path_display = socket_path.display().to_string();
     if let Err(err) = validate_unix_socket_path(socket_path) {
-        return HealthReport::error(path_display, err.to_string());
+        return HealthReport::with_detail(HealthStatus::Error, path_display, err.to_string());
     }
 
     let meta = match fs::symlink_metadata(socket_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            return HealthReport::not_running(
+            return HealthReport::with_detail(
+                HealthStatus::NotRunning,
                 path_display,
                 format!("control socket not found ({err})"),
             );
         }
         Err(err) => {
-            return HealthReport::error(
+            return HealthReport::with_detail(
+                HealthStatus::Error,
                 path_display,
                 format!("failed to inspect control socket: {err}"),
             );
         }
     };
     if let Err(err) = validate_socket_metadata(socket_path, &meta) {
-        return HealthReport::error(path_display, err.to_string());
+        return HealthReport::with_detail(HealthStatus::Error, path_display, err.to_string());
     }
 
     let mut stream = match UnixStream::connect(socket_path) {
@@ -693,19 +776,22 @@ pub fn probe_control_socket_health_with_timeout(
                 ErrorKind::ConnectionRefused | ErrorKind::NotFound
             ) =>
         {
-            return HealthReport::not_running(
+            return HealthReport::with_detail(
+                HealthStatus::NotRunning,
                 path_display,
                 format!("control socket is not accepting connections ({err})"),
             );
         }
         Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-            return HealthReport::ui_stalled_probe(
+            return HealthReport::with_detail(
+                HealthStatus::UiStalled,
                 path_display,
                 format!("timed out connecting to control socket ({err})"),
             );
         }
         Err(err) => {
-            return HealthReport::error(
+            return HealthReport::with_detail(
+                HealthStatus::Error,
                 path_display,
                 format!("failed to connect to control socket: {err}"),
             );
@@ -713,13 +799,15 @@ pub fn probe_control_socket_health_with_timeout(
     };
 
     if let Err(err) = stream.set_read_timeout(Some(timeout)) {
-        return HealthReport::error(
+        return HealthReport::with_detail(
+            HealthStatus::Error,
             path_display,
             format!("failed to configure health probe read timeout: {err}"),
         );
     }
     if let Err(err) = stream.set_write_timeout(Some(timeout)) {
-        return HealthReport::error(
+        return HealthReport::with_detail(
+            HealthStatus::Error,
             path_display,
             format!("failed to configure health probe write timeout: {err}"),
         );
@@ -728,22 +816,25 @@ pub fn probe_control_socket_health_with_timeout(
     let request_line = encode_control_health_request(SOCKET_CLIENT_REQUEST_ID);
     if let Err(err) = writeln!(stream, "{request_line}").and_then(|()| stream.flush()) {
         if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
-            return HealthReport::ui_stalled_probe(
+            return HealthReport::with_detail(
+                HealthStatus::UiStalled,
                 path_display,
                 format!("timed out sending health probe ({err})"),
             );
         }
-        return HealthReport::error(
+        return HealthReport::with_detail(
+            HealthStatus::Error,
             path_display,
             format!("failed to write health probe request: {err}"),
         );
     }
 
     let mut reader = BufReader::new(stream);
-    let response_line = match read_bounded_line_raw(&mut reader, MAX_CONTROL_MESSAGE_BYTES) {
+    let response_line = match read_bounded_line_raw(&mut reader, MAX_CONTROL_MESSAGE_BYTES, false) {
         Ok(Some(line)) => line,
         Ok(None) => {
-            return HealthReport::error(
+            return HealthReport::with_detail(
+                HealthStatus::Error,
                 path_display,
                 "control socket closed before replying to health probe".into(),
             );
@@ -751,26 +842,30 @@ pub fn probe_control_socket_health_with_timeout(
         Err(ReadLineError::Io(err))
             if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
         {
-            return HealthReport::ui_stalled_probe(
+            return HealthReport::with_detail(
+                HealthStatus::UiStalled,
                 path_display,
                 format!("timed out waiting for health probe response ({err})"),
             );
         }
         Err(ReadLineError::Io(err)) => {
-            return HealthReport::error(
+            return HealthReport::with_detail(
+                HealthStatus::Error,
                 path_display,
                 format!("failed to read health probe response: {err}"),
             );
         }
         Err(ReadLineError::Parse(msg)) => {
-            return HealthReport::error(path_display, msg);
+            return HealthReport::with_detail(HealthStatus::Error, path_display, msg);
         }
     };
 
     match decode_control_health_response(SOCKET_CLIENT_REQUEST_ID, &response_line) {
         Ok(report) => report,
-        Err(ControlError::MethodNotFound(msg)) => HealthReport::disabled(path_display, msg),
-        Err(err) => HealthReport::error(path_display, err.to_string()),
+        Err(ControlError::MethodNotFound(msg)) => {
+            HealthReport::with_detail(HealthStatus::Disabled, path_display, msg)
+        }
+        Err(err) => HealthReport::with_detail(HealthStatus::Error, path_display, err.to_string()),
     }
 }
 
@@ -782,14 +877,19 @@ pub fn run_health_cli(socket_path_override: Option<PathBuf>) -> HealthReport {
         {
             Ok(path) => path,
             Err(err) => {
-                return HealthReport::error(override_path.display().to_string(), err.to_string());
+                return HealthReport::with_detail(
+                    HealthStatus::Error,
+                    override_path.display().to_string(),
+                    err.to_string(),
+                );
             }
         },
         None => {
             let config = match McpConfig::load_default() {
                 Ok(config) => config,
                 Err(err) => {
-                    return HealthReport::error(
+                    return HealthReport::with_detail(
+                        HealthStatus::Error,
                         DEFAULT_CONTROL_SOCKET_RELATIVE_PATH.into(),
                         err.to_string(),
                     );
@@ -799,7 +899,8 @@ pub fn run_health_cli(socket_path_override: Option<PathBuf>) -> HealthReport {
                 .map(|home| home.trim().is_empty())
                 .unwrap_or(true);
             if config.socket_path.is_none() && home_missing {
-                return HealthReport::disabled(
+                return HealthReport::with_detail(
+                    HealthStatus::Disabled,
                     DEFAULT_CONTROL_SOCKET_RELATIVE_PATH.into(),
                     "control socket is not configured (HOME is unset and no --socket or [mcp].socket_path was provided)"
                         .into(),
@@ -812,7 +913,11 @@ pub fn run_health_cli(socket_path_override: Option<PathBuf>) -> HealthReport {
                         || DEFAULT_CONTROL_SOCKET_RELATIVE_PATH.to_string(),
                         |path| path.display().to_string(),
                     );
-                    return HealthReport::error(display, err.to_string());
+                    return HealthReport::with_detail(
+                        HealthStatus::Error,
+                        display,
+                        err.to_string(),
+                    );
                 }
             }
         }
@@ -948,7 +1053,7 @@ fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<Option<String>, ControlError> {
-    read_bounded_line_raw(reader, max_bytes).map_err(|err| match err {
+    read_bounded_line_raw(reader, max_bytes, true).map_err(|err| match err {
         ReadLineError::Io(io_err) => ControlError::Io {
             context: "read JSON-RPC line".into(),
             message: io_err.to_string(),
@@ -960,6 +1065,7 @@ fn read_bounded_line<R: BufRead>(
 fn read_bounded_line_raw<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
+    drain_on_overflow: bool,
 ) -> Result<Option<String>, ReadLineError> {
     // Allow `max_bytes` payload + `\r\n` + 1 sentinel byte to detect overflow cleanly (`PROG-072`).
     let read_cap = max_bytes.saturating_add(MAX_EOL_BYTES).saturating_add(1);
@@ -983,7 +1089,7 @@ fn read_bounded_line_raw<R: BufRead>(
     }
 
     if buffer.len() > max_bytes {
-        if !ended_with_newline {
+        if drain_on_overflow && !ended_with_newline {
             drain_until_newline(reader).map_err(ReadLineError::Io)?;
         }
         return Err(ReadLineError::Parse(format!(

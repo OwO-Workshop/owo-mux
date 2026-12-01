@@ -1224,15 +1224,26 @@ fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() 
         Err(ControlError::InvalidParams { .. })
     ));
 
-    // `focus_session` defaults `activate` to true and respects explicit false/true.
+    // `focus_session` defaults `activate` to true (omitted or null) and respects explicit false/true.
     let mut focus_default = BTreeMap::new();
     focus_default.insert("session_id".into(), JsonValue::Integer(1));
+    let focus_default_cmd =
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(focus_default))?;
     assert_eq!(
-        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(focus_default))?,
+        focus_default_cmd,
         ControlCommand::FocusSession {
             session_id: SessionId::new(1),
             activate: true,
         }
+    );
+    // Rolling-upgrade safety: default `activate: true` is omitted on the wire.
+    assert_eq!(focus_default_cmd.to_wire_params().get("activate"), None);
+    let mut focus_null_activate = BTreeMap::new();
+    focus_null_activate.insert("session_id".into(), JsonValue::Integer(1));
+    focus_null_activate.insert("activate".into(), JsonValue::Null);
+    assert_eq!(
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(focus_null_activate))?,
+        focus_default_cmd
     );
     let mut focus_no_activate = BTreeMap::new();
     focus_no_activate.insert("session_id".into(), JsonValue::Integer(1));
@@ -1245,6 +1256,10 @@ fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() 
             session_id: SessionId::new(1),
             activate: false,
         }
+    );
+    assert_eq!(
+        focus_cmd.to_wire_params().get("activate"),
+        Some(&JsonValue::Bool(false))
     );
     assert_eq!(
         ControlCommand::from_tool_call(focus_cmd.tool_name(), &focus_cmd.to_wire_params())?,
@@ -1260,13 +1275,20 @@ fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() 
         Err(ControlError::InvalidParams { .. })
     ));
 
-    // `create_session` defaults `activate` to true and preserves explicit false across wire round-trip.
+    // `create_session` defaults `activate` to true (omitted or null) and preserves explicit false across wire round-trip.
     let create_default =
         ControlCommand::from_tool_call("create_session", &JsonValue::Object(BTreeMap::new()))?;
     assert!(matches!(
         create_default,
         ControlCommand::CreateSession { activate: true, .. }
     ));
+    assert_eq!(create_default.to_wire_params().get("activate"), None);
+    let mut create_null_activate = BTreeMap::new();
+    create_null_activate.insert("activate".into(), JsonValue::Null);
+    assert_eq!(
+        ControlCommand::from_tool_call("create_session", &JsonValue::Object(create_null_activate))?,
+        create_default
+    );
     let mut create_silent_args = BTreeMap::new();
     create_silent_args.insert("title".into(), JsonValue::String("bg".into()));
     create_silent_args.insert("activate".into(), JsonValue::Bool(false));
@@ -1450,6 +1472,26 @@ fn ui_heartbeat_watchdog_boundaries_and_health_socket_protocol() -> TestResult {
     let decoded: HealthReport = decode_control_health_response(7, &resp_line)?;
     assert_eq!(decoded, ok_report);
 
+    // Explicit `None` vs `Some(0)` stay distinct (no 0-sentinel leak, `PROG-055`).
+    let empty_hb = UiHeartbeat::new(None, threshold);
+    assert_eq!(empty_hb.last_beat_epoch_ms(), None);
+    let zero_hb = UiHeartbeat::new(Some(0), threshold);
+    assert_eq!(zero_hb.last_beat_epoch_ms(), Some(0));
+    assert_eq!(
+        zero_hb
+            .snapshot_at(threshold, 1, Path::new("/tmp/cb.sock"), false)
+            .status,
+        HealthStatus::Ok
+    );
+    assert_eq!(
+        zero_hb
+            .snapshot_at(threshold + 1, 1, Path::new("/tmp/cb.sock"), false)
+            .status,
+        HealthStatus::UiStalled
+    );
+    empty_hb.record_beat(0);
+    assert_eq!(empty_hb.last_beat_epoch_ms(), Some(0));
+
     // Server rejecting `"health"` with -32601 maps cleanly to ControlError::MethodNotFound.
     let unsupported_resp =
         code_buddy_core::handle_control_socket_line(&req_line, McpPolicy::default(), |_cmd| {
@@ -1458,6 +1500,30 @@ fn ui_heartbeat_watchdog_boundaries_and_health_socket_protocol() -> TestResult {
     assert!(matches!(
         decode_control_health_response(7, &unsupported_resp),
         Err(ControlError::MethodNotFound(_))
+    ));
+
+    // Malformed health payloads and mismatched response IDs return typed ParseError.
+    assert!(matches!(
+        decode_control_health_response(99, &resp_line),
+        Err(ControlError::ParseError(_))
+    ));
+    assert!(matches!(
+        decode_control_health_response(
+            7,
+            r#"{"jsonrpc":"2.0","id":7,"result":{"status":"bogus","socket_path":"/tmp/cb.sock","version":"0.1.0"}}"#
+        ),
+        Err(ControlError::ParseError(_))
+    ));
+    assert!(matches!(
+        decode_control_health_response(
+            7,
+            r#"{"jsonrpc":"2.0","id":7,"result":{"status":"ok","pid":"not-a-num","socket_path":"/tmp/cb.sock","version":"0.1.0"}}"#
+        ),
+        Err(ControlError::ParseError(_))
+    ));
+    assert!(matches!(
+        HealthReport::from_json(&JsonValue::Null),
+        Err(ControlError::ParseError(_))
     ));
     Ok(())
 }

@@ -669,7 +669,7 @@ fn run_health_cli_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if clear_home {
-        cmd.env_remove("HOME");
+        cmd.env_remove("HOME").env_remove("XDG_CONFIG_HOME");
     }
     let output = spawn_command_guarded(&mut cmd)?.wait_with_output()?;
     let stdout = String::from_utf8(output.stdout)?;
@@ -795,7 +795,78 @@ fn health_endpoint_is_non_blocking_when_dispatcher_is_wedged_and_detects_stalled
     );
 
     let _ = release_tx.send(());
-    let _ = blocked_client.join();
+    blocked_client
+        .join()
+        .map_err(|_| "blocked client thread panicked")?;
+    Ok(())
+}
+
+#[test]
+fn health_probe_succeeds_via_overflow_pool_when_all_general_client_slots_are_saturated()
+-> TestResult {
+    let dir = ShortTempDir::new("health-sat")?;
+    let socket_path = dir.path().join("control.sock");
+    let stale_beat =
+        current_epoch_ms().saturating_sub(DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS + 2_000);
+    let heartbeat = Arc::new(UiHeartbeat::new(
+        Some(stale_beat),
+        DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS,
+    ));
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let release = Arc::new(AtomicBool::new(false));
+    let release_for_dispatch = Arc::clone(&release);
+
+    let _listener = UnixControlListener::bind_with_heartbeat(
+        socket_path.clone(),
+        McpPolicy::default(),
+        Arc::clone(&heartbeat),
+        move |_cmd| {
+            let _ = entered_tx.send(());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !release_for_dispatch.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(JsonValue::Object(BTreeMap::new()))
+        },
+    )?;
+
+    // Saturate all 16 general client slots with blocked `tools/call` clients.
+    const GENERAL_SLOTS: usize = 16;
+    let mut blocked_threads = Vec::with_capacity(GENERAL_SLOTS);
+    for _ in 0..GENERAL_SLOTS {
+        let sock = socket_path.clone();
+        blocked_threads.push(thread::spawn(move || {
+            let mut client = UnixControlClient::new(sock);
+            let _ = client.execute(ControlCommand::Activate);
+        }));
+    }
+    for _ in 0..GENERAL_SLOTS {
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "timed out waiting for all 16 clients to enter dispatcher")?;
+    }
+
+    // Even with all 16 general slots blocked, health probe still gets the live `ui_stalled` snapshot.
+    let report = probe_control_socket_health(&socket_path);
+    assert_eq!(report.status, HealthStatus::UiStalled);
+    assert_eq!(report.pid, Some(std::process::id()));
+    assert!(
+        report
+            .heartbeat_age_ms
+            .is_some_and(|age| age > DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS)
+    );
+
+    // Meanwhile, a 17th `tools/call` on the overflow pool is rejected as busy (never runs dispatcher).
+    let mut extra_client = UnixControlClient::new(socket_path.clone());
+    assert!(extra_client.execute(ControlCommand::Activate).is_err());
+
+    release.store(true, Ordering::Release);
+    for handle in blocked_threads {
+        handle
+            .join()
+            .map_err(|_| "saturated blocked client thread panicked")?;
+    }
     Ok(())
 }
 
@@ -862,7 +933,9 @@ fn health_cli_reports_not_running_disabled_timeout_and_unsafe_socket_without_han
         legacy_json.get("status").and_then(JsonValue::as_str),
         Some("disabled")
     );
-    let _ = legacy_thread.join();
+    legacy_thread
+        .join()
+        .map_err(|_| "legacy listener thread panicked")?;
 
     // 5. Silent listener that accepts and never replies -> times out quickly as `ui_stalled` (never hangs).
     let silent_sock = dir.path().join("silent.sock");
@@ -884,7 +957,9 @@ fn health_cli_reports_not_running_disabled_timeout_and_unsafe_socket_without_han
     );
     assert_eq!(timeout_report.status, HealthStatus::UiStalled);
     let _ = done_tx.send(());
-    let _ = silent_thread.join();
+    silent_thread
+        .join()
+        .map_err(|_| "silent listener thread panicked")?;
 
     // 6. Unsafe symlink socket -> `error`, exit 1.
     let decoy = dir.path().join("decoy.txt");
