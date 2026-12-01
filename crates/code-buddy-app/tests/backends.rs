@@ -19,7 +19,6 @@ fn ghostty_terminal_backend_renders_ansi_wide_chars_invisible_modes_and_resize()
             .as_bytes(),
     )?;
 
-    // SGR 8 concealed text must not leak into visible_text().
     assert_eq!(terminal.visible_text()?, "hi漢a");
     assert!(terminal.bracketed_paste_enabled()?);
     assert!(terminal.application_cursor_keys_enabled()?);
@@ -42,7 +41,6 @@ fn ghostty_terminal_backend_renders_ansi_wide_chars_invisible_modes_and_resize()
             b: 64
         })
     );
-    // Wide CJK glyph occupies 2 cells: lead cell width 2 + spacer continuation width 0, then 'a' at col 4.
     assert_eq!(row0[2].text, "漢");
     assert_eq!(row0[2].display_width, 2);
     assert_eq!(row0[3].display_width, 0);
@@ -68,7 +66,6 @@ fn ghostty_terminal_backend_answers_osc_7501_and_emits_signals_in_stream_order()
     let initial_size = TerminalSize::new(40, 8, 8, 16)?;
     let mut terminal = GhosttyTerminalBackend::new(initial_size)?;
 
-    // Feed OSC 7501 startup query split byte-by-byte across chunks, then remaining signals.
     for byte in b"\x1b]7501;?\x1b\\" {
         terminal.feed_bytes(&[*byte])?;
     }
@@ -76,10 +73,8 @@ fn ghostty_terminal_backend_answers_osc_7501_and_emits_signals_in_stream_order()
         b"\x1b]7501;state=blocked:kind=permission:msg=QWxsb3c=\x07\x1b]133;C\x07\x1b]9;4;4;55\x07\x1b]9;Codex ready\x07\x1b]777;notify;Codex;Check diff\x1b\\\x1b]133;D;0\x1b\\\x1bPtmux;\x1b\x1b]7501;state=working\x07\x1b\\ok",
     )?;
 
-    // None of the status escape sequences may leak visible glyphs into the terminal grid.
     assert_eq!(terminal.visible_text()?, "ok");
 
-    // Signal events must arrive in exact byte-stream order so Layer 1 transitions never invert.
     assert_eq!(
         terminal.drain_events(),
         vec![
@@ -260,7 +255,6 @@ fn local_pty_session_backend_reports_foreground_process_liveness_via_tcgetpgrp()
     backend.close_session(session_id)?;
     assert_eq!(backend.session_liveness(session_id), None);
 
-    // Non-interactive `sh -c` command must report foreground_job_active == true while running.
     let command_session_id = SessionId::new(43);
     backend.spawn_session(SessionSpawnConfig {
         session_id: command_session_id,
@@ -388,8 +382,6 @@ fn local_pty_session_backend_tracks_live_working_directory_without_osc7() -> Res
         GhosttyTerminalBackend::new,
     );
 
-    // Spawn plain `/bin/sh` with `working_directory: None` (matching startup / + New local sessions)
-    // and verify macOS `proc_pidinfo` populates initial cwd and live `cd` updates without OSC 7.
     let session_id = runtime.spawn_session(
         &host_id,
         "sh-cwd".into(),

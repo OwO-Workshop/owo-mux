@@ -93,6 +93,7 @@ pub fn prepare_worktree_for_host(
     }
 }
 
+/// Creates a local git worktree and runs `.code-buddy/setup.sh` if present, rolling back the worktree and branch if setup fails.
 fn prepare_local_worktree(plan: &DispatchPlan) -> Result<PreparedWorktree, CoreError> {
     // Validate repo existence and absence of target worktree before creating parent dirs (PROG-064).
     if !Path::new(&plan.repo_root).is_dir() {
@@ -179,6 +180,7 @@ fn prepare_local_worktree(plan: &DispatchPlan) -> Result<PreparedWorktree, CoreE
     })
 }
 
+/// Best-effort rollback removing the newly created worktree directory and branch after a failed setup hook.
 fn rollback_local_worktree(plan: &DispatchPlan) {
     let _ = Command::new("git")
         .arg("-C")
@@ -194,6 +196,7 @@ fn rollback_local_worktree(plan: &DispatchPlan) {
         .output();
 }
 
+/// Returns `true` on Unix when `path` has any executable permission bit (`0o111`) set.
 fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -208,6 +211,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Executes `build_remote_worktree_script` on `ssh_alias` over non-interactive SSH (`BatchMode=yes`).
 fn prepare_remote_worktree(
     plan: &DispatchPlan,
     ssh_alias: &str,
@@ -317,6 +321,7 @@ pub fn build_dispatch_spawn_command(
     }
 }
 
+/// POSIX-single-quotes `agent_command` and every argument in `agent_args`, joining them with spaces.
 fn format_agent_cmdline(agent_command: &str, agent_args: &[String]) -> String {
     let mut parts = Vec::with_capacity(agent_args.len() + 1);
     parts.push(shell_single_quote(agent_command));
@@ -462,6 +467,7 @@ pub fn discover_remote_git_repo_from_dir(
     classify_remote_git_probe_output(output.status.code(), &stdout, &stderr)
 }
 
+/// Resolves the primary repository checkout root for `dir`, normalizing linked worktrees back via `--git-common-dir`.
 fn resolve_main_repo_root(dir: &str) -> Option<String> {
     if let Ok(common_out) = Command::new("git")
         .arg("-C")
@@ -503,6 +509,7 @@ fn resolve_main_repo_root(dir: &str) -> Option<String> {
     }
 }
 
+/// Extracts a concise diagnostic string from a failed subprocess's stderr, stdout, or exit status.
 fn stderr_or_status(output: &std::process::Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if !stderr.is_empty() {

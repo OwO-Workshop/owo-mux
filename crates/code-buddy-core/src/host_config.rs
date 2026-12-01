@@ -442,12 +442,17 @@ pub fn build_ssh_control_args(
     Ok(args)
 }
 
+/// Active TOML table state tracked while parsing `config.toml` for remote `[[hosts]]` / `[hosts.<id>]` entries.
 enum ParserSection {
+    /// Top-level keys outside any table header.
     Root,
+    /// Currently accumulating fields for one remote Host table.
     Host(Box<HostDraft>),
+    /// Foreign table belonging to another feature (`[tickets]`, `[mcp]`, etc.), skipped cleanly.
     Ignored,
 }
 
+/// Mutable builder accumulating fields for one remote SSH Host entry before `RemoteHostConfig::validate`.
 #[derive(Debug)]
 struct HostDraft {
     id: Option<String>,
@@ -468,6 +473,7 @@ struct HostDraft {
 }
 
 impl HostDraft {
+    /// Initializes an empty `HostDraft`, optionally pre-populated with an id parsed from `[hosts.<id>]`.
     fn new(id: Option<String>, id_from_table_header: bool) -> Self {
         Self {
             id,
@@ -488,10 +494,12 @@ impl HostDraft {
         }
     }
 
+    /// Returns the draft's configured host id or `"<unnamed>"` for error diagnostics.
     fn host_id_hint(&self) -> String {
         self.id.clone().unwrap_or_else(|| "<unnamed>".to_string())
     }
 
+    /// Parses and records one `key = value` entry on this draft, rejecting duplicate or unknown keys.
     fn apply_field(&mut self, key: &str, value: &str, line: usize) -> Result<(), HostConfigError> {
         if !self.seen_keys.insert(key.to_string()) {
             return Err(HostConfigError::Parse {
@@ -542,6 +550,7 @@ impl HostDraft {
         Ok(())
     }
 
+    /// Finalizes defaults and validates the completed `RemoteHostConfig`, failing if `id` or `ssh_alias` is missing.
     fn finish(self) -> Result<RemoteHostConfig, HostConfigError> {
         let host_id = self
             .id
@@ -585,6 +594,7 @@ impl HostDraft {
     }
 }
 
+/// Returns a sanitized <=16-char ASCII tag from `$USER` (defaulting to `"user"`) to namespace OpenSSH control sockets.
 fn current_user_socket_tag() -> String {
     let raw = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
     let sanitized: String = raw
@@ -599,6 +609,7 @@ fn current_user_socket_tag() -> String {
     }
 }
 
+/// Computes a deterministic 64-bit FNV-1a hash over `(first, NUL, second)` for short collision-resistant socket filenames.
 fn fnv1a_64_pair(first: &str, second: &str) -> u64 {
     let mut hash = FNV1A_64_OFFSET_BASIS;
     for byte in first
@@ -613,6 +624,7 @@ fn fnv1a_64_pair(first: &str, second: &str) -> u64 {
     hash
 }
 
+/// Validates that an SSH argument token is non-empty, free of whitespace/control chars, and optionally not starting with `'-'`.
 fn validate_ssh_token(
     host_id: &str,
     field: &'static str,
@@ -646,6 +658,7 @@ fn validate_ssh_token(
     Ok(())
 }
 
+/// Returns the prefix of `line` before the first unquoted `#` comment delimiter.
 pub(crate) fn strip_toml_comment(line: &str) -> &str {
     let mut in_double = false;
     let mut in_single = false;
@@ -667,6 +680,7 @@ pub(crate) fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
+/// Parses a bare (`[A-Za-z0-9_-]+`) or quoted TOML table key, failing with `HostConfigError::Parse` on invalid syntax.
 fn unquote_or_bare_key(raw: &str, line: usize) -> Result<String, HostConfigError> {
     if raw.starts_with('"') || raw.starts_with('\'') {
         parse_toml_string(raw, line)
@@ -684,6 +698,7 @@ fn unquote_or_bare_key(raw: &str, line: usize) -> Result<String, HostConfigError
     }
 }
 
+/// Parses a single-quoted literal or double-quoted escaped TOML string value.
 pub(crate) fn parse_toml_string(raw: &str, line: usize) -> Result<String, HostConfigError> {
     if let Some(inner) = raw
         .strip_prefix('\'')
@@ -737,6 +752,7 @@ pub(crate) fn parse_toml_string(raw: &str, line: usize) -> Result<String, HostCo
     Ok(out)
 }
 
+/// Parses a strict TOML boolean literal (`"true"` or `"false"`).
 fn parse_toml_bool(raw: &str, line: usize) -> Result<bool, HostConfigError> {
     match raw {
         "true" => Ok(true),
@@ -748,6 +764,7 @@ fn parse_toml_bool(raw: &str, line: usize) -> Result<bool, HostConfigError> {
     }
 }
 
+/// Parses an underscore-tolerant TOML unsigned integer into `T`.
 fn parse_toml_uint<T: FromStr>(raw: &str, line: usize) -> Result<T, HostConfigError> {
     let cleaned = raw.replace('_', "");
     cleaned.parse::<T>().map_err(|_| HostConfigError::Parse {
@@ -756,6 +773,7 @@ fn parse_toml_uint<T: FromStr>(raw: &str, line: usize) -> Result<T, HostConfigEr
     })
 }
 
+/// Parses a single-line TOML string array `["a", "b"]` into a `Vec<String>`.
 fn parse_toml_string_array(raw: &str, line: usize) -> Result<Vec<String>, HostConfigError> {
     let Some(inner) = raw
         .strip_prefix('[')

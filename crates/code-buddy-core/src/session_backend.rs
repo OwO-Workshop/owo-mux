@@ -76,12 +76,17 @@ pub trait SessionBackend {
     }
 }
 
+/// Per-Session simulated state stored inside `SimSessionBackend`.
 #[cfg(any(test, feature = "sim"))]
 #[derive(Debug, Clone)]
 struct SimSessionRecord {
+    /// Concatenated raw bytes written via `write_input` for test assertions.
     written_input: Vec<u8>,
+    /// Latest `TerminalSize` applied via spawn or `resize_session`.
     current_size: TerminalSize,
+    /// Injected Layer 2 foreground job liveness returned by `session_liveness`.
     liveness: Option<SessionProcessLiveness>,
+    /// Injected OS/transport working directory returned by `session_working_directory`.
     working_directory: Option<String>,
 }
 
@@ -89,9 +94,13 @@ struct SimSessionRecord {
 #[cfg(any(test, feature = "sim"))]
 #[derive(Debug, Default)]
 pub struct SimSessionBackend {
+    /// Active simulated Sessions keyed by `SessionId`.
     sessions: HashMap<SessionId, SimSessionRecord>,
+    /// Queued output/exit/error events drained on the next `poll_events` call.
     queued_events: Vec<SessionOutputEvent>,
+    /// One-shot error message injected into the next `spawn_session` call.
     fail_next_spawn: Option<String>,
+    /// One-shot `(session_id, message)` error injected into the next matching `write_input` call.
     fail_next_write: Option<(SessionId, String)>,
 }
 
@@ -190,6 +199,7 @@ impl SimSessionBackend {
         Ok(())
     }
 
+    /// Verifies that `session_id` exists in `self.sessions`, returning `CoreError::UnknownSession` otherwise.
     fn require_session(&self, session_id: SessionId) -> Result<(), CoreError> {
         if !self.sessions.contains_key(&session_id) {
             return Err(CoreError::UnknownSession(session_id));

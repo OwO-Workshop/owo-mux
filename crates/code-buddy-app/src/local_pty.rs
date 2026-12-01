@@ -34,11 +34,17 @@ const SCRUBBED_PARENT_ENV_VARS: [&str; 5] = [
     "ITERM_SESSION_ID",
 ];
 
+/// Live handles and metadata for one local PTY Session owned by `LocalPtySessionBackend`.
 struct LiveLocalPtySession {
+    /// Master PTY handle used for window resizes and foreground process-group queries (`tcgetpgrp`).
     master: Box<dyn MasterPty + Send>,
+    /// Bounded channel forwarding user bytes to the dedicated per-Session writer thread.
     write_tx: SyncSender<Vec<u8>>,
+    /// Thread-safe child process killer used on `close_session` and backend `Drop`.
     killer: Box<dyn ChildKiller + Send + Sync>,
+    /// Root shell PID captured at spawn for liveness comparisons and macOS `proc_pidinfo` fallback.
     shell_pid: Option<u32>,
+    /// `true` when the spawned command is an interactive shell (affecting `tcgetpgrp` idle detection).
     is_interactive_shell: bool,
 }
 
@@ -47,8 +53,11 @@ struct LiveLocalPtySession {
 /// Spawns the user's real login shell or command with zero prompt injection and zero
 /// modifications to agent CLI configs so native CLI OAuth matches iTerm2 identically.
 pub struct LocalPtySessionBackend {
+    /// Active local PTY Sessions keyed by `SessionId`.
     sessions: HashMap<SessionId, LiveLocalPtySession>,
+    /// Shared bounded sender cloned into every Session reader/writer thread for backpressure.
     event_tx: SyncSender<SessionOutputEvent>,
+    /// Receiving end drained in bounded batches on each `poll_events` tick.
     event_rx: Receiver<SessionOutputEvent>,
 }
 
@@ -350,17 +359,18 @@ impl Drop for LocalPtySessionBackend {
     }
 }
 
+/// Returns `true` when `program` is a known shell invoked interactively without `-c`, where POSIX job control applies.
 fn is_interactive_shell_invocation(program: &str, args: &[String]) -> bool {
     let basename = program.rsplit('/').next().unwrap_or(program);
     if !INTERACTIVE_SHELL_NAMES.contains(&basename) {
         return false;
     }
-    // Non-interactive `sh -c ...` / `zsh -lc ...` commands run without POSIX job control.
     !args
         .iter()
         .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg.as_bytes().contains(&b'c'))
 }
 
+/// Terminates a child process via `killer`, treating `ESRCH` (already exited) as success.
 fn terminate_child(killer: &mut dyn ChildKiller) -> Result<(), CoreError> {
     match killer.kill() {
         Ok(()) => Ok(()),
@@ -372,6 +382,7 @@ fn terminate_child(killer: &mut dyn ChildKiller) -> Result<(), CoreError> {
     }
 }
 
+/// Converts a core `TerminalSize` into a POSIX `portable_pty::PtySize`, saturating pixel dimensions to `u16::MAX`.
 fn to_pty_size(size: TerminalSize) -> PtySize {
     // Clamp pixel dimensions to u16::MAX because POSIX winsize stores pixel fields as u16.
     let pixel_width = u16::try_from(u32::from(size.cols()).saturating_mul(size.cell_width_px()))
@@ -398,6 +409,7 @@ mod macos_cwd {
     /// Expected ABI byte size of `struct proc_vnodepathinfo` on 64-bit macOS.
     const EXPECTED_PROC_VNODEPATHINFO_BYTES: usize = 2352;
 
+    /// macOS `<sys/proc_info.h>` `struct vinfo_stat` ABI layout embedded inside `VNodeInfo`.
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct VInfoStat {
@@ -424,6 +436,7 @@ mod macos_cwd {
         vst_qspare: [i64; 2],
     }
 
+    /// macOS `<sys/proc_info.h>` `struct vnode_info` ABI layout embedded inside `VNodeInfoPath`.
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct VNodeInfo {
@@ -433,6 +446,7 @@ mod macos_cwd {
         vi_fsid: [i32; 2],
     }
 
+    /// macOS `<sys/proc_info.h>` `struct vnode_info_path` holding vnode metadata and a NUL-terminated path buffer.
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct VNodeInfoPath {
@@ -440,10 +454,13 @@ mod macos_cwd {
         vip_path: [u8; MACOS_MAXPATHLEN],
     }
 
+    /// macOS `<sys/proc_info.h>` `struct proc_vnodepathinfo` returned by `proc_pidinfo(PROC_PIDVNODEPATHINFO)`.
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct ProcVNodePathInfo {
+        /// Current working directory vnode and path for the queried process.
         pvi_cdir: VNodeInfoPath,
+        /// Root directory vnode and path for the queried process.
         pvi_rdir: VNodeInfoPath,
     }
 

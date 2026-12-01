@@ -15,6 +15,7 @@ use code_buddy_core::{
     SessionOutputEvent, SessionStatus, TerminalSize,
 };
 
+/// Channel-backed `Read` adapter simulating remote `tmux -C` stdout bytes; an empty chunk signals EOF.
 struct ChannelReader {
     rx: Receiver<Vec<u8>>,
     buffer: VecDeque<u8>,
@@ -44,6 +45,7 @@ impl Read for ChannelReader {
     }
 }
 
+/// Channel-backed `Write` adapter splitting client `tmux -C` stdin writes into newline-terminated command lines.
 struct ChannelWriter {
     tx: Sender<String>,
     pending: Vec<u8>,
@@ -70,16 +72,19 @@ impl Write for ChannelWriter {
     }
 }
 
+/// Test handle for driving one scripted `TmuxTransportConnection` from the simulated server side.
 struct FakeConnectionHandle {
     server_out_tx: Sender<Vec<u8>>,
     client_in_rx: Receiver<String>,
 }
 
 impl FakeConnectionHandle {
+    /// Injects raw `tmux -C` wire text into the worker's reader thread.
     fn send_wire(&self, wire: &str) {
         let _ = self.server_out_tx.send(wire.as_bytes().to_vec());
     }
 
+    /// Waits up to `timeout` for the next newline-terminated client command written by `RemoteWorker`.
     fn recv_command(&self, timeout: Duration) -> Result<String, CoreError> {
         self.client_in_rx
             .recv_timeout(timeout)
@@ -87,12 +92,14 @@ impl FakeConnectionHandle {
     }
 }
 
+/// Deterministic `TmuxTransport` test double popping pre-queued `FakeConnectionHandle` streams on each `connect`.
 struct ScriptedTransport {
     connections: Arc<Mutex<VecDeque<TmuxTransportConnection>>>,
     connect_count: Arc<Mutex<usize>>,
 }
 
 impl ScriptedTransport {
+    /// Creates an empty scripted transport paired with a shared `connect` call counter.
     fn new() -> (Self, Arc<Mutex<usize>>) {
         let connect_count = Arc::new(Mutex::new(0));
         (
@@ -104,6 +111,7 @@ impl ScriptedTransport {
         )
     }
 
+    /// Enqueues one simulated connection and returns its server-side control handle.
     fn push_connection(&self) -> Result<FakeConnectionHandle, CoreError> {
         let (server_out_tx, server_out_rx) = mpsc::channel();
         let (client_in_tx, client_in_rx) = mpsc::channel();
@@ -165,7 +173,6 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
         Duration::from_secs(30),
     )?;
 
-    // Connection 1 startup: startup flags=0 block confirms handshake, then pause-after and list-panes -s.
     conn1.send_wire("%begin 100 1 0\n%end 100 1 0\n");
 
     let cmd1 = conn1.recv_command(Duration::from_secs(2))?;
@@ -180,7 +187,6 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
         "%end 100 3 1\n",
     ));
 
-    // Wait for pre-existing pane discovery.
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut discovered = Vec::new();
     while Instant::now() < deadline {
@@ -194,7 +200,6 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     assert_eq!(discovered[0].pane.pane_id, "%0");
     assert_eq!(discovered[0].pane.session_name, "existing");
 
-    // Adopt the discovered pane and expect resize + capture-pane replay.
     let session_id = SessionId::new(1);
     let size = TerminalSize::new(100, 30, 8, 16)?;
     backend.adopt_pane(session_id, &discovered[0], size)?;
@@ -207,7 +212,6 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     assert_eq!(cmd_capture, "capture-pane -t %0 -p -e -J -S -\n");
     conn1.send_wire("%begin 101 5 1\nprior history line\n%end 101 5 1\n");
 
-    // Stream %extended-output containing raw OSC 7501 + trigger %pause flow control.
     conn1.send_wire("%extended-output %0 0 : \\033]7501;needs_attention\\007prompt\n");
     conn1.send_wire("%pause %0\n");
 
@@ -219,13 +223,11 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     assert_eq!(cmd_continue, "refresh-client -A '%0:continue'\n");
     conn1.send_wire("%begin 102 7 1\n%end 102 7 1\n%continue %0\n");
 
-    // Write user bytes and verify send-keys -H encoding.
     backend.write_input(session_id, b"hi\r")?;
     let cmd_keys = conn1.recv_command(Duration::from_secs(2))?;
     assert_eq!(cmd_keys, "send-keys -t %0 -H 68 69 0d\n");
     conn1.send_wire("%begin 103 8 1\n%end 103 8 1\n");
 
-    // Simulate abrupt socket drop (%exit + EOF on conn1) -> automatic backoff + reconnect on conn2!
     let disconnect_time = Instant::now();
     conn1.send_wire("%exit\n");
     drop(conn1);
@@ -255,7 +257,6 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     assert_eq!(recon_capture, "capture-pane -t %0 -p -e -J -S -\n");
     conn2.send_wire("%begin 200 5 1\nresynced after reconnect\n%end 200 5 1\n");
 
-    // Trigger pane_dead=1 with exit status 42 via %window-renamed -> list-panes refresh.
     conn2.send_wire("%window-renamed @0 claude[dead]\n");
     let dead_list = conn2.recv_command(Duration::from_secs(2))?;
     assert!(dead_list.starts_with("list-panes -s -F "));
@@ -326,9 +327,9 @@ fn multi_host_backend_routes_local_and_sim_remote_sessions_side_by_side() -> Res
     multi.add_remote_host(host_config.id.clone(), remote_backend);
 
     conn.send_wire("%begin 10 1 0\n%end 10 1 0\n");
-    let _ = conn.recv_command(Duration::from_secs(2))?; // pause-after
+    let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 10 2 1\n%end 10 2 1\n");
-    let _ = conn.recv_command(Duration::from_secs(2))?; // list-panes
+    let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire(concat!(
         "%begin 10 3 1\n",
         "$0\twork\t@0\tzsh\t%0\t/Volumes/Tabletop\t0\t\t\t101\tzsh\n",
@@ -339,7 +340,6 @@ fn multi_host_backend_routes_local_and_sim_remote_sessions_side_by_side() -> Res
     let mut runtime = CockpitRuntime::new(local_host, multi, size, GhosttyTerminalBackend::new);
     runtime.register_host(host_config.to_host())?;
 
-    // Discover & adopt remote pane, plus spawn a local PTY Session side-by-side.
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut remote_session_id = None;
     while Instant::now() < deadline {
@@ -365,9 +365,9 @@ fn multi_host_backend_routes_local_and_sim_remote_sessions_side_by_side() -> Res
     }
     let remote_session_id =
         remote_session_id.ok_or_else(|| CoreError::backend("test", "pane not discovered"))?;
-    let _ = conn.recv_command(Duration::from_secs(2))?; // refresh-client -C
+    let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 11 4 1\n%end 11 4 1\n");
-    let _ = conn.recv_command(Duration::from_secs(2))?; // capture-pane
+    let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 11 5 1\nhello remote\n%end 11 5 1\n");
 
     let local_session_id = runtime.spawn_session(
@@ -380,7 +380,6 @@ fn multi_host_backend_routes_local_and_sim_remote_sessions_side_by_side() -> Res
 
     assert_eq!(runtime.controller().sessions().len(), 2);
     runtime.close_session(local_session_id)?;
-    // Closing an adopted remote pane detaches locally without sending kill-pane!
     runtime.close_session(remote_session_id)?;
     assert!(runtime.controller().sessions().is_empty());
     Ok(())
@@ -520,7 +519,6 @@ fn real_tmux_integration_adopts_different_named_session_streams_live_output_and_
         CockpitRuntime::new(local_host, multi, initial_size, GhosttyTerminalBackend::new);
     runtime.register_host(host_config.to_host())?;
 
-    // 1. Discover and adopt the pre-existing differently named tmux pane and verify LIVE %output arrives!
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut adopted_session_id = None;
     while Instant::now() < deadline {
@@ -548,7 +546,6 @@ fn real_tmux_integration_adopts_different_named_session_streams_live_output_and_
         CoreError::backend("test", "expected pre-existing tmux session to be adopted")
     })?;
 
-    // Pump initial capture-pane replay, then send live input into the adopted pane.
     thread::sleep(Duration::from_millis(150));
     runtime.pump_events()?;
     runtime
@@ -572,7 +569,6 @@ fn real_tmux_integration_adopts_different_named_session_streams_live_output_and_
         "expected adopted pre-existing tmux pane to stream live %output"
     );
 
-    // 2. Spawn a brand-new remote Session on `mini`, write OSC 7501 + marker, and exit with code 7.
     let spawned_id = runtime.spawn_session(
         &host_config.id,
         "remote-check".into(),
@@ -618,7 +614,6 @@ fn real_tmux_integration_adopts_different_named_session_streams_live_output_and_
         "expected remote pane exit code 7 to transition Session to SessionStatus::Error"
     );
 
-    // 3. Closing the adopted pre-existing Session detaches locally WITHOUT killing the remote user session!
     runtime.close_session(adopted_session_id)?;
     drop(runtime);
     let still_alive = Command::new(&tmux_bin)
@@ -658,9 +653,9 @@ fn remote_tmux_propagates_pane_current_path_updates_through_multi_host_into_runt
     multi.add_remote_host(host_config.id.clone(), remote_backend);
 
     conn.send_wire("%begin 10 1 0\n%end 10 1 0\n");
-    let _ = conn.recv_command(Duration::from_secs(2))?; // pause-after
+    let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 10 2 1\n%end 10 2 1\n");
-    let _ = conn.recv_command(Duration::from_secs(2))?; // list-panes
+    let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire(concat!(
         "%begin 10 3 1\n",
         "$0\twork\t@0\tzsh\t%0\t/Volumes/Tabletop\t0\t\t\t101\tzsh\n",
@@ -696,9 +691,9 @@ fn remote_tmux_propagates_pane_current_path_updates_through_multi_host_into_runt
     }
     let remote_session_id =
         remote_session_id.ok_or_else(|| CoreError::backend("test", "pane not discovered"))?;
-    let _ = conn.recv_command(Duration::from_secs(2))?; // refresh-client -C
+    let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 11 4 1\n%end 11 4 1\n");
-    let _ = conn.recv_command(Duration::from_secs(2))?; // capture-pane
+    let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 11 5 1\nhello remote\n%end 11 5 1\n");
 
     runtime.pump_events_at(100)?;
@@ -710,7 +705,6 @@ fn remote_tmux_propagates_pane_current_path_updates_through_multi_host_into_runt
         Some("/Volumes/Tabletop")
     );
 
-    // Trigger list-panes refresh carrying updated #{pane_current_path} after a remote `cd`.
     conn.send_wire("%window-renamed @0 code-buddy\n");
     let list_cmd = conn.recv_command(Duration::from_secs(2))?;
     assert!(list_cmd.starts_with("list-panes -s -F "));

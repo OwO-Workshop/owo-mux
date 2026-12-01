@@ -97,6 +97,7 @@ impl fmt::Display for RepoSlug {
     }
 }
 
+/// Returns `true` for non-empty GitHub owner/repo path segments containing only `[A-Za-z0-9._-]` (excluding `.` and `..`).
 fn is_valid_slug_segment(segment: &str) -> bool {
     if segment.is_empty() || segment == "." || segment == ".." {
         return false;
@@ -106,6 +107,7 @@ fn is_valid_slug_segment(segment: &str) -> bool {
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+/// Returns `true` for non-empty Host aliases free of whitespace/control bytes and not starting with `'-'`.
 fn is_valid_host_alias(host: &str) -> bool {
     !host.is_empty()
         && !host.starts_with('-')
@@ -114,6 +116,7 @@ fn is_valid_host_alias(host: &str) -> bool {
             .all(|byte| !byte.is_ascii_whitespace() && !byte.is_ascii_control())
 }
 
+/// Returns `true` for a single non-empty executable name or path without whitespace or control bytes.
 fn is_valid_agent_command(command: &str) -> bool {
     !command.is_empty()
         && command
@@ -506,10 +509,12 @@ pub fn parse_tickets_config(toml_source: &str) -> Result<TicketsConfig, CoreErro
     Ok(config)
 }
 
+/// Returns `true` for sections owned by `TicketsConfig` (`""`, `"tickets"`, `"dispatch"`, or `"repos"`).
 fn is_known_tickets_section(section: &str) -> bool {
     matches!(section, "" | "tickets" | "dispatch" | "repos")
 }
 
+/// Validates and applies one `key = value` entry from `section` into `config`, rejecting unknown keys in owned sections.
 fn apply_config_entry(
     config: &mut TicketsConfig,
     section: &str,
@@ -630,6 +635,7 @@ fn find_unquoted_byte(input: &str, target: u8) -> Option<usize> {
     None
 }
 
+/// Returns the prefix of `line` before the first unquoted `#` TOML comment marker.
 fn strip_toml_comment(line: &str) -> &str {
     match find_unquoted_byte(line, b'#') {
         Some(comment_index) => &line[..comment_index],
@@ -637,11 +643,13 @@ fn strip_toml_comment(line: &str) -> &str {
     }
 }
 
+/// Splits `line` at its first unquoted `=` into trimmed `(key, value)`.
 fn split_toml_key_value(line: &str) -> Option<(&str, &str)> {
     let equals_index = find_unquoted_byte(line, b'=')?;
     Some((line[..equals_index].trim(), line[equals_index + 1..].trim()))
 }
 
+/// Parses a bare or quoted TOML key before `=`, returning `CoreError::InvalidConfig` on invalid syntax.
 fn parse_toml_key(raw: &str, line_number: usize) -> Result<String, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -665,6 +673,7 @@ fn parse_toml_key(raw: &str, line_number: usize) -> Result<String, CoreError> {
     }
 }
 
+/// Returns `true` once `[` / `]` brackets outside quotes return to depth 0, supporting multi-line TOML arrays.
 fn array_brackets_balanced(value: &str) -> bool {
     let mut depth: usize = 0;
     let mut in_double_quotes = false;
@@ -710,6 +719,7 @@ fn array_brackets_balanced(value: &str) -> bool {
     false
 }
 
+/// Parses a comma-separated TOML string array `["a", "b"]` into a `Vec<String>`.
 fn parse_toml_string_array(
     raw: &str,
     key: &str,
@@ -745,6 +755,7 @@ fn parse_toml_string_array(
     Ok(items)
 }
 
+/// Parses a single TOML quoted string value, rejecting unexpected trailing tokens.
 fn parse_toml_string(raw: &str, key: &str, line_number: usize) -> Result<String, CoreError> {
     let (parsed, rest) = consume_toml_string(raw.trim(), key, line_number)?;
     if !rest.trim().is_empty() {
@@ -756,6 +767,7 @@ fn parse_toml_string(raw: &str, key: &str, line_number: usize) -> Result<String,
     Ok(parsed)
 }
 
+/// Consumes one leading single- or double-quoted TOML string from `input`, returning `(decoded, remainder)`.
 fn consume_toml_string<'a>(
     input: &'a str,
     key: &str,
@@ -878,6 +890,7 @@ pub fn decode_working_directory_path(raw: &str) -> Option<String> {
     }
 }
 
+/// Percent-decodes an RFC 3986 URI path segment into valid UTF-8, returning `None` on malformed escapes.
 fn percent_decode_path(encoded: &str) -> Option<String> {
     let bytes = encoded.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -935,6 +948,7 @@ pub fn match_configured_repo_for_dir(
     best.map(|(_, slug)| slug)
 }
 
+/// Returns `true` when `path` equals `prefix` or sits beneath `prefix/` on a path-segment boundary.
 fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     if path == prefix {
         return true;
@@ -1020,6 +1034,7 @@ pub fn resolve_active_session_repo(
     }
 }
 
+/// Synchronously resolves `(host_id, raw_dir)` from `dir_repo_cache` or `[repos]` config, otherwise requesting a background lookup.
 fn resolve_host_dir_from_cache_or_config(
     host_id: &HostId,
     raw_dir: &str,
@@ -1192,6 +1207,7 @@ pub fn plan_worktree_dispatch(request: &DispatchRequest) -> Result<DispatchPlan,
     })
 }
 
+/// Truncates `title` to at most `max_chars` Unicode scalar values, appending `'…'` when shortened.
 fn truncate_display_title(title: &str, max_chars: usize) -> String {
     let char_count = title.chars().count();
     if char_count <= max_chars {
@@ -1202,6 +1218,7 @@ fn truncate_display_title(title: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
+/// Internal mutex-guarded state for `SimTicketSource`.
 #[cfg(any(test, feature = "sim"))]
 #[derive(Debug, Default)]
 struct SimTicketState {

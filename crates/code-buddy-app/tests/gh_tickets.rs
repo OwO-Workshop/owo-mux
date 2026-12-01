@@ -19,6 +19,7 @@ use code_buddy_core::{
     default_control_socket_path, plan_worktree_dispatch,
 };
 
+/// Polls an immediately-ready `GhTicketSource` fixture future without spawning an async runtime.
 fn block_on_ready<T, F: Future<Output = Result<T, CoreError>>>(future: F) -> Result<T, CoreError> {
     let mut cx = Context::from_waker(Waker::noop());
     let mut pinned = Box::pin(future);
@@ -33,12 +34,14 @@ fn block_on_ready<T, F: Future<Output = Result<T, CoreError>>>(future: F) -> Res
 
 type RecordedCall = (Vec<String>, Option<String>);
 
+/// Deterministic `GhCommandRunner` test double replaying queued outputs and recording every `(args, stdin)` call.
 struct FixtureGhRunner {
     responses: Mutex<Vec<Result<CommandOutput, CoreError>>>,
     calls: Mutex<Vec<RecordedCall>>,
 }
 
 impl FixtureGhRunner {
+    /// Constructs a runner that pops fixture outputs in FIFO order.
     fn with_outputs(outputs: Vec<Result<CommandOutput, CoreError>>) -> Self {
         Self {
             responses: Mutex::new(outputs),
@@ -46,6 +49,7 @@ impl FixtureGhRunner {
         }
     }
 
+    /// Returns a cloned snapshot of all `(args, stdin)` invocations recorded so far.
     fn recorded_calls(&self) -> Result<Vec<RecordedCall>, CoreError> {
         self.calls
             .lock()
@@ -77,6 +81,7 @@ impl GhCommandRunner for FixtureGhRunner {
     }
 }
 
+/// Multi-page `gh api --paginate --slurp` fixture covering UTF-16 surrogates, PR filtering, duplicates, and blockers.
 const GH_SLURPED_ISSUES_FIXTURE: &str = r#"[
   [
     {
@@ -149,7 +154,6 @@ fn gh_issues_json_parser_handles_slurp_dedup_surrogates_and_rejects_invalid_json
     assert_eq!(t18.blocked_by_numbers, vec![12, 15]);
     assert_eq!(t18.parent_number, None);
 
-    // Reject malformed JSON, empty stdout, leading-zero numbers, and `+` inside `\uXXXX`.
     for bad_json in [
         "",
         "{not valid json",
@@ -188,7 +192,6 @@ fn gh_ticket_source_handles_list_get_strict_404_errors_claim_and_comment() -> Re
             stdout: String::new(),
             stderr: "gh: Not Found (HTTP 404)".to_string(),
         }),
-        // Regression test: HTTP 500 mentioning `/issues/404` MUST return Err, never Ok(None) (PROG-074).
         Ok(CommandOutput {
             exit_code: Some(1),
             stdout: String::new(),
@@ -211,16 +214,13 @@ fn gh_ticket_source_handles_list_get_strict_404_errors_claim_and_comment() -> Re
     let open = block_on_ready(source.list_open(&repo))?;
     assert_eq!(open.len(), 2);
 
-    // HTTP 404 maps cleanly to Ok(None).
     assert_eq!(block_on_ready(source.get(&repo, 404))?, None);
 
-    // Non-404 error mentioning issue 404 propagates as Err.
     assert!(matches!(
         block_on_ready(source.get(&repo, 404)),
         Err(CoreError::BackendFailure { context, .. }) if context.contains("404")
     ));
 
-    // Preconditions fail before invoking gh CLI (PROG-064).
     assert!(matches!(
         block_on_ready(source.get(&repo, 0)),
         Err(CoreError::InvalidDispatchRequest { field, .. }) if field == "issue_number"
@@ -393,7 +393,6 @@ fn worktree_dispatch_handles_setup_hook_duplicate_rollback_osc7_and_spawn_comman
         .map_err(|err| CoreError::backend("read setup marker", err.to_string()))?;
     assert_eq!(marker_content.trim(), "SETUP_RAN");
 
-    // Discovering from INSIDE the linked worktree resolves back to the main repo checkout (no nested -wt).
     let canonical_repo = fs::canonicalize(&repo_dir)
         .map_err(|err| CoreError::backend("canonicalize repo", err.to_string()))?;
     let discovered_from_wt = discover_git_repo_from_dir(&plan.worktree_path);
@@ -404,13 +403,11 @@ fn worktree_dispatch_handles_setup_hook_duplicate_rollback_osc7_and_spawn_comman
         Some(canonical_repo)
     );
 
-    // Duplicate worktree dispatch fails cleanly before mutating disk.
     assert!(matches!(
         prepare_worktree_for_host(&plan, &local_host),
         Err(CoreError::BackendFailure { context, .. }) if context == "git worktree add"
     ));
 
-    // Failing .code-buddy/setup.sh rolls back both the worktree directory and branch cleanly.
     let failing_repo = sandbox_root.join("failing-repo");
     init_temp_git_repo(
         &failing_repo,
@@ -428,7 +425,6 @@ fn worktree_dispatch_handles_setup_hook_duplicate_rollback_osc7_and_spawn_comman
     ));
     assert!(!Path::new(&failing_plan.worktree_path).exists());
 
-    // Repo without .code-buddy/setup.sh creates worktree with setup_hook_ran == false.
     let plain_repo = sandbox_root.join("plain-repo");
     init_temp_git_repo(&plain_repo, None)?;
     let plain_plan = plan_worktree_dispatch(&DispatchRequest {
@@ -440,7 +436,6 @@ fn worktree_dispatch_handles_setup_hook_duplicate_rollback_osc7_and_spawn_comman
     let plain_prepared = prepare_worktree_for_host(&plain_plan, &local_host)?;
     assert!(!plain_prepared.setup_hook_ran);
 
-    // Spawn commands for local agy, local explicit shell, remote SSH, and remote script checks.
     let local_spawn = build_dispatch_spawn_command(&plan, &local_host, "/bin/zsh");
     assert_eq!(local_spawn.program.as_deref(), Some("/bin/zsh"));
     assert_eq!(
@@ -521,7 +516,6 @@ fn remote_git_probe_reuses_control_persist_socket_and_distinguishes_non_git_from
         )?,
         Some(expected_slug)
     );
-    // Non-GitHub remote or git exit 128 / 2 ("not a git repository" / no origin) maps cleanly to Ok(None).
     assert_eq!(
         classify_remote_git_probe_output(Some(0), "https://gitlab.com/a/b.git\n", "")?,
         None
@@ -534,8 +528,6 @@ fn remote_git_probe_reuses_control_persist_socket_and_distinguishes_non_git_from
         classify_remote_git_probe_output(Some(2), "", "error: No such remote 'origin'")?,
         None
     );
-    // Shell exec errors (126/127), signal kills (>= 129), SSH transport failure (255), or signal exit (None)
-    // must return Err so the negative cache is never poisoned.
     for (exit_code, stderr) in [
         (Some(126), "permission denied"),
         (Some(127), "git: command not found"),
