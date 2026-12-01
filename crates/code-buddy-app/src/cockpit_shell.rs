@@ -29,8 +29,8 @@ use code_buddy_core::{
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, Context, ExternalPaths, FocusHandle, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point,
-    ScrollDelta,
-    ScrollWheelEvent, Size, Subscription, Task, Window, canvas, div, prelude::*, px, rgb,
+    ScrollDelta, ScrollWheelEvent, Size, Subscription, Task, Window, canvas, div, prelude::*, px,
+    rgb,
 };
 
 use crate::control_socket::UnixControlListener;
@@ -178,7 +178,7 @@ pub struct CockpitShell {
     in_flight_dispatches: HashSet<TicketId>,
     /// Monotonic sequence counter generating unique remote staging directory identifiers per drop.
     next_file_drop_sequence: u64,
-    /// Active background remote file-drop transfers keyed by drop sequence -> Host label for status banners.
+    /// Active background remote file-drop transfers keyed by drop sequence -> Host label for the floating status overlay.
     in_flight_remote_drops: BTreeMap<u64, String>,
     /// Defers `focus_handle.focus(window)` to the next `render` pass when an MCP command focuses a Session without a `Window` handle.
     pending_terminal_focus: bool,
@@ -3117,7 +3117,7 @@ impl CockpitShell {
     }
 
     /// Handles macOS Finder file/folder drops onto the center Terminal Panel, pasting local paths
-    /// immediately or staging asynchronously over warm OpenSSH `ControlPersist` for remote sessions.
+    /// immediately or staging asynchronously over warm OpenSSH `ControlPersist` for remote Sessions.
     fn handle_terminal_file_drop(
         &mut self,
         external_paths: &ExternalPaths,
@@ -3593,7 +3593,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Renders the center full-height raw Terminal canvas (plus top error/drop banners or empty-state prompt).
+    /// Renders the center full-height raw Terminal canvas (plus top error banner, floating drop-staging overlay, or empty-state prompt).
     fn render_terminal_panel(&self, is_focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.theme_colors;
         let selection_colors = terminal_selection_colors(colors);
