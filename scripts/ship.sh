@@ -33,23 +33,33 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-REPO_ROOT="${CODE_BUDDY_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# Preflight all required tools and config before creating directories or compiling (PROG-064, PROG-075).
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "error: python3 is required" >&2
+    exit 1
+fi
+if ! command -v rsync >/dev/null 2>&1; then
+    echo "error: rsync is required" >&2
+    exit 1
+fi
+
+SCRIPT_PATH="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
+REPO_ROOT="${CODE_BUDDY_REPO_ROOT:-$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)}"
 PLAY_KIT_DIR="${CODE_BUDDY_PLAY_KIT_DIR:-${REPO_ROOT}/play-kit}"
 INSTALL_BIN="${CODE_BUDDY_INSTALL_BIN:-${HOME}/.cargo/bin/code-buddy}"
-RSYNC_BIN="${CODE_BUDDY_RSYNC_BIN:-rsync}"
 
-if [[ -z "${TMPDIR:-}" ]]; then
-    if [[ -d "/Volumes/Tabletop" ]]; then
-        export TMPDIR="/Volumes/Tabletop/.tmp"
-    else
-        echo "error: /Volumes/Tabletop is not mounted and TMPDIR is unset; refusing to spill build temp files onto internal disk" >&2
-        exit 1
-    fi
+if [[ -d "${INSTALL_BIN}" ]]; then
+    echo "error: install target is a directory: ${INSTALL_BIN}" >&2
+    exit 1
 fi
-mkdir -p "${TMPDIR}"
 
-if ! command -v "${RSYNC_BIN}" >/dev/null 2>&1; then
-    echo "error: rsync not found: ${RSYNC_BIN}" >&2
+# macOS launchd always pre-sets TMPDIR to internal SSD (/var/folders/...), so force Tabletop unless explicitly overridden.
+if [[ -n "${CODE_BUDDY_TMPDIR:-}" ]]; then
+    export TMPDIR="${CODE_BUDDY_TMPDIR}"
+elif [[ -d "/Volumes/Tabletop" ]]; then
+    export TMPDIR="/Volumes/Tabletop/.tmp"
+else
+    echo "error: /Volumes/Tabletop is not mounted and CODE_BUDDY_TMPDIR is unset; refusing to spill build temp files onto internal disk" >&2
     exit 1
 fi
 
@@ -74,15 +84,27 @@ git_sha="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
 git_short_sha="$(git -C "${REPO_ROOT}" rev-parse --short HEAD)"
 built_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-if [[ "${NO_BUILD}" -eq 0 ]]; then
+CARGO_BIN=""
+if [[ "${NO_BUILD}" -eq 0 || -z "${CODE_BUDDY_BIN:-}" ]]; then
     CARGO_BIN="$(resolve_cargo_bin)"
+fi
+
+if [[ "${NO_BUILD}" -eq 1 && -n "${CODE_BUDDY_BIN:-}" ]]; then
+    if [[ ! -f "${CODE_BUDDY_BIN}" || ! -x "${CODE_BUDDY_BIN}" ]]; then
+        echo "error: built code-buddy binary not found or not executable: ${CODE_BUDDY_BIN}" >&2
+        exit 1
+    fi
+fi
+
+mkdir -p "${TMPDIR}"
+
+if [[ "${NO_BUILD}" -eq 0 ]]; then
     (cd "${REPO_ROOT}" && "${CARGO_BIN}" build --release --bin code-buddy)
 fi
 
 if [[ -n "${CODE_BUDDY_BIN:-}" ]]; then
     SRC_BIN="${CODE_BUDDY_BIN}"
 else
-    CARGO_BIN="$(resolve_cargo_bin)"
     target_dir="$(
         cd "${REPO_ROOT}" && "${CARGO_BIN}" metadata --no-deps --format-version 1 \
             | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'
@@ -103,19 +125,20 @@ version_tmp="$(mktemp "${TMPDIR}/code-buddy-version.XXXXXX")"
 cleanup() {
     rm -f "${version_tmp}"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 cat > "${version_tmp}" <<VERSION
 sha=${git_sha}
 short_sha=${git_short_sha}
 built_at=${built_at}
 VERSION
+chmod 0644 "${version_tmp}"
 
 mkdir -p "${PLAY_KIT_DIR}" "$(dirname "${INSTALL_BIN}")"
-# --ignore-times forces rsync to stage a temp file and atomically rename(), never mutating a running binary in place.
-"${RSYNC_BIN}" -a --ignore-times "${SRC_BIN}" "${PLAY_KIT_DIR}/code-buddy"
-"${RSYNC_BIN}" -a --ignore-times "${version_tmp}" "${PLAY_KIT_DIR}/VERSION"
-"${RSYNC_BIN}" -a --ignore-times "${SRC_BIN}" "${INSTALL_BIN}"
+# -L dereferences symlinks; --ignore-times forces rsync to stage a temp file and atomically rename(), never mutating a running binary in place.
+rsync -aL --ignore-times "${SRC_BIN}" "${PLAY_KIT_DIR}/code-buddy"
+rsync -a --ignore-times "${version_tmp}" "${PLAY_KIT_DIR}/VERSION"
+rsync -aL --ignore-times "${SRC_BIN}" "${INSTALL_BIN}"
 
 printf 'published %s (%s) to %s and %s; on mbp run ./scripts/update-mbp.sh\n' \
     "${git_short_sha}" "${built_at}" "${PLAY_KIT_DIR}" "${INSTALL_BIN}"

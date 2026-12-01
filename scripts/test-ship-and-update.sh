@@ -42,6 +42,49 @@ assert_file_exists() {
     fi
 }
 
+write_mock_ctl_create_helper() {
+    local helper_path="$1"
+    cat > "${helper_path}" <<'PY'
+import json, sys
+
+state_path, log_path, *args = sys.argv[1:]
+if args[:3] == ["ctl", "sessions", "list"]:
+    print(open(state_path, encoding="utf-8").read())
+    sys.exit(0)
+if args[:3] == ["ctl", "sessions", "create"]:
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write("ctl-create:" + " ".join(args) + "\n")
+    host = title = cwd = None
+    i = 3
+    while i < len(args):
+        if args[i] == "--host":
+            host = args[i + 1]; i += 2
+        elif args[i] == "--title":
+            title = args[i + 1]; i += 2
+        elif args[i] == "--cwd":
+            cwd = args[i + 1]; i += 2
+        elif args[i] == "--socket":
+            i += 2
+        else:
+            sys.exit(2)
+    state = json.loads(open(state_path, encoding="utf-8").read())
+    next_id = max((s["session_id"] for s in state["sessions"]), default=0) + 1
+    created = {
+        "session_id": next_id,
+        "host_id": host,
+        "title": title,
+        "working_directory": cwd,
+    }
+    state["sessions"].append(created)
+    with open(state_path, "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    print(json.dumps(created))
+    sys.exit(0)
+sys.exit(2)
+PY
+}
+
 test_gitignore_ignores_play_kit() {
     git -C "${REPO_ROOT}" check-ignore -q play-kit/code-buddy
     git -C "${REPO_ROOT}" check-ignore -q play-kit/VERSION
@@ -55,23 +98,26 @@ test_bash_syntax_all_scripts() {
     if command -v shellcheck >/dev/null 2>&1; then
         shellcheck "${REPO_ROOT}/scripts/ship.sh" \
             "${REPO_ROOT}/scripts/restore-sessions.sh" \
-            "${REPO_ROOT}/scripts/update-mbp.sh"
+            "${REPO_ROOT}/scripts/update-mbp.sh" \
+            "${REPO_ROOT}/scripts/test-ship-and-update.sh"
     fi
 }
 
-test_ship_resolves_target_directory_and_publishes_atomically() {
+test_ship_resolves_target_directory_symlink_and_tmpdir() {
     local dir="$1"
     local fake_target="${dir}/shared-cargo-target"
     local fake_play_kit="${dir}/play-kit"
     local fake_install="${dir}/cargo-bin/code-buddy"
     local fake_bin_dir="${dir}/bin"
     local cargo_log="${dir}/cargo.log"
-    mkdir -p "${fake_target}/release" "${fake_bin_dir}"
+    local symlink_bin="${dir}/local-bin/code-buddy-ship"
+    mkdir -p "${fake_target}/release" "${fake_bin_dir}" "${dir}/local-bin"
+    ln -s "${REPO_ROOT}/scripts/ship.sh" "${symlink_bin}"
 
     cat > "${fake_bin_dir}/cargo" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-printf '%s\n' "\$*" >> "${cargo_log}"
+printf '%s|TMPDIR=%s\n' "\$*" "\${TMPDIR:-}" >> "${cargo_log}"
 if [[ "\${1:-}" == "build" ]]; then
     cat > "${fake_target}/release/code-buddy" <<'BIN'
 #!/usr/bin/env bash
@@ -89,20 +135,22 @@ exit 1
 EOF
     chmod +x "${fake_bin_dir}/cargo"
 
-    TMPDIR="${dir}/tmp" \
-    CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
+    # Simulate macOS launchd internal TMPDIR while invoking through documented symlink.
+    TMPDIR="/var/folders/fake/internal" \
+    CODE_BUDDY_TMPDIR="${dir}/tabletop-tmp" \
     CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
     CODE_BUDDY_PLAY_KIT_DIR="${fake_play_kit}" \
     CODE_BUDDY_INSTALL_BIN="${fake_install}" \
-        "${REPO_ROOT}/scripts/ship.sh" >/dev/null
+        "${symlink_bin}" >/dev/null
 
     assert_file_exists "${fake_play_kit}/code-buddy"
     assert_file_exists "${fake_play_kit}/VERSION"
     assert_file_exists "${fake_install}"
+    assert_eq "$(stat -f '%Lp' "${fake_play_kit}/VERSION")" "644" "VERSION file permissions"
     assert_eq "$("${fake_play_kit}/code-buddy")" "code-buddy-v1" "play-kit binary output"
     assert_eq "$("${fake_install}")" "code-buddy-v1" "installed binary output"
-    grep -q '^build --release --bin code-buddy$' "${cargo_log}"
-    grep -q '^metadata --no-deps --format-version 1$' "${cargo_log}"
+    grep -Fq "build --release --bin code-buddy|TMPDIR=${dir}/tabletop-tmp" "${cargo_log}"
+    grep -Fq "metadata --no-deps --format-version 1|TMPDIR=${dir}/tabletop-tmp" "${cargo_log}"
     grep -Eq '^sha=[0-9a-f]{40}$' "${fake_play_kit}/VERSION"
     grep -Eq '^short_sha=[0-9a-f]{7,}$' "${fake_play_kit}/VERSION"
     grep -Eq '^built_at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "${fake_play_kit}/VERSION"
@@ -115,12 +163,11 @@ echo "code-buddy-v2"
 BIN
     chmod +x "${fake_target}/release/code-buddy"
 
-    TMPDIR="${dir}/tmp" \
-    CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
+    CODE_BUDDY_TMPDIR="${dir}/tabletop-tmp" \
     CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
     CODE_BUDDY_PLAY_KIT_DIR="${fake_play_kit}" \
     CODE_BUDDY_INSTALL_BIN="${fake_install}" \
-        "${REPO_ROOT}/scripts/ship.sh" --no-build >/dev/null
+        "${symlink_bin}" --no-build >/dev/null
 
     new_inode="$(stat -f '%i' "${fake_install}")"
     assert_eq "$("${fake_install}")" "code-buddy-v2" "updated installed binary output"
@@ -141,7 +188,7 @@ echo "custom-override-bin"
 BIN
     chmod +x "${custom_bin}"
 
-    TMPDIR="${dir}/tmp" \
+    CODE_BUDDY_TMPDIR="${dir}/tmp" \
     CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
     CODE_BUDDY_BIN="${custom_bin}" \
     CODE_BUDDY_PLAY_KIT_DIR="${fake_play_kit}" \
@@ -150,32 +197,34 @@ BIN
 
     assert_eq "$("${fake_play_kit}/code-buddy")" "custom-override-bin" "CODE_BUDDY_BIN override"
 
-    local status=0
-    TMPDIR="${dir}/tmp" \
-    CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
-    CODE_BUDDY_BIN="${dir}/missing-binary" \
-    CODE_BUDDY_PLAY_KIT_DIR="${dir}/untouched-play-kit" \
-    CODE_BUDDY_INSTALL_BIN="${dir}/untouched-install/code-buddy" \
-        "${REPO_ROOT}/scripts/ship.sh" --no-build >/dev/null 2>&1 || status=$?
-    if [[ "${status}" -eq 0 ]]; then
-        echo "  expected missing CODE_BUDDY_BIN to fail nonzero" >&2
-        return 1
-    fi
-    if [[ -e "${dir}/untouched-play-kit" ]]; then
-        echo "  expected failed preflight check to leave play-kit untouched" >&2
+    local status=0 err_msg=""
+    err_msg="$(
+        CODE_BUDDY_TMPDIR="${dir}/untouched-tmp" \
+        CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
+        CODE_BUDDY_BIN="${dir}/missing-binary" \
+        CODE_BUDDY_PLAY_KIT_DIR="${dir}/untouched-play-kit" \
+        CODE_BUDDY_INSTALL_BIN="${dir}/untouched-install/code-buddy" \
+            "${REPO_ROOT}/scripts/ship.sh" --no-build 2>&1
+    )" || status=$?
+    assert_eq "${status}" "1" "missing binary exit code"
+    grep -Fq "not found or not executable" <<<"${err_msg}"
+    if [[ -e "${dir}/untouched-play-kit" || -e "${dir}/untouched-tmp" ]]; then
+        echo "  expected failed preflight check to leave play-kit and tmp untouched" >&2
         return 1
     fi
 
     status=0
-    "${REPO_ROOT}/scripts/ship.sh" --unknown-flag >/dev/null 2>&1 || status=$?
+    err_msg="$("${REPO_ROOT}/scripts/ship.sh" --unknown-flag 2>&1)" || status=$?
     assert_eq "${status}" "2" "unknown flag exit code"
+    grep -Fq "unknown argument: --unknown-flag" <<<"${err_msg}"
 }
 
-test_restore_sessions_snapshot_merges_and_deduplicates() {
+test_restore_sessions_snapshot_merges_and_preserves_parallel_panes() {
     local dir="$1"
     local fake_bin_dir="${dir}/bin"
     local sessions_file="${dir}/sessions.json"
     local out_file="${dir}/out/snapshot.json"
+    local tmux_log="${dir}/tmux.log"
     mkdir -p "${fake_bin_dir}"
 
     cat > "${fake_bin_dir}/code-buddy" <<'EOF'
@@ -191,16 +240,14 @@ if [[ "${1:-}" == "ctl" && "${2:-}" == "sessions" && "${3:-}" == "list" ]]; then
       "title": "Agent Alpha",
       "host_id": "mbp",
       "working_directory": "/Volumes/Tabletop/Office/code-buddy",
-      "tmux_pane_id": "%1",
-      "active": true
+      "tmux_pane_id": "%1"
     },
     {
       "session_id": 2,
       "title": "Mini Build",
       "host_id": "mini",
       "working_directory": "/Volumes/Tabletop/Office",
-      "tmux_pane_id": "%7",
-      "active": false
+      "tmux_pane_id": "%7"
     }
   ]
 }
@@ -231,14 +278,19 @@ EOF
 }
 JSON
 
-    cat > "${fake_bin_dir}/tmux" <<'EOF'
+    cat > "${fake_bin_dir}/tmux" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ "${1:-}" == "-L" && "${2:-}" == "code-buddy-local" ]]; then
+printf '%s\n' "\$*" >> "${tmux_log}"
+if [[ "\${1:-}" == "-L" && "\${2:-}" == "code-buddy-local" ]]; then
+    # Require -s (all windows) and exact =session match.
+    [[ "\${3:-}" == "list-panes" && "\${4:-}" == "-s" && "\${5:-}" == "-t" && "\${6:-}" == "=code-buddy-local" ]]
     printf '%%1\tzsh-window\t/Volumes/Tabletop/Office/code-buddy\tclaude\n'
-    printf '%%2\tscratch-pane\t/Volumes/Tabletop/Office/blog\tagy\n'
+    # Same title and cwd as a parallel pane, but distinct pane_id %2 must NOT be dropped.
+    printf '%%2\tAgent Alpha\t/Volumes/Tabletop/Office/code-buddy\tagy\n'
     exit 0
 fi
+[[ "\${1:-}" == "list-panes" && "\${2:-}" == "-s" && "\${3:-}" == "-t" && "\${4:-}" == "=code-buddy" ]]
 printf '%%7\tmini-shell\t/Volumes/Tabletop/Office\tzsh\n'
 EOF
     chmod +x "${fake_bin_dir}/tmux"
@@ -261,17 +313,17 @@ stdout_data = json.loads(sys.argv[2])
 assert file_data == stdout_data, "stdout and --out JSON must match"
 assert file_data["schema_version"] == 1
 sessions = file_data["sessions"]
-assert len(sessions) == 4, f"expected 4 deduplicated sessions, got {len(sessions)}: {sessions}"
+assert len(sessions) == 4, f"expected 4 sessions (preserving distinct pane %2), got {len(sessions)}: {sessions}"
 
-by_title = {s["title"]: s for s in sessions}
-assert by_title["Agent Alpha"]["tmux_pane_id"] == "%1"
-assert by_title["Agent Alpha"]["pane_current_command"] == "claude"
-assert by_title["Agent Alpha"]["host_id"] == "mbp"
-assert by_title["Mini Build"]["tmux_pane_id"] == "%7"
-assert by_title["Mini Build"]["pane_current_command"] == "zsh"
-assert by_title["Persisted Notes"]["working_directory"] == "/Users/test/notes"
-assert by_title["scratch-pane"]["tmux_pane_id"] == "%2"
-assert by_title["scratch-pane"]["pane_current_command"] == "agy"
+by_pane = {s["tmux_pane_id"]: s for s in sessions if s["tmux_pane_id"]}
+assert by_pane["%1"]["title"] == "Agent Alpha"
+assert by_pane["%1"]["pane_current_command"] == "claude"
+assert by_pane["%2"]["title"] == "Agent Alpha"
+assert by_pane["%2"]["pane_current_command"] == "agy"
+assert by_pane["%7"]["host_id"] == "mini"
+assert by_pane["%7"]["title"] == "Mini Build"
+assert by_pane["%7"]["pane_current_command"] == "zsh"
+assert any(s["title"] == "Persisted Notes" for s in sessions)
 PY
 }
 
@@ -310,24 +362,32 @@ import json, sys
 data = json.loads(sys.argv[1])
 assert len(data["sessions"]) == 1
 assert data["sessions"][0]["title"] == "Fallback Session"
-assert any("ctl" in w for w in data["warnings"]), f"expected ctl warning: {data['warnings']}"
+assert any("ctl unsupported" in w for w in data["warnings"]), data["warnings"]
 PY
 
     printf '{not valid json' > "${sessions_file}"
-    local status=0
-    local err_out
+    local status=0 err_out=""
     err_out="$("${REPO_ROOT}/scripts/restore-sessions.sh" snapshot \
         --sessions-file "${sessions_file}" \
         --code-buddy "${fake_bin_dir}/code-buddy" \
         --tmux "${fake_bin_dir}/tmux" 2>&1)" || status=$?
-    if [[ "${status}" -eq 0 ]]; then
-        echo "  expected corrupt sessions.json to fail nonzero" >&2
-        return 1
-    fi
+    assert_eq "${status}" "1" "corrupt sessions.json exit code"
     python3 -I - "${err_out}" <<'PY'
 import json, sys
 payload = json.loads(sys.argv[1])
 assert payload["code"] == "invalid_sessions_file", payload
+PY
+
+    status=0
+    err_out="$("${REPO_ROOT}/scripts/restore-sessions.sh" snapshot \
+        --sessions-file "${dir}/explicit-missing.json" \
+        --code-buddy "${fake_bin_dir}/code-buddy" \
+        --tmux "${fake_bin_dir}/tmux" 2>&1)" || status=$?
+    assert_eq "${status}" "1" "explicit missing --sessions-file exit code"
+    python3 -I - "${err_out}" <<'PY'
+import json, sys
+payload = json.loads(sys.argv[1])
+assert payload["code"] == "sessions_file_not_found", payload
 PY
 }
 
@@ -337,7 +397,9 @@ test_restore_sessions_restore_creates_missing_and_is_idempotent() {
     local state_file="${dir}/live.json"
     local create_log="${dir}/create.log"
     local snapshot_file="${dir}/snapshot.json"
+    local helper_py="${dir}/mock_ctl.py"
     mkdir -p "${fake_bin_dir}"
+    write_mock_ctl_create_helper "${helper_py}"
 
     cat > "${state_file}" <<'JSON'
 {
@@ -345,7 +407,7 @@ test_restore_sessions_restore_creates_missing_and_is_idempotent() {
     {
       "session_id": 10,
       "host_id": "mbp",
-      "title": "Live By Pane",
+      "title": "Parallel Agent",
       "working_directory": "/Volumes/Tabletop/a",
       "tmux_pane_id": "%1"
     },
@@ -365,9 +427,15 @@ JSON
   "sessions": [
     {
       "host_id": "mbp",
-      "title": "Renamed Earlier",
+      "title": "Parallel Agent",
       "working_directory": "/Volumes/Tabletop/a",
       "tmux_pane_id": "%1"
+    },
+    {
+      "host_id": "mbp",
+      "title": "Parallel Agent",
+      "working_directory": "/Volumes/Tabletop/a",
+      "tmux_pane_id": "%2"
     },
     {
       "host_id": "mini",
@@ -386,44 +454,7 @@ JSON
     cat > "${fake_bin_dir}/code-buddy" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-python3 -I - "${state_file}" "${create_log}" "\$@" <<'PY'
-import json, sys
-
-state_path, log_path, *args = sys.argv[1:]
-if args[:3] == ["ctl", "sessions", "list"]:
-    print(open(state_path, encoding="utf-8").read())
-    sys.exit(0)
-if args[:3] == ["ctl", "sessions", "create"]:
-    with open(log_path, "a", encoding="utf-8") as fh:
-        fh.write(" ".join(args) + "\n")
-    host = title = cwd = None
-    i = 3
-    while i < len(args):
-        if args[i] == "--host":
-            host = args[i + 1]; i += 2
-        elif args[i] == "--title":
-            title = args[i + 1]; i += 2
-        elif args[i] == "--cwd":
-            cwd = args[i + 1]; i += 2
-        elif args[i] == "--socket":
-            i += 2
-        else:
-            sys.exit(2)
-    state = json.loads(open(state_path, encoding="utf-8").read())
-    next_id = max((s["session_id"] for s in state["sessions"]), default=0) + 1
-    created = {
-        "session_id": next_id,
-        "host_id": host,
-        "title": title,
-        "working_directory": cwd,
-    }
-    state["sessions"].append(created)
-    with open(state_path, "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
-    print(json.dumps(created))
-    sys.exit(0)
-sys.exit(2)
-PY
+exec python3 -I "${helper_py}" "${state_file}" "${create_log}" "\$@"
 EOF
     chmod +x "${fake_bin_dir}/code-buddy"
 
@@ -435,16 +466,16 @@ EOF
     python3 -I - "${first_out}" "${create_log}" <<'PY'
 import json, sys
 res = json.loads(sys.argv[1])
-assert len(res["discovered"]) == 3, res
+assert len(res["discovered"]) == 4, res
 assert len(res["already_running"]) == 2, res
-assert len(res["restored"]) == 1, res
-assert res["restored"][0]["title"] == "Needs Restore", res
-assert res["restored"][0]["session_id"] == 12, res
+# Both %2 (distinct pane in same repo) and "Needs Restore" must be created!
+assert len(res["restored"]) == 2, res
+titles = [r["title"] for r in res["restored"]]
+assert titles == ["Parallel Agent", "Needs Restore"], titles
 assert len(res["skipped"]) == 0, res
 assert len(res["errors"]) == 0, res
 lines = open(sys.argv[2], encoding="utf-8").read().strip().splitlines()
-assert len(lines) == 1, lines
-assert "--host mbp" in lines[0] and "--title Needs Restore" in lines[0] and "--cwd /Volumes/Tabletop/c" in lines[0]
+assert len(lines) == 2, lines
 PY
 
     second_out="$("${REPO_ROOT}/scripts/restore-sessions.sh" restore \
@@ -454,23 +485,25 @@ PY
     python3 -I - "${second_out}" "${create_log}" <<'PY'
 import json, sys
 res = json.loads(sys.argv[1])
-assert len(res["already_running"]) == 3, res
+assert len(res["already_running"]) == 4, res
 assert len(res["restored"]) == 0, res
 lines = open(sys.argv[2], encoding="utf-8").read().strip().splitlines()
-assert len(lines) == 1, f"expected idempotent restore with 0 new creates, got {lines}"
+assert len(lines) == 2, f"expected idempotent restore with 0 new creates, got {lines}"
 PY
 
-    local status=0
-    "${REPO_ROOT}/scripts/restore-sessions.sh" restore \
+    local status=0 err_out=""
+    err_out="$("${REPO_ROOT}/scripts/restore-sessions.sh" restore \
         --from "${dir}/does-not-exist.json" \
-        --code-buddy "${fake_bin_dir}/code-buddy" >/dev/null 2>&1 || status=$?
-    if [[ "${status}" -eq 0 ]]; then
-        echo "  expected missing snapshot file to fail nonzero" >&2
-        return 1
-    fi
+        --code-buddy "${fake_bin_dir}/code-buddy" 2>&1)" || status=$?
+    assert_eq "${status}" "1" "missing snapshot exit code"
+    python3 -I - "${err_out}" <<'PY'
+import json, sys
+payload = json.loads(sys.argv[1])
+assert payload["code"] == "snapshot_not_found", payload
+PY
 }
 
-test_update_mbp_full_flow() {
+test_update_mbp_full_flow_and_auto_restore_without_flag() {
     local dir="$1"
     local play_kit="${dir}/mini-play-kit"
     local countertop="${dir}/Countertop/code-buddy"
@@ -479,7 +512,11 @@ test_update_mbp_full_flow() {
     local snapshot_file="${dir}/app-support/last-update-sessions.json"
     local state_dir="${dir}/mock-state"
     local event_log="${dir}/events.log"
-    mkdir -p "${play_kit}" "${countertop}" "${dir}/cargo-bin" "${state_dir}"
+    local helper_py="${dir}/mock_ctl.py"
+    local symlink_update="${dir}/local-bin/code-buddy-update"
+    mkdir -p "${play_kit}" "${countertop}" "${dir}/cargo-bin" "${dir}/local-bin" "${state_dir}"
+    ln -s "${REPO_ROOT}/scripts/update-mbp.sh" "${symlink_update}"
+    write_mock_ctl_create_helper "${helper_py}"
 
     printf 'sha=1234567890abcdef1234567890abcdef12345678\nshort_sha=1234567\nbuilt_at=2026-12-01T19:00:00Z\n' > "${play_kit}/VERSION"
     printf 'running\n' > "${state_dir}/daemon-state"
@@ -498,13 +535,15 @@ set -euo pipefail
 STATE_DIR="${state_dir}"
 LOG="${event_log}"
 cmd="\${1:-}"
-if [[ -z "\${cmd}" ]]; then
-    echo "launch-new-binary" >> "\${LOG}"
+if [[ -z "\${cmd}" || "\${cmd}" == "--allow-orchestrate" || "\${cmd}" == "--socket" ]]; then
+    echo "launch-new-binary:\$*" >> "\${LOG}"
     printf 'running-new\n' > "\${STATE_DIR}/daemon-state"
+    # Simulate 1 auto-reattached pane + 1 fresh default shell (same count=2, but Docs Agent is missing!).
     cat > "\${STATE_DIR}/live-sessions.json" <<'JSON'
 {
   "sessions": [
-    {"session_id": 1, "host_id": "mbp", "title": "Main Agent", "working_directory": "/Volumes/Tabletop/Office/code-buddy", "tmux_pane_id": "%1"}
+    {"session_id": 1, "host_id": "mbp", "title": "Main Agent", "working_directory": "/Volumes/Tabletop/Office/code-buddy", "tmux_pane_id": "%1"},
+    {"session_id": 99, "host_id": "mbp", "title": "zsh", "working_directory": "/Users/test"}
   ]
 }
 JSON
@@ -513,7 +552,7 @@ fi
 if [[ "\${cmd}" == "health" ]]; then
     st="\$(cat "\${STATE_DIR}/daemon-state" 2>/dev/null || echo stopped)"
     if [[ "\${st}" == "running" || "\${st}" == "running-new" ]]; then
-        echo '{"status":"ok"}'
+        echo '{"status":"ok","pid":888888,"allow_orchestrate":true}'
         exit 0
     fi
     echo '{"status":"not_running"}'
@@ -524,31 +563,8 @@ if [[ "\${cmd}" == "ctl" && "\${2:-}" == "quit" ]]; then
     printf 'stopped\n' > "\${STATE_DIR}/daemon-state"
     exit 0
 fi
-if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" && "\${3:-}" == "list" ]]; then
-    cat "\${STATE_DIR}/live-sessions.json"
-    exit 0
-fi
-if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" && "\${3:-}" == "create" ]]; then
-    echo "ctl-create:\$*" >> "\${LOG}"
-    python3 -I - "\${STATE_DIR}/live-sessions.json" "\$@" <<'PY'
-import json, sys
-p, *args = sys.argv[1:]
-data = json.loads(open(p, encoding="utf-8").read())
-host = title = cwd = None
-i = 3
-while i < len(args):
-    if args[i] == "--host": host = args[i+1]; i += 2
-    elif args[i] == "--title": title = args[i+1]; i += 2
-    elif args[i] == "--cwd": cwd = args[i+1]; i += 2
-    elif args[i] == "--socket": i += 2
-    else: i += 1
-nxt = max((s["session_id"] for s in data["sessions"]), default=0) + 1
-item = {"session_id": nxt, "host_id": host, "title": title, "working_directory": cwd}
-data["sessions"].append(item)
-open(p, "w", encoding="utf-8").write(json.dumps(data))
-print(json.dumps(item))
-PY
-    exit 0
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" ]]; then
+    exec python3 -I "${helper_py}" "\${STATE_DIR}/live-sessions.json" "\${LOG}" "\$@"
 fi
 exit 2
 EOF
@@ -556,34 +572,36 @@ EOF
     cp "${play_kit}/code-buddy" "${countertop}/code-buddy"
     cp "${play_kit}/code-buddy" "${cargo_bin}"
 
+    # Simulate a live `code-buddy mcp` process staying alive throughout quit/relaunch!
     local fake_bin_dir="${dir}/fake-sys-bin"
     mkdir -p "${fake_bin_dir}"
-    cat > "${fake_bin_dir}/pgrep" <<EOF
+    cat > "${fake_bin_dir}/ps" <<EOF
 #!/usr/bin/env bash
+printf '777777 /Users/test/.local/bin/code-buddy mcp\n'
 st="\$(cat "${state_dir}/daemon-state" 2>/dev/null || echo stopped)"
 if [[ "\${st}" == "running" || "\${st}" == "running-new" ]]; then
-    echo "999999"
-    exit 0
+    printf '888888 %s/code-buddy --allow-orchestrate\n' "${countertop}"
 fi
-exit 1
 EOF
-    chmod +x "${fake_bin_dir}/pgrep"
+    chmod +x "${fake_bin_dir}/ps"
 
     cat > "${fake_bin_dir}/tmux" <<'EOF'
 #!/usr/bin/env bash
+echo "no server running" >&2
 exit 1
 EOF
     chmod +x "${fake_bin_dir}/tmux"
 
+    # Run WITHOUT --restore, invoked through symlink, verifying auto-restore catches missing Docs Agent
+    # even when live_count == snapshot_count == 2, preserves --allow-orchestrate, and ignores code-buddy mcp!
     CODE_BUDDY_LOCAL_BIN="${local_bin}" \
     CODE_BUDDY_CARGO_BIN_LINK="${cargo_bin}" \
     CODE_BUDDY_SNAPSHOT_FILE="${snapshot_file}" \
     CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
-    CODE_BUDDY_PGREP_BIN="${fake_bin_dir}/pgrep" \
+    CODE_BUDDY_PS_BIN="${fake_bin_dir}/ps" \
     CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
     CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
-        "${REPO_ROOT}/scripts/update-mbp.sh" \
-        --restore \
+        "${symlink_update}" \
         --source "${play_kit}/" \
         --dest "${countertop}" >/dev/null
 
@@ -597,23 +615,28 @@ snap = json.loads(open(sys.argv[1], encoding="utf-8").read())
 assert len(snap["sessions"]) == 2, snap
 events = open(sys.argv[2], encoding="utf-8").read().splitlines()
 assert "ctl-quit" in events, events
-assert "launch-new-binary" in events, events
-assert events.index("ctl-quit") < events.index("launch-new-binary"), events
+assert any(e == "launch-new-binary:--allow-orchestrate" for e in events), events
+assert events.index("ctl-quit") < next(i for i, e in enumerate(events) if e.startswith("launch-new-binary")), events
 creates = [e for e in events if e.startswith("ctl-create:")]
 assert len(creates) == 1 and "Docs Agent" in creates[0], creates
 live = json.loads(open(sys.argv[3], encoding="utf-8").read())
-assert len(live["sessions"]) == 2, live
+assert len(live["sessions"]) == 3, live
 PY
 }
 
-test_update_mbp_no_restart_and_graceful_sigterm_fallback() {
+test_update_mbp_no_restart_sigterm_and_snapshot_preservation() {
     local dir="$1"
     local play_kit="${dir}/mini-play-kit"
     local countertop="${dir}/Countertop/code-buddy"
     local local_bin="${dir}/local-bin/code-buddy"
     local snapshot_file="${dir}/app-support/last-update-sessions.json"
     local launched_flag="${dir}/launched"
-    mkdir -p "${play_kit}" "${countertop}"
+    mkdir -p "${play_kit}" "${countertop}" "$(dirname "${snapshot_file}")"
+
+    # Pre-seed a non-empty snapshot so we can prove --no-restart and 0-session retries never wipe it.
+    cat > "${snapshot_file}" <<'JSON'
+{"schema_version": 1, "sessions": [{"host_id": "mbp", "title": "Saved Before Crash", "working_directory": "/Volumes/Tabletop"}]}
+JSON
 
     cat > "${play_kit}/code-buddy" <<EOF
 #!/usr/bin/env bash
@@ -630,7 +653,7 @@ if [[ -z "\${1:-}" ]]; then
     touch "${launched_flag}"
     exit 0
 fi
-echo "unknown argument" >&2
+echo "error: unknown argument for code-buddy: ctl" >&2
 exit 2
 EOF
     chmod +x "${play_kit}/code-buddy"
@@ -639,11 +662,12 @@ EOF
     mkdir -p "${fake_bin_dir}"
     cat > "${fake_bin_dir}/tmux" <<'EOF'
 #!/usr/bin/env bash
+echo "no server running" >&2
 exit 1
 EOF
     chmod +x "${fake_bin_dir}/tmux"
 
-    # 1. --no-restart pulls and links without launching.
+    # 1. --no-restart pulls and links without launching or overwriting snapshot.
     CODE_BUDDY_LOCAL_BIN="${local_bin}" \
     CODE_BUDDY_CARGO_BIN_LINK="${dir}/nonexistent-cargo/code-buddy" \
     CODE_BUDDY_SNAPSHOT_FILE="${snapshot_file}" \
@@ -660,34 +684,31 @@ EOF
         echo "  expected --no-restart not to launch code-buddy" >&2
         return 1
     fi
+    grep -Fq "Saved Before Crash" "${snapshot_file}"
 
-    # 2. Graceful SIGTERM fallback when ctl quit is unsupported.
+    # 2. Graceful SIGTERM fallback stops GUI dummy PID, leaves MCP dummy PID alive, and preserves existing snapshot!
     sleep 30 &
-    local dummy_pid=$!
-    trap "kill ${dummy_pid} 2>/dev/null || true" RETURN
+    local gui_pid=$!
+    sleep 30 &
+    local mcp_pid=$!
+    trap "kill ${gui_pid} ${mcp_pid} 2>/dev/null || true" EXIT
 
-    cat > "${fake_bin_dir}/pgrep" <<EOF
+    cat > "${fake_bin_dir}/ps" <<EOF
 #!/usr/bin/env bash
-if kill -0 "${dummy_pid}" 2>/dev/null; then
-    echo "${dummy_pid}"
-    exit 0
+if kill -0 "${gui_pid}" 2>/dev/null; then
+    printf '%s /Users/test/Documents/Countertop/code-buddy/code-buddy\n' "${gui_pid}"
 fi
-exit 1
+if kill -0 "${mcp_pid}" 2>/dev/null; then
+    printf '%s /Users/test/.local/bin/code-buddy mcp\n' "${mcp_pid}"
+fi
 EOF
-    chmod +x "${fake_bin_dir}/pgrep"
-
-    cat > "${fake_bin_dir}/osascript" <<'EOF'
-#!/usr/bin/env bash
-exit 1
-EOF
-    chmod +x "${fake_bin_dir}/osascript"
+    chmod +x "${fake_bin_dir}/ps"
 
     CODE_BUDDY_LOCAL_BIN="${local_bin}" \
     CODE_BUDDY_CARGO_BIN_LINK="${dir}/nonexistent-cargo/code-buddy" \
     CODE_BUDDY_SNAPSHOT_FILE="${snapshot_file}" \
     CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
-    CODE_BUDDY_PGREP_BIN="${fake_bin_dir}/pgrep" \
-    CODE_BUDDY_OSASCRIPT_BIN="${fake_bin_dir}/osascript" \
+    CODE_BUDDY_PS_BIN="${fake_bin_dir}/ps" \
     CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
     CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
     CODE_BUDDY_QUIT_TIMEOUT_SECS=5 \
@@ -696,11 +717,16 @@ EOF
         --source "${play_kit}/" \
         --dest "${countertop}" >/dev/null
 
-    if kill -0 "${dummy_pid}" 2>/dev/null; then
-        echo "  expected dummy process ${dummy_pid} to be stopped gracefully via SIGTERM" >&2
+    if kill -0 "${gui_pid}" 2>/dev/null; then
+        echo "  expected GUI dummy process ${gui_pid} to be stopped via SIGTERM" >&2
+        return 1
+    fi
+    if ! kill -0 "${mcp_pid}" 2>/dev/null; then
+        echo "  expected MCP dummy process ${mcp_pid} to remain alive untouched" >&2
         return 1
     fi
     assert_file_exists "${launched_flag}"
+    grep -Fq "Saved Before Crash" "${snapshot_file}"
 }
 
 test_readme_documents_one_line_commands() {
@@ -721,17 +747,17 @@ TEST_ROOT="$(mktemp -d "${TMP_BASE}/code-buddy-ship-tests.XXXXXX")"
 cleanup() {
     rm -rf "${TEST_ROOT}"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 run_test test_gitignore_ignores_play_kit
 run_test test_bash_syntax_all_scripts
-run_test test_ship_resolves_target_directory_and_publishes_atomically
+run_test test_ship_resolves_target_directory_symlink_and_tmpdir
 run_test test_ship_no_build_and_error_paths
-run_test test_restore_sessions_snapshot_merges_and_deduplicates
+run_test test_restore_sessions_snapshot_merges_and_preserves_parallel_panes
 run_test test_restore_sessions_snapshot_fallback_and_corrupt_error
 run_test test_restore_sessions_restore_creates_missing_and_is_idempotent
-run_test test_update_mbp_full_flow
-run_test test_update_mbp_no_restart_and_graceful_sigterm_fallback
+run_test test_update_mbp_full_flow_and_auto_restore_without_flag
+run_test test_update_mbp_no_restart_sigterm_and_snapshot_preservation
 run_test test_readme_documents_one_line_commands
 
 printf 'Summary: %d passed, %d failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"
