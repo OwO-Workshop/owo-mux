@@ -733,17 +733,7 @@ pub fn parse_pane_list(lines: &[String]) -> Result<Vec<TmuxPaneInfo>, TmuxProtoc
 
 /// Single-quotes an argument safely for tmux command lines and POSIX shells.
 pub(crate) fn quote_tmux_arg(value: &str) -> String {
-    let mut quoted = String::with_capacity(value.len() + 2);
-    quoted.push('\'');
-    for ch in value.chars() {
-        if ch == '\'' {
-            quoted.push_str("'\\''");
-        } else {
-            quoted.push(ch);
-        }
-    }
-    quoted.push('\'');
-    quoted
+    crate::input::shell_single_quote(value)
 }
 
 /// Validates a tmux pane identifier (`%<digits>`).

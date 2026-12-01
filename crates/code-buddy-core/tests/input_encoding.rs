@@ -1,4 +1,9 @@
-use code_buddy_core::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
+use std::path::PathBuf;
+
+use code_buddy_core::{
+    DropPathError, KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes,
+    format_dropped_paths, format_shell_path, shell_single_quote,
+};
 
 #[test]
 fn printable_control_and_macos_option_keys_encode_to_expected_vt_bytes() {
@@ -115,4 +120,66 @@ fn paste_encoding_normalizes_newlines_and_prevents_nested_bracketed_paste_escape
         encode_paste_bytes("safe\x1b[20\x1b[201~1~injected\u{9b}201~end", true),
         b"\x1b[200~safeinjectedend\x1b[201~"
     );
+}
+
+#[test]
+fn format_dropped_paths_quotes_metacharacters_preserves_safe_paths_and_rejects_nul_bytes()
+-> Result<(), DropPathError> {
+    assert_eq!(shell_single_quote("it's safe"), "'it'\\''s safe'");
+    assert_eq!(format_dropped_paths(&[])?, "");
+
+    let safe = PathBuf::from("/Volumes/Tabletop/Office/code-buddy/src/main.rs");
+    assert_eq!(
+        format_dropped_paths(&[safe])?,
+        "/Volumes/Tabletop/Office/code-buddy/src/main.rs"
+    );
+
+    let all_safe_chars = PathBuf::from("/a_Z0-9.:@%+=,-/file");
+    assert_eq!(
+        format_dropped_paths(&[all_safe_chars])?,
+        "/a_Z0-9.:@%+=,-/file"
+    );
+
+    let spaced = PathBuf::from("/Users/alice/My Documents/Bob's $(rm -rf) & file.txt");
+    let plain = PathBuf::from("/tmp/ok-file.log");
+    assert_eq!(
+        format_dropped_paths(&[spaced, plain])?,
+        "'/Users/alice/My Documents/Bob'\\''s $(rm -rf) & file.txt' /tmp/ok-file.log"
+    );
+
+    assert_eq!(format_shell_path("file*glob?.txt")?, "'file*glob?.txt'");
+    assert_eq!(format_shell_path(""), Err(DropPathError::EmptyPath));
+
+    let nul_path = PathBuf::from("/tmp/bad\0name");
+    assert_eq!(
+        format_dropped_paths(&[nul_path]),
+        Err(DropPathError::ContainsNulByte)
+    );
+    for bad_ctrl in [
+        "/tmp/bad\nname",
+        "/tmp/Icon\r",
+        "/tmp/ctrl\x03c",
+        "/tmp/esc\x1b[201~",
+        "/tmp/del\x7f",
+    ] {
+        assert_eq!(
+            format_shell_path(bad_ctrl),
+            Err(DropPathError::ContainsControlChar)
+        );
+    }
+    assert_eq!(
+        format_dropped_paths(&[PathBuf::from("")]),
+        Err(DropPathError::EmptyPath)
+    );
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8 = PathBuf::from(OsStr::from_bytes(b"/tmp/invalid-\xff-name"));
+        assert_eq!(
+            format_dropped_paths(&[non_utf8]),
+            Err(DropPathError::NonUtf8Path)
+        );
+    }
+    Ok(())
 }

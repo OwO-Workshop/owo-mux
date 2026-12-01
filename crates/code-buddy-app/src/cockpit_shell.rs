@@ -19,20 +19,22 @@ use code_buddy_core::{
     apply_layout_to_runtime, apply_restored_session_metadata, artifact_kind_wire_name,
     capture_persisted_sessions, decode_working_directory_path, default_sessions_state_path,
     execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
-    execute_set_theme, group_tickets, load_sessions_state, match_configured_repo_for_dir,
-    merge_repo_ticket_records, merge_watched_repos, plan_worktree_dispatch,
-    resolve_active_session_repo, resolve_restored_working_directory, resolve_target_session_id,
-    save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
-    serialize_cycle_result, serialize_panels_payload, serialize_tickets_payload,
-    session_id_to_json, take_matching_persisted_remote,
+    execute_set_theme, format_dropped_paths, group_tickets, load_sessions_state,
+    match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
+    plan_worktree_dispatch, resolve_active_session_repo, resolve_restored_working_directory,
+    resolve_target_session_id, save_sessions_state_atomic, serialize_attention_result,
+    serialize_close_result, serialize_cycle_result, serialize_panels_payload,
+    serialize_tickets_payload, session_id_to_json, take_matching_persisted_remote,
 };
 use gpui::{
-    AnyWindowHandle, Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, ScrollDelta,
-    ScrollWheelEvent, Size, Subscription, Task, Window, canvas, div, prelude::*, px, rgb,
+    AnyWindowHandle, Bounds, ClipboardItem, Context, ExternalPaths, FocusHandle, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point,
+    ScrollDelta, ScrollWheelEvent, Size, Subscription, Task, Window, canvas, div, prelude::*, px,
+    rgb,
 };
 
 use crate::control_socket::UnixControlListener;
+use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
 use crate::gh_tickets::load_tickets_config;
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
@@ -76,6 +78,8 @@ const SCROLL_LINES_MULTIPLIER: f32 = 3.0;
 const MAX_SCROLL_LINES_PER_EVENT: isize = 200;
 /// Starting counter for numbered Session labels spawned after the initial Session.
 const INITIAL_SESSION_LABEL_NUMBER: u64 = 2;
+/// Starting monotonic sequence counter used to generate collision-free remote file-drop directory IDs.
+const INITIAL_FILE_DROP_SEQUENCE: u64 = 1;
 /// Background polling interval for checking local HTML / Rust → WASM hot-reload changes off the UI thread.
 const ARTIFACT_HOT_RELOAD_INTERVAL: Duration = Duration::from_millis(350);
 /// Maximum wait for the GPUI main thread to execute a queued control command before returning a timeout error.
@@ -172,6 +176,10 @@ pub struct CockpitShell {
     active_wasm_panel_id: Option<String>,
     /// Tickets currently undergoing background worktree creation to block duplicate concurrent dispatches.
     in_flight_dispatches: HashSet<TicketId>,
+    /// Monotonic sequence counter generating unique remote staging directory identifiers per drop.
+    next_file_drop_sequence: u64,
+    /// Active background remote file-drop transfers keyed by drop sequence -> Host label for the floating status overlay.
+    in_flight_remote_drops: BTreeMap<u64, String>,
     /// Defers `focus_handle.focus(window)` to the next `render` pass when an MCP command focuses a Session without a `Window` handle.
     pending_terminal_focus: bool,
     /// Handle to the shell's GPUI window used to bring Code Buddy to the macOS foreground on demand.
@@ -451,6 +459,8 @@ impl CockpitShell {
             registered_wasm_panels: BTreeMap::new(),
             active_wasm_panel_id: None,
             in_flight_dispatches: HashSet::new(),
+            next_file_drop_sequence: INITIAL_FILE_DROP_SEQUENCE,
+            in_flight_remote_drops: BTreeMap::new(),
             pending_terminal_focus: false,
             window_handle,
             ui_heartbeat,
@@ -2940,6 +2950,9 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if cx.has_active_drag() {
+            return;
+        }
         self.focus_handle.focus(window);
         self.keep_alive_popover_open = false;
         self.artifact_input.blur();
@@ -2996,6 +3009,10 @@ impl CockpitShell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if cx.has_active_drag() {
+            self.terminal_selection.end_drag();
+            return;
+        }
         if self.terminal_selection.handle_mouse_drag(
             self.runtime.controller().active_session_id(),
             event.position,
@@ -3097,6 +3114,137 @@ impl CockpitShell {
         }
         cx.stop_propagation();
         true
+    }
+
+    /// Handles macOS Finder file/folder drops onto the center Terminal Panel, pasting local paths
+    /// immediately or staging asynchronously over warm OpenSSH `ControlPersist` for remote Sessions.
+    fn handle_terminal_file_drop(
+        &mut self,
+        external_paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window);
+        self.keep_alive_popover_open = false;
+        self.terminal_selection.end_drag();
+        self.terminal_selection.dismiss_context_menu();
+
+        let dropped_paths = external_paths.paths().to_vec();
+        if dropped_paths.is_empty() {
+            cx.notify();
+            return;
+        }
+
+        let Some(target_session_id) = self.runtime.controller().active_session_id() else {
+            cx.notify();
+            return;
+        };
+        let Some(host_snapshot) = self
+            .runtime
+            .controller()
+            .session(target_session_id)
+            .and_then(|session| {
+                self.runtime
+                    .controller()
+                    .hosts()
+                    .iter()
+                    .find(|host| host.id == session.host_id)
+            })
+            .cloned()
+        else {
+            cx.notify();
+            return;
+        };
+
+        match host_snapshot.kind {
+            HostKind::Local => match format_dropped_paths(&dropped_paths) {
+                Ok(formatted) => {
+                    self.deliver_dropped_paste_to_session(target_session_id, &formatted, true);
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    cx.notify();
+                }
+            },
+            HostKind::RemoteSsh { alias } => {
+                let drop_seq = self.next_file_drop_sequence;
+                let Some(next_seq) = self.next_file_drop_sequence.checked_add(1) else {
+                    self.last_error = Some(CoreError::ArithmeticOverflow.to_string());
+                    cx.notify();
+                    return;
+                };
+                self.next_file_drop_sequence = next_seq;
+                let drop_id = next_drop_id(drop_seq);
+                let host_label = host_snapshot.id.as_str().to_string();
+                let remote_config = self.remote_host_configs.get(&host_snapshot.id).cloned();
+
+                self.in_flight_remote_drops
+                    .insert(drop_seq, host_label.clone());
+                cx.notify();
+
+                cx.spawn(async move |this, cx| {
+                    let staging_result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            stage_dropped_paths_to_remote(
+                                &dropped_paths,
+                                &alias,
+                                &host_label,
+                                remote_config.as_ref(),
+                                &drop_id,
+                            )
+                        })
+                        .await;
+
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.in_flight_remote_drops.remove(&drop_seq);
+                        match staging_result {
+                            Ok(staged) => {
+                                shell.deliver_dropped_paste_to_session(
+                                    target_session_id,
+                                    &staged.formatted_paste,
+                                    false,
+                                );
+                            }
+                            Err(err) => {
+                                shell.last_error = Some(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Pastes formatted dropped paths into `target_session_id`, ignoring closed Sessions safely and
+    /// preserving text selections in other Sessions.
+    fn deliver_dropped_paste_to_session(
+        &mut self,
+        target_session_id: SessionId,
+        formatted_paths: &str,
+        clear_error_on_success: bool,
+    ) {
+        match self
+            .runtime
+            .send_paste_to_session(target_session_id, formatted_paths)
+        {
+            Ok(_) => {
+                if clear_error_on_success {
+                    self.last_error = None;
+                }
+                if self.runtime.controller().active_session_id() == Some(target_session_id) {
+                    self.snapshot_dirty = true;
+                    self.terminal_selection.clear();
+                }
+            }
+            Err(CoreError::UnknownSession(_)) => {}
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
     }
 
     /// Dispatches keyboard events to inline Session rename, the focused Artifacts URL input, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
@@ -3445,12 +3593,18 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Renders the center full-height raw Terminal canvas (plus top error banner or empty-state prompt).
+    /// Renders the center full-height raw Terminal canvas (plus top error banner, floating drop-staging overlay, or empty-state prompt).
     fn render_terminal_panel(&self, is_focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.theme_colors;
         let selection_colors = terminal_selection_colors(colors);
         let shell_entity = cx.entity().clone();
         let has_active_session = self.runtime.controller().active_session_id().is_some();
+        let active_drop_hosts: Vec<&str> = self
+            .in_flight_remote_drops
+            .values()
+            .map(String::as_str)
+            .collect();
+        let drop_status_banner = format_staging_status_banner(&active_drop_hosts);
 
         let terminal_surface = canvas(
             move |bounds, window, cx| {
@@ -3478,6 +3632,7 @@ impl CockpitShell {
 
         div()
             .id("center-terminal-panel")
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -3485,7 +3640,19 @@ impl CockpitShell {
             .flex()
             .flex_col()
             .bg(rgb(colors.bg_window))
+            .border_2()
+            .border_color(rgb(colors.bg_window))
             .overflow_hidden()
+            .can_drop(move |dragged, _window, _cx| {
+                has_active_session
+                    && dragged
+                        .downcast_ref::<ExternalPaths>()
+                        .is_some_and(|paths| !paths.paths().is_empty())
+            })
+            .drag_over::<ExternalPaths>(move |style, _paths, _window, _cx| {
+                style.border_color(rgb(colors.border_accent))
+            })
+            .on_drop(cx.listener(Self::handle_terminal_file_drop))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {
@@ -3540,6 +3707,25 @@ impl CockpitShell {
                     .text_sm()
                     .text_color(rgb(colors.text_secondary))
                     .child("Press ⌘N to start a local interactive Terminal Session.")
+            })
+            .when_some(drop_status_banner, |el, status_msg| {
+                el.child(
+                    div()
+                        .id("terminal-file-drop-status")
+                        .absolute()
+                        .top_2()
+                        .right_3()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(colors.bg_surface_active))
+                        .border_1()
+                        .border_color(rgb(colors.border_accent))
+                        .shadow_md()
+                        .text_xs()
+                        .text_color(rgb(colors.text_primary))
+                        .child(status_msg),
+                )
             })
     }
     fn render_terminal_context_menu(

@@ -4,6 +4,7 @@ pub mod artifact_server;
 pub mod buddy_sprites;
 mod cockpit_shell;
 pub mod control_socket;
+pub mod file_drop;
 mod gh_tickets;
 mod ghostty_backend;
 mod local_pty;

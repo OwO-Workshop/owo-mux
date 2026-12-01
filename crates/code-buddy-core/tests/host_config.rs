@@ -21,6 +21,7 @@ fn parses_named_host_table_with_sensible_defaults_and_ignores_sibling_sections()
         ssh_alias = "mini"
         local_forwards = ["1455:localhost:1455",]
         default_working_directory = "/Volumes/Tabletop/Office"
+        drop_staging_dir = "/Volumes/Tabletop/.tmp/custom-drops"
     "#;
 
     let cfg = CodeBuddyConfig::parse_toml(toml)?;
@@ -44,6 +45,10 @@ fn parses_named_host_table_with_sensible_defaults_and_ignores_sibling_sections()
     assert_eq!(
         mini.default_working_directory.as_deref(),
         Some("/Volumes/Tabletop/Office")
+    );
+    assert_eq!(
+        mini.drop_staging_dir.as_deref(),
+        Some("/Volumes/Tabletop/.tmp/custom-drops")
     );
 
     let host = mini.to_host();
@@ -87,6 +92,7 @@ fn parses_array_of_hosts_tables_and_explicit_overrides() -> Result<(), HostConfi
     assert_eq!(mini.server_alive_interval_secs, 20);
     assert_eq!(mini.server_alive_count_max, 4);
     assert_eq!(mini.pause_after_secs, 10);
+    assert_eq!(mini.drop_staging_dir, None);
     Ok(())
 }
 
@@ -177,6 +183,39 @@ fn rejects_missing_fields_duplicates_unknown_keys_and_malformed_toml_values() {
         CodeBuddyConfig::parse_toml(zero_keepalive),
         Err(HostConfigError::InvalidField {
             field: "server_alive_interval_secs",
+            ..
+        })
+    ));
+
+    let relative_staging_dir = r#"
+        [hosts.mini]
+        ssh_alias = "mini"
+        drop_staging_dir = "relative/drops"
+    "#;
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(relative_staging_dir),
+        Err(HostConfigError::InvalidField {
+            field: "drop_staging_dir",
+            ..
+        })
+    ));
+
+    let control_char_staging_dir =
+        "[hosts.mini]\nssh_alias = \"mini\"\ndrop_staging_dir = \"/tmp/bad\\ndrop\"\n";
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(control_char_staging_dir),
+        Err(HostConfigError::InvalidField {
+            field: "drop_staging_dir",
+            ..
+        })
+    ));
+
+    let tab_staging_dir =
+        "[hosts.mini]\nssh_alias = \"mini\"\ndrop_staging_dir = \"/tmp/bad\\tdrop\"\n";
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(tab_staging_dir),
+        Err(HostConfigError::InvalidField {
+            field: "drop_staging_dir",
             ..
         })
     ));

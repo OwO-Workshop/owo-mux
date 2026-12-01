@@ -1,3 +1,6 @@
+use std::fmt;
+use std::path::PathBuf;
+
 /// ASCII Escape byte (`ESC`, 0x1B) used for CSI, SS3, and Meta prefixes.
 const ASCII_ESC: u8 = 0x1B;
 /// ASCII Delete byte (`DEL`, 0x7F) sent by macOS Backspace in terminals.
@@ -195,6 +198,87 @@ pub fn encode_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
     output.extend_from_slice(sanitized.as_bytes());
     output.extend_from_slice(BRACKETED_PASTE_END);
     output
+}
+
+/// Typed validation errors returned when formatting filesystem paths for terminal pasting (`PROG-069`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropPathError {
+    /// A dropped path entry was empty.
+    EmptyPath,
+    /// A dropped path contained a NUL (`\0`) byte that cannot appear in POSIX paths.
+    ContainsNulByte,
+    /// A dropped path contained an ASCII control character (such as `\r`, `\n`, `\x03`, or `\x1b`) that could inject terminal control input.
+    ContainsControlChar,
+    /// A dropped path contained non-UTF-8 bytes that cannot be represented losslessly as terminal text.
+    NonUtf8Path,
+}
+
+impl fmt::Display for DropPathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyPath => write!(f, "dropped path cannot be empty"),
+            Self::ContainsNulByte => write!(f, "dropped path contains an invalid NUL byte"),
+            Self::ContainsControlChar => {
+                write!(f, "dropped path contains an unsafe ASCII control character")
+            }
+            Self::NonUtf8Path => write!(f, "dropped path contains non-UTF-8 bytes"),
+        }
+    }
+}
+
+impl std::error::Error for DropPathError {}
+
+/// Wraps `input` in POSIX single quotes (`'...'`), escaping embedded single quotes safely (`RULE-027`).
+pub fn shell_single_quote(input: &str) -> String {
+    let mut quoted = String::with_capacity(input.len() + 2);
+    quoted.push('\'');
+    for ch in input.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// Formats a single path string for safe POSIX shell pasting: leaves `[A-Za-z0-9_./:@%+=,-]+`
+/// unquoted, POSIX single-quotes anything else, and rejects empty strings, NUL bytes, or ASCII control bytes.
+pub fn format_shell_path(raw: &str) -> Result<String, DropPathError> {
+    if raw.is_empty() {
+        return Err(DropPathError::EmptyPath);
+    }
+    if raw.as_bytes().contains(&0) {
+        return Err(DropPathError::ContainsNulByte);
+    }
+    if raw.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(DropPathError::ContainsControlChar);
+    }
+    if raw.bytes().all(is_safe_unquoted_shell_path_byte) {
+        Ok(raw.to_string())
+    } else {
+        Ok(shell_single_quote(raw))
+    }
+}
+
+/// Formats zero or more filesystem paths into a space-joined POSIX shell string suitable for terminal pasting.
+pub fn format_dropped_paths(paths: &[PathBuf]) -> Result<String, DropPathError> {
+    let mut formatted = Vec::with_capacity(paths.len());
+    for path in paths {
+        let raw = path.to_str().ok_or(DropPathError::NonUtf8Path)?;
+        formatted.push(format_shell_path(raw)?);
+    }
+    Ok(formatted.join(" "))
+}
+
+/// Returns `true` for ASCII bytes matching `[A-Za-z0-9_./:@%+=,-]` that need no shell quoting.
+fn is_safe_unquoted_shell_path_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'_' | b'.' | b'/' | b':' | b'@' | b'%' | b'+' | b'=' | b',' | b'-'
+        )
 }
 
 fn encode_control_key(key: &str) -> Option<Vec<u8>> {
