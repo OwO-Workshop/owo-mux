@@ -32,19 +32,28 @@ static NEXT_TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Serialized metadata for one open local or remote Session persisted across app restarts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedSession {
+    /// Owning Host identifier (`mbp`, `mini`, etc.) for this Session.
     pub host_id: HostId,
+    /// User-visible Session title preserved across restarts (immune to OSC auto-rename).
     pub title: String,
+    /// Last known working directory restored on local relaunch (falling back to `$HOME` if missing).
     pub working_directory: Option<String>,
+    /// Canonical Ticket identifier linked to this Session, if any.
     pub linked_ticket_id: Option<TicketId>,
+    /// Optional built-in Buddy species override saved for this Session.
     pub buddy_species: Option<BuddySpecies>,
+    /// Optional Buddy status note saved for this Session.
     pub buddy_note: Option<String>,
+    /// Whether this Session was the active focused Session when `sessions.json` was written.
     pub active: bool,
+    /// Remote `tmux` pane identifier (for example `%3`) used to re-associate remote panes on startup.
     pub tmux_pane_id: Option<String>,
 }
 
 /// Ordered collection of persisted open Sessions stored in `sessions.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PersistedSessionsState {
+    /// Persisted Sessions in Sidebar display order.
     pub sessions: Vec<PersistedSession>,
 }
 
@@ -56,10 +65,16 @@ pub enum SessionPersistenceError {
     /// Schema `version` number is not supported by this build.
     UnsupportedVersion(u64),
     /// Filesystem I/O failed while reading or atomically writing `sessions.json`.
-    Io { context: String, message: String },
+    Io {
+        /// Short description of the filesystem step that failed.
+        context: String,
+        /// Underlying OS error string.
+        message: String,
+    },
 }
 
 impl SessionPersistenceError {
+    /// Wraps a `std::io::Error` with its failing filesystem step description.
     fn io(context: impl Into<String>, err: &std::io::Error) -> Self {
         Self::Io {
             context: context.into(),
@@ -368,6 +383,7 @@ where
     Ok(())
 }
 
+/// Serializes one `PersistedSession` into a deterministic `JsonValue::Object`.
 fn persisted_session_to_json(session: &PersistedSession) -> JsonValue {
     let mut map = BTreeMap::new();
     map.insert(
@@ -399,6 +415,7 @@ fn persisted_session_to_json(session: &PersistedSession) -> JsonValue {
     JsonValue::Object(map)
 }
 
+/// Converts an optional string slice into `JsonValue::String` or `JsonValue::Null`.
 fn optional_string_to_json(value: Option<&str>) -> JsonValue {
     match value {
         Some(text) => JsonValue::String(text.to_string()),
@@ -406,6 +423,7 @@ fn optional_string_to_json(value: Option<&str>) -> JsonValue {
     }
 }
 
+/// Parses and validates one entry from `sessions[index]` in `sessions.json`, returning `SessionPersistenceError::Parse` on schema violations.
 fn parse_persisted_session(
     value: &JsonValue,
     index: usize,
@@ -447,6 +465,7 @@ fn parse_persisted_session(
     })
 }
 
+/// Extracts and trims a required non-empty string field `key` from `sessions[index]`, returning `SessionPersistenceError::Parse` if missing or blank.
 fn require_non_empty_string(
     map: &BTreeMap<String, JsonValue>,
     key: &str,
@@ -466,6 +485,7 @@ fn require_non_empty_string(
     Ok(trimmed.to_string())
 }
 
+/// Extracts an optional string field `key` from `sessions[index]`, treating missing, `null`, or blank values as `None` and non-strings as `Parse` errors.
 fn parse_optional_string(
     map: &BTreeMap<String, JsonValue>,
     key: &str,
@@ -487,6 +507,7 @@ fn parse_optional_string(
     }
 }
 
+/// Expands leading `~` or `~/` using `normalized_home` and normalizes OSC 7 URIs or trailing slashes.
 fn expand_saved_dir(raw_dir: &str, normalized_home: Option<&str>) -> Option<String> {
     let trimmed = raw_dir.trim();
     if trimmed.is_empty() {

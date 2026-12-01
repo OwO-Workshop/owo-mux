@@ -13,13 +13,17 @@ use code_buddy_core::{
     serialize_sessions_state, take_matching_persisted_remote,
 };
 
+/// Monotonic counter isolating per-test temporary directories across parallel test threads.
 static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(1);
 
+/// RAII temporary directory fixture removed automatically when a persistence test ends.
 struct TempDirGuard {
+    /// Absolute path of the created temporary fixture directory.
     path: PathBuf,
 }
 
 impl TempDirGuard {
+    /// Creates a unique temporary directory prefixed with `prefix` under `std::env::temp_dir()`.
     fn new(prefix: &str) -> Result<Self, std::io::Error> {
         let seq = NEXT_TEST_DIR_ID.fetch_add(1, Ordering::Relaxed);
         let path =
@@ -28,6 +32,7 @@ impl TempDirGuard {
         Ok(Self { path })
     }
 
+    /// Returns the path of this temporary fixture directory.
     fn path(&self) -> &Path {
         &self.path
     }
@@ -41,10 +46,12 @@ impl Drop for TempDirGuard {
 
 type SimRuntime = CockpitRuntime<SimSessionBackend, SimTerminalBackend>;
 
+/// Terminal factory constructing an in-memory `SimTerminalBackend` at `size`.
 fn build_sim_terminal(size: TerminalSize) -> Result<SimTerminalBackend, CoreError> {
     Ok(SimTerminalBackend::new(size))
 }
 
+/// Builds a `CockpitRuntime` with local `mbp` and remote `mini` Hosts backed by simulated ports.
 fn build_sim_runtime() -> Result<SimRuntime, CoreError> {
     let initial_size = TerminalSize::new(80, 24, 8, 16)?;
     let mut runtime = CockpitRuntime::new(

@@ -17,9 +17,13 @@ pub enum InlineRenameOutcome {
 /// Pure-Rust inline text editor state for manually renaming a Sidebar Session row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineSessionRename {
+    /// Target Session whose title will be updated when the rename commits.
     session_id: SessionId,
+    /// Current sanitized single-line draft text being edited by the user.
     draft: String,
+    /// Zero-based Unicode scalar insertion cursor offset within `draft`.
     cursor_char_index: usize,
+    /// Whether the entire draft is highlighted so the next typed character or backspace replaces it.
     select_all: bool,
 }
 
@@ -236,6 +240,7 @@ impl InlineSessionRename {
         }
     }
 
+    /// Clears the draft buffer, resets the cursor to index 0, and clears any full-selection flag.
     fn clear_draft(&mut self) {
         self.draft.clear();
         self.cursor_char_index = 0;
@@ -243,12 +248,14 @@ impl InlineSessionRename {
     }
 }
 
+/// Converts a zero-based Unicode scalar index into its UTF-8 byte offset within `text` (clamping to `text.len()`).
 fn char_index_to_byte_index(text: &str, char_index: usize) -> usize {
     text.char_indices()
         .nth(char_index)
         .map_or(text.len(), |(byte_idx, _)| byte_idx)
 }
 
+/// Normalizes pasted or typed title text to a single line (mapping `\r\n`/`\n`/`\t` to spaces, stripping other controls) capped at `max_chars`.
 fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
     let mut output = String::new();
     let mut count = 0usize;
