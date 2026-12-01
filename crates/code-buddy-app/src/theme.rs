@@ -53,5 +53,5 @@ pub const ATTENTION_PULSE_MIN_OPACITY: f32 = 0.35;
 pub const ATTENTION_PULSE_MAX_OPACITY: f32 = 1.0;
 /// Dimmed opacity applied to `Stopped` Sidebar status rings so finished Sessions recede visually.
 pub const STOPPED_RING_OPACITY: f32 = 0.55;
-/// Diameter of live status dots inside the Buddies sliver pills.
+/// Diameter of live status dots inside the Buddies sliver controls.
 pub const BUDDY_STATUS_DOT_PX: f32 = 7.0;

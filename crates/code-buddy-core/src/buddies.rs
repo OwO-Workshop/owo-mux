@@ -1,0 +1,564 @@
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::controller::CockpitController;
+use crate::domain::{BuddySpecies, Session, SessionId, SessionStatus};
+use crate::power::lid_safe_badge_label;
+
+/// Number of deterministic animation frames cycled per Buddy pose.
+pub const BUDDY_ANIMATION_FRAME_COUNT: usize = 4;
+/// Logical art canvas width and height (16x16 pixels) for built-in pixel-art Buddies.
+pub const BUDDY_SPRITE_GRID_SIZE: usize = 16;
+/// Maximum allowed width or height in pixels for an agent-supplied custom RGBA Buddy sprite.
+pub const MAX_CUSTOM_SPRITE_DIM: u32 = 128;
+/// Frame duration in milliseconds for `BuddyPose::Typing` (~4.5 fps lively typing motion).
+pub const TYPING_FRAME_DURATION_MS: u64 = 220;
+/// Frame duration in milliseconds for `BuddyPose::Waving` (~6.25 fps eye-catching attention wave).
+pub const WAVING_FRAME_DURATION_MS: u64 = 160;
+/// Frame duration in milliseconds for `BuddyPose::Snoozing` (~2.2 fps gentle sleeping drift).
+pub const SNOOZING_FRAME_DURATION_MS: u64 = 450;
+/// Frame duration in milliseconds for `BuddyPose::Alarmed` (~7.1 fps urgent error shake).
+pub const ALARMED_FRAME_DURATION_MS: u64 = 140;
+/// Maximum character count for a compact Ticket/project pill underneath a Buddy.
+pub const MAX_PILL_LABEL_CHARS: usize = 16;
+/// Maximum character count for an agent-supplied custom Buddy note (`set_buddy_note`).
+pub const MAX_CUSTOM_NOTE_CHARS: usize = 32;
+/// Maximum character count rendered inline beside a Buddy sprite so cards stay compact inside the 56 px sliver.
+pub const MAX_BUDDY_NOTE_DISPLAY_CHARS: usize = 18;
+/// Phase stagger step in milliseconds between consecutive Sessions so parallel Buddies move organically.
+const SESSION_PHASE_STAGGER_MS: u64 = 55;
+/// Number of RGBA channels per pixel in custom sprite buffers.
+const RGBA_BYTES_PER_PIXEL: usize = 4;
+/// FNV-1a 64-bit offset basis for deterministic frame signature hashing.
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a 64-bit prime multiplier for deterministic frame signature hashing.
+const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Visual animation pose derived from a Session's live status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuddyPose {
+    /// Session is actively running (`SessionStatus::Running`) — Buddy types at a tiny keyboard.
+    Typing,
+    /// Session requires user input (`SessionStatus::NeedsAttention`) — Buddy waves with `!`.
+    Waving,
+    /// Session is stopped (`SessionStatus::Stopped`) — Buddy snoozes with drifting `zZz`.
+    Snoozing,
+    /// Session encountered an error (`SessionStatus::Error`) — Buddy shakes with alarmed sparks.
+    Alarmed,
+}
+
+impl BuddyPose {
+    /// Fixed ordered list of every supported Buddy pose.
+    pub const ALL: [Self; 4] = [Self::Typing, Self::Waving, Self::Snoozing, Self::Alarmed];
+
+    /// Zero-based index matching `BuddyPose::ALL` for O(1) sprite-atlas lookups.
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Typing => 0,
+            Self::Waving => 1,
+            Self::Snoozing => 2,
+            Self::Alarmed => 3,
+        }
+    }
+
+    /// Frame cadence duration in milliseconds for this pose.
+    pub const fn frame_duration_ms(self) -> u64 {
+        match self {
+            Self::Typing => TYPING_FRAME_DURATION_MS,
+            Self::Waving => WAVING_FRAME_DURATION_MS,
+            Self::Snoozing => SNOOZING_FRAME_DURATION_MS,
+            Self::Alarmed => ALARMED_FRAME_DURATION_MS,
+        }
+    }
+}
+
+/// Typed validation errors for Buddy customization seams (`set_buddy_sprite`, `set_buddy_note`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuddyError {
+    /// Supplied species string did not match any supported `BuddySpecies`.
+    UnknownSpeciesName(String),
+    /// Custom sprite dimensions must be strictly positive and within `MAX_CUSTOM_SPRITE_DIM`.
+    InvalidSpriteDimensions { width: u32, height: u32 },
+    /// Custom RGBA byte slice length did not equal `width * height * 4`.
+    SpriteBufferLengthMismatch { expected: usize, actual: usize },
+    /// Custom note text was empty or whitespace-only (pass `None` to clear).
+    EmptyNote,
+    /// Custom note exceeded `MAX_CUSTOM_NOTE_CHARS`.
+    NoteTooLong { max: usize, actual: usize },
+}
+
+impl fmt::Display for BuddyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownSpeciesName(name) => write!(f, "unknown buddy species: {name}"),
+            Self::InvalidSpriteDimensions { width, height } => write!(
+                f,
+                "invalid custom buddy sprite dimensions {width}x{height} (must be 1..={MAX_CUSTOM_SPRITE_DIM})"
+            ),
+            Self::SpriteBufferLengthMismatch { expected, actual } => write!(
+                f,
+                "custom buddy sprite RGBA buffer length {actual} does not match expected {expected}"
+            ),
+            Self::EmptyNote => write!(f, "buddy note cannot be empty or whitespace-only"),
+            Self::NoteTooLong { max, actual } => {
+                write!(
+                    f,
+                    "buddy note length {actual} exceeds maximum {max} characters"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for BuddyError {}
+
+/// Validated custom RGBA pixel grid supplied for a Buddy (seam ready for `#18` `set_buddy_sprite`).
+///
+/// Fields stay private behind read-only getters so dimensions, buffer length, and `content_hash`
+/// remain invariant after construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomSpriteGrid {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    content_hash: u64,
+}
+
+impl CustomSpriteGrid {
+    /// Validates dimensions and RGBA byte length before constructing a custom sprite grid.
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, BuddyError> {
+        if width == 0
+            || height == 0
+            || width > MAX_CUSTOM_SPRITE_DIM
+            || height > MAX_CUSTOM_SPRITE_DIM
+        {
+            return Err(BuddyError::InvalidSpriteDimensions { width, height });
+        }
+
+        let pixel_count = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .ok_or(BuddyError::InvalidSpriteDimensions { width, height })?;
+        let expected_bytes = pixel_count
+            .checked_mul(RGBA_BYTES_PER_PIXEL)
+            .ok_or(BuddyError::InvalidSpriteDimensions { width, height })?;
+
+        if rgba.len() != expected_bytes {
+            return Err(BuddyError::SpriteBufferLengthMismatch {
+                expected: expected_bytes,
+                actual: rgba.len(),
+            });
+        }
+
+        let mut hash = fnv1a_u64(FNV1A_OFFSET_BASIS, u64::from(width));
+        hash = fnv1a_u64(hash, u64::from(height));
+        hash = fnv1a_bytes(hash, &rgba);
+
+        Ok(Self {
+            width,
+            height,
+            rgba,
+            content_hash: hash,
+        })
+    }
+
+    /// Returns the validated pixel width of this custom grid.
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Returns the validated pixel height of this custom grid.
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Returns the validated RGBA pixel slice (`width * height * 4` bytes).
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+
+    /// Returns the deterministic FNV-1a content hash used for renderer texture caching.
+    pub const fn content_hash(&self) -> u64 {
+        self.content_hash
+    }
+}
+
+/// Optional sprite override stored per Session for `#18` MCP customization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuddySpriteOverride {
+    /// Render a different built-in animal species instead of the default rotation.
+    Species(BuddySpecies),
+    /// Render a validated custom RGBA pixel-art grid instead of the built-in species sheet.
+    CustomGrid(CustomSpriteGrid),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BuddyCustomization {
+    sprite_override: Option<BuddySpriteOverride>,
+    note_override: Option<String>,
+}
+
+/// Deterministic render-ready projection for a single Buddy in the top-middle sliver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuddyViewState {
+    pub session_id: SessionId,
+    pub species: BuddySpecies,
+    pub custom_sprite: Option<CustomSpriteGrid>,
+    pub status: SessionStatus,
+    pub pose: BuddyPose,
+    pub frame_index: usize,
+    pub is_active: bool,
+    pub unread_attention: bool,
+    pub pill_label: String,
+    pub note: Option<String>,
+    pub lid_safe_badge: Option<String>,
+}
+
+/// Pure-Rust Buddy animation and customization controller.
+///
+/// Consumes `CockpitController` snapshots plus a monotonic `now_ms` value seam (`PROG-039`)
+/// and holds optional per-Session sprite/note overrides ready for `#18` MCP customization.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuddyStateController {
+    customizations: BTreeMap<SessionId, BuddyCustomization>,
+}
+
+impl BuddyStateController {
+    /// Creates a Buddy controller with no overrides.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Overrides the built-in species displayed for a Session's Buddy.
+    pub fn set_species_override(&mut self, session_id: SessionId, species: BuddySpecies) {
+        let entry = self.customizations.entry(session_id).or_default();
+        entry.sprite_override = Some(BuddySpriteOverride::Species(species));
+    }
+
+    /// Validates and attaches a custom RGBA pixel-art grid for a Session's Buddy.
+    pub fn set_custom_sprite(
+        &mut self,
+        session_id: SessionId,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> Result<(), BuddyError> {
+        let grid = CustomSpriteGrid::new(width, height, rgba)?;
+        let entry = self.customizations.entry(session_id).or_default();
+        entry.sprite_override = Some(BuddySpriteOverride::CustomGrid(grid));
+        Ok(())
+    }
+
+    /// Clears any species or custom RGBA sprite override for a Session.
+    pub fn clear_sprite_override(&mut self, session_id: SessionId) {
+        if let Some(entry) = self.customizations.get_mut(&session_id) {
+            entry.sprite_override = None;
+            if entry.note_override.is_none() {
+                self.customizations.remove(&session_id);
+            }
+        }
+    }
+
+    /// Sets or clears a compact custom note displayed alongside a Session's Buddy.
+    pub fn set_note(
+        &mut self,
+        session_id: SessionId,
+        note: Option<String>,
+    ) -> Result<(), BuddyError> {
+        match note {
+            None => {
+                if let Some(entry) = self.customizations.get_mut(&session_id) {
+                    entry.note_override = None;
+                    if entry.sprite_override.is_none() {
+                        self.customizations.remove(&session_id);
+                    }
+                }
+                Ok(())
+            }
+            Some(raw_note) => {
+                let trimmed = raw_note.trim();
+                if trimmed.is_empty() {
+                    return Err(BuddyError::EmptyNote);
+                }
+                let char_count = trimmed.chars().count();
+                if char_count > MAX_CUSTOM_NOTE_CHARS {
+                    return Err(BuddyError::NoteTooLong {
+                        max: MAX_CUSTOM_NOTE_CHARS,
+                        actual: char_count,
+                    });
+                }
+                let entry = self.customizations.entry(session_id).or_default();
+                entry.note_override = Some(trimmed.to_string());
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns whether any sprite or note customization is currently stored for `session_id`.
+    pub fn has_customization(&self, session_id: SessionId) -> bool {
+        self.customizations.contains_key(&session_id)
+    }
+
+    /// Drops stored overrides for Sessions that have been closed.
+    pub fn prune_closed_sessions(&mut self, active_sessions: &[Session]) {
+        self.customizations
+            .retain(|session_id, _| active_sessions.iter().any(|s| s.id == *session_id));
+    }
+
+    /// Projects all active Sessions into deterministic, render-ready Buddy states at `now_ms`.
+    pub fn project_buddies(
+        &self,
+        controller: &CockpitController,
+        now_ms: u64,
+    ) -> Vec<BuddyViewState> {
+        let active_id = controller.active_session_id();
+        controller
+            .sessions()
+            .iter()
+            .map(|session| self.project_single_buddy(controller, session, active_id, now_ms))
+            .collect()
+    }
+
+    /// Computes a deterministic hash of every visible Buddy attribute and animation frame at `now_ms`.
+    ///
+    /// Shares projection logic with `project_buddies` (`RULE-027`) so GPUI repaints whenever any
+    /// rendered field changes, while staying silent between animation frames and for static custom sprites.
+    pub fn frame_signature(&self, controller: &CockpitController, now_ms: u64) -> u64 {
+        let active_id = controller.active_session_id();
+        let mut hash = fnv1a_u64(FNV1A_OFFSET_BASIS, controller.sessions().len() as u64);
+        for session in controller.sessions() {
+            let view = self.project_single_buddy(controller, session, active_id, now_ms);
+            hash = fnv1a_u64(hash, view.session_id.raw());
+            hash = fnv1a_u64(hash, view.pose.index() as u64);
+            // Static custom sprites do not animate across frames, so pin frame to 0 to avoid idle repaints.
+            let effective_frame = if view.custom_sprite.is_some() {
+                0
+            } else {
+                view.frame_index as u64
+            };
+            hash = fnv1a_u64(hash, effective_frame);
+            hash = fnv1a_u64(hash, species_index(view.species) as u64);
+            match view.custom_sprite.as_ref() {
+                None => {
+                    hash = fnv1a_bytes(hash, &[0]);
+                }
+                Some(grid) => {
+                    hash = fnv1a_bytes(hash, &[1]);
+                    hash = fnv1a_u64(hash, grid.content_hash());
+                }
+            }
+            hash = fnv1a_u64(hash, u64::from(view.is_active));
+            hash = fnv1a_u64(hash, u64::from(view.unread_attention));
+            hash = fnv1a_str(hash, &view.pill_label);
+            hash = fnv1a_opt_str(hash, view.note.as_deref());
+            hash = fnv1a_opt_str(hash, view.lid_safe_badge.as_deref());
+        }
+        hash
+    }
+
+    fn project_single_buddy(
+        &self,
+        controller: &CockpitController,
+        session: &Session,
+        active_id: Option<SessionId>,
+        now_ms: u64,
+    ) -> BuddyViewState {
+        let buddy = controller.buddy_for_session(session.id);
+        let assigned_species = buddy.map_or(BuddySpecies::RedPanda, |b| b.species);
+        let customization = self.customizations.get(&session.id);
+
+        let (species, custom_sprite) = match customization.and_then(|c| c.sprite_override.as_ref())
+        {
+            Some(BuddySpriteOverride::Species(override_species)) => (*override_species, None),
+            Some(BuddySpriteOverride::CustomGrid(grid)) => (assigned_species, Some(grid.clone())),
+            None => (assigned_species, None),
+        };
+
+        let pill_label = compact_pill_label(session);
+        let note = match customization.and_then(|c| c.note_override.as_deref()) {
+            Some(override_note) => compact_display_note(override_note, None),
+            None => buddy
+                .and_then(|b| b.note.as_deref())
+                .and_then(|raw_note| compact_display_note(raw_note, Some(&pill_label))),
+        };
+
+        let pose = pose_for_status(session.status);
+        let frame_index = frame_index_for_session(session.id, pose, now_ms);
+        let lid_safe_badge = controller
+            .hosts()
+            .iter()
+            .find(|host| host.id == session.host_id)
+            .and_then(lid_safe_badge_label);
+
+        BuddyViewState {
+            session_id: session.id,
+            species,
+            custom_sprite,
+            status: session.status,
+            pose,
+            frame_index,
+            is_active: active_id == Some(session.id),
+            unread_attention: session.unread_attention,
+            pill_label,
+            note,
+            lid_safe_badge,
+        }
+    }
+}
+
+/// Maps a live `SessionStatus` to its corresponding animated `BuddyPose`.
+pub const fn pose_for_status(status: SessionStatus) -> BuddyPose {
+    match status {
+        SessionStatus::Running => BuddyPose::Typing,
+        SessionStatus::NeedsAttention => BuddyPose::Waving,
+        SessionStatus::Stopped => BuddyPose::Snoozing,
+        SessionStatus::Error => BuddyPose::Alarmed,
+    }
+}
+
+/// Returns the deterministic animation frame index (`0..BUDDY_ANIMATION_FRAME_COUNT`) at `now_ms`.
+pub const fn frame_index_at(pose: BuddyPose, now_ms: u64) -> usize {
+    let duration_ms = pose.frame_duration_ms();
+    let step = now_ms / duration_ms;
+    (step % BUDDY_ANIMATION_FRAME_COUNT as u64) as usize
+}
+
+/// Returns the deterministic animation frame index for a specific Session with organic phase stagger.
+pub const fn frame_index_for_session(session_id: SessionId, pose: BuddyPose, now_ms: u64) -> usize {
+    // Session 1 has zero offset; clamp raw id 0 to slot 0 so stagger never underflows.
+    let stagger_slot = session_id.raw().saturating_sub(1) % BUDDY_ANIMATION_FRAME_COUNT as u64;
+    let phase_offset_ms = stagger_slot * SESSION_PHASE_STAGGER_MS;
+    // Wrapping add preserves total monotonicity even near u64::MAX without panicking.
+    let shifted_ms = now_ms.wrapping_add(phase_offset_ms);
+    frame_index_at(pose, shifted_ms)
+}
+
+/// Returns the zero-based index of a `BuddySpecies` matching `BuddySpecies::ALL`.
+pub const fn species_index(species: BuddySpecies) -> usize {
+    match species {
+        BuddySpecies::RedPanda => 0,
+        BuddySpecies::Cat => 1,
+        BuddySpecies::Frog => 2,
+        BuddySpecies::Fox => 3,
+        BuddySpecies::Capybara => 4,
+        BuddySpecies::Owl => 5,
+    }
+}
+
+/// Parses a case-insensitive species identifier (for `#18` `set_buddy_sprite` and config).
+pub fn parse_species_name(raw_name: &str) -> Result<BuddySpecies, BuddyError> {
+    let normalized: String = raw_name
+        .trim()
+        .chars()
+        .filter(|ch| !matches!(ch, '-' | '_' | ' '))
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+
+    match normalized.as_str() {
+        "redpanda" => Ok(BuddySpecies::RedPanda),
+        "cat" => Ok(BuddySpecies::Cat),
+        "frog" => Ok(BuddySpecies::Frog),
+        "fox" => Ok(BuddySpecies::Fox),
+        "capybara" => Ok(BuddySpecies::Capybara),
+        "owl" => Ok(BuddySpecies::Owl),
+        _ => Err(BuddyError::UnknownSpeciesName(raw_name.trim().to_string())),
+    }
+}
+
+/// Derives the compact Ticket or project pill label displayed underneath a Buddy.
+///
+/// Priority order:
+/// 1. Linked Ticket identifier (`owner/repo#13` -> `#13`, or raw ID if no `#` suffix).
+/// 2. Final directory component of `Session::working_directory` (project folder basename).
+/// 3. Fallback to `Session::title`.
+pub fn compact_pill_label(session: &Session) -> String {
+    if let Some(ticket_id) = session.linked_ticket_id.as_ref() {
+        let compact_ticket = compact_ticket_tag(ticket_id.as_str());
+        if !compact_ticket.is_empty() {
+            return truncate_with_ellipsis(&compact_ticket, MAX_PILL_LABEL_CHARS);
+        }
+    }
+
+    if let Some(working_dir) = session.working_directory.as_deref()
+        && let Some(project_name) = extract_project_basename(working_dir)
+    {
+        return truncate_with_ellipsis(project_name, MAX_PILL_LABEL_CHARS);
+    }
+
+    truncate_with_ellipsis(session.title.trim(), MAX_PILL_LABEL_CHARS)
+}
+
+fn compact_ticket_tag(raw_ticket_id: &str) -> String {
+    let trimmed = raw_ticket_id.trim();
+    if let Some(hash_index) = trimmed.rfind('#') {
+        let suffix = &trimmed[hash_index..];
+        if suffix.len() > 1 {
+            return suffix.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn extract_project_basename(path: &str) -> Option<&str> {
+    path.trim()
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|segment| !segment.is_empty())
+}
+
+fn compact_display_note(raw_note: &str, redundant_ticket_prefix: Option<&str>) -> Option<String> {
+    let mut trimmed = raw_note.trim();
+    if let Some(prefix) = redundant_ticket_prefix
+        && prefix.starts_with('#')
+        && let Some(rest) = trimmed.strip_prefix(prefix)
+    {
+        trimmed = rest.trim_start_matches([' ', ':', '-', '\u{2014}', '\u{2013}']);
+    }
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_with_ellipsis(
+        trimmed,
+        MAX_BUDDY_NOTE_DISPLAY_CHARS,
+    ))
+}
+
+fn truncate_with_ellipsis(label: &str, max_chars: usize) -> String {
+    let char_count = label.chars().count();
+    if char_count <= max_chars {
+        return label.to_string();
+    }
+    // Reserve 1 char for the trailing ellipsis, clamping at 0 if max_chars is 0.
+    let keep_chars = max_chars.saturating_sub(1);
+    let mut truncated: String = label.chars().take(keep_chars).collect();
+    truncated.push('\u{2026}');
+    truncated
+}
+
+fn fnv1a_u64(hash: u64, value: u64) -> u64 {
+    fnv1a_bytes(hash, &value.to_le_bytes())
+}
+
+fn fnv1a_str(hash: u64, text: &str) -> u64 {
+    let hash = fnv1a_u64(hash, text.len() as u64);
+    fnv1a_bytes(hash, text.as_bytes())
+}
+
+fn fnv1a_opt_str(hash: u64, text: Option<&str>) -> u64 {
+    match text {
+        None => fnv1a_bytes(hash, &[0]),
+        Some(value) => {
+            let hash = fnv1a_bytes(hash, &[1]);
+            fnv1a_str(hash, value)
+        }
+    }
+}
+
+fn fnv1a_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}

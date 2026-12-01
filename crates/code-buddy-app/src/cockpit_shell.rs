@@ -19,8 +19,9 @@ use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_power::MacOsPowerAssertion;
 use crate::panels::{
-    ArtifactPanelHost, TicketsPanelState, render_artifact_panel, render_buddies_sliver_panel,
-    render_keep_alive_popover, render_sidebar_panel, render_tickets_panel,
+    ArtifactPanelHost, BuddiesSliverState, TicketsPanelState, render_artifact_panel,
+    render_buddies_sliver_panel, render_keep_alive_popover, render_sidebar_panel,
+    render_tickets_panel,
 };
 use crate::remote_tmux::{MultiHostSessionBackend, RemoteTmuxSessionBackend};
 use crate::terminal_canvas::{
@@ -63,11 +64,13 @@ type LiveRuntime = CockpitRuntime<MultiHostSessionBackend, GhosttyTerminalBacken
 ///
 /// Hosts the four canonical Panel slots:
 /// 1. Left Sidebar Panel (Hosts & Sessions)
-/// 2. Top-Middle Animal Buddies placeholder sliver
+/// 2. Top-Middle Animal Buddies GPUI Metal sliver
 /// 3. Center interactive raw Terminal Panel
 /// 4. Collapsible Right Tickets Panel
 pub struct CockpitShell {
     runtime: LiveRuntime,
+    buddies: BuddiesSliverState,
+    window_is_active: bool,
     keep_alive: KeepAliveController<MacOsPowerAssertion>,
     keep_alive_popover_open: bool,
     keep_alive_error: Option<String>,
@@ -160,7 +163,8 @@ impl CockpitShell {
         {
             last_error = Some(err.to_string());
         }
-        if let Err(err) = runtime.set_window_focused(window.is_window_active())
+        let window_is_active = window.is_window_active();
+        if let Err(err) = runtime.set_window_focused(window_is_active)
             && last_error.is_none()
         {
             last_error = Some(err.to_string());
@@ -173,6 +177,7 @@ impl CockpitShell {
 
         let activation_subscription = cx.observe_window_activation(window, |shell, window, cx| {
             let is_active = window.is_window_active();
+            shell.window_is_active = is_active;
             if let Err(err) = shell.runtime.set_window_focused(is_active) {
                 shell.last_error = Some(err.to_string());
             }
@@ -210,6 +215,14 @@ impl CockpitShell {
                         }
                     } else {
                         shell.power_poll_ticks = 0;
+                    }
+
+                    if shell.window_is_active
+                        && shell
+                            .buddies
+                            .poll_frame_changed(shell.runtime.controller(), now_ms)
+                    {
+                        should_notify = true;
                     }
 
                     if should_notify {
@@ -258,6 +271,8 @@ impl CockpitShell {
 
         let mut shell = Self {
             runtime,
+            buddies: BuddiesSliverState::new(),
+            window_is_active,
             keep_alive,
             keep_alive_popover_open: false,
             keep_alive_error: None,
@@ -386,7 +401,11 @@ impl CockpitShell {
     }
 
     pub(crate) fn close_session_by_id(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
-        if let Err(err) = self.runtime.close_session(session_id) {
+        let close_result = self.runtime.close_session(session_id);
+        self.buddies
+            .controller
+            .prune_closed_sessions(self.runtime.controller().sessions());
+        if let Err(err) = close_result {
             self.last_error = Some(err.to_string());
         } else {
             self.last_error = None;
@@ -1515,6 +1534,16 @@ impl Render for CockpitShell {
             .summary(controller.hosts(), controller.sessions());
         let popover_open = self.keep_alive_popover_open;
         let keep_alive_error = self.keep_alive_error.clone();
+        let now_ms = self.elapsed_ms();
+        let buddies_panel = render_buddies_sliver_panel(
+            controller,
+            &mut self.buddies,
+            now_ms,
+            &keep_alive_summary,
+            popover_open,
+            window,
+            cx,
+        );
 
         div()
             .id("code-buddy-root")
@@ -1545,12 +1574,7 @@ impl Render for CockpitShell {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(render_buddies_sliver_panel(
-                        controller,
-                        &keep_alive_summary,
-                        popover_open,
-                        cx,
-                    ))
+                    .child(buddies_panel)
                     .child(
                         div()
                             .flex_1()

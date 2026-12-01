@@ -1,0 +1,402 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use code_buddy_app::buddy_sprites::{
+    BUDDY_SPRITE_LOGICAL_PX, BUDDY_SPRITE_UPSCALE_FACTOR, BuddySpriteAtlas,
+    MAX_CACHED_CUSTOM_SPRITES, MAX_UPSCALED_SPRITE_DIM, SpriteError, encode_rgba_png,
+    render_buddy_base_sprite, upscale_nearest_rgba,
+};
+use code_buddy_core::{
+    BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyPose, BuddySpecies, CustomSpriteGrid,
+};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[test]
+fn synthesizes_distinct_animated_sprites_for_every_species_pose_and_frame() {
+    let expected_len = BUDDY_SPRITE_GRID_SIZE * BUDDY_SPRITE_GRID_SIZE * 4;
+    let mut typing_frame_zero_by_species = HashSet::new();
+
+    for species in BuddySpecies::ALL {
+        let mut pose_frame_zeros = HashSet::new();
+        for pose in BuddyPose::ALL {
+            let mut frames_for_pose = HashSet::new();
+            for frame_index in 0..BUDDY_ANIMATION_FRAME_COUNT {
+                let sprite = render_buddy_base_sprite(species, pose, frame_index);
+                assert_eq!(sprite.width, BUDDY_SPRITE_GRID_SIZE as u32);
+                assert_eq!(sprite.height, BUDDY_SPRITE_GRID_SIZE as u32);
+                assert_eq!(sprite.rgba.len(), expected_len);
+
+                let opaque_pixels = sprite
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|pixel| pixel[3] > 0)
+                    .count();
+                assert!(
+                    opaque_pixels >= 40,
+                    "{species:?} {pose:?} frame {frame_index} had too few visible pixels ({opaque_pixels})"
+                );
+
+                if frame_index == 0 {
+                    pose_frame_zeros.insert(sprite.rgba.clone());
+                    if pose == BuddyPose::Typing {
+                        typing_frame_zero_by_species.insert(sprite.rgba.clone());
+                    }
+                }
+                frames_for_pose.insert(sprite.rgba);
+            }
+
+            assert!(
+                frames_for_pose.len() >= 2,
+                "{species:?} {pose:?} must animate across frames (saw only {} unique frame)",
+                frames_for_pose.len()
+            );
+        }
+
+        assert_eq!(
+            pose_frame_zeros.len(),
+            BuddyPose::ALL.len(),
+            "{species:?} must visually distinguish all 4 poses"
+        );
+    }
+
+    assert_eq!(
+        typing_frame_zero_by_species.len(),
+        BuddySpecies::ALL.len(),
+        "all 6 Buddy species must have distinct pixel art"
+    );
+
+    // Regression check: Capybara ears at (3, 3) and (11, 3) on frame 0 must stay visible (not overwritten by head).
+    let capy = render_buddy_base_sprite(BuddySpecies::Capybara, BuddyPose::Typing, 0);
+    let left_ear_offset = (3 * BUDDY_SPRITE_GRID_SIZE + 3) * 4;
+    let right_ear_offset = (3 * BUDDY_SPRITE_GRID_SIZE + 11) * 4;
+    assert_eq!(capy.rgba[left_ear_offset + 3], 255);
+    assert_eq!(capy.rgba[right_ear_offset + 3], 255);
+}
+
+#[test]
+fn nearest_neighbor_upscaler_preserves_exact_hard_pixel_blocks_without_blur() -> TestResult {
+    let top_left = [255, 0, 0, 255];
+    let top_right = [0, 255, 0, 255];
+    let bottom_left = [0, 0, 255, 255];
+    let bottom_right = [255, 255, 0, 128];
+
+    let mut src = Vec::with_capacity(16);
+    src.extend_from_slice(&top_left);
+    src.extend_from_slice(&top_right);
+    src.extend_from_slice(&bottom_left);
+    src.extend_from_slice(&bottom_right);
+
+    let upscaled = upscale_nearest_rgba(&src, 2, 2, BUDDY_SPRITE_UPSCALE_FACTOR)?;
+    let scale = BUDDY_SPRITE_UPSCALE_FACTOR as usize;
+    assert_eq!(upscaled.width, 2 * BUDDY_SPRITE_UPSCALE_FACTOR);
+    assert_eq!(upscaled.height, 2 * BUDDY_SPRITE_UPSCALE_FACTOR);
+    assert_eq!(upscaled.rgba.len(), (2 * scale) * (2 * scale) * 4);
+
+    for y in 0..(2 * scale) {
+        for x in 0..(2 * scale) {
+            let expected = match (x < scale, y < scale) {
+                (true, true) => top_left,
+                (false, true) => top_right,
+                (true, false) => bottom_left,
+                (false, false) => bottom_right,
+            };
+            let offset = (y * (2 * scale) + x) * 4;
+            assert_eq!(
+                &upscaled.rgba[offset..offset + 4],
+                &expected,
+                "pixel ({x}, {y}) drifted from exact nearest-neighbor color"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nearest_neighbor_upscaler_and_png_encoder_enforce_both_sides_of_boundaries() -> TestResult {
+    assert_eq!(
+        upscale_nearest_rgba(&[0; 4], 1, 1, 0),
+        Err(SpriteError::InvalidScale(0))
+    );
+    assert_eq!(
+        upscale_nearest_rgba(&[], 0, 16, 4),
+        Err(SpriteError::InvalidDimensions {
+            width: 0,
+            height: 16,
+        })
+    );
+    assert_eq!(
+        upscale_nearest_rgba(&[255; 12], 2, 2, 4),
+        Err(SpriteError::BufferLengthMismatch {
+            expected: 16,
+            actual: 12,
+        })
+    );
+
+    // Two-sided MAX_UPSCALED_SPRITE_DIM boundary on upscaler (PROG-020).
+    let passing_max = upscale_nearest_rgba(&[255; 4], 1, 1, MAX_UPSCALED_SPRITE_DIM)?;
+    assert_eq!(passing_max.width, MAX_UPSCALED_SPRITE_DIM);
+    assert_eq!(passing_max.height, MAX_UPSCALED_SPRITE_DIM);
+    assert_eq!(
+        upscale_nearest_rgba(&[255; 4], 1, 1, MAX_UPSCALED_SPRITE_DIM + 1),
+        Err(SpriteError::InvalidDimensions {
+            width: MAX_UPSCALED_SPRITE_DIM + 1,
+            height: MAX_UPSCALED_SPRITE_DIM + 1,
+        })
+    );
+
+    // PNG encoder error paths and upper boundary.
+    assert_eq!(
+        encode_rgba_png(&[], 0, 4),
+        Err(SpriteError::InvalidDimensions {
+            width: 0,
+            height: 4,
+        })
+    );
+    assert_eq!(
+        encode_rgba_png(&[], MAX_UPSCALED_SPRITE_DIM + 1, 1),
+        Err(SpriteError::InvalidDimensions {
+            width: MAX_UPSCALED_SPRITE_DIM + 1,
+            height: 1,
+        })
+    );
+    assert_eq!(
+        encode_rgba_png(&[0; 8], 2, 2),
+        Err(SpriteError::BufferLengthMismatch {
+            expected: 16,
+            actual: 8,
+        })
+    );
+    let max_row_png = encode_rgba_png(
+        &vec![99u8; MAX_UPSCALED_SPRITE_DIM as usize * 4],
+        MAX_UPSCALED_SPRITE_DIM,
+        1,
+    )?;
+    assert_eq!(&max_row_png[0..8], b"\x89PNG\r\n\x1a\n");
+    Ok(())
+}
+
+#[test]
+fn rgba_png_encoder_round_trips_single_block_and_multi_block_deflate_with_exact_crcs() -> TestResult
+{
+    // 1. Single DEFLATE block (64x64 = 16,448 scanline bytes).
+    let base = render_buddy_base_sprite(BuddySpecies::Capybara, BuddyPose::Waving, 2);
+    let upscaled_64 = upscale_nearest_rgba(
+        &base.rgba,
+        base.width,
+        base.height,
+        BUDDY_SPRITE_UPSCALE_FACTOR,
+    )?;
+    verify_png_round_trip(&upscaled_64.rgba, upscaled_64.width, upscaled_64.height, 1)?;
+
+    // 2. Multi-block stored DEFLATE (128x128 = 65,664 scanline bytes > 65,535 -> 2 stored blocks).
+    let width_128 = 128u32;
+    let height_128 = 128u32;
+    let mut pattern = Vec::with_capacity((width_128 * height_128 * 4) as usize);
+    for idx in 0..(width_128 * height_128) {
+        pattern.push((idx & 0xFF) as u8);
+        pattern.push(((idx >> 3) & 0xFF) as u8);
+        pattern.push(((idx >> 7) & 0xFF) as u8);
+        pattern.push(255);
+    }
+    verify_png_round_trip(&pattern, width_128, height_128, 2)?;
+    Ok(())
+}
+
+#[test]
+fn sprite_atlas_caches_lazily_warms_once_and_evicts_custom_sprites_fifo() -> TestResult {
+    assert_eq!(BUDDY_SPRITE_LOGICAL_PX, 32.0);
+    assert_eq!(BUDDY_SPRITE_UPSCALE_FACTOR, 4);
+
+    let mut atlas = BuddySpriteAtlas::new();
+    for species in BuddySpecies::ALL {
+        for pose in BuddyPose::ALL {
+            let warmed = atlas.take_pose_frames_to_warm(species, pose);
+            assert!(warmed.is_some());
+            // Second warm call is a no-op (prevents redundant per-render asset lookups).
+            assert!(atlas.take_pose_frames_to_warm(species, pose).is_none());
+
+            for frame_index in 0..BUDDY_ANIMATION_FRAME_COUNT {
+                let first = atlas.builtin_image(species, pose, frame_index);
+                let second = atlas.builtin_image(species, pose, frame_index);
+                assert!(Arc::ptr_eq(&first, &second));
+                assert!(!first.bytes.is_empty());
+                assert_eq!(&first.bytes[0..8], b"\x89PNG\r\n\x1a\n");
+            }
+        }
+    }
+
+    // Out-of-bounds frame indices wrap cleanly without panicking (RULE-025).
+    let wrapped = atlas.builtin_image(BuddySpecies::Owl, BuddyPose::Waving, 42);
+    let expected = atlas.builtin_image(
+        BuddySpecies::Owl,
+        BuddyPose::Waving,
+        42 % BUDDY_ANIMATION_FRAME_COUNT,
+    );
+    assert!(Arc::ptr_eq(&wrapped, &expected));
+
+    // Custom RGBA grid caches by content hash and evicts FIFO past MAX_CACHED_CUSTOM_SPRITES.
+    let first_grid = CustomSpriteGrid::new(4, 4, vec![1u8; 4 * 4 * 4])?;
+    let first_img = atlas.custom_image(&first_grid)?;
+    let first_img_again = atlas.custom_image(&first_grid)?;
+    assert!(Arc::ptr_eq(&first_img, &first_img_again));
+    assert!(atlas.drain_evicted_custom_images().is_empty());
+
+    for seed in 2..=(MAX_CACHED_CUSTOM_SPRITES as u8 + 1) {
+        let grid = CustomSpriteGrid::new(4, 4, vec![seed; 4 * 4 * 4])?;
+        let _ = atlas.custom_image(&grid)?;
+    }
+
+    let evicted = atlas.drain_evicted_custom_images();
+    assert_eq!(evicted.len(), 1);
+    assert!(Arc::ptr_eq(&evicted[0], &first_img));
+    assert!(atlas.drain_evicted_custom_images().is_empty());
+    Ok(())
+}
+
+fn verify_png_round_trip(
+    expected_rgba: &[u8],
+    expected_width: u32,
+    expected_height: u32,
+    expected_deflate_blocks: usize,
+) -> TestResult {
+    let png = encode_rgba_png(expected_rgba, expected_width, expected_height)?;
+    assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+
+    let mut cursor = 8usize;
+    let mut seen_ihdr = false;
+    let mut seen_iend = false;
+    let mut idat_bytes = Vec::new();
+
+    while cursor < png.len() {
+        assert!(cursor + 12 <= png.len(), "truncated PNG chunk header");
+        let len = u32::from_be_bytes([
+            png[cursor],
+            png[cursor + 1],
+            png[cursor + 2],
+            png[cursor + 3],
+        ]) as usize;
+        let chunk_type = &png[cursor + 4..cursor + 8];
+        let data_start = cursor + 8;
+        let data_end = data_start + len;
+        assert!(data_end + 4 <= png.len(), "truncated PNG chunk payload");
+
+        let stored_crc = u32::from_be_bytes([
+            png[data_end],
+            png[data_end + 1],
+            png[data_end + 2],
+            png[data_end + 3],
+        ]);
+        assert_eq!(
+            stored_crc,
+            reference_crc32(&png[cursor + 4..data_end]),
+            "PNG chunk CRC-32 mismatch"
+        );
+
+        if chunk_type == b"IHDR" {
+            seen_ihdr = true;
+            assert_eq!(len, 13);
+            let width = u32::from_be_bytes([
+                png[data_start],
+                png[data_start + 1],
+                png[data_start + 2],
+                png[data_start + 3],
+            ]);
+            let height = u32::from_be_bytes([
+                png[data_start + 4],
+                png[data_start + 5],
+                png[data_start + 6],
+                png[data_start + 7],
+            ]);
+            assert_eq!(width, expected_width);
+            assert_eq!(height, expected_height);
+            assert_eq!(png[data_start + 8], 8);
+            assert_eq!(png[data_start + 9], 6);
+        } else if chunk_type == b"IDAT" {
+            idat_bytes.extend_from_slice(&png[data_start..data_end]);
+        } else if chunk_type == b"IEND" {
+            seen_iend = true;
+            assert_eq!(len, 0);
+        }
+
+        cursor = data_end + 4;
+    }
+
+    assert_eq!(cursor, png.len());
+    assert!(seen_ihdr);
+    assert!(seen_iend);
+    assert!(idat_bytes.len() > 6);
+    assert_eq!(
+        (u16::from(idat_bytes[0]) * 256 + u16::from(idat_bytes[1])) % 31,
+        0
+    );
+
+    let mut pos = 2usize;
+    let payload_end = idat_bytes.len() - 4;
+    let mut raw_scanlines = Vec::new();
+    let mut saw_final = false;
+    let mut block_count = 0usize;
+
+    while pos < payload_end {
+        assert!(!saw_final, "encountered extra DEFLATE block after BFINAL=1");
+        let bfinal_btype = idat_bytes[pos];
+        assert_eq!(bfinal_btype & 0xFE, 0, "expected stored DEFLATE block");
+        saw_final = (bfinal_btype & 0x01) == 1;
+        let len = u16::from_le_bytes([idat_bytes[pos + 1], idat_bytes[pos + 2]]);
+        let nlen = u16::from_le_bytes([idat_bytes[pos + 3], idat_bytes[pos + 4]]);
+        assert_eq!(len, !nlen, "DEFLATE stored block NLEN mismatch");
+        let start = pos + 5;
+        let end = start + usize::from(len);
+        raw_scanlines.extend_from_slice(&idat_bytes[start..end]);
+        pos = end;
+        block_count += 1;
+    }
+
+    assert!(saw_final);
+    assert_eq!(pos, payload_end);
+    assert_eq!(block_count, expected_deflate_blocks);
+
+    let stored_adler = u32::from_be_bytes([
+        idat_bytes[payload_end],
+        idat_bytes[payload_end + 1],
+        idat_bytes[payload_end + 2],
+        idat_bytes[payload_end + 3],
+    ]);
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in &raw_scanlines {
+        s1 = (s1 + u32::from(b)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    assert_eq!(stored_adler, (s2 << 16) | s1);
+
+    let row_bytes = expected_width as usize * 4;
+    assert_eq!(
+        raw_scanlines.len(),
+        expected_height as usize * (row_bytes + 1)
+    );
+    let mut reconstructed = Vec::with_capacity(expected_rgba.len());
+    for row in raw_scanlines.chunks_exact(row_bytes + 1) {
+        assert_eq!(row[0], 0);
+        reconstructed.extend_from_slice(&row[1..]);
+    }
+    assert_eq!(reconstructed, expected_rgba);
+    Ok(())
+}
+
+fn reference_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}

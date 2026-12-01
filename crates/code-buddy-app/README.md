@@ -9,6 +9,7 @@ Native macOS Apple Silicon GPUI 4-panel desktop shell and real OS/VT adapters fo
 - `LocalPtySessionBackend` - implements `SessionBackend` over `portable-pty` launching the user's real login shell (`$SHELL -l`) with zero prompt injection, scrubbed nested-terminal env vars (`CLAUDECODE`, `TMUX`, `TMUX_PANE`, `ITERM_SESSION_ID`), and `LANG=en_US.UTF-8` fallback.
 - `GhTicketSource` - implements `TicketSource` via the locally authenticated `gh` CLI (resolved from `$PATH`, `~/.local/bin/gh`, or Homebrew), paired with `worktree_dispatch` (`../<repo>-wt/issue-<n>`, branch `cb/<n>-<slug>`, optional `.code-buddy/setup.sh`).
 - `MacOsPowerAssertion` - implements `PowerAssertion` directly via macOS `IOKit` (`IOPMAssertionCreateWithDescription` with `kIOPMAssertPreventUserIdleSystemSleep`, `IOPSCopyPowerSourcesInfo`, `IOPSGetProvidingPowerSourceType`) and `CoreGraphics` (`CGGetOnlineDisplayList`, `CGDisplayIsBuiltin`) with RAII `Drop` cleanup and zero extra crates.
+- `BuddySpriteAtlas` (`buddy_sprites`) - pure-Rust 16x16 pixel-art synthesis for all 6 Buddy species x 4 poses x 4 frames, integer 4x nearest-neighbor upscaling to 64x64 Retina PNGs rendered directly on GPUI Metal with zero WebKit processes.
 
 ## Build Notes
 
