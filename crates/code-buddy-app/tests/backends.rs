@@ -500,14 +500,12 @@ fn ghostty_terminal_backend_tracks_soft_wrapped_rows_and_extracts_clean_selectio
     let size = TerminalSize::new(10, 6, 8, 16)?;
     let mut terminal = GhosttyTerminalBackend::new(size)?;
 
-    // 14 chars on a 10-col viewport soft-wraps row 0 into row 1; row 2 is hard-terminated.
     terminal.feed_bytes(b"0123456789abcd\r\nhard line\r\n")?;
     let snapshot = terminal.snapshot()?;
     assert!(snapshot.rows_data[0].wrapped);
     assert!(!snapshot.rows_data[1].wrapped);
     assert!(!snapshot.rows_data[2].wrapped);
 
-    // Triple-click on row 1 selects rows 0..=1 and joins them without inserting a newline.
     let line_sel = TerminalSelection::new(
         TerminalCellPoint { col: 1, row: 1 },
         TerminalCellPoint { col: 1, row: 1 },
@@ -518,7 +516,6 @@ fn ghostty_terminal_backend_tracks_soft_wrapped_rows_and_extracts_clean_selectio
         "0123456789abcd"
     );
 
-    // Full-screen selection joins row 0+1 and keeps the hard break before row 2.
     let all = TerminalSelection::select_all(&snapshot);
     assert!(all.is_some());
     if let Some(sel) = all {
@@ -536,7 +533,6 @@ fn ghostty_terminal_backend_surfaces_write_only_osc52_and_enforces_size_cap()
     let size = TerminalSize::new(40, 8, 8, 16)?;
     let mut terminal = GhosttyTerminalBackend::new(size)?;
 
-    // Standard OSC 52 clipboard write (`c` and omitted default destination, BEL and ST terminators).
     let hello_seq = format!(
         "\x1b]52;c;{}\x07\x1b]52;;{}\x1b\\",
         encode_base64_for_osc52_test(b"hello tmux"),
@@ -547,7 +543,6 @@ fn ghostty_terminal_backend_surfaces_write_only_osc52_and_enforces_size_cap()
     assert!(events.contains(&TerminalEvent::ClipboardWrite("hello tmux".into())));
     assert!(events.contains(&TerminalEvent::ClipboardWrite("default target".into())));
 
-    // Non-standard primary selection target (`p`) is ignored on macOS.
     let primary_seq = format!(
         "\x1b]52;p;{}\x07",
         encode_base64_for_osc52_test(b"primary-only")
@@ -560,7 +555,6 @@ fn ghostty_terminal_backend_surfaces_write_only_osc52_and_enforces_size_cap()
             .any(|event| matches!(event, TerminalEvent::ClipboardWrite(_)))
     );
 
-    // Exact 256 KiB payload is accepted.
     let exact_limit_text = "a".repeat(MAX_OSC52_CLIPBOARD_BYTES);
     let exact_seq = format!(
         "\x1b]52;c;{}\x1b\\",
@@ -572,7 +566,6 @@ fn ghostty_terminal_backend_surfaces_write_only_osc52_and_enforces_size_cap()
         vec![TerminalEvent::ClipboardWrite(exact_limit_text)]
     );
 
-    // 256 KiB + 1 byte is rejected cleanly.
     let over_limit_text = "b".repeat(MAX_OSC52_CLIPBOARD_BYTES + 1);
     let over_seq = format!(
         "\x1b]52;c;{}\x1b\\",
@@ -586,7 +579,6 @@ fn ghostty_terminal_backend_surfaces_write_only_osc52_and_enforces_size_cap()
             .any(|event| matches!(event, TerminalEvent::ClipboardWrite(_)))
     );
 
-    // OSC 52 read query (`?`) must NEVER reply via PtyWrite or emit ClipboardWrite.
     terminal.feed_bytes(b"\x1b]52;c;?\x07\x1b]52;;?\x1b\\")?;
     let read_events = terminal.drain_events();
     assert!(
