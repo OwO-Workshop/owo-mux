@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(feature = "sim")]
 use std::future::Future;
 #[cfg(feature = "sim")]
@@ -7,11 +7,13 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
 use code_buddy_core::{
-    CockpitController, CoreError, DEFAULT_DISPATCH_AGENT, DEFAULT_DISPATCH_HOST, DispatchRequest,
-    Host, HostId, READY_FOR_AGENT_LABEL, RepoSlug, SessionId, TicketFilter, TicketId, TicketRecord,
-    TicketState, build_agent_invocation, extract_fallback_blockers, extract_fallback_parent,
-    group_tickets, merge_watched_repos, parse_github_remote_url, parse_tickets_config,
-    plan_worktree_dispatch, slugify_issue_title,
+    ActiveRepoResolution, CockpitController, CoreError, DEFAULT_DISPATCH_AGENT,
+    DEFAULT_DISPATCH_HOST, DispatchRequest, Host, HostId, READY_FOR_AGENT_LABEL, RepoSlug,
+    SessionId, TicketFilter, TicketId, TicketRecord, TicketState, build_agent_invocation,
+    decode_working_directory_path, extract_fallback_blockers, extract_fallback_parent,
+    group_tickets, match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
+    parse_github_remote_url, parse_tickets_config, plan_worktree_dispatch,
+    resolve_active_session_repo, slugify_issue_title,
 };
 #[cfg(feature = "sim")]
 use code_buddy_core::{SimTicketSource, TicketSource};
@@ -481,5 +483,287 @@ fn controller_links_relinks_and_closes_ticket_session_and_buddy_cleanly() -> Res
         controller.focus_ticket_session(&unknown_ticket),
         Err(CoreError::UnknownTicket(unknown_ticket))
     );
+    Ok(())
+}
+
+#[test]
+fn decode_working_directory_normalizes_osc7_uris_and_trailing_slashes() {
+    assert_eq!(
+        decode_working_directory_path("file://macbook.local/Users/dev/my%20repo/"),
+        Some("/Users/dev/my repo".to_string())
+    );
+    assert_eq!(
+        decode_working_directory_path("file:///Volumes/Tabletop/Office/code-buddy"),
+        Some("/Volumes/Tabletop/Office/code-buddy".to_string())
+    );
+    assert_eq!(
+        decode_working_directory_path("/Volumes/Tabletop/Office/code-buddy///"),
+        Some("/Volumes/Tabletop/Office/code-buddy".to_string())
+    );
+    assert_eq!(decode_working_directory_path("/"), Some("/".to_string()));
+    assert_eq!(
+        decode_working_directory_path("file://localhost/"),
+        Some("/".to_string())
+    );
+    assert_eq!(decode_working_directory_path("   "), None);
+    assert_eq!(decode_working_directory_path("file://no-path"), None);
+    assert_eq!(
+        decode_working_directory_path("file://localhost/bad%ZZescape"),
+        None
+    );
+}
+
+#[test]
+fn match_configured_repo_matches_subdirectories_worktrees_and_longest_prefix()
+-> Result<(), CoreError> {
+    let code_buddy = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+    let nested = RepoSlug::parse("constdecimalserrno/nested-inner")?;
+    let other = RepoSlug::parse("constdecimalserrno/code-buddy-extra")?;
+
+    let mut repo_paths = BTreeMap::new();
+    repo_paths.insert(
+        code_buddy.clone(),
+        "/Volumes/Tabletop/Office/code-buddy/".to_string(),
+    );
+    repo_paths.insert(
+        nested.clone(),
+        "/Volumes/Tabletop/Office/code-buddy/vendor/nested-inner".to_string(),
+    );
+    repo_paths.insert(
+        other.clone(),
+        "/Volumes/Tabletop/Office/code-buddy-extra".to_string(),
+    );
+
+    // Exact match, subdirectory, OSC 7 URI, and sibling `-wt/` worktree (and its subdirectory).
+    assert_eq!(
+        match_configured_repo_for_dir("/Volumes/Tabletop/Office/code-buddy", &repo_paths),
+        Some(code_buddy.clone())
+    );
+    assert_eq!(
+        match_configured_repo_for_dir(
+            "/Volumes/Tabletop/Office/code-buddy/crates/code-buddy-app",
+            &repo_paths
+        ),
+        Some(code_buddy.clone())
+    );
+    assert_eq!(
+        match_configured_repo_for_dir(
+            "file://mini.local/Volumes/Tabletop/Office/code-buddy-wt/30-current-repo-tickets/crates",
+            &repo_paths
+        ),
+        Some(code_buddy.clone())
+    );
+    assert_eq!(
+        match_configured_repo_for_dir("/Volumes/Tabletop/Office/code-buddy-wt", &repo_paths),
+        Some(code_buddy.clone())
+    );
+
+    // Longest-prefix wins for nested repositories.
+    assert_eq!(
+        match_configured_repo_for_dir(
+            "/Volumes/Tabletop/Office/code-buddy/vendor/nested-inner/src",
+            &repo_paths
+        ),
+        Some(nested)
+    );
+
+    // Sibling prefix boundary: `code-buddy-extra` and `code-buddy-wt-other` must NOT match `code-buddy`.
+    assert_eq!(
+        match_configured_repo_for_dir("/Volumes/Tabletop/Office/code-buddy-extra/src", &repo_paths),
+        Some(other)
+    );
+    assert_eq!(
+        match_configured_repo_for_dir("/Volumes/Tabletop/Office/code-buddy-wt-other", &repo_paths),
+        None
+    );
+    assert_eq!(match_configured_repo_for_dir("/tmp", &repo_paths), None);
+    Ok(())
+}
+
+#[test]
+fn merge_repo_ticket_records_replaces_target_repo_without_clobbering_others()
+-> Result<(), CoreError> {
+    let repo_a = RepoSlug::parse("constdecimalserrno/repo-a")?;
+    let repo_b = RepoSlug::parse("constdecimalserrno/repo-b")?;
+
+    let mut records = vec![
+        sample_ticket(&repo_a, 1, "Old A #1"),
+        sample_ticket(&repo_b, 10, "Keep B #10"),
+    ];
+
+    merge_repo_ticket_records(
+        &mut records,
+        &repo_a,
+        vec![
+            sample_ticket(&repo_a, 2, "New A #2"),
+            sample_ticket(&repo_a, 3, "New A #3"),
+        ],
+    );
+
+    assert_eq!(records.len(), 3);
+    assert!(
+        records
+            .iter()
+            .any(|r| r.repository == repo_b && r.number == 10)
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r.repository == repo_a && r.number == 2)
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r.repository == repo_a && r.number == 3)
+    );
+    assert!(
+        !records
+            .iter()
+            .any(|r| r.repository == repo_a && r.number == 1)
+    );
+
+    // Replacing with empty open list removes stale issues for that repo while keeping others.
+    merge_repo_ticket_records(&mut records, &repo_a, Vec::new());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].repository, repo_b);
+    Ok(())
+}
+
+#[cfg(feature = "sim")]
+#[test]
+fn active_repo_resolution_and_current_repo_auto_fetch_work_for_unconfigured_local_and_remote_sessions()
+-> Result<(), CoreError> {
+    let mbp = HostId::new("mbp");
+    let mini = HostId::new("mini");
+    let mut controller = CockpitController::new(Host::local(mbp.clone(), "MacBook Pro"));
+    controller.register_host(Host::remote_ssh(mini.clone(), "Mac Mini", "mini"))?;
+
+    let configured_repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+    let unconfigured_remote_repo = RepoSlug::parse("constdecimalserrno/secret-side-project")?;
+    let mut repo_paths = BTreeMap::new();
+    repo_paths.insert(
+        configured_repo.clone(),
+        "/Volumes/Tabletop/Office/code-buddy".to_string(),
+    );
+    let mut dir_repo_cache: HashMap<(HostId, String), Option<RepoSlug>> = HashMap::new();
+
+    // Local session inside a `-wt/` worktree resolves immediately via `[repos]` config (even via OSC 7 URI).
+    let local_session = controller.create_session(
+        &mbp,
+        "zsh".into(),
+        Some(
+            "file://mbp.local/Volumes/Tabletop/Office/code-buddy-wt/30-current-repo-tickets/"
+                .into(),
+        ),
+    )?;
+    assert_eq!(
+        resolve_active_session_repo(
+            &controller,
+            &repo_paths,
+            &dir_repo_cache,
+            &mbp,
+            Some("/tmp"),
+        ),
+        ActiveRepoResolution::Resolved(Some(configured_repo.clone()))
+    );
+
+    // Remote `mini` session in an unconfigured repo requests background lookup keyed by `(mini, normalized_dir)`.
+    let remote_session = controller.create_session(
+        &mini,
+        "mini:0".into(),
+        Some("/Volumes/Tabletop/Office/secret-side-project/src/".into()),
+    )?;
+    assert_eq!(
+        resolve_active_session_repo(
+            &controller,
+            &repo_paths,
+            &dir_repo_cache,
+            &mbp,
+            Some("/Volumes/Tabletop/Office/code-buddy"),
+        ),
+        ActiveRepoResolution::NeedsBackgroundLookup {
+            host_id: mini.clone(),
+            normalized_dir: "/Volumes/Tabletop/Office/secret-side-project/src".to_string(),
+        }
+    );
+
+    // After background probe caches `(mini, normalized_dir)`, resolution succeeds and auto-fetch populates Current Repo!
+    dir_repo_cache.insert(
+        (
+            mini.clone(),
+            "/Volumes/Tabletop/Office/secret-side-project/src".to_string(),
+        ),
+        Some(unconfigured_remote_repo.clone()),
+    );
+    let resolved = resolve_active_session_repo(
+        &controller,
+        &repo_paths,
+        &dir_repo_cache,
+        &mbp,
+        Some("/Volumes/Tabletop/Office/code-buddy"),
+    );
+    assert_eq!(
+        resolved,
+        ActiveRepoResolution::Resolved(Some(unconfigured_remote_repo.clone()))
+    );
+
+    let source = SimTicketSource::new();
+    source.seed_ticket(sample_ticket(
+        &unconfigured_remote_repo,
+        7,
+        "Auto-fetched remote repo issue",
+    ))?;
+
+    let mut records: Vec<TicketRecord> = Vec::new();
+    let mut fetched_repos: HashSet<RepoSlug> = HashSet::new();
+    if let ActiveRepoResolution::Resolved(Some(active_repo)) = resolved {
+        if !fetched_repos.contains(&active_repo) {
+            let fresh = block_on_ready(source.list_open(&active_repo))?;
+            merge_repo_ticket_records(&mut records, &active_repo, fresh);
+            fetched_repos.insert(active_repo.clone());
+        }
+        let grouped = group_tickets(
+            &records,
+            &controller.linked_sessions_by_ticket(),
+            TicketFilter::CurrentRepo,
+            Some(&active_repo),
+        );
+        assert_eq!(grouped.frontier.len(), 1);
+        assert_eq!(grouped.frontier[0].record.number, 7);
+        assert_eq!(
+            grouped.frontier[0].record.repository,
+            unconfigured_remote_repo
+        );
+    }
+
+    // Remote session with `working_directory: None` must NOT fall back to local process cwd!
+    let remote_no_cwd = controller.create_session(&mini, "mini:1".into(), None)?;
+    assert_eq!(controller.active_session_id(), Some(remote_no_cwd));
+    assert_eq!(
+        resolve_active_session_repo(
+            &controller,
+            &repo_paths,
+            &dir_repo_cache,
+            &mbp,
+            Some("/Volumes/Tabletop/Office/code-buddy"),
+        ),
+        ActiveRepoResolution::Resolved(None)
+    );
+
+    // Local session explicitly in a non-git dir cached as `None` must NOT fall back to process cwd!
+    controller.focus_session(local_session)?;
+    controller.set_session_working_directory(local_session, "/tmp".into())?;
+    dir_repo_cache.insert((mbp.clone(), "/tmp".to_string()), None);
+    assert_eq!(
+        resolve_active_session_repo(
+            &controller,
+            &repo_paths,
+            &dir_repo_cache,
+            &mbp,
+            Some("/Volumes/Tabletop/Office/code-buddy"),
+        ),
+        ActiveRepoResolution::Resolved(None)
+    );
+    let _ = remote_session;
     Ok(())
 }

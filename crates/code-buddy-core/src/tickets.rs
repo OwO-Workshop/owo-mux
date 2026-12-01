@@ -6,6 +6,7 @@ use std::pin::Pin;
 #[cfg(any(test, feature = "sim"))]
 use std::sync::Mutex;
 
+use crate::controller::CockpitController;
 use crate::domain::{HostId, SessionId, Ticket, TicketId, TicketState};
 use crate::error::CoreError;
 
@@ -844,6 +845,196 @@ pub fn merge_watched_repos(pinned: &[RepoSlug], discovered: &[RepoSlug]) -> Vec<
         }
     }
     merged
+}
+
+/// Normalizes a Session working directory string, decoding OSC 7 `file://<host>/<path>` URIs
+/// and stripping redundant trailing slashes (preserving `"/"`).
+pub fn decode_working_directory_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let decoded = if let Some(without_scheme) = trimmed.strip_prefix("file://") {
+        let slash_index = without_scheme.find('/')?;
+        let encoded_path = &without_scheme[slash_index..];
+        percent_decode_path(encoded_path)?
+    } else {
+        trimmed.to_string()
+    };
+
+    let stripped = decoded.trim_end_matches('/');
+    if stripped.is_empty() {
+        if decoded.starts_with('/') {
+            Some("/".to_string())
+        } else {
+            None
+        }
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+fn percent_decode_path(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = bytes.get(index + 1..index + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let hex_str = std::str::from_utf8(hex).ok()?;
+            let value = u8::from_str_radix(hex_str, 16).ok()?;
+            decoded.push(value);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// Matches a normalized working directory (or OSC 7 URI) against `[repos]` config entries.
+///
+/// Matches exact checkouts, nested subdirectories, and sibling `<repo>-wt` worktree folders,
+/// preferring the longest matching path prefix so nested repositories resolve deterministically.
+pub fn match_configured_repo_for_dir(
+    dir: &str,
+    repo_paths: &BTreeMap<RepoSlug, String>,
+) -> Option<RepoSlug> {
+    let normalized_dir = decode_working_directory_path(dir)?;
+    let mut best: Option<(usize, RepoSlug)> = None;
+
+    for (slug, raw_root) in repo_paths {
+        let Some(normalized_root) = decode_working_directory_path(raw_root) else {
+            continue;
+        };
+        if path_matches_prefix(&normalized_dir, &normalized_root) {
+            let score = normalized_root.len();
+            if best.as_ref().is_none_or(|(best_len, _)| score > *best_len) {
+                best = Some((score, slug.clone()));
+            }
+        }
+        if normalized_root != "/" {
+            let worktree_parent = format!("{normalized_root}-wt");
+            if path_matches_prefix(&normalized_dir, &worktree_parent) {
+                let score = worktree_parent.len();
+                if best.as_ref().is_none_or(|(best_len, _)| score > *best_len) {
+                    best = Some((score, slug.clone()));
+                }
+            }
+        }
+    }
+
+    best.map(|(_, slug)| slug)
+}
+
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if path == prefix {
+        return true;
+    }
+    if prefix == "/" {
+        return path.starts_with('/');
+    }
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Replaces cached `TicketRecord` entries for `repo` with `fresh` without touching other repositories.
+pub fn merge_repo_ticket_records(
+    records: &mut Vec<TicketRecord>,
+    repo: &RepoSlug,
+    mut fresh: Vec<TicketRecord>,
+) {
+    records.retain(|existing| &existing.repository != repo);
+    records.append(&mut fresh);
+}
+
+/// Result of synchronously resolving the active Session's repository from cached and configured state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveRepoResolution {
+    /// Resolved immediately from a linked Ticket, `(host_id, normalized_dir)` cache hit, or `[repos]` config.
+    Resolved(Option<RepoSlug>),
+    /// Cache miss requiring a non-blocking background git/SSH probe for `(host_id, normalized_dir)`.
+    NeedsBackgroundLookup {
+        host_id: HostId,
+        normalized_dir: String,
+    },
+}
+
+/// Resolves the active Session's GitHub repository without performing blocking I/O.
+///
+/// Priority:
+/// 1. Linked Ticket repository on the active Session.
+/// 2. Cached `(session.host_id, normalized_working_dir)` lookup or `[repos]` config match.
+/// 3. Background lookup request for an uncached `(session.host_id, normalized_working_dir)`.
+/// 4. Process `fallback_process_cwd` on `local_host_id` only when no active Session exists or
+///    the active local Session has not reported a working directory yet.
+pub fn resolve_active_session_repo(
+    controller: &CockpitController,
+    repo_paths: &BTreeMap<RepoSlug, String>,
+    dir_repo_cache: &HashMap<(HostId, String), Option<RepoSlug>>,
+    local_host_id: &HostId,
+    fallback_process_cwd: Option<&str>,
+) -> ActiveRepoResolution {
+    if let Some(session) = controller
+        .active_session_id()
+        .and_then(|active_id| controller.session(active_id))
+    {
+        if let Some(linked_repo) = session
+            .linked_ticket_id
+            .as_ref()
+            .and_then(RepoSlug::from_ticket_id)
+        {
+            return ActiveRepoResolution::Resolved(Some(linked_repo));
+        }
+
+        if let Some(raw_dir) = session.working_directory.as_deref() {
+            return resolve_host_dir_from_cache_or_config(
+                &session.host_id,
+                raw_dir,
+                repo_paths,
+                dir_repo_cache,
+            );
+        }
+
+        if &session.host_id != local_host_id {
+            return ActiveRepoResolution::Resolved(None);
+        }
+    }
+
+    match fallback_process_cwd {
+        Some(raw_cwd) => resolve_host_dir_from_cache_or_config(
+            local_host_id,
+            raw_cwd,
+            repo_paths,
+            dir_repo_cache,
+        ),
+        None => ActiveRepoResolution::Resolved(None),
+    }
+}
+
+fn resolve_host_dir_from_cache_or_config(
+    host_id: &HostId,
+    raw_dir: &str,
+    repo_paths: &BTreeMap<RepoSlug, String>,
+    dir_repo_cache: &HashMap<(HostId, String), Option<RepoSlug>>,
+) -> ActiveRepoResolution {
+    let Some(normalized_dir) = decode_working_directory_path(raw_dir) else {
+        return ActiveRepoResolution::Resolved(None);
+    };
+    if let Some(cached) = dir_repo_cache.get(&(host_id.clone(), normalized_dir.clone())) {
+        return ActiveRepoResolution::Resolved(cached.clone());
+    }
+    if let Some(configured) = match_configured_repo_for_dir(&normalized_dir, repo_paths) {
+        return ActiveRepoResolution::Resolved(Some(configured));
+    }
+    ActiveRepoResolution::NeedsBackgroundLookup {
+        host_id: host_id.clone(),
+        normalized_dir,
+    }
 }
 
 /// Input parameters for planning a 1-click worktree Dispatch.

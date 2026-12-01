@@ -1,19 +1,21 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use code_buddy_core::{
-    ArtifactResolver, ArtifactTarget, CockpitRuntime, CodeBuddyConfig, ControlCommand,
-    ControlError, CoreError, DispatchPlan, DispatchRequest, Host, HostId, HostKind, JsonValue,
-    KeepAliveController, KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot,
-    RegisteredWasmPanel, RepoSlug, SessionId, TerminalKeyInput, TerminalScroll, TerminalSize,
-    TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
+    ActiveRepoResolution, ArtifactResolver, ArtifactTarget, CockpitRuntime, CodeBuddyConfig,
+    ControlCommand, ControlError, CoreError, DispatchPlan, DispatchRequest, Host, HostId, HostKind,
+    JsonValue, KeepAliveController, KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot,
+    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, SessionId, TerminalKeyInput, TerminalScroll,
+    TerminalSize, TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
     TicketsConfig, apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
-    artifact_kind_wire_name, execute_get_session_status, execute_list_sessions, execute_send_keys,
-    execute_set_theme, group_tickets, merge_watched_repos, plan_worktree_dispatch,
-    serialize_panels_payload, serialize_tickets_payload, session_id_to_json,
+    artifact_kind_wire_name, decode_working_directory_path, execute_get_session_status,
+    execute_list_sessions, execute_send_keys, execute_set_theme, group_tickets,
+    match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
+    plan_worktree_dispatch, resolve_active_session_repo, serialize_panels_payload,
+    serialize_tickets_payload, session_id_to_json,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, Pixels, ScrollDelta,
@@ -36,7 +38,8 @@ use crate::terminal_canvas::{
     measure_cell_width, paint_terminal_snapshot,
 };
 use crate::worktree_dispatch::{
-    build_dispatch_spawn_command, discover_git_repo_from_dir, prepare_worktree_for_host,
+    build_dispatch_spawn_command, discover_git_repo_from_dir, discover_remote_git_repo_from_dir,
+    prepare_worktree_for_host,
 };
 use crate::{JumpNextAttention, LaunchOptions, ResetLayout};
 
@@ -75,6 +78,15 @@ struct PendingControlRequest {
     timed_out: Arc<AtomicBool>,
 }
 
+struct RepoDiscoveryTarget {
+    host_id: HostId,
+    host_kind: HostKind,
+    remote_config: Option<RemoteHostConfig>,
+    normalized_dir: String,
+}
+
+type ActiveSessionCwdSnapshot = Option<(SessionId, HostId, Option<String>)>;
+
 /// Top-level GPUI 4-panel desktop shell for Code Buddy.
 ///
 /// Hosts the four canonical Panel slots:
@@ -98,6 +110,8 @@ pub struct CockpitShell {
     artifact_panel: ArtifactPanelHost,
     last_error: Option<String>,
     tickets: TicketsPanelState,
+    remote_host_configs: HashMap<HostId, RemoteHostConfig>,
+    last_active_session_cwd: ActiveSessionCwdSnapshot,
     theme_preset: ThemePreset,
     theme_colors: ThemeColors,
     registered_wasm_panels: BTreeMap<String, RegisteredWasmPanel>,
@@ -142,6 +156,7 @@ impl CockpitShell {
         );
 
         let mut last_error: Option<String> = None;
+        let mut remote_host_configs: HashMap<HostId, RemoteHostConfig> = HashMap::new();
         match CodeBuddyConfig::load_default() {
             Ok(config) => {
                 for remote_host_config in config.hosts {
@@ -159,21 +174,23 @@ impl CockpitShell {
                         continue;
                     }
                     // Construct remote backend BEFORE registering Host in controller (PROG-064).
-                    let remote_backend = match RemoteTmuxSessionBackend::new(remote_host_config) {
-                        Ok(backend) => backend,
-                        Err(err) => {
-                            if last_error.is_none() {
-                                last_error = Some(err.to_string());
+                    let remote_backend =
+                        match RemoteTmuxSessionBackend::new(remote_host_config.clone()) {
+                            Ok(backend) => backend,
+                            Err(err) => {
+                                if last_error.is_none() {
+                                    last_error = Some(err.to_string());
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                    };
+                        };
                     if let Err(err) = runtime.register_host(host) {
                         if last_error.is_none() {
                             last_error = Some(err.to_string());
                         }
                         continue;
                     }
+                    remote_host_configs.insert(host_id.clone(), remote_host_config);
                     runtime
                         .session_backend_mut()
                         .add_remote_host(host_id, remote_backend);
@@ -234,6 +251,10 @@ impl CockpitShell {
                             shell.last_error = Some(err.to_string());
                             should_notify = true;
                         }
+                    }
+
+                    if shell.sync_active_session_repo_if_cwd_changed(cx) {
+                        should_notify = true;
                     }
 
                     // Poll power/display state every ~2s only while Keep Alive is active or the popover is visible.
@@ -334,6 +355,8 @@ impl CockpitShell {
             artifact_panel: ArtifactPanelHost::new(),
             last_error,
             tickets,
+            remote_host_configs,
+            last_active_session_cwd: None,
             theme_preset: ThemePreset::Midnight,
             theme_colors: ThemeColors::default(),
             registered_wasm_panels: BTreeMap::new(),
@@ -729,7 +752,7 @@ impl CockpitShell {
                 self.snapshot_dirty = true;
                 self.scroll_pixel_remainder = 0.0;
                 self.pending_terminal_focus = true;
-                self.update_current_repo_from_active_session();
+                self.sync_active_session_repo(cx);
                 let mut out = BTreeMap::new();
                 out.insert("focused".into(), JsonValue::Bool(true));
                 out.insert("active_session_id".into(), session_id_to_json(session_id));
@@ -769,7 +792,7 @@ impl CockpitShell {
                         self.snapshot_dirty = true;
                         self.scroll_pixel_remainder = 0.0;
                         self.pending_terminal_focus = true;
-                        self.update_current_repo_from_active_session();
+                        self.sync_active_session_repo(cx);
                         let mut out = BTreeMap::new();
                         out.insert("session_id".into(), session_id_to_json(session_id));
                         out.insert("host_id".into(), JsonValue::String(target_host.to_string()));
@@ -863,7 +886,7 @@ impl CockpitShell {
             self.tickets.dispatch_launcher = None;
             self.tickets.dispatch_task = None;
         }
-        self.update_current_repo_from_active_session();
+        self.sync_active_session_repo(cx);
         self.sync_tickets_to_controller();
         self.last_error = None;
         self.snapshot_dirty = true;
@@ -1077,6 +1100,7 @@ impl CockpitShell {
                 self.last_error = None;
                 self.snapshot_dirty = true;
                 self.scroll_pixel_remainder = 0.0;
+                self.sync_active_session_repo(cx);
                 self.focus_handle.focus(window);
             }
             Err(err) => {
@@ -1097,7 +1121,7 @@ impl CockpitShell {
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
-            self.update_current_repo_from_active_session();
+            self.sync_active_session_repo(cx);
             self.sync_tickets_to_controller();
         }
         cx.notify();
@@ -1115,7 +1139,7 @@ impl CockpitShell {
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
-            self.update_current_repo_from_active_session();
+            self.sync_active_session_repo(cx);
             self.focus_handle.focus(window);
         }
         cx.notify();
@@ -1130,7 +1154,7 @@ impl CockpitShell {
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
-            self.update_current_repo_from_active_session();
+            self.sync_active_session_repo(cx);
             self.focus_handle.focus(window);
             cx.notify();
         }
@@ -1163,7 +1187,12 @@ impl CockpitShell {
 
     pub(crate) fn set_ticket_filter(&mut self, filter: TicketFilter, cx: &mut Context<Self>) {
         self.tickets.filter = filter;
-        self.tickets.rebuild_grouped(self.runtime.controller());
+        if filter == TicketFilter::CurrentRepo {
+            self.refresh_active_session_cwd_and_repo(cx);
+        } else {
+            self.tickets.rebuild_grouped(self.runtime.controller());
+            self.tickets.update_loading_flag();
+        }
         cx.notify();
     }
 
@@ -1180,7 +1209,7 @@ impl CockpitShell {
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
-            self.update_current_repo_from_active_session();
+            self.sync_active_session_repo(cx);
             self.focus_handle.focus(window);
         }
         cx.notify();
@@ -1268,17 +1297,14 @@ impl CockpitShell {
     }
 
     pub(crate) fn refresh_tickets(&mut self, cx: &mut Context<Self>) {
-        let local_dirs = self.collect_local_discovery_dirs();
+        let discovery_targets = self.collect_discovery_targets();
+        let repo_paths = self.tickets.config.repo_paths.clone();
         let pinned_repos = self.tickets.config.watched_repos.clone();
-        let cached_discovered: Vec<RepoSlug> = self
-            .tickets
-            .local_discovered_repo_paths
-            .keys()
-            .cloned()
-            .collect();
+        let cached_discovered: Vec<RepoSlug> = self.tickets.watched_repos();
         let source = self.tickets.source.clone();
 
-        self.tickets.loading = true;
+        self.tickets.refresh_in_flight = true;
+        self.tickets.update_loading_flag();
         self.tickets.status_error = None;
         cx.notify();
 
@@ -1286,19 +1312,83 @@ impl CockpitShell {
             let fetch_result = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut newly_discovered_paths: BTreeMap<RepoSlug, String> = BTreeMap::new();
-                    let mut dir_cache_updates: Vec<(String, Option<RepoSlug>)> = Vec::new();
-                    for dir in local_dirs {
-                        if let Some((slug, root)) = discover_git_repo_from_dir(&dir) {
-                            newly_discovered_paths.entry(slug.clone()).or_insert(root);
-                            dir_cache_updates.push((dir, Some(slug)));
-                        } else {
-                            dir_cache_updates.push((dir, None));
+                    let mut newly_discovered_local_paths: BTreeMap<RepoSlug, String> =
+                        BTreeMap::new();
+                    let mut newly_discovered_repos: BTreeSet<RepoSlug> = BTreeSet::new();
+                    let mut dir_cache_updates: Vec<((HostId, String), Option<RepoSlug>)> =
+                        Vec::new();
+
+                    for target in discovery_targets {
+                        match target.host_kind {
+                            HostKind::Local => {
+                                if let Some((slug, root)) =
+                                    discover_git_repo_from_dir(&target.normalized_dir)
+                                {
+                                    newly_discovered_local_paths
+                                        .entry(slug.clone())
+                                        .or_insert(root);
+                                    newly_discovered_repos.insert(slug.clone());
+                                    dir_cache_updates.push((
+                                        (target.host_id, target.normalized_dir),
+                                        Some(slug),
+                                    ));
+                                } else if let Some(configured) = match_configured_repo_for_dir(
+                                    &target.normalized_dir,
+                                    &repo_paths,
+                                ) {
+                                    newly_discovered_repos.insert(configured.clone());
+                                    dir_cache_updates.push((
+                                        (target.host_id, target.normalized_dir),
+                                        Some(configured),
+                                    ));
+                                } else {
+                                    dir_cache_updates
+                                        .push(((target.host_id, target.normalized_dir), None));
+                                }
+                            }
+                            HostKind::RemoteSsh { alias } => {
+                                if let Some(configured) = match_configured_repo_for_dir(
+                                    &target.normalized_dir,
+                                    &repo_paths,
+                                ) {
+                                    newly_discovered_repos.insert(configured.clone());
+                                    dir_cache_updates.push((
+                                        (target.host_id, target.normalized_dir),
+                                        Some(configured),
+                                    ));
+                                } else {
+                                    match discover_remote_git_repo_from_dir(
+                                        &alias,
+                                        target.remote_config.as_ref(),
+                                        &target.normalized_dir,
+                                    ) {
+                                        Ok(Some(slug)) => {
+                                            newly_discovered_repos.insert(slug.clone());
+                                            dir_cache_updates.push((
+                                                (target.host_id, target.normalized_dir),
+                                                Some(slug),
+                                            ));
+                                        }
+                                        Ok(None) => {
+                                            dir_cache_updates.push((
+                                                (target.host_id, target.normalized_dir),
+                                                None,
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "code-buddy remote repo probe ({alias}:{}) failed: {err}",
+                                                target.normalized_dir
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
                     let mut all_discovered = cached_discovered;
-                    for slug in newly_discovered_paths.keys() {
+                    for slug in &newly_discovered_repos {
                         if !all_discovered.contains(slug) {
                             all_discovered.push(slug.clone());
                         }
@@ -1325,7 +1415,8 @@ impl CockpitShell {
                         Some(errors.join(" | "))
                     };
                     (
-                        newly_discovered_paths,
+                        newly_discovered_local_paths,
+                        newly_discovered_repos,
                         dir_cache_updates,
                         succeeded_repos,
                         fetched,
@@ -1336,22 +1427,30 @@ impl CockpitShell {
 
             let _ = this.update(cx, |shell, cx| {
                 let (
-                    newly_discovered_paths,
+                    newly_discovered_local_paths,
+                    newly_discovered_repos,
                     dir_cache_updates,
                     succeeded_repos,
                     mut fetched,
                     combined_error,
                 ) = fetch_result;
 
-                for (slug, root) in newly_discovered_paths {
+                for (slug, root) in newly_discovered_local_paths {
                     shell
                         .tickets
                         .local_discovered_repo_paths
                         .entry(slug)
                         .or_insert(root);
                 }
-                for (dir, slug) in dir_cache_updates {
-                    shell.tickets.dir_repo_cache.insert(dir, slug);
+                shell
+                    .tickets
+                    .discovered_repos
+                    .extend(newly_discovered_repos);
+                for (key, slug) in dir_cache_updates {
+                    shell.tickets.dir_repo_cache.insert(key, slug);
+                }
+                for repo in &succeeded_repos {
+                    shell.tickets.fetched_repos.insert(repo.clone());
                 }
 
                 // Preserve prior cached records for any repo whose refresh failed (RULE-025).
@@ -1367,10 +1466,11 @@ impl CockpitShell {
                     shell.tickets.records = merged;
                 }
 
-                shell.tickets.loading = false;
+                shell.tickets.refresh_in_flight = false;
                 shell.tickets.status_error = combined_error;
-                shell.update_current_repo_from_active_session();
+                shell.sync_active_session_repo(cx);
                 shell.sync_tickets_to_controller();
+                shell.tickets.update_loading_flag();
                 cx.notify();
             });
         });
@@ -1470,60 +1570,240 @@ impl CockpitShell {
         self.tickets.dispatch_task = Some(task);
     }
 
-    fn collect_local_discovery_dirs(&self) -> Vec<String> {
+    fn collect_discovery_targets(&self) -> Vec<RepoDiscoveryTarget> {
         let controller = self.runtime.controller();
-        let mut dirs = Vec::new();
+        let mut seen: HashSet<(HostId, String)> = HashSet::new();
+        let mut targets = Vec::new();
+        let local_host_id = HostId::new(LOCAL_HOST_ID);
+
         if let Ok(cwd) = std::env::current_dir()
             && let Some(cwd_str) = cwd.to_str()
+            && let Some(normalized_dir) = decode_working_directory_path(cwd_str)
+            && seen.insert((local_host_id.clone(), normalized_dir.clone()))
         {
-            dirs.push(cwd_str.to_string());
+            targets.push(RepoDiscoveryTarget {
+                host_id: local_host_id,
+                host_kind: HostKind::Local,
+                remote_config: None,
+                normalized_dir,
+            });
         }
+
         for session in controller.sessions() {
-            let is_local = controller
+            let Some(host) = controller
                 .hosts()
                 .iter()
-                .find(|host| host.id == session.host_id)
-                .is_some_and(|host| host.kind == HostKind::Local);
-            if !is_local {
+                .find(|candidate| candidate.id == session.host_id)
+            else {
+                continue;
+            };
+            let Some(raw_dir) = session.working_directory.as_deref() else {
+                continue;
+            };
+            let Some(normalized_dir) = decode_working_directory_path(raw_dir) else {
+                continue;
+            };
+            if !seen.insert((host.id.clone(), normalized_dir.clone())) {
                 continue;
             }
-            if let Some(dir) = &session.working_directory
-                && !dirs.contains(dir)
-            {
-                dirs.push(dir.clone());
-            }
+            targets.push(RepoDiscoveryTarget {
+                host_id: host.id.clone(),
+                host_kind: host.kind.clone(),
+                remote_config: self.remote_host_configs.get(&host.id).cloned(),
+                normalized_dir,
+            });
         }
-        dirs
+        targets
     }
 
-    fn update_current_repo_from_active_session(&mut self) {
+    fn active_session_cwd_snapshot(&self) -> ActiveSessionCwdSnapshot {
         let controller = self.runtime.controller();
-        let next_repo = controller
-            .active_session_id()
-            .and_then(|active_id| controller.session(active_id))
-            .and_then(|session| {
-                session
-                    .linked_ticket_id
-                    .as_ref()
-                    .and_then(RepoSlug::from_ticket_id)
-                    .or_else(|| {
-                        session
-                            .working_directory
-                            .as_ref()
-                            .and_then(|dir| self.tickets.dir_repo_cache.get(dir))
-                            .and_then(Clone::clone)
-                    })
-            })
-            .or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .and_then(|cwd| cwd.to_str().map(ToString::to_string))
-                    .and_then(|cwd| self.tickets.dir_repo_cache.get(&cwd))
-                    .and_then(Clone::clone)
-            });
+        let active_id = controller.active_session_id()?;
+        let session = controller.session(active_id)?;
+        let normalized_dir = session
+            .working_directory
+            .as_deref()
+            .and_then(decode_working_directory_path);
+        Some((active_id, session.host_id.clone(), normalized_dir))
+    }
 
-        self.tickets.current_repo = next_repo;
-        self.tickets.rebuild_grouped(self.runtime.controller());
+    fn sync_active_session_repo_if_cwd_changed(&mut self, cx: &mut Context<Self>) -> bool {
+        let current_snapshot = self.active_session_cwd_snapshot();
+        if current_snapshot == self.last_active_session_cwd {
+            return false;
+        }
+        self.sync_active_session_repo(cx);
+        true
+    }
+
+    fn refresh_active_session_cwd_and_repo(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.runtime.refresh_active_session_working_directory() {
+            self.last_error = Some(err.to_string());
+        }
+        self.sync_active_session_repo(cx);
+    }
+
+    fn sync_active_session_repo(&mut self, cx: &mut Context<Self>) {
+        self.last_active_session_cwd = self.active_session_cwd_snapshot();
+        let local_host_id = HostId::new(LOCAL_HOST_ID);
+        let fallback_process_cwd = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| cwd.to_str().map(ToString::to_string));
+
+        let resolution = resolve_active_session_repo(
+            self.runtime.controller(),
+            &self.tickets.config.repo_paths,
+            &self.tickets.dir_repo_cache,
+            &local_host_id,
+            fallback_process_cwd.as_deref(),
+        );
+
+        match resolution {
+            ActiveRepoResolution::Resolved(Some(repo)) => {
+                // Cache `[repos]` matches under `(host_id, normalized_dir)` when not overridden by a linked ticket.
+                if let Some((active_id, host_id, Some(normalized_dir))) =
+                    self.last_active_session_cwd.clone()
+                    && self
+                        .runtime
+                        .controller()
+                        .session(active_id)
+                        .is_some_and(|session| session.linked_ticket_id.is_none())
+                {
+                    self.tickets
+                        .dir_repo_cache
+                        .entry((host_id, normalized_dir))
+                        .or_insert_with(|| Some(repo.clone()));
+                }
+                self.tickets.discovered_repos.insert(repo.clone());
+                self.tickets.current_repo = Some(repo.clone());
+                self.tickets.rebuild_grouped(self.runtime.controller());
+                if !self.tickets.fetched_repos.contains(&repo)
+                    && !self.tickets.in_flight_repo_fetches.contains(&repo)
+                {
+                    self.fetch_tickets_for_repo(repo, cx);
+                }
+                self.tickets.update_loading_flag();
+            }
+            ActiveRepoResolution::Resolved(None) => {
+                self.tickets.current_repo = None;
+                self.tickets.rebuild_grouped(self.runtime.controller());
+                self.tickets.update_loading_flag();
+            }
+            ActiveRepoResolution::NeedsBackgroundLookup {
+                host_id,
+                normalized_dir,
+            } => {
+                self.tickets.current_repo = None;
+                self.tickets.rebuild_grouped(self.runtime.controller());
+                self.spawn_background_repo_lookup(host_id, normalized_dir, cx);
+                self.tickets.update_loading_flag();
+            }
+        }
+    }
+
+    fn spawn_background_repo_lookup(
+        &mut self,
+        host_id: HostId,
+        normalized_dir: String,
+        cx: &mut Context<Self>,
+    ) {
+        let cache_key = (host_id.clone(), normalized_dir.clone());
+        if !self.tickets.in_flight_dir_lookups.insert(cache_key.clone()) {
+            return;
+        }
+        let host_kind = self
+            .runtime
+            .controller()
+            .hosts()
+            .iter()
+            .find(|host| host.id == host_id)
+            .map(|host| host.kind.clone())
+            .unwrap_or(HostKind::Local);
+        let remote_config = self.remote_host_configs.get(&host_id).cloned();
+
+        cx.spawn(async move |this, cx| {
+            let lookup_result = cx
+                .background_executor()
+                .spawn(async move {
+                    match host_kind {
+                        HostKind::Local => Ok(discover_git_repo_from_dir(&normalized_dir)
+                            .map(|(slug, root)| (slug, Some(root)))),
+                        HostKind::RemoteSsh { alias } => discover_remote_git_repo_from_dir(
+                            &alias,
+                            remote_config.as_ref(),
+                            &normalized_dir,
+                        )
+                        .map(|opt_slug| opt_slug.map(|slug| (slug, None))),
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.tickets.in_flight_dir_lookups.remove(&cache_key);
+                match lookup_result {
+                    Ok(Some((slug, maybe_local_root))) => {
+                        if let Some(root) = maybe_local_root {
+                            shell
+                                .tickets
+                                .local_discovered_repo_paths
+                                .entry(slug.clone())
+                                .or_insert(root);
+                        }
+                        shell.tickets.discovered_repos.insert(slug.clone());
+                        shell.tickets.dir_repo_cache.insert(cache_key, Some(slug));
+                        shell.sync_active_session_repo(cx);
+                    }
+                    Ok(None) => {
+                        shell.tickets.dir_repo_cache.insert(cache_key, None);
+                        shell.sync_active_session_repo(cx);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "code-buddy background repo lookup ({}:{}) failed: {err}",
+                            cache_key.0, cache_key.1
+                        );
+                        shell.tickets.update_loading_flag();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn fetch_tickets_for_repo(&mut self, repo: RepoSlug, cx: &mut Context<Self>) {
+        if !self.tickets.in_flight_repo_fetches.insert(repo.clone()) {
+            return;
+        }
+        self.tickets.update_loading_flag();
+        let source = self.tickets.source.clone();
+
+        cx.spawn(async move |this, cx| {
+            let fetch_repo = repo.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { source.list_open(&fetch_repo).await })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.tickets.in_flight_repo_fetches.remove(&repo);
+                match result {
+                    Ok(open_tickets) => {
+                        shell.tickets.fetched_repos.insert(repo.clone());
+                        shell.tickets.discovered_repos.insert(repo.clone());
+                        merge_repo_ticket_records(&mut shell.tickets.records, &repo, open_tickets);
+                        shell.tickets.status_error = None;
+                        shell.sync_tickets_to_controller();
+                    }
+                    Err(err) => {
+                        shell.tickets.status_error = Some(err.to_string());
+                    }
+                }
+                shell.tickets.update_loading_flag();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn sync_tickets_to_controller(&mut self) {
@@ -1853,7 +2133,7 @@ impl CockpitShell {
                     if self.runtime.focus_previous_session().is_some() {
                         self.snapshot_dirty = true;
                         self.scroll_pixel_remainder = 0.0;
-                        self.update_current_repo_from_active_session();
+                        self.sync_active_session_repo(cx);
                         self.focus_handle.focus(window);
                         cx.notify();
                     }
@@ -1863,7 +2143,7 @@ impl CockpitShell {
                     if self.runtime.focus_next_session().is_some() {
                         self.snapshot_dirty = true;
                         self.scroll_pixel_remainder = 0.0;
-                        self.update_current_repo_from_active_session();
+                        self.sync_active_session_repo(cx);
                         self.focus_handle.focus(window);
                         cx.notify();
                     }
@@ -1891,7 +2171,7 @@ impl CockpitShell {
                         self.last_error = None;
                         self.snapshot_dirty = true;
                         self.scroll_pixel_remainder = 0.0;
-                        self.update_current_repo_from_active_session();
+                        self.sync_active_session_repo(cx);
                         self.focus_handle.focus(window);
                         cx.notify();
                     }

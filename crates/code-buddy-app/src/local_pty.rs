@@ -316,6 +316,27 @@ impl SessionBackend for LocalPtySessionBackend {
             foreground_job_active,
         })
     }
+
+    #[cfg(target_os = "macos")]
+    fn session_working_directory(&self, session_id: SessionId) -> Option<String> {
+        let session = self.sessions.get(&session_id)?;
+        let foreground_pgid = session.master.process_group_leader().filter(|&pid| pid > 0);
+        if let Some(pgid) = foreground_pgid
+            && let Some(dir) = macos_cwd::process_working_directory(pgid)
+        {
+            return Some(dir);
+        }
+        let shell_pid = session
+            .shell_pid
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|&pid| pid > 0);
+        if shell_pid != foreground_pgid
+            && let Some(pid) = shell_pid
+        {
+            return macos_cwd::process_working_directory(pid);
+        }
+        None
+    }
 }
 
 impl Drop for LocalPtySessionBackend {
@@ -362,5 +383,156 @@ fn to_pty_size(size: TerminalSize) -> PtySize {
         cols: size.cols(),
         pixel_width,
         pixel_height,
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_cwd {
+    use std::ffi::{c_int, c_void};
+    use std::mem::size_of;
+
+    /// `PROC_PIDVNODEPATHINFO` flavor constant from macOS `<sys/proc_info.h>`.
+    const PROC_PIDVNODEPATHINFO: c_int = 9;
+    /// `MAXPATHLEN` (`PATH_MAX`) byte buffer length from macOS `<sys/param.h>`.
+    const MACOS_MAXPATHLEN: usize = 1024;
+    /// Expected ABI byte size of `struct proc_vnodepathinfo` on 64-bit macOS.
+    const EXPECTED_PROC_VNODEPATHINFO_BYTES: usize = 2352;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VInfoStat {
+        vst_dev: u32,
+        vst_mode: u16,
+        vst_nlink: u16,
+        vst_ino: u64,
+        vst_uid: u32,
+        vst_gid: u32,
+        vst_atime: i64,
+        vst_atimensec: i64,
+        vst_mtime: i64,
+        vst_mtimensec: i64,
+        vst_ctime: i64,
+        vst_ctimensec: i64,
+        vst_birthtime: i64,
+        vst_birthtimensec: i64,
+        vst_size: i64,
+        vst_blocks: i64,
+        vst_blksize: i32,
+        vst_flags: u32,
+        vst_gen: u32,
+        vst_rdev: u32,
+        vst_qspare: [i64; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VNodeInfo {
+        vi_stat: VInfoStat,
+        vi_type: c_int,
+        vi_pad: c_int,
+        vi_fsid: [i32; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VNodeInfoPath {
+        vip_vi: VNodeInfo,
+        vip_path: [u8; MACOS_MAXPATHLEN],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ProcVNodePathInfo {
+        pvi_cdir: VNodeInfoPath,
+        pvi_rdir: VNodeInfoPath,
+    }
+
+    const _: () = assert!(size_of::<ProcVNodePathInfo>() == EXPECTED_PROC_VNODEPATHINFO_BYTES);
+
+    impl ProcVNodePathInfo {
+        const fn zeroed() -> Self {
+            let empty_stat = VInfoStat {
+                vst_dev: 0,
+                vst_mode: 0,
+                vst_nlink: 0,
+                vst_ino: 0,
+                vst_uid: 0,
+                vst_gid: 0,
+                vst_atime: 0,
+                vst_atimensec: 0,
+                vst_mtime: 0,
+                vst_mtimensec: 0,
+                vst_ctime: 0,
+                vst_ctimensec: 0,
+                vst_birthtime: 0,
+                vst_birthtimensec: 0,
+                vst_size: 0,
+                vst_blocks: 0,
+                vst_blksize: 0,
+                vst_flags: 0,
+                vst_gen: 0,
+                vst_rdev: 0,
+                vst_qspare: [0; 2],
+            };
+            let empty_vnode = VNodeInfo {
+                vi_stat: empty_stat,
+                vi_type: 0,
+                vi_pad: 0,
+                vi_fsid: [0; 2],
+            };
+            let empty_path = VNodeInfoPath {
+                vip_vi: empty_vnode,
+                vip_path: [0; MACOS_MAXPATHLEN],
+            };
+            Self {
+                pvi_cdir: empty_path,
+                pvi_rdir: empty_path,
+            }
+        }
+    }
+
+    // SAFETY: Signature matches Apple's macOS SDK header `<libproc.h>`.
+    unsafe extern "C" {
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
+    }
+
+    /// Queries the live current working directory of `pid` via macOS `proc_pidinfo(PROC_PIDVNODEPATHINFO)`.
+    pub(super) fn process_working_directory(pid: i32) -> Option<String> {
+        if pid <= 0 {
+            return None;
+        }
+        let mut info = ProcVNodePathInfo::zeroed();
+        let buffer_size = c_int::try_from(size_of::<ProcVNodePathInfo>()).ok()?;
+        // SAFETY: `info` is valid, properly aligned, and `buffer_size` equals `size_of::<ProcVNodePathInfo>()`.
+        let written = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDVNODEPATHINFO,
+                0,
+                (&mut info as *mut ProcVNodePathInfo).cast::<c_void>(),
+                buffer_size,
+            )
+        };
+        if written != buffer_size {
+            return None;
+        }
+        let raw_bytes = &info.pvi_cdir.vip_path;
+        let nul_pos = raw_bytes
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(raw_bytes.len());
+        if nul_pos == 0 {
+            return None;
+        }
+        std::str::from_utf8(&raw_bytes[..nul_pos])
+            .ok()
+            .filter(|path| !path.is_empty())
+            .map(ToString::to_string)
     }
 }

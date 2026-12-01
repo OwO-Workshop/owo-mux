@@ -9,12 +9,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use code_buddy_app::{
     CommandOutput, GhCommandRunner, GhTicketSource, build_dispatch_spawn_command,
-    build_remote_worktree_script, decode_working_directory_path, discover_git_repo_from_dir,
+    build_remote_git_probe_command, build_remote_git_probe_ssh_args, build_remote_worktree_script,
+    classify_remote_git_probe_output, decode_working_directory_path, discover_git_repo_from_dir,
     load_tickets_config_from_path, parse_gh_issue_json, parse_gh_issues_json,
     prepare_worktree_for_host, shell_single_quote,
 };
 use code_buddy_core::{
-    CoreError, DispatchRequest, Host, HostId, RepoSlug, TicketSource, plan_worktree_dispatch,
+    CoreError, DispatchRequest, Host, HostId, RemoteHostConfig, RepoSlug, TicketSource,
+    default_control_socket_path, plan_worktree_dispatch,
 };
 
 fn block_on_ready<T, F: Future<Output = Result<T, CoreError>>>(future: F) -> Result<T, CoreError> {
@@ -468,5 +470,71 @@ fn worktree_dispatch_handles_setup_hook_duplicate_rollback_osc7_and_spawn_comman
     assert!(remote_script.contains("branch -D"));
 
     let _ = fs::remove_dir_all(&sandbox_root);
+    Ok(())
+}
+
+#[test]
+fn remote_git_probe_reuses_control_persist_socket_and_distinguishes_non_git_from_ssh_errors()
+-> Result<(), CoreError> {
+    let remote_cfg =
+        RemoteHostConfig::new(HostId::new("mini"), "Mac Mini", "mini").map_err(CoreError::from)?;
+    let expected_control_path = default_control_socket_path(&remote_cfg)
+        .to_string_lossy()
+        .into_owned();
+
+    let dir_with_quote = "/Volumes/Tabletop/Office/it's a repo";
+    let remote_cmd = build_remote_git_probe_command(dir_with_quote);
+    assert!(remote_cmd.contains("git -C '"));
+    assert!(remote_cmd.contains("'\\''"));
+    assert!(remote_cmd.contains("remote get-url origin"));
+
+    let args = build_remote_git_probe_ssh_args("mini", Some(&remote_cfg), dir_with_quote);
+    assert!(args.contains(&"-T".to_string()));
+    assert!(args.contains(&"BatchMode=yes".to_string()));
+    assert!(args.contains(&"ControlMaster=auto".to_string()));
+    assert!(args.contains(&format!("ControlPath={expected_control_path}")));
+    assert!(args.contains(&"ControlPersist=600".to_string()));
+    assert!(!args.contains(&"-L".to_string()));
+    assert_eq!(
+        args.get(args.len().saturating_sub(2)).map(String::as_str),
+        Some("mini")
+    );
+
+    let fallback_args = build_remote_git_probe_ssh_args("mini", None, "/Volumes/Tabletop/Office");
+    assert!(fallback_args.contains(&"-T".to_string()));
+    assert!(fallback_args.contains(&"BatchMode=yes".to_string()));
+    assert!(
+        !fallback_args
+            .iter()
+            .any(|arg| arg.starts_with("ControlPath="))
+    );
+
+    let expected_slug = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+    assert_eq!(
+        classify_remote_git_probe_output(
+            Some(0),
+            "git@github.com:constdecimalserrno/code-buddy.git\n",
+            ""
+        )?,
+        Some(expected_slug)
+    );
+    // Non-GitHub remote or git exit 128 ("not a git repository") maps cleanly to Ok(None) (cacheable).
+    assert_eq!(
+        classify_remote_git_probe_output(Some(0), "https://gitlab.com/a/b.git\n", "")?,
+        None
+    );
+    assert_eq!(
+        classify_remote_git_probe_output(Some(128), "", "fatal: not a git repository")?,
+        None
+    );
+    // SSH transport failure (255) or signal exit (None) returns Err so the negative cache isn't poisoned.
+    assert!(matches!(
+        classify_remote_git_probe_output(Some(255), "", "ssh: connect to host mini timed out"),
+        Err(CoreError::BackendFailure { context, .. }) if context == "remote git probe"
+    ));
+    assert!(matches!(
+        classify_remote_git_probe_output(None, "", ""),
+        Err(CoreError::BackendFailure { context, .. }) if context == "remote git probe"
+    ));
     Ok(())
 }

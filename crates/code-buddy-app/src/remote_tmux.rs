@@ -324,6 +324,7 @@ pub struct RemoteTmuxSessionBackend {
     lifecycle_rx: Receiver<SessionOutputEvent>,
     discovered_rx: Receiver<DiscoveredRemotePane>,
     known_sessions: Arc<Mutex<HashSet<SessionId>>>,
+    session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
     status: Arc<Mutex<RemoteConnectionStatus>>,
     shutdown_flag: Arc<AtomicBool>,
     force_shutdown: SharedShutdownHook,
@@ -362,6 +363,7 @@ impl RemoteTmuxSessionBackend {
         let (discovered_tx, discovered_rx) =
             mpsc::sync_channel::<DiscoveredRemotePane>(MAX_QUEUED_DISCOVERED_PANES);
         let known_sessions = Arc::new(Mutex::new(HashSet::new()));
+        let session_cwds = Arc::new(Mutex::new(HashMap::new()));
         let status = Arc::new(Mutex::new(RemoteConnectionStatus::Connecting));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let force_shutdown: SharedShutdownHook = Arc::new(Mutex::new(None));
@@ -392,6 +394,7 @@ impl RemoteTmuxSessionBackend {
             lifecycle_tx,
             discovered_tx,
             known_sessions: Arc::clone(&known_sessions),
+            session_cwds: Arc::clone(&session_cwds),
             status: Arc::clone(&status),
             shutdown_flag: Arc::clone(&shutdown_flag),
             force_shutdown: Arc::clone(&force_shutdown),
@@ -423,6 +426,7 @@ impl RemoteTmuxSessionBackend {
             lifecycle_rx,
             discovered_rx,
             known_sessions,
+            session_cwds,
             status,
             shutdown_flag,
             force_shutdown,
@@ -561,6 +565,9 @@ impl SessionBackend for RemoteTmuxSessionBackend {
         if let Ok(mut sessions) = self.known_sessions.lock() {
             sessions.remove(&session_id);
         }
+        if let Ok(mut cwds) = self.session_cwds.lock() {
+            cwds.remove(&session_id);
+        }
         Ok(())
     }
 
@@ -577,6 +584,13 @@ impl SessionBackend for RemoteTmuxSessionBackend {
             }
         }
         events
+    }
+
+    fn session_working_directory(&self, session_id: SessionId) -> Option<String> {
+        self.session_cwds
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).cloned())
     }
 }
 
@@ -604,6 +618,7 @@ struct RemoteWorker<T: TmuxTransport> {
     lifecycle_tx: Sender<SessionOutputEvent>,
     discovered_tx: SyncSender<DiscoveredRemotePane>,
     known_sessions: Arc<Mutex<HashSet<SessionId>>>,
+    session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
     status: Arc<Mutex<RemoteConnectionStatus>>,
     shutdown_flag: Arc<AtomicBool>,
     force_shutdown: SharedShutdownHook,
@@ -920,6 +935,17 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         if let Ok(mut sessions) = self.known_sessions.lock() {
             sessions.insert(session_id);
         }
+        if let Some(dir) = pane.working_directory.as_deref() {
+            self.update_session_working_directory(session_id, dir);
+        }
+    }
+
+    fn update_session_working_directory(&self, session_id: SessionId, dir: &str) {
+        if let Ok(mut cwds) = self.session_cwds.lock()
+            && cwds.get(&session_id).map(String::as_str) != Some(dir)
+        {
+            cwds.insert(session_id, dir.to_string());
+        }
     }
 
     fn handle_command(&mut self, command: WorkerCommand) {
@@ -1065,6 +1091,9 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 self.closed_panes.insert(bound.pane_id.clone());
                 if let Ok(mut sessions) = self.known_sessions.lock() {
                     sessions.remove(&session_id);
+                }
+                if let Ok(mut cwds) = self.session_cwds.lock() {
+                    cwds.remove(&session_id);
                 }
                 // Only kill panes spawned by Code Buddy; closing an adopted pre-existing user pane detaches locally.
                 if !bound.adopted {
@@ -1285,6 +1314,9 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                             exit_code,
                         });
                     }
+                }
+                if let Some(dir) = pane.working_directory.as_deref() {
+                    self.update_session_working_directory(session_id, dir);
                 }
                 continue;
             }
@@ -1567,5 +1599,16 @@ impl SessionBackend for MultiHostSessionBackend {
             }
         }
         events
+    }
+
+    fn session_working_directory(&self, session_id: SessionId) -> Option<String> {
+        let host_id = self.session_hosts.get(&session_id)?;
+        if host_id == &self.local_host_id {
+            self.local.session_working_directory(session_id)
+        } else {
+            self.remotes
+                .get(host_id)
+                .and_then(|remote| remote.session_working_directory(session_id))
+        }
     }
 }

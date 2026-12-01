@@ -69,6 +69,11 @@ pub trait SessionBackend {
     fn session_liveness(&self, _session_id: SessionId) -> Option<SessionProcessLiveness> {
         None
     }
+
+    /// Inspects the OS-level or transport-reported working directory (`proc_pidinfo` / remote `tmux`) when supported.
+    fn session_working_directory(&self, _session_id: SessionId) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(any(test, feature = "sim"))]
@@ -77,6 +82,7 @@ struct SimSessionRecord {
     written_input: Vec<u8>,
     current_size: TerminalSize,
     liveness: Option<SessionProcessLiveness>,
+    working_directory: Option<String>,
 }
 
 /// In-memory `SessionBackend` sim shipped behind `test` / `feature = "sim"` (PROG-039, PROG-045).
@@ -131,6 +137,20 @@ impl SimSessionBackend {
             .get_mut(&session_id)
             .ok_or(CoreError::UnknownSession(session_id))?;
         record.liveness = liveness;
+        Ok(())
+    }
+
+    /// Sets simulated OS/transport working directory for a Session so tests can exercise cwd polling.
+    pub fn set_working_directory(
+        &mut self,
+        session_id: SessionId,
+        working_directory: Option<String>,
+    ) -> Result<(), CoreError> {
+        let record = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        record.working_directory = working_directory;
         Ok(())
     }
 
@@ -193,6 +213,7 @@ impl SessionBackend for SimSessionBackend {
                 written_input: Vec::new(),
                 current_size: config.initial_size,
                 liveness: None,
+                working_directory: None,
             },
         );
         Ok(())
@@ -241,5 +262,11 @@ impl SessionBackend for SimSessionBackend {
         self.sessions
             .get(&session_id)
             .and_then(|record| record.liveness)
+    }
+
+    fn session_working_directory(&self, session_id: SessionId) -> Option<String> {
+        self.sessions
+            .get(&session_id)
+            .and_then(|record| record.working_directory.clone())
     }
 }

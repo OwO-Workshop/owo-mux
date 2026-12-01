@@ -5,15 +5,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use code_buddy_core::{
-    CoreError, DispatchPlan, Host, HostKind, RepoSlug, WORKTREE_SETUP_HOOK_RELATIVE_PATH,
+    CoreError, DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DispatchPlan, Host, HostKind, RemoteHostConfig,
+    RepoSlug, WORKTREE_SETUP_HOOK_RELATIVE_PATH, default_control_socket_path,
     parse_github_remote_url,
 };
+
+pub use code_buddy_core::decode_working_directory_path;
 
 /// Stdout marker emitted by the remote SSH worktree helper when `.code-buddy/setup.sh` runs.
 const SETUP_HOOK_MARKER: &str = "CB_SETUP_HOOK_RAN";
 
 /// Connection timeout in seconds for non-interactive SSH worktree preparation.
 const SSH_CONNECT_TIMEOUT_SECONDS: u32 = 10;
+
+/// Standard OpenSSH exit code indicating a transport/connection failure rather than remote command exit.
+const SSH_TRANSPORT_FAILURE_EXIT_CODE: i32 = 255;
+
+/// Homebrew PATH prefix for non-interactive remote SSH git probes on Apple Silicon and Intel macOS.
+const REMOTE_PROBE_PATH_PREFIX: &str = "/opt/homebrew/bin:/usr/local/bin";
 
 /// Result returned after creating a worktree and optionally executing `.code-buddy/setup.sh`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,42 +52,6 @@ pub fn shell_single_quote(input: &str) -> String {
     }
     quoted.push('\'');
     quoted
-}
-
-/// Normalizes a Session working directory string, decoding OSC 7 `file://<host>/<path>` URIs.
-pub fn decode_working_directory_path(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let Some(without_scheme) = trimmed.strip_prefix("file://") else {
-        return Some(trimmed.to_string());
-    };
-    let slash_index = without_scheme.find('/')?;
-    let encoded_path = &without_scheme[slash_index..];
-    percent_decode_path(encoded_path)
-}
-
-fn percent_decode_path(encoded: &str) -> Option<String> {
-    let bytes = encoded.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let hex = bytes.get(index + 1..index + 3)?;
-            if !hex.iter().all(u8::is_ascii_hexdigit) {
-                return None;
-            }
-            let hex_str = std::str::from_utf8(hex).ok()?;
-            let value = u8::from_str_radix(hex_str, 16).ok()?;
-            decoded.push(value);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(decoded).ok()
 }
 
 /// Builds the remote POSIX shell script that validates the repo, creates the worktree, runs
@@ -376,6 +349,106 @@ pub fn discover_git_repo_from_dir(dir: &str) -> Option<(RepoSlug, String)> {
     let remote_url = String::from_utf8_lossy(&remote_out.stdout);
     let slug = parse_github_remote_url(&remote_url)?;
     Some((slug, main_root))
+}
+
+/// Builds the remote POSIX shell command that queries `git -C <dir> remote get-url origin`.
+pub fn build_remote_git_probe_command(dir: &str) -> String {
+    let quoted_dir = shell_single_quote(dir);
+    format!(
+        "export PATH=\"{REMOTE_PROBE_PATH_PREFIX}:$PATH\"; git -C {quoted_dir} remote get-url origin"
+    )
+}
+
+/// Builds non-interactive OpenSSH arguments for probing a remote git repository, reusing the Host's
+/// warm `ControlPersist` socket when `remote_host_config` is available.
+pub fn build_remote_git_probe_ssh_args(
+    ssh_alias: &str,
+    remote_host_config: Option<&RemoteHostConfig>,
+    dir: &str,
+) -> Vec<String> {
+    let remote_cmd = build_remote_git_probe_command(dir);
+    let mut args = vec![
+        "-T".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        format!("ConnectTimeout={DEFAULT_SSH_CONNECT_TIMEOUT_SECS}"),
+    ];
+
+    if let Some(config) = remote_host_config {
+        let control_path = default_control_socket_path(config)
+            .to_string_lossy()
+            .into_owned();
+        let persist_value = if config.control_persist_secs == 0 {
+            "no".to_string()
+        } else {
+            config.control_persist_secs.to_string()
+        };
+        let compression_value = if config.compression { "yes" } else { "no" };
+        args.extend([
+            "-o".to_string(),
+            "ControlMaster=auto".to_string(),
+            "-o".to_string(),
+            format!("ControlPath={control_path}"),
+            "-o".to_string(),
+            format!("ControlPersist={persist_value}"),
+            "-o".to_string(),
+            format!("Compression={compression_value}"),
+        ]);
+    }
+
+    args.push("--".to_string());
+    args.push(ssh_alias.to_string());
+    args.push(remote_cmd);
+    args
+}
+
+/// Classifies the exit status and output of a remote `ssh ... git remote get-url origin` probe.
+///
+/// Returns `Ok(Some(slug))` for a GitHub remote, `Ok(None)` for a non-git directory or non-GitHub
+/// remote (safe to negative-cache), and `Err` for SSH transport/signal failures so transient
+/// connection drops never poison the directory cache.
+pub fn classify_remote_git_probe_output(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Result<Option<RepoSlug>, CoreError> {
+    match exit_code {
+        Some(0) => Ok(parse_github_remote_url(stdout)),
+        Some(SSH_TRANSPORT_FAILURE_EXIT_CODE) | None => {
+            let trimmed = stderr.trim();
+            let detail = if trimmed.is_empty() {
+                match exit_code {
+                    Some(code) => format!("ssh exited with code {code}"),
+                    None => "ssh terminated by signal".to_string(),
+                }
+            } else {
+                trimmed.to_string()
+            };
+            Err(CoreError::backend("remote git probe", detail))
+        }
+        Some(_) => Ok(None),
+    }
+}
+
+/// Discovers the GitHub `RepoSlug` for a directory on a remote SSH Host over its warm OpenSSH socket.
+pub fn discover_remote_git_repo_from_dir(
+    ssh_alias: &str,
+    remote_host_config: Option<&RemoteHostConfig>,
+    dir: &str,
+) -> Result<Option<RepoSlug>, CoreError> {
+    let Some(decoded_dir) = decode_working_directory_path(dir) else {
+        return Ok(None);
+    };
+    let args = build_remote_git_probe_ssh_args(ssh_alias, remote_host_config, &decoded_dir);
+    let output = Command::new("ssh")
+        .args(&args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| CoreError::backend("remote git probe", err.to_string()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    classify_remote_git_probe_output(output.status.code(), &stdout, &stderr)
 }
 
 fn resolve_main_repo_root(dir: &str) -> Option<String> {

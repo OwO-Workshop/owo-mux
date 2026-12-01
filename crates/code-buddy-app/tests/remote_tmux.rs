@@ -637,3 +637,124 @@ fn real_tmux_integration_adopts_different_named_session_streams_live_output_and_
     );
     Ok(())
 }
+
+#[test]
+fn remote_tmux_propagates_pane_current_path_updates_through_multi_host_into_runtime()
+-> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+
+    let host_config = make_test_host_config()?;
+    let remote_backend = RemoteTmuxSessionBackend::with_transport(
+        host_config.clone(),
+        transport,
+        Duration::from_millis(25),
+        Duration::from_secs(30),
+    )?;
+
+    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let mut multi =
+        MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
+    multi.add_remote_host(host_config.id.clone(), remote_backend);
+
+    conn.send_wire("%begin 10 1 0\n%end 10 1 0\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?; // pause-after
+    conn.send_wire("%begin 10 2 1\n%end 10 2 1\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?; // list-panes
+    conn.send_wire(concat!(
+        "%begin 10 3 1\n",
+        "$0\twork\t@0\tzsh\t%0\t/Volumes/Tabletop\t0\t\t\t101\tzsh\n",
+        "%end 10 3 1\n",
+    ));
+
+    let size = TerminalSize::new(80, 24, 8, 16)?;
+    let mut runtime = CockpitRuntime::new(local_host, multi, size, GhosttyTerminalBackend::new);
+    runtime.register_host(host_config.to_host())?;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut remote_session_id = None;
+    while Instant::now() < deadline {
+        if let Some(pane) = runtime
+            .session_backend_mut()
+            .drain_discovered_panes()
+            .into_iter()
+            .next()
+        {
+            let session_id = runtime.adopt_session(
+                &pane.host_id,
+                pane.display_title(),
+                pane.pane.working_directory.clone(),
+            )?;
+            let viewport = runtime.viewport_size();
+            runtime
+                .session_backend_mut()
+                .adopt_remote_pane(session_id, &pane, viewport)?;
+            remote_session_id = Some(session_id);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let remote_session_id =
+        remote_session_id.ok_or_else(|| CoreError::backend("test", "pane not discovered"))?;
+    let _ = conn.recv_command(Duration::from_secs(2))?; // refresh-client -C
+    conn.send_wire("%begin 11 4 1\n%end 11 4 1\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?; // capture-pane
+    conn.send_wire("%begin 11 5 1\nhello remote\n%end 11 5 1\n");
+
+    runtime.pump_events_at(100)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(remote_session_id)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/Volumes/Tabletop")
+    );
+
+    // Trigger list-panes refresh carrying updated #{pane_current_path} after a remote `cd`.
+    conn.send_wire("%window-renamed @0 code-buddy\n");
+    let list_cmd = conn.recv_command(Duration::from_secs(2))?;
+    assert!(list_cmd.starts_with("list-panes -s -F "));
+    conn.send_wire(concat!(
+        "%begin 12 6 1\n",
+        "$0\twork\t@0\tcode-buddy\t%0\t/Volumes/Tabletop/Office/code-buddy\t0\t\t\t101\tzsh\n",
+        "%end 12 6 1\n",
+    ));
+
+    let cwd_deadline = Instant::now() + Duration::from_secs(2);
+    let mut now_ms = 1_100_u64;
+    let mut updated = false;
+    while Instant::now() < cwd_deadline {
+        now_ms = now_ms.saturating_add(1_000);
+        let _ = runtime.pump_events_at(now_ms)?;
+        if runtime
+            .controller()
+            .session(remote_session_id)
+            .and_then(|s| s.working_directory.as_deref())
+            == Some("/Volumes/Tabletop/Office/code-buddy")
+        {
+            updated = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        updated,
+        "expected remote pane_current_path update to propagate into CockpitRuntime"
+    );
+    assert_eq!(
+        runtime
+            .session_backend()
+            .session_working_directory(remote_session_id)
+            .as_deref(),
+        Some("/Volumes/Tabletop/Office/code-buddy")
+    );
+
+    runtime.close_session(remote_session_id)?;
+    assert_eq!(
+        runtime
+            .session_backend()
+            .session_working_directory(remote_session_id),
+        None
+    );
+    Ok(())
+}

@@ -1,8 +1,8 @@
 #![cfg(feature = "sim")]
 
 use code_buddy_core::{
-    CockpitRuntime, CoreError, Host, HostId, KeyModifiers, SessionStatus, SimSessionBackend,
-    SimTerminalBackend, TerminalKeyInput, TerminalSize,
+    CockpitRuntime, CoreError, Host, HostId, KeyModifiers, SessionBackend, SessionStatus,
+    SimSessionBackend, SimTerminalBackend, TerminalKeyInput, TerminalSize,
 };
 
 type SimRuntime = CockpitRuntime<SimSessionBackend, SimTerminalBackend>;
@@ -68,7 +68,7 @@ fn runtime_spawns_routes_output_updates_title_and_pwd_forwards_input_and_handles
             .controller()
             .session(session_id)
             .and_then(|s| s.working_directory.as_deref()),
-        Some("file://mbp/Users/dev")
+        Some("/Users/dev")
     );
     assert_eq!(runtime.active_visible_text()?.as_deref(), Some("ready"));
 
@@ -193,5 +193,102 @@ fn runtime_nonzero_exit_marks_error_and_resize_updates_all_live_sessions() -> Re
         runtime.close_session(s2),
         Err(CoreError::UnknownSession(s2))
     );
+    Ok(())
+}
+
+#[test]
+fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_and_supports_immediate_refresh()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let remote_host_id = HostId::new("mini");
+    runtime.register_host(Host::remote_ssh(remote_host_id.clone(), "Mac Mini", "mini"))?;
+
+    let local_id = runtime.spawn_local_session("zsh".into(), None)?;
+    let adopted_id = runtime.adopt_session(&remote_host_id, "mini:0".into(), None)?;
+    let viewport_size = runtime.viewport_size();
+    // Re-register adopted session in the sim backend so sim can report its polled cwd.
+    runtime
+        .session_backend_mut()
+        .spawn_session(code_buddy_core::SessionSpawnConfig {
+            session_id: adopted_id,
+            host_id: remote_host_id,
+            program: None,
+            args: Vec::new(),
+            working_directory: None,
+            initial_size: viewport_size,
+        })?;
+
+    runtime.session_backend_mut().set_working_directory(
+        local_id,
+        Some("/Volumes/Tabletop/Office/code-buddy/".into()),
+    )?;
+    runtime
+        .session_backend_mut()
+        .set_working_directory(adopted_id, Some("/Volumes/Tabletop/Office/blog".into()))?;
+
+    // First pump polls immediately (both local and adopted sessions without detectors).
+    assert!(runtime.pump_events_at(100)?);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(local_id)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/Volumes/Tabletop/Office/code-buddy")
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_id)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/Volumes/Tabletop/Office/blog")
+    );
+
+    // Update cwd on both sessions; before the 1000ms boundary (100 + 999 = 1099), poll is throttled.
+    runtime
+        .session_backend_mut()
+        .set_working_directory(local_id, Some("/Volumes/Tabletop/Office/other-repo".into()))?;
+    runtime
+        .session_backend_mut()
+        .set_working_directory(adopted_id, Some("/Volumes/Tabletop/Office/health".into()))?;
+    assert!(!runtime.pump_events_at(1_099)?);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(local_id)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/Volumes/Tabletop/Office/code-buddy")
+    );
+
+    // At the 1000ms boundary (100 + 1000 = 1100), both local and adopted sessions refresh.
+    assert!(runtime.pump_events_at(1_100)?);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(local_id)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/Volumes/Tabletop/Office/other-repo")
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_id)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/Volumes/Tabletop/Office/health")
+    );
+
+    // Explicit immediate refresh updates active session without waiting for the 1000ms timer.
+    runtime.focus_session(adopted_id)?;
+    runtime
+        .session_backend_mut()
+        .set_working_directory(adopted_id, Some("/Volumes/Tabletop/Office/snake".into()))?;
+    assert!(runtime.refresh_active_session_working_directory()?);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_id)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/Volumes/Tabletop/Office/snake")
+    );
+    assert!(!runtime.refresh_active_session_working_directory()?);
     Ok(())
 }
