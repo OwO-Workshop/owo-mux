@@ -22,7 +22,7 @@ Native macOS Apple Silicon GPUI desktop shell (full-height Terminal, Left Sideba
 - `Cmd+N` — spawn a new local PTY Session
 - `Cmd+W` — close the active Session
 - `Cmd+1..9` — focus Session 1..9
-- `Cmd+Option+Up` / `Cmd+Option+Down` — focus previous / next Session
+- `Cmd+Up` / `Cmd+Down` (or `Cmd+Option+Up` / `Cmd+Option+Down`) — focus previous / next Session
 - `Cmd+Shift+U` — focus next `NeedsAttention` Session
 - `Cmd+B` / `Cmd+Shift+T` — toggle collapsible Right Tickets Panel
 - `Cmd+Shift+0` — reset Panel layout back to defaults

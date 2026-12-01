@@ -550,6 +550,6 @@ pub(crate) fn render_sidebar_panel(
                 .border_color(rgb(colors.border_subtle))
                 .text_xs()
                 .text_color(rgb(colors.text_muted))
-                .child("⌘1..9 • ⌘⌥↑↓ • ⌘⇧U • ⌘N • ⌘B"),
+                .child("⌘1..9 • ⌘↑↓ • ⌘⇧U • ⌘N • ⌘B"),
         )
 }
