@@ -406,3 +406,57 @@ fn runtime_exposes_configured_local_host_id_and_forwards_spawn_title() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn runtime_sends_keys_and_reads_visible_text_for_specific_sessions() -> Result<(), CoreError> {
+    let initial_size = TerminalSize::new(40, 10, 8, 16)?;
+    let mut runtime = CockpitRuntime::new(
+        Host::local(HostId::new("mbp"), "MacBook Pro"),
+        SimSessionBackend::new(),
+        initial_size,
+        build_sim_terminal,
+    );
+
+    let first = runtime.spawn_local_session("first".into(), None)?;
+    let second = runtime.spawn_local_session("second".into(), None)?;
+    assert_eq!(runtime.controller().active_session_id(), Some(second));
+
+    runtime
+        .session_backend_mut()
+        .push_output(first, b"\x1b[?1hfirst-screen\r\nline-2".to_vec())?;
+    runtime
+        .session_backend_mut()
+        .push_output(second, b"second-screen".to_vec())?;
+    assert!(runtime.pump_events_at(100)?);
+
+    assert_eq!(runtime.session_visible_text(first)?, "first-screen\nline-2");
+    assert_eq!(runtime.session_visible_text(second)?, "second-screen");
+    assert_eq!(runtime.session_terminal_size(first)?, initial_size);
+    assert_eq!(
+        runtime.session_visible_text(SessionId::new(999)),
+        Err(CoreError::UnknownSession(SessionId::new(999)))
+    );
+
+    let up_key = TerminalKeyInput {
+        key: "up".into(),
+        key_char: None,
+        modifiers: KeyModifiers::default(),
+    };
+    let sent_first = runtime.send_key_to_session(first, &up_key)?;
+    let sent_second = runtime.send_key_to_session(second, &up_key)?;
+    assert_eq!(sent_first, 3);
+    assert_eq!(sent_second, 3);
+    assert_eq!(
+        runtime.session_backend().written_input(first),
+        Some(&b"\x1bOA"[..])
+    );
+    assert_eq!(
+        runtime.session_backend().written_input(second),
+        Some(&b"\x1b[A"[..])
+    );
+    assert_eq!(
+        runtime.send_key_to_session(SessionId::new(999), &up_key),
+        Err(CoreError::UnknownSession(SessionId::new(999)))
+    );
+    Ok(())
+}

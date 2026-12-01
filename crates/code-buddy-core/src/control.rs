@@ -20,6 +20,7 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::host_config::{CodeBuddyConfig, parse_toml_string, strip_toml_comment};
+use crate::input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
 use crate::json::{JsonValue, decode_base64, parse_json};
 use crate::runtime::CockpitRuntime;
 use crate::session_backend::SessionBackend;
@@ -49,6 +50,8 @@ pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 pub const MAX_CONTROL_MESSAGE_BYTES: usize = 1_048_576;
 /// Maximum byte length accepted in a single `send_keys` payload (64 KiB).
 pub const MAX_SEND_KEYS_BYTES: usize = 65_536;
+/// Maximum number of named special/control key events accepted in a single `send_keys` request (`PROG-051`).
+pub const MAX_SEND_KEY_EVENTS: usize = 256;
 /// Maximum byte length of a registered custom Rust -> WASM Panel identifier.
 pub const MAX_WASM_PANEL_ID_LEN: usize = 64;
 /// Maximum GPUI main-thread heartbeat age in milliseconds before `health` reports `ui_stalled` (`PROG-013`, `PROG-051`).
@@ -231,11 +234,11 @@ impl From<BuddyError> for ControlError {
 /// Capability tier governing each Code Buddy MCP tool per `ADR-0004`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CapabilityTier {
-    /// Read-only inspection and non-mutating focus/window navigation (`focus_session`, `activate`, enabled by default).
+    /// Read-only inspection and non-mutating focus/window navigation (`focus_session`, `cycle_session`, `focus_next_attention`, `activate`, enabled by default).
     Read,
     /// Visual customization: Panels, Artifacts, Rust -> WASM Panels, themes, and Buddies (enabled by default).
     Customize,
-    /// High-privilege cross-session orchestration: `create_session`, `dispatch_ticket`, `send_keys` (fail-closed by default).
+    /// High-privilege cross-session orchestration: `create_session`, `close_session`, `dispatch_ticket`, `send_keys`, `read_terminal`, `quit` (fail-closed by default in MCP).
     Orchestrate,
 }
 
@@ -252,11 +255,19 @@ impl CapabilityTier {
 
 /// Returns the capability tier for a known MCP tool name before parameter parsing (`PROG-064`).
 ///
-/// `activate` belongs to `CapabilityTier::Read` alongside `focus_session` because raising the
-/// Code Buddy window and focusing its active terminal pane does not mutate sessions or send input.
+/// `activate`, `focus_session`, `cycle_session`, and `focus_next_attention` belong to
+/// `CapabilityTier::Read` because navigating focus does not mutate sessions or send input.
+/// `close_session`, `read_terminal`, and `quit` belong to `CapabilityTier::Orchestrate` so
+/// `code-buddy mcp` stays fail-closed against cross-session exfiltration or destructive actions (`ADR-0004`).
 pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
     match tool_name {
-        "list_panels" | "list_sessions" | "get_session_status" | "focus_session" | "activate"
+        "list_panels"
+        | "list_sessions"
+        | "get_session_status"
+        | "focus_session"
+        | "cycle_session"
+        | "focus_next_attention"
+        | "activate"
         | "list_tickets" => Some(CapabilityTier::Read),
         "open_artifact"
         | "register_wasm_panel"
@@ -266,7 +277,8 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "set_buddy_species"
         | "set_buddy_sprite"
         | "set_buddy_note" => Some(CapabilityTier::Customize),
-        "create_session" | "dispatch_ticket" | "send_keys" => Some(CapabilityTier::Orchestrate),
+        "create_session" | "close_session" | "dispatch_ticket" | "send_keys" | "read_terminal"
+        | "quit" => Some(CapabilityTier::Orchestrate),
         _ => None,
     }
 }
@@ -312,7 +324,7 @@ impl McpPolicy {
 /// Parsed `[mcp]` configuration loaded from `~/.config/code-buddy/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct McpConfig {
-    /// Explicitly opts into `orchestrate` tools (`create_session`, `dispatch_ticket`, `send_keys`). Defaults to `false`.
+    /// Explicitly opts into `orchestrate` MCP tools (`create_session`, `close_session`, `dispatch_ticket`, `send_keys`, `read_terminal`, `quit`). Defaults to `false`.
     pub allow_orchestrate: bool,
     /// Optional override for the control Unix domain socket path.
     pub socket_path: Option<PathBuf>,
@@ -637,7 +649,203 @@ pub enum BuddySpriteCommand {
     Clear,
 }
 
-/// Strongly-typed control command covering all 17 Code Buddy MCP tools.
+/// Target selector for `focus_session`, addressing a Session by stable ID or 1-based Sidebar index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusTarget {
+    /// Focus a specific Session by its numeric `SessionId`.
+    SessionId(SessionId),
+    /// Focus a Session by its 1-based position in deterministic Sidebar order.
+    Index(usize),
+}
+
+/// Deterministic Sidebar traversal direction for `cycle_session` (never MRU).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CycleDirection {
+    /// Advance to the next Session in Sidebar order, wrapping to the first.
+    Next,
+    /// Move to the previous Session in Sidebar order, wrapping to the last.
+    Prev,
+}
+
+impl CycleDirection {
+    /// Parses a case-insensitive `"next"` or `"prev"` cycle direction string.
+    pub fn parse(raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "next" => Ok(Self::Next),
+            "prev" => Ok(Self::Prev),
+            _ => Err(ControlError::InvalidParams {
+                tool: "cycle_session".into(),
+                message: format!("unknown cycle direction `{raw}` (expected `next` or `prev`)"),
+            }),
+        }
+    }
+
+    /// Returns the lowercase wire identifier (`"next"` or `"prev"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Next => "next",
+            Self::Prev => "prev",
+        }
+    }
+}
+
+/// Parses a human-readable special or control key name (such as `ctrl-c`, `escape`, `page-up`,
+/// `shift-tab`, or `up`) into a validated `TerminalKeyInput` backed by `encode_key_input` (`PROG-064`).
+pub fn parse_terminal_key_name(raw: &str) -> Result<TerminalKeyInput, ControlError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ControlError::InvalidParams {
+            tool: "send_keys".into(),
+            message: "key name cannot be empty".into(),
+        });
+    }
+
+    let normalized = trimmed.to_ascii_lowercase();
+    let mut modifiers = KeyModifiers::default();
+    let mut rest = normalized.as_str();
+
+    loop {
+        if let Some(after) = rest.strip_prefix("ctrl-") {
+            if modifiers.control {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("duplicate `ctrl-` modifier in key `{raw}`"),
+                });
+            }
+            modifiers.control = true;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("alt-") {
+            if modifiers.alt {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("duplicate `alt-` modifier in key `{raw}`"),
+                });
+            }
+            modifiers.alt = true;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("shift-") {
+            if modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("duplicate `shift-` modifier in key `{raw}`"),
+                });
+            }
+            modifiers.shift = true;
+            rest = after;
+        } else {
+            break;
+        }
+    }
+
+    let key = match rest {
+        "enter" | "return" => {
+            if modifiers.control || (modifiers.alt && modifiers.shift) {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            "enter"
+        }
+        "escape" | "esc" => {
+            if modifiers.control || modifiers.alt || modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            "escape"
+        }
+        "tab" => {
+            if modifiers.control || modifiers.alt {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            "tab"
+        }
+        "backtab" => {
+            if modifiers.control || modifiers.alt || modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            modifiers.shift = true;
+            "tab"
+        }
+        "backspace" | "bs" => {
+            if modifiers.control || modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            "backspace"
+        }
+        "space" => {
+            if modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            "space"
+        }
+        "up" => "up",
+        "down" => "down",
+        "left" => "left",
+        "right" => "right",
+        "home" => "home",
+        "end" => "end",
+        "insert" => "insert",
+        "delete" | "del" => "delete",
+        "page-up" | "pageup" => "pageup",
+        "page-down" | "pagedown" => "pagedown",
+        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => {
+            rest
+        }
+        other
+            if (modifiers.control || modifiers.alt)
+                && other.len() == 1
+                && other.as_bytes()[0].is_ascii_graphic() =>
+        {
+            if modifiers.control && modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            other
+        }
+        _ => {
+            return Err(ControlError::InvalidParams {
+                tool: "send_keys".into(),
+                message: format!(
+                    "unsupported key name `{raw}` (expected ctrl-<key>, escape, tab, enter, backspace, space, up, down, left, right, home, end, page-up, page-down, insert, delete, or f1..f12)"
+                ),
+            });
+        }
+    };
+
+    let input = TerminalKeyInput {
+        key: key.to_string(),
+        key_char: None,
+        modifiers,
+    };
+
+    if encode_key_input(&input, false).is_none() || encode_key_input(&input, true).is_none() {
+        return Err(ControlError::InvalidParams {
+            tool: "send_keys".into(),
+            message: format!("unsupported key combination `{raw}`"),
+        });
+    }
+
+    Ok(input)
+}
+
+/// Strongly-typed control command covering all 22 Code Buddy control/MCP tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlCommand {
     ListPanels,
@@ -681,7 +889,16 @@ pub enum ControlCommand {
         session_id: SessionId,
     },
     FocusSession {
-        session_id: SessionId,
+        target: FocusTarget,
+        /// Whether to bring the macOS Code Buddy window to the foreground (defaults to `true`).
+        activate: bool,
+    },
+    CycleSession {
+        direction: CycleDirection,
+        /// Whether to bring the macOS Code Buddy window to the foreground (defaults to `true`).
+        activate: bool,
+    },
+    FocusNextAttention {
         /// Whether to bring the macOS Code Buddy window to the foreground (defaults to `true`).
         activate: bool,
     },
@@ -700,17 +917,30 @@ pub enum ControlCommand {
         /// Whether to bring the macOS Code Buddy window to the foreground (defaults to `true`).
         activate: bool,
     },
+    CloseSession {
+        /// Target Session ID to close, or `None` to close the currently active Session.
+        session_id: Option<SessionId>,
+    },
     DispatchTicket {
         ticket_id: TicketId,
         host_id: Option<HostId>,
         agent: Option<String>,
     },
     SendKeys {
-        session_id: SessionId,
+        /// Target Session ID, or `None` to send to the currently active Session.
+        session_id: Option<SessionId>,
         text: String,
+        /// Validated special/control key names sent after `text` and before `enter`.
+        keys: Vec<String>,
         enter: bool,
         bracketed_paste: bool,
     },
+    ReadTerminal {
+        /// Target Session ID, or `None` to read the currently active Session's visible viewport.
+        session_id: Option<SessionId>,
+    },
+    /// Cleanly quits the running Code Buddy desktop application and unlinks `control.sock`.
+    Quit,
 }
 
 impl ControlCommand {
@@ -721,6 +951,8 @@ impl ControlCommand {
             | Self::ListSessions { .. }
             | Self::GetSessionStatus { .. }
             | Self::FocusSession { .. }
+            | Self::CycleSession { .. }
+            | Self::FocusNextAttention { .. }
             | Self::Activate
             | Self::ListTickets { .. } => CapabilityTier::Read,
             Self::OpenArtifact { .. }
@@ -730,9 +962,12 @@ impl ControlCommand {
             | Self::SetTheme { .. }
             | Self::SetBuddySprite { .. }
             | Self::SetBuddyNote { .. } => CapabilityTier::Customize,
-            Self::CreateSession { .. } | Self::DispatchTicket { .. } | Self::SendKeys { .. } => {
-                CapabilityTier::Orchestrate
-            }
+            Self::CreateSession { .. }
+            | Self::CloseSession { .. }
+            | Self::DispatchTicket { .. }
+            | Self::SendKeys { .. }
+            | Self::ReadTerminal { .. }
+            | Self::Quit => CapabilityTier::Orchestrate,
         }
     }
 
@@ -750,11 +985,16 @@ impl ControlCommand {
             Self::ListSessions { .. } => "list_sessions",
             Self::GetSessionStatus { .. } => "get_session_status",
             Self::FocusSession { .. } => "focus_session",
+            Self::CycleSession { .. } => "cycle_session",
+            Self::FocusNextAttention { .. } => "focus_next_attention",
             Self::Activate => "activate",
             Self::ListTickets { .. } => "list_tickets",
             Self::CreateSession { .. } => "create_session",
+            Self::CloseSession { .. } => "close_session",
             Self::DispatchTicket { .. } => "dispatch_ticket",
             Self::SendKeys { .. } => "send_keys",
+            Self::ReadTerminal { .. } => "read_terminal",
+            Self::Quit => "quit",
         }
     }
 
@@ -972,13 +1212,39 @@ impl ControlCommand {
                 Ok(Self::GetSessionStatus { session_id })
             }
             "focus_session" => {
-                reject_unknown_keys(name, args, &["session_id", "activate"])?;
-                let session_id = require_session_id(name, args)?;
+                reject_unknown_keys(name, args, &["session_id", "index", "activate"])?;
+                let has_session_id =
+                    matches!(args.get("session_id"), Some(v) if !matches!(v, JsonValue::Null));
+                let has_index =
+                    matches!(args.get("index"), Some(v) if !matches!(v, JsonValue::Null));
+                if has_session_id == has_index {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "specify exactly one of `session_id` or `index`".into(),
+                    });
+                }
+                let target = if has_session_id {
+                    FocusTarget::SessionId(require_session_id(name, args)?)
+                } else {
+                    FocusTarget::Index(require_one_based_index(name, args, "index")?)
+                };
                 let activate = optional_bool(name, args, "activate")?.unwrap_or(true);
-                Ok(Self::FocusSession {
-                    session_id,
+                Ok(Self::FocusSession { target, activate })
+            }
+            "cycle_session" => {
+                reject_unknown_keys(name, args, &["direction", "activate"])?;
+                let raw_direction = require_non_empty_string(name, args, "direction")?;
+                let direction = CycleDirection::parse(&raw_direction)?;
+                let activate = optional_bool(name, args, "activate")?.unwrap_or(true);
+                Ok(Self::CycleSession {
+                    direction,
                     activate,
                 })
+            }
+            "focus_next_attention" => {
+                reject_unknown_keys(name, args, &["activate"])?;
+                let activate = optional_bool(name, args, "activate")?.unwrap_or(true);
+                Ok(Self::FocusNextAttention { activate })
             }
             "activate" => {
                 reject_unknown_keys(name, args, &[])?;
@@ -1027,6 +1293,11 @@ impl ControlCommand {
                     activate,
                 })
             }
+            "close_session" => {
+                reject_unknown_keys(name, args, &["session_id"])?;
+                let session_id = optional_session_id(name, args)?;
+                Ok(Self::CloseSession { session_id })
+            }
             "dispatch_ticket" => {
                 reject_unknown_keys(name, args, &["ticket_id", "host_id", "agent"])?;
                 let ticket_id = TicketId::new(require_non_empty_string(name, args, "ticket_id")?);
@@ -1042,22 +1313,26 @@ impl ControlCommand {
                 reject_unknown_keys(
                     name,
                     args,
-                    &["session_id", "text", "enter", "bracketed_paste"],
+                    &[
+                        "session_id",
+                        "text",
+                        "key",
+                        "keys",
+                        "enter",
+                        "bracketed_paste",
+                    ],
                 )?;
-                let session_id = require_session_id(name, args)?;
-                let Some(text) = args.get("text").and_then(JsonValue::as_str) else {
-                    return Err(ControlError::InvalidParams {
-                        tool: name.into(),
-                        message: "missing required string field `text`".into(),
-                    });
+                let session_id = optional_session_id(name, args)?;
+                let text = match args.get("text") {
+                    None | Some(JsonValue::Null) => String::new(),
+                    Some(JsonValue::String(value)) => value.clone(),
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "field `text` must be a string".into(),
+                        });
+                    }
                 };
-                let enter = optional_bool(name, args, "enter")?.unwrap_or(false);
-                if text.is_empty() && !enter {
-                    return Err(ControlError::InvalidParams {
-                        tool: name.into(),
-                        message: "`text` cannot be empty unless `enter` is true".into(),
-                    });
-                }
                 if text.len() > MAX_SEND_KEYS_BYTES {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
@@ -1067,14 +1342,62 @@ impl ControlCommand {
                         ),
                     });
                 }
+                let has_single_key =
+                    matches!(args.get("key"), Some(v) if !matches!(v, JsonValue::Null));
+                let has_keys_array =
+                    matches!(args.get("keys"), Some(v) if !matches!(v, JsonValue::Null));
+                if has_single_key && has_keys_array {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "specify either `key` or `keys`, not both".into(),
+                    });
+                }
+                let raw_keys = if has_single_key {
+                    vec![require_non_empty_string(name, args, "key")?]
+                } else {
+                    optional_string_array(name, args, "keys")?
+                };
+                if raw_keys.len() > MAX_SEND_KEY_EVENTS {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: format!(
+                            "`keys` exceeds maximum {MAX_SEND_KEY_EVENTS} events ({})",
+                            raw_keys.len()
+                        ),
+                    });
+                }
+                let mut keys = Vec::with_capacity(raw_keys.len());
+                for raw_key in raw_keys {
+                    let _validated = parse_terminal_key_name(&raw_key)?;
+                    keys.push(raw_key.trim().to_ascii_lowercase());
+                }
+                let enter = optional_bool(name, args, "enter")?.unwrap_or(false);
+                if text.is_empty() && keys.is_empty() && !enter {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message:
+                            "specify non-empty `text`, at least one `key`/`keys`, or `enter: true`"
+                                .into(),
+                    });
+                }
                 let bracketed_paste =
                     optional_bool(name, args, "bracketed_paste")?.unwrap_or(false);
                 Ok(Self::SendKeys {
                     session_id,
-                    text: text.to_string(),
+                    text,
+                    keys,
                     enter,
                     bracketed_paste,
                 })
+            }
+            "read_terminal" => {
+                reject_unknown_keys(name, args, &["session_id"])?;
+                let session_id = optional_session_id(name, args)?;
+                Ok(Self::ReadTerminal { session_id })
+            }
+            "quit" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::Quit)
             }
             _ => Err(ControlError::UnknownTool(name.to_string())),
         }
@@ -1184,12 +1507,34 @@ impl ControlCommand {
             Self::GetSessionStatus { session_id } => {
                 map.insert("session_id".into(), session_id_to_json(*session_id));
             }
-            Self::FocusSession {
-                session_id,
+            Self::FocusSession { target, activate } => {
+                match target {
+                    FocusTarget::SessionId(session_id) => {
+                        map.insert("session_id".into(), session_id_to_json(*session_id));
+                    }
+                    FocusTarget::Index(index) => {
+                        let wire_idx = i64::try_from(*index).unwrap_or(i64::MAX);
+                        map.insert("index".into(), JsonValue::Integer(wire_idx));
+                    }
+                }
+                // Omit default `activate: true` on the wire so newer CLI clients remain compatible with older listeners.
+                if !*activate {
+                    map.insert("activate".into(), JsonValue::Bool(false));
+                }
+            }
+            Self::CycleSession {
+                direction,
                 activate,
             } => {
-                map.insert("session_id".into(), session_id_to_json(*session_id));
-                // Omit default `activate: true` on the wire so newer CLI clients remain compatible with older listeners.
+                map.insert(
+                    "direction".into(),
+                    JsonValue::String(direction.as_str().into()),
+                );
+                if !*activate {
+                    map.insert("activate".into(), JsonValue::Bool(false));
+                }
+            }
+            Self::FocusNextAttention { activate } => {
                 if !*activate {
                     map.insert("activate".into(), JsonValue::Bool(false));
                 }
@@ -1234,6 +1579,11 @@ impl ControlCommand {
                     map.insert("activate".into(), JsonValue::Bool(false));
                 }
             }
+            Self::CloseSession { session_id } => {
+                if let Some(session_id) = session_id {
+                    map.insert("session_id".into(), session_id_to_json(*session_id));
+                }
+            }
             Self::DispatchTicket {
                 ticket_id,
                 host_id,
@@ -1253,14 +1603,31 @@ impl ControlCommand {
             Self::SendKeys {
                 session_id,
                 text,
+                keys,
                 enter,
                 bracketed_paste,
             } => {
-                map.insert("session_id".into(), session_id_to_json(*session_id));
-                map.insert("text".into(), JsonValue::String(text.clone()));
+                if let Some(session_id) = session_id {
+                    map.insert("session_id".into(), session_id_to_json(*session_id));
+                }
+                if !text.is_empty() || keys.is_empty() {
+                    map.insert("text".into(), JsonValue::String(text.clone()));
+                }
+                if !keys.is_empty() {
+                    map.insert(
+                        "keys".into(),
+                        JsonValue::Array(keys.iter().cloned().map(JsonValue::String).collect()),
+                    );
+                }
                 map.insert("enter".into(), JsonValue::Bool(*enter));
                 map.insert("bracketed_paste".into(), JsonValue::Bool(*bracketed_paste));
             }
+            Self::ReadTerminal { session_id } => {
+                if let Some(session_id) = session_id {
+                    map.insert("session_id".into(), session_id_to_json(*session_id));
+                }
+            }
+            Self::Quit => {}
         }
         JsonValue::Object(map)
     }
@@ -1427,14 +1794,28 @@ fn require_session_id(
             message: "missing required field `session_id`".into(),
         });
     };
-    let parsed = match value {
-        JsonValue::Integer(num) if *num > 0 => u64::try_from(*num).ok(),
-        JsonValue::String(raw) => {
-            let trimmed = raw.trim();
-            let numeric = trimmed.strip_prefix("session-").unwrap_or(trimmed);
-            numeric.parse::<u64>().ok().filter(|id| *id > 0)
-        }
-        _ => None,
+    parse_session_id_json_value(tool, value)
+}
+
+/// Extracts an optional `session_id` (`None`/`null` -> `Ok(None)`), failing on invalid non-null values.
+fn optional_session_id(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+) -> Result<Option<SessionId>, ControlError> {
+    match args.get("session_id") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(value) => parse_session_id_json_value(tool, value).map(Some),
+    }
+}
+
+/// Parses a string session identifier (`"<n>"` or `"session-<n>"`, ASCII digits only, `>= 1`) into a `SessionId` (`RULE-027`).
+pub fn parse_session_id_str(tool: &str, raw: &str) -> Result<SessionId, ControlError> {
+    let trimmed = raw.trim();
+    let numeric = trimmed.strip_prefix("session-").unwrap_or(trimmed);
+    let parsed = if !numeric.is_empty() && numeric.bytes().all(|byte| byte.is_ascii_digit()) {
+        numeric.parse::<u64>().ok().filter(|id| *id > 0)
+    } else {
+        None
     };
     let Some(raw_id) = parsed else {
         return Err(ControlError::InvalidParams {
@@ -1445,8 +1826,74 @@ fn require_session_id(
     Ok(SessionId::new(raw_id))
 }
 
-/// Parses a `list_sessions` status filter string (`running`, `needs_attention`, `stopped`, or `error`), normalizing hyphens.
-fn parse_session_status(raw: &str) -> Result<SessionStatus, ControlError> {
+/// Parses a JSON integer or `"session-<n>"` / `"<n>"` string into a validated `SessionId`.
+fn parse_session_id_json_value(tool: &str, value: &JsonValue) -> Result<SessionId, ControlError> {
+    match value {
+        JsonValue::Integer(num) if *num > 0 => {
+            u64::try_from(*num)
+                .map(SessionId::new)
+                .map_err(|_| ControlError::InvalidParams {
+                    tool: tool.into(),
+                    message: "`session_id` must be a positive integer or `session-<n>`".into(),
+                })
+        }
+        JsonValue::String(raw) => parse_session_id_str(tool, raw),
+        _ => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: "`session_id` must be a positive integer or `session-<n>`".into(),
+        }),
+    }
+}
+
+/// Parses a 1-based positive integer index string (`1..=i64::MAX`, ASCII digits only) (`RULE-027`).
+pub fn parse_one_based_index_str(tool: &str, raw: &str) -> Result<usize, ControlError> {
+    let trimmed = raw.trim();
+    let parsed_i64 = if !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        trimmed.parse::<i64>().ok().filter(|idx| *idx >= 1)
+    } else {
+        None
+    };
+    let Some(valid_i64) = parsed_i64 else {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!(
+                "expected 1-based positive integer <= {}, got `{raw}`",
+                i64::MAX
+            ),
+        });
+    };
+    usize::try_from(valid_i64).map_err(|_| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: "index exceeds platform range".into(),
+    })
+}
+
+/// Extracts a required 1-based positive integer index field `key` (`1..=i64::MAX`).
+fn require_one_based_index(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<usize, ControlError> {
+    let Some(raw) = args.get(key).and_then(JsonValue::as_i64) else {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("field `{key}` must be a positive integer >= 1"),
+        });
+    };
+    if raw < 1 {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("field `{key}` must be >= 1"),
+        });
+    }
+    usize::try_from(raw).map_err(|_| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: format!("field `{key}` exceeds index range"),
+    })
+}
+
+/// Parses a `list_sessions` status filter string (`running`, `needs_attention`, `stopped`, or `error`), normalizing hyphens (`RULE-027`).
+pub fn parse_session_status(raw: &str) -> Result<SessionStatus, ControlError> {
     match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
         "running" => Ok(SessionStatus::Running),
         "needs_attention" => Ok(SessionStatus::NeedsAttention),
@@ -1626,42 +2073,205 @@ pub fn execute_get_session_status(
     ))
 }
 
+/// Resolves an optional `SessionId` against `controller`, defaulting to the active Session.
+pub fn resolve_target_session_id(
+    controller: &CockpitController,
+    session_id: Option<SessionId>,
+    empty_error: &str,
+) -> Result<SessionId, ControlError> {
+    let candidate = match session_id {
+        Some(explicit) => explicit,
+        None => controller
+            .active_session_id()
+            .ok_or_else(|| ControlError::ExecutionFailed(empty_error.into()))?,
+    };
+    if controller.session(candidate).is_none() {
+        return Err(ControlError::Core(CoreError::UnknownSession(candidate)));
+    }
+    Ok(candidate)
+}
+
 /// Shared `send_keys` executor used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
+///
+/// Validates all key names, resolves the target Session, and queries terminal modes BEFORE writing
+/// any bytes (`PROG-064`), then sends the combined encoded payload in a single `send_raw_input` write.
 pub fn execute_send_keys<S: SessionBackend, T: TerminalBackend>(
     runtime: &mut CockpitRuntime<S, T>,
-    session_id: SessionId,
+    session_id: Option<SessionId>,
     text: String,
+    keys: &[String],
     enter: bool,
     bracketed_paste: bool,
 ) -> Result<JsonValue, ControlError> {
-    let sent_bytes = if bracketed_paste {
-        let mut count = if text.is_empty() {
-            0
+    let target_id = resolve_target_session_id(
+        runtime.controller(),
+        session_id,
+        "no active session to receive keys",
+    )?;
+    let parsed_keys: Vec<TerminalKeyInput> = keys
+        .iter()
+        .map(|name| parse_terminal_key_name(name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (terminal_bracketed_paste, app_cursor_keys) = runtime.session_terminal_modes(target_id)?;
+
+    let mut payload = Vec::new();
+    if !text.is_empty() {
+        if bracketed_paste {
+            payload.extend_from_slice(&encode_paste_bytes(&text, terminal_bracketed_paste));
         } else {
-            runtime.send_paste_to_session(session_id, &text)?
+            payload.extend_from_slice(text.as_bytes());
+        }
+    }
+    for key_input in &parsed_keys {
+        let Some(encoded) = encode_key_input(key_input, app_cursor_keys) else {
+            return Err(ControlError::InvalidParams {
+                tool: "send_keys".into(),
+                message: format!("unsupported key `{}`", key_input.key),
+            });
         };
-        if enter {
-            runtime.send_raw_input(session_id, b"\r")?;
-            // Clamp byte count telemetry at usize::MAX on pathological inputs (`PROG-072`).
-            count = count.saturating_add(1);
-        }
-        count
-    } else {
-        let mut payload = text.into_bytes();
-        if enter {
-            payload.push(b'\r');
-        }
-        let count = payload.len();
-        runtime.send_raw_input(session_id, &payload)?;
-        count
-    };
+        payload.extend_from_slice(&encoded);
+    }
+    if enter {
+        payload.push(b'\r');
+    }
+
+    let sent_bytes = payload.len();
+    if !payload.is_empty() {
+        runtime.send_raw_input(target_id, &payload)?;
+    }
+
     let mut out = BTreeMap::new();
-    out.insert("session_id".into(), session_id_to_json(session_id));
+    out.insert("session_id".into(), session_id_to_json(target_id));
     out.insert(
         "sent_bytes".into(),
         JsonValue::Integer(i64::try_from(sent_bytes).unwrap_or(i64::MAX)),
     );
     Ok(JsonValue::Object(out))
+}
+
+/// Shared `read_terminal` executor used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
+pub fn execute_read_terminal<S: SessionBackend, T: TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>,
+    session_id: Option<SessionId>,
+) -> Result<JsonValue, ControlError> {
+    let target_id = resolve_target_session_id(
+        runtime.controller(),
+        session_id,
+        "no active session to read",
+    )?;
+    let text = runtime.session_visible_text(target_id)?;
+    let size = runtime.session_terminal_size(target_id)?;
+    let session = runtime
+        .controller()
+        .session(target_id)
+        .ok_or(CoreError::UnknownSession(target_id))?;
+
+    let mut out = BTreeMap::new();
+    out.insert("session_id".into(), session_id_to_json(session.id));
+    out.insert("title".into(), JsonValue::String(session.title.clone()));
+    out.insert(
+        "host_id".into(),
+        JsonValue::String(session.host_id.to_string()),
+    );
+    out.insert(
+        "status".into(),
+        JsonValue::String(session.status.as_str().into()),
+    );
+    out.insert(
+        "working_directory".into(),
+        match &session.working_directory {
+            Some(dir) => JsonValue::String(dir.clone()),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert("cols".into(), JsonValue::Integer(i64::from(size.cols())));
+    out.insert("rows".into(), JsonValue::Integer(i64::from(size.rows())));
+    out.insert("text".into(), JsonValue::String(text));
+    Ok(JsonValue::Object(out))
+}
+
+/// Serializes an optional Session ID with its live Buddy view, returning `JsonValue::Null` if absent (`RULE-027`).
+fn serialize_optional_session_by_id(
+    controller: &CockpitController,
+    buddies: &BuddyStateController,
+    now_ms: u64,
+    session_id: Option<SessionId>,
+) -> JsonValue {
+    session_id
+        .and_then(|id| execute_get_session_status(controller, buddies, now_ms, id).ok())
+        .unwrap_or(JsonValue::Null)
+}
+
+/// Shared serializer for `cycle_session` responses (`RULE-027`).
+pub fn serialize_cycle_result(
+    controller: &CockpitController,
+    buddies: &BuddyStateController,
+    now_ms: u64,
+    direction: CycleDirection,
+    focused_id: SessionId,
+    activated: bool,
+) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("focused".into(), JsonValue::Bool(true));
+    out.insert(
+        "direction".into(),
+        JsonValue::String(direction.as_str().into()),
+    );
+    out.insert("active_session_id".into(), session_id_to_json(focused_id));
+    out.insert(
+        "session".into(),
+        serialize_optional_session_by_id(controller, buddies, now_ms, Some(focused_id)),
+    );
+    out.insert("activated".into(), JsonValue::Bool(activated));
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `focus_next_attention` responses (`RULE-027`).
+pub fn serialize_attention_result(
+    controller: &CockpitController,
+    buddies: &BuddyStateController,
+    now_ms: u64,
+    focused_id: Option<SessionId>,
+    activated: bool,
+) -> JsonValue {
+    let active_id = controller.active_session_id();
+    let mut out = BTreeMap::new();
+    out.insert("focused".into(), JsonValue::Bool(focused_id.is_some()));
+    out.insert(
+        "active_session_id".into(),
+        match active_id {
+            Some(id) => session_id_to_json(id),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "session".into(),
+        serialize_optional_session_by_id(controller, buddies, now_ms, focused_id),
+    );
+    out.insert(
+        "activated".into(),
+        JsonValue::Bool(focused_id.is_some() && activated),
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `close_session` responses (`RULE-027`).
+pub fn serialize_close_result(controller: &CockpitController, closed_id: SessionId) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("closed".into(), JsonValue::Bool(true));
+    out.insert("session_id".into(), session_id_to_json(closed_id));
+    out.insert(
+        "active_session_id".into(),
+        match controller.active_session_id() {
+            Some(id) => session_id_to_json(id),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "remaining_sessions".into(),
+        JsonValue::Integer(i64::try_from(controller.sessions().len()).unwrap_or(i64::MAX)),
+    );
+    JsonValue::Object(out)
 }
 
 /// Shared serializer for `list_panels` responses (`RULE-027`).
@@ -1940,26 +2550,64 @@ fn parse_and_authorize_tool_call(
     params: &JsonValue,
     policy: McpPolicy,
 ) -> Result<ControlCommand, ControlError> {
+    let (tool_name, arguments) = extract_call_params("tools/call", params)?;
+    // Enforce fail-closed capability gate BEFORE validating arguments (`PROG-064`).
+    policy.authorize_tool_name(tool_name)?;
+    ControlCommand::from_tool_call(tool_name, &arguments)
+}
+
+/// Returns `true` for the session/terminal commands exposed on the native `code-buddy ctl` (`ctl/call`) channel.
+fn is_ctl_tool_name(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "activate"
+            | "quit"
+            | "list_sessions"
+            | "focus_session"
+            | "cycle_session"
+            | "focus_next_attention"
+            | "create_session"
+            | "close_session"
+            | "send_keys"
+            | "read_terminal"
+    )
+}
+
+/// Validates a native `ctl/call` request arriving over the user-only `0o600` control socket.
+///
+/// Restricts `ctl/call` to the explicit `code-buddy ctl` command allowlist and enforces full
+/// `ControlCommand::from_tool_call` schema validation (`PROG-064`), while keeping MCP `tools/call`
+/// strictly fail-closed under `McpPolicy`.
+fn parse_ctl_call(params: &JsonValue) -> Result<ControlCommand, ControlError> {
+    let (tool_name, arguments) = extract_call_params("ctl/call", params)?;
+    if !is_ctl_tool_name(tool_name) {
+        return Err(ControlError::UnknownTool(tool_name.to_string()));
+    }
+    ControlCommand::from_tool_call(tool_name, &arguments)
+}
+
+/// Extracts `(name, arguments)` from a `tools/call` or `ctl/call` JSON-RPC params object (`RULE-027`).
+fn extract_call_params<'a>(
+    method_label: &str,
+    params: &'a JsonValue,
+) -> Result<(&'a str, JsonValue), ControlError> {
     let Some(params_obj) = params.as_object() else {
         return Err(ControlError::InvalidParams {
-            tool: "tools/call".into(),
-            message: "tools/call params must be a JSON object".into(),
+            tool: method_label.into(),
+            message: format!("{method_label} params must be a JSON object"),
         });
     };
     let Some(tool_name) = params_obj.get("name").and_then(JsonValue::as_str) else {
         return Err(ControlError::InvalidParams {
-            tool: "tools/call".into(),
-            message: "tools/call requires string field `name`".into(),
+            tool: method_label.into(),
+            message: format!("{method_label} requires string field `name`"),
         });
     };
-    // Enforce fail-closed capability gate BEFORE validating arguments (`PROG-064`).
-    policy.authorize_tool_name(tool_name)?;
-
     let arguments = params_obj
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| JsonValue::Object(BTreeMap::new()));
-    ControlCommand::from_tool_call(tool_name, &arguments)
+    Ok((tool_name, arguments))
 }
 
 /// Pure-Rust MCP JSON-RPC 2.0 protocol handler enforcing the two-tier capability boundary.
@@ -2371,8 +3019,9 @@ impl UiHeartbeat {
 /// Handles one JSON-RPC 2.0 request arriving directly on the `0o600` Unix control socket,
 /// delegating `"health"` to the non-blocking `health` callback without touching `dispatch`.
 ///
-/// Shares `parse_jsonrpc_envelope` and `parse_and_authorize_tool_call` with `McpServer` (`RULE-027`)
-/// so raw socket clients can never bypass the server's fail-closed `orchestrate` gate.
+/// `"tools/call"` shares `parse_and_authorize_tool_call` with `McpServer` (`RULE-027`) so MCP
+/// callers (`code-buddy mcp`) remain strictly fail-closed under `policy`. `"ctl/call"` validates
+/// and dispatches the local `code-buddy ctl` CLI allowlist over the user-only `0o600` socket.
 pub fn handle_control_socket_line_with_health<F, H>(
     line: &str,
     policy: McpPolicy,
@@ -2386,8 +3035,8 @@ where
     handle_control_socket_line_inner(line, policy, Some(&mut health), &mut dispatch)
 }
 
-/// Handles one JSON-RPC 2.0 `tools/call` request arriving directly on the `0o600` Unix control socket
-/// without a health provider (replies `-32601` to `"health"`).
+/// Handles one JSON-RPC 2.0 `tools/call` or `ctl/call` request arriving directly on the `0o600`
+/// Unix control socket without a health provider (replies `-32601` to `"health"`).
 pub fn handle_control_socket_line<F>(line: &str, policy: McpPolicy, mut dispatch: F) -> String
 where
     F: FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
@@ -2419,8 +3068,13 @@ fn handle_control_socket_line_inner(
                 "unsupported control socket method `health`",
             ),
         },
-        "tools/call" => {
-            let command = match parse_and_authorize_tool_call(&envelope.params, policy) {
+        "tools/call" | "ctl/call" => {
+            let parsed = if envelope.method == "tools/call" {
+                parse_and_authorize_tool_call(&envelope.params, policy)
+            } else {
+                parse_ctl_call(&envelope.params)
+            };
+            let command = match parsed {
                 Ok(cmd) => cmd,
                 Err(err) => {
                     return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
@@ -2506,8 +3160,18 @@ pub fn decode_control_health_response(
     }
 }
 
-/// Builds a compact JSON-RPC 2.0 `tools/call` request line for `UnixControlClient`.
+/// Builds a compact JSON-RPC 2.0 `tools/call` request line for `UnixControlClient` (MCP proxy path).
 pub fn encode_control_socket_request(id: i64, command: &ControlCommand) -> String {
+    encode_control_method_request("tools/call", id, command)
+}
+
+/// Builds a compact JSON-RPC 2.0 `ctl/call` request line for `code-buddy ctl` over `control.sock`.
+pub fn encode_control_ctl_request(id: i64, command: &ControlCommand) -> String {
+    encode_control_method_request("ctl/call", id, command)
+}
+
+/// Encodes a JSON-RPC 2.0 call request line targeting `method` with `command`'s wire parameters (`RULE-027`).
+fn encode_control_method_request(method: &str, id: i64, command: &ControlCommand) -> String {
     let mut params = BTreeMap::new();
     params.insert("name".into(), JsonValue::String(command.tool_name().into()));
     params.insert("arguments".into(), command.to_wire_params());
@@ -2515,7 +3179,7 @@ pub fn encode_control_socket_request(id: i64, command: &ControlCommand) -> Strin
     let mut req = BTreeMap::new();
     req.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
     req.insert("id".into(), JsonValue::Integer(id));
-    req.insert("method".into(), JsonValue::String("tools/call".into()));
+    req.insert("method".into(), JsonValue::String(method.into()));
     req.insert("params".into(), JsonValue::Object(params));
     JsonValue::Object(req).to_json_string()
 }
@@ -2539,6 +3203,9 @@ pub fn decode_control_socket_response(
                 tool: tool_name.into(),
                 message,
             },
+            JSONRPC_METHOD_NOT_FOUND => ControlError::MethodNotFound(message),
+            JSONRPC_PARSE_ERROR => ControlError::ParseError(message),
+            JSONRPC_INVALID_REQUEST => ControlError::InvalidRequest(message),
             _ => ControlError::ExecutionFailed(message),
         }),
     }
@@ -2839,13 +3506,18 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "focus_session",
-            "Switch active cockpit focus to the given Session, clear its unread attention badge, and optionally bring the macOS window to the foreground (default true).",
+            "Switch active cockpit focus to a Session by session_id or 1-based Sidebar index, clear its unread attention badge, and optionally bring the macOS window to the foreground (default true).",
             json_object_schema(
                 &[
                     (
                         "session_id",
                         SchemaType::Scalar("integer"),
-                        "Target Session numeric id",
+                        "Target Session numeric id (mutually exclusive with index)",
+                    ),
+                    (
+                        "index",
+                        SchemaType::Scalar("integer"),
+                        "Target 1-based Sidebar Session index (mutually exclusive with session_id)",
                     ),
                     (
                         "activate",
@@ -2853,7 +3525,38 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "Bring the Code Buddy window to the foreground and focus the terminal (default true)",
                     ),
                 ],
-                &["session_id"],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "cycle_session",
+            "Cycle active cockpit focus to the next or previous Session in deterministic Sidebar order (wrapping cleanly) and optionally bring the macOS window to the foreground (default true).",
+            json_object_schema(
+                &[
+                    (
+                        "direction",
+                        SchemaType::Scalar("string"),
+                        "Traversal direction: next or prev",
+                    ),
+                    (
+                        "activate",
+                        SchemaType::Scalar("boolean"),
+                        "Bring the Code Buddy window to the foreground and focus the terminal (default true)",
+                    ),
+                ],
+                &["direction"],
+            ),
+        ),
+        tool_descriptor(
+            "focus_next_attention",
+            "Jump to the next Session in NeedsAttention status (Cmd+Shift+U equivalent) and optionally bring the macOS window to the foreground (default true).",
+            json_object_schema(
+                &[(
+                    "activate",
+                    SchemaType::Scalar("boolean"),
+                    "Bring the Code Buddy window to the foreground when a NeedsAttention Session is found (default true)",
+                )],
+                &[],
             ),
         ),
         tool_descriptor(
@@ -2891,7 +3594,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "host_id",
                         SchemaType::Scalar("string"),
-                        "Target Host id (defaults to local mbp)",
+                        "Target Host id (defaults to local Host)",
                     ),
                     (
                         "title",
@@ -2923,6 +3626,18 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             ),
         ));
         tools.push(tool_descriptor(
+            "close_session",
+            "[orchestrate] Close a target Session by id, or close the currently active Session when session_id is omitted.",
+            json_object_schema(
+                &[(
+                    "session_id",
+                    SchemaType::Scalar("integer"),
+                    "Optional target Session numeric id (defaults to active Session)",
+                )],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
             "dispatch_ticket",
             "[orchestrate] Prepare a fresh git worktree and launch a linked agent Session for an open Ticket.",
             json_object_schema(
@@ -2936,23 +3651,33 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ));
         tools.push(tool_descriptor(
             "send_keys",
-            "[orchestrate] Send keystrokes or pasted text to a target Session's terminal PTY.",
+            "[orchestrate] Send text, bracketed paste, Enter, and/or special/control keys to a Session's terminal PTY (defaults to active Session).",
             json_object_schema(
                 &[
                     (
                         "session_id",
                         SchemaType::Scalar("integer"),
-                        "Target Session numeric id",
+                        "Optional target Session numeric id (defaults to active Session)",
                     ),
                     (
                         "text",
                         SchemaType::Scalar("string"),
-                        "Text payload to send (may be empty if enter is true)",
+                        "Optional text payload to send before keys/enter",
+                    ),
+                    (
+                        "key",
+                        SchemaType::Scalar("string"),
+                        "Optional single special/control key name (e.g. ctrl-c, escape, tab, up)",
+                    ),
+                    (
+                        "keys",
+                        SchemaType::StringArray,
+                        "Optional ordered list of special/control key names (mutually exclusive with key)",
                     ),
                     (
                         "enter",
                         SchemaType::Scalar("boolean"),
-                        "Append carriage return (Enter) after text",
+                        "Append carriage return (Enter) after text and keys",
                     ),
                     (
                         "bracketed_paste",
@@ -2960,8 +3685,25 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "Encode text using bracketed paste when supported",
                     ),
                 ],
-                &["session_id", "text"],
+                &[],
             ),
+        ));
+        tools.push(tool_descriptor(
+            "read_terminal",
+            "[orchestrate] Capture the visible terminal text snapshot and grid dimensions for a Session (defaults to active Session).",
+            json_object_schema(
+                &[(
+                    "session_id",
+                    SchemaType::Scalar("integer"),
+                    "Optional target Session numeric id (defaults to active Session)",
+                )],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "quit",
+            "[orchestrate] Cleanly quit the running Code Buddy desktop application and unlink control.sock.",
+            json_object_schema(&[], &[]),
         ));
     }
 
@@ -3067,6 +3809,7 @@ pub struct SimControlServer {
     artifact_revision: u64,
     ticket_records: Vec<TicketRecord>,
     window_activations: u64,
+    quit_requested: bool,
 }
 
 #[cfg(any(test, feature = "sim"))]
@@ -3098,12 +3841,23 @@ impl SimControlServer {
             artifact_revision: 0,
             ticket_records: Vec::new(),
             window_activations: 0,
+            quit_requested: false,
         })
     }
 
     /// Returns how many times a control command requested foreground window activation.
     pub const fn window_activation_count(&self) -> u64 {
         self.window_activations
+    }
+
+    /// Returns `true` if `ControlCommand::Quit` has been executed on this simulated server.
+    pub const fn quit_requested(&self) -> bool {
+        self.quit_requested
+    }
+
+    /// Increments the simulated foreground window activation telemetry counter, clamping at `u64::MAX` (`PROG-072`, `RULE-027`).
+    fn record_window_activation(&mut self) {
+        self.window_activations = self.window_activations.saturating_add(1);
     }
 
     /// Returns a read-only reference to the simulated `CockpitRuntime`.
@@ -3308,20 +4062,59 @@ impl ControlServer for SimControlServer {
             ControlCommand::GetSessionStatus { session_id } => {
                 execute_get_session_status(self.runtime.controller(), &self.buddies, 0, session_id)
             }
-            ControlCommand::FocusSession {
-                session_id,
-                activate,
-            } => {
-                self.runtime.focus_session(session_id)?;
+            ControlCommand::FocusSession { target, activate } => {
+                let focused_id = match target {
+                    FocusTarget::SessionId(session_id) => {
+                        self.runtime.focus_session(session_id)?;
+                        session_id
+                    }
+                    FocusTarget::Index(one_based_index) => {
+                        self.runtime.focus_session_by_number(one_based_index)?
+                    }
+                };
                 if activate {
                     // saturating_add - clamp sim activation telemetry counter at u64::MAX (`PROG-072`).
                     self.window_activations = self.window_activations.saturating_add(1);
                 }
                 let mut out = BTreeMap::new();
                 out.insert("focused".into(), JsonValue::Bool(true));
-                out.insert("active_session_id".into(), session_id_to_json(session_id));
+                out.insert("active_session_id".into(), session_id_to_json(focused_id));
                 out.insert("activated".into(), JsonValue::Bool(activate));
                 Ok(JsonValue::Object(out))
+            }
+            ControlCommand::CycleSession {
+                direction,
+                activate,
+            } => {
+                let focused_id = match direction {
+                    CycleDirection::Next => self.runtime.focus_next_session(),
+                    CycleDirection::Prev => self.runtime.focus_previous_session(),
+                }
+                .ok_or_else(|| ControlError::ExecutionFailed("no sessions open to cycle".into()))?;
+                if activate {
+                    self.record_window_activation();
+                }
+                Ok(serialize_cycle_result(
+                    self.runtime.controller(),
+                    &self.buddies,
+                    0,
+                    direction,
+                    focused_id,
+                    activate,
+                ))
+            }
+            ControlCommand::FocusNextAttention { activate } => {
+                let focused_id = self.runtime.focus_next_attention_session();
+                if focused_id.is_some() && activate {
+                    self.record_window_activation();
+                }
+                Ok(serialize_attention_result(
+                    self.runtime.controller(),
+                    &self.buddies,
+                    0,
+                    focused_id,
+                    activate,
+                ))
             }
             ControlCommand::Activate => {
                 // saturating_add - clamp sim activation telemetry counter at u64::MAX (`PROG-072`).
@@ -3376,6 +4169,21 @@ impl ControlServer for SimControlServer {
                 );
                 out.insert("activated".into(), JsonValue::Bool(activate));
                 Ok(JsonValue::Object(out))
+            }
+            ControlCommand::CloseSession { session_id } => {
+                let target_id = resolve_target_session_id(
+                    self.runtime.controller(),
+                    session_id,
+                    "no active session to close",
+                )?;
+                let close_result = self.runtime.close_session(target_id);
+                if self.runtime.controller().session(target_id).is_none() {
+                    self.buddies
+                        .prune_closed_sessions(self.runtime.controller().sessions());
+                    self.sync_tickets();
+                }
+                close_result?;
+                Ok(serialize_close_result(self.runtime.controller(), target_id))
             }
             ControlCommand::DispatchTicket {
                 ticket_id,
@@ -3460,9 +4268,26 @@ impl ControlServer for SimControlServer {
             ControlCommand::SendKeys {
                 session_id,
                 text,
+                keys,
                 enter,
                 bracketed_paste,
-            } => execute_send_keys(&mut self.runtime, session_id, text, enter, bracketed_paste),
+            } => execute_send_keys(
+                &mut self.runtime,
+                session_id,
+                text,
+                &keys,
+                enter,
+                bracketed_paste,
+            ),
+            ControlCommand::ReadTerminal { session_id } => {
+                execute_read_terminal(&mut self.runtime, session_id)
+            }
+            ControlCommand::Quit => {
+                self.quit_requested = true;
+                let mut out = BTreeMap::new();
+                out.insert("quitting".into(), JsonValue::Bool(true));
+                Ok(JsonValue::Object(out))
+            }
         }
     }
 }

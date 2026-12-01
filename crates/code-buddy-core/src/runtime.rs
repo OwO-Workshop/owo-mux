@@ -321,15 +321,27 @@ where
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(false);
         };
-        let app_cursor = match self.terminals.get(&active_id) {
+        Ok(self.send_key_to_session(active_id, input)? > 0)
+    }
+
+    /// Encodes a keyboard press for `session_id` (respecting DECCKM application cursor mode) and writes it to its PTY.
+    pub fn send_key_to_session(
+        &mut self,
+        session_id: SessionId,
+        input: &TerminalKeyInput,
+    ) -> Result<usize, CoreError> {
+        if self.controller.session(session_id).is_none() {
+            return Err(CoreError::UnknownSession(session_id));
+        }
+        let app_cursor = match self.terminals.get(&session_id) {
             Some(terminal) => terminal.application_cursor_keys_enabled()?,
             None => false,
         };
         let Some(bytes) = encode_key_input(input, app_cursor) else {
-            return Ok(false);
+            return Ok(0);
         };
-        self.write_user_input(active_id, &bytes)?;
-        Ok(true)
+        self.write_user_input(session_id, &bytes)?;
+        Ok(bytes.len())
     }
 
     /// Encodes clipboard text for the active Session (respecting bracketed paste) and writes it to its PTY.
@@ -511,9 +523,45 @@ where
 
     /// Extracts trimmed visible text from the active Session's terminal viewport.
     pub fn active_visible_text(&mut self) -> Result<Option<String>, CoreError> {
-        match self.active_terminal_mut() {
-            Some(terminal) => terminal.visible_text().map(Some),
-            None => Ok(None),
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(None);
+        };
+        self.session_visible_text(active_id).map(Some)
+    }
+
+    /// Extracts trimmed visible text from `session_id`'s terminal viewport.
+    pub fn session_visible_text(&mut self, session_id: SessionId) -> Result<String, CoreError> {
+        if self.controller.session(session_id).is_none() {
+            return Err(CoreError::UnknownSession(session_id));
+        }
+        match self.terminals.get_mut(&session_id) {
+            Some(terminal) => terminal.visible_text(),
+            None => Err(CoreError::UnknownSession(session_id)),
+        }
+    }
+
+    /// Returns the terminal grid dimensions of `session_id`, or `CoreError::UnknownSession` when absent.
+    pub fn session_terminal_size(&self, session_id: SessionId) -> Result<TerminalSize, CoreError> {
+        if self.controller.session(session_id).is_none() {
+            return Err(CoreError::UnknownSession(session_id));
+        }
+        match self.terminals.get(&session_id) {
+            Some(terminal) => Ok(terminal.size()),
+            None => Err(CoreError::UnknownSession(session_id)),
+        }
+    }
+
+    /// Returns `(bracketed_paste_enabled, application_cursor_keys_enabled)` for `session_id` before any write (`PROG-064`).
+    pub fn session_terminal_modes(&self, session_id: SessionId) -> Result<(bool, bool), CoreError> {
+        if self.controller.session(session_id).is_none() {
+            return Err(CoreError::UnknownSession(session_id));
+        }
+        match self.terminals.get(&session_id) {
+            Some(terminal) => Ok((
+                terminal.bracketed_paste_enabled()?,
+                terminal.application_cursor_keys_enabled()?,
+            )),
+            None => Ok((false, false)),
         }
     }
 
