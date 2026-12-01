@@ -39,8 +39,16 @@ args = ["mcp"]
 
 ### Capability Tiers (Fail-Closed by Default)
 
-- **`customize` + `read` (default):** `list_panels`, `open_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `list_tickets`.
+- **`customize` + `read` (default):** `list_panels`, `open_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `activate`, `list_tickets`.
 - **`orchestrate` (disabled fail-closed by default):** `create_session`, `dispatch_ticket`, `send_keys`.
+
+### Health Probe CLI
+
+```bash
+code-buddy health [--socket <path>]
+```
+
+Probes the running desktop app's non-blocking UI heartbeat over `control.sock` with a tight timeout and prints a single JSON object (`ok`, `ui_stalled`, `not_running`, `disabled`, or `error`) with exit code `0` for `ok` and nonzero otherwise.
 
 To opt into cross-session `orchestrate` tools, either set it in `~/.config/code-buddy/config.toml`:
 

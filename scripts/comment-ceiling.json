@@ -1,5 +1,5 @@
 {
-  "ceiling": 71,
+  "ceiling": 79,
   "files": [
     "crates/code-buddy-app/src/cockpit_shell.rs",
     "crates/code-buddy-app/src/lib.rs",

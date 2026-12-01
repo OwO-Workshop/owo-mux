@@ -1,19 +1,47 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, Permissions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Serializes macOS `UnixListener::bind` stale-socket fixture creation against concurrent `Command::spawn`
+/// calls so a spawned child cannot inherit a pre-`FIOCLEX` listening FD and keep a "stale" socket alive.
+static STALE_SOCKET_SPAWN_GUARD: RwLock<()> = RwLock::new(());
+
+fn create_stale_socket(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let _write_guard = STALE_SOCKET_SPAWN_GUARD
+        .write()
+        .map_err(|_| "stale socket guard poisoned")?;
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    drop(listener);
+    Ok(())
+}
+
+fn spawn_command_guarded(
+    cmd: &mut Command,
+) -> Result<std::process::Child, Box<dyn std::error::Error>> {
+    let _read_guard = STALE_SOCKET_SPAWN_GUARD
+        .read()
+        .map_err(|_| "stale socket guard poisoned")?;
+    Ok(cmd.spawn()?)
+}
 
 use code_buddy_app::control_socket::{
     CliCommand, CliError, UnixControlClient, UnixControlListener, parse_cli_args,
+    probe_control_socket_health, probe_control_socket_health_with_timeout,
 };
 use code_buddy_core::{
-    ControlCommand, ControlError, ControlServer, JSONRPC_CAPABILITY_DENIED, JSONRPC_PARSE_ERROR,
-    JsonValue, McpPolicy, PanelSlot, RepoSlug, SessionId, SimControlServer, TicketRecord,
-    parse_json,
+    ControlCommand, ControlError, ControlServer, DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS,
+    HealthStatus, JSONRPC_CAPABILITY_DENIED, JSONRPC_PARSE_ERROR, JsonValue, McpPolicy, PanelSlot,
+    RepoSlug, SessionId, SimControlServer, TicketRecord, UiHeartbeat, current_epoch_ms,
+    handle_control_socket_line, parse_json,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -85,12 +113,12 @@ fn run_mcp_cli_session(
     requests: &[&str],
 ) -> Result<Vec<JsonValue>, Box<dyn std::error::Error>> {
     let bin = env!("CARGO_BIN_EXE_code-buddy");
-    let mut child = Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut child = spawn_command_guarded(&mut cmd)?;
 
     {
         let mut stdin = child.stdin.take().ok_or("missing child stdin")?;
@@ -188,6 +216,50 @@ fn cli_argument_parser_handles_macos_psn_flags_and_typed_errors() -> TestResult 
         ]),
         Err(CliError::MissingValue("--socket"))
     );
+    assert_eq!(
+        parse_cli_args(["code-buddy".into(), "health".into()])?,
+        CliCommand::Health { socket_path: None }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "health".into(),
+            "--socket".into(),
+            "/tmp/cb.sock".into(),
+        ])?,
+        CliCommand::Health {
+            socket_path: Some(PathBuf::from("/tmp/cb.sock")),
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "health".into(),
+            "--socket=/tmp/cb.sock".into()
+        ])?,
+        CliCommand::Health {
+            socket_path: Some(PathBuf::from("/tmp/cb.sock")),
+        }
+    );
+    assert_eq!(
+        parse_cli_args(["code-buddy".into(), "health".into(), "--help".into()])?,
+        CliCommand::Help
+    );
+    assert_eq!(
+        parse_cli_args(["code-buddy".into(), "health".into(), "--socket".into()]),
+        Err(CliError::MissingValue("--socket"))
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "health".into(),
+            "--allow-orchestrate".into(),
+        ]),
+        Err(CliError::UnknownArgument {
+            command: "code-buddy health",
+            argument: "--allow-orchestrate".into(),
+        })
+    );
     Ok(())
 }
 
@@ -200,9 +272,7 @@ fn unix_socket_enforces_0600_mode_cleans_stale_protects_live_rejects_symlinks_an
 
     // Pre-create a stale dead socket file on disk.
     fs::create_dir_all(&nested_dir)?;
-    {
-        let _stale = UnixListener::bind(&socket_path)?;
-    }
+    create_stale_socket(&socket_path)?;
     assert!(socket_path.exists());
 
     let sim = Arc::new(Mutex::new(SimControlServer::new_with_local_session()?));
@@ -328,12 +398,13 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
 
     // Missing explicit `--config` must fail fast with nonzero exit code (`PROG-075`).
     let missing_cfg = dir.path().join("does-not-exist.toml");
-    let bad_cfg_out = Command::new(env!("CARGO_BIN_EXE_code-buddy"))
+    let mut bad_cfg_cmd = Command::new(env!("CARGO_BIN_EXE_code-buddy"));
+    bad_cfg_cmd
         .args(["mcp", "--config", &missing_cfg.to_string_lossy()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()?;
+        .stderr(Stdio::piped());
+    let bad_cfg_out = spawn_command_guarded(&mut bad_cfg_cmd)?.wait_with_output()?;
     assert!(!bad_cfg_out.status.success());
 
     // 1. Default mode: customize + read succeed, orchestrate fails closed.
@@ -411,7 +482,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(13)
+            Some(14)
         );
         assert_eq!(
             responses[3]
@@ -517,7 +588,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(16)
+            Some(17)
         );
         assert_eq!(
             responses[1]
@@ -558,7 +629,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(16)
+            Some(17)
         );
         assert_eq!(
             responses[1]
@@ -584,6 +655,324 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
             .session_backend()
             .written_input(SessionId::new(3)),
         Some(&b"cargo check\r"[..])
+    );
+    Ok(())
+}
+
+fn run_health_cli_command(
+    args: &[&str],
+    clear_home: bool,
+) -> Result<(Option<i32>, JsonValue), Box<dyn std::error::Error>> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_code-buddy"));
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if clear_home {
+        cmd.env_remove("HOME").env_remove("XDG_CONFIG_HOME");
+    }
+    let output = spawn_command_guarded(&mut cmd)?.wait_with_output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let trimmed = stdout.trim();
+    assert!(
+        !trimmed.is_empty(),
+        "code-buddy health must emit JSON on stdout (stderr: {})",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok((output.status.code(), parse_json(trimmed)?))
+}
+
+#[test]
+fn health_endpoint_is_non_blocking_when_dispatcher_is_wedged_and_detects_stalled_heartbeat()
+-> TestResult {
+    let dir = ShortTempDir::new("health-nb")?;
+    let socket_path = dir.path().join("control.sock");
+    let sock_str = socket_path.to_string_lossy().into_owned();
+
+    // Heartbeat starts fresh with a 5 s stall threshold.
+    let heartbeat = Arc::new(UiHeartbeat::new(
+        Some(current_epoch_ms()),
+        DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS,
+    ));
+
+    // Dispatcher simulates a wedged GPUI main thread by blocking until released.
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let dispatcher_exited = Arc::new(AtomicBool::new(false));
+    let dispatcher_exited_clone = Arc::clone(&dispatcher_exited);
+
+    let _listener = UnixControlListener::bind_with_heartbeat(
+        socket_path.clone(),
+        McpPolicy::with_orchestrate(true),
+        Arc::clone(&heartbeat),
+        move |_cmd| {
+            let _ = entered_tx.send(());
+            if let Ok(guard) = release_rx.lock() {
+                let _ = guard.recv_timeout(Duration::from_secs(10));
+            }
+            dispatcher_exited_clone.store(true, Ordering::SeqCst);
+            Ok(JsonValue::Object(BTreeMap::new()))
+        },
+    )?;
+
+    // Wedge a `tools/call` client inside the dispatcher.
+    let blocked_sock = socket_path.clone();
+    let blocked_client = thread::spawn(move || {
+        let mut client = UnixControlClient::new(blocked_sock);
+        let _ = client.execute(ControlCommand::Activate);
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .map_err(|_| "blocked client did not enter dispatcher")?;
+
+    // In-process probe must complete immediately while the dispatcher is still wedged.
+    let probe_started = Instant::now();
+    let direct_report = probe_control_socket_health(&socket_path);
+    assert!(
+        probe_started.elapsed() < Duration::from_millis(500),
+        "in-process health probe took too long ({:?})",
+        probe_started.elapsed()
+    );
+    assert_eq!(direct_report.status, HealthStatus::Ok);
+    assert!(
+        !dispatcher_exited.load(Ordering::SeqCst),
+        "dispatcher should still be wedged when health probe returns"
+    );
+
+    // Real `code-buddy health` CLI must also succeed while the dispatcher remains wedged.
+    let (ok_code, ok_json) = run_health_cli_command(&["health", "--socket", &sock_str], false)?;
+    assert!(
+        !dispatcher_exited.load(Ordering::SeqCst),
+        "dispatcher must still be wedged when CLI health returns"
+    );
+    assert_eq!(ok_code, Some(0));
+    assert_eq!(
+        ok_json.get("status").and_then(JsonValue::as_str),
+        Some("ok")
+    );
+    assert_eq!(
+        ok_json.get("pid").and_then(JsonValue::as_u64),
+        Some(u64::from(std::process::id()))
+    );
+    assert_eq!(
+        ok_json.get("socket_path").and_then(JsonValue::as_str),
+        Some(sock_str.as_str())
+    );
+    assert_eq!(
+        ok_json
+            .get("allow_orchestrate")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(
+        ok_json
+            .get("heartbeat_age_ms")
+            .and_then(JsonValue::as_u64)
+            .is_some()
+    );
+    assert_eq!(
+        ok_json.get("version").and_then(JsonValue::as_str),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+
+    // Push the recorded heartbeat back beyond threshold -> `code-buddy health` reports `ui_stalled` and nonzero exit.
+    let stale_beat =
+        current_epoch_ms().saturating_sub(DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS + 1_500);
+    heartbeat.record_beat(stale_beat);
+    let (stalled_code, stalled_json) =
+        run_health_cli_command(&["health", "--socket", &sock_str], false)?;
+    assert_eq!(stalled_code, Some(1));
+    assert_eq!(
+        stalled_json.get("status").and_then(JsonValue::as_str),
+        Some("ui_stalled")
+    );
+    assert!(
+        stalled_json
+            .get("heartbeat_age_ms")
+            .and_then(JsonValue::as_u64)
+            .is_some_and(|age| age > DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS)
+    );
+
+    let _ = release_tx.send(());
+    blocked_client
+        .join()
+        .map_err(|_| "blocked client thread panicked")?;
+    Ok(())
+}
+
+#[test]
+fn health_probe_succeeds_via_overflow_pool_when_all_general_client_slots_are_saturated()
+-> TestResult {
+    let dir = ShortTempDir::new("health-sat")?;
+    let socket_path = dir.path().join("control.sock");
+    let stale_beat =
+        current_epoch_ms().saturating_sub(DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS + 2_000);
+    let heartbeat = Arc::new(UiHeartbeat::new(
+        Some(stale_beat),
+        DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS,
+    ));
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let release = Arc::new(AtomicBool::new(false));
+    let release_for_dispatch = Arc::clone(&release);
+
+    let _listener = UnixControlListener::bind_with_heartbeat(
+        socket_path.clone(),
+        McpPolicy::default(),
+        Arc::clone(&heartbeat),
+        move |_cmd| {
+            let _ = entered_tx.send(());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !release_for_dispatch.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(JsonValue::Object(BTreeMap::new()))
+        },
+    )?;
+
+    // Saturate all 16 general client slots with blocked `tools/call` clients.
+    const GENERAL_SLOTS: usize = 16;
+    let mut blocked_threads = Vec::with_capacity(GENERAL_SLOTS);
+    for _ in 0..GENERAL_SLOTS {
+        let sock = socket_path.clone();
+        blocked_threads.push(thread::spawn(move || {
+            let mut client = UnixControlClient::new(sock);
+            let _ = client.execute(ControlCommand::Activate);
+        }));
+    }
+    for _ in 0..GENERAL_SLOTS {
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "timed out waiting for all 16 clients to enter dispatcher")?;
+    }
+
+    // Even with all 16 general slots blocked, health probe still gets the live `ui_stalled` snapshot.
+    let report = probe_control_socket_health(&socket_path);
+    assert_eq!(report.status, HealthStatus::UiStalled);
+    assert_eq!(report.pid, Some(std::process::id()));
+    assert!(
+        report
+            .heartbeat_age_ms
+            .is_some_and(|age| age > DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS)
+    );
+
+    // Meanwhile, a 17th `tools/call` on the overflow pool is rejected as busy (never runs dispatcher).
+    let mut extra_client = UnixControlClient::new(socket_path.clone());
+    assert!(extra_client.execute(ControlCommand::Activate).is_err());
+
+    release.store(true, Ordering::Release);
+    for handle in blocked_threads {
+        handle
+            .join()
+            .map_err(|_| "saturated blocked client thread panicked")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn health_cli_reports_not_running_disabled_timeout_and_unsafe_socket_without_hanging() -> TestResult
+{
+    let dir = ShortTempDir::new("health-states")?;
+
+    // 1. Missing socket -> `not_running`, exit 1.
+    let missing_sock = dir.path().join("missing.sock");
+    let missing_str = missing_sock.to_string_lossy().into_owned();
+    let (missing_code, missing_json) =
+        run_health_cli_command(&["health", "--socket", &missing_str], false)?;
+    assert_eq!(missing_code, Some(1));
+    assert_eq!(
+        missing_json.get("status").and_then(JsonValue::as_str),
+        Some("not_running")
+    );
+
+    // 2. Stale dead socket on disk -> `not_running`, exit 1.
+    let stale_sock = dir.path().join("stale.sock");
+    create_stale_socket(&stale_sock)?;
+    let stale_str = stale_sock.to_string_lossy().into_owned();
+    let (stale_code, stale_json) =
+        run_health_cli_command(&["health", "--socket", &stale_str], false)?;
+    assert_eq!(stale_code, Some(1));
+    assert_eq!(
+        stale_json.get("status").and_then(JsonValue::as_str),
+        Some("not_running")
+    );
+
+    // 3. Unset HOME with no `--socket` -> `disabled`, exit 1.
+    let (unconfigured_code, unconfigured_json) = run_health_cli_command(&["health"], true)?;
+    assert_eq!(unconfigured_code, Some(1));
+    assert_eq!(
+        unconfigured_json.get("status").and_then(JsonValue::as_str),
+        Some("disabled")
+    );
+
+    // 4. Listener without `"health"` handler (returns -32601) -> `disabled`, exit 1.
+    let legacy_sock = dir.path().join("legacy.sock");
+    let legacy_listener = UnixListener::bind(&legacy_sock)?;
+    fs::set_permissions(&legacy_sock, Permissions::from_mode(0o600))?;
+    let legacy_thread = thread::spawn(move || {
+        if let Ok((stream, _)) = legacy_listener.accept()
+            && let Ok(mut writer) = stream.try_clone()
+        {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() {
+                let reply = handle_control_socket_line(&line, McpPolicy::default(), |_cmd| {
+                    Ok(JsonValue::Object(BTreeMap::new()))
+                });
+                let _ = writeln!(writer, "{reply}");
+                let _ = writer.flush();
+            }
+        }
+    });
+    let legacy_str = legacy_sock.to_string_lossy().into_owned();
+    let (legacy_code, legacy_json) =
+        run_health_cli_command(&["health", "--socket", &legacy_str], false)?;
+    assert_eq!(legacy_code, Some(1));
+    assert_eq!(
+        legacy_json.get("status").and_then(JsonValue::as_str),
+        Some("disabled")
+    );
+    legacy_thread
+        .join()
+        .map_err(|_| "legacy listener thread panicked")?;
+
+    // 5. Silent listener that accepts and never replies -> times out quickly as `ui_stalled` (never hangs).
+    let silent_sock = dir.path().join("silent.sock");
+    let silent_listener = UnixListener::bind(&silent_sock)?;
+    fs::set_permissions(&silent_sock, Permissions::from_mode(0o600))?;
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let silent_thread = thread::spawn(move || {
+        if let Ok((_stream, _)) = silent_listener.accept() {
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        }
+    });
+    let probe_start = Instant::now();
+    let timeout_report =
+        probe_control_socket_health_with_timeout(&silent_sock, Duration::from_millis(150));
+    assert!(
+        probe_start.elapsed() < Duration::from_secs(1),
+        "health probe exceeded tight timeout ({:?})",
+        probe_start.elapsed()
+    );
+    assert_eq!(timeout_report.status, HealthStatus::UiStalled);
+    let _ = done_tx.send(());
+    silent_thread
+        .join()
+        .map_err(|_| "silent listener thread panicked")?;
+
+    // 6. Unsafe symlink socket -> `error`, exit 1.
+    let decoy = dir.path().join("decoy.txt");
+    fs::write(&decoy, b"not a socket")?;
+    let symlink_sock = dir.path().join("symlink.sock");
+    symlink(&decoy, &symlink_sock)?;
+    let symlink_str = symlink_sock.to_string_lossy().into_owned();
+    let (unsafe_code, unsafe_json) =
+        run_health_cli_command(&["health", "--socket", &symlink_str], false)?;
+    assert_eq!(unsafe_code, Some(1));
+    assert_eq!(
+        unsafe_json.get("status").and_then(JsonValue::as_str),
+        Some("error")
     );
     Ok(())
 }

@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 
 use code_buddy_core::{
     BuddySpecies, CapabilityTier, ControlCommand, ControlError, ControlServer, CoreError,
-    DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, HostId, JSONRPC_CAPABILITY_DENIED,
-    JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonValue,
-    MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME,
-    McpConfig, McpPolicy, McpServer, PanelSlot, RepoSlug, SessionId, SessionStatus,
-    SimControlServer, ThemeColors, ThemePreset, TicketId, TicketRecord, TicketState, decode_base64,
-    default_app_control_socket_path, parse_json, parse_mcp_config, validate_unix_socket_path,
+    DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, HealthReport,
+    HealthStatus, HostId, JSONRPC_CAPABILITY_DENIED, JSONRPC_INVALID_PARAMS,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonValue, MAX_SEND_KEYS_BYTES,
+    MAX_UNIX_SOCKET_PATH_BYTES, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy,
+    McpServer, PanelSlot, RepoSlug, SessionId, SessionStatus, SimControlServer, ThemeColors,
+    ThemePreset, TicketId, TicketRecord, TicketState, UiHeartbeat, decode_base64,
+    decode_control_health_response, default_app_control_socket_path, encode_control_health_request,
+    evaluate_ui_heartbeat, handle_control_socket_line_with_health, parse_json, parse_mcp_config,
+    validate_unix_socket_path,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -278,7 +281,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 13);
+    assert_eq!(tool_names.len(), 14);
     for expected in [
         "list_panels",
         "open_artifact",
@@ -292,6 +295,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "list_sessions",
         "get_session_status",
         "focus_session",
+        "activate",
         "list_tickets",
     ] {
         assert!(
@@ -306,7 +310,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         );
     }
 
-    // Opted-in server exposes all 16 tools.
+    // Opted-in server exposes all 17 tools.
     let sim_opt_in = SimControlServer::new_with_local_session()?;
     let mut opt_in_server = McpServer::new(McpPolicy::with_orchestrate(true), sim_opt_in);
     let listed_opt_in = call_mcp(
@@ -321,7 +325,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 16);
+    assert_eq!(opt_in_names.len(), 17);
     for orchestrate_tool in ["create_session", "dispatch_ticket", "send_keys"] {
         assert!(opt_in_names.contains(&orchestrate_tool));
     }
@@ -1196,5 +1200,330 @@ socket_path = "~/Library/Application Support/code-buddy/control.sock"
             "~/Library/Application Support/code-buddy/control.sock"
         ))
     );
+    Ok(())
+}
+
+#[test]
+fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() -> TestResult {
+    // `activate` lives in CapabilityTier::Read so default-tier callers can raise the window.
+    let activate_cmd =
+        ControlCommand::from_tool_call("activate", &JsonValue::Object(BTreeMap::new()))?;
+    assert_eq!(activate_cmd, ControlCommand::Activate);
+    assert_eq!(activate_cmd.tier(), CapabilityTier::Read);
+    assert_eq!(activate_cmd.tool_name(), "activate");
+    assert_eq!(
+        ControlCommand::from_tool_call(activate_cmd.tool_name(), &activate_cmd.to_wire_params())?,
+        ControlCommand::Activate
+    );
+
+    // Unknown parameter on `activate` is rejected loudly.
+    let mut bad_activate_args = BTreeMap::new();
+    bad_activate_args.insert("force".into(), JsonValue::Bool(true));
+    assert!(matches!(
+        ControlCommand::from_tool_call("activate", &JsonValue::Object(bad_activate_args)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    // `focus_session` defaults `activate` to true (omitted or null) and respects explicit false/true.
+    let mut focus_default = BTreeMap::new();
+    focus_default.insert("session_id".into(), JsonValue::Integer(1));
+    let focus_default_cmd =
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(focus_default))?;
+    assert_eq!(
+        focus_default_cmd,
+        ControlCommand::FocusSession {
+            session_id: SessionId::new(1),
+            activate: true,
+        }
+    );
+    // Rolling-upgrade safety: default `activate: true` is omitted on the wire.
+    assert_eq!(focus_default_cmd.to_wire_params().get("activate"), None);
+    let mut focus_null_activate = BTreeMap::new();
+    focus_null_activate.insert("session_id".into(), JsonValue::Integer(1));
+    focus_null_activate.insert("activate".into(), JsonValue::Null);
+    assert_eq!(
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(focus_null_activate))?,
+        focus_default_cmd
+    );
+    let mut focus_no_activate = BTreeMap::new();
+    focus_no_activate.insert("session_id".into(), JsonValue::Integer(1));
+    focus_no_activate.insert("activate".into(), JsonValue::Bool(false));
+    let focus_cmd =
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(focus_no_activate))?;
+    assert_eq!(
+        focus_cmd,
+        ControlCommand::FocusSession {
+            session_id: SessionId::new(1),
+            activate: false,
+        }
+    );
+    assert_eq!(
+        focus_cmd.to_wire_params().get("activate"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        ControlCommand::from_tool_call(focus_cmd.tool_name(), &focus_cmd.to_wire_params())?,
+        focus_cmd
+    );
+
+    // Non-boolean `activate` on `focus_session` fails with InvalidParams.
+    let mut focus_bad_activate = BTreeMap::new();
+    focus_bad_activate.insert("session_id".into(), JsonValue::Integer(1));
+    focus_bad_activate.insert("activate".into(), JsonValue::String("yes".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(focus_bad_activate)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    // `create_session` defaults `activate` to true (omitted or null) and preserves explicit false across wire round-trip.
+    let create_default =
+        ControlCommand::from_tool_call("create_session", &JsonValue::Object(BTreeMap::new()))?;
+    assert!(matches!(
+        create_default,
+        ControlCommand::CreateSession { activate: true, .. }
+    ));
+    assert_eq!(create_default.to_wire_params().get("activate"), None);
+    let mut create_null_activate = BTreeMap::new();
+    create_null_activate.insert("activate".into(), JsonValue::Null);
+    assert_eq!(
+        ControlCommand::from_tool_call("create_session", &JsonValue::Object(create_null_activate))?,
+        create_default
+    );
+    let mut create_silent_args = BTreeMap::new();
+    create_silent_args.insert("title".into(), JsonValue::String("bg".into()));
+    create_silent_args.insert("activate".into(), JsonValue::Bool(false));
+    let create_silent =
+        ControlCommand::from_tool_call("create_session", &JsonValue::Object(create_silent_args))?;
+    assert!(matches!(
+        create_silent,
+        ControlCommand::CreateSession {
+            activate: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        ControlCommand::from_tool_call(create_silent.tool_name(), &create_silent.to_wire_params())?,
+        create_silent
+    );
+
+    // End-to-end MCP execution on SimControlServer tracks window activations accurately.
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let second = sim
+        .runtime_mut()
+        .spawn_local_session("second".into(), None)?;
+    let mut server = McpServer::new(McpPolicy::with_orchestrate(true), sim);
+    assert_eq!(server.backend().window_activation_count(), 0);
+
+    // Explicit `activate` increments activation count.
+    let act_payload = extract_tool_payload(&call_tool(
+        &mut server,
+        1,
+        "activate",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        act_payload.get("activated").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        act_payload
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(second.raw())
+    );
+    assert_eq!(server.backend().window_activation_count(), 1);
+
+    // `focus_session` with default `activate` (true) activates.
+    let mut focus_args = BTreeMap::new();
+    focus_args.insert("session_id".into(), JsonValue::Integer(1));
+    let focused = extract_tool_payload(&call_tool(
+        &mut server,
+        2,
+        "focus_session",
+        JsonValue::Object(focus_args),
+    )?)?;
+    assert_eq!(
+        focused.get("activated").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(server.backend().window_activation_count(), 2);
+
+    // `focus_session` with `activate: false` focuses session without raising window.
+    let mut focus_bg = BTreeMap::new();
+    focus_bg.insert(
+        "session_id".into(),
+        JsonValue::Integer(i64::try_from(second.raw())?),
+    );
+    focus_bg.insert("activate".into(), JsonValue::Bool(false));
+    let focused_bg = extract_tool_payload(&call_tool(
+        &mut server,
+        3,
+        "focus_session",
+        JsonValue::Object(focus_bg),
+    )?)?;
+    assert_eq!(
+        focused_bg.get("activated").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        server.backend().runtime().controller().active_session_id(),
+        Some(second)
+    );
+    assert_eq!(server.backend().window_activation_count(), 2);
+
+    // `create_session` defaults to `activate: true`, and honors `activate: false`.
+    let created_fg = extract_tool_payload(&call_tool(
+        &mut server,
+        4,
+        "create_session",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        created_fg.get("activated").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(server.backend().window_activation_count(), 3);
+
+    let mut create_bg_args = BTreeMap::new();
+    create_bg_args.insert("activate".into(), JsonValue::Bool(false));
+    let created_bg = extract_tool_payload(&call_tool(
+        &mut server,
+        5,
+        "create_session",
+        JsonValue::Object(create_bg_args),
+    )?)?;
+    assert_eq!(
+        created_bg.get("activated").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(server.backend().window_activation_count(), 3);
+    Ok(())
+}
+
+#[test]
+fn ui_heartbeat_watchdog_boundaries_and_health_socket_protocol() -> TestResult {
+    let threshold = DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS;
+
+    // Two-sided boundary (`PROG-020`): exact threshold is ok; threshold + 1 is ui_stalled.
+    assert_eq!(
+        evaluate_ui_heartbeat(Some(10_000), 10_000 + threshold, threshold),
+        (HealthStatus::Ok, Some(threshold))
+    );
+    assert_eq!(
+        evaluate_ui_heartbeat(Some(10_000), 10_000 + threshold + 1, threshold),
+        (HealthStatus::UiStalled, Some(threshold + 1))
+    );
+    // Uninitialized heartbeat is ui_stalled with no age.
+    assert_eq!(
+        evaluate_ui_heartbeat(None, 20_000, threshold),
+        (HealthStatus::UiStalled, None)
+    );
+    // Wall clock moving backwards clamps age to 0 without underflow.
+    assert_eq!(
+        evaluate_ui_heartbeat(Some(50_000), 49_500, threshold),
+        (HealthStatus::Ok, Some(0))
+    );
+
+    // Atomic UiHeartbeat tracks ticks and builds typed HealthReport snapshots.
+    let heartbeat = UiHeartbeat::new(Some(100_000), threshold);
+    let ok_report = heartbeat.snapshot_at(100_000 + 250, 4242, Path::new("/tmp/cb.sock"), true);
+    assert_eq!(ok_report.status, HealthStatus::Ok);
+    assert!(ok_report.status.is_healthy());
+    assert_eq!(ok_report.pid, Some(4242));
+    assert_eq!(ok_report.heartbeat_age_ms, Some(250));
+    assert_eq!(ok_report.allow_orchestrate, Some(true));
+    assert_eq!(ok_report.socket_path, "/tmp/cb.sock");
+    assert_eq!(ok_report.version, env!("CARGO_PKG_VERSION"));
+
+    let stalled_report = heartbeat.snapshot_at(
+        100_000 + threshold + 1,
+        4242,
+        Path::new("/tmp/cb.sock"),
+        false,
+    );
+    assert_eq!(stalled_report.status, HealthStatus::UiStalled);
+    assert!(!stalled_report.status.is_healthy());
+    assert_eq!(stalled_report.heartbeat_age_ms, Some(threshold + 1));
+
+    // Recording a fresh beat restores ok immediately.
+    heartbeat.record_beat(100_000 + threshold + 1);
+    let recovered = heartbeat.snapshot_at(
+        100_000 + threshold + 50,
+        4242,
+        Path::new("/tmp/cb.sock"),
+        false,
+    );
+    assert_eq!(recovered.status, HealthStatus::Ok);
+    assert_eq!(recovered.heartbeat_age_ms, Some(49));
+
+    // Control socket `"health"` RPC runs directly via health callback without touching dispatch.
+    let req_line = encode_control_health_request(7);
+    let mut dispatch_called = false;
+    let resp_line = handle_control_socket_line_with_health(
+        &req_line,
+        McpPolicy::default(),
+        || ok_report.to_json(),
+        |_cmd| {
+            dispatch_called = true;
+            Err(ControlError::ExecutionFailed("should not run".into()))
+        },
+    );
+    assert!(!dispatch_called);
+    let decoded: HealthReport = decode_control_health_response(7, &resp_line)?;
+    assert_eq!(decoded, ok_report);
+
+    // Explicit `None` vs `Some(0)` stay distinct (no 0-sentinel leak, `PROG-055`).
+    let empty_hb = UiHeartbeat::new(None, threshold);
+    assert_eq!(empty_hb.last_beat_epoch_ms(), None);
+    let zero_hb = UiHeartbeat::new(Some(0), threshold);
+    assert_eq!(zero_hb.last_beat_epoch_ms(), Some(0));
+    assert_eq!(
+        zero_hb
+            .snapshot_at(threshold, 1, Path::new("/tmp/cb.sock"), false)
+            .status,
+        HealthStatus::Ok
+    );
+    assert_eq!(
+        zero_hb
+            .snapshot_at(threshold + 1, 1, Path::new("/tmp/cb.sock"), false)
+            .status,
+        HealthStatus::UiStalled
+    );
+    empty_hb.record_beat(0);
+    assert_eq!(empty_hb.last_beat_epoch_ms(), Some(0));
+
+    // Server rejecting `"health"` with -32601 maps cleanly to ControlError::MethodNotFound.
+    let unsupported_resp =
+        code_buddy_core::handle_control_socket_line(&req_line, McpPolicy::default(), |_cmd| {
+            Err(ControlError::ExecutionFailed("should not run".into()))
+        });
+    assert!(matches!(
+        decode_control_health_response(7, &unsupported_resp),
+        Err(ControlError::MethodNotFound(_))
+    ));
+
+    // Malformed health payloads and mismatched response IDs return typed ParseError.
+    assert!(matches!(
+        decode_control_health_response(99, &resp_line),
+        Err(ControlError::ParseError(_))
+    ));
+    assert!(matches!(
+        decode_control_health_response(
+            7,
+            r#"{"jsonrpc":"2.0","id":7,"result":{"status":"bogus","socket_path":"/tmp/cb.sock","version":"0.1.0"}}"#
+        ),
+        Err(ControlError::ParseError(_))
+    ));
+    assert!(matches!(
+        decode_control_health_response(
+            7,
+            r#"{"jsonrpc":"2.0","id":7,"result":{"status":"ok","pid":"not-a-num","socket_path":"/tmp/cb.sock","version":"0.1.0"}}"#
+        ),
+        Err(ControlError::ParseError(_))
+    ));
+    assert!(matches!(
+        HealthReport::from_json(&JsonValue::Null),
+        Err(ControlError::ParseError(_))
+    ));
     Ok(())
 }
