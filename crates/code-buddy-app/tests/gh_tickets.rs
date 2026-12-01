@@ -491,9 +491,11 @@ fn remote_git_probe_reuses_control_persist_socket_and_distinguishes_non_git_from
     let args = build_remote_git_probe_ssh_args("mini", Some(&remote_cfg), dir_with_quote);
     assert!(args.contains(&"-T".to_string()));
     assert!(args.contains(&"BatchMode=yes".to_string()));
-    assert!(args.contains(&"ControlMaster=auto".to_string()));
+    assert!(args.contains(&"ControlMaster=no".to_string()));
     assert!(args.contains(&format!("ControlPath={expected_control_path}")));
-    assert!(args.contains(&"ControlPersist=600".to_string()));
+    assert!(args.contains(&"ServerAliveInterval=15".to_string()));
+    assert!(args.contains(&"ServerAliveCountMax=3".to_string()));
+    assert!(!args.iter().any(|arg| arg.starts_with("ControlPersist=")));
     assert!(!args.contains(&"-L".to_string()));
     assert_eq!(
         args.get(args.len().saturating_sub(2)).map(String::as_str),
@@ -503,6 +505,7 @@ fn remote_git_probe_reuses_control_persist_socket_and_distinguishes_non_git_from
     let fallback_args = build_remote_git_probe_ssh_args("mini", None, "/Volumes/Tabletop/Office");
     assert!(fallback_args.contains(&"-T".to_string()));
     assert!(fallback_args.contains(&"BatchMode=yes".to_string()));
+    assert!(fallback_args.contains(&"ServerAliveInterval=15".to_string()));
     assert!(
         !fallback_args
             .iter()
@@ -518,7 +521,7 @@ fn remote_git_probe_reuses_control_persist_socket_and_distinguishes_non_git_from
         )?,
         Some(expected_slug)
     );
-    // Non-GitHub remote or git exit 128 ("not a git repository") maps cleanly to Ok(None) (cacheable).
+    // Non-GitHub remote or git exit 128 / 2 ("not a git repository" / no origin) maps cleanly to Ok(None).
     assert_eq!(
         classify_remote_git_probe_output(Some(0), "https://gitlab.com/a/b.git\n", "")?,
         None
@@ -527,14 +530,26 @@ fn remote_git_probe_reuses_control_persist_socket_and_distinguishes_non_git_from
         classify_remote_git_probe_output(Some(128), "", "fatal: not a git repository")?,
         None
     );
-    // SSH transport failure (255) or signal exit (None) returns Err so the negative cache isn't poisoned.
-    assert!(matches!(
-        classify_remote_git_probe_output(Some(255), "", "ssh: connect to host mini timed out"),
-        Err(CoreError::BackendFailure { context, .. }) if context == "remote git probe"
-    ));
-    assert!(matches!(
-        classify_remote_git_probe_output(None, "", ""),
-        Err(CoreError::BackendFailure { context, .. }) if context == "remote git probe"
-    ));
+    assert_eq!(
+        classify_remote_git_probe_output(Some(2), "", "error: No such remote 'origin'")?,
+        None
+    );
+    // Shell exec errors (126/127), signal kills (>= 129), SSH transport failure (255), or signal exit (None)
+    // must return Err so the negative cache is never poisoned.
+    for (exit_code, stderr) in [
+        (Some(126), "permission denied"),
+        (Some(127), "git: command not found"),
+        (Some(137), "killed"),
+        (Some(255), "ssh: connect to host mini timed out"),
+        (None, ""),
+    ] {
+        assert!(
+            matches!(
+                classify_remote_git_probe_output(exit_code, "", stderr),
+                Err(CoreError::BackendFailure { context, .. }) if context == "remote git probe"
+            ),
+            "expected Err for remote probe exit code {exit_code:?}"
+        );
+    }
     Ok(())
 }

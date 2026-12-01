@@ -22,8 +22,8 @@ pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 5;
 pub const MAX_CONTROL_PATH_BYTES: usize = 86;
 /// Relative config path under `$XDG_CONFIG_HOME` or `$HOME/.config`.
 const CONFIG_RELATIVE_PATH: &str = "code-buddy/config.toml";
-/// Default PATH prefix added on remote SSH non-interactive commands so Homebrew `tmux` resolves cleanly.
-const REMOTE_HOMEBREW_PATH_PREFIX: &str = "/opt/homebrew/bin:/usr/local/bin";
+/// Default PATH prefix added on remote SSH non-interactive commands so Homebrew binaries resolve cleanly.
+pub const REMOTE_HOMEBREW_PATH_PREFIX: &str = "/opt/homebrew/bin:/usr/local/bin";
 /// FNV-1a 64-bit offset basis for deterministic collision-resistant `ControlPath` filenames.
 const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a 64-bit prime multiplier.

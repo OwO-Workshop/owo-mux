@@ -449,48 +449,6 @@ mod macos_cwd {
 
     const _: () = assert!(size_of::<ProcVNodePathInfo>() == EXPECTED_PROC_VNODEPATHINFO_BYTES);
 
-    impl ProcVNodePathInfo {
-        const fn zeroed() -> Self {
-            let empty_stat = VInfoStat {
-                vst_dev: 0,
-                vst_mode: 0,
-                vst_nlink: 0,
-                vst_ino: 0,
-                vst_uid: 0,
-                vst_gid: 0,
-                vst_atime: 0,
-                vst_atimensec: 0,
-                vst_mtime: 0,
-                vst_mtimensec: 0,
-                vst_ctime: 0,
-                vst_ctimensec: 0,
-                vst_birthtime: 0,
-                vst_birthtimensec: 0,
-                vst_size: 0,
-                vst_blocks: 0,
-                vst_blksize: 0,
-                vst_flags: 0,
-                vst_gen: 0,
-                vst_rdev: 0,
-                vst_qspare: [0; 2],
-            };
-            let empty_vnode = VNodeInfo {
-                vi_stat: empty_stat,
-                vi_type: 0,
-                vi_pad: 0,
-                vi_fsid: [0; 2],
-            };
-            let empty_path = VNodeInfoPath {
-                vip_vi: empty_vnode,
-                vip_path: [0; MACOS_MAXPATHLEN],
-            };
-            Self {
-                pvi_cdir: empty_path,
-                pvi_rdir: empty_path,
-            }
-        }
-    }
-
     // SAFETY: Signature matches Apple's macOS SDK header `<libproc.h>`.
     unsafe extern "C" {
         fn proc_pidinfo(
@@ -507,7 +465,8 @@ mod macos_cwd {
         if pid <= 0 {
             return None;
         }
-        let mut info = ProcVNodePathInfo::zeroed();
+        // SAFETY: `ProcVNodePathInfo` is a `#[repr(C)]` POD struct of integer/byte fields where all-zeros is valid.
+        let mut info: ProcVNodePathInfo = unsafe { std::mem::zeroed() };
         let buffer_size = c_int::try_from(size_of::<ProcVNodePathInfo>()).ok()?;
         // SAFETY: `info` is valid, properly aligned, and `buffer_size` equals `size_of::<ProcVNodePathInfo>()`.
         let written = unsafe {

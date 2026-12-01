@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use code_buddy_core::{
-    CoreError, DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DispatchPlan, Host, HostKind, RemoteHostConfig,
-    RepoSlug, WORKTREE_SETUP_HOOK_RELATIVE_PATH, default_control_socket_path,
+    CoreError, DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
+    DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DispatchPlan, Host, HostKind, REMOTE_HOMEBREW_PATH_PREFIX,
+    RemoteHostConfig, RepoSlug, WORKTREE_SETUP_HOOK_RELATIVE_PATH, default_control_socket_path,
     parse_github_remote_url,
 };
 
@@ -18,11 +19,11 @@ const SETUP_HOOK_MARKER: &str = "CB_SETUP_HOOK_RAN";
 /// Connection timeout in seconds for non-interactive SSH worktree preparation.
 const SSH_CONNECT_TIMEOUT_SECONDS: u32 = 10;
 
-/// Standard OpenSSH exit code indicating a transport/connection failure rather than remote command exit.
-const SSH_TRANSPORT_FAILURE_EXIT_CODE: i32 = 255;
+/// Git's exit code for repository/remote errors (such as "not a git repository" or missing `origin`).
+const GIT_FATAL_EXIT_CODE: i32 = 128;
 
-/// Homebrew PATH prefix for non-interactive remote SSH git probes on Apple Silicon and Intel macOS.
-const REMOTE_PROBE_PATH_PREFIX: &str = "/opt/homebrew/bin:/usr/local/bin";
+/// Upper bound of standard non-shell/non-signal command exit codes (POSIX `126`/`127` are exec errors, `>= 129` are signals).
+const POSIX_MAX_COMMAND_EXIT_CODE: i32 = 125;
 
 /// Result returned after creating a worktree and optionally executing `.code-buddy/setup.sh`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,43 +356,52 @@ pub fn discover_git_repo_from_dir(dir: &str) -> Option<(RepoSlug, String)> {
 pub fn build_remote_git_probe_command(dir: &str) -> String {
     let quoted_dir = shell_single_quote(dir);
     format!(
-        "export PATH=\"{REMOTE_PROBE_PATH_PREFIX}:$PATH\"; git -C {quoted_dir} remote get-url origin"
+        "export PATH=\"{REMOTE_HOMEBREW_PATH_PREFIX}:$PATH\"; git -C {quoted_dir} remote get-url origin"
     )
 }
 
-/// Builds non-interactive OpenSSH arguments for probing a remote git repository, reusing the Host's
-/// warm `ControlPersist` socket when `remote_host_config` is available.
+/// Builds non-interactive OpenSSH arguments for probing a remote git repository.
+///
+/// Uses `ControlMaster=no` with the Host's `ControlPath` so the probe reuses an existing warm
+/// `ControlPersist` master created by `RemoteTmuxSessionBackend` without ever usurping mastership.
 pub fn build_remote_git_probe_ssh_args(
     ssh_alias: &str,
     remote_host_config: Option<&RemoteHostConfig>,
     dir: &str,
 ) -> Vec<String> {
     let remote_cmd = build_remote_git_probe_command(dir);
+    let (alive_interval, alive_count) = match remote_host_config {
+        Some(config) => (
+            config.server_alive_interval_secs,
+            config.server_alive_count_max,
+        ),
+        None => (
+            DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
+            DEFAULT_SERVER_ALIVE_COUNT_MAX,
+        ),
+    };
     let mut args = vec![
         "-T".to_string(),
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),
         format!("ConnectTimeout={DEFAULT_SSH_CONNECT_TIMEOUT_SECS}"),
+        "-o".to_string(),
+        format!("ServerAliveInterval={alive_interval}"),
+        "-o".to_string(),
+        format!("ServerAliveCountMax={alive_count}"),
     ];
 
     if let Some(config) = remote_host_config {
         let control_path = default_control_socket_path(config)
             .to_string_lossy()
             .into_owned();
-        let persist_value = if config.control_persist_secs == 0 {
-            "no".to_string()
-        } else {
-            config.control_persist_secs.to_string()
-        };
         let compression_value = if config.compression { "yes" } else { "no" };
         args.extend([
             "-o".to_string(),
-            "ControlMaster=auto".to_string(),
+            "ControlMaster=no".to_string(),
             "-o".to_string(),
             format!("ControlPath={control_path}"),
-            "-o".to_string(),
-            format!("ControlPersist={persist_value}"),
             "-o".to_string(),
             format!("Compression={compression_value}"),
         ]);
@@ -406,8 +416,9 @@ pub fn build_remote_git_probe_ssh_args(
 /// Classifies the exit status and output of a remote `ssh ... git remote get-url origin` probe.
 ///
 /// Returns `Ok(Some(slug))` for a GitHub remote, `Ok(None)` for a non-git directory or non-GitHub
-/// remote (safe to negative-cache), and `Err` for SSH transport/signal failures so transient
-/// connection drops never poison the directory cache.
+/// remote (`1..=125` or `128`, safe to negative-cache), and `Err` for shell exec errors (`126`/`127`),
+/// signal kills (`>= 129`), or SSH transport failures (`255`) so transient or environment errors
+/// never poison the directory cache.
 pub fn classify_remote_git_probe_output(
     exit_code: Option<i32>,
     stdout: &str,
@@ -415,19 +426,19 @@ pub fn classify_remote_git_probe_output(
 ) -> Result<Option<RepoSlug>, CoreError> {
     match exit_code {
         Some(0) => Ok(parse_github_remote_url(stdout)),
-        Some(SSH_TRANSPORT_FAILURE_EXIT_CODE) | None => {
+        Some(1..=POSIX_MAX_COMMAND_EXIT_CODE | GIT_FATAL_EXIT_CODE) => Ok(None),
+        _ => {
             let trimmed = stderr.trim();
             let detail = if trimmed.is_empty() {
                 match exit_code {
-                    Some(code) => format!("ssh exited with code {code}"),
-                    None => "ssh terminated by signal".to_string(),
+                    Some(code) => format!("remote probe exited with code {code}"),
+                    None => "remote probe terminated by signal".to_string(),
                 }
             } else {
                 trimmed.to_string()
             };
             Err(CoreError::backend("remote git probe", detail))
         }
-        Some(_) => Ok(None),
     }
 }
 

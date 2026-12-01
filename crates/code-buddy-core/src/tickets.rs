@@ -862,6 +862,10 @@ pub fn decode_working_directory_path(raw: &str) -> Option<String> {
         trimmed.to_string()
     };
 
+    if decoded.contains('\0') {
+        return None;
+    }
+
     let stripped = decoded.trim_end_matches('/');
     if stripped.is_empty() {
         if decoded.starts_with('/') {

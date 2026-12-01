@@ -388,25 +388,34 @@ fn local_pty_session_backend_tracks_live_working_directory_without_osc7() -> Res
         GhosttyTerminalBackend::new,
     );
 
-    // Spawn plain `/bin/sh` with `working_directory: None` in the controller initially by passing `dir_a`,
-    // then verifying live `cd` to `dir_b` updates `Session.working_directory` with zero OSC 7 sequences.
+    // Spawn plain `/bin/sh` with `working_directory: None` (matching startup / + New local sessions)
+    // and verify macOS `proc_pidinfo` populates initial cwd and live `cd` updates without OSC 7.
     let session_id = runtime.spawn_session(
         &host_id,
         "sh-cwd".into(),
         Some("/bin/sh".into()),
         Vec::new(),
-        Some(canonical_a.clone()),
+        None,
     )?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .and_then(|s| s.working_directory.as_deref()),
+        None
+    );
 
     let init_deadline = Instant::now() + Duration::from_secs(5);
     let mut saw_initial_cwd = false;
+    let mut now_ms = 0_u64;
     while Instant::now() < init_deadline {
-        let _ = runtime.pump_events_at(0)?;
+        now_ms = now_ms.saturating_add(1_000);
+        let _ = runtime.pump_events_at(now_ms)?;
         if runtime
-            .session_backend()
-            .session_working_directory(session_id)
-            .as_deref()
-            == Some(canonical_a.as_str())
+            .controller()
+            .session(session_id)
+            .and_then(|s| s.working_directory.as_deref())
+            .is_some_and(|dir| !dir.is_empty())
         {
             saw_initial_cwd = true;
             break;
@@ -415,10 +424,12 @@ fn local_pty_session_backend_tracks_live_working_directory_without_osc7() -> Res
     }
     assert!(
         saw_initial_cwd,
-        "expected LocalPtySessionBackend::session_working_directory to report {canonical_a:?}"
+        "expected LocalPtySessionBackend::session_working_directory to populate initial cwd when spawned with None"
     );
 
-    runtime.send_paste_to_active(&format!("cd '{canonical_b}' && printf 'CB_CD_%s\\n' OK"))?;
+    runtime.send_paste_to_active(&format!(
+        "cd '{canonical_a}' && cd '{canonical_b}' && printf 'CB_CD_%s\\n' OK"
+    ))?;
     runtime.send_key_to_active(&TerminalKeyInput {
         key: "enter".into(),
         key_char: None,
@@ -426,7 +437,6 @@ fn local_pty_session_backend_tracks_live_working_directory_without_osc7() -> Res
     })?;
 
     let cd_deadline = Instant::now() + Duration::from_secs(5);
-    let mut now_ms = 1_000_u64;
     let mut saw_updated_cwd = false;
     while Instant::now() < cd_deadline {
         now_ms = now_ms.saturating_add(1_000);

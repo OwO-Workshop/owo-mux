@@ -511,6 +511,11 @@ fn decode_working_directory_normalizes_osc7_uris_and_trailing_slashes() {
         decode_working_directory_path("file://localhost/bad%ZZescape"),
         None
     );
+    assert_eq!(
+        decode_working_directory_path("file://localhost/bad%00path"),
+        None
+    );
+    assert_eq!(decode_working_directory_path("/bad\0path"), None);
 }
 
 #[test]

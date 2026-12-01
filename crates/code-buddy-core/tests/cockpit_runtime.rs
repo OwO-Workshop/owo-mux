@@ -3,6 +3,7 @@
 use code_buddy_core::{
     CockpitRuntime, CoreError, Host, HostId, KeyModifiers, SessionBackend, SessionStatus,
     SimSessionBackend, SimTerminalBackend, TerminalKeyInput, TerminalSize,
+    WORKING_DIRECTORY_POLL_INTERVAL_MS,
 };
 
 type SimRuntime = CockpitRuntime<SimSessionBackend, SimTerminalBackend>;
@@ -203,8 +204,20 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
     let remote_host_id = HostId::new("mini");
     runtime.register_host(Host::remote_ssh(remote_host_id.clone(), "Mac Mini", "mini"))?;
 
+    // Initial spawn/adopt paths are normalized immediately (trailing slashes & OSC 7 URIs).
     let local_id = runtime.spawn_local_session("zsh".into(), None)?;
-    let adopted_id = runtime.adopt_session(&remote_host_id, "mini:0".into(), None)?;
+    let adopted_id = runtime.adopt_session(
+        &remote_host_id,
+        "mini:0".into(),
+        Some("file://mini.local/Volumes/Tabletop/".into()),
+    )?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_id)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/Volumes/Tabletop")
+    );
     let viewport_size = runtime.viewport_size();
     // Re-register adopted session in the sim backend so sim can report its polled cwd.
     runtime
@@ -243,14 +256,14 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
         Some("/Volumes/Tabletop/Office/blog")
     );
 
-    // Update cwd on both sessions; before the 1000ms boundary (100 + 999 = 1099), poll is throttled.
+    // Update cwd on both sessions; before the poll interval boundary, poll is throttled.
     runtime
         .session_backend_mut()
         .set_working_directory(local_id, Some("/Volumes/Tabletop/Office/other-repo".into()))?;
     runtime
         .session_backend_mut()
         .set_working_directory(adopted_id, Some("/Volumes/Tabletop/Office/health".into()))?;
-    assert!(!runtime.pump_events_at(1_099)?);
+    assert!(!runtime.pump_events_at(100 + WORKING_DIRECTORY_POLL_INTERVAL_MS - 1)?);
     assert_eq!(
         runtime
             .controller()
@@ -259,8 +272,8 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
         Some("/Volumes/Tabletop/Office/code-buddy")
     );
 
-    // At the 1000ms boundary (100 + 1000 = 1100), both local and adopted sessions refresh.
-    assert!(runtime.pump_events_at(1_100)?);
+    // At the poll interval boundary, both local and adopted sessions refresh.
+    assert!(runtime.pump_events_at(100 + WORKING_DIRECTORY_POLL_INTERVAL_MS)?);
     assert_eq!(
         runtime
             .controller()
@@ -276,7 +289,40 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
         Some("/Volumes/Tabletop/Office/health")
     );
 
-    // Explicit immediate refresh updates active session without waiting for the 1000ms timer.
+    // OSC 7 updates take precedence over unchanged backend polls, while explicit refresh forces resync.
+    runtime.focus_session(local_id)?;
+    runtime.session_backend_mut().push_output(
+        local_id,
+        b"\x1b]7;file://nested/opt/remote-dir\x07".to_vec(),
+    )?;
+    assert!(runtime.pump_events_at(100 + WORKING_DIRECTORY_POLL_INTERVAL_MS * 2)?);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(local_id)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/opt/remote-dir")
+    );
+    // Unchanged backend poll at next interval does not clobber fresher OSC 7.
+    assert!(!runtime.pump_events_at(100 + WORKING_DIRECTORY_POLL_INTERVAL_MS * 3)?);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(local_id)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/opt/remote-dir")
+    );
+    // Explicit refresh (clicking Current Repo) forces resync back to live backend cwd.
+    assert!(runtime.refresh_active_session_working_directory()?);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(local_id)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/Volumes/Tabletop/Office/other-repo")
+    );
+
+    // Explicit immediate refresh also picks up a brand-new backend cwd without waiting for the timer.
     runtime.focus_session(adopted_id)?;
     runtime
         .session_backend_mut()

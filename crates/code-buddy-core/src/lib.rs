@@ -57,8 +57,9 @@ pub use error::CoreError;
 pub use host_config::{
     CodeBuddyConfig, DEFAULT_CONTROL_PERSIST_SECS, DEFAULT_SERVER_ALIVE_COUNT_MAX,
     DEFAULT_SERVER_ALIVE_INTERVAL_SECS, DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
-    DEFAULT_TMUX_SESSION_NAME, HostConfigError, MAX_CONTROL_PATH_BYTES, RemoteHostConfig,
-    build_remote_tmux_command, build_ssh_control_args, default_control_socket_path,
+    DEFAULT_TMUX_SESSION_NAME, HostConfigError, MAX_CONTROL_PATH_BYTES,
+    REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig, build_remote_tmux_command,
+    build_ssh_control_args, default_control_socket_path,
 };
 pub use input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
 pub use json::{

@@ -110,10 +110,13 @@ where
         title: String,
         working_directory: Option<String>,
     ) -> Result<SessionId, CoreError> {
+        let normalized_dir = working_directory
+            .as_deref()
+            .and_then(decode_working_directory_path);
         let previous_active = self.controller.active_session_id();
         let session_id = self
             .controller
-            .create_session(host_id, title, working_directory)?;
+            .create_session(host_id, title, normalized_dir)?;
 
         let terminal = match (self.terminal_factory)(self.viewport_size) {
             Ok(terminal) => terminal,
@@ -140,10 +143,13 @@ where
         args: Vec<String>,
         working_directory: Option<String>,
     ) -> Result<SessionId, CoreError> {
+        let normalized_dir = working_directory
+            .as_deref()
+            .and_then(decode_working_directory_path);
         let previous_active = self.controller.active_session_id();
-        let session_id =
-            self.controller
-                .create_session(host_id, title, working_directory.clone())?;
+        let session_id = self
+            .controller
+            .create_session(host_id, title, normalized_dir.clone())?;
 
         let terminal = match (self.terminal_factory)(self.viewport_size) {
             Ok(terminal) => terminal,
@@ -159,7 +165,7 @@ where
             host_id: host_id.clone(),
             program,
             args,
-            working_directory,
+            working_directory: normalized_dir,
             initial_size: self.viewport_size,
         });
 
@@ -449,6 +455,7 @@ where
 
     /// Immediately probes the active Session's OS/transport working directory without waiting for the poll interval.
     ///
+    /// Forces synchronization with the live backend directory even if an earlier OSC 7 sequence diverged.
     /// Returns `Ok(true)` if the active Session's tracked `working_directory` changed.
     pub fn refresh_active_session_working_directory(&mut self) -> Result<bool, CoreError> {
         let Some(active_id) = self.controller.active_session_id() else {
@@ -461,7 +468,7 @@ where
         {
             return Ok(false);
         }
-        self.poll_session_working_directory(active_id)
+        self.poll_session_working_directory(active_id, true)
     }
 
     /// Captures a renderable snapshot for the currently focused Session, if any.
@@ -620,7 +627,7 @@ where
             }
 
             if should_poll_working_directory {
-                match self.poll_session_working_directory(session_id) {
+                match self.poll_session_working_directory(session_id, false) {
                     Ok(updated) => changed |= updated,
                     Err(err) if first_error.is_none() => first_error = Some(err),
                     Err(_) => {}
@@ -652,7 +659,11 @@ where
         }
     }
 
-    fn poll_session_working_directory(&mut self, session_id: SessionId) -> Result<bool, CoreError> {
+    fn poll_session_working_directory(
+        &mut self,
+        session_id: SessionId,
+        force: bool,
+    ) -> Result<bool, CoreError> {
         let Some(raw_dir) = self.session_backend.session_working_directory(session_id) else {
             return Ok(false);
         };
@@ -670,7 +681,7 @@ where
             .session(session_id)
             .is_some_and(|session| session.working_directory.is_none());
 
-        if !backend_changed && !controller_missing {
+        if !force && !backend_changed && !controller_missing {
             return Ok(false);
         }
 
