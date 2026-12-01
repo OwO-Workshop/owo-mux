@@ -1,6 +1,6 @@
 # `code-buddy-app`
 
-Native macOS Apple Silicon GPUI 4-panel desktop shell and real OS/VT adapters for Code Buddy.
+Native macOS Apple Silicon GPUI desktop shell (full-height Terminal, Left Sidebar with inline animated Buddies and footer controls, collapsible Right Tickets Panel) and real OS/VT adapters for Code Buddy.
 
 ## Adapters
 

@@ -7,7 +7,9 @@ use code_buddy_core::{SessionStatus, ThemeColors};
 
 pub(crate) use artifact_webview::{ArtifactPanelHost, render_artifact_panel};
 pub(crate) use buddies_sliver::{
-    BuddiesSliverState, KeepAlivePanelProps, render_buddies_sliver_panel, render_keep_alive_popover,
+    BUDDY_META_FONT_PX, BUDDY_META_LINE_HEIGHT_PX, BuddiesSliverState, KeepAlivePanelProps,
+    render_keep_alive_popover, render_lid_safe_badge, render_sidebar_footer_controls,
+    resolve_buddy_sprite_source,
 };
 pub(crate) use sidebar::render_sidebar_panel;
 pub(crate) use tickets::{TicketsPanelState, render_tickets_panel};

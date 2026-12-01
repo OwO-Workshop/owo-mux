@@ -1,20 +1,29 @@
 use std::time::Duration;
 
-use code_buddy_core::{CockpitController, HostKind, SessionId, SessionStatus, ThemeColors};
+use code_buddy_core::{
+    CockpitController, HostKind, PanelSlot, SessionId, SessionStatus, ThemeColors,
+};
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, MouseButton, SharedString, div, prelude::*,
-    pulsating_between, px, rgb,
+    Animation, AnimationExt, AnyElement, Context, ImageSource, MouseButton, SharedString, Window,
+    div, img, prelude::*, pulsating_between, px, rgb,
 };
 
+use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::status_color;
+use crate::panels::{
+    BUDDY_META_FONT_PX, BUDDY_META_LINE_HEIGHT_PX, BuddiesSliverState, KeepAlivePanelProps,
+    render_lid_safe_badge, render_sidebar_footer_controls, resolve_buddy_sprite_source,
+    status_color,
+};
 use crate::theme;
 
 /// Maximum number of Sessions directly reachable via `Cmd+1..9` shortcuts.
 const MAX_NUMBERED_SESSION_SHORTCUTS: usize = 9;
+/// Maximum width in logical pixels of the inline remote Host badge on a Sidebar Session row.
+const HOST_BADGE_MAX_WIDTH_PX: f32 = 56.0;
 
-/// Renders a color-coded Sidebar status ring: emerald (`Running`), pulsing amber
-/// (`NeedsAttention`), dimmed hollow ring (`Stopped`), or red (`Error`).
+/// Renders a color-coded Sidebar status ring when inline Buddy sprites are hidden:
+/// emerald (`Running`), pulsing amber (`NeedsAttention`), dimmed hollow ring (`Stopped`), or red (`Error`).
 fn render_status_ring(
     session_id: SessionId,
     status: SessionStatus,
@@ -59,15 +68,101 @@ fn render_status_ring(
     filled_ring.into_any_element()
 }
 
-/// Renders the Left Sidebar Panel listing Hosts and live Sessions.
+/// Renders the compact corner status dot anchored to an inline Sidebar Buddy sprite.
+fn render_buddy_status_dot(
+    session_id: SessionId,
+    status: SessionStatus,
+    row_bg_hex: u32,
+    colors: ThemeColors,
+) -> AnyElement {
+    let dot_color = status_color(status, colors);
+    if status == SessionStatus::Stopped {
+        return div()
+            .absolute()
+            .bottom_0()
+            .right_0()
+            .size(px(theme::SIDEBAR_BUDDY_STATUS_DOT_PX))
+            .rounded_full()
+            .bg(rgb(row_bg_hex))
+            .border_2()
+            .border_color(rgb(dot_color))
+            .opacity(theme::STOPPED_RING_OPACITY)
+            .into_any_element();
+    }
+
+    let filled_dot = div()
+        .absolute()
+        .bottom_0()
+        .right_0()
+        .size(px(theme::SIDEBAR_BUDDY_STATUS_DOT_PX))
+        .rounded_full()
+        .bg(rgb(dot_color))
+        .border_1()
+        .border_color(rgb(row_bg_hex));
+
+    if status == SessionStatus::NeedsAttention {
+        return filled_dot
+            .with_animation(
+                SharedString::from(format!("buddy-attention-dot-pulse-{}", session_id.raw())),
+                Animation::new(Duration::from_millis(theme::ATTENTION_PULSE_DURATION_MS))
+                    .repeat()
+                    .with_easing(pulsating_between(
+                        theme::ATTENTION_PULSE_MIN_OPACITY,
+                        theme::ATTENTION_PULSE_MAX_OPACITY,
+                    )),
+                |dot, opacity| dot.opacity(opacity),
+            )
+            .into_any_element();
+    }
+
+    filled_dot.into_any_element()
+}
+
+/// Renders an animated Fitness Frenzy Buddy sprite at exact 1:1 Retina pixel scale with a corner status dot.
+fn render_inline_buddy_sprite(
+    session_id: SessionId,
+    status: SessionStatus,
+    sprite_source: Option<ImageSource>,
+    row_bg_hex: u32,
+    colors: ThemeColors,
+) -> AnyElement {
+    let sprite_element = match sprite_source {
+        Some(source) => img(source)
+            .size(px(BUDDY_SPRITE_LOGICAL_PX))
+            .into_any_element(),
+        None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
+    };
+
+    div()
+        .relative()
+        .flex_shrink_0()
+        .size(px(BUDDY_SPRITE_LOGICAL_PX))
+        .child(sprite_element)
+        .child(render_buddy_status_dot(
+            session_id, status, row_bg_hex, colors,
+        ))
+        .into_any_element()
+}
+
+/// Renders the Left Sidebar Panel listing Hosts, live Sessions with inline animated Buddies, and footer controls.
 pub(crate) fn render_sidebar_panel(
     controller: &CockpitController,
+    buddies_state: &mut BuddiesSliverState,
+    now_ms: u64,
+    keep_alive_props: KeepAlivePanelProps<'_>,
     colors: ThemeColors,
+    window: &mut Window,
     cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let active_id = controller.active_session_id();
     let sessions = controller.sessions();
     let unread_count = controller.unread_attention_count();
+    let buddies_visible = controller.is_panel_visible(PanelSlot::BuddiesSliver);
+    let projected_buddies = if buddies_visible {
+        buddies_state.controller.project_buddies(controller, now_ms)
+    } else {
+        Vec::new()
+    };
     let hosts = controller.hosts();
     let remote_hosts: Vec<_> = hosts
         .iter()
@@ -119,12 +214,76 @@ pub(crate) fn render_sidebar_panel(
         } else {
             colors.bg_panel
         };
+        let row_bg_hex = if is_active {
+            colors.bg_surface_active
+        } else {
+            colors.bg_panel
+        };
 
         let title_color = if session.status == SessionStatus::Stopped {
             colors.text_muted
         } else {
             colors.text_primary
         };
+
+        let matching_buddy = projected_buddies
+            .get(index)
+            .filter(|buddy| buddy.session_id == session_id);
+
+        let leading_indicator = if let Some(buddy) = matching_buddy {
+            let sprite_source =
+                resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites, window, cx);
+            render_inline_buddy_sprite(
+                session_id,
+                session.status,
+                sprite_source,
+                row_bg_hex,
+                colors,
+            )
+        } else {
+            render_status_ring(session_id, session.status, colors)
+        };
+
+        let buddy_lid_safe = matching_buddy.and_then(|buddy| buddy.lid_safe_badge.clone());
+        let buddy_note = matching_buddy.and_then(|buddy| buddy.note.clone());
+        let has_meta_line = buddy_lid_safe.is_some() || buddy_note.is_some();
+
+        let mut title_column = div().flex().flex_col().flex_1().min_w_0().child(
+            div()
+                .text_sm()
+                .text_color(rgb(title_color))
+                .truncate()
+                .child(session.title.clone()),
+        );
+
+        if has_meta_line {
+            let mut meta_row = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .min_w_0()
+                .overflow_hidden();
+            if let Some(badge_label) = buddy_lid_safe {
+                meta_row = meta_row.child(render_lid_safe_badge(badge_label, true, colors));
+            }
+            if let Some(note) = buddy_note {
+                meta_row = meta_row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(rgb(colors.bg_window))
+                        .text_size(px(BUDDY_META_FONT_PX))
+                        .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+                        .text_color(rgb(colors.text_secondary))
+                        .child(note),
+                );
+            }
+            title_column = title_column.child(meta_row);
+        }
 
         let row = div()
             .id(SharedString::from(format!(
@@ -134,18 +293,15 @@ pub(crate) fn render_sidebar_panel(
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
-            .px_2p5()
-            .py_1p5()
+            .gap_1p5()
+            .px_2()
+            .when(matching_buddy.is_some(), |el| el.py_0p5())
+            .when(matching_buddy.is_none(), |el| el.py_1p5())
             .rounded_md()
             .cursor_pointer()
             .border_1()
             .border_color(rgb(row_border_color))
-            .bg(if is_active {
-                rgb(colors.bg_surface_active)
-            } else {
-                rgb(colors.bg_panel)
-            })
+            .bg(rgb(row_bg_hex))
             .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
             .on_mouse_down(
                 MouseButton::Left,
@@ -157,28 +313,22 @@ pub(crate) fn render_sidebar_panel(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .flex_1()
                     .min_w_0()
-                    .child(render_status_ring(session_id, session.status, colors))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(title_color))
-                            .truncate()
-                            .child(session.title.clone()),
-                    ),
+                    .child(leading_indicator)
+                    .child(title_column),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_1()
                     .flex_shrink_0()
                     .when(!remote_hosts.is_empty(), |el| {
                         el.child(
                             div()
-                                .max_w(px(64.0))
+                                .max_w(px(HOST_BADGE_MAX_WIDTH_PX))
                                 .truncate()
                                 .px_1p5()
                                 .py_0p5()
@@ -232,6 +382,13 @@ pub(crate) fn render_sidebar_panel(
         session_list = session_list.child(row);
     }
 
+    if buddies_visible {
+        // Release any FIFO-evicted custom sprite handles from GPUI's global asset cache.
+        for evicted in buddies_state.sprites.drain_evicted_custom_images() {
+            evicted.remove_asset(cx);
+        }
+    }
+
     if sessions.is_empty() {
         session_list = session_list.child(
             div()
@@ -243,6 +400,8 @@ pub(crate) fn render_sidebar_panel(
                 .child("No active Sessions. Press ⌘N or click + New."),
         );
     }
+
+    let footer_controls = render_sidebar_footer_controls(controller, keep_alive_props, colors, cx);
 
     div()
         .flex_shrink_0()
@@ -260,7 +419,7 @@ pub(crate) fn render_sidebar_panel(
                 .items_center()
                 .justify_between()
                 .px_3()
-                .h(px(theme::BUDDIES_SLIVER_HEIGHT_PX))
+                .h(px(theme::PANEL_HEADER_HEIGHT_PX))
                 .border_b_1()
                 .border_color(rgb(colors.border_subtle))
                 .child(
@@ -382,11 +541,12 @@ pub(crate) fn render_sidebar_panel(
                 }),
         )
         .child(session_list)
+        .child(footer_controls)
         .child(
             div()
                 .flex_shrink_0()
                 .px_3()
-                .py_2()
+                .py_1p5()
                 .border_t_1()
                 .border_color(rgb(colors.border_subtle))
                 .text_xs()

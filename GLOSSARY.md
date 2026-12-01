@@ -17,7 +17,7 @@ A modular, dockable UI region inside the Code Buddy window (such as the Sidebar,
 _Avoid_: Widget, view, window, plugin
 
 **Buddy**:
-The animated Fitness Frenzy pixel-art character (`Mumbo`, `Crypto`, `LilCoach`, `Jumper`, `Shiney`, `MrMelts`, `Cake`, `Caky3`, `MiniCoach`, plus trophy cups `Bronze`/`Silver`/`Gold`/`Diamond`) representing a single Session inside the top-middle Buddies sliver, visually reflecting that Session's live state and linked Ticket.
+The animated Fitness Frenzy pixel-art character (`Mumbo`, `Crypto`, `LilCoach`, `Jumper`, `Shiney`, `MrMelts`, `Cake`, `Caky3`, `MiniCoach`, plus trophy cups `Bronze`/`Silver`/`Gold`/`Diamond`) representing a single Session inline on its Left Sidebar row, visually reflecting that Session's live state and linked Ticket.
 _Avoid_: Avatar, mascot, sprite, pet
 
 **Ticket**:

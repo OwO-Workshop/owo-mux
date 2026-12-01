@@ -2237,7 +2237,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "buddies_sliver",
                         SchemaType::Scalar("boolean"),
-                        "Show/hide the top-middle Buddies sliver",
+                        "Show/hide inline Buddy sprites on Sidebar Session rows",
                     ),
                     (
                         "tickets",
