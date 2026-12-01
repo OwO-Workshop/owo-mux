@@ -11,6 +11,7 @@ mod input;
 mod json;
 mod power;
 mod runtime;
+mod selection;
 mod session_backend;
 mod state_detector;
 mod terminal;
@@ -75,6 +76,10 @@ pub use power::{
     classify_clamshell_behavior, lid_safe_badge_label,
 };
 pub use runtime::{CockpitRuntime, TerminalFactory, WORKING_DIRECTORY_POLL_INTERVAL_MS};
+pub use selection::{
+    TerminalCellPoint, TerminalGridGeometry, TerminalSelection, TerminalSelectionMode,
+    extract_selected_text, hit_test_terminal_cell,
+};
 #[cfg(any(test, feature = "sim"))]
 pub use session_backend::SimSessionBackend;
 pub use session_backend::{
@@ -88,10 +93,10 @@ pub use state_detector::{
 #[cfg(any(test, feature = "sim"))]
 pub use terminal::SimTerminalBackend;
 pub use terminal::{
-    DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, ProgramStatusEvent,
-    ProgramStatusState, ShellIntegrationEvent, TerminalBackend, TerminalCell, TerminalCellStyle,
-    TerminalCursor, TerminalEvent, TerminalPalette, TerminalProgressState, TerminalRgb,
-    TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot,
+    DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, MAX_OSC52_CLIPBOARD_BYTES,
+    ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent, TerminalBackend, TerminalCell,
+    TerminalCellStyle, TerminalCursor, TerminalEvent, TerminalPalette, TerminalProgressState,
+    TerminalRgb, TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot,
 };
 pub use theme::{ThemeColors, ThemeOverrides, ThemePreset};
 #[cfg(any(test, feature = "sim"))]

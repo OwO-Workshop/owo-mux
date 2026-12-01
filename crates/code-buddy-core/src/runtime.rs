@@ -9,7 +9,8 @@ use crate::state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, SessionStateDetector, status_for_exit_code,
 };
 use crate::terminal::{
-    TerminalBackend, TerminalEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
+    MAX_OSC52_CLIPBOARD_BYTES, TerminalBackend, TerminalEvent, TerminalScroll, TerminalSize,
+    TerminalSnapshot,
 };
 use crate::tickets::decode_working_directory_path;
 
@@ -38,6 +39,7 @@ where
     detectors: HashMap<SessionId, SessionStateDetector>,
     reported_focus: HashMap<SessionId, bool>,
     last_backend_working_directories: HashMap<SessionId, String>,
+    pending_clipboard_write: Option<String>,
     deferred_errors: Vec<CoreError>,
     terminal_factory: TerminalFactory<T>,
     viewport_size: TerminalSize,
@@ -68,6 +70,7 @@ where
             detectors: HashMap::new(),
             reported_focus: HashMap::new(),
             last_backend_working_directories: HashMap::new(),
+            pending_clipboard_write: None,
             deferred_errors: Vec::new(),
             terminal_factory,
             viewport_size,
@@ -479,12 +482,17 @@ where
         }
     }
 
-    /// Extracts trimmed visible text from the active Session's terminal viewport (for clipboard copy).
+    /// Extracts trimmed visible text from the active Session's terminal viewport.
     pub fn active_visible_text(&mut self) -> Result<Option<String>, CoreError> {
         match self.active_terminal_mut() {
             Some(terminal) => terminal.visible_text().map(Some),
             None => Ok(None),
         }
+    }
+
+    /// Takes the latest pending write-only OSC 52 clipboard payload emitted by the active Session.
+    pub fn take_pending_clipboard_write(&mut self) -> Option<String> {
+        self.pending_clipboard_write.take()
     }
 
     /// Returns a mutable reference to the active Session's terminal backend, if any Session is focused.
@@ -564,6 +572,7 @@ where
 
     /// Reconciles focus state and DECSET 1004 reporting across all open Sessions, returning the first error without aborting siblings.
     fn reconcile_all_focus(&mut self) -> Result<bool, CoreError> {
+        self.pending_clipboard_write = None;
         let session_ids: Vec<SessionId> = self
             .controller
             .sessions()
@@ -785,6 +794,17 @@ where
                     } else {
                         Ok(())
                     }
+                }
+                TerminalEvent::ClipboardWrite(text) => {
+                    // Only honor OSC 52 when this Session is active AND the window is focused so
+                    // background tabs or unfocused windows can never overwrite the system clipboard.
+                    if self.is_session_effectively_focused(session_id)
+                        && !text.is_empty()
+                        && text.len() <= MAX_OSC52_CLIPBOARD_BYTES
+                    {
+                        self.pending_clipboard_write = Some(text);
+                    }
+                    Ok(())
                 }
                 TerminalEvent::Bell
                 | TerminalEvent::DesktopNotification { .. }

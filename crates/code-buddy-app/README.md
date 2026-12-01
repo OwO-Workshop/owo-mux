@@ -15,7 +15,7 @@ Native macOS Apple Silicon GPUI desktop shell (full-height Terminal, Left Sideba
 ## Build Notes
 
 - `gpui = "=0.2.2"` is built with `features = ["font-kit", "runtime_shaders"]` so Metal shaders compile at launch through macOS's built-in Metal framework without requiring Xcode's optional `MetalToolchain` download.
-- `Cmd+C` copies the active terminal's visible viewport text until mouse selection lands in a follow-up slice.
+- Terminal selection supports click-drag, double-click word, triple-click logical line (across soft wraps), Shift+click extension, right-click Copy/Paste, `Cmd+A` / `Cmd+C`, and write-only OSC 52 (capped at 256 KiB, active focused Session only).
 
 ## Keyboard Shortcuts
 
@@ -26,7 +26,8 @@ Native macOS Apple Silicon GPUI desktop shell (full-height Terminal, Left Sideba
 - `Cmd+Shift+U` — focus next `NeedsAttention` Session
 - `Cmd+B` / `Cmd+Shift+T` — toggle collapsible Right Tickets Panel
 - `Cmd+Shift+0` — reset Panel layout back to defaults
-- `Cmd+C` / `Cmd+V` — copy visible terminal text / paste (with bracketed paste)
+- `Cmd+A` — select all visible terminal rows
+- `Cmd+C` / `Cmd+V` — copy active terminal selection / paste (with bracketed paste)
 - `Cmd+Q` — quit Code Buddy
 
 ## Running locally

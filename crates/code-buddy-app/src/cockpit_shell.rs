@@ -19,8 +19,8 @@ use code_buddy_core::{
 };
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton,
-    Pixels, ScrollDelta, ScrollWheelEvent, Subscription, Task, Window, canvas, div, prelude::*, px,
-    rgb,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent,
+    Size, Subscription, Task, Window, canvas, div, prelude::*, px, rgb,
 };
 
 use crate::control_socket::UnixControlListener;
@@ -34,9 +34,11 @@ use crate::panels::{
 };
 use crate::remote_tmux::{MultiHostSessionBackend, RemoteTmuxSessionBackend};
 use crate::terminal_canvas::{
-    TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, compute_terminal_size_from_pixels,
-    measure_cell_width, paint_terminal_snapshot,
+    TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, TerminalSelectionState,
+    clamp_context_menu_origin, compute_terminal_size_from_pixels, measure_cell_width,
+    paint_terminal_snapshot, resolve_selected_copy_text,
 };
+use crate::theme::{TERMINAL_CONTEXT_MENU_WIDTH_PX, terminal_selection_colors};
 use crate::worktree_dispatch::{
     build_dispatch_spawn_command, discover_git_repo_from_dir, discover_remote_git_repo_from_dir,
     prepare_worktree_for_host,
@@ -109,6 +111,8 @@ pub struct CockpitShell {
     cached_snapshot: Option<TerminalSnapshot>,
     /// Marks `cached_snapshot` stale after PTY output, resize, input, scroll, or Session switches.
     snapshot_dirty: bool,
+    /// Cached terminal geometry, drag/click selection state, and right-click context menu anchor.
+    terminal_selection: TerminalSelectionState,
     /// Sub-line vertical scroll remainder carried across high-resolution macOS trackpad wheel events.
     scroll_pixel_remainder: f32,
     /// Monotonic counter appended to default labels of newly spawned Sessions (`#2`, `#3`, ...).
@@ -257,6 +261,9 @@ impl CockpitShell {
         let activation_subscription = cx.observe_window_activation(window, |shell, window, cx| {
             let is_active = window.is_window_active();
             shell.window_is_active = is_active;
+            if !is_active {
+                shell.terminal_selection.end_interaction();
+            }
             if let Err(err) = shell.runtime.set_window_focused(is_active) {
                 shell.last_error = Some(err.to_string());
             }
@@ -281,6 +288,10 @@ impl CockpitShell {
                             shell.last_error = Some(err.to_string());
                             should_notify = true;
                         }
+                    }
+
+                    if let Some(clipboard_text) = shell.runtime.take_pending_clipboard_write() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(clipboard_text));
                     }
 
                     if shell.sync_active_session_repo_if_cwd_changed(cx) {
@@ -376,6 +387,7 @@ impl CockpitShell {
             focus_handle,
             cached_snapshot: None,
             snapshot_dirty: true,
+            terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             scroll_pixel_remainder: 0.0,
             next_session_label_number: INITIAL_SESSION_LABEL_NUMBER,
             artifact_panel: ArtifactPanelHost::new(),
@@ -932,6 +944,9 @@ impl CockpitShell {
                     Ok(payload) => {
                         self.last_error = None;
                         self.snapshot_dirty = true;
+                        if self.runtime.controller().active_session_id() == Some(session_id) {
+                            self.terminal_selection.clear();
+                        }
                         (Ok(payload), true)
                     }
                     Err(err) => (Err(err), false),
@@ -2002,6 +2017,9 @@ impl CockpitShell {
     /// Toggles visibility of the Keep Alive clamshell popover, immediately refreshing power telemetry when opened.
     pub(crate) fn toggle_keep_alive_popover(&mut self, cx: &mut Context<Self>) {
         self.keep_alive_popover_open = !self.keep_alive_popover_open;
+        if self.keep_alive_popover_open {
+            self.terminal_selection.dismiss_context_menu();
+        }
         self.power_poll_ticks = 0;
         if self.keep_alive_popover_open {
             self.poll_keep_alive_environment();
@@ -2147,10 +2165,16 @@ impl CockpitShell {
         bounds: Bounds<gpui::Pixels>,
         cell_width_px: f32,
         cx: &mut Context<Self>,
-    ) -> Option<TerminalSnapshot> {
+    ) -> (
+        Option<TerminalSnapshot>,
+        Option<code_buddy_core::TerminalSelection>,
+    ) {
         let previous_error = self.last_error.clone();
+        self.terminal_selection
+            .update_geometry(bounds, cell_width_px);
         let width_px = f32::from(bounds.size.width);
         let height_px = f32::from(bounds.size.height);
+        let mut needs_notify = false;
 
         // Guard against transient 0x0 or minimized bounds so live PTYs are never crushed to 1x1.
         let min_usable = TERMINAL_PADDING_PX * 2.0 + 1.0;
@@ -2164,10 +2188,21 @@ impl CockpitShell {
             if self.runtime.controller().sessions().is_empty() {
                 self.cached_snapshot = None;
                 self.snapshot_dirty = false;
-                return None;
+                if self.terminal_selection.clear() {
+                    cx.notify();
+                }
+                return (None, None);
             }
+            let previous_size = self.runtime.viewport_size();
             match self.runtime.resize_viewport(target_size) {
                 Ok(()) => {
+                    if target_size != previous_size {
+                        let had_menu = self.terminal_selection.dismiss_context_menu();
+                        self.terminal_selection.clear();
+                        if had_menu {
+                            needs_notify = true;
+                        }
+                    }
                     if self.cached_snapshot.as_ref().is_none_or(|snap| {
                         snap.cols != target_size.cols() || snap.rows != target_size.rows()
                     }) {
@@ -2193,10 +2228,147 @@ impl CockpitShell {
             }
         }
 
-        if self.last_error != previous_error {
+        if needs_notify || self.last_error != previous_error {
             cx.notify();
         }
-        self.cached_snapshot.clone()
+        let active_selection = self
+            .terminal_selection
+            .selection_for(self.runtime.controller().active_session_id());
+        (self.cached_snapshot.clone(), active_selection)
+    }
+
+    fn selected_terminal_text(&self) -> Option<String> {
+        let active_selection = self
+            .terminal_selection
+            .selection_for(self.runtime.controller().active_session_id());
+        resolve_selected_copy_text(self.cached_snapshot.as_ref(), active_selection)
+    }
+
+    fn copy_selected_terminal_text(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_terminal_text() {
+            self.last_error = None;
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste_clipboard_to_active(&mut self, cx: &mut Context<Self>) {
+        let closed_menu = self.terminal_selection.dismiss_context_menu();
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            match self.runtime.send_paste_to_active(&text) {
+                Ok(_) => {
+                    self.last_error = None;
+                    self.snapshot_dirty = true;
+                    self.terminal_selection.clear();
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    cx.notify();
+                }
+            }
+        } else if closed_menu {
+            cx.notify();
+        }
+    }
+
+    fn select_all_terminal_text(&mut self, cx: &mut Context<Self>) {
+        let Some(active_id) = self.runtime.controller().active_session_id() else {
+            return;
+        };
+        if self.snapshot_dirty || self.cached_snapshot.is_none() {
+            match self.runtime.active_snapshot() {
+                Ok(snapshot) => {
+                    self.cached_snapshot = snapshot;
+                    self.snapshot_dirty = false;
+                }
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if let Some(snapshot) = self.cached_snapshot.as_ref() {
+            self.terminal_selection.select_all(active_id, snapshot);
+            cx.notify();
+        }
+    }
+
+    fn handle_terminal_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window);
+        self.keep_alive_popover_open = false;
+        cx.stop_propagation();
+
+        let Some(active_id) = self.runtime.controller().active_session_id() else {
+            self.terminal_selection.clear();
+            cx.notify();
+            return;
+        };
+        let Some(cell) = self
+            .cached_snapshot
+            .as_ref()
+            .and_then(|snapshot| self.terminal_selection.hit_test(event.position, snapshot))
+        else {
+            self.terminal_selection.clear();
+            cx.notify();
+            return;
+        };
+
+        self.terminal_selection.handle_left_mouse_down(
+            active_id,
+            cell,
+            event.click_count,
+            event.modifiers.shift,
+        );
+        cx.notify();
+    }
+
+    fn handle_terminal_right_click(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window);
+        self.keep_alive_popover_open = false;
+        if let Some(active_id) = self.runtime.controller().active_session_id() {
+            self.terminal_selection
+                .open_context_menu(active_id, event.position);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn handle_terminal_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_selection.handle_mouse_drag(
+            self.runtime.controller().active_session_id(),
+            event.position,
+            event.dragging(),
+            self.cached_snapshot.as_ref(),
+        ) {
+            cx.notify();
+        }
+    }
+
+    fn handle_terminal_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.terminal_selection.end_drag();
     }
 
     /// Dispatches keyboard events to `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
@@ -2208,6 +2380,22 @@ impl CockpitShell {
     ) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+
+        if self
+            .terminal_selection
+            .context_menu_for(self.runtime.controller().active_session_id())
+            .is_some()
+            && !modifiers.platform
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.shift
+            && keystroke.key.as_str() == "escape"
+        {
+            self.terminal_selection.dismiss_context_menu();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
 
         if modifiers.platform {
             if self.handle_command_shortcut(
@@ -2264,9 +2452,13 @@ impl CockpitShell {
 
         match self.runtime.send_key_to_active(&input) {
             Ok(true) => {
-                self.last_error = None;
+                let cleared_error = self.last_error.take().is_some();
                 self.snapshot_dirty = true;
+                let cleared_selection = self.terminal_selection.clear();
                 cx.stop_propagation();
+                if cleared_error || cleared_selection {
+                    cx.notify();
+                }
             }
             Ok(false) => {}
             Err(err) => {
@@ -2362,36 +2554,20 @@ impl CockpitShell {
                     self.toggle_tickets_panel(cx);
                     return true;
                 }
+                "a" => {
+                    self.select_all_terminal_text(cx);
+                    return true;
+                }
                 "c" => {
-                    match self.runtime.active_visible_text() {
-                        Ok(Some(text)) if !text.is_empty() => {
-                            self.last_error = None;
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            self.last_error = Some(err.to_string());
-                            cx.notify();
-                        }
+                    let closed_menu = self.terminal_selection.dismiss_context_menu();
+                    self.copy_selected_terminal_text(cx);
+                    if closed_menu {
+                        cx.notify();
                     }
                     return true;
                 }
                 "v" => {
-                    if let Some(item) = cx.read_from_clipboard()
-                        && let Some(text) = item.text()
-                    {
-                        match self.runtime.send_paste_to_active(&text) {
-                            Ok(_) => {
-                                self.last_error = None;
-                                self.snapshot_dirty = true;
-                                cx.notify();
-                            }
-                            Err(err) => {
-                                self.last_error = Some(err.to_string());
-                                cx.notify();
-                            }
-                        }
-                    }
+                    self.paste_clipboard_to_active(cx);
                     return true;
                 }
                 _ => {}
@@ -2448,6 +2624,7 @@ impl CockpitShell {
             Ok(()) => {
                 self.last_error = None;
                 self.snapshot_dirty = true;
+                self.terminal_selection.clear();
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2459,20 +2636,29 @@ impl CockpitShell {
     /// Renders the center full-height raw Terminal canvas (plus top error banner or empty-state prompt).
     fn render_terminal_panel(&self, is_focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.theme_colors;
+        let selection_colors = terminal_selection_colors(colors);
         let shell_entity = cx.entity().clone();
         let has_active_session = self.runtime.controller().active_session_id().is_some();
 
         let terminal_surface = canvas(
             move |bounds, window, cx| {
                 let cell_width = measure_cell_width(window);
-                let snapshot = shell_entity.update(cx, |shell, cx| {
+                let (snapshot, selection) = shell_entity.update(cx, |shell, cx| {
                     shell.resize_and_snapshot(bounds, f32::from(cell_width), cx)
                 });
-                (cell_width, snapshot)
+                (cell_width, snapshot, selection)
             },
-            move |bounds, (cell_width, snapshot), window, cx| {
+            move |bounds, (cell_width, snapshot, selection), window, cx| {
                 if let Some(snapshot) = snapshot {
-                    paint_terminal_snapshot(bounds, &snapshot, cell_width, is_focused, window, cx);
+                    paint_terminal_snapshot(
+                        bounds,
+                        &snapshot,
+                        cell_width,
+                        is_focused,
+                        selection.map(|active| (active, selection_colors)),
+                        window,
+                        cx,
+                    );
                 }
             },
         )
@@ -2492,6 +2678,7 @@ impl CockpitShell {
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {
                     shell.focus_handle.focus(window);
+                    shell.terminal_selection.dismiss_context_menu();
                     cx.notify();
                 }),
             )
@@ -2511,9 +2698,24 @@ impl CockpitShell {
                 )
             })
             .child(if has_active_session {
-                div().flex_1().w_full().min_h_0().child(terminal_surface)
+                div()
+                    .id("terminal-surface-wrapper")
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(Self::handle_terminal_mouse_down),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(Self::handle_terminal_right_click),
+                    )
+                    .child(terminal_surface)
             } else {
                 div()
+                    .id("terminal-empty-placeholder")
                     .flex_1()
                     .w_full()
                     .min_h_0()
@@ -2524,6 +2726,94 @@ impl CockpitShell {
                     .text_color(rgb(colors.text_secondary))
                     .child("Press ⌘N to start a local interactive Terminal Session.")
             })
+    }
+    fn render_terminal_context_menu(
+        &self,
+        click_position: Point<Pixels>,
+        viewport_size: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = self.theme_colors;
+        let has_selection = self.selected_terminal_text().is_some();
+        let (menu_x, menu_y) = clamp_context_menu_origin(
+            f32::from(click_position.x),
+            f32::from(click_position.y),
+            f32::from(viewport_size.width),
+            f32::from(viewport_size.height),
+        );
+
+        div()
+            .id("terminal-context-menu")
+            .absolute()
+            .left(px(menu_x))
+            .top(px(menu_y))
+            .w(px(TERMINAL_CONTEXT_MENU_WIDTH_PX))
+            .py_1()
+            .rounded_md()
+            .bg(rgb(colors.bg_panel))
+            .border_1()
+            .border_color(rgb(colors.border_subtle))
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .id("terminal-context-copy")
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(if has_selection {
+                        rgb(colors.text_primary)
+                    } else {
+                        rgb(colors.text_muted)
+                    })
+                    .when(has_selection, |el| {
+                        el.cursor_pointer()
+                            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|shell, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    shell.copy_selected_terminal_text(cx);
+                                    shell.terminal_selection.dismiss_context_menu();
+                                    cx.notify();
+                                }),
+                            )
+                    })
+                    .child("Copy")
+                    .child(div().text_color(rgb(colors.text_muted)).child("⌘C")),
+            )
+            .child(
+                div()
+                    .id("terminal-context-paste")
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(rgb(colors.text_primary))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, _, _window, cx| {
+                            cx.stop_propagation();
+                            shell.paste_clipboard_to_active(cx);
+                        }),
+                    )
+                    .child("Paste")
+                    .child(div().text_color(rgb(colors.text_muted)).child("⌘V")),
+            )
     }
     /// Renders the compact bottom status strip showing WKWebView mount state and Artifact Panel launcher buttons.
     fn render_artifact_launcher_bar(
@@ -2640,8 +2930,12 @@ impl Render for CockpitShell {
             .keep_alive
             .summary(controller.hosts(), controller.sessions());
         let popover_open = sidebar_visible && self.keep_alive_popover_open;
-        let viewport_width_px = f32::from(window.viewport_size().width);
+        let viewport_size = window.viewport_size();
+        let viewport_width_px = f32::from(viewport_size.width);
         let keep_alive_error = self.keep_alive_error.clone();
+        let terminal_context_menu = self
+            .terminal_selection
+            .context_menu_for(controller.active_session_id());
         let now_ms = self.elapsed_ms();
         let sidebar_panel = sidebar_visible.then(|| {
             render_sidebar_panel(
@@ -2668,11 +2962,31 @@ impl Render for CockpitShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, _window, cx| {
+                    let mut changed = false;
                     if shell.keep_alive_popover_open {
                         shell.keep_alive_popover_open = false;
+                        changed = true;
+                    }
+                    if shell.terminal_selection.dismiss_context_menu() {
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|shell, _, _window, cx| {
+                    if shell.terminal_selection.dismiss_context_menu() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(Self::handle_terminal_mouse_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(Self::handle_terminal_mouse_up),
             )
             .size_full()
             .flex()
@@ -2714,6 +3028,9 @@ impl Render for CockpitShell {
                     colors,
                     cx,
                 ))
+            })
+            .when_some(terminal_context_menu, |el, click_pos| {
+                el.child(self.render_terminal_context_menu(click_pos, viewport_size, cx))
             })
     }
 }

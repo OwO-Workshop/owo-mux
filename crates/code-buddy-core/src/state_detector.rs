@@ -570,7 +570,8 @@ impl SessionStateDetector {
             }
             TerminalEvent::TitleChanged(_)
             | TerminalEvent::PtyWrite(_)
-            | TerminalEvent::WorkingDirectoryChanged(_) => {}
+            | TerminalEvent::WorkingDirectoryChanged(_)
+            | TerminalEvent::ClipboardWrite(_) => {}
         }
 
         self.status
