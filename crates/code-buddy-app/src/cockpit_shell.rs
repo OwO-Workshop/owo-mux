@@ -193,8 +193,8 @@ impl CockpitShell {
         Self::new_with_options(LaunchOptions::default(), window, cx)
     }
 
-    /// Initializes the desktop shell, spawns the first local PTY Session, starts the `0o600`
-    /// control Unix domain socket listener, and starts PTY polling.
+    /// Initializes the desktop shell, restores persisted local Sessions (or spawns a default local PTY Session),
+    /// starts the `0o600` control Unix domain socket listener, and starts PTY polling.
     pub fn new_with_options(
         options: LaunchOptions,
         window: &mut Window,
