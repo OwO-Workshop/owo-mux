@@ -6,6 +6,7 @@ Native macOS Apple Silicon GPUI 4-panel desktop shell and real OS/VT adapters fo
 
 - `GhosttyTerminalBackend` - implements `TerminalBackend` over `libghostty-vt 1.0` (`ghostty-vt`), linking the official prebuilt macOS arm64 static library.
 - `LocalPtySessionBackend` - implements `SessionBackend` over `portable-pty` launching the user's real login shell (`$SHELL -l`) with zero prompt injection, scrubbed nested-terminal env vars (`CLAUDECODE`, `TMUX`, `TMUX_PANE`, `ITERM_SESSION_ID`), and `LANG=en_US.UTF-8` fallback.
+- `MacOsPowerAssertion` - implements `PowerAssertion` directly via macOS `IOKit` (`IOPMAssertionCreateWithDescription` with `kIOPMAssertPreventUserIdleSystemSleep`, `IOPSCopyPowerSourcesInfo`, `IOPSGetProvidingPowerSourceType`) and `CoreGraphics` (`CGGetOnlineDisplayList`, `CGDisplayIsBuiltin`) with RAII `Drop` cleanup and zero extra crates.
 
 ## Build Notes
 
