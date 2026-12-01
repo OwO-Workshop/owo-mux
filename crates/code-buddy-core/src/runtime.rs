@@ -482,7 +482,7 @@ where
         }
     }
 
-    /// Extracts trimmed visible text from the active Session's terminal viewport (for clipboard copy).
+    /// Extracts trimmed visible text from the active Session's terminal viewport.
     pub fn active_visible_text(&mut self) -> Result<Option<String>, CoreError> {
         match self.active_terminal_mut() {
             Some(terminal) => terminal.visible_text().map(Some),
