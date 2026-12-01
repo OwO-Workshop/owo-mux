@@ -341,7 +341,7 @@ pub(crate) fn render_tickets_panel(
         .child(
             div()
                 .flex_shrink_0()
-                .h(px(theme::BUDDIES_SLIVER_HEIGHT_PX))
+                .h(px(theme::PANEL_HEADER_HEIGHT_PX))
                 .px_3()
                 .flex()
                 .items_center()

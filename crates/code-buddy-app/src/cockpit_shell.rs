@@ -27,8 +27,7 @@ use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_power::MacOsPowerAssertion;
 use crate::panels::{
     ArtifactPanelHost, BuddiesSliverState, KeepAlivePanelProps, TicketsPanelState,
-    render_artifact_panel, render_buddies_sliver_panel, render_keep_alive_popover,
-    render_sidebar_panel, render_tickets_panel,
+    render_artifact_panel, render_keep_alive_popover, render_sidebar_panel, render_tickets_panel,
 };
 use crate::remote_tmux::{MultiHostSessionBackend, RemoteTmuxSessionBackend};
 use crate::terminal_canvas::{
@@ -75,13 +74,12 @@ struct PendingControlRequest {
     timed_out: Arc<AtomicBool>,
 }
 
-/// Top-level GPUI 4-panel desktop shell for Code Buddy.
+/// Top-level GPUI desktop shell for Code Buddy.
 ///
-/// Hosts the four canonical Panel slots:
-/// 1. Left Sidebar Panel (Hosts & Sessions)
-/// 2. Top-Middle Buddies GPUI Metal sliver
-/// 3. Center interactive raw Terminal Panel
-/// 4. Collapsible Right Tickets Panel
+/// Hosts the canonical Panel layout:
+/// 1. Left Sidebar Panel (Hosts, Sessions with inline animated Buddies, and footer controls)
+/// 2. Full-height Center interactive raw Terminal Panel (with optional Artifact split)
+/// 3. Collapsible Right Tickets Panel
 pub struct CockpitShell {
     runtime: LiveRuntime,
     buddies: BuddiesSliverState,
@@ -113,12 +111,12 @@ pub struct CockpitShell {
 }
 
 impl CockpitShell {
-    /// Initializes the 4-panel shell with default launch options.
+    /// Initializes the desktop shell with default launch options.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new_with_options(LaunchOptions::default(), window, cx)
     }
 
-    /// Initializes the 4-panel shell, spawns the first local PTY Session, starts the `0o600`
+    /// Initializes the desktop shell, spawns the first local PTY Session, starts the `0o600`
     /// control Unix domain socket listener, and starts PTY polling.
     pub fn new_with_options(
         options: LaunchOptions,
@@ -254,15 +252,11 @@ impl CockpitShell {
                         should_notify = true;
                     }
 
-                    if shell.window_is_active
-                        && shell
-                            .runtime
-                            .controller()
-                            .is_panel_visible(PanelSlot::BuddiesSliver)
-                        && shell
-                            .buddies
-                            .poll_frame_changed(shell.runtime.controller(), now_ms)
-                    {
+                    if shell.buddies.poll_frame_changed_if_visible(
+                        shell.runtime.controller(),
+                        shell.window_is_active,
+                        now_ms,
+                    ) {
                         should_notify = true;
                     }
 
@@ -419,7 +413,7 @@ impl CockpitShell {
         self._control_listener = None;
     }
 
-    /// Restores the default 4-panel visibility layout (`Cmd+Shift+0`) so hidden Sidebar/Buddies can always return.
+    /// Restores the default Panel visibility layout (`Cmd+Shift+0`) so hidden Sidebar/Buddies can always return.
     pub(crate) fn reset_panel_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = apply_layout_to_runtime(
             &mut self.runtime,
@@ -433,6 +427,7 @@ impl CockpitShell {
         } else {
             self.artifact_panel.close();
             self.active_wasm_panel_id = None;
+            self.keep_alive_popover_open = false;
             self.last_error = None;
             self.focus_handle.focus(window);
         }
@@ -666,7 +661,7 @@ impl CockpitShell {
                     if !controller.is_panel_visible(PanelSlot::Tickets) {
                         self.tickets.cancel_dispatch();
                     }
-                    if !controller.is_panel_visible(PanelSlot::BuddiesSliver) {
+                    if !controller.is_panel_visible(PanelSlot::Sidebar) {
                         self.keep_alive_popover_open = false;
                     }
                 }
@@ -2189,16 +2184,16 @@ impl Render for CockpitShell {
         }
         let controller = self.runtime.controller();
         let sidebar_visible = controller.is_panel_visible(PanelSlot::Sidebar);
-        let buddies_visible = controller.is_panel_visible(PanelSlot::BuddiesSliver);
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
         let keep_alive_summary = self
             .keep_alive
             .summary(controller.hosts(), controller.sessions());
-        let popover_open = self.keep_alive_popover_open;
+        let popover_open = sidebar_visible && self.keep_alive_popover_open;
+        let viewport_width_px = f32::from(window.viewport_size().width);
         let keep_alive_error = self.keep_alive_error.clone();
         let now_ms = self.elapsed_ms();
-        let buddies_panel = buddies_visible.then(|| {
-            render_buddies_sliver_panel(
+        let sidebar_panel = sidebar_visible.then(|| {
+            render_sidebar_panel(
                 controller,
                 &mut self.buddies,
                 now_ms,
@@ -2214,6 +2209,7 @@ impl Render for CockpitShell {
 
         div()
             .id("code-buddy-root")
+            .relative()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::handle_jump_next_attention))
             .on_action(cx.listener(Self::handle_reset_layout))
@@ -2232,19 +2228,15 @@ impl Render for CockpitShell {
             .flex_row()
             .bg(rgb(colors.bg_window))
             .text_color(rgb(colors.text_primary))
-            .when(sidebar_visible, |el| {
-                el.child(render_sidebar_panel(controller, colors, cx))
-            })
+            .when_some(sidebar_panel, |el, panel| el.child(panel))
             .child(
                 div()
-                    .relative()
                     .flex_1()
                     .h_full()
                     .min_w_0()
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .when_some(buddies_panel, |el, panel| el.child(panel))
                     .child(
                         div()
                             .flex_1()
@@ -2258,18 +2250,19 @@ impl Render for CockpitShell {
                                 el.child(render_artifact_panel(&self.artifact_panel, colors, cx))
                             }),
                     )
-                    .child(self.render_artifact_launcher_bar(artifact_visible, cx))
-                    .when(popover_open, |el| {
-                        el.child(render_keep_alive_popover(
-                            &keep_alive_summary,
-                            keep_alive_error.as_deref(),
-                            colors,
-                            cx,
-                        ))
-                    }),
+                    .child(self.render_artifact_launcher_bar(artifact_visible, cx)),
             )
             .when(tickets_visible, |el| {
                 el.child(render_tickets_panel(controller, &self.tickets, colors, cx))
+            })
+            .when(popover_open, |el| {
+                el.child(render_keep_alive_popover(
+                    &keep_alive_summary,
+                    keep_alive_error.as_deref(),
+                    viewport_width_px,
+                    colors,
+                    cx,
+                ))
             })
     }
 }

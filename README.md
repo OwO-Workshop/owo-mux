@@ -5,7 +5,7 @@ Native macOS Rust desktop cockpit for organizing parallel AI coding agents (`agy
 ## Workspace Layout
 
 - `crates/code-buddy-core` — pure-Rust domain model (`GLOSSARY.md` types), `CockpitController`, `CockpitRuntime`, MCP JSON-RPC 2.0 protocol handler (`ControlServer`), VT key/paste encoders, and port traits (`TerminalBackend`, `SessionBackend`, `TicketSource`, `ControlServer`, `PowerAssertion`) with compile-time gated sim adapters.
-- `crates/code-buddy-app` — native macOS GPUI 4-panel desktop shell (`code-buddy`) backed by `libghostty-vt 1.0` (`ghostty-vt`), native local PTYs (`portable-pty`), remote `tmux -C` over SSH, docked `wry` Artifact & WASM Panels, GPUI Metal Fitness Frenzy Buddies, and the opt-in `code-buddy mcp` stdio server over a user-only `0o600` Unix socket.
+- `crates/code-buddy-app` — native macOS GPUI desktop shell (`code-buddy`) with full-height Terminal Canvas backed by `libghostty-vt 1.0` (`ghostty-vt`), native local PTYs (`portable-pty`), remote `tmux -C` over SSH, docked `wry` Artifact & WASM Panels, inline GPUI Metal Fitness Frenzy Buddies on Left Sidebar Session rows, and the opt-in `code-buddy mcp` stdio server over a user-only `0o600` Unix socket.
 
 ## Development
 
