@@ -1,7 +1,7 @@
 use code_buddy_core::{
-    CoreError, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, TerminalBackend,
-    TerminalCell, TerminalCellStyle, TerminalCursor, TerminalEvent, TerminalPalette, TerminalRgb,
-    TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot,
+    CoreError, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, OscSignalScanner,
+    TerminalBackend, TerminalCell, TerminalCellStyle, TerminalCursor, TerminalEvent,
+    TerminalPalette, TerminalRgb, TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot,
 };
 use ghostty_vt::render::{CellIterator, RenderState, RowIterator};
 use ghostty_vt::screen::CellWide;
@@ -19,6 +19,7 @@ pub struct GhosttyTerminalBackend {
     cell_iter: CellIterator,
     size: TerminalSize,
     queued_events: Vec<TerminalEvent>,
+    signal_scanner: OscSignalScanner,
 }
 
 impl GhosttyTerminalBackend {
@@ -63,6 +64,7 @@ impl GhosttyTerminalBackend {
             cell_iter,
             size,
             queued_events: Vec::new(),
+            signal_scanner: OscSignalScanner::new(),
         })
     }
 
@@ -72,9 +74,6 @@ impl GhosttyTerminalBackend {
                 GhosttyEvent::TitleChanged(title) => {
                     self.queued_events.push(TerminalEvent::TitleChanged(title));
                 }
-                GhosttyEvent::Bell => {
-                    self.queued_events.push(TerminalEvent::Bell);
-                }
                 GhosttyEvent::PtyWrite(bytes) => {
                     self.queued_events.push(TerminalEvent::PtyWrite(bytes));
                 }
@@ -82,15 +81,13 @@ impl GhosttyTerminalBackend {
                     self.queued_events
                         .push(TerminalEvent::WorkingDirectoryChanged(pwd));
                 }
-                GhosttyEvent::DesktopNotification { title, body } => {
-                    self.queued_events
-                        .push(TerminalEvent::DesktopNotification { title, body });
-                }
-                GhosttyEvent::ProgressReport { progress, .. } => {
-                    self.queued_events
-                        .push(TerminalEvent::ProgressReport { progress });
-                }
-                GhosttyEvent::ClipboardWrite(_) | GhosttyEvent::RenderHold(_) => {}
+                // State signals (BEL, OSC 9 / 9;4 / 777 / 133 / 7501) are emitted in exact
+                // byte-stream order by `self.signal_scanner` so they never invert against OSC 7501/133.
+                GhosttyEvent::Bell
+                | GhosttyEvent::DesktopNotification { .. }
+                | GhosttyEvent::ProgressReport { .. }
+                | GhosttyEvent::ClipboardWrite(_)
+                | GhosttyEvent::RenderHold(_) => {}
             }
         }
     }
@@ -100,6 +97,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
     fn feed_bytes(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
         self.terminal.vt_write(bytes);
         self.collect_terminal_events();
+        self.signal_scanner.feed(bytes, &mut self.queued_events);
         Ok(())
     }
 
