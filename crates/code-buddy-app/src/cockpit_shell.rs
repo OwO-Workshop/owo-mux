@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use code_buddy_core::{
     CockpitRuntime, CoreError, Host, HostId, KeyModifiers, PanelSlot, SessionId, TerminalKeyInput,
@@ -6,9 +6,10 @@ use code_buddy_core::{
 };
 use gpui::{
     Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, ScrollDelta,
-    ScrollWheelEvent, Task, Window, canvas, div, prelude::*, rgb,
+    ScrollWheelEvent, Subscription, Task, Window, canvas, div, prelude::*, rgb,
 };
 
+use crate::JumpNextAttention;
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
 use crate::panels::{render_buddies_sliver_panel, render_sidebar_panel, render_tickets_panel};
@@ -52,6 +53,8 @@ pub struct CockpitShell {
     scroll_pixel_remainder: f32,
     next_session_label_number: u64,
     last_error: Option<String>,
+    started_at: Instant,
+    _activation_subscription: Subscription,
     _poll_task: Task<()>,
 }
 
@@ -81,19 +84,30 @@ impl CockpitShell {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
 
+        let activation_subscription = cx.observe_window_activation(window, |shell, window, cx| {
+            let is_active = window.is_window_active();
+            if let Err(err) = shell.runtime.set_window_focused(is_active) {
+                shell.last_error = Some(err.to_string());
+            }
+            cx.notify();
+        });
+
         let poll_task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(PTY_POLL_INTERVAL).await;
-                let keep_running = this.update(cx, |shell, cx| match shell.runtime.pump_events() {
-                    Ok(true) => {
-                        shell.snapshot_dirty = true;
-                        cx.notify();
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        shell.snapshot_dirty = true;
-                        shell.last_error = Some(err.to_string());
-                        cx.notify();
+                let keep_running = this.update(cx, |shell, cx| {
+                    let now_ms = shell.elapsed_ms();
+                    match shell.runtime.pump_events_at(now_ms) {
+                        Ok(true) => {
+                            shell.snapshot_dirty = true;
+                            cx.notify();
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            shell.snapshot_dirty = true;
+                            shell.last_error = Some(err.to_string());
+                            cx.notify();
+                        }
                     }
                 });
                 if keep_running.is_err() {
@@ -110,8 +124,15 @@ impl CockpitShell {
             scroll_pixel_remainder: 0.0,
             next_session_label_number: INITIAL_SESSION_LABEL_NUMBER,
             last_error,
+            started_at: Instant::now(),
+            _activation_subscription: activation_subscription,
             _poll_task: poll_task,
         }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        // Clamp monotonic uptime to u64::MAX (~584 million years) so elapsed timestamps never fail.
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     pub(crate) fn spawn_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -160,6 +181,29 @@ impl CockpitShell {
             self.focus_handle.focus(window);
         }
         cx.notify();
+    }
+
+    pub(crate) fn jump_next_attention_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime.focus_next_attention_session().is_some() {
+            self.last_error = None;
+            self.snapshot_dirty = true;
+            self.scroll_pixel_remainder = 0.0;
+            self.focus_handle.focus(window);
+            cx.notify();
+        }
+    }
+
+    fn handle_jump_next_attention(
+        &mut self,
+        _: &JumpNextAttention,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.jump_next_attention_session(window, cx);
     }
 
     pub(crate) fn toggle_tickets_panel(&mut self, cx: &mut Context<Self>) {
@@ -315,20 +359,9 @@ impl CockpitShell {
             }
         }
 
-        if shift && !alt {
-            if key.eq_ignore_ascii_case("u") {
-                if self.runtime.focus_next_attention_session().is_some() {
-                    self.snapshot_dirty = true;
-                    self.scroll_pixel_remainder = 0.0;
-                    self.focus_handle.focus(window);
-                    cx.notify();
-                }
-                return true;
-            }
-            if key.eq_ignore_ascii_case("t") {
-                self.toggle_tickets_panel(cx);
-                return true;
-            }
+        if shift && !alt && key.eq_ignore_ascii_case("t") {
+            self.toggle_tickets_panel(cx);
+            return true;
         }
 
         if !alt && !shift {
@@ -535,6 +568,7 @@ impl Render for CockpitShell {
         div()
             .id("code-buddy-root")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::handle_jump_next_attention))
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .flex()

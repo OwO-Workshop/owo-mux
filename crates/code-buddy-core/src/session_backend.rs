@@ -5,6 +5,15 @@ use crate::domain::{HostId, SessionId};
 use crate::error::CoreError;
 use crate::terminal::TerminalSize;
 
+/// OS-level foreground process liveness snapshot for a running Session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionProcessLiveness {
+    /// True when a foreground job (other than the idle interactive login shell) owns the PTY.
+    pub foreground_job_active: bool,
+    /// True when the foreground process has active child build/test subprocesses running.
+    pub has_active_child_process: bool,
+}
+
 /// Configuration passed to a `SessionBackend` when starting a new Session process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSpawnConfig {
@@ -57,6 +66,11 @@ pub trait SessionBackend {
 
     /// Drains pending output, exit, or error events from active Sessions.
     fn poll_events(&mut self) -> Vec<SessionOutputEvent>;
+
+    /// Inspects OS-level foreground process liveness (`tcgetpgrp` / remote `tmux`) when supported.
+    fn session_liveness(&self, _session_id: SessionId) -> Option<SessionProcessLiveness> {
+        None
+    }
 }
 
 #[cfg(any(test, feature = "sim"))]
@@ -64,6 +78,7 @@ pub trait SessionBackend {
 struct SimSessionRecord {
     written_input: Vec<u8>,
     current_size: TerminalSize,
+    liveness: Option<SessionProcessLiveness>,
 }
 
 /// In-memory `SessionBackend` sim shipped behind `test` / `feature = "sim"` (PROG-039, PROG-045).
@@ -99,6 +114,20 @@ impl SimSessionBackend {
         self.sessions
             .get(&session_id)
             .map(|record| record.current_size)
+    }
+
+    /// Sets simulated foreground process liveness for a Session so tests can exercise Layer 2.
+    pub fn set_liveness(
+        &mut self,
+        session_id: SessionId,
+        liveness: Option<SessionProcessLiveness>,
+    ) -> Result<(), CoreError> {
+        let record = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        record.liveness = liveness;
+        Ok(())
     }
 
     /// Enqueues simulated output bytes as though emitted by the Session PTY.
@@ -159,6 +188,7 @@ impl SessionBackend for SimSessionBackend {
             SimSessionRecord {
                 written_input: Vec::new(),
                 current_size: config.initial_size,
+                liveness: None,
             },
         );
         Ok(())
@@ -195,5 +225,11 @@ impl SessionBackend for SimSessionBackend {
 
     fn poll_events(&mut self) -> Vec<SessionOutputEvent> {
         std::mem::take(&mut self.queued_events)
+    }
+
+    fn session_liveness(&self, session_id: SessionId) -> Option<SessionProcessLiveness> {
+        self.sessions
+            .get(&session_id)
+            .and_then(|record| record.liveness)
     }
 }
