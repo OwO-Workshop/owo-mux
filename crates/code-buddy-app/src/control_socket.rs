@@ -1,0 +1,759 @@
+use std::fmt;
+use std::fs::{self, Permissions};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use code_buddy_core::{
+    ControlCommand, ControlError, ControlServer, JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR,
+    JsonValue, MAX_CONTROL_MESSAGE_BYTES, McpConfig, McpPolicy, McpServer,
+    decode_control_socket_response, encode_control_socket_request, handle_control_socket_line,
+    jsonrpc_error_line, validate_unix_socket_path,
+};
+
+/// Strict POSIX directory permissions for the control socket's dedicated parent folder (`rwx------`).
+const CONTROL_DIR_MODE: u32 = 0o700;
+/// Strict POSIX file permissions for `control.sock` (`rw-------`, user-only).
+const CONTROL_SOCKET_MODE: u32 = 0o600;
+/// POSIX sticky-bit mask identifying shared system temp directories (such as `/tmp`) whose mode must never be modified.
+const POSIX_STICKY_BIT: u32 = 0o1000;
+/// POSIX group/other permission bits that must be zero on user-only sockets.
+const GROUP_AND_OTHER_BITS: u32 = 0o077;
+/// Maximum simultaneous client connections accepted by `UnixControlListener` so no rogue caller can exhaust threads.
+const MAX_CONCURRENT_CONTROL_CLIENTS: usize = 16;
+/// Per-operation read/write timeout on `control.sock` streams so a stalled client never blocks cleanup.
+const CONTROL_SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Single-request JSON-RPC identifier sent by `UnixControlClient` over each socket round-trip.
+const SOCKET_CLIENT_REQUEST_ID: i64 = 1;
+/// Extra trailing framing bytes (`\r\n`) tolerated beyond `MAX_CONTROL_MESSAGE_BYTES` before stripping EOL.
+const MAX_EOL_BYTES: usize = 2;
+
+/// Typed CLI parsing errors (`PROG-069`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliError {
+    /// A flag requiring a path value was missing its argument or followed by another flag.
+    MissingValue(&'static str),
+    /// An unrecognized argument was passed to `code-buddy` or `code-buddy mcp`.
+    UnknownArgument {
+        command: &'static str,
+        argument: String,
+    },
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingValue(flag) => write!(f, "missing path value after `{flag}`"),
+            Self::UnknownArgument { command, argument } => {
+                write!(f, "unknown argument for `{command}`: `{argument}`")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+/// Parsed CLI invocation for the `code-buddy` binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+    /// Launch the native macOS GPUI 4-panel desktop application.
+    LaunchApp {
+        allow_orchestrate: bool,
+        socket_path: Option<PathBuf>,
+    },
+    /// Run the strictly opt-in stdio MCP JSON-RPC 2.0 server proxying to `control.sock`.
+    Mcp {
+        allow_orchestrate: bool,
+        socket_path: Option<PathBuf>,
+        config_path: Option<PathBuf>,
+    },
+    /// Print CLI usage and exit cleanly.
+    Help,
+}
+
+/// Returns concise one-screen CLI usage text for `code-buddy --help`.
+pub fn cli_usage_text() -> &'static str {
+    "Usage:
+  code-buddy [--allow-orchestrate] [--socket <path>]
+  code-buddy mcp [--allow-orchestrate] [--socket <path>] [--config <path>]
+
+Options:
+  --allow-orchestrate   Opt into cross-session orchestrate tools (create_session, dispatch_ticket, send_keys).
+  --socket <path>       Override the 0o600 Unix control socket path.
+  --config <path>       Override ~/.config/code-buddy/config.toml (mcp subcommand).
+  -h, --help            Print this help message."
+}
+
+/// Parses `std::env::args()` into a validated `CliCommand`, ignoring macOS LaunchServices `-psn_*` args
+/// in desktop launch mode and rejecting unknown flags loudly (`PROG-075`).
+pub fn parse_cli_args<I>(args: I) -> Result<CliCommand, CliError>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter();
+    let _program_name = iter.next();
+    let mut remaining: Vec<String> = iter.collect();
+
+    if remaining.is_empty() {
+        return Ok(CliCommand::LaunchApp {
+            allow_orchestrate: false,
+            socket_path: None,
+        });
+    }
+
+    let is_mcp = remaining.first().map(String::as_str) == Some("mcp");
+    if is_mcp {
+        remaining.remove(0);
+    }
+
+    let command_name = if is_mcp {
+        "code-buddy mcp"
+    } else {
+        "code-buddy"
+    };
+    let mut allow_orchestrate = false;
+    let mut socket_path = None;
+    let mut config_path = None;
+    let mut cursor = remaining.into_iter();
+
+    while let Some(arg) = cursor.next() {
+        if !is_mcp && arg.starts_with("-psn_") {
+            // macOS LaunchServices injects `-psn_0_<digits>` when opening `.app` bundles from Finder/Dock.
+            continue;
+        }
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if arg == "--allow-orchestrate" {
+            allow_orchestrate = true;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--socket=") {
+            socket_path = Some(validate_flag_value("--socket", value)?);
+            continue;
+        }
+        if arg == "--socket" {
+            let value = cursor.next().ok_or(CliError::MissingValue("--socket"))?;
+            socket_path = Some(validate_flag_value("--socket", &value)?);
+            continue;
+        }
+        if is_mcp {
+            if let Some(value) = arg.strip_prefix("--config=") {
+                config_path = Some(validate_flag_value("--config", value)?);
+                continue;
+            }
+            if arg == "--config" {
+                let value = cursor.next().ok_or(CliError::MissingValue("--config"))?;
+                config_path = Some(validate_flag_value("--config", &value)?);
+                continue;
+            }
+        }
+        return Err(CliError::UnknownArgument {
+            command: command_name,
+            argument: arg,
+        });
+    }
+
+    if is_mcp {
+        Ok(CliCommand::Mcp {
+            allow_orchestrate,
+            socket_path,
+            config_path,
+        })
+    } else {
+        Ok(CliCommand::LaunchApp {
+            allow_orchestrate,
+            socket_path,
+        })
+    }
+}
+
+fn validate_flag_value(flag: &'static str, raw: &str) -> Result<PathBuf, CliError> {
+    if raw.is_empty() || raw.starts_with('-') {
+        return Err(CliError::MissingValue(flag));
+    }
+    Ok(PathBuf::from(raw))
+}
+
+/// Callback type executing validated `ControlCommand`s on behalf of `UnixControlListener`.
+type DispatchFn = Arc<dyn Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync>;
+
+/// Running `0o600` Unix domain socket server hosted by the GPUI desktop app (and integration tests).
+///
+/// Uses a blocking `UnixListener::accept` loop (zero idle battery wakeups), enforces server-side
+/// fail-closed `McpPolicy` checks on every incoming request before dispatching, and cleanly unlinks
+/// its own socket file on `Drop` only when its `(dev, ino)` still matches.
+pub struct UnixControlListener {
+    socket_path: PathBuf,
+    bound_identity: (u64, u64),
+    shutdown: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl UnixControlListener {
+    /// Binds a user-only `0o600` Unix domain socket at `socket_path` (dedicated parent dir `0o700`),
+    /// cleans up any stale socket left by a dead process without clobbering a live instance,
+    /// and starts the background request acceptor.
+    pub fn bind<F>(
+        socket_path: PathBuf,
+        policy: McpPolicy,
+        dispatcher: F,
+    ) -> Result<Self, ControlError>
+    where
+        F: Fn(ControlCommand) -> Result<JsonValue, ControlError> + Send + Sync + 'static,
+    {
+        validate_unix_socket_path(&socket_path)?;
+        ensure_existing_path_not_unsafe(&socket_path)?;
+        prepare_socket_directory(&socket_path)?;
+
+        let listener = bind_with_stale_cleanup(&socket_path)?;
+
+        if let Err(err) =
+            fs::set_permissions(&socket_path, Permissions::from_mode(CONTROL_SOCKET_MODE))
+        {
+            let _ = fs::remove_file(&socket_path);
+            return Err(ControlError::Io {
+                context: format!("chmod 0600 {}", socket_path.display()),
+                message: err.to_string(),
+            });
+        }
+
+        let meta = fs::symlink_metadata(&socket_path).map_err(|err| {
+            let _ = fs::remove_file(&socket_path);
+            ControlError::Io {
+                context: format!("stat control socket {}", socket_path.display()),
+                message: err.to_string(),
+            }
+        })?;
+        let file_type = meta.file_type();
+        let actual_mode = meta.permissions().mode() & 0o777;
+        if file_type.is_symlink() || !file_type.is_socket() || actual_mode != CONTROL_SOCKET_MODE {
+            if file_type.is_socket() && !file_type.is_symlink() {
+                let _ = fs::remove_file(&socket_path);
+            }
+            return Err(ControlError::UnsafeSocketPath {
+                path: socket_path,
+                reason: format!(
+                    "expected non-symlink socket with mode 0o{CONTROL_SOCKET_MODE:03o}, found 0o{actual_mode:03o}"
+                ),
+            });
+        }
+        let bound_identity = (meta.dev(), meta.ino());
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let active_clients = Arc::new(AtomicUsize::new(0));
+        let dispatch_arc: DispatchFn = Arc::new(dispatcher);
+        let thread_shutdown = Arc::clone(&shutdown);
+
+        let accept_thread = thread::Builder::new()
+            .name("code-buddy-control-sock".into())
+            .spawn(move || {
+                accept_loop(
+                    listener,
+                    policy,
+                    dispatch_arc,
+                    thread_shutdown,
+                    active_clients,
+                );
+            })
+            .map_err(|err| {
+                let _ = fs::remove_file(&socket_path);
+                ControlError::Io {
+                    context: "spawn control socket acceptor thread".into(),
+                    message: err.to_string(),
+                }
+            })?;
+
+        Ok(Self {
+            socket_path,
+            bound_identity,
+            shutdown,
+            accept_thread: Some(accept_thread),
+        })
+    }
+}
+
+impl Drop for UnixControlListener {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        // Verify socket identity BEFORE connecting to wake the blocking `accept()` so we never poke another instance.
+        let owns_socket = fs::symlink_metadata(&self.socket_path)
+            .is_ok_and(|meta| (meta.dev(), meta.ino()) == self.bound_identity);
+        if owns_socket {
+            let _ = UnixStream::connect(&self.socket_path);
+        }
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        if let Ok(meta) = fs::symlink_metadata(&self.socket_path)
+            && (meta.dev(), meta.ino()) == self.bound_identity
+        {
+            let _ = fs::remove_file(&self.socket_path);
+        }
+    }
+}
+
+fn ensure_existing_path_not_unsafe(socket_path: &Path) -> Result<(), ControlError> {
+    let meta = match fs::symlink_metadata(socket_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(ControlError::Io {
+                context: format!("inspect existing socket {}", socket_path.display()),
+                message: err.to_string(),
+            });
+        }
+    };
+    let file_type = meta.file_type();
+    if file_type.is_symlink() || !file_type.is_socket() {
+        return Err(ControlError::UnsafeSocketPath {
+            path: socket_path.to_path_buf(),
+            reason: "existing path is not a Unix domain socket".into(),
+        });
+    }
+    Ok(())
+}
+
+fn prepare_socket_directory(socket_path: &Path) -> Result<(), ControlError> {
+    let Some(parent) = socket_path.parent() else {
+        return Err(ControlError::UnsafeSocketPath {
+            path: socket_path.to_path_buf(),
+            reason: "control socket path has no parent directory".into(),
+        });
+    };
+    if parent.as_os_str().is_empty() {
+        return Err(ControlError::UnsafeSocketPath {
+            path: socket_path.to_path_buf(),
+            reason: "control socket parent directory cannot be empty".into(),
+        });
+    }
+
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(ControlError::UnsafeSocketPath {
+                    path: parent.to_path_buf(),
+                    reason: "control socket parent path must be a real directory, not a symlink"
+                        .into(),
+                });
+            }
+            let mode = meta.permissions().mode();
+            let is_shared_sticky = (mode & POSIX_STICKY_BIT) != 0;
+            let is_user_home =
+                std::env::var_os("HOME").is_some_and(|home| Path::new(&home) == parent);
+            // Only tighten dedicated directories to 0o700; never chmod shared sticky dirs like `/tmp` or `$HOME`.
+            if !is_shared_sticky && !is_user_home {
+                fs::set_permissions(parent, Permissions::from_mode(CONTROL_DIR_MODE)).map_err(
+                    |err| ControlError::Io {
+                        context: format!("chmod 0700 {}", parent.display()),
+                        message: err.to_string(),
+                    },
+                )?;
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(parent).map_err(|create_err| ControlError::Io {
+                context: format!("create control socket dir {}", parent.display()),
+                message: create_err.to_string(),
+            })?;
+            fs::set_permissions(parent, Permissions::from_mode(CONTROL_DIR_MODE)).map_err(
+                |perm_err| ControlError::Io {
+                    context: format!("chmod 0700 {}", parent.display()),
+                    message: perm_err.to_string(),
+                },
+            )?;
+        }
+        Err(err) => {
+            return Err(ControlError::Io {
+                context: format!("inspect control socket dir {}", parent.display()),
+                message: err.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn bind_with_stale_cleanup(socket_path: &Path) -> Result<UnixListener, ControlError> {
+    match UnixListener::bind(socket_path) {
+        Ok(listener) => Ok(listener),
+        Err(err) if err.kind() == ErrorKind::AddrInUse => {
+            ensure_existing_path_not_unsafe(socket_path)?;
+            match UnixStream::connect(socket_path) {
+                Ok(_live_stream) => Err(ControlError::AlreadyListening {
+                    path: socket_path.to_path_buf(),
+                }),
+                Err(probe_err)
+                    if matches!(
+                        probe_err.kind(),
+                        ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                    ) =>
+                {
+                    if let Err(remove_err) = fs::remove_file(socket_path)
+                        && remove_err.kind() != ErrorKind::NotFound
+                    {
+                        return Err(ControlError::Io {
+                            context: format!("remove stale socket {}", socket_path.display()),
+                            message: remove_err.to_string(),
+                        });
+                    }
+                    UnixListener::bind(socket_path).map_err(|retry_err| {
+                        if retry_err.kind() == ErrorKind::AddrInUse {
+                            ControlError::AlreadyListening {
+                                path: socket_path.to_path_buf(),
+                            }
+                        } else {
+                            ControlError::Io {
+                                context: format!("bind control socket {}", socket_path.display()),
+                                message: retry_err.to_string(),
+                            }
+                        }
+                    })
+                }
+                Err(probe_err) => Err(ControlError::Io {
+                    context: format!("probe existing socket {}", socket_path.display()),
+                    message: probe_err.to_string(),
+                }),
+            }
+        }
+        Err(err) => Err(ControlError::Io {
+            context: format!("bind control socket {}", socket_path.display()),
+            message: err.to_string(),
+        }),
+    }
+}
+
+struct ActiveClientGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_client_slot(counter: &Arc<AtomicUsize>) -> Option<ActiveClientGuard> {
+    let mut current = counter.load(Ordering::SeqCst);
+    while current < MAX_CONCURRENT_CONTROL_CLIENTS {
+        match counter.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => {
+                return Some(ActiveClientGuard {
+                    counter: Arc::clone(counter),
+                });
+            }
+            Err(observed) => current = observed,
+        }
+    }
+    None
+}
+
+fn accept_loop(
+    listener: UnixListener,
+    policy: McpPolicy,
+    dispatcher: DispatchFn,
+    shutdown: Arc<AtomicBool>,
+    active_clients: Arc<AtomicUsize>,
+) {
+    while !shutdown.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Some(slot_guard) = try_acquire_client_slot(&active_clients) else {
+                    let mut busy_stream = stream;
+                    let busy_line = jsonrpc_error_line(
+                        JsonValue::Null,
+                        JSONRPC_INTERNAL_ERROR,
+                        "control socket busy: too many concurrent clients",
+                    );
+                    let _ = writeln!(busy_stream, "{busy_line}");
+                    continue;
+                };
+                let client_dispatch = Arc::clone(&dispatcher);
+                let spawn_result = thread::Builder::new()
+                    .name("code-buddy-control-client".into())
+                    .spawn(move || {
+                        let _guard = slot_guard;
+                        handle_client_stream(stream, policy, client_dispatch);
+                    });
+                if let Err(err) = spawn_result {
+                    eprintln!("code-buddy failed to spawn control client thread: {err}");
+                }
+            }
+            Err(err) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                eprintln!("code-buddy control socket accept error: {err}");
+            }
+        }
+    }
+}
+
+fn handle_client_stream(stream: UnixStream, policy: McpPolicy, dispatcher: DispatchFn) {
+    if let Err(err) = stream.set_read_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT)) {
+        eprintln!("code-buddy control client set_read_timeout failed: {err}");
+        return;
+    }
+    if let Err(err) = stream.set_write_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT)) {
+        eprintln!("code-buddy control client set_write_timeout failed: {err}");
+        return;
+    }
+
+    let mut writer = match stream.try_clone() {
+        Ok(cloned) => cloned,
+        Err(err) => {
+            eprintln!("code-buddy control client try_clone failed: {err}");
+            return;
+        }
+    };
+    let mut reader = BufReader::new(stream);
+    loop {
+        match read_bounded_line(&mut reader, MAX_CONTROL_MESSAGE_BYTES) {
+            Ok(Some(line)) => {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let response = handle_control_socket_line(&line, policy, |cmd| dispatcher(cmd));
+                if writeln!(writer, "{response}").is_err() || writer.flush().is_err() {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(err @ ControlError::ParseError(_)) => {
+                let err_line =
+                    jsonrpc_error_line(JsonValue::Null, err.jsonrpc_code(), &err.to_string());
+                if writeln!(writer, "{err_line}").is_err() || writer.flush().is_err() {
+                    break;
+                }
+            }
+            Err(_) => {
+                // Idle timeout, broken pipe, or peer disconnect ends this connection cleanly.
+                break;
+            }
+        }
+    }
+}
+
+/// Real `ControlServer` adapter proxying validated commands to the running GPUI app over `control.sock`.
+#[derive(Debug, Clone)]
+pub struct UnixControlClient {
+    socket_path: PathBuf,
+}
+
+impl UnixControlClient {
+    /// Creates a `UnixControlClient` targeting `socket_path`.
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self { socket_path }
+    }
+}
+
+fn verify_client_socket_safety(socket_path: &Path) -> Result<(), ControlError> {
+    let meta =
+        fs::symlink_metadata(socket_path).map_err(|err| ControlError::ServerUnavailable {
+            path: socket_path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() || !file_type.is_socket() {
+        return Err(ControlError::UnsafeSocketPath {
+            path: socket_path.to_path_buf(),
+            reason: "target control path is not a direct Unix domain socket".into(),
+        });
+    }
+    let mode = meta.permissions().mode();
+    if (mode & GROUP_AND_OTHER_BITS) != 0 {
+        return Err(ControlError::UnsafeSocketPath {
+            path: socket_path.to_path_buf(),
+            reason: format!(
+                "refusing to connect to socket with non-user permissions 0o{:03o} (expected 0o{CONTROL_SOCKET_MODE:03o})",
+                mode & 0o777
+            ),
+        });
+    }
+    Ok(())
+}
+
+impl ControlServer for UnixControlClient {
+    fn execute(&mut self, command: ControlCommand) -> Result<JsonValue, ControlError> {
+        verify_client_socket_safety(&self.socket_path)?;
+        let tool_name = command.tool_name();
+        let tier = command.tier();
+        let request_line = encode_control_socket_request(SOCKET_CLIENT_REQUEST_ID, &command);
+
+        let mut stream = UnixStream::connect(&self.socket_path).map_err(|err| {
+            ControlError::ServerUnavailable {
+                path: self.socket_path.clone(),
+                message: err.to_string(),
+            }
+        })?;
+        stream
+            .set_read_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT))
+            .map_err(|err| ControlError::Io {
+                context: "set control client read timeout".into(),
+                message: err.to_string(),
+            })?;
+        stream
+            .set_write_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT))
+            .map_err(|err| ControlError::Io {
+                context: "set control client write timeout".into(),
+                message: err.to_string(),
+            })?;
+
+        writeln!(stream, "{request_line}").map_err(|err| ControlError::Io {
+            context: "write control socket request".into(),
+            message: err.to_string(),
+        })?;
+        stream.flush().map_err(|err| ControlError::Io {
+            context: "flush control socket request".into(),
+            message: err.to_string(),
+        })?;
+
+        let mut reader = BufReader::new(stream);
+        let Some(response_line) = read_bounded_line(&mut reader, MAX_CONTROL_MESSAGE_BYTES)? else {
+            return Err(ControlError::ServerUnavailable {
+                path: self.socket_path.clone(),
+                message: "control socket closed before replying".into(),
+            });
+        };
+
+        decode_control_socket_response(SOCKET_CLIENT_REQUEST_ID, tool_name, tier, &response_line)
+    }
+}
+
+/// Runs the strictly opt-in `code-buddy mcp` stdio server against `control.sock`.
+///
+/// Validates configuration before opening any socket (`PROG-075`), keeps `orchestrate` disabled
+/// fail-closed unless explicitly opted in via `--allow-orchestrate` or `[mcp] allow_orchestrate = true`,
+/// and speaks newline-delimited JSON-RPC 2.0 on stdin/stdout with logs strictly on stderr (`PROG-076`).
+pub fn run_mcp_stdio(
+    allow_orchestrate_flag: bool,
+    socket_path_override: Option<PathBuf>,
+    config_path_override: Option<PathBuf>,
+) -> Result<(), ControlError> {
+    let config = match config_path_override {
+        Some(path) => McpConfig::load_required_from_path(&path)?,
+        None => McpConfig::load_default()?,
+    };
+    let policy = McpPolicy::with_orchestrate(allow_orchestrate_flag || config.allow_orchestrate);
+    let socket_path = config.resolve_socket_path(socket_path_override.as_deref())?;
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let reader = BufReader::new(stdin.lock());
+    let writer = stdout.lock();
+
+    run_mcp_io(reader, writer, policy, UnixControlClient::new(socket_path))
+}
+
+/// Runs the newline-delimited MCP JSON-RPC 2.0 loop over arbitrary `BufRead` / `Write` streams.
+pub fn run_mcp_io<R, W, S>(
+    mut reader: R,
+    mut writer: W,
+    policy: McpPolicy,
+    backend: S,
+) -> Result<(), ControlError>
+where
+    R: BufRead,
+    W: Write,
+    S: ControlServer,
+{
+    let mut server = McpServer::new(policy, backend);
+    loop {
+        match read_bounded_line(&mut reader, MAX_CONTROL_MESSAGE_BYTES) {
+            Ok(Some(line)) => {
+                if let Some(response) = server.handle_json_line(&line) {
+                    write_jsonrpc_line(&mut writer, &response)?;
+                }
+            }
+            Ok(None) => return Ok(()),
+            Err(err @ ControlError::ParseError(_)) => {
+                let error_line =
+                    jsonrpc_error_line(JsonValue::Null, JSONRPC_PARSE_ERROR, &err.to_string());
+                write_jsonrpc_line(&mut writer, &error_line)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn write_jsonrpc_line<W: Write>(writer: &mut W, line: &str) -> Result<(), ControlError> {
+    writeln!(writer, "{line}").map_err(|err| ControlError::Io {
+        context: "write MCP stdout response".into(),
+        message: err.to_string(),
+    })?;
+    writer.flush().map_err(|err| ControlError::Io {
+        context: "flush MCP stdout response".into(),
+        message: err.to_string(),
+    })
+}
+
+/// Reads a single UTF-8 line capped at `max_bytes` payload bytes (excluding trailing `\r\n` / `\n`).
+///
+/// When an oversized line is encountered, drains the remaining bytes up to the next `\n` so
+/// subsequent lines on the stream remain frame-aligned.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, ControlError> {
+    // Allow `max_bytes` payload + `\r\n` + 1 sentinel byte to detect overflow cleanly (`PROG-072`).
+    let read_cap = max_bytes.saturating_add(MAX_EOL_BYTES).saturating_add(1);
+    let limit = u64::try_from(read_cap).unwrap_or(u64::MAX);
+    let mut buffer = Vec::new();
+    let bytes_read = reader
+        .by_ref()
+        .take(limit)
+        .read_until(b'\n', &mut buffer)
+        .map_err(|err| ControlError::Io {
+            context: "read JSON-RPC line".into(),
+            message: err.to_string(),
+        })?;
+    if bytes_read == 0 {
+        return Ok(None);
+    }
+
+    let ended_with_newline = buffer.last() == Some(&b'\n');
+    if ended_with_newline {
+        buffer.pop();
+        if buffer.last() == Some(&b'\r') {
+            buffer.pop();
+        }
+    }
+
+    if buffer.len() > max_bytes {
+        if !ended_with_newline {
+            drain_until_newline(reader)?;
+        }
+        return Err(ControlError::ParseError(format!(
+            "message line exceeded maximum {max_bytes} bytes"
+        )));
+    }
+
+    String::from_utf8(buffer)
+        .map(Some)
+        .map_err(|_| ControlError::ParseError("message line was not valid UTF-8".into()))
+}
+
+fn drain_until_newline<R: BufRead>(reader: &mut R) -> Result<(), ControlError> {
+    loop {
+        let available = reader.fill_buf().map_err(|err| ControlError::Io {
+            context: "drain oversized JSON-RPC line".into(),
+            message: err.to_string(),
+        })?;
+        if available.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(());
+        }
+        let len = available.len();
+        reader.consume(len);
+    }
+}

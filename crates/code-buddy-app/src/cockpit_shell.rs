@@ -1,37 +1,44 @@
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use std::collections::{BTreeMap, HashSet};
-
 use code_buddy_core::{
-    CockpitRuntime, CodeBuddyConfig, CoreError, Host, HostId, HostKind, KeepAliveController,
-    KeyModifiers, PanelSlot, RepoSlug, SessionId, TerminalKeyInput, TerminalScroll, TerminalSize,
-    TerminalSnapshot, TicketFilter, TicketId, TicketRecord, TicketsConfig, group_tickets,
-    merge_watched_repos,
+    ArtifactResolver, ArtifactTarget, CockpitRuntime, CodeBuddyConfig, ControlCommand,
+    ControlError, CoreError, DispatchPlan, DispatchRequest, Host, HostId, HostKind, JsonValue,
+    KeepAliveController, KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot,
+    RegisteredWasmPanel, RepoSlug, SessionId, TerminalKeyInput, TerminalScroll, TerminalSize,
+    TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
+    TicketsConfig, apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
+    artifact_kind_wire_name, execute_get_session_status, execute_list_sessions, execute_send_keys,
+    execute_set_theme, group_tickets, merge_watched_repos, plan_worktree_dispatch,
+    serialize_panels_payload, serialize_tickets_payload, session_id_to_json,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, Pixels, ScrollDelta,
     ScrollWheelEvent, Subscription, Task, Window, canvas, div, prelude::*, px, rgb,
 };
 
-use crate::JumpNextAttention;
+use crate::control_socket::UnixControlListener;
 use crate::gh_tickets::load_tickets_config;
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_power::MacOsPowerAssertion;
 use crate::panels::{
-    ArtifactPanelHost, BuddiesSliverState, TicketsPanelState, render_artifact_panel,
-    render_buddies_sliver_panel, render_keep_alive_popover, render_sidebar_panel,
-    render_tickets_panel,
+    ArtifactPanelHost, BuddiesSliverState, KeepAlivePanelProps, TicketsPanelState,
+    render_artifact_panel, render_buddies_sliver_panel, render_keep_alive_popover,
+    render_sidebar_panel, render_tickets_panel,
 };
 use crate::remote_tmux::{MultiHostSessionBackend, RemoteTmuxSessionBackend};
 use crate::terminal_canvas::{
     TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, compute_terminal_size_from_pixels,
     measure_cell_width, paint_terminal_snapshot,
 };
-use crate::theme;
 use crate::worktree_dispatch::{
     build_dispatch_spawn_command, discover_git_repo_from_dir, prepare_worktree_for_host,
 };
+use crate::{JumpNextAttention, LaunchOptions, ResetLayout};
 
 /// Poll interval for draining live PTY output into the GPUI Metal surface (~60 Hz).
 const PTY_POLL_INTERVAL: Duration = Duration::from_millis(16);
@@ -57,8 +64,16 @@ const LOCAL_HOST_ID: &str = "mbp";
 const ARTIFACT_BAR_HEIGHT_PX: f32 = 28.0;
 /// Background polling interval for checking local HTML / Rust → WASM hot-reload changes off the UI thread.
 const ARTIFACT_HOT_RELOAD_INTERVAL: Duration = Duration::from_millis(350);
+/// Maximum wait for the GPUI main thread to execute a queued control command before returning a timeout error.
+const CONTROL_COMMAND_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
 
 type LiveRuntime = CockpitRuntime<MultiHostSessionBackend, GhosttyTerminalBackend>;
+
+struct PendingControlRequest {
+    command: ControlCommand,
+    reply: mpsc::SyncSender<Result<JsonValue, ControlError>>,
+    timed_out: Arc<AtomicBool>,
+}
 
 /// Top-level GPUI 4-panel desktop shell for Code Buddy.
 ///
@@ -83,6 +98,14 @@ pub struct CockpitShell {
     artifact_panel: ArtifactPanelHost,
     last_error: Option<String>,
     tickets: TicketsPanelState,
+    theme_preset: ThemePreset,
+    theme_colors: ThemeColors,
+    registered_wasm_panels: BTreeMap<String, RegisteredWasmPanel>,
+    active_wasm_panel_id: Option<String>,
+    in_flight_dispatches: HashSet<TicketId>,
+    pending_terminal_focus: bool,
+    control_rx: Option<mpsc::Receiver<PendingControlRequest>>,
+    _control_listener: Option<UnixControlListener>,
     started_at: Instant,
     _activation_subscription: Subscription,
     _poll_task: Task<()>,
@@ -90,8 +113,18 @@ pub struct CockpitShell {
 }
 
 impl CockpitShell {
-    /// Initializes the 4-panel shell, spawns the first local PTY Session, and starts PTY polling.
+    /// Initializes the 4-panel shell with default launch options.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_options(LaunchOptions::default(), window, cx)
+    }
+
+    /// Initializes the 4-panel shell, spawns the first local PTY Session, starts the `0o600`
+    /// control Unix domain socket listener, and starts PTY polling.
+    pub fn new_with_options(
+        options: LaunchOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let initial_size = TerminalSize::new_clamped(
             INITIAL_TERMINAL_COLS,
             INITIAL_TERMINAL_ROWS,
@@ -217,7 +250,15 @@ impl CockpitShell {
                         shell.power_poll_ticks = 0;
                     }
 
+                    if shell.drain_control_commands(cx) {
+                        should_notify = true;
+                    }
+
                     if shell.window_is_active
+                        && shell
+                            .runtime
+                            .controller()
+                            .is_panel_visible(PanelSlot::BuddiesSliver)
                         && shell
                             .buddies
                             .poll_frame_changed(shell.runtime.controller(), now_ms)
@@ -269,6 +310,14 @@ impl CockpitShell {
             }
         });
 
+        let (control_rx, control_listener, control_error) = start_control_socket_listener(&options);
+        if let Some(err_msg) = control_error {
+            eprintln!("code-buddy control socket startup error: {err_msg}");
+            if last_error.is_none() {
+                last_error = Some(err_msg);
+            }
+        }
+
         let mut shell = Self {
             runtime,
             buddies: BuddiesSliverState::new(),
@@ -285,6 +334,14 @@ impl CockpitShell {
             artifact_panel: ArtifactPanelHost::new(),
             last_error,
             tickets,
+            theme_preset: ThemePreset::Midnight,
+            theme_colors: ThemeColors::default(),
+            registered_wasm_panels: BTreeMap::new(),
+            active_wasm_panel_id: None,
+            in_flight_dispatches: HashSet::new(),
+            pending_terminal_focus: false,
+            control_rx,
+            _control_listener: control_listener,
             started_at: Instant::now(),
             _activation_subscription: activation_subscription,
             _poll_task: poll_task,
@@ -354,6 +411,635 @@ impl CockpitShell {
     fn elapsed_ms(&self) -> u64 {
         // Clamp monotonic uptime to u64::MAX (~584 million years) so elapsed timestamps never fail.
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Explicitly stops the `0o600` control socket listener and unlinks `control.sock` before app exit.
+    pub(crate) fn shutdown_control_socket(&mut self) {
+        self.control_rx = None;
+        self._control_listener = None;
+    }
+
+    /// Restores the default 4-panel visibility layout (`Cmd+Shift+0`) so hidden Sidebar/Buddies can always return.
+    pub(crate) fn reset_panel_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = apply_layout_to_runtime(
+            &mut self.runtime,
+            Some(LayoutPreset::Default),
+            None,
+            None,
+            None,
+            None,
+        ) {
+            self.last_error = Some(err.to_string());
+        } else {
+            self.artifact_panel.close();
+            self.active_wasm_panel_id = None;
+            self.last_error = None;
+            self.focus_handle.focus(window);
+        }
+        cx.notify();
+    }
+
+    fn handle_reset_layout(
+        &mut self,
+        _: &ResetLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reset_panel_layout(window, cx);
+    }
+
+    fn drain_control_commands(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut pending = Vec::new();
+        if let Some(rx) = &self.control_rx {
+            while let Ok(request) = rx.try_recv() {
+                pending.push(request);
+            }
+        }
+        let mut ui_changed = false;
+        for request in pending {
+            if request.timed_out.load(Ordering::SeqCst) {
+                continue;
+            }
+            ui_changed |=
+                self.execute_control_command(request.command, request.reply, request.timed_out, cx);
+        }
+        ui_changed
+    }
+
+    fn execute_control_command(
+        &mut self,
+        command: ControlCommand,
+        reply: mpsc::SyncSender<Result<JsonValue, ControlError>>,
+        timed_out: Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match command {
+            ControlCommand::DispatchTicket {
+                ticket_id,
+                host_id,
+                agent,
+            } => {
+                self.execute_control_dispatch_ticket(
+                    ticket_id, host_id, agent, reply, timed_out, cx,
+                );
+                false
+            }
+            other => {
+                let (result, changed) = self.execute_sync_control_command(other, cx);
+                let _ = reply.send(result);
+                changed
+            }
+        }
+    }
+
+    fn execute_sync_control_command(
+        &mut self,
+        command: ControlCommand,
+        cx: &mut Context<Self>,
+    ) -> (Result<JsonValue, ControlError>, bool) {
+        match command {
+            ControlCommand::ListPanels => (
+                Ok(serialize_panels_payload(
+                    self.runtime.controller().panels(),
+                    &self.registered_wasm_panels,
+                    self.active_wasm_panel_id.as_deref(),
+                )),
+                false,
+            ),
+            ControlCommand::OpenArtifact { target, title } => {
+                let resolved = match ArtifactResolver::resolve_user_input(&target) {
+                    Ok(resolved) => resolved,
+                    Err(err) => return (Err(ControlError::Artifact(err)), false),
+                };
+                let kind = resolved.kind();
+                let display_title = title.clone().unwrap_or_else(|| resolved.display_label());
+                // Open Artifact BEFORE flipping panel visibility so failures leave layout unchanged (`PROG-064`).
+                if let Err(err) = self.artifact_panel.open_artifact(resolved) {
+                    self.artifact_panel.set_error(err.to_string());
+                    return (Err(ControlError::Core(err)), true);
+                }
+                self.artifact_panel.set_custom_title(title);
+                if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
+                    return (Err(ControlError::Core(err)), true);
+                }
+                self.active_wasm_panel_id = None;
+                let mut out = BTreeMap::new();
+                out.insert("opened".into(), JsonValue::Bool(true));
+                out.insert(
+                    "kind".into(),
+                    JsonValue::String(artifact_kind_wire_name(kind).into()),
+                );
+                out.insert("target".into(), JsonValue::String(target));
+                out.insert("title".into(), JsonValue::String(display_title));
+                out.insert(
+                    "url".into(),
+                    match self.artifact_panel.active_url() {
+                        Some(url) => JsonValue::String(url.to_string()),
+                        None => JsonValue::Null,
+                    },
+                );
+                out.insert(
+                    "revision".into(),
+                    match self.artifact_panel.revision() {
+                        Some(rev) => JsonValue::Integer(i64::try_from(rev).unwrap_or(i64::MAX)),
+                        None => JsonValue::Null,
+                    },
+                );
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::RegisterWasmPanel {
+                id,
+                path,
+                title,
+                open,
+            } => {
+                let resolved = match ArtifactResolver::resolve_target(
+                    &ArtifactTarget::WasmModuleDirectory(path.clone()),
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(err) => return (Err(ControlError::Artifact(err)), false),
+                };
+                let kind = resolved.kind();
+                let display_title = title.unwrap_or_else(|| id.clone());
+                if open {
+                    if let Err(err) = self.artifact_panel.open_artifact(resolved) {
+                        self.artifact_panel.set_error(err.to_string());
+                        return (Err(ControlError::Core(err)), true);
+                    }
+                    self.artifact_panel
+                        .set_custom_title(Some(display_title.clone()));
+                    if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
+                        return (Err(ControlError::Core(err)), true);
+                    }
+                    self.active_wasm_panel_id = Some(id.clone());
+                }
+                self.registered_wasm_panels.insert(
+                    id.clone(),
+                    RegisteredWasmPanel {
+                        id: id.clone(),
+                        title: display_title.clone(),
+                        path: path.clone(),
+                    },
+                );
+                let mut out = BTreeMap::new();
+                out.insert("id".into(), JsonValue::String(id));
+                out.insert("title".into(), JsonValue::String(display_title));
+                out.insert("path".into(), JsonValue::String(path));
+                out.insert(
+                    "kind".into(),
+                    JsonValue::String(artifact_kind_wire_name(kind).into()),
+                );
+                out.insert("opened".into(), JsonValue::Bool(open));
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::ReloadPanel { panel_id } => {
+                let target_id = panel_id.unwrap_or_else(|| "artifact".into());
+                if target_id == "tickets" {
+                    self.refresh_tickets(cx);
+                    let mut out = BTreeMap::new();
+                    out.insert("reloaded".into(), JsonValue::Bool(true));
+                    out.insert("panel_id".into(), JsonValue::String(target_id));
+                    return (Ok(JsonValue::Object(out)), true);
+                }
+                if let Some(registered) = self.registered_wasm_panels.get(&target_id).cloned() {
+                    let re_resolved = match ArtifactResolver::resolve_target(
+                        &ArtifactTarget::WasmModuleDirectory(registered.path),
+                    ) {
+                        Ok(resolved) => resolved,
+                        Err(err) => return (Err(ControlError::Artifact(err)), false),
+                    };
+                    if let Err(err) = self.artifact_panel.open_artifact(re_resolved) {
+                        self.artifact_panel.set_error(err.to_string());
+                        return (Err(ControlError::Core(err)), true);
+                    }
+                    self.artifact_panel.set_custom_title(Some(registered.title));
+                    if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
+                        return (Err(ControlError::Core(err)), true);
+                    }
+                    self.active_wasm_panel_id = Some(target_id.clone());
+                } else if target_id == "artifact" {
+                    if let Err(err) = self.artifact_panel.reload() {
+                        self.artifact_panel.set_error(err.to_string());
+                        return (Err(ControlError::Core(err)), true);
+                    }
+                } else {
+                    return (
+                        Err(ControlError::ExecutionFailed(format!(
+                            "unknown panel id `{target_id}`"
+                        ))),
+                        false,
+                    );
+                }
+                let mut out = BTreeMap::new();
+                out.insert("reloaded".into(), JsonValue::Bool(true));
+                out.insert("panel_id".into(), JsonValue::String(target_id));
+                out.insert(
+                    "revision".into(),
+                    match self.artifact_panel.revision() {
+                        Some(rev) => JsonValue::Integer(i64::try_from(rev).unwrap_or(i64::MAX)),
+                        None => JsonValue::Null,
+                    },
+                );
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::SetLayout {
+                preset,
+                sidebar,
+                buddies_sliver,
+                tickets,
+                artifact,
+            } => {
+                let result = apply_layout_to_runtime(
+                    &mut self.runtime,
+                    preset,
+                    sidebar,
+                    buddies_sliver,
+                    tickets,
+                    artifact,
+                );
+                if result.is_ok() {
+                    let controller = self.runtime.controller();
+                    if !controller.is_panel_visible(PanelSlot::Artifact) {
+                        self.artifact_panel.close();
+                        self.active_wasm_panel_id = None;
+                    }
+                    if !controller.is_panel_visible(PanelSlot::Tickets) {
+                        self.tickets.cancel_dispatch();
+                    }
+                    if !controller.is_panel_visible(PanelSlot::BuddiesSliver) {
+                        self.keep_alive_popover_open = false;
+                    }
+                }
+                let changed = result.is_ok();
+                (result, changed)
+            }
+            ControlCommand::SetTheme { preset, overrides } => (
+                Ok(execute_set_theme(
+                    &mut self.theme_preset,
+                    &mut self.theme_colors,
+                    preset,
+                    &overrides,
+                )),
+                true,
+            ),
+            ControlCommand::SetBuddySprite { session_id, sprite } => {
+                let result = apply_buddy_sprite_command(
+                    self.runtime.controller(),
+                    &mut self.buddies.controller,
+                    session_id,
+                    sprite,
+                );
+                let changed = result.is_ok();
+                (result, changed)
+            }
+            ControlCommand::SetBuddyNote { session_id, note } => {
+                let result = apply_buddy_note_command(
+                    self.runtime.controller(),
+                    &mut self.buddies.controller,
+                    session_id,
+                    note,
+                );
+                let changed = result.is_ok();
+                (result, changed)
+            }
+            ControlCommand::ListSessions { host_id, status } => (
+                Ok(execute_list_sessions(
+                    self.runtime.controller(),
+                    &self.buddies.controller,
+                    self.elapsed_ms(),
+                    host_id.as_ref(),
+                    status,
+                )),
+                false,
+            ),
+            ControlCommand::GetSessionStatus { session_id } => (
+                execute_get_session_status(
+                    self.runtime.controller(),
+                    &self.buddies.controller,
+                    self.elapsed_ms(),
+                    session_id,
+                ),
+                false,
+            ),
+            ControlCommand::FocusSession { session_id } => {
+                if let Err(err) = self.runtime.focus_session(session_id) {
+                    return (Err(ControlError::Core(err)), false);
+                }
+                self.last_error = None;
+                self.snapshot_dirty = true;
+                self.scroll_pixel_remainder = 0.0;
+                self.pending_terminal_focus = true;
+                self.update_current_repo_from_active_session();
+                let mut out = BTreeMap::new();
+                out.insert("focused".into(), JsonValue::Bool(true));
+                out.insert("active_session_id".into(), session_id_to_json(session_id));
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::ListTickets { state, repository } => (
+                Ok(serialize_tickets_payload(
+                    self.runtime.controller().tickets(),
+                    state,
+                    repository.as_ref(),
+                )),
+                false,
+            ),
+            ControlCommand::CreateSession {
+                host_id,
+                title,
+                working_directory,
+                program,
+                args,
+            } => {
+                let target_host = host_id.unwrap_or_else(|| HostId::new(LOCAL_HOST_ID));
+                let label_number = self.next_session_label_number;
+                let session_title =
+                    title.unwrap_or_else(|| format!("{target_host} #{label_number}"));
+                match self.runtime.spawn_session(
+                    &target_host,
+                    session_title.clone(),
+                    program,
+                    args,
+                    working_directory.clone(),
+                ) {
+                    Ok(session_id) => {
+                        if let Some(next_number) = self.next_session_label_number.checked_add(1) {
+                            self.next_session_label_number = next_number;
+                        }
+                        self.last_error = None;
+                        self.snapshot_dirty = true;
+                        self.scroll_pixel_remainder = 0.0;
+                        self.pending_terminal_focus = true;
+                        self.update_current_repo_from_active_session();
+                        let mut out = BTreeMap::new();
+                        out.insert("session_id".into(), session_id_to_json(session_id));
+                        out.insert("host_id".into(), JsonValue::String(target_host.to_string()));
+                        out.insert("title".into(), JsonValue::String(session_title));
+                        out.insert(
+                            "working_directory".into(),
+                            match working_directory {
+                                Some(dir) => JsonValue::String(dir),
+                                None => JsonValue::Null,
+                            },
+                        );
+                        (Ok(JsonValue::Object(out)), true)
+                    }
+                    Err(err) => (Err(ControlError::Core(err)), false),
+                }
+            }
+            ControlCommand::SendKeys {
+                session_id,
+                text,
+                enter,
+                bracketed_paste,
+            } => {
+                match execute_send_keys(&mut self.runtime, session_id, text, enter, bracketed_paste)
+                {
+                    Ok(payload) => {
+                        self.last_error = None;
+                        self.snapshot_dirty = true;
+                        (Ok(payload), true)
+                    }
+                    Err(err) => (Err(err), false),
+                }
+            }
+            ControlCommand::DispatchTicket { .. } => (
+                Err(ControlError::ExecutionFailed(
+                    "dispatch_ticket must run on the async dispatcher".into(),
+                )),
+                false,
+            ),
+        }
+    }
+
+    fn finish_dispatched_session(
+        &mut self,
+        plan: &DispatchPlan,
+        host: &Host,
+        cx: &mut Context<Self>,
+    ) -> Result<SessionId, CoreError> {
+        if let Some(&existing) = self
+            .runtime
+            .controller()
+            .linked_sessions_by_ticket()
+            .get(&plan.ticket_id)
+        {
+            return Err(CoreError::backend(
+                "dispatch ticket",
+                format!(
+                    "ticket {} is already linked to active {existing}",
+                    plan.ticket_id
+                ),
+            ));
+        }
+        let login_shell = LocalPtySessionBackend::default_login_shell();
+        let spawn_command = build_dispatch_spawn_command(plan, host, &login_shell);
+        let session_id = self.runtime.spawn_session(
+            &plan.host_id,
+            plan.session_title.clone(),
+            spawn_command.program,
+            spawn_command.args,
+            spawn_command.working_directory,
+        )?;
+        if let Err(err) = self.runtime.link_session_to_ticket(
+            session_id,
+            plan.ticket_id.clone(),
+            Some(plan.buddy_note.clone()),
+        ) {
+            // Roll back orphan session on link failure instead of leaving unlinked state (`RULE-025`).
+            if let Err(close_err) = self.runtime.close_session(session_id) {
+                eprintln!(
+                    "code-buddy failed to roll back unlinked session {session_id}: {close_err}"
+                );
+            }
+            return Err(err);
+        }
+
+        if self
+            .tickets
+            .dispatch_launcher
+            .as_ref()
+            .is_some_and(|launcher| launcher.ticket.id == plan.ticket_id)
+        {
+            self.tickets.dispatch_launcher = None;
+            self.tickets.dispatch_task = None;
+        }
+        self.update_current_repo_from_active_session();
+        self.sync_tickets_to_controller();
+        self.last_error = None;
+        self.snapshot_dirty = true;
+        self.scroll_pixel_remainder = 0.0;
+        self.pending_terminal_focus = true;
+
+        // Claim the GitHub Issue asynchronously in a detached task so parallel dispatches never cancel each other.
+        let source = self.tickets.source.clone();
+        let claim_repo = plan.repository.clone();
+        let claim_number = plan.issue_number;
+        cx.spawn(async move |this, cx| {
+            let claim_result = cx
+                .background_executor()
+                .spawn(async move { source.claim(&claim_repo, claim_number).await })
+                .await;
+            if let Err(err) = claim_result {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.tickets.status_error = Some(format!("Claim failed: {err}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        Ok(session_id)
+    }
+
+    fn execute_control_dispatch_ticket(
+        &mut self,
+        ticket_id: TicketId,
+        host_id: Option<HostId>,
+        agent: Option<String>,
+        reply: mpsc::SyncSender<Result<JsonValue, ControlError>>,
+        timed_out: Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(&existing_session) = self
+            .runtime
+            .controller()
+            .linked_sessions_by_ticket()
+            .get(&ticket_id)
+        {
+            let _ = reply.send(Err(ControlError::ExecutionFailed(format!(
+                "ticket {ticket_id} is already linked to active {existing_session}"
+            ))));
+            return;
+        }
+        if self.in_flight_dispatches.contains(&ticket_id) {
+            let _ = reply.send(Err(ControlError::ExecutionFailed(format!(
+                "ticket {ticket_id} already has a dispatch in progress"
+            ))));
+            return;
+        }
+        let Some(record) = self
+            .tickets
+            .records
+            .iter()
+            .find(|candidate| candidate.id == ticket_id)
+            .cloned()
+        else {
+            let _ = reply.send(Err(ControlError::Core(CoreError::UnknownTicket(ticket_id))));
+            return;
+        };
+        let host = match host_id {
+            Some(explicit_id) => {
+                let Some(found) = self
+                    .runtime
+                    .controller()
+                    .hosts()
+                    .iter()
+                    .find(|candidate| candidate.id == explicit_id)
+                    .cloned()
+                else {
+                    let _ =
+                        reply.send(Err(ControlError::Core(CoreError::UnknownHost(explicit_id))));
+                    return;
+                };
+                found
+            }
+            None => {
+                let default_id = &self.tickets.config.default_host;
+                let Some(found) = self
+                    .runtime
+                    .controller()
+                    .hosts()
+                    .iter()
+                    .find(|candidate| &candidate.id == default_id)
+                    .or_else(|| self.runtime.controller().hosts().first())
+                    .cloned()
+                else {
+                    let _ = reply.send(Err(ControlError::Core(CoreError::UnknownHost(
+                        default_id.clone(),
+                    ))));
+                    return;
+                };
+                found
+            }
+        };
+        let Some(repo_root) = self
+            .tickets
+            .resolve_repo_root_for_host(&record.repository, Some(&host.kind))
+        else {
+            let _ = reply.send(Err(ControlError::ExecutionFailed(format!(
+                "no local or configured repo path found for {} on host `{}`",
+                record.repository, host.id
+            ))));
+            return;
+        };
+        let agent_command = agent.unwrap_or_else(|| self.tickets.config.default_agent.clone());
+        let plan = match plan_worktree_dispatch(&DispatchRequest {
+            ticket: record,
+            host_id: host.id.clone(),
+            repo_root,
+            agent_command,
+        }) {
+            Ok(plan) => plan,
+            Err(err) => {
+                let _ = reply.send(Err(ControlError::Core(err)));
+                return;
+            }
+        };
+
+        self.in_flight_dispatches.insert(plan.ticket_id.clone());
+        let tracked_ticket_id = plan.ticket_id.clone();
+
+        cx.spawn(async move |this, cx| {
+            let background_plan = plan.clone();
+            let background_host = host.clone();
+            let worktree_result = cx
+                .background_executor()
+                .spawn(async move { prepare_worktree_for_host(&background_plan, &background_host) })
+                .await;
+
+            let update_outcome = this.update(cx, |shell, cx| {
+                shell.in_flight_dispatches.remove(&tracked_ticket_id);
+                if timed_out.load(Ordering::SeqCst) {
+                    // Caller already timed out; abort before spawning a Session or claiming the issue.
+                    return;
+                }
+                match worktree_result {
+                    Ok(_) => match shell.finish_dispatched_session(&plan, &host, cx) {
+                        Ok(session_id) => {
+                            cx.notify();
+                            let mut out = BTreeMap::new();
+                            out.insert("session_id".into(), session_id_to_json(session_id));
+                            out.insert(
+                                "ticket_id".into(),
+                                JsonValue::String(plan.ticket_id.as_str().into()),
+                            );
+                            out.insert("host_id".into(), JsonValue::String(host.id.to_string()));
+                            out.insert(
+                                "branch".into(),
+                                JsonValue::String(plan.branch_name.clone()),
+                            );
+                            out.insert(
+                                "worktree_path".into(),
+                                JsonValue::String(plan.worktree_path.clone()),
+                            );
+                            let _ = reply.send(Ok(JsonValue::Object(out)));
+                        }
+                        Err(err) => {
+                            let _ = reply.send(Err(ControlError::Core(err)));
+                        }
+                    },
+                    Err(err) => {
+                        let _ = reply.send(Err(ControlError::Core(err)));
+                    }
+                }
+            });
+            if update_outcome.is_err() {
+                let _ = reply.send(Err(ControlError::ExecutionFailed(
+                    "Code Buddy window closed during dispatch_ticket".into(),
+                )));
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn spawn_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -727,11 +1413,20 @@ impl CockpitShell {
             return;
         };
 
+        if self.in_flight_dispatches.contains(&plan.ticket_id) {
+            launcher.error = Some(format!(
+                "Ticket {} already has a dispatch in progress",
+                plan.ticket_id
+            ));
+            cx.notify();
+            return;
+        }
         launcher.launching = true;
         launcher.error = None;
+        self.in_flight_dispatches.insert(plan.ticket_id.clone());
+        let tracked_ticket_id = plan.ticket_id.clone();
         self.tickets.dispatch_generation = self.tickets.dispatch_generation.wrapping_add(1);
         let dispatch_generation = self.tickets.dispatch_generation;
-        let source = self.tickets.source.clone();
         self.focus_handle.focus(window);
         cx.notify();
 
@@ -744,65 +1439,18 @@ impl CockpitShell {
                 .await;
 
             let _ = this.update(cx, |shell, cx| {
+                shell.in_flight_dispatches.remove(&tracked_ticket_id);
                 if shell.tickets.dispatch_generation != dispatch_generation {
                     return;
                 }
                 match worktree_result {
                     Ok(_) => {
-                        let login_shell = LocalPtySessionBackend::default_login_shell();
-                        let spawn_command =
-                            build_dispatch_spawn_command(&plan, &host, &login_shell);
-                        match shell.runtime.spawn_session(
-                            &plan.host_id,
-                            plan.session_title.clone(),
-                            spawn_command.program,
-                            spawn_command.args,
-                            spawn_command.working_directory,
-                        ) {
-                            Ok(session_id) => {
-                                if let Err(err) = shell.runtime.link_session_to_ticket(
-                                    session_id,
-                                    plan.ticket_id.clone(),
-                                    Some(plan.buddy_note.clone()),
-                                ) {
-                                    shell.tickets.status_error = Some(err.to_string());
-                                }
-                                shell.tickets.dispatch_launcher = None;
-                                shell.tickets.dispatch_task = None;
-                                shell.update_current_repo_from_active_session();
-                                shell.sync_tickets_to_controller();
-                                shell.last_error = None;
-                                shell.snapshot_dirty = true;
-                                shell.scroll_pixel_remainder = 0.0;
-
-                                // Claim the GitHub Issue asynchronously and surface any failure (RULE-025).
-                                let claim_repo = plan.repository.clone();
-                                let claim_number = plan.issue_number;
-                                let claim_task = cx.spawn(async move |this, cx| {
-                                    let claim_result = cx
-                                        .background_executor()
-                                        .spawn(async move {
-                                            source.claim(&claim_repo, claim_number).await
-                                        })
-                                        .await;
-                                    if let Err(err) = claim_result {
-                                        let _ = this.update(cx, |shell, cx| {
-                                            shell.tickets.status_error =
-                                                Some(format!("Claim failed: {err}"));
-                                            cx.notify();
-                                        });
-                                    }
-                                });
-                                shell.tickets.claim_task = Some(claim_task);
-                            }
-                            Err(err) => {
-                                if let Some(active_launcher) = &mut shell.tickets.dispatch_launcher
-                                    && active_launcher.ticket.id == plan.ticket_id
-                                {
-                                    active_launcher.launching = false;
-                                    active_launcher.error = Some(err.to_string());
-                                }
-                            }
+                        if let Err(err) = shell.finish_dispatched_session(&plan, &host, cx)
+                            && let Some(active_launcher) = &mut shell.tickets.dispatch_launcher
+                            && active_launcher.ticket.id == plan.ticket_id
+                        {
+                            active_launcher.launching = false;
+                            active_launcher.error = Some(err.to_string());
                         }
                         cx.notify();
                     }
@@ -950,6 +1598,7 @@ impl CockpitShell {
             Ok(visible) => {
                 if !visible {
                     self.artifact_panel.close();
+                    self.active_wasm_panel_id = None;
                     self.focus_handle.focus(window);
                 }
                 self.last_error = None;
@@ -966,6 +1615,7 @@ impl CockpitShell {
             cx.notify();
             return;
         }
+        self.active_wasm_panel_id = None;
         if let Err(err) = self.artifact_panel.open_sample_wasm() {
             self.artifact_panel.set_error(err.to_string());
         }
@@ -977,6 +1627,7 @@ impl CockpitShell {
             cx.notify();
             return;
         }
+        self.active_wasm_panel_id = None;
         if let Err(err) = self.artifact_panel.open_sample_html() {
             self.artifact_panel.set_error(err.to_string());
         }
@@ -995,6 +1646,7 @@ impl CockpitShell {
             cx.notify();
             return;
         };
+        self.active_wasm_panel_id = None;
         if let Err(err) = self.artifact_panel.open_user_input(&raw) {
             self.artifact_panel.set_error(err.to_string());
         }
@@ -1010,6 +1662,7 @@ impl CockpitShell {
 
     pub(crate) fn close_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.artifact_panel.close();
+        self.active_wasm_panel_id = None;
         if self
             .runtime
             .controller()
@@ -1360,6 +2013,7 @@ impl CockpitShell {
     }
 
     fn render_terminal_panel(&self, is_focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.theme_colors;
         let shell_entity = cx.entity().clone();
         let has_active_session = self.runtime.controller().active_session_id().is_some();
 
@@ -1387,7 +2041,7 @@ impl CockpitShell {
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(rgb(theme::BG_WINDOW))
+            .bg(rgb(colors.bg_window))
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
@@ -1405,9 +2059,9 @@ impl CockpitShell {
                         .flex_shrink_0()
                         .px_3()
                         .py_1()
-                        .bg(rgb(theme::STATUS_ERROR))
+                        .bg(rgb(colors.status_error))
                         .text_xs()
-                        .text_color(rgb(theme::BG_WINDOW))
+                        .text_color(rgb(colors.bg_window))
                         .child(error_msg),
                 )
             })
@@ -1422,7 +2076,7 @@ impl CockpitShell {
                     .items_center()
                     .justify_center()
                     .text_sm()
-                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .text_color(rgb(colors.text_secondary))
                     .child("Press ⌘N to start a local interactive Terminal Session.")
             })
     }
@@ -1431,6 +2085,7 @@ impl CockpitShell {
         artifact_visible: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let colors = self.theme_colors;
         let webview_status = if self.artifact_panel.is_webview_mounted() {
             "WKWebView mounted"
         } else {
@@ -1445,13 +2100,13 @@ impl CockpitShell {
             .flex()
             .items_center()
             .justify_between()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(colors.bg_panel))
             .border_t_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
+            .border_color(rgb(colors.border_subtle))
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(colors.text_muted))
                     .child(webview_status),
             )
             .child(
@@ -1466,12 +2121,12 @@ impl CockpitShell {
                             .py_0p5()
                             .rounded_sm()
                             .cursor_pointer()
-                            .bg(rgb(theme::BG_SURFACE))
+                            .bg(rgb(colors.bg_surface))
                             .border_1()
-                            .border_color(rgb(theme::BORDER_SUBTLE))
-                            .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+                            .border_color(rgb(colors.border_subtle))
+                            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .text_color(rgb(colors.text_secondary))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|shell, _, _window, cx| {
@@ -1488,19 +2143,19 @@ impl CockpitShell {
                             .rounded_sm()
                             .cursor_pointer()
                             .bg(if artifact_visible {
-                                rgb(theme::BG_SURFACE_ACTIVE)
+                                rgb(colors.bg_surface_active)
                             } else {
-                                rgb(theme::BG_SURFACE)
+                                rgb(colors.bg_surface)
                             })
                             .border_1()
                             .border_color(if artifact_visible {
-                                rgb(theme::BORDER_ACCENT)
+                                rgb(colors.border_accent)
                             } else {
-                                rgb(theme::BORDER_SUBTLE)
+                                rgb(colors.border_subtle)
                             })
-                            .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+                            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .text_color(rgb(colors.text_primary))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|shell, _, window, cx| {
@@ -1519,6 +2174,11 @@ impl CockpitShell {
 
 impl Render for CockpitShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_terminal_focus {
+            self.pending_terminal_focus = false;
+            self.focus_handle.focus(window);
+        }
+        let colors = self.theme_colors;
         let is_focused = self.focus_handle.is_focused(window);
         let artifact_visible = self
             .runtime
@@ -1528,6 +2188,8 @@ impl Render for CockpitShell {
             self.artifact_panel.close();
         }
         let controller = self.runtime.controller();
+        let sidebar_visible = controller.is_panel_visible(PanelSlot::Sidebar);
+        let buddies_visible = controller.is_panel_visible(PanelSlot::BuddiesSliver);
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
         let keep_alive_summary = self
             .keep_alive
@@ -1535,20 +2197,26 @@ impl Render for CockpitShell {
         let popover_open = self.keep_alive_popover_open;
         let keep_alive_error = self.keep_alive_error.clone();
         let now_ms = self.elapsed_ms();
-        let buddies_panel = render_buddies_sliver_panel(
-            controller,
-            &mut self.buddies,
-            now_ms,
-            &keep_alive_summary,
-            popover_open,
-            window,
-            cx,
-        );
+        let buddies_panel = buddies_visible.then(|| {
+            render_buddies_sliver_panel(
+                controller,
+                &mut self.buddies,
+                now_ms,
+                KeepAlivePanelProps {
+                    summary: &keep_alive_summary,
+                    popover_open,
+                },
+                colors,
+                window,
+                cx,
+            )
+        });
 
         div()
             .id("code-buddy-root")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::handle_jump_next_attention))
+            .on_action(cx.listener(Self::handle_reset_layout))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1562,9 +2230,11 @@ impl Render for CockpitShell {
             .size_full()
             .flex()
             .flex_row()
-            .bg(rgb(theme::BG_WINDOW))
-            .text_color(rgb(theme::TEXT_PRIMARY))
-            .child(render_sidebar_panel(controller, cx))
+            .bg(rgb(colors.bg_window))
+            .text_color(rgb(colors.text_primary))
+            .when(sidebar_visible, |el| {
+                el.child(render_sidebar_panel(controller, colors, cx))
+            })
             .child(
                 div()
                     .relative()
@@ -1574,7 +2244,7 @@ impl Render for CockpitShell {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(buddies_panel)
+                    .when_some(buddies_panel, |el, panel| el.child(panel))
                     .child(
                         div()
                             .flex_1()
@@ -1585,7 +2255,7 @@ impl Render for CockpitShell {
                             .flex_row()
                             .child(self.render_terminal_panel(is_focused, cx))
                             .when(artifact_visible, |el| {
-                                el.child(render_artifact_panel(&self.artifact_panel, cx))
+                                el.child(render_artifact_panel(&self.artifact_panel, colors, cx))
                             }),
                     )
                     .child(self.render_artifact_launcher_bar(artifact_visible, cx))
@@ -1593,12 +2263,13 @@ impl Render for CockpitShell {
                         el.child(render_keep_alive_popover(
                             &keep_alive_summary,
                             keep_alive_error.as_deref(),
+                            colors,
                             cx,
                         ))
                     }),
             )
             .when(tickets_visible, |el| {
-                el.child(render_tickets_panel(controller, &self.tickets, cx))
+                el.child(render_tickets_panel(controller, &self.tickets, colors, cx))
             })
     }
 }
@@ -1625,5 +2296,57 @@ fn parse_one_based_digit(key: &str) -> Option<usize> {
         "8" => Some(8),
         "9" => Some(9),
         _ => None,
+    }
+}
+
+fn start_control_socket_listener(
+    options: &LaunchOptions,
+) -> (
+    Option<mpsc::Receiver<PendingControlRequest>>,
+    Option<UnixControlListener>,
+    Option<String>,
+) {
+    // Check `[mcp]` configuration first; refuse to bind control.sock if config is invalid (`PROG-075`).
+    let config = match McpConfig::load_default() {
+        Ok(config) => config,
+        Err(err) => return (None, None, Some(err.to_string())),
+    };
+    let socket_path = match config.resolve_socket_path(options.socket_path.as_deref()) {
+        Ok(path) => path,
+        Err(err) => return (None, None, Some(err.to_string())),
+    };
+    let policy = McpPolicy::with_orchestrate(options.allow_orchestrate || config.allow_orchestrate);
+    let (tx, rx) = mpsc::channel::<PendingControlRequest>();
+
+    match UnixControlListener::bind(socket_path, policy, move |command| {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let timed_out = Arc::new(AtomicBool::new(false));
+        tx.send(PendingControlRequest {
+            command,
+            reply: reply_tx,
+            timed_out: Arc::clone(&timed_out),
+        })
+        .map_err(|_| {
+            ControlError::ExecutionFailed("Code Buddy UI loop is no longer running".into())
+        })?;
+        match reply_rx.recv_timeout(CONTROL_COMMAND_REPLY_TIMEOUT) {
+            Ok(result) => result,
+            Err(_) => {
+                timed_out.store(true, Ordering::SeqCst);
+                Err(ControlError::ExecutionFailed(
+                    "timed out waiting for Code Buddy UI to handle control command".into(),
+                ))
+            }
+        }
+    }) {
+        Ok(listener) => (Some(rx), Some(listener), None),
+        Err(ControlError::AlreadyListening { path }) => {
+            eprintln!(
+                "code-buddy control socket already owned by a live instance at {}; skipping bind",
+                path.display()
+            );
+            (None, None, None)
+        }
+        Err(err) => (None, None, Some(err.to_string())),
     }
 }

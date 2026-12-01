@@ -3,6 +3,7 @@
 pub mod artifact_server;
 pub mod buddy_sprites;
 mod cockpit_shell;
+pub mod control_socket;
 mod gh_tickets;
 mod ghostty_backend;
 mod local_pty;
@@ -12,6 +13,8 @@ mod remote_tmux;
 mod terminal_canvas;
 mod theme;
 mod worktree_dispatch;
+
+use std::path::PathBuf;
 
 use gpui::{
     App, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
@@ -36,20 +39,36 @@ pub use worktree_dispatch::{
     prepare_worktree_for_host, shell_single_quote,
 };
 
-actions!(code_buddy, [QuitApp, JumpNextAttention]);
+actions!(code_buddy, [QuitApp, JumpNextAttention, ResetLayout]);
 
-/// Launches the native macOS GPUI 4-panel Code Buddy desktop window.
+/// Runtime launch options controlling the desktop app's `0o600` Unix control socket.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchOptions {
+    /// Explicitly opts into `orchestrate` MCP tools on the desktop app's control socket.
+    pub allow_orchestrate: bool,
+    /// Optional override for the control Unix domain socket path.
+    pub socket_path: Option<PathBuf>,
+}
+
+/// Launches the native macOS GPUI 4-panel Code Buddy desktop window with default options.
 pub fn launch_app() {
-    Application::new().run(|cx: &mut App| {
+    launch_app_with_options(LaunchOptions::default());
+}
+
+/// Launches the native macOS GPUI 4-panel Code Buddy desktop window with explicit `LaunchOptions`.
+pub fn launch_app_with_options(options: LaunchOptions) {
+    Application::new().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("cmd-shift-u", JumpNextAttention, None),
+            KeyBinding::new("cmd-shift-0", ResetLayout, None),
         ]);
         cx.on_action(|_: &QuitApp, cx| cx.quit());
         cx.set_menus(vec![Menu {
             name: "Code Buddy".into(),
             items: vec![
                 MenuItem::action("Next Attention Session", JumpNextAttention),
+                MenuItem::action("Reset Panel Layout", ResetLayout),
                 MenuItem::action("Quit Code Buddy", QuitApp),
             ],
         }]);
@@ -80,18 +99,31 @@ pub fn launch_app() {
             },
             |window, cx| {
                 cx.activate(true);
-                cx.new(|cx| CockpitShell::new(window, cx))
+                cx.new(|cx| CockpitShell::new_with_options(options.clone(), window, cx))
             },
         );
 
         match open_result {
             Ok(window_handle) => {
-                // App-level fallback ensures Cmd+Shift+U and the menu item fire even if focus is unset.
+                // App-level fallback ensures Cmd+Shift+U and Reset Layout fire even if focus is unset.
                 cx.on_action(move |_: &JumpNextAttention, cx| {
                     let _ = window_handle.update(cx, |shell, window, cx| {
                         shell.jump_next_attention_session(window, cx);
                     });
                 });
+                cx.on_action(move |_: &ResetLayout, cx| {
+                    let _ = window_handle.update(cx, |shell, window, cx| {
+                        shell.reset_panel_layout(window, cx);
+                    });
+                });
+                // Explicitly unlink the 0o600 control socket on Cmd+Q before `[NSApp terminate:]` exits.
+                cx.on_app_quit(move |cx| {
+                    let _ = window_handle.update(cx, |shell, _window, _cx| {
+                        shell.shutdown_control_socket();
+                    });
+                    async {}
+                })
+                .detach();
             }
             Err(err) => {
                 eprintln!("code-buddy failed to open GPUI window: {err}");

@@ -95,6 +95,18 @@ pub enum SessionStatus {
     Error,
 }
 
+impl SessionStatus {
+    /// Lowercase wire identifier used in JSON-RPC and MCP responses.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::NeedsAttention => "needs_attention",
+            Self::Stopped => "stopped",
+            Self::Error => "error",
+        }
+    }
+}
+
 /// A single persistent terminal process running on a Host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
@@ -117,6 +129,11 @@ impl PanelId {
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
+
+    /// Returns the identifier string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// Canonical layout slot for a modular Panel inside the Code Buddy window.
@@ -127,6 +144,19 @@ pub enum PanelSlot {
     Terminal,
     Tickets,
     Artifact,
+}
+
+impl PanelSlot {
+    /// Lowercase wire identifier used in JSON-RPC and MCP responses.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sidebar => "sidebar",
+            Self::BuddiesSliver => "buddies_sliver",
+            Self::Terminal => "terminal",
+            Self::Tickets => "tickets",
+            Self::Artifact => "artifact",
+        }
+    }
 }
 
 /// A modular, dockable UI region inside the Code Buddy window.
@@ -187,6 +217,18 @@ impl BuddySpecies {
             Self::Owl => "Owl",
         }
     }
+
+    /// Canonical snake_case identifier used in JSON-RPC and MCP payloads.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::RedPanda => "red_panda",
+            Self::Cat => "cat",
+            Self::Frog => "frog",
+            Self::Fox => "fox",
+            Self::Capybara => "capybara",
+            Self::Owl => "owl",
+        }
+    }
 }
 
 /// The animated pixel-art animal representing a single Session.
@@ -227,6 +269,18 @@ pub enum TicketState {
     Active,
     Blocked,
     Closed,
+}
+
+impl TicketState {
+    /// Lowercase wire identifier used in JSON-RPC and MCP responses.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Frontier => "frontier",
+            Self::Active => "active",
+            Self::Blocked => "blocked",
+            Self::Closed => "closed",
+        }
+    }
 }
 
 /// A tracked unit of work shown in the Tickets Panel.

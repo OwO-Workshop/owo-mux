@@ -2,16 +2,19 @@
 
 mod artifacts;
 mod buddies;
+mod control;
 mod controller;
 mod domain;
 mod error;
 mod host_config;
 mod input;
+mod json;
 mod power;
 mod runtime;
 mod session_backend;
 mod state_detector;
 mod terminal;
+mod theme;
 mod tickets;
 mod tmux_control;
 
@@ -28,6 +31,22 @@ pub use buddies::{
     WAVING_FRAME_DURATION_MS, compact_pill_label, frame_index_at, frame_index_for_session,
     parse_species_name, pose_for_status, species_index,
 };
+#[cfg(any(test, feature = "sim"))]
+pub use control::SimControlServer;
+pub use control::{
+    BuddySpriteCommand, CapabilityTier, ControlCommand, ControlError, ControlServer,
+    DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, JSONRPC_CAPABILITY_DENIED, JSONRPC_EXECUTION_ERROR,
+    JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, LayoutPreset, MAX_CONTROL_MESSAGE_BYTES,
+    MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES, MAX_WASM_PANEL_ID_LEN, MCP_PROTOCOL_VERSION,
+    MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer, RegisteredWasmPanel,
+    apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
+    artifact_kind_wire_name, decode_control_socket_response, default_app_control_socket_path,
+    encode_control_socket_request, execute_get_session_status, execute_list_sessions,
+    execute_send_keys, execute_set_theme, handle_control_socket_line, jsonrpc_error_line,
+    parse_mcp_config, serialize_panels_payload, serialize_session_payload,
+    serialize_tickets_payload, session_id_to_json, tool_tier_by_name, validate_unix_socket_path,
+};
 pub use controller::CockpitController;
 pub use domain::{
     Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies, Host, HostId, HostKind,
@@ -42,6 +61,9 @@ pub use host_config::{
     build_remote_tmux_command, build_ssh_control_args, default_control_socket_path,
 };
 pub use input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
+pub use json::{
+    JsonValue, MAX_CUSTOM_SPRITE_RGBA_BYTES, MAX_JSON_DEPTH, decode_base64, parse_json,
+};
 #[cfg(any(test, feature = "sim"))]
 pub use power::SimPowerAssertion;
 pub use power::{
@@ -68,6 +90,7 @@ pub use terminal::{
     TerminalCursor, TerminalEvent, TerminalPalette, TerminalProgressState, TerminalRgb,
     TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot,
 };
+pub use theme::{ThemeColors, ThemeOverrides, ThemePreset};
 #[cfg(any(test, feature = "sim"))]
 pub use tickets::SimTicketSource;
 pub use tickets::{

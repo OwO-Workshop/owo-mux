@@ -1,6 +1,6 @@
 use code_buddy_core::{
     BuddyStateController, BuddyViewState, ClamshellBehavior, CockpitController, KeepAliveSummary,
-    PanelSlot, SessionStatus,
+    PanelSlot, SessionStatus, ThemeColors,
 };
 use gpui::{
     Context, FontWeight, ImageSource, MouseButton, SharedString, Window, div, img, prelude::*, px,
@@ -73,18 +73,26 @@ impl BuddiesSliverState {
     }
 }
 
+/// Bundled Keep Alive state passed into `render_buddies_sliver_panel`.
+pub(crate) struct KeepAlivePanelProps<'a> {
+    pub(crate) summary: &'a KeepAliveSummary,
+    pub(crate) popover_open: bool,
+}
+
 /// Renders the Top-Middle Animal Buddies GPUI Metal sliver, remote Lid-safe badges, Keep Alive toggle, and Tickets toggle.
 pub(crate) fn render_buddies_sliver_panel(
     controller: &CockpitController,
     buddies_state: &mut BuddiesSliverState,
     now_ms: u64,
-    keep_alive: &KeepAliveSummary,
-    popover_open: bool,
+    keep_alive_props: KeepAlivePanelProps<'_>,
+    colors: ThemeColors,
     window: &mut Window,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
+    let keep_alive = keep_alive_props.summary;
+    let popover_open = keep_alive_props.popover_open;
     let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
-    let keep_alive_accent = clamshell_accent_color(keep_alive.clamshell_behavior);
+    let keep_alive_accent = clamshell_accent_color(keep_alive.clamshell_behavior, colors);
     let buddies = buddies_state.controller.project_buddies(controller, now_ms);
 
     let mut buddy_strip = div()
@@ -99,7 +107,7 @@ pub(crate) fn render_buddies_sliver_panel(
     for buddy in buddies {
         let sprite_source =
             resolve_buddy_sprite_source(&buddy, &mut buddies_state.sprites, window, cx);
-        buddy_strip = buddy_strip.child(render_buddy_card(&buddy, sprite_source, cx));
+        buddy_strip = buddy_strip.child(render_buddy_card(&buddy, sprite_source, colors, cx));
     }
 
     // Release any FIFO-evicted custom sprite handles from GPUI's global asset cache.
@@ -111,7 +119,7 @@ pub(crate) fn render_buddies_sliver_panel(
         buddy_strip = buddy_strip.child(
             div()
                 .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(colors.text_muted))
                 .child("Animal Buddies Sliver — spawn a Session to meet your Buddy"),
         );
     }
@@ -125,9 +133,9 @@ pub(crate) fn render_buddies_sliver_panel(
         .justify_between()
         .gap_3()
         .px_3()
-        .bg(rgb(theme::BG_PANEL))
+        .bg(rgb(colors.bg_panel))
         .border_b_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(colors.border_subtle))
         .child(buddy_strip)
         .child(
             div()
@@ -144,12 +152,12 @@ pub(crate) fn render_buddies_sliver_panel(
                         .border_color(if keep_alive.enabled {
                             rgb(keep_alive_accent)
                         } else {
-                            rgb(theme::BORDER_SUBTLE)
+                            rgb(colors.border_subtle)
                         })
                         .bg(if keep_alive.enabled {
-                            rgb(theme::BG_SURFACE_ACTIVE)
+                            rgb(colors.bg_surface_active)
                         } else {
-                            rgb(theme::BG_SURFACE)
+                            rgb(colors.bg_surface)
                         })
                         .overflow_hidden()
                         .child(
@@ -161,7 +169,7 @@ pub(crate) fn render_buddies_sliver_panel(
                                 .px_2p5()
                                 .py_1()
                                 .cursor_pointer()
-                                .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|shell, _, _window, cx| {
@@ -181,9 +189,9 @@ pub(crate) fn render_buddies_sliver_panel(
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if keep_alive.enabled {
-                                            rgb(theme::TEXT_PRIMARY)
+                                            rgb(colors.text_primary)
                                         } else {
-                                            rgb(theme::TEXT_SECONDARY)
+                                            rgb(colors.text_secondary)
                                         })
                                         .child(keep_alive.button_label.clone()),
                                 ),
@@ -195,15 +203,15 @@ pub(crate) fn render_buddies_sliver_panel(
                                 .py_1()
                                 .cursor_pointer()
                                 .border_l_1()
-                                .border_color(rgb(theme::BORDER_SUBTLE))
+                                .border_color(rgb(colors.border_subtle))
                                 .bg(if popover_open {
-                                    rgb(theme::BG_SURFACE_HOVER)
+                                    rgb(colors.bg_surface_hover)
                                 } else {
-                                    rgb(theme::BG_SURFACE)
+                                    rgb(colors.bg_surface)
                                 })
-                                .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
                                 .text_xs()
-                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .text_color(rgb(colors.text_secondary))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|shell, _, _window, cx| {
@@ -222,15 +230,15 @@ pub(crate) fn render_buddies_sliver_panel(
                         .rounded_md()
                         .cursor_pointer()
                         .bg(if tickets_visible {
-                            rgb(theme::BG_SURFACE_ACTIVE)
+                            rgb(colors.bg_surface_active)
                         } else {
-                            rgb(theme::BG_SURFACE)
+                            rgb(colors.bg_surface)
                         })
                         .border_1()
-                        .border_color(rgb(theme::BORDER_SUBTLE))
-                        .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+                        .border_color(rgb(colors.border_subtle))
+                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .text_color(rgb(colors.text_primary))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|shell, _, _window, cx| {
@@ -284,22 +292,23 @@ fn resolve_buddy_sprite_source(
 fn render_buddy_card(
     buddy: &BuddyViewState,
     sprite_source: ImageSource,
+    colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let session_id = buddy.session_id;
     let border_hex = if buddy.is_active {
-        theme::BORDER_ACCENT
+        colors.border_accent
     } else if buddy.unread_attention {
-        theme::STATUS_ATTENTION
+        colors.status_attention
     } else if buddy.status == SessionStatus::Error {
-        theme::STATUS_ERROR
+        colors.status_error
     } else {
-        theme::BORDER_SUBTLE
+        colors.border_subtle
     };
     let bg_hex = if buddy.is_active {
-        theme::BG_SURFACE_ACTIVE
+        colors.bg_surface_active
     } else {
-        theme::BG_SURFACE
+        colors.bg_surface
     };
 
     let has_side_meta = buddy.lid_safe_badge.is_some() || buddy.note.is_some();
@@ -313,7 +322,7 @@ fn render_buddy_card(
     if has_side_meta {
         let mut meta_col = div().flex().flex_col().items_start().gap_0p5();
         if let Some(badge_label) = buddy.lid_safe_badge.clone() {
-            meta_col = meta_col.child(render_lid_safe_badge(badge_label, true));
+            meta_col = meta_col.child(render_lid_safe_badge(badge_label, true, colors));
         }
         if let Some(note) = buddy.note.clone() {
             meta_col = meta_col.child(
@@ -323,10 +332,10 @@ fn render_buddy_card(
                     .truncate()
                     .px_1()
                     .rounded_sm()
-                    .bg(rgb(theme::BG_WINDOW))
+                    .bg(rgb(colors.bg_window))
                     .text_size(px(BUDDY_META_FONT_PX))
                     .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
-                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .text_color(rgb(colors.text_secondary))
                     .child(note),
             );
         }
@@ -352,7 +361,7 @@ fn render_buddy_card(
         .border_1()
         .border_color(rgb(border_hex))
         .bg(rgb(bg_hex))
-        .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |shell, _, window, cx| {
@@ -365,7 +374,7 @@ fn render_buddy_card(
                 .h(px(BUDDY_PILL_HEIGHT_PX))
                 .px_1p5()
                 .rounded_sm()
-                .bg(rgb(theme::BG_WINDOW))
+                .bg(rgb(colors.bg_window))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -375,7 +384,7 @@ fn render_buddy_card(
                         .flex_shrink_0()
                         .size(px(BUDDY_PILL_DOT_PX))
                         .rounded_full()
-                        .bg(rgb(status_color(buddy.status))),
+                        .bg(rgb(status_color(buddy.status, colors))),
                 )
                 .child(
                     div()
@@ -383,9 +392,9 @@ fn render_buddy_card(
                         .line_height(px(BUDDY_PILL_LINE_HEIGHT_PX))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if buddy.is_active {
-                            rgb(theme::TEXT_PRIMARY)
+                            rgb(colors.text_primary)
                         } else {
-                            rgb(theme::TEXT_SECONDARY)
+                            rgb(colors.text_secondary)
                         })
                         .child(buddy.pill_label.clone()),
                 ),
@@ -397,9 +406,10 @@ fn render_buddy_card(
 pub(crate) fn render_keep_alive_popover(
     keep_alive: &KeepAliveSummary,
     keep_alive_probe_error: Option<&str>,
+    colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let accent = clamshell_accent_color(keep_alive.clamshell_behavior);
+    let accent = clamshell_accent_color(keep_alive.clamshell_behavior, colors);
     let display_label = if keep_alive.external_display_connected {
         "Connected"
     } else {
@@ -425,9 +435,9 @@ pub(crate) fn render_keep_alive_popover(
         .w(px(KEEP_ALIVE_POPOVER_WIDTH_PX))
         .p_3()
         .rounded_lg()
-        .bg(rgb(theme::BG_PANEL))
+        .bg(rgb(colors.bg_panel))
         .border_1()
-        .border_color(rgb(theme::BORDER_ACCENT))
+        .border_color(rgb(colors.border_accent))
         .flex()
         .flex_col()
         .gap_2p5()
@@ -448,7 +458,7 @@ pub(crate) fn render_keep_alive_popover(
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .text_color(rgb(colors.text_primary))
                                 .child("Keep Alive Status"),
                         )
                         .child(
@@ -456,7 +466,7 @@ pub(crate) fn render_keep_alive_popover(
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
-                                .bg(rgb(theme::BG_SURFACE))
+                                .bg(rgb(colors.bg_surface))
                                 .border_1()
                                 .border_color(rgb(accent))
                                 .text_xs()
@@ -473,11 +483,11 @@ pub(crate) fn render_keep_alive_popover(
                         .rounded_sm()
                         .cursor_pointer()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(colors.text_muted))
                         .hover(|style| {
                             style
-                                .bg(rgb(theme::BG_SURFACE))
-                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .bg(rgb(colors.bg_surface))
+                                .text_color(rgb(colors.text_primary))
                         })
                         .on_mouse_down(
                             MouseButton::Left,
@@ -493,7 +503,7 @@ pub(crate) fn render_keep_alive_popover(
             div()
                 .p_2p5()
                 .rounded_md()
-                .bg(rgb(theme::BG_SURFACE))
+                .bg(rgb(colors.bg_surface))
                 .border_1()
                 .border_color(rgb(accent))
                 .flex()
@@ -503,13 +513,13 @@ pub(crate) fn render_keep_alive_popover(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .text_color(rgb(colors.text_primary))
                         .child(keep_alive.headline),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .text_color(rgb(colors.text_secondary))
                         .child(keep_alive.lid_warning),
                 ),
         )
@@ -520,23 +530,28 @@ pub(crate) fn render_keep_alive_popover(
                 .gap_1()
                 .p_2()
                 .rounded_md()
-                .bg(rgb(theme::BG_WINDOW))
+                .bg(rgb(colors.bg_window))
                 .border_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(colors.border_subtle))
                 .child(render_status_row(
                     "Power Source",
                     keep_alive.power_source.label(),
+                    colors,
                 ))
-                .child(render_status_row("External Display", display_label))
-                .child(render_status_row("IOKit Assertion", assertion_label)),
+                .child(render_status_row("External Display", display_label, colors))
+                .child(render_status_row(
+                    "IOKit Assertion",
+                    assertion_label,
+                    colors,
+                )),
         )
         .child(
             div()
                 .p_2()
                 .rounded_md()
-                .bg(rgb(theme::BG_SURFACE))
+                .bg(rgb(colors.bg_surface))
                 .border_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(colors.border_subtle))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -545,19 +560,19 @@ pub(crate) fn render_keep_alive_popover(
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .child(render_lid_safe_badge(remote_badge, false))
+                        .child(render_lid_safe_badge(remote_badge, false, colors))
                         .child(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .text_color(rgb(colors.text_primary))
                                 .child("Remote Host Persistence"),
                         ),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .text_color(rgb(colors.text_secondary))
                         .child(keep_alive.remote_persistence_note.clone()),
                 ),
         )
@@ -568,11 +583,11 @@ pub(crate) fn render_keep_alive_popover(
                     div()
                         .p_2()
                         .rounded_md()
-                        .bg(rgb(theme::BG_WINDOW))
+                        .bg(rgb(colors.bg_window))
                         .border_1()
-                        .border_color(rgb(theme::STATUS_ERROR))
+                        .border_color(rgb(colors.status_error))
                         .text_xs()
-                        .text_color(rgb(theme::STATUS_ERROR))
+                        .text_color(rgb(colors.status_error))
                         .child(error_msg),
                 )
             },
@@ -586,20 +601,20 @@ pub(crate) fn render_keep_alive_popover(
                     .rounded_md()
                     .cursor_pointer()
                     .bg(if keep_alive.enabled {
-                        rgb(theme::BG_SURFACE_ACTIVE)
+                        rgb(colors.bg_surface_active)
                     } else {
-                        rgb(theme::ACCENT_PRIMARY)
+                        rgb(colors.accent_primary)
                     })
                     .hover(|style| {
                         style.bg(if keep_alive.enabled {
-                            rgb(theme::BG_SURFACE_HOVER)
+                            rgb(colors.bg_surface_hover)
                         } else {
-                            rgb(theme::ACCENT_PRIMARY_HOVER)
+                            rgb(colors.accent_primary_hover)
                         })
                     })
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .text_color(rgb(colors.text_primary))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|shell, _, _window, cx| {
@@ -616,14 +631,14 @@ pub(crate) fn render_keep_alive_popover(
         )
 }
 
-fn render_lid_safe_badge(label: String, compact: bool) -> impl IntoElement {
+fn render_lid_safe_badge(label: String, compact: bool, colors: ThemeColors) -> impl IntoElement {
     let badge = div()
         .rounded_sm()
-        .bg(rgb(theme::BG_PANEL))
+        .bg(rgb(colors.bg_panel))
         .border_1()
-        .border_color(rgb(theme::STATUS_RUNNING))
+        .border_color(rgb(colors.status_running))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(theme::STATUS_RUNNING))
+        .text_color(rgb(colors.status_running))
         .child(label);
 
     if compact {
@@ -637,7 +652,11 @@ fn render_lid_safe_badge(label: String, compact: bool) -> impl IntoElement {
     }
 }
 
-fn render_status_row(label: &'static str, value: &'static str) -> impl IntoElement {
+fn render_status_row(
+    label: &'static str,
+    value: &'static str,
+    colors: ThemeColors,
+) -> impl IntoElement {
     div()
         .flex()
         .items_center()
@@ -646,24 +665,24 @@ fn render_status_row(label: &'static str, value: &'static str) -> impl IntoEleme
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(colors.text_muted))
                 .child(label),
         )
         .child(
             div()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(theme::TEXT_PRIMARY))
+                .text_color(rgb(colors.text_primary))
                 .child(value),
         )
 }
 
-const fn clamshell_accent_color(behavior: ClamshellBehavior) -> u32 {
+const fn clamshell_accent_color(behavior: ClamshellBehavior, colors: ThemeColors) -> u32 {
     match behavior {
-        ClamshellBehavior::IdleSleepAllowed => theme::STATUS_STOPPED,
-        ClamshellBehavior::AppleClamshellSupported => theme::STATUS_RUNNING,
+        ClamshellBehavior::IdleSleepAllowed => colors.status_stopped,
+        ClamshellBehavior::AppleClamshellSupported => colors.status_running,
         ClamshellBehavior::IdleOnlyAcNoExternalDisplay
         | ClamshellBehavior::IdleOnlyOnBattery
-        | ClamshellBehavior::IdleOnlyUnknownPower => theme::STATUS_ATTENTION,
+        | ClamshellBehavior::IdleOnlyUnknownPower => colors.status_attention,
     }
 }

@@ -646,7 +646,7 @@ fn validate_ssh_token(
     Ok(())
 }
 
-fn strip_toml_comment(line: &str) -> &str {
+pub(crate) fn strip_toml_comment(line: &str) -> &str {
     let mut in_double = false;
     let mut in_single = false;
     let mut escaped = false;
@@ -684,7 +684,7 @@ fn unquote_or_bare_key(raw: &str, line: usize) -> Result<String, HostConfigError
     }
 }
 
-fn parse_toml_string(raw: &str, line: usize) -> Result<String, HostConfigError> {
+pub(crate) fn parse_toml_string(raw: &str, line: usize) -> Result<String, HostConfigError> {
     if let Some(inner) = raw
         .strip_prefix('\'')
         .and_then(|value| value.strip_suffix('\''))

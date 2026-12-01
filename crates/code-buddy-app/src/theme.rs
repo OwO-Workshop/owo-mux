@@ -1,36 +1,3 @@
-/// Deep slate application canvas background.
-pub const BG_WINDOW: u32 = 0x0B0E14;
-/// Elevated chrome background for Sidebar, Buddies sliver, and Tickets panels.
-pub const BG_PANEL: u32 = 0x11151F;
-/// Subtle raised surface inside panels.
-pub const BG_SURFACE: u32 = 0x181E2C;
-/// Active / selected row surface highlight.
-pub const BG_SURFACE_ACTIVE: u32 = 0x222C42;
-/// Hover surface highlight.
-pub const BG_SURFACE_HOVER: u32 = 0x1D2537;
-/// Hairline border separating modular panels.
-pub const BORDER_SUBTLE: u32 = 0x242D40;
-/// Highlight border for active session rows and focused controls.
-pub const BORDER_ACCENT: u32 = 0x4C8DFF;
-/// Primary readable UI text.
-pub const TEXT_PRIMARY: u32 = 0xE6EBF5;
-/// Secondary metadata text.
-pub const TEXT_SECONDARY: u32 = 0x94A3B8;
-/// Muted placeholder / hint text.
-pub const TEXT_MUTED: u32 = 0x64748B;
-/// Live status ring color for `Running` Sessions.
-pub const STATUS_RUNNING: u32 = 0x34D399;
-/// Live status ring color for `NeedsAttention` Sessions.
-pub const STATUS_ATTENTION: u32 = 0xFBBF24;
-/// Live status ring color for `Stopped` Sessions.
-pub const STATUS_STOPPED: u32 = 0x64748B;
-/// Live status ring color for `Error` Sessions.
-pub const STATUS_ERROR: u32 = 0xF87171;
-/// Accent pill background for primary interactive buttons.
-pub const ACCENT_PRIMARY: u32 = 0x3B82F6;
-/// Hover color for primary interactive buttons.
-pub const ACCENT_PRIMARY_HOVER: u32 = 0x2563EB;
-
 /// Fixed Sidebar Panel width in logical pixels (fits session title + shortcut badge comfortably).
 pub const SIDEBAR_WIDTH_PX: f32 = 248.0;
 /// Fixed Top-Middle Animal Buddies sliver height in logical pixels (compact strip matching macOS toolbar).
