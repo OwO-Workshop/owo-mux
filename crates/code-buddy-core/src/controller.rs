@@ -9,23 +9,35 @@ use crate::error::CoreError;
 /// Starting value for monotonically assigned Session and Buddy identifiers.
 const INITIAL_ENTITY_ID: u64 = 1;
 
+/// Direction for stepping active Session focus across the Sidebar list.
 #[derive(Debug, Clone, Copy)]
 enum FocusDirection {
+    /// Step forward to the next Session, wrapping from last to first.
     Next,
+    /// Step backward to the previous Session, wrapping from first to last.
     Previous,
 }
 
 /// Pure-Rust application state machine driving the Code Buddy 4-panel cockpit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CockpitController {
+    /// Registered local and remote Hosts able to own terminal Sessions.
     hosts: Vec<Host>,
+    /// Open Sessions in Sidebar display order.
     sessions: Vec<Session>,
+    /// Animated pixel-art Buddies paired 1-to-1 with open Sessions.
     buddies: Vec<Buddy>,
+    /// Canonical dockable Panels and their current visibility flags.
     panels: Vec<Panel>,
+    /// Cached Tickets tracked for linking and display in the Tickets Panel.
     tickets: Vec<Ticket>,
+    /// Currently focused Session receiving keyboard input, if any Session is open.
     active_session_id: Option<SessionId>,
+    /// Most recently active right-drawer tab restored when reopening the collapsed drawer via `Cmd+B`.
     last_right_drawer_tab: RightDrawerTab,
+    /// Workspace Keep Alive toggle state and latest local power/display environment snapshot.
     keep_alive: KeepAliveState,
+    /// Next monotonically increasing raw identifier allocated to a new Session and its Buddy.
     next_entity_raw_id: u64,
 }
 
@@ -370,12 +382,12 @@ impl CockpitController {
         Ok(target_id)
     }
 
-    /// Advances focus to the next Session, wrapping to the first (`Cmd+Option+Down`).
+    /// Advances focus to the next Session, wrapping to the first (`Cmd+Down` / `Cmd+Option+Down`).
     pub fn focus_next_session(&mut self) -> Option<SessionId> {
         self.step_session_focus(FocusDirection::Next)
     }
 
-    /// Moves focus to the previous Session, wrapping to the last (`Cmd+Option+Up`).
+    /// Moves focus to the previous Session, wrapping to the last (`Cmd+Up` / `Cmd+Option+Up`).
     pub fn focus_previous_session(&mut self) -> Option<SessionId> {
         self.step_session_focus(FocusDirection::Previous)
     }
@@ -537,6 +549,7 @@ impl CockpitController {
         }
     }
 
+    /// Returns a mutable reference to the registered `Panel` for `slot`, or `CoreError::UnknownPanel`.
     fn find_panel_mut(&mut self, slot: PanelSlot) -> Result<&mut Panel, CoreError> {
         self.panels
             .iter_mut()
@@ -544,12 +557,14 @@ impl CockpitController {
             .ok_or(CoreError::UnknownPanel(slot))
     }
 
+    /// Marks the Session at `index` active and clears its `unread_attention` flag.
     fn focus_session_at_index(&mut self, index: usize) {
         let session = &mut self.sessions[index];
         session.unread_attention = false;
         self.active_session_id = Some(session.id);
     }
 
+    /// Moves active focus by one position in `direction` with wraparound, returning `None` when no Sessions exist.
     fn step_session_focus(&mut self, direction: FocusDirection) -> Option<SessionId> {
         let count = self.sessions.len();
         if count == 0 {
