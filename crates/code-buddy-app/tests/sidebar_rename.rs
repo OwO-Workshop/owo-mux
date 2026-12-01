@@ -1,4 +1,4 @@
-use code_buddy_app::{InlineRenameOutcome, InlineSessionRename};
+use code_buddy_app::{InlineRenameOutcome, InlineSessionRename, MAX_SESSION_TITLE_CHARS};
 use code_buddy_core::SessionId;
 
 #[test]
@@ -63,6 +63,8 @@ fn inline_rename_ignores_blank_or_whitespace_names_on_commit_and_sanitizes_paste
     rename.backspace();
     assert_eq!(rename.draft(), "");
     assert_eq!(rename.commit(), InlineRenameOutcome::Cancel);
+    rename.select_all();
+    assert!(!rename.is_all_selected());
 
     rename.insert_text("   \t  ");
     assert_eq!(rename.commit(), InlineRenameOutcome::Cancel);
@@ -77,29 +79,75 @@ fn inline_rename_ignores_blank_or_whitespace_names_on_commit_and_sanitizes_paste
 }
 
 #[test]
-fn inline_rename_handles_key_events_for_enter_escape_navigation_and_editing() {
+fn inline_rename_enforces_max_title_length_on_both_sides_of_boundary() {
+    let session_id = SessionId::new(5);
+    let exact = "a".repeat(MAX_SESSION_TITLE_CHARS);
+    let mut rename = InlineSessionRename::new(session_id, &exact);
+    assert_eq!(rename.draft().chars().count(), MAX_SESSION_TITLE_CHARS);
+
+    rename.move_end();
+    rename.insert_text("z");
+    assert_eq!(rename.draft().chars().count(), MAX_SESSION_TITLE_CHARS);
+    assert_eq!(rename.draft(), exact);
+
+    let over_limit = "b".repeat(MAX_SESSION_TITLE_CHARS + 1);
+    let clamped = InlineSessionRename::new(session_id, &over_limit);
+    assert_eq!(clamped.draft().chars().count(), MAX_SESSION_TITLE_CHARS);
+}
+
+#[test]
+fn inline_rename_handles_key_events_including_tab_option_chars_and_ctrl_shortcuts() {
     let session_id = SessionId::new(9);
     let mut rename = InlineSessionRename::new(session_id, "old");
 
     assert_eq!(
-        rename.handle_key("escape", None, false, false, false),
+        rename.handle_key("tab", Some("\t"), false, false),
+        InlineRenameOutcome::Continue
+    );
+    assert_eq!(rename.draft(), "old");
+    assert!(rename.is_all_selected());
+
+    assert_eq!(
+        rename.handle_key("escape", None, false, false),
         InlineRenameOutcome::Cancel
     );
 
     assert_eq!(
-        rename.handle_key("a", Some("n"), false, false, false),
+        rename.handle_key("n", Some("n"), false, false),
         InlineRenameOutcome::Continue
     );
     assert_eq!(
-        rename.handle_key("e", Some("e"), false, false, false),
+        rename.handle_key("space", Some(" "), false, false),
         InlineRenameOutcome::Continue
     );
     assert_eq!(
-        rename.handle_key("w", Some("w"), false, false, false),
+        rename.handle_key("-", Some("—"), false, true),
+        InlineRenameOutcome::Continue
+    );
+    assert_eq!(rename.draft(), "n —");
+
+    assert_eq!(
+        rename.handle_key("a", None, true, false),
+        InlineRenameOutcome::Continue
+    );
+    assert_eq!(rename.cursor_char_index(), 0);
+    assert_eq!(
+        rename.handle_key("e", None, true, false),
+        InlineRenameOutcome::Continue
+    );
+    assert_eq!(rename.cursor_char_index(), 3);
+    assert_eq!(
+        rename.handle_key("u", None, true, false),
+        InlineRenameOutcome::Continue
+    );
+    assert_eq!(rename.draft(), "");
+
+    assert_eq!(
+        rename.handle_key("a", Some("api"), false, false),
         InlineRenameOutcome::Continue
     );
     assert_eq!(
-        rename.handle_key("enter", None, false, false, false),
-        InlineRenameOutcome::Commit(session_id, "new".into())
+        rename.handle_key("enter", None, false, false),
+        InlineRenameOutcome::Commit(session_id, "api".into())
     );
 }

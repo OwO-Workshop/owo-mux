@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -172,7 +172,7 @@ pub fn load_sessions_state(
     parse_sessions_state(&raw).map(Some)
 }
 
-/// Writes `state` atomically to `path` via a same-directory temporary file, `sync_all`, and `rename`.
+/// Writes `state` atomically to `path` via a same-directory temporary file (`0o600`), `sync_all`, and `rename`.
 pub fn save_sessions_state_atomic(
     path: &Path,
     state: &PersistedSessionsState,
@@ -184,32 +184,32 @@ pub fn save_sessions_state_atomic(
             context: format!("resolve parent of {}", path.display()),
             message: "sessions state path has no parent directory".into(),
         })?;
-    fs::create_dir_all(parent)
-        .map_err(|err| SessionPersistenceError::io(format!("create {}", parent.display()), &err))?;
-
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or("sessions.json");
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| SessionPersistenceError::Io {
+            context: format!("resolve file name of {}", path.display()),
+            message: "sessions state path has no valid file name".into(),
+        })?;
+    fs::create_dir_all(parent)
+        .map_err(|err| SessionPersistenceError::io(format!("create {}", parent.display()), &err))?;
+
     let seq = NEXT_TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
     let payload = serialize_sessions_state(state);
 
+    let mut open_options = OpenOptions::new();
+    open_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        open_options.mode(SESSIONS_FILE_MODE);
+    }
+    let mut file = open_options.open(&tmp_path).map_err(|err| {
+        SessionPersistenceError::io(format!("create temp {}", tmp_path.display()), &err)
+    })?;
+
     let write_result = (|| -> Result<(), SessionPersistenceError> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|err| {
-                SessionPersistenceError::io(format!("create temp {}", tmp_path.display()), &err)
-            })?;
-        #[cfg(unix)]
-        {
-            let permissions = fs::Permissions::from_mode(SESSIONS_FILE_MODE);
-            fs::set_permissions(&tmp_path, permissions).map_err(|err| {
-                SessionPersistenceError::io(format!("chmod temp {}", tmp_path.display()), &err)
-            })?;
-        }
         file.write_all(payload.as_bytes()).map_err(|err| {
             SessionPersistenceError::io(format!("write temp {}", tmp_path.display()), &err)
         })?;
@@ -261,7 +261,12 @@ where
     F: Fn(SessionId) -> Option<String>,
 {
     let active_id = controller.active_session_id();
-    let mut sessions = Vec::with_capacity(controller.sessions().len() + pending_remote.len());
+    let initial_capacity = controller
+        .sessions()
+        .len()
+        .checked_add(pending_remote.len())
+        .unwrap_or(controller.sessions().len());
+    let mut sessions = Vec::with_capacity(initial_capacity);
     let mut live_remote_panes: HashSet<(HostId, String)> = HashSet::new();
     let mut has_live_active = false;
 
@@ -354,8 +359,10 @@ where
 
     if let Some(ticket_id) = persisted.linked_ticket_id.clone() {
         runtime.link_session_to_ticket(session_id, ticket_id, persisted.buddy_note.clone())?;
-    } else if let Some(note) = persisted.buddy_note.clone() {
-        let _ = buddies.set_note(session_id, Some(note));
+    } else if let Some(note) = persisted.buddy_note.clone()
+        && let Err(err) = buddies.set_note(session_id, Some(note))
+    {
+        eprintln!("code-buddy ignoring invalid persisted buddy note for {session_id}: {err}");
     }
 
     Ok(())

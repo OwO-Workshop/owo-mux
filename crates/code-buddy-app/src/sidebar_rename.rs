@@ -24,15 +24,16 @@ pub struct InlineSessionRename {
 }
 
 impl InlineSessionRename {
-    /// Starts an inline rename session pre-populated with `initial_title`, initially selected so typing replaces it.
+    /// Starts an inline rename session pre-populated with `initial_title`, initially selected when non-empty.
     pub fn new(session_id: SessionId, initial_title: &str) -> Self {
         let sanitized = sanitize_single_line(initial_title, MAX_SESSION_TITLE_CHARS);
         let cursor_char_index = sanitized.chars().count();
+        let select_all = !sanitized.is_empty();
         Self {
             session_id,
             draft: sanitized,
             cursor_char_index,
-            select_all: true,
+            select_all,
         }
     }
 
@@ -56,15 +57,9 @@ impl InlineSessionRename {
         self.select_all
     }
 
-    /// Highlights the entire draft (`Cmd+A`).
+    /// Highlights the entire draft (`Cmd+A`) when non-empty, keeping the caret visible on empty drafts.
     pub fn select_all(&mut self) {
-        self.select_all = true;
-        self.cursor_char_index = self.draft.chars().count();
-    }
-
-    /// Clears full selection and places the caret at the end of the draft (for example on click inside the field).
-    pub fn clear_selection_to_end(&mut self) {
-        self.select_all = false;
+        self.select_all = !self.draft.is_empty();
         self.cursor_char_index = self.draft.chars().count();
     }
 
@@ -81,27 +76,26 @@ impl InlineSessionRename {
         } else {
             self.draft.chars().count()
         };
-        let remaining_budget = MAX_SESSION_TITLE_CHARS.saturating_sub(base_char_count);
+        if base_char_count >= MAX_SESSION_TITLE_CHARS {
+            return;
+        }
+        let remaining_budget = MAX_SESSION_TITLE_CHARS - base_char_count;
         let clean = sanitize_single_line(raw, remaining_budget);
         if clean.is_empty() {
             return;
         }
         if self.select_all {
-            self.draft.clear();
-            self.cursor_char_index = 0;
-            self.select_all = false;
+            self.clear_draft();
         }
         let byte_index = char_index_to_byte_index(&self.draft, self.cursor_char_index);
         self.draft.insert_str(byte_index, &clean);
-        self.cursor_char_index = self.cursor_char_index.saturating_add(clean.chars().count());
+        self.cursor_char_index += clean.chars().count();
     }
 
     /// Deletes the entire draft when selected, or removes the Unicode scalar immediately before the cursor.
     pub fn backspace(&mut self) {
         if self.select_all {
-            self.draft.clear();
-            self.cursor_char_index = 0;
-            self.select_all = false;
+            self.clear_draft();
             return;
         }
         if self.cursor_char_index == 0 {
@@ -117,9 +111,7 @@ impl InlineSessionRename {
     /// Deletes the entire draft when selected, or removes the Unicode scalar immediately after the cursor.
     pub fn delete(&mut self) {
         if self.select_all {
-            self.draft.clear();
-            self.cursor_char_index = 0;
-            self.select_all = false;
+            self.clear_draft();
             return;
         }
         let char_count = self.draft.chars().count();
@@ -138,7 +130,9 @@ impl InlineSessionRename {
             self.cursor_char_index = 0;
             return;
         }
-        self.cursor_char_index = self.cursor_char_index.saturating_sub(1);
+        if self.cursor_char_index > 0 {
+            self.cursor_char_index -= 1;
+        }
     }
 
     /// Moves the cursor one character right, or collapses an active selection to the end of the draft.
@@ -183,31 +177,28 @@ impl InlineSessionRename {
         key_char: Option<&str>,
         control: bool,
         alt: bool,
-        platform: bool,
     ) -> InlineRenameOutcome {
-        if platform {
-            return InlineRenameOutcome::Continue;
-        }
         if control {
             match key {
                 "a" => self.move_home(),
                 "e" => self.move_end(),
-                "u" => {
-                    self.draft.clear();
-                    self.cursor_char_index = 0;
-                    self.select_all = false;
-                }
+                "u" => self.clear_draft(),
                 _ => {}
             }
             return InlineRenameOutcome::Continue;
         }
+
         if alt {
+            if let Some(text) = key_char {
+                self.insert_text(text);
+            }
             return InlineRenameOutcome::Continue;
         }
 
         match key {
             "enter" => self.commit(),
             "escape" => InlineRenameOutcome::Cancel,
+            "tab" => InlineRenameOutcome::Continue,
             "backspace" => {
                 self.backspace();
                 InlineRenameOutcome::Continue
@@ -243,6 +234,12 @@ impl InlineSessionRename {
                 InlineRenameOutcome::Continue
             }
         }
+    }
+
+    fn clear_draft(&mut self) {
+        self.draft.clear();
+        self.cursor_char_index = 0;
+        self.select_all = false;
     }
 }
 

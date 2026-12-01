@@ -1079,12 +1079,14 @@ fn remote_and_multi_host_backends_expose_session_tmux_pane_id_for_adopted_and_sp
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut discovered = Vec::new();
     while Instant::now() < deadline {
+        let synced = multi.synced_remote_host_ids();
         discovered.extend(multi.drain_discovered_panes());
-        if !discovered.is_empty() {
+        if !discovered.is_empty() && synced.contains(&host_config.id) {
             break;
         }
         thread::sleep(Duration::from_millis(10));
     }
+    assert_eq!(multi.synced_remote_host_ids(), vec![host_config.id.clone()]);
     assert_eq!(discovered.len(), 1);
     assert_eq!(discovered[0].pane.pane_id, "%3");
 

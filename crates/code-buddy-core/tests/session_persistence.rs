@@ -340,3 +340,74 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
     );
     Ok(())
 }
+
+#[test]
+fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_note_and_rejects_unknown_session()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let mut buddies = BuddyStateController::new();
+
+    let s1 = runtime.spawn_local_session("Local".into(), None)?;
+    let standalone = PersistedSession {
+        host_id: HostId::new("mbp"),
+        title: "Local".into(),
+        working_directory: None,
+        linked_ticket_id: None,
+        buddy_species: Some(BuddySpecies::Gold),
+        buddy_note: Some("Standalone note".into()),
+        active: true,
+        tmux_pane_id: None,
+    };
+    apply_restored_session_metadata(&mut runtime, &mut buddies, s1, &standalone)?;
+    assert_eq!(buddies.species_override(s1), Some(BuddySpecies::Gold));
+    assert_eq!(buddies.note_override(s1), Some("Standalone note"));
+
+    let s2 = runtime.spawn_local_session("Oversized".into(), None)?;
+    let oversized_note = "x".repeat(64);
+    let hand_edited = PersistedSession {
+        host_id: HostId::new("mbp"),
+        title: "Oversized".into(),
+        working_directory: None,
+        linked_ticket_id: None,
+        buddy_species: Some(BuddySpecies::Silver),
+        buddy_note: Some(oversized_note),
+        active: false,
+        tmux_pane_id: None,
+    };
+    apply_restored_session_metadata(&mut runtime, &mut buddies, s2, &hand_edited)?;
+    assert_eq!(buddies.species_override(s2), Some(BuddySpecies::Silver));
+    assert_eq!(buddies.note_override(s2), None);
+
+    let missing_id = SessionId::new(999);
+    assert_eq!(
+        apply_restored_session_metadata(&mut runtime, &mut buddies, missing_id, &standalone),
+        Err(CoreError::UnknownSession(missing_id))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn save_sessions_state_atomic_sets_owner_only_permissions_and_cleans_up_temp_on_rename_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDirGuard::new("sessions-perms")?;
+    let target = temp.path().join("sessions.json");
+    save_sessions_state_atomic(&target, &PersistedSessionsState::default())?;
+    let mode = fs::metadata(&target)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let dir_target = temp.path().join("existing-dir");
+    fs::create_dir_all(&dir_target)?;
+    let err = save_sessions_state_atomic(&dir_target, &PersistedSessionsState::default());
+    assert!(matches!(err, Err(SessionPersistenceError::Io { .. })));
+
+    let leftover_temps: Vec<String> = fs::read_dir(temp.path())?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp."))
+        .collect();
+    assert!(leftover_temps.is_empty());
+    Ok(())
+}

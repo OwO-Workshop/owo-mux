@@ -27,6 +27,8 @@ const HOST_BADGE_MAX_WIDTH_PX: f32 = 56.0;
 const INLINE_RENAME_CARET_WIDTH_PX: f32 = 1.5;
 /// Logical height in pixels of the inline Session rename caret indicator (matches `text_sm`).
 const INLINE_RENAME_CARET_HEIGHT_PX: f32 = 14.0;
+/// Mouse click count threshold that triggers inline Session rename on a Sidebar row.
+const DOUBLE_CLICK_COUNT: usize = 2;
 
 /// Applies the shared breathing-opacity pulse animation when a Session needs attention (`RULE-027`).
 fn apply_attention_pulse(
@@ -271,6 +273,7 @@ pub(crate) fn render_sidebar_panel(
                     .flex()
                     .items_center()
                     .min_w_0()
+                    .whitespace_nowrap()
                     .overflow_hidden()
                     .child(before.to_string())
                     .child(
@@ -301,9 +304,9 @@ pub(crate) fn render_sidebar_panel(
                 .cursor_text()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|shell, _, _window, cx| {
+                    cx.listener(|shell, _, window, cx| {
                         cx.stop_propagation();
-                        shell.focus_inline_rename_input(cx);
+                        shell.focus_inline_rename_input(window, cx);
                     }),
                 )
                 .child(input_content)
@@ -376,7 +379,7 @@ pub(crate) fn render_sidebar_panel(
                 MouseButton::Left,
                 cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    if event.click_count >= 2 {
+                    if event.click_count >= DOUBLE_CLICK_COUNT {
                         shell.start_session_rename(session_id, window, cx);
                     } else {
                         shell.focus_session_by_id(session_id, window, cx);

@@ -1,4 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,10 +79,6 @@ const ARTIFACT_HOT_RELOAD_INTERVAL: Duration = Duration::from_millis(350);
 const CONTROL_COMMAND_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
 /// Debounce window in milliseconds before flushing working-directory-only changes to `sessions.json`.
 const SESSIONS_CWD_SAVE_DEBOUNCE_MS: u64 = 1_000;
-/// FNV-1a 64-bit offset basis used for allocation-free Session working-directory change detection.
-const CWD_HASH_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-/// FNV-1a 64-bit prime multiplier used for allocation-free Session working-directory change detection.
-const CWD_HASH_PRIME: u64 = 0x0100_0000_01b3;
 
 type LiveRuntime = CockpitRuntime<MultiHostSessionBackend, GhosttyTerminalBackend>;
 
@@ -131,9 +129,13 @@ pub struct CockpitShell {
     sessions_state_path: Option<PathBuf>,
     /// Persisted remote Session metadata waiting to re-associate as `drain_discovered_panes()` adopts live panes.
     pending_remote_sessions: Vec<PersistedSession>,
+    /// Remote Hosts whose initial `list-panes` sync has already pruned stale `pending_remote_sessions` entries.
+    pruned_remote_hosts: HashSet<HostId>,
     /// Tracks whether the user explicitly changed Session focus after startup so late remote adoption never steals focus.
     user_switched_session: bool,
-    /// Allocation-free FNV-1a hash of all live Session working directories for debounced `sessions.json` saves.
+    /// Tracks whether `persist_sessions_on_quit` already flushed state during app shutdown so `Drop` avoids duplicate I/O.
+    persisted_on_shutdown: bool,
+    /// Fingerprint of all live Session working directories for debounced `sessions.json` saves.
     last_sessions_cwd_hash: u64,
     /// Monotonic timestamp when a working-directory change first dirtied persisted session state.
     sessions_cwd_dirty_since_ms: Option<u64>,
@@ -314,6 +316,7 @@ impl CockpitShell {
                             shell.snapshot_dirty = true;
                             shell.last_error = Some(err.to_string());
                             should_notify = true;
+                            shell.check_sessions_cwd_dirty(now_ms);
                         }
                     }
 
@@ -424,7 +427,9 @@ impl CockpitShell {
             sidebar_context_menu: None,
             sessions_state_path,
             pending_remote_sessions,
+            pruned_remote_hosts: HashSet::new(),
             user_switched_session: false,
+            persisted_on_shutdown: false,
             last_sessions_cwd_hash,
             sessions_cwd_dirty_since_ms: None,
             scroll_pixel_remainder: 0.0,
@@ -459,8 +464,10 @@ impl CockpitShell {
     fn poll_and_adopt_remote_events(&mut self, now_ms: u64) -> Result<bool, CoreError> {
         let mut changed = false;
         let mut adopted_any = false;
+        let mut adopted_linked_ticket = false;
         let mut first_error: Option<CoreError> = None;
 
+        let synced_remote_hosts = self.runtime.session_backend().synced_remote_host_ids();
         let discovered = self.runtime.session_backend_mut().drain_discovered_panes();
         for pane in discovered {
             let matched_persisted = take_matching_persisted_remote(
@@ -496,6 +503,9 @@ impl CockpitShell {
                         }
                     } else {
                         if let Some(saved) = matched_persisted {
+                            if saved.linked_ticket_id.is_some() {
+                                adopted_linked_ticket = true;
+                            }
                             if let Err(meta_err) = apply_restored_session_metadata(
                                 &mut self.runtime,
                                 &mut self.buddies.controller,
@@ -530,7 +540,22 @@ impl CockpitShell {
             }
         }
 
-        if adopted_any {
+        let mut pruned_any = false;
+        for host_id in synced_remote_hosts {
+            if self.pruned_remote_hosts.insert(host_id.clone()) {
+                let before_len = self.pending_remote_sessions.len();
+                self.pending_remote_sessions
+                    .retain(|entry| entry.host_id != host_id);
+                if self.pending_remote_sessions.len() != before_len {
+                    pruned_any = true;
+                }
+            }
+        }
+
+        if adopted_linked_ticket {
+            self.sync_tickets_to_controller();
+        }
+        if adopted_any || pruned_any {
             self.persist_sessions_now();
         }
 
@@ -552,8 +577,14 @@ impl CockpitShell {
         }
     }
 
+    /// Flushes persisted open Sessions during `on_app_quit` and marks shutdown persistence complete.
+    pub(crate) fn persist_sessions_on_quit(&mut self) {
+        self.persist_sessions_now();
+        self.persisted_on_shutdown = true;
+    }
+
     /// Atomically persists the current open Sessions (plus still-unadopted remote metadata) to `sessions.json`.
-    pub(crate) fn persist_sessions_now(&mut self) {
+    fn persist_sessions_now(&mut self) {
         self.last_sessions_cwd_hash = compute_sessions_cwd_hash(self.runtime.controller());
         self.sessions_cwd_dirty_since_ms = None;
         let Some(path) = self.sessions_state_path.as_deref() else {
@@ -587,9 +618,10 @@ impl CockpitShell {
 
     /// Flushes debounced working-directory changes to `sessions.json` once `SESSIONS_CWD_SAVE_DEBOUNCE_MS` has elapsed.
     fn flush_debounced_sessions_if_due(&mut self, now_ms: u64) {
-        if self.sessions_cwd_dirty_since_ms.is_some_and(|dirty_since| {
-            now_ms.saturating_sub(dirty_since) >= SESSIONS_CWD_SAVE_DEBOUNCE_MS
-        }) {
+        if let Some(dirty_since) = self.sessions_cwd_dirty_since_ms
+            && now_ms >= dirty_since
+            && now_ms - dirty_since >= SESSIONS_CWD_SAVE_DEBOUNCE_MS
+        {
             self.persist_sessions_now();
         }
     }
@@ -973,16 +1005,12 @@ impl CockpitShell {
                 if activate && let Err(err) = self.ensure_window_activatable(cx) {
                     return (Err(err), false);
                 }
+                let previous_active = self.runtime.controller().active_session_id();
                 if let Err(err) = self.runtime.focus_session(session_id) {
                     return (Err(ControlError::Core(err)), false);
                 }
-                self.last_error = None;
-                self.snapshot_dirty = true;
-                self.scroll_pixel_remainder = 0.0;
                 self.pending_terminal_focus = true;
-                self.user_switched_session = true;
-                self.persist_sessions_now();
-                self.sync_active_session_repo(cx);
+                self.finish_session_focus_change(previous_active != Some(session_id), None, cx);
                 if activate && let Err(err) = self.activate_foreground_window(cx) {
                     return (Err(err), true);
                 }
@@ -1387,19 +1415,8 @@ impl CockpitShell {
 
     /// Closes `session_id`, prunes orphaned Buddy overrides, and refreshes Tickets Panel links and active repo state.
     pub(crate) fn close_session_by_id(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
-        if self
-            .sidebar_rename
-            .as_ref()
-            .is_some_and(|rename| rename.session_id() == session_id)
-        {
-            self.sidebar_rename = None;
-        }
-        if self
-            .sidebar_context_menu
-            .is_some_and(|(menu_id, _)| menu_id == session_id)
-        {
-            self.sidebar_context_menu = None;
-        }
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
         let close_result = self.runtime.close_session(session_id);
         self.buddies
             .controller
@@ -1419,6 +1436,31 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Runs shared UI bookkeeping after focusing a Session, dismissing transient overlays and persisting only when active focus changed.
+    fn finish_session_focus_change(
+        &mut self,
+        active_changed: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
+        self.keep_alive_popover_open = false;
+        self.terminal_selection.dismiss_context_menu();
+        self.artifact_input.blur();
+        self.last_error = None;
+        self.snapshot_dirty = true;
+        self.scroll_pixel_remainder = 0.0;
+        self.user_switched_session = true;
+        if active_changed {
+            self.persist_sessions_now();
+        }
+        self.sync_active_session_repo(cx);
+        if let Some(window) = window {
+            self.focus_handle.focus(window);
+        }
+    }
+
     /// Focuses `session_id`, marks the terminal snapshot dirty, syncs the active repository, and returns keyboard focus to the terminal.
     pub(crate) fn focus_session_by_id(
         &mut self,
@@ -1426,21 +1468,13 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_rename = None;
-        self.sidebar_context_menu = None;
-        self.keep_alive_popover_open = false;
-        self.terminal_selection.dismiss_context_menu();
+        let previous_active = self.runtime.controller().active_session_id();
         if let Err(err) = self.runtime.focus_session(session_id) {
+            self.sidebar_rename = None;
+            self.sidebar_context_menu = None;
             self.last_error = Some(err.to_string());
         } else {
-            self.last_error = None;
-            self.snapshot_dirty = true;
-            self.scroll_pixel_remainder = 0.0;
-            self.artifact_input.blur();
-            self.user_switched_session = true;
-            self.persist_sessions_now();
-            self.sync_active_session_repo(cx);
-            self.focus_handle.focus(window);
+            self.finish_session_focus_change(previous_active != Some(session_id), Some(window), cx);
         }
         cx.notify();
     }
@@ -1463,17 +1497,24 @@ impl CockpitShell {
         self.sidebar_context_menu = None;
         self.keep_alive_popover_open = false;
         self.terminal_selection.dismiss_context_menu();
+        self.artifact_input.blur();
         self.sidebar_rename = Some(InlineSessionRename::new(session_id, &current_title));
         self.focus_handle.focus(window);
         cx.notify();
     }
 
-    /// Clears full text selection inside the active inline rename field when clicked so the user can append or edit.
-    pub(crate) fn focus_inline_rename_input(&mut self, cx: &mut Context<Self>) {
+    /// Restores keyboard focus and clears full selection inside the active inline rename field when clicked.
+    pub(crate) fn focus_inline_rename_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.artifact_input.blur();
+        self.focus_handle.focus(window);
         if let Some(rename) = self.sidebar_rename.as_mut()
             && rename.is_all_selected()
         {
-            rename.clear_selection_to_end();
+            rename.move_end();
             cx.notify();
         }
     }
@@ -1492,6 +1533,7 @@ impl CockpitShell {
         self.sidebar_rename = None;
         self.keep_alive_popover_open = false;
         self.terminal_selection.dismiss_context_menu();
+        self.artifact_input.blur();
         self.sidebar_context_menu = Some((session_id, position));
         self.focus_handle.focus(window);
         cx.notify();
@@ -1534,17 +1576,9 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.runtime.focus_next_attention_session().is_some() {
-            self.sidebar_rename = None;
-            self.sidebar_context_menu = None;
-            self.last_error = None;
-            self.snapshot_dirty = true;
-            self.scroll_pixel_remainder = 0.0;
-            self.artifact_input.blur();
-            self.user_switched_session = true;
-            self.persist_sessions_now();
-            self.sync_active_session_repo(cx);
-            self.focus_handle.focus(window);
+        let previous_active = self.runtime.controller().active_session_id();
+        if let Some(target_id) = self.runtime.focus_next_attention_session() {
+            self.finish_session_focus_change(previous_active != Some(target_id), Some(window), cx);
             cx.notify();
         }
     }
@@ -1647,17 +1681,19 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Err(err) = self.runtime.focus_ticket_session(ticket_id) {
-            self.tickets.status_error = Some(err.to_string());
-        } else {
-            self.tickets.status_error = None;
-            self.last_error = None;
-            self.snapshot_dirty = true;
-            self.scroll_pixel_remainder = 0.0;
-            self.user_switched_session = true;
-            self.persist_sessions_now();
-            self.sync_active_session_repo(cx);
-            self.focus_handle.focus(window);
+        let previous_active = self.runtime.controller().active_session_id();
+        match self.runtime.focus_ticket_session(ticket_id) {
+            Ok(target_id) => {
+                self.tickets.status_error = None;
+                self.finish_session_focus_change(
+                    previous_active != Some(target_id),
+                    Some(window),
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.tickets.status_error = Some(err.to_string());
+            }
         }
         cx.notify();
     }
@@ -2091,6 +2127,7 @@ impl CockpitShell {
         if let Err(err) = self.runtime.refresh_active_session_working_directory() {
             self.last_error = Some(err.to_string());
         }
+        self.check_sessions_cwd_dirty(self.elapsed_ms());
         self.sync_active_session_repo(cx);
     }
 
@@ -2304,6 +2341,8 @@ impl CockpitShell {
 
     /// Toggles the unprivileged macOS Keep Alive IOKit assertion and refreshes live AC/battery/display telemetry.
     pub(crate) fn toggle_keep_alive(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
         match self.keep_alive.toggle() {
             Ok(state) => {
                 self.last_error = None;
@@ -2382,6 +2421,8 @@ impl CockpitShell {
 
     /// Focuses the Artifacts tab inline URL/path input so typing edits it without leaking to the terminal PTY.
     pub(crate) fn focus_artifact_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
         self.keep_alive_popover_open = false;
         self.terminal_selection.dismiss_context_menu();
         self.artifact_input.focus();
@@ -2871,17 +2912,16 @@ impl CockpitShell {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
 
-        if self.sidebar_rename.is_some() {
+        if let Some(rename) = self.sidebar_rename.as_mut() {
             let rename_still_valid = self
                 .runtime
                 .controller()
                 .is_panel_visible(PanelSlot::Sidebar)
-                && self.sidebar_rename.as_ref().is_some_and(|rename| {
-                    self.runtime
-                        .controller()
-                        .session(rename.session_id())
-                        .is_some()
-                });
+                && self
+                    .runtime
+                    .controller()
+                    .session(rename.session_id())
+                    .is_some();
             if !rename_still_valid {
                 self.sidebar_rename = None;
             } else {
@@ -2889,35 +2929,28 @@ impl CockpitShell {
                     if !modifiers.control && !modifiers.alt && !modifiers.shift {
                         match keystroke.key.as_str() {
                             "a" => {
-                                if let Some(rename) = self.sidebar_rename.as_mut() {
-                                    rename.select_all();
-                                }
+                                rename.select_all();
                                 cx.stop_propagation();
                                 cx.notify();
                             }
                             "c" => {
-                                if let Some(rename) = self.sidebar_rename.as_ref() {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        rename.draft().to_string(),
-                                    ));
-                                }
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    rename.draft().to_string(),
+                                ));
                                 cx.stop_propagation();
                             }
                             "x" => {
-                                if let Some(rename) = self.sidebar_rename.as_mut() {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        rename.draft().to_string(),
-                                    ));
-                                    rename.select_all();
-                                    rename.backspace();
-                                }
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    rename.draft().to_string(),
+                                ));
+                                rename.select_all();
+                                rename.backspace();
                                 cx.stop_propagation();
                                 cx.notify();
                             }
                             "v" => {
                                 if let Some(text) =
                                     cx.read_from_clipboard().and_then(|item| item.text())
-                                    && let Some(rename) = self.sidebar_rename.as_mut()
                                 {
                                     rename.insert_text(&text);
                                 }
@@ -2930,18 +2963,12 @@ impl CockpitShell {
                     return;
                 }
 
-                let outcome =
-                    self.sidebar_rename
-                        .as_mut()
-                        .map_or(InlineRenameOutcome::Cancel, |rename| {
-                            rename.handle_key(
-                                keystroke.key.as_str(),
-                                keystroke.key_char.as_deref(),
-                                modifiers.control,
-                                modifiers.alt,
-                                modifiers.platform,
-                            )
-                        });
+                let outcome = rename.handle_key(
+                    keystroke.key.as_str(),
+                    keystroke.key_char.as_deref(),
+                    modifiers.control,
+                    modifiers.alt,
+                );
                 cx.stop_propagation();
                 self.apply_inline_rename_outcome(outcome, window, cx);
                 return;
@@ -3061,17 +3088,9 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if apply_session_switch_direction(&mut self.runtime, direction).is_some() {
-            self.sidebar_rename = None;
-            self.sidebar_context_menu = None;
-            self.last_error = None;
-            self.snapshot_dirty = true;
-            self.scroll_pixel_remainder = 0.0;
-            self.artifact_input.blur();
-            self.user_switched_session = true;
-            self.persist_sessions_now();
-            self.sync_active_session_repo(cx);
-            self.focus_handle.focus(window);
+        let previous_active = self.runtime.controller().active_session_id();
+        if let Some(target_id) = apply_session_switch_direction(&mut self.runtime, direction) {
+            self.finish_session_focus_change(previous_active != Some(target_id), Some(window), cx);
             cx.notify();
         }
     }
@@ -3116,16 +3135,14 @@ impl CockpitShell {
 
         if !alt && !shift {
             if let Some(digit_index) = parse_one_based_digit(key) {
+                let previous_active = self.runtime.controller().active_session_id();
                 match self.runtime.focus_session_by_number(digit_index) {
-                    Ok(_) => {
-                        self.last_error = None;
-                        self.snapshot_dirty = true;
-                        self.scroll_pixel_remainder = 0.0;
-                        self.artifact_input.blur();
-                        self.user_switched_session = true;
-                        self.persist_sessions_now();
-                        self.sync_active_session_repo(cx);
-                        self.focus_handle.focus(window);
+                    Ok(target_id) => {
+                        self.finish_session_focus_change(
+                            previous_active != Some(target_id),
+                            Some(window),
+                            cx,
+                        );
                         cx.notify();
                     }
                     Err(CoreError::SessionIndexOutOfRange { .. }) => {}
@@ -3435,6 +3452,7 @@ impl CockpitShell {
 
         div()
             .id("sidebar-context-menu")
+            .occlude()
             .absolute()
             .left(px(menu_x))
             .top(px(menu_y))
@@ -3655,6 +3673,14 @@ impl Render for CockpitShell {
     }
 }
 
+impl Drop for CockpitShell {
+    fn drop(&mut self) {
+        if !self.persisted_on_shutdown {
+            self.persist_sessions_now();
+        }
+    }
+}
+
 /// Restores persisted local Sessions in order on startup and returns unmatched remote metadata plus next default label counter.
 fn restore_startup_sessions(
     runtime: &mut LiveRuntime,
@@ -3665,6 +3691,7 @@ fn restore_startup_sessions(
 ) -> (Vec<PersistedSession>, u64) {
     let mut pending_remote_sessions = Vec::new();
     let mut restored_local_count: u64 = 0;
+    let mut max_seen_label_number: u64 = 0;
 
     let loaded_state = match sessions_state_path {
         Some(path) => match load_sessions_state(path) {
@@ -3685,12 +3712,21 @@ fn restore_startup_sessions(
 
     if let Some(state) = loaded_state {
         let local_host_id = runtime.local_host_id().clone();
+        let registered_host_ids: HashSet<HostId> = runtime
+            .controller()
+            .hosts()
+            .iter()
+            .map(|host| host.id.clone())
+            .collect();
         let mut first_restored_local: Option<SessionId> = None;
         let mut active_restored_local: Option<SessionId> = None;
 
         for entry in state.sessions {
+            if let Some(label_num) = parse_trailing_session_number(&entry.title) {
+                max_seen_label_number = max_seen_label_number.max(label_num);
+            }
             if entry.host_id != local_host_id {
-                if entry.tmux_pane_id.is_some() {
+                if entry.tmux_pane_id.is_some() && registered_host_ids.contains(&entry.host_id) {
                     pending_remote_sessions.push(entry);
                 }
                 continue;
@@ -3701,18 +3737,22 @@ fn restore_startup_sessions(
                 home_dir,
                 Path::is_dir,
             );
-            if let Some(saved_dir) = entry.working_directory.as_deref()
-                && decode_working_directory_path(saved_dir).as_deref() != resolved_dir.as_deref()
-            {
-                eprintln!(
-                    "code-buddy persisted working directory `{saved_dir}` for `{}` no longer exists; falling back to HOME",
-                    entry.title
-                );
+            if let Some(saved_dir) = entry.working_directory.as_deref() {
+                let expanded_saved =
+                    resolve_restored_working_directory(Some(saved_dir), home_dir, |_| true);
+                if expanded_saved != resolved_dir {
+                    eprintln!(
+                        "code-buddy persisted working directory `{saved_dir}` for `{}` no longer exists; falling back to HOME",
+                        entry.title
+                    );
+                }
             }
 
             match runtime.spawn_local_session(entry.title.clone(), resolved_dir) {
                 Ok(session_id) => {
-                    restored_local_count = restored_local_count.saturating_add(1);
+                    if let Some(next_count) = restored_local_count.checked_add(1) {
+                        restored_local_count = next_count;
+                    }
                     if first_restored_local.is_none() {
                         first_restored_local = Some(session_id);
                     }
@@ -3759,35 +3799,32 @@ fn restore_startup_sessions(
         }
     }
 
-    let next_label_number = restored_local_count
-        .saturating_add(1)
+    let highest_index = restored_local_count.max(max_seen_label_number);
+    let next_label_number = highest_index
+        .checked_add(1)
+        .unwrap_or(highest_index)
         .max(INITIAL_SESSION_LABEL_NUMBER);
     (pending_remote_sessions, next_label_number)
 }
 
-/// Computes an allocation-free FNV-1a fingerprint over every live Session's `(id, working_directory)`.
-fn compute_sessions_cwd_hash(controller: &CockpitController) -> u64 {
-    let mut hash = CWD_HASH_OFFSET_BASIS;
-    for session in controller.sessions() {
-        for byte in session.id.raw().to_le_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(CWD_HASH_PRIME);
-        }
-        match session.working_directory.as_deref() {
-            Some(dir) => {
-                hash ^= 1;
-                hash = hash.wrapping_mul(CWD_HASH_PRIME);
-                for &byte in dir.as_bytes() {
-                    hash ^= u64::from(byte);
-                    hash = hash.wrapping_mul(CWD_HASH_PRIME);
-                }
-            }
-            None => {
-                hash = hash.wrapping_mul(CWD_HASH_PRIME);
-            }
-        }
+/// Extracts a trailing `#N` label suffix (for example `"zsh #4"` -> `Some(4)`) to prevent duplicate numbers after restore.
+fn parse_trailing_session_number(title: &str) -> Option<u64> {
+    let (_, suffix) = title.rsplit_once('#')?;
+    let trimmed = suffix.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
     }
-    hash
+    trimmed.parse::<u64>().ok()
+}
+
+/// Computes a deterministic hash fingerprint over every live Session's `(id, working_directory)`.
+fn compute_sessions_cwd_hash(controller: &CockpitController) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for session in controller.sessions() {
+        session.id.raw().hash(&mut hasher);
+        session.working_directory.as_deref().hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// Extracts the executable basename from the user's login shell path, falling back to `"shell"`.

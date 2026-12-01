@@ -346,6 +346,7 @@ pub struct RemoteTmuxSessionBackend {
     known_sessions: Arc<Mutex<HashSet<SessionId>>>,
     session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
     session_pane_ids: Arc<Mutex<HashMap<SessionId, String>>>,
+    initial_list_synced: Arc<AtomicBool>,
     status: Arc<Mutex<RemoteConnectionStatus>>,
     shutdown_flag: Arc<AtomicBool>,
     force_shutdown: SharedShutdownHook,
@@ -386,6 +387,7 @@ impl RemoteTmuxSessionBackend {
         let known_sessions = Arc::new(Mutex::new(HashSet::new()));
         let session_cwds = Arc::new(Mutex::new(HashMap::new()));
         let session_pane_ids = Arc::new(Mutex::new(HashMap::new()));
+        let initial_list_synced = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(RemoteConnectionStatus::Connecting));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let force_shutdown: SharedShutdownHook = Arc::new(Mutex::new(None));
@@ -417,6 +419,7 @@ impl RemoteTmuxSessionBackend {
             known_sessions: Arc::clone(&known_sessions),
             session_cwds: Arc::clone(&session_cwds),
             session_pane_ids: Arc::clone(&session_pane_ids),
+            initial_list_synced: Arc::clone(&initial_list_synced),
             status: Arc::clone(&status),
             shutdown_flag: Arc::clone(&shutdown_flag),
             force_shutdown: Arc::clone(&force_shutdown),
@@ -450,6 +453,7 @@ impl RemoteTmuxSessionBackend {
             known_sessions,
             session_cwds,
             session_pane_ids,
+            initial_list_synced,
             status,
             shutdown_flag,
             force_shutdown,
@@ -472,6 +476,11 @@ impl RemoteTmuxSessionBackend {
             panes.push(pane);
         }
         panes
+    }
+
+    /// Returns `true` once this remote Host has completed at least one `list-panes` reconciliation pass.
+    pub fn has_completed_initial_sync(&self) -> bool {
+        self.initial_list_synced.load(Ordering::Acquire)
     }
 
     /// Returns the remote `tmux` pane identifier (for example `%3`) bound to `session_id`, if any.
@@ -498,9 +507,10 @@ impl RemoteTmuxSessionBackend {
             if sessions.contains(&session_id) {
                 return Err(CoreError::DuplicateSession(session_id));
             }
+            let mut pane_ids = self.session_pane_ids.lock().map_err(|_| {
+                CoreError::backend("adopt remote pane", "pane id registry poisoned")
+            })?;
             sessions.insert(session_id);
-        }
-        if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
             pane_ids.insert(session_id, discovered.pane.pane_id.clone());
         }
         if let Err(err) = self.enqueue_command(
@@ -661,6 +671,7 @@ struct RemoteWorker<T: TmuxTransport> {
     known_sessions: Arc<Mutex<HashSet<SessionId>>>,
     session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
     session_pane_ids: Arc<Mutex<HashMap<SessionId, String>>>,
+    initial_list_synced: Arc<AtomicBool>,
     status: Arc<Mutex<RemoteConnectionStatus>>,
     shutdown_flag: Arc<AtomicBool>,
     force_shutdown: SharedShutdownHook,
@@ -1346,6 +1357,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
 
     fn reconcile_panes(&mut self, panes: Vec<TmuxPaneInfo>) {
         let mut live_pane_ids = HashSet::with_capacity(panes.len());
+        let mut all_discovered_enqueued = true;
 
         for pane in panes {
             live_pane_ids.insert(pane.pane_id.clone());
@@ -1381,8 +1393,14 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 // Insert into `announced_panes` only after enqueue succeeds so a full queue retries next poll.
                 if self.discovered_tx.try_send(discovered).is_ok() {
                     self.announced_panes.insert(pane_id);
+                } else {
+                    all_discovered_enqueued = false;
                 }
             }
+        }
+
+        if all_discovered_enqueued {
+            self.initial_list_synced.store(true, Ordering::Release);
         }
 
         // Prune closed/unadopted pane IDs no longer present on the remote server (handles server restarts).
@@ -1570,6 +1588,18 @@ impl MultiHostSessionBackend {
     pub fn session_tmux_pane_id(&self, session_id: SessionId) -> Option<String> {
         let host_id = self.session_hosts.get(&session_id)?;
         self.remotes.get(host_id)?.session_tmux_pane_id(session_id)
+    }
+
+    /// Returns remote Host identifiers that have completed at least one `list-panes` reconciliation pass.
+    pub fn synced_remote_host_ids(&self) -> Vec<HostId> {
+        self.sorted_remote_host_ids()
+            .into_iter()
+            .filter(|host_id| {
+                self.remotes
+                    .get(host_id)
+                    .is_some_and(RemoteTmuxSessionBackend::has_completed_initial_sync)
+            })
+            .collect()
     }
 
     fn sorted_remote_host_ids(&self) -> Vec<HostId> {
