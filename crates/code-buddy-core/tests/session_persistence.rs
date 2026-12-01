@@ -1,0 +1,342 @@
+#![cfg(feature = "sim")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use code_buddy_core::{
+    BuddySpecies, BuddyStateController, CockpitRuntime, CoreError, Host, HostId, PersistedSession,
+    PersistedSessionsState, SessionId, SessionPersistenceError, SimSessionBackend,
+    SimTerminalBackend, TerminalSize, TicketId, apply_restored_session_metadata,
+    capture_persisted_sessions, default_sessions_state_path, load_sessions_state,
+    parse_sessions_state, resolve_restored_working_directory, save_sessions_state_atomic,
+    serialize_sessions_state, take_matching_persisted_remote,
+};
+
+static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, std::io::Error> {
+        let seq = NEXT_TEST_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("code-buddy-{prefix}-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+type SimRuntime = CockpitRuntime<SimSessionBackend, SimTerminalBackend>;
+
+fn build_sim_terminal(size: TerminalSize) -> Result<SimTerminalBackend, CoreError> {
+    Ok(SimTerminalBackend::new(size))
+}
+
+fn build_sim_runtime() -> Result<SimRuntime, CoreError> {
+    let initial_size = TerminalSize::new(80, 24, 8, 16)?;
+    let mut runtime = CockpitRuntime::new(
+        Host::local(HostId::new("mbp"), "MacBook Pro"),
+        SimSessionBackend::new(),
+        initial_size,
+        build_sim_terminal,
+    );
+    runtime.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"))?;
+    Ok(runtime)
+}
+
+#[test]
+fn default_sessions_state_path_uses_application_support_directory() {
+    let path = default_sessions_state_path(Path::new("/Users/tester"));
+    assert_eq!(
+        path,
+        PathBuf::from("/Users/tester/Library/Application Support/code-buddy/sessions.json")
+    );
+}
+
+#[test]
+fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
+-> Result<(), SessionPersistenceError> {
+    let state = PersistedSessionsState {
+        sessions: vec![
+            PersistedSession {
+                host_id: HostId::new("mbp"),
+                title: "API \"Gateway\"\nProd".into(),
+                working_directory: Some("/Users/dev/api".into()),
+                linked_ticket_id: Some(TicketId::new("owner/repo#31")),
+                buddy_species: Some(BuddySpecies::Diamond),
+                buddy_note: Some("Shipping v2".into()),
+                active: false,
+                tmux_pane_id: None,
+            },
+            PersistedSession {
+                host_id: HostId::new("mini"),
+                title: "Remote Fuzzer".into(),
+                working_directory: Some("/Volumes/Tabletop/Office/code-buddy".into()),
+                linked_ticket_id: None,
+                buddy_species: Some(BuddySpecies::LilCoach),
+                buddy_note: None,
+                active: true,
+                tmux_pane_id: Some("%3".into()),
+            },
+        ],
+    };
+
+    let json = serialize_sessions_state(&state);
+    let parsed = parse_sessions_state(&json)?;
+    assert_eq!(parsed, state);
+    Ok(())
+}
+
+#[test]
+fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_or_corrupt_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDirGuard::new("sessions-atomic")?;
+    let nested_path = temp.path().join("nested").join("sessions.json");
+
+    assert_eq!(load_sessions_state(&nested_path)?, None);
+
+    let first_state = PersistedSessionsState {
+        sessions: vec![PersistedSession {
+            host_id: HostId::new("mbp"),
+            title: "First".into(),
+            working_directory: Some("/Users/dev".into()),
+            linked_ticket_id: None,
+            buddy_species: Some(BuddySpecies::Mumbo),
+            buddy_note: Some("hello".into()),
+            active: true,
+            tmux_pane_id: None,
+        }],
+    };
+    save_sessions_state_atomic(&nested_path, &first_state)?;
+    assert_eq!(load_sessions_state(&nested_path)?, Some(first_state));
+
+    let second_state = PersistedSessionsState {
+        sessions: vec![PersistedSession {
+            host_id: HostId::new("mbp"),
+            title: "Second".into(),
+            working_directory: None,
+            linked_ticket_id: Some(TicketId::new("owner/repo#42")),
+            buddy_species: Some(BuddySpecies::Gold),
+            buddy_note: None,
+            active: true,
+            tmux_pane_id: None,
+        }],
+    };
+    save_sessions_state_atomic(&nested_path, &second_state)?;
+    assert_eq!(load_sessions_state(&nested_path)?, Some(second_state));
+
+    let entries: Vec<String> = fs::read_dir(temp.path().join("nested"))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["sessions.json".to_string()]);
+
+    fs::write(&nested_path, "{ not valid json")?;
+    assert!(matches!(
+        load_sessions_state(&nested_path),
+        Err(SessionPersistenceError::Parse(_))
+    ));
+
+    fs::write(&nested_path, r#"{"version":99,"sessions":[]}"#)?;
+    assert_eq!(
+        load_sessions_state(&nested_path),
+        Err(SessionPersistenceError::UnsupportedVersion(99))
+    );
+
+    fs::write(&nested_path, r#"{"version":1,"sessions":"oops"}"#)?;
+    assert!(matches!(
+        load_sessions_state(&nested_path),
+        Err(SessionPersistenceError::Parse(_))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn parse_sessions_state_enforces_single_active_marker_and_tolerates_unknown_species()
+-> Result<(), SessionPersistenceError> {
+    let raw = r#"{
+        "version": 1,
+        "sessions": [
+            {"host_id": "mbp", "title": "One", "active": true, "buddy_species": "future_pet"},
+            {"host_id": "mbp", "title": "Two", "active": true, "buddy_species": "silver"}
+        ]
+    }"#;
+    let parsed = parse_sessions_state(raw)?;
+    assert_eq!(parsed.sessions.len(), 2);
+    assert!(parsed.sessions[0].active);
+    assert_eq!(parsed.sessions[0].buddy_species, None);
+    assert!(!parsed.sessions[1].active);
+    assert_eq!(parsed.sessions[1].buddy_species, Some(BuddySpecies::Silver));
+    Ok(())
+}
+
+#[test]
+fn resolve_restored_working_directory_falls_back_to_home_when_directory_missing() {
+    let existing =
+        |path: &Path| path == Path::new("/Users/dev") || path == Path::new("/Users/dev/app");
+
+    assert_eq!(
+        resolve_restored_working_directory(Some("/Users/dev/app/"), Some("/Users/dev"), existing),
+        Some("/Users/dev/app".into())
+    );
+    assert_eq!(
+        resolve_restored_working_directory(Some("~/app"), Some("/Users/dev"), existing),
+        Some("/Users/dev/app".into())
+    );
+    assert_eq!(
+        resolve_restored_working_directory(
+            Some("/Users/dev/deleted-worktree"),
+            Some("/Users/dev"),
+            existing
+        ),
+        Some("/Users/dev".into())
+    );
+    assert_eq!(
+        resolve_restored_working_directory(
+            Some("/Users/dev/deleted-worktree"),
+            Some("/Users/missing-home"),
+            existing
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_restored_working_directory(None, Some("/Users/dev"), existing),
+        None
+    );
+}
+
+#[test]
+fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopted_remotes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut runtime = build_sim_runtime()?;
+    let mut buddies = BuddyStateController::new();
+
+    let s1 = runtime.spawn_local_session("Backend".into(), Some("/Users/dev/backend".into()))?;
+    let s2 = runtime.spawn_local_session("Frontend".into(), Some("/Users/dev/frontend".into()))?;
+    let s3 = runtime.adopt_session(
+        &HostId::new("mini"),
+        "Remote Live".into(),
+        Some("/Volumes/Tabletop/Office/code-buddy".into()),
+    )?;
+    runtime.focus_session(s2)?;
+    runtime.link_session_to_ticket(s1, TicketId::new("owner/repo#31"), Some("#31 Fix".into()))?;
+    buddies.set_species_override(s2, BuddySpecies::Diamond);
+    buddies.set_note(s2, Some("Custom Note".into()))?;
+
+    let mut pending_remote = vec![
+        PersistedSession {
+            host_id: HostId::new("mini"),
+            title: "Offline Pane".into(),
+            working_directory: Some("/Volumes/Tabletop/Office/blog".into()),
+            linked_ticket_id: Some(TicketId::new("owner/repo#99")),
+            buddy_species: Some(BuddySpecies::Bronze),
+            buddy_note: Some("Pending".into()),
+            active: true,
+            tmux_pane_id: Some("%7".into()),
+        },
+        PersistedSession {
+            host_id: HostId::new("mini"),
+            title: "Stale Duplicate".into(),
+            working_directory: None,
+            linked_ticket_id: None,
+            buddy_species: None,
+            buddy_note: None,
+            active: false,
+            tmux_pane_id: Some("%3".into()),
+        },
+    ];
+
+    let captured = capture_persisted_sessions(
+        runtime.controller(),
+        &buddies,
+        &pending_remote,
+        |session_id: SessionId| {
+            if session_id == s3 {
+                Some("%3".into())
+            } else {
+                None
+            }
+        },
+    );
+
+    assert_eq!(captured.sessions.len(), 4);
+    assert_eq!(captured.sessions[0].title, "Backend");
+    assert_eq!(
+        captured.sessions[0].linked_ticket_id,
+        Some(TicketId::new("owner/repo#31"))
+    );
+    assert_eq!(captured.sessions[0].buddy_note.as_deref(), Some("#31 Fix"));
+    assert!(!captured.sessions[0].active);
+
+    assert_eq!(captured.sessions[1].title, "Frontend");
+    assert_eq!(
+        captured.sessions[1].buddy_species,
+        Some(BuddySpecies::Diamond)
+    );
+    assert_eq!(
+        captured.sessions[1].buddy_note.as_deref(),
+        Some("Custom Note")
+    );
+    assert!(captured.sessions[1].active);
+
+    assert_eq!(captured.sessions[2].title, "Remote Live");
+    assert_eq!(captured.sessions[2].tmux_pane_id.as_deref(), Some("%3"));
+    assert!(!captured.sessions[2].active);
+
+    assert_eq!(captured.sessions[3].title, "Offline Pane");
+    assert_eq!(captured.sessions[3].tmux_pane_id.as_deref(), Some("%7"));
+    assert!(!captured.sessions[3].active);
+
+    let matched = take_matching_persisted_remote(&mut pending_remote, &HostId::new("mini"), "%7");
+    let Some(restored_meta) = matched else {
+        return Err("expected matching persisted remote pane %7".into());
+    };
+    assert_eq!(restored_meta.title, "Offline Pane");
+
+    let adopted_id = runtime.adopt_session(
+        &HostId::new("mini"),
+        restored_meta.title.clone(),
+        restored_meta.working_directory.clone(),
+    )?;
+    apply_restored_session_metadata(&mut runtime, &mut buddies, adopted_id, &restored_meta)?;
+
+    let Some(adopted_session) = runtime.controller().session(adopted_id) else {
+        return Err("adopted session missing from controller".into());
+    };
+    assert_eq!(adopted_session.title, "Offline Pane");
+    assert_eq!(
+        adopted_session.linked_ticket_id,
+        Some(TicketId::new("owner/repo#99"))
+    );
+    assert_eq!(
+        buddies.species_override(adopted_id),
+        Some(BuddySpecies::Bronze)
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .buddy_for_session(adopted_id)
+            .and_then(|b| b.note.as_deref()),
+        Some("Pending")
+    );
+
+    assert_eq!(
+        take_matching_persisted_remote(&mut pending_remote, &HostId::new("mini"), "%7"),
+        None
+    );
+    Ok(())
+}

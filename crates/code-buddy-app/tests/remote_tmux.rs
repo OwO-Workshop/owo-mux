@@ -1046,3 +1046,102 @@ fn real_tmux_integration_sets_window_title_expands_tilde_cwd_and_runs_default_sh
     runtime.close_session(spawned_id)?;
     Ok(())
 }
+
+#[test]
+fn remote_and_multi_host_backends_expose_session_tmux_pane_id_for_adopted_and_spawned_panes()
+-> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+
+    let host_config = make_test_host_config()?;
+    let remote_backend = RemoteTmuxSessionBackend::with_transport(
+        host_config.clone(),
+        transport,
+        Duration::from_millis(25),
+        Duration::from_secs(30),
+    )?;
+
+    conn.send_wire("%begin 100 1 0\n%end 100 1 0\n");
+    let _pause_cmd = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 100 2 1\n%end 100 2 1\n");
+    let _list_cmd = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire(concat!(
+        "%begin 100 3 1\n",
+        "$0\tcode-buddy\t@0\twork\t%3\t/Volumes/Tabletop\t0\t\t\t4242\tzsh\n",
+        "%end 100 3 1\n",
+    ));
+
+    let local_host_id = HostId::new("mbp");
+    let mut multi =
+        MultiHostSessionBackend::new(local_host_id.clone(), LocalPtySessionBackend::new());
+    multi.add_remote_host(host_config.id.clone(), remote_backend);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut discovered = Vec::new();
+    while Instant::now() < deadline {
+        discovered.extend(multi.drain_discovered_panes());
+        if !discovered.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].pane.pane_id, "%3");
+
+    let adopted_id = SessionId::new(10);
+    let size = TerminalSize::new(80, 24, 8, 16)?;
+    multi.adopt_remote_pane(adopted_id, &discovered[0], size)?;
+    assert_eq!(
+        multi.session_tmux_pane_id(adopted_id).as_deref(),
+        Some("%3")
+    );
+
+    let _resize_cmd = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 101 4 1\n%end 101 4 1\n");
+    let _capture_cmd = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 101 5 1\n%end 101 5 1\n");
+
+    let spawned_id = SessionId::new(11);
+    let spawn_conn_out = conn.server_out_tx.clone();
+    let spawn_thread = thread::spawn(move || -> Result<(), CoreError> {
+        let new_win_cmd = conn.recv_command(Duration::from_secs(2))?;
+        assert!(new_win_cmd.starts_with("new-window "));
+        let _ = spawn_conn_out.send(
+            concat!(
+                "%begin 102 6 1\n",
+                "$0\tcode-buddy\t@1\tnew-win\t%9\t/Volumes/Tabletop\t0\t\t\t5151\tzsh\n",
+                "%end 102 6 1\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        );
+        let _remain_cmd = conn.recv_command(Duration::from_secs(2))?;
+        let _ = spawn_conn_out.send(b"%begin 102 7 1\n%end 102 7 1\n".to_vec());
+        let _resize_cmd = conn.recv_command(Duration::from_secs(2))?;
+        let _ = spawn_conn_out.send(b"%begin 102 8 1\n%end 102 8 1\n".to_vec());
+        Ok(())
+    });
+
+    multi.spawn_session(code_buddy_core::SessionSpawnConfig {
+        session_id: spawned_id,
+        host_id: host_config.id.clone(),
+        title: Some("spawned".into()),
+        program: None,
+        args: Vec::new(),
+        working_directory: None,
+        initial_size: size,
+    })?;
+    spawn_thread
+        .join()
+        .map_err(|_| CoreError::backend("join spawn responder", "thread panicked"))??;
+
+    assert_eq!(
+        multi.session_tmux_pane_id(spawned_id).as_deref(),
+        Some("%9")
+    );
+    assert_eq!(multi.session_tmux_pane_id(SessionId::new(999)), None);
+
+    multi.close_session(adopted_id)?;
+    assert_eq!(multi.session_tmux_pane_id(adopted_id), None);
+    Ok(())
+}

@@ -16,12 +16,17 @@ use crate::panels::buddies_sliver::{
     render_sidebar_footer_controls, resolve_buddy_sprite_source,
 };
 use crate::panels::{BuddiesSliverState, KeepAlivePanelProps, status_color};
+use crate::sidebar_rename::InlineSessionRename;
 use crate::theme;
 
 /// Maximum number of Sessions directly reachable via `Cmd+1..9` shortcuts.
 const MAX_NUMBERED_SESSION_SHORTCUTS: usize = 9;
 /// Maximum width in logical pixels of the inline remote Host badge on a Sidebar Session row (56 px fits short aliases like `mini` without starving the title column).
 const HOST_BADGE_MAX_WIDTH_PX: f32 = 56.0;
+/// Logical width in pixels of the inline Session rename caret indicator.
+const INLINE_RENAME_CARET_WIDTH_PX: f32 = 1.5;
+/// Logical height in pixels of the inline Session rename caret indicator (matches `text_sm`).
+const INLINE_RENAME_CARET_HEIGHT_PX: f32 = 14.0;
 
 /// Applies the shared breathing-opacity pulse animation when a Session needs attention (`RULE-027`).
 fn apply_attention_pulse(
@@ -145,9 +150,11 @@ fn render_inline_buddy_sprite(
 }
 
 /// Renders the Left Sidebar Panel listing Hosts, live Sessions with inline animated Buddies, and footer controls.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_sidebar_panel(
     controller: &CockpitController,
     buddies_state: &mut BuddiesSliverState,
+    active_rename: Option<&InlineSessionRename>,
     now_ms: u64,
     keep_alive_props: KeepAlivePanelProps<'_>,
     colors: ThemeColors,
@@ -246,14 +253,76 @@ pub(crate) fn render_sidebar_panel(
 
         let buddy_note = matching_buddy.and_then(|buddy| buddy.note.clone());
         let has_meta_line = lid_safe_badge.is_some() || buddy_note.is_some();
+        let row_rename = active_rename.filter(|state| state.session_id() == session_id);
 
-        let mut title_column = div().flex().flex_col().flex_1().min_w_0().child(
+        let title_element: AnyElement = if let Some(rename_state) = row_rename {
+            let input_content: AnyElement = if rename_state.is_all_selected() {
+                div()
+                    .px_0p5()
+                    .rounded_sm()
+                    .bg(rgb(colors.accent_primary))
+                    .text_color(rgb(colors.text_primary))
+                    .truncate()
+                    .child(rename_state.draft().to_string())
+                    .into_any_element()
+            } else {
+                let (before, after) = rename_state.split_at_cursor();
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(before.to_string())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(INLINE_RENAME_CARET_WIDTH_PX))
+                            .h(px(INLINE_RENAME_CARET_HEIGHT_PX))
+                            .bg(rgb(colors.border_accent)),
+                    )
+                    .child(after.to_string())
+                    .into_any_element()
+            };
+            div()
+                .id(SharedString::from(format!(
+                    "sidebar-rename-input-{}",
+                    session_id.raw()
+                )))
+                .w_full()
+                .min_w_0()
+                .px_1()
+                .py_0p5()
+                .rounded_sm()
+                .bg(rgb(colors.bg_window))
+                .border_1()
+                .border_color(rgb(colors.border_accent))
+                .text_sm()
+                .text_color(rgb(colors.text_primary))
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, _window, cx| {
+                        cx.stop_propagation();
+                        shell.focus_inline_rename_input(cx);
+                    }),
+                )
+                .child(input_content)
+                .into_any_element()
+        } else {
             div()
                 .text_sm()
                 .text_color(rgb(title_color))
                 .truncate()
-                .child(session.title.clone()),
-        );
+                .child(session.title.clone())
+                .into_any_element()
+        };
+
+        let mut title_column = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .child(title_element);
 
         if has_meta_line {
             let mut meta_col = div()
@@ -305,8 +374,20 @@ pub(crate) fn render_sidebar_panel(
             .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |shell, _, window, cx| {
-                    shell.focus_session_by_id(session_id, window, cx);
+                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        shell.start_session_rename(session_id, window, cx);
+                    } else {
+                        shell.focus_session_by_id(session_id, window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    shell.open_sidebar_context_menu(session_id, event.position, window, cx);
                 }),
             )
             .child(

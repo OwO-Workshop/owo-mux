@@ -345,6 +345,7 @@ pub struct RemoteTmuxSessionBackend {
     discovered_rx: Receiver<DiscoveredRemotePane>,
     known_sessions: Arc<Mutex<HashSet<SessionId>>>,
     session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
+    session_pane_ids: Arc<Mutex<HashMap<SessionId, String>>>,
     status: Arc<Mutex<RemoteConnectionStatus>>,
     shutdown_flag: Arc<AtomicBool>,
     force_shutdown: SharedShutdownHook,
@@ -384,6 +385,7 @@ impl RemoteTmuxSessionBackend {
             mpsc::sync_channel::<DiscoveredRemotePane>(MAX_QUEUED_DISCOVERED_PANES);
         let known_sessions = Arc::new(Mutex::new(HashSet::new()));
         let session_cwds = Arc::new(Mutex::new(HashMap::new()));
+        let session_pane_ids = Arc::new(Mutex::new(HashMap::new()));
         let status = Arc::new(Mutex::new(RemoteConnectionStatus::Connecting));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let force_shutdown: SharedShutdownHook = Arc::new(Mutex::new(None));
@@ -414,6 +416,7 @@ impl RemoteTmuxSessionBackend {
             discovered_tx,
             known_sessions: Arc::clone(&known_sessions),
             session_cwds: Arc::clone(&session_cwds),
+            session_pane_ids: Arc::clone(&session_pane_ids),
             status: Arc::clone(&status),
             shutdown_flag: Arc::clone(&shutdown_flag),
             force_shutdown: Arc::clone(&force_shutdown),
@@ -446,6 +449,7 @@ impl RemoteTmuxSessionBackend {
             discovered_rx,
             known_sessions,
             session_cwds,
+            session_pane_ids,
             status,
             shutdown_flag,
             force_shutdown,
@@ -470,6 +474,14 @@ impl RemoteTmuxSessionBackend {
         panes
     }
 
+    /// Returns the remote `tmux` pane identifier (for example `%3`) bound to `session_id`, if any.
+    pub fn session_tmux_pane_id(&self, session_id: SessionId) -> Option<String> {
+        self.session_pane_ids
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).cloned())
+    }
+
     /// Binds a local `SessionId` to a discovered remote `tmux` pane and triggers resize + scrollback replay.
     pub fn adopt_pane(
         &mut self,
@@ -488,6 +500,9 @@ impl RemoteTmuxSessionBackend {
             }
             sessions.insert(session_id);
         }
+        if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
+            pane_ids.insert(session_id, discovered.pane.pane_id.clone());
+        }
         if let Err(err) = self.enqueue_command(
             "adopt remote pane",
             WorkerCommand::AdoptPane {
@@ -498,6 +513,9 @@ impl RemoteTmuxSessionBackend {
         ) {
             if let Ok(mut sessions) = self.known_sessions.lock() {
                 sessions.remove(&session_id);
+            }
+            if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
+                pane_ids.remove(&session_id);
             }
             return Err(err);
         }
@@ -587,6 +605,9 @@ impl SessionBackend for RemoteTmuxSessionBackend {
         if let Ok(mut cwds) = self.session_cwds.lock() {
             cwds.remove(&session_id);
         }
+        if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
+            pane_ids.remove(&session_id);
+        }
         Ok(())
     }
 
@@ -639,6 +660,7 @@ struct RemoteWorker<T: TmuxTransport> {
     discovered_tx: SyncSender<DiscoveredRemotePane>,
     known_sessions: Arc<Mutex<HashSet<SessionId>>>,
     session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
+    session_pane_ids: Arc<Mutex<HashMap<SessionId, String>>>,
     status: Arc<Mutex<RemoteConnectionStatus>>,
     shutdown_flag: Arc<AtomicBool>,
     force_shutdown: SharedShutdownHook,
@@ -941,7 +963,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         self.sessions_by_id.insert(
             session_id,
             BoundPane {
-                pane_id,
+                pane_id: pane_id.clone(),
                 window_id: pane.window_id.clone(),
                 size,
                 adopted,
@@ -953,6 +975,9 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         );
         if let Ok(mut sessions) = self.known_sessions.lock() {
             sessions.insert(session_id);
+        }
+        if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
+            pane_ids.insert(session_id, pane_id);
         }
         if let Some(dir) = pane.working_directory.as_deref() {
             self.update_session_working_directory(session_id, dir);
@@ -1113,6 +1138,9 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 }
                 if let Ok(mut cwds) = self.session_cwds.lock() {
                     cwds.remove(&session_id);
+                }
+                if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
+                    pane_ids.remove(&session_id);
                 }
                 // Only kill panes spawned by Code Buddy; closing an adopted pre-existing user pane detaches locally.
                 if !bound.adopted {
@@ -1536,6 +1564,12 @@ impl MultiHostSessionBackend {
         self.session_hosts
             .insert(session_id, discovered.host_id.clone());
         Ok(())
+    }
+
+    /// Returns the remote `tmux` pane identifier (for example `%3`) bound to `session_id`, or `None` for local Sessions.
+    pub fn session_tmux_pane_id(&self, session_id: SessionId) -> Option<String> {
+        let host_id = self.session_hosts.get(&session_id)?;
+        self.remotes.get(host_id)?.session_tmux_pane_id(session_id)
     }
 
     fn sorted_remote_host_ids(&self) -> Vec<HostId> {

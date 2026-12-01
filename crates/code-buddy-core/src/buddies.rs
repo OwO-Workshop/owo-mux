@@ -297,6 +297,25 @@ impl BuddyStateController {
         self.customizations.contains_key(&session_id)
     }
 
+    /// Returns the explicit built-in species override stored for `session_id`, if any.
+    pub fn species_override(&self, session_id: SessionId) -> Option<BuddySpecies> {
+        match self
+            .customizations
+            .get(&session_id)
+            .and_then(|entry| entry.sprite_override.as_ref())
+        {
+            Some(BuddySpriteOverride::Species(species)) => Some(*species),
+            _ => None,
+        }
+    }
+
+    /// Returns the explicit custom Buddy note override stored for `session_id`, if any.
+    pub fn note_override(&self, session_id: SessionId) -> Option<&str> {
+        self.customizations
+            .get(&session_id)
+            .and_then(|entry| entry.note_override.as_deref())
+    }
+
     /// Drops stored overrides for Sessions that have been closed.
     pub fn prune_closed_sessions(&mut self, active_sessions: &[Session]) {
         self.customizations

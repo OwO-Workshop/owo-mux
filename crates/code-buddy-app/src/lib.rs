@@ -10,6 +10,7 @@ mod local_pty;
 mod macos_power;
 mod panels;
 mod remote_tmux;
+pub mod sidebar_rename;
 mod terminal_canvas;
 mod theme;
 mod worktree_dispatch;
@@ -33,6 +34,7 @@ pub use remote_tmux::{
     DiscoveredRemotePane, MultiHostSessionBackend, RemoteConnectionStatus,
     RemoteTmuxSessionBackend, TmuxTransport, TmuxTransportConnection,
 };
+pub use sidebar_rename::{InlineRenameOutcome, InlineSessionRename};
 pub use worktree_dispatch::{
     DispatchSpawnCommand, PreparedWorktree, build_dispatch_spawn_command,
     build_remote_git_probe_command, build_remote_git_probe_ssh_args, build_remote_worktree_script,
@@ -124,6 +126,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                 // Unlink the 0o600 control socket before `[NSApp terminate:]` bypasses Rust `Drop` on Cmd+Q.
                 cx.on_app_quit(move |cx| {
                     let _ = window_handle.update(cx, |shell, _window, _cx| {
+                        shell.persist_sessions_now();
                         shell.shutdown_control_socket();
                     });
                     async {}

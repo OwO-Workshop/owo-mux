@@ -436,7 +436,7 @@ impl CockpitController {
         Ok(())
     }
 
-    /// Renames a Session (for example from terminal OSC title updates).
+    /// Renames a Session explicitly via a user-initiated action.
     pub fn set_session_title(
         &mut self,
         session_id: SessionId,

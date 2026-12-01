@@ -1,22 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use code_buddy_core::{
-    ActiveRepoResolution, ArtifactResolver, ArtifactTarget, CockpitRuntime, CodeBuddyConfig,
-    ControlCommand, ControlError, CoreError, DispatchPlan, DispatchRequest, Host, HostId, HostKind,
-    JsonValue, KeepAliveController, KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot,
-    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
-    TerminalBackend, TerminalKeyInput, TerminalScroll, TerminalSize, TerminalSnapshot, ThemeColors,
-    ThemePreset, TicketFilter, TicketId, TicketRecord, TicketsConfig, UiHeartbeat,
-    apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
-    artifact_kind_wire_name, decode_working_directory_path, execute_get_session_status,
-    execute_list_sessions, execute_send_keys, execute_set_theme, group_tickets,
-    match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
-    plan_worktree_dispatch, resolve_active_session_repo, serialize_panels_payload,
-    serialize_tickets_payload, session_id_to_json,
+    ActiveRepoResolution, ArtifactResolver, ArtifactTarget, CockpitController, CockpitRuntime,
+    CodeBuddyConfig, ControlCommand, ControlError, CoreError, DispatchPlan, DispatchRequest, Host,
+    HostId, HostKind, JsonValue, KeepAliveController, KeyModifiers, LayoutPreset, McpConfig,
+    McpPolicy, PanelSlot, PersistedSession, RegisteredWasmPanel, RemoteHostConfig, RepoSlug,
+    RightDrawerTab, SessionBackend, SessionId, TerminalBackend, TerminalKeyInput, TerminalScroll,
+    TerminalSize, TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
+    TicketsConfig, UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command,
+    apply_layout_to_runtime, apply_restored_session_metadata, artifact_kind_wire_name,
+    capture_persisted_sessions, decode_working_directory_path, default_sessions_state_path,
+    execute_get_session_status, execute_list_sessions, execute_send_keys, execute_set_theme,
+    group_tickets, load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
+    merge_watched_repos, plan_worktree_dispatch, resolve_active_session_repo,
+    resolve_restored_working_directory, save_sessions_state_atomic, serialize_panels_payload,
+    serialize_tickets_payload, session_id_to_json, take_matching_persisted_remote,
 };
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton,
@@ -35,6 +38,7 @@ use crate::panels::{
     render_right_drawer, render_sidebar_panel,
 };
 use crate::remote_tmux::{MultiHostSessionBackend, RemoteTmuxSessionBackend};
+use crate::sidebar_rename::{InlineRenameOutcome, InlineSessionRename};
 use crate::terminal_canvas::{
     TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, TerminalSelectionState,
     clamp_context_menu_origin, compute_terminal_size_from_pixels, measure_cell_width,
@@ -71,6 +75,12 @@ const INITIAL_SESSION_LABEL_NUMBER: u64 = 2;
 const ARTIFACT_HOT_RELOAD_INTERVAL: Duration = Duration::from_millis(350);
 /// Maximum wait for the GPUI main thread to execute a queued control command before returning a timeout error.
 const CONTROL_COMMAND_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
+/// Debounce window in milliseconds before flushing working-directory-only changes to `sessions.json`.
+const SESSIONS_CWD_SAVE_DEBOUNCE_MS: u64 = 1_000;
+/// FNV-1a 64-bit offset basis used for allocation-free Session working-directory change detection.
+const CWD_HASH_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a 64-bit prime multiplier used for allocation-free Session working-directory change detection.
+const CWD_HASH_PRIME: u64 = 0x0100_0000_01b3;
 
 type LiveRuntime = CockpitRuntime<MultiHostSessionBackend, GhosttyTerminalBackend>;
 
@@ -113,6 +123,20 @@ pub struct CockpitShell {
     snapshot_dirty: bool,
     /// Cached terminal geometry, drag/click selection state, and right-click context menu anchor.
     terminal_selection: TerminalSelectionState,
+    /// Active inline rename editor state for a Sidebar Session row, if any.
+    sidebar_rename: Option<InlineSessionRename>,
+    /// Active right-click context menu target and window coordinates for a Sidebar Session row, if any.
+    sidebar_context_menu: Option<(SessionId, Point<Pixels>)>,
+    /// Resolved path to `~/Library/Application Support/code-buddy/sessions.json`, if `$HOME` is set.
+    sessions_state_path: Option<PathBuf>,
+    /// Persisted remote Session metadata waiting to re-associate as `drain_discovered_panes()` adopts live panes.
+    pending_remote_sessions: Vec<PersistedSession>,
+    /// Tracks whether the user explicitly changed Session focus after startup so late remote adoption never steals focus.
+    user_switched_session: bool,
+    /// Allocation-free FNV-1a hash of all live Session working directories for debounced `sessions.json` saves.
+    last_sessions_cwd_hash: u64,
+    /// Monotonic timestamp when a working-directory change first dirtied persisted session state.
+    sessions_cwd_dirty_since_ms: Option<u64>,
     /// Sub-line vertical scroll remainder carried across high-resolution macOS trackpad wheel events.
     scroll_pixel_remainder: f32,
     /// Monotonic counter appended to default labels of newly spawned Sessions (`#2`, `#3`, ...).
@@ -230,12 +254,21 @@ impl CockpitShell {
         };
         let tickets = TicketsPanelState::new(tickets_config, config_error);
 
-        let initial_title = default_shell_label();
-        if let Err(err) = runtime.spawn_local_session(initial_title, None)
-            && last_error.is_none()
-        {
-            last_error = Some(err.to_string());
-        }
+        let mut buddies = BuddiesSliverState::new();
+        let home_dir = std::env::var("HOME")
+            .ok()
+            .filter(|home| !home.trim().is_empty());
+        let sessions_state_path = home_dir
+            .as_deref()
+            .map(|home| default_sessions_state_path(Path::new(home)));
+        let (pending_remote_sessions, next_session_label_number) = restore_startup_sessions(
+            &mut runtime,
+            &mut buddies,
+            sessions_state_path.as_deref(),
+            home_dir.as_deref(),
+            &mut last_error,
+        );
+        let last_sessions_cwd_hash = compute_sessions_cwd_hash(runtime.controller());
         let window_is_active = window.is_window_active();
         if let Err(err) = runtime.set_window_focused(window_is_active)
             && last_error.is_none()
@@ -255,6 +288,7 @@ impl CockpitShell {
             shell.window_is_active = is_active;
             if !is_active {
                 shell.terminal_selection.end_interaction();
+                shell.sidebar_context_menu = None;
             }
             if let Err(err) = shell.runtime.set_window_focused(is_active) {
                 shell.last_error = Some(err.to_string());
@@ -273,6 +307,7 @@ impl CockpitShell {
                         Ok(true) => {
                             shell.snapshot_dirty = true;
                             should_notify = true;
+                            shell.check_sessions_cwd_dirty(now_ms);
                         }
                         Ok(false) => {}
                         Err(err) => {
@@ -281,6 +316,8 @@ impl CockpitShell {
                             should_notify = true;
                         }
                     }
+
+                    shell.flush_debounced_sessions_if_due(now_ms);
 
                     if let Some(clipboard_text) = shell.runtime.take_pending_clipboard_write() {
                         cx.write_to_clipboard(ClipboardItem::new_string(clipboard_text));
@@ -373,7 +410,7 @@ impl CockpitShell {
 
         let mut shell = Self {
             runtime,
-            buddies: BuddiesSliverState::new(),
+            buddies,
             window_is_active,
             keep_alive,
             keep_alive_popover_open: false,
@@ -383,8 +420,15 @@ impl CockpitShell {
             cached_snapshot: None,
             snapshot_dirty: true,
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
+            sidebar_rename: None,
+            sidebar_context_menu: None,
+            sessions_state_path,
+            pending_remote_sessions,
+            user_switched_session: false,
+            last_sessions_cwd_hash,
+            sessions_cwd_dirty_since_ms: None,
             scroll_pixel_remainder: 0.0,
-            next_session_label_number: INITIAL_SESSION_LABEL_NUMBER,
+            next_session_label_number,
             artifact_panel,
             artifact_input: ArtifactInputState::new(),
             artifact_picker_open: false,
@@ -414,11 +458,19 @@ impl CockpitShell {
     /// Adopts newly discovered remote tmux panes (rolling back on bind failure) and pumps all Session events at `now_ms`.
     fn poll_and_adopt_remote_events(&mut self, now_ms: u64) -> Result<bool, CoreError> {
         let mut changed = false;
+        let mut adopted_any = false;
         let mut first_error: Option<CoreError> = None;
 
         let discovered = self.runtime.session_backend_mut().drain_discovered_panes();
         for pane in discovered {
-            let title = pane.display_title();
+            let matched_persisted = take_matching_persisted_remote(
+                &mut self.pending_remote_sessions,
+                &pane.host_id,
+                &pane.pane.pane_id,
+            );
+            let title = matched_persisted
+                .as_ref()
+                .map_or_else(|| pane.display_title(), |saved| saved.title.clone());
             match self.runtime.adopt_session(
                 &pane.host_id,
                 title,
@@ -431,6 +483,9 @@ impl CockpitShell {
                         .session_backend_mut()
                         .adopt_remote_pane(session_id, &pane, viewport)
                     {
+                        if let Some(saved) = matched_persisted {
+                            self.pending_remote_sessions.push(saved);
+                        }
                         if let Err(close_err) = self.runtime.close_session(session_id) {
                             eprintln!(
                                 "code-buddy failed to roll back adopted session {session_id}: {close_err}"
@@ -440,15 +495,43 @@ impl CockpitShell {
                             first_error = Some(err);
                         }
                     } else {
+                        if let Some(saved) = matched_persisted {
+                            if let Err(meta_err) = apply_restored_session_metadata(
+                                &mut self.runtime,
+                                &mut self.buddies.controller,
+                                session_id,
+                                &saved,
+                            ) {
+                                eprintln!(
+                                    "code-buddy failed to restore metadata for remote session {session_id}: {meta_err}"
+                                );
+                            }
+                            if saved.active
+                                && !self.user_switched_session
+                                && let Err(focus_err) = self.runtime.focus_session(session_id)
+                            {
+                                eprintln!(
+                                    "code-buddy failed to focus restored remote session {session_id}: {focus_err}"
+                                );
+                            }
+                        }
+                        adopted_any = true;
                         changed = true;
                     }
                 }
                 Err(err) => {
+                    if let Some(saved) = matched_persisted {
+                        self.pending_remote_sessions.push(saved);
+                    }
                     if first_error.is_none() {
                         first_error = Some(err);
                     }
                 }
             }
+        }
+
+        if adopted_any {
+            self.persist_sessions_now();
         }
 
         match self.runtime.pump_events_at(now_ms) {
@@ -466,6 +549,48 @@ impl CockpitShell {
         match first_error {
             Some(err) => Err(err),
             None => Ok(changed),
+        }
+    }
+
+    /// Atomically persists the current open Sessions (plus still-unadopted remote metadata) to `sessions.json`.
+    pub(crate) fn persist_sessions_now(&mut self) {
+        self.last_sessions_cwd_hash = compute_sessions_cwd_hash(self.runtime.controller());
+        self.sessions_cwd_dirty_since_ms = None;
+        let Some(path) = self.sessions_state_path.as_deref() else {
+            return;
+        };
+        let backend = self.runtime.session_backend();
+        let state = capture_persisted_sessions(
+            self.runtime.controller(),
+            &self.buddies.controller,
+            &self.pending_remote_sessions,
+            |session_id| backend.session_tmux_pane_id(session_id),
+        );
+        if let Err(err) = save_sessions_state_atomic(path, &state) {
+            eprintln!(
+                "code-buddy failed to persist sessions ({}): {err}",
+                path.display()
+            );
+        }
+    }
+
+    /// Marks persisted session state dirty when any live Session's working directory changes.
+    fn check_sessions_cwd_dirty(&mut self, now_ms: u64) {
+        let next_hash = compute_sessions_cwd_hash(self.runtime.controller());
+        if next_hash != self.last_sessions_cwd_hash {
+            self.last_sessions_cwd_hash = next_hash;
+            if self.sessions_cwd_dirty_since_ms.is_none() {
+                self.sessions_cwd_dirty_since_ms = Some(now_ms);
+            }
+        }
+    }
+
+    /// Flushes debounced working-directory changes to `sessions.json` once `SESSIONS_CWD_SAVE_DEBOUNCE_MS` has elapsed.
+    fn flush_debounced_sessions_if_due(&mut self, now_ms: u64) {
+        if self.sessions_cwd_dirty_since_ms.is_some_and(|dirty_since| {
+            now_ms.saturating_sub(dirty_since) >= SESSIONS_CWD_SAVE_DEBOUNCE_MS
+        }) {
+            self.persist_sessions_now();
         }
     }
 
@@ -774,6 +899,8 @@ impl CockpitShell {
                         .is_panel_visible(PanelSlot::Sidebar)
                     {
                         self.keep_alive_popover_open = false;
+                        self.sidebar_rename = None;
+                        self.sidebar_context_menu = None;
                     }
                 }
                 let changed = result.is_ok();
@@ -796,6 +923,9 @@ impl CockpitShell {
                     sprite,
                 );
                 let changed = result.is_ok();
+                if changed {
+                    self.persist_sessions_now();
+                }
                 (result, changed)
             }
             ControlCommand::SetBuddyNote { session_id, note } => {
@@ -806,6 +936,9 @@ impl CockpitShell {
                     note,
                 );
                 let changed = result.is_ok();
+                if changed {
+                    self.persist_sessions_now();
+                }
                 (result, changed)
             }
             ControlCommand::ListSessions { host_id, status } => (
@@ -847,6 +980,8 @@ impl CockpitShell {
                 self.snapshot_dirty = true;
                 self.scroll_pixel_remainder = 0.0;
                 self.pending_terminal_focus = true;
+                self.user_switched_session = true;
+                self.persist_sessions_now();
                 self.sync_active_session_repo(cx);
                 if activate && let Err(err) = self.activate_foreground_window(cx) {
                     return (Err(err), true);
@@ -911,6 +1046,8 @@ impl CockpitShell {
                         self.snapshot_dirty = true;
                         self.scroll_pixel_remainder = 0.0;
                         self.pending_terminal_focus = true;
+                        self.user_switched_session = true;
+                        self.persist_sessions_now();
                         self.sync_active_session_repo(cx);
                         if activate && let Err(err) = self.activate_foreground_window(cx) {
                             return (Err(err), true);
@@ -1019,6 +1156,8 @@ impl CockpitShell {
         self.snapshot_dirty = true;
         self.scroll_pixel_remainder = 0.0;
         self.pending_terminal_focus = true;
+        self.user_switched_session = true;
+        self.persist_sessions_now();
 
         // Claim the GitHub Issue asynchronously in a detached task so parallel dispatches never cancel each other.
         let source = self.tickets.source.clone();
@@ -1223,6 +1362,8 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
         match result {
             Ok(_) => {
                 if let Some(next_number) = self.next_session_label_number.checked_add(1) {
@@ -1232,6 +1373,8 @@ impl CockpitShell {
                 self.snapshot_dirty = true;
                 self.scroll_pixel_remainder = 0.0;
                 self.artifact_input.blur();
+                self.user_switched_session = true;
+                self.persist_sessions_now();
                 self.sync_active_session_repo(cx);
                 self.focus_handle.focus(window);
             }
@@ -1244,6 +1387,19 @@ impl CockpitShell {
 
     /// Closes `session_id`, prunes orphaned Buddy overrides, and refreshes Tickets Panel links and active repo state.
     pub(crate) fn close_session_by_id(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        if self
+            .sidebar_rename
+            .as_ref()
+            .is_some_and(|rename| rename.session_id() == session_id)
+        {
+            self.sidebar_rename = None;
+        }
+        if self
+            .sidebar_context_menu
+            .is_some_and(|(menu_id, _)| menu_id == session_id)
+        {
+            self.sidebar_context_menu = None;
+        }
         let close_result = self.runtime.close_session(session_id);
         self.buddies
             .controller
@@ -1255,6 +1411,8 @@ impl CockpitShell {
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
             self.artifact_input.blur();
+            self.user_switched_session = true;
+            self.persist_sessions_now();
             self.sync_active_session_repo(cx);
             self.sync_tickets_to_controller();
         }
@@ -1268,6 +1426,10 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
+        self.keep_alive_popover_open = false;
+        self.terminal_selection.dismiss_context_menu();
         if let Err(err) = self.runtime.focus_session(session_id) {
             self.last_error = Some(err.to_string());
         } else {
@@ -1275,8 +1437,93 @@ impl CockpitShell {
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
             self.artifact_input.blur();
+            self.user_switched_session = true;
+            self.persist_sessions_now();
             self.sync_active_session_repo(cx);
             self.focus_handle.focus(window);
+        }
+        cx.notify();
+    }
+
+    /// Enters inline rename mode on `session_id`'s Sidebar row, focusing the shell so all keystrokes stay out of the PTY.
+    pub(crate) fn start_session_rename(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current_title) = self
+            .runtime
+            .controller()
+            .session(session_id)
+            .map(|session| session.title.clone())
+        else {
+            return;
+        };
+        self.sidebar_context_menu = None;
+        self.keep_alive_popover_open = false;
+        self.terminal_selection.dismiss_context_menu();
+        self.sidebar_rename = Some(InlineSessionRename::new(session_id, &current_title));
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Clears full text selection inside the active inline rename field when clicked so the user can append or edit.
+    pub(crate) fn focus_inline_rename_input(&mut self, cx: &mut Context<Self>) {
+        if let Some(rename) = self.sidebar_rename.as_mut()
+            && rename.is_all_selected()
+        {
+            rename.clear_selection_to_end();
+            cx.notify();
+        }
+    }
+
+    /// Opens the floating right-click context menu (`Rename` / `Close`) anchored to `position` for `session_id`.
+    pub(crate) fn open_sidebar_context_menu(
+        &mut self,
+        session_id: SessionId,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime.controller().session(session_id).is_none() {
+            return;
+        }
+        self.sidebar_rename = None;
+        self.keep_alive_popover_open = false;
+        self.terminal_selection.dismiss_context_menu();
+        self.sidebar_context_menu = Some((session_id, position));
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Commits a non-blank manual Session rename, persists `sessions.json`, and returns focus to the terminal.
+    fn apply_inline_rename_outcome(
+        &mut self,
+        outcome: InlineRenameOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            InlineRenameOutcome::Continue => {}
+            InlineRenameOutcome::Cancel => {
+                self.sidebar_rename = None;
+                self.focus_handle.focus(window);
+            }
+            InlineRenameOutcome::Commit(session_id, title) => {
+                self.sidebar_rename = None;
+                match self.runtime.rename_session(session_id, title) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        self.persist_sessions_now();
+                    }
+                    Err(CoreError::EmptySessionTitle) => {}
+                    Err(err) => {
+                        self.last_error = Some(err.to_string());
+                    }
+                }
+                self.focus_handle.focus(window);
+            }
         }
         cx.notify();
     }
@@ -1288,10 +1535,14 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         if self.runtime.focus_next_attention_session().is_some() {
+            self.sidebar_rename = None;
+            self.sidebar_context_menu = None;
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
             self.artifact_input.blur();
+            self.user_switched_session = true;
+            self.persist_sessions_now();
             self.sync_active_session_repo(cx);
             self.focus_handle.focus(window);
             cx.notify();
@@ -1403,6 +1654,8 @@ impl CockpitShell {
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
+            self.user_switched_session = true;
+            self.persist_sessions_now();
             self.sync_active_session_repo(cx);
             self.focus_handle.focus(window);
         }
@@ -2074,6 +2327,8 @@ impl CockpitShell {
         if self.keep_alive_popover_open {
             self.artifact_input.blur();
             self.terminal_selection.dismiss_context_menu();
+            self.sidebar_rename = None;
+            self.sidebar_context_menu = None;
         }
         self.power_poll_ticks = 0;
         if self.keep_alive_popover_open {
@@ -2450,6 +2705,8 @@ impl CockpitShell {
         self.focus_handle.focus(window);
         self.keep_alive_popover_open = false;
         self.artifact_input.blur();
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
         cx.stop_propagation();
 
         let Some(active_id) = self.runtime.controller().active_session_id() else {
@@ -2485,6 +2742,8 @@ impl CockpitShell {
         self.focus_handle.focus(window);
         self.keep_alive_popover_open = false;
         self.artifact_input.blur();
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
         if let Some(active_id) = self.runtime.controller().active_session_id() {
             self.terminal_selection
                 .open_context_menu(active_id, event.position);
@@ -2602,7 +2861,7 @@ impl CockpitShell {
         true
     }
 
-    /// Dispatches keyboard events to the focused Artifacts URL input, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
+    /// Dispatches keyboard events to inline Session rename, the focused Artifacts URL input, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -2611,6 +2870,96 @@ impl CockpitShell {
     ) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+
+        if self.sidebar_rename.is_some() {
+            let rename_still_valid = self
+                .runtime
+                .controller()
+                .is_panel_visible(PanelSlot::Sidebar)
+                && self.sidebar_rename.as_ref().is_some_and(|rename| {
+                    self.runtime
+                        .controller()
+                        .session(rename.session_id())
+                        .is_some()
+                });
+            if !rename_still_valid {
+                self.sidebar_rename = None;
+            } else {
+                if modifiers.platform {
+                    if !modifiers.control && !modifiers.alt && !modifiers.shift {
+                        match keystroke.key.as_str() {
+                            "a" => {
+                                if let Some(rename) = self.sidebar_rename.as_mut() {
+                                    rename.select_all();
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            "c" => {
+                                if let Some(rename) = self.sidebar_rename.as_ref() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        rename.draft().to_string(),
+                                    ));
+                                }
+                                cx.stop_propagation();
+                            }
+                            "x" => {
+                                if let Some(rename) = self.sidebar_rename.as_mut() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        rename.draft().to_string(),
+                                    ));
+                                    rename.select_all();
+                                    rename.backspace();
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            "v" => {
+                                if let Some(text) =
+                                    cx.read_from_clipboard().and_then(|item| item.text())
+                                    && let Some(rename) = self.sidebar_rename.as_mut()
+                                {
+                                    rename.insert_text(&text);
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+
+                let outcome =
+                    self.sidebar_rename
+                        .as_mut()
+                        .map_or(InlineRenameOutcome::Cancel, |rename| {
+                            rename.handle_key(
+                                keystroke.key.as_str(),
+                                keystroke.key_char.as_deref(),
+                                modifiers.control,
+                                modifiers.alt,
+                                modifiers.platform,
+                            )
+                        });
+                cx.stop_propagation();
+                self.apply_inline_rename_outcome(outcome, window, cx);
+                return;
+            }
+        }
+
+        if self.sidebar_context_menu.is_some()
+            && !modifiers.platform
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.shift
+            && keystroke.key.as_str() == "escape"
+        {
+            self.sidebar_context_menu = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
 
         if self
             .terminal_selection
@@ -2713,10 +3062,14 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         if apply_session_switch_direction(&mut self.runtime, direction).is_some() {
+            self.sidebar_rename = None;
+            self.sidebar_context_menu = None;
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
             self.artifact_input.blur();
+            self.user_switched_session = true;
+            self.persist_sessions_now();
             self.sync_active_session_repo(cx);
             self.focus_handle.focus(window);
             cx.notify();
@@ -2769,6 +3122,8 @@ impl CockpitShell {
                         self.snapshot_dirty = true;
                         self.scroll_pixel_remainder = 0.0;
                         self.artifact_input.blur();
+                        self.user_switched_session = true;
+                        self.persist_sessions_now();
                         self.sync_active_session_repo(cx);
                         self.focus_handle.focus(window);
                         cx.notify();
@@ -2923,6 +3278,8 @@ impl CockpitShell {
                     shell.focus_handle.focus(window);
                     shell.artifact_input.blur();
                     shell.terminal_selection.dismiss_context_menu();
+                    shell.sidebar_rename = None;
+                    shell.sidebar_context_menu = None;
                     cx.notify();
                 }),
             )
@@ -3059,6 +3416,87 @@ impl CockpitShell {
                     .child(div().text_color(rgb(colors.text_muted)).child("⌘V")),
             )
     }
+
+    /// Renders the floating right-click context menu (`Rename` / `Close`) for a Sidebar Session row.
+    fn render_sidebar_context_menu(
+        &self,
+        session_id: SessionId,
+        click_position: Point<Pixels>,
+        viewport_size: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = self.theme_colors;
+        let (menu_x, menu_y) = clamp_context_menu_origin(
+            f32::from(click_position.x),
+            f32::from(click_position.y),
+            f32::from(viewport_size.width),
+            f32::from(viewport_size.height),
+        );
+
+        div()
+            .id("sidebar-context-menu")
+            .absolute()
+            .left(px(menu_x))
+            .top(px(menu_y))
+            .w(px(TERMINAL_CONTEXT_MENU_WIDTH_PX))
+            .py_1()
+            .rounded_md()
+            .bg(rgb(colors.bg_panel))
+            .border_1()
+            .border_color(rgb(colors.border_subtle))
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .id("sidebar-context-rename")
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(rgb(colors.text_primary))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, window, cx| {
+                            cx.stop_propagation();
+                            shell.start_session_rename(session_id, window, cx);
+                        }),
+                    )
+                    .child("Rename"),
+            )
+            .child(
+                div()
+                    .id("sidebar-context-close")
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(rgb(colors.status_error))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, _window, cx| {
+                            cx.stop_propagation();
+                            shell.sidebar_context_menu = None;
+                            shell.close_session_by_id(session_id, cx);
+                        }),
+                    )
+                    .child("Close"),
+            )
+    }
 }
 
 impl Render for CockpitShell {
@@ -3090,11 +3528,25 @@ impl Render for CockpitShell {
         let terminal_context_menu = self
             .terminal_selection
             .context_menu_for(controller.active_session_id());
+        let sidebar_context_menu = if sidebar_visible {
+            self.sidebar_context_menu
+                .filter(|(session_id, _)| controller.session(*session_id).is_some())
+        } else {
+            None
+        };
+        let active_sidebar_rename = if sidebar_visible {
+            self.sidebar_rename
+                .as_ref()
+                .filter(|rename| controller.session(rename.session_id()).is_some())
+        } else {
+            None
+        };
         let now_ms = self.elapsed_ms();
         let sidebar_panel = sidebar_visible.then(|| {
             render_sidebar_panel(
                 controller,
                 &mut self.buddies,
+                active_sidebar_rename,
                 now_ms,
                 KeepAlivePanelProps {
                     summary: &keep_alive_summary,
@@ -3128,6 +3580,12 @@ impl Render for CockpitShell {
                     if shell.terminal_selection.dismiss_context_menu() {
                         changed = true;
                     }
+                    if shell.sidebar_rename.take().is_some() {
+                        changed = true;
+                    }
+                    if shell.sidebar_context_menu.take().is_some() {
+                        changed = true;
+                    }
                     if changed {
                         cx.notify();
                     }
@@ -3136,7 +3594,17 @@ impl Render for CockpitShell {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|shell, _, _window, cx| {
+                    let mut changed = false;
                     if shell.terminal_selection.dismiss_context_menu() {
+                        changed = true;
+                    }
+                    if shell.sidebar_rename.take().is_some() {
+                        changed = true;
+                    }
+                    if shell.sidebar_context_menu.take().is_some() {
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
@@ -3181,7 +3649,145 @@ impl Render for CockpitShell {
             .when_some(terminal_context_menu, |el, click_pos| {
                 el.child(self.render_terminal_context_menu(click_pos, viewport_size, cx))
             })
+            .when_some(sidebar_context_menu, |el, (session_id, click_pos)| {
+                el.child(self.render_sidebar_context_menu(session_id, click_pos, viewport_size, cx))
+            })
     }
+}
+
+/// Restores persisted local Sessions in order on startup and returns unmatched remote metadata plus next default label counter.
+fn restore_startup_sessions(
+    runtime: &mut LiveRuntime,
+    buddies: &mut BuddiesSliverState,
+    sessions_state_path: Option<&Path>,
+    home_dir: Option<&str>,
+    last_error: &mut Option<String>,
+) -> (Vec<PersistedSession>, u64) {
+    let mut pending_remote_sessions = Vec::new();
+    let mut restored_local_count: u64 = 0;
+
+    let loaded_state = match sessions_state_path {
+        Some(path) => match load_sessions_state(path) {
+            Ok(state) => state,
+            Err(err) => {
+                eprintln!(
+                    "code-buddy failed to load persisted sessions ({}): {err}; starting default session",
+                    path.display()
+                );
+                None
+            }
+        },
+        None => {
+            eprintln!("code-buddy HOME environment variable unset; session persistence disabled");
+            None
+        }
+    };
+
+    if let Some(state) = loaded_state {
+        let local_host_id = runtime.local_host_id().clone();
+        let mut first_restored_local: Option<SessionId> = None;
+        let mut active_restored_local: Option<SessionId> = None;
+
+        for entry in state.sessions {
+            if entry.host_id != local_host_id {
+                if entry.tmux_pane_id.is_some() {
+                    pending_remote_sessions.push(entry);
+                }
+                continue;
+            }
+
+            let resolved_dir = resolve_restored_working_directory(
+                entry.working_directory.as_deref(),
+                home_dir,
+                Path::is_dir,
+            );
+            if let Some(saved_dir) = entry.working_directory.as_deref()
+                && decode_working_directory_path(saved_dir).as_deref() != resolved_dir.as_deref()
+            {
+                eprintln!(
+                    "code-buddy persisted working directory `{saved_dir}` for `{}` no longer exists; falling back to HOME",
+                    entry.title
+                );
+            }
+
+            match runtime.spawn_local_session(entry.title.clone(), resolved_dir) {
+                Ok(session_id) => {
+                    restored_local_count = restored_local_count.saturating_add(1);
+                    if first_restored_local.is_none() {
+                        first_restored_local = Some(session_id);
+                    }
+                    if entry.active {
+                        active_restored_local = Some(session_id);
+                    }
+                    if let Err(err) = apply_restored_session_metadata(
+                        runtime,
+                        &mut buddies.controller,
+                        session_id,
+                        &entry,
+                    ) {
+                        eprintln!(
+                            "code-buddy failed to restore metadata for local session {session_id}: {err}"
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "code-buddy failed to restore local session `{}`: {err}",
+                        entry.title
+                    );
+                    if last_error.is_none() {
+                        *last_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(target_focus) = active_restored_local.or(first_restored_local)
+            && let Err(err) = runtime.focus_session(target_focus)
+            && last_error.is_none()
+        {
+            *last_error = Some(err.to_string());
+        }
+    }
+
+    if restored_local_count == 0 {
+        let initial_title = default_shell_label();
+        if let Err(err) = runtime.spawn_local_session(initial_title, None)
+            && last_error.is_none()
+        {
+            *last_error = Some(err.to_string());
+        }
+    }
+
+    let next_label_number = restored_local_count
+        .saturating_add(1)
+        .max(INITIAL_SESSION_LABEL_NUMBER);
+    (pending_remote_sessions, next_label_number)
+}
+
+/// Computes an allocation-free FNV-1a fingerprint over every live Session's `(id, working_directory)`.
+fn compute_sessions_cwd_hash(controller: &CockpitController) -> u64 {
+    let mut hash = CWD_HASH_OFFSET_BASIS;
+    for session in controller.sessions() {
+        for byte in session.id.raw().to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(CWD_HASH_PRIME);
+        }
+        match session.working_directory.as_deref() {
+            Some(dir) => {
+                hash ^= 1;
+                hash = hash.wrapping_mul(CWD_HASH_PRIME);
+                for &byte in dir.as_bytes() {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(CWD_HASH_PRIME);
+                }
+            }
+            None => {
+                hash = hash.wrapping_mul(CWD_HASH_PRIME);
+            }
+        }
+    }
+    hash
 }
 
 /// Extracts the executable basename from the user's login shell path, falling back to `"shell"`.
