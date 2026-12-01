@@ -408,8 +408,11 @@ fn worktree_dispatch_planner_builds_paths_branches_and_validates_fields() -> Res
 #[test]
 fn controller_links_relinks_and_closes_ticket_session_and_buddy_cleanly() -> Result<(), CoreError> {
     let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
-    assert!(controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini")));
-    assert!(!controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini")));
+    controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"))?;
+    assert!(matches!(
+        controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini")),
+        Err(CoreError::BackendFailure { context, .. }) if context == "register host"
+    ));
 
     let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
     let ticket_15 = sample_ticket(&repo, 15, "Tickets panel");

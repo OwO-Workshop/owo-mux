@@ -273,9 +273,9 @@ fn prepare_remote_worktree(
 
 /// Builds the unmodified native CLI spawn specification for a dispatched worktree Session.
 ///
-/// For `HostKind::RemoteSsh`, this wraps the command in `ssh -t -- <alias>` so it executes live
-/// inside `LocalPtySessionBackend` today; once `RemoteTmuxSessionBackend` (#14) lands, remote
-/// Hosts can pass `plan.agent_command`, `plan.agent_args`, and `plan.worktree_path` directly.
+/// Both local (`LocalPtySessionBackend`) and remote SSH (`RemoteTmuxSessionBackend` via
+/// `MultiHostSessionBackend`) execute directly on the target Host in `plan.worktree_path`,
+/// so remote Hosts launch inside remote `tmux -CC` windows with no double-SSH nesting.
 pub fn build_dispatch_spawn_command(
     plan: &DispatchPlan,
     host: &Host,
@@ -315,23 +315,29 @@ pub fn build_dispatch_spawn_command(
                 }
             }
         }
-        HostKind::RemoteSsh { alias } => {
-            let quoted_worktree_path = shell_single_quote(&plan.worktree_path);
-            let inner = if plan.agent_args.is_empty() {
-                let quoted_shell_cmd = shell_single_quote(&plan.agent_command);
-                format!("cd {quoted_worktree_path} && exec {quoted_shell_cmd} -l")
+        HostKind::RemoteSsh { .. } => {
+            if plan.agent_args.is_empty() {
+                if plan.agent_command == "zsh" {
+                    DispatchSpawnCommand {
+                        program: None,
+                        args: Vec::new(),
+                        working_directory: Some(plan.worktree_path.clone()),
+                    }
+                } else {
+                    DispatchSpawnCommand {
+                        program: Some(plan.agent_command.clone()),
+                        args: vec!["-l".to_string()],
+                        working_directory: Some(plan.worktree_path.clone()),
+                    }
+                }
             } else {
-                let remote_run =
+                let script =
                     format!("{path_bootstrap}; {agent_cmdline}; exec ${{SHELL:-/bin/zsh}} -l");
-                format!(
-                    "cd {quoted_worktree_path} && ${{SHELL:-/bin/zsh}} -l -c {}",
-                    shell_single_quote(&remote_run)
-                )
-            };
-            DispatchSpawnCommand {
-                program: Some("ssh".to_string()),
-                args: vec!["-t".to_string(), "--".to_string(), alias.clone(), inner],
-                working_directory: None,
+                DispatchSpawnCommand {
+                    program: Some("/bin/zsh".to_string()),
+                    args: vec!["-l".to_string(), "-c".to_string(), script],
+                    working_directory: Some(plan.worktree_path.clone()),
+                }
             }
         }
     }

@@ -967,11 +967,14 @@ pub fn plan_worktree_dispatch(request: &DispatchRequest) -> Result<DispatchPlan,
     let slug = slugify_issue_title(&request.ticket.title);
     let branch_name = format!("cb/{}-{slug}", request.ticket.number);
 
-    let initial_prompt = format!(
-        "Work on {} — {}",
-        request.ticket.url,
-        request.ticket.title.trim()
-    );
+    let single_line_title: String = request
+        .ticket
+        .title
+        .trim()
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let initial_prompt = format!("Work on {} — {single_line_title}", request.ticket.url);
     let agent_args = build_agent_invocation(trimmed_agent, &initial_prompt);
 
     let raw_session_title = format!("#{} {}", request.ticket.number, request.ticket.title.trim());

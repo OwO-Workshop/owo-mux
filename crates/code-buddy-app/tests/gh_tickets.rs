@@ -453,11 +453,14 @@ fn worktree_dispatch_handles_setup_hook_duplicate_rollback_osc7_and_spawn_comman
 
     let remote_host = Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini");
     let remote_spawn = build_dispatch_spawn_command(&plan, &remote_host, "/bin/zsh");
-    assert_eq!(remote_spawn.program.as_deref(), Some("ssh"));
-    assert_eq!(remote_spawn.args[0], "-t");
-    assert_eq!(remote_spawn.args[1], "--");
-    assert_eq!(remote_spawn.args[2], "mini");
-    assert!(remote_spawn.args[3].contains(&plan.worktree_path));
+    assert_eq!(remote_spawn.program.as_deref(), Some("/bin/zsh"));
+    assert_eq!(remote_spawn.args[0], "-l");
+    assert_eq!(remote_spawn.args[1], "-c");
+    assert!(remote_spawn.args[2].contains("agy"));
+    assert_eq!(
+        remote_spawn.working_directory.as_deref(),
+        Some(plan.worktree_path.as_str())
+    );
 
     let remote_script = build_remote_worktree_script(&plan);
     assert!(remote_script.contains("[ -d "));

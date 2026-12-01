@@ -6,7 +6,7 @@ use code_buddy_core::SessionStatus;
 
 use crate::theme;
 
-pub(crate) use buddies_sliver::render_buddies_sliver_panel;
+pub(crate) use buddies_sliver::{render_buddies_sliver_panel, render_keep_alive_popover};
 pub(crate) use sidebar::render_sidebar_panel;
 pub(crate) use tickets::{TicketsPanelState, render_tickets_panel};
 

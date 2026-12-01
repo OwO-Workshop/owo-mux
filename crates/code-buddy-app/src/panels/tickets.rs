@@ -177,18 +177,21 @@ impl TicketsPanelState {
         );
     }
 
-    /// Opens the pre-filled Dispatch launcher for `ticket` using `config.toml` defaults.
+    /// Opens the pre-filled Dispatch launcher for `ticket` using `config.toml` defaults,
+    /// falling back to the first registered Host when `default_host` is not configured under `[hosts]`.
     pub(crate) fn open_dispatch_launcher(
         &mut self,
         ticket: TicketRecord,
         controller: &CockpitController,
     ) {
-        let selected_host_id = self.config.default_host.clone();
-        let host_kind = controller
+        let selected_host = controller
             .hosts()
             .iter()
-            .find(|host| host.id == selected_host_id)
-            .map(|host| &host.kind);
+            .find(|host| host.id == self.config.default_host)
+            .or_else(|| controller.hosts().first());
+        let selected_host_id =
+            selected_host.map_or_else(|| self.config.default_host.clone(), |host| host.id.clone());
+        let host_kind = selected_host.map(|host| &host.kind);
         let repo_root = self.resolve_repo_root_for_host(&ticket.repository, host_kind);
         self.dispatch_launcher = Some(DispatchLauncherState::new(
             ticket,

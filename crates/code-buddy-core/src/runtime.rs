@@ -5,14 +5,21 @@ use crate::domain::{Host, HostId, PanelSlot, SessionId, SessionStatus, Ticket, T
 use crate::error::CoreError;
 use crate::input::{TerminalKeyInput, encode_key_input, encode_paste_bytes};
 use crate::session_backend::{SessionBackend, SessionOutputEvent, SessionSpawnConfig};
+use crate::state_detector::{
+    FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, SessionStateDetector, status_for_exit_code,
+};
 use crate::terminal::{
     TerminalBackend, TerminalEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
 };
 
+/// Minimum interval between Layer 2 OS foreground process liveness polls (`tcgetpgrp`).
+const LIVENESS_POLL_INTERVAL_MS: u64 = 500;
+
 /// Factory function creating a `TerminalBackend` sized to the current viewport.
 pub type TerminalFactory<T> = fn(TerminalSize) -> Result<T, CoreError>;
 
-/// Orchestrates `CockpitController`, `SessionBackend`, and per-Session `TerminalBackend` instances.
+/// Orchestrates `CockpitController`, `SessionBackend`, per-Session `TerminalBackend` instances,
+/// and 4-layer zero-prompt-injection `SessionStateDetector` state machines.
 ///
 /// Keeping this orchestration pure and generic over both seams lets TDD suites verify the full
 /// lifecycle in memory while the GPUI desktop shell remains a thin presentation layer.
@@ -25,8 +32,14 @@ where
     controller: CockpitController,
     session_backend: S,
     terminals: HashMap<SessionId, T>,
+    detectors: HashMap<SessionId, SessionStateDetector>,
+    reported_focus: HashMap<SessionId, bool>,
+    deferred_errors: Vec<CoreError>,
     terminal_factory: TerminalFactory<T>,
     viewport_size: TerminalSize,
+    window_focused: bool,
+    last_timestamp_ms: u64,
+    last_liveness_poll_ms: Option<u64>,
 }
 
 impl<S, T> CockpitRuntime<S, T>
@@ -47,8 +60,14 @@ where
             controller: CockpitController::new(local_host),
             session_backend,
             terminals: HashMap::new(),
+            detectors: HashMap::new(),
+            reported_focus: HashMap::new(),
+            deferred_errors: Vec::new(),
             terminal_factory,
             viewport_size,
+            window_focused: true,
+            last_timestamp_ms: 0,
+            last_liveness_poll_ms: None,
         }
     }
 
@@ -65,6 +84,44 @@ where
     /// Returns a mutable reference to the `SessionBackend`.
     pub fn session_backend_mut(&mut self) -> &mut S {
         &mut self.session_backend
+    }
+
+    /// Returns the current terminal viewport dimensions shared by active Sessions.
+    pub const fn viewport_size(&self) -> TerminalSize {
+        self.viewport_size
+    }
+
+    /// Registers an additional Host (for example a remote SSH Host loaded from `config.toml`).
+    pub fn register_host(&mut self, host: Host) -> Result<(), CoreError> {
+        self.controller.register_host(host)
+    }
+
+    /// Adopts an already-running remote Session without spawning a new process or stealing active focus.
+    pub fn adopt_session(
+        &mut self,
+        host_id: &HostId,
+        title: String,
+        working_directory: Option<String>,
+    ) -> Result<SessionId, CoreError> {
+        let previous_active = self.controller.active_session_id();
+        let session_id = self
+            .controller
+            .create_session(host_id, title, working_directory)?;
+
+        let terminal = match (self.terminal_factory)(self.viewport_size) {
+            Ok(terminal) => terminal,
+            Err(err) => {
+                self.controller
+                    .rollback_created_session(session_id, previous_active);
+                return Err(err);
+            }
+        };
+
+        if let Some(prev_id) = previous_active {
+            self.controller.focus_session(prev_id)?;
+        }
+        self.terminals.insert(session_id, terminal);
+        Ok(session_id)
     }
 
     /// Spawns a Session on `host_id` with an optional explicit executable and arguments.
@@ -106,6 +163,10 @@ where
         }
 
         self.terminals.insert(session_id, terminal);
+        self.detectors
+            .insert(session_id, SessionStateDetector::new(self.window_focused));
+        // Isolate background focus-write failures so an unrelated dying PTY never aborts spawn.
+        self.reconcile_all_focus_deferred();
         Ok(session_id)
     }
 
@@ -119,19 +180,25 @@ where
         self.spawn_session(&host_id, title, None, Vec::new(), working_directory)
     }
 
-    /// Closes a Session cleanly across controller, PTY backend, and terminal engine.
+    /// Closes a Session cleanly across controller, PTY backend, detector, and terminal engine.
     pub fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
         self.controller.close_session(session_id)?;
         self.terminals.remove(&session_id);
-        match self.session_backend.close_session(session_id) {
+        self.detectors.remove(&session_id);
+        self.reported_focus.remove(&session_id);
+        let close_result = match self.session_backend.close_session(session_id) {
             Ok(()) | Err(CoreError::UnknownSession(_)) => Ok(()),
             Err(err) => Err(err),
-        }
+        };
+        self.reconcile_all_focus_deferred();
+        close_result
     }
 
-    /// Focuses the given Session.
+    /// Focuses the given Session and emits DECSET 1004 focus transitions where enabled.
     pub fn focus_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
-        self.controller.focus_session(session_id)
+        self.controller.focus_session(session_id)?;
+        self.reconcile_all_focus_deferred();
+        Ok(())
     }
 
     /// Focuses a Session by 1-based shortcut number (`Cmd+1..9`).
@@ -139,32 +206,44 @@ where
         &mut self,
         one_based_index: usize,
     ) -> Result<SessionId, CoreError> {
-        self.controller.focus_session_by_number(one_based_index)
+        let target_id = self.controller.focus_session_by_number(one_based_index)?;
+        self.reconcile_all_focus_deferred();
+        Ok(target_id)
     }
 
     /// Advances focus to the next Session (`Cmd+Option+Down`).
     pub fn focus_next_session(&mut self) -> Option<SessionId> {
-        self.controller.focus_next_session()
+        let target_id = self.controller.focus_next_session()?;
+        self.reconcile_all_focus_deferred();
+        Some(target_id)
     }
 
     /// Moves focus to the previous Session (`Cmd+Option+Up`).
     pub fn focus_previous_session(&mut self) -> Option<SessionId> {
-        self.controller.focus_previous_session()
+        let target_id = self.controller.focus_previous_session()?;
+        self.reconcile_all_focus_deferred();
+        Some(target_id)
     }
 
     /// Cycles focus to the next Session needing attention (`Cmd+Shift+U`).
     pub fn focus_next_attention_session(&mut self) -> Option<SessionId> {
-        self.controller.focus_next_attention_session()
+        let target_id = self.controller.focus_next_attention_session()?;
+        self.reconcile_all_focus_deferred();
+        Some(target_id)
+    }
+
+    /// Updates whether the top-level Code Buddy window is active, dispatching DECSET 1004 events.
+    pub fn set_window_focused(&mut self, focused: bool) -> Result<(), CoreError> {
+        if self.window_focused == focused {
+            return Ok(());
+        }
+        self.window_focused = focused;
+        self.reconcile_all_focus().map(|_| ())
     }
 
     /// Toggles visibility of a modular Panel slot.
     pub fn toggle_panel(&mut self, slot: PanelSlot) -> Result<bool, CoreError> {
         self.controller.toggle_panel(slot)
-    }
-
-    /// Registers an additional Host (for example remote SSH `mini`) on the controller.
-    pub fn register_host(&mut self, host: Host) -> bool {
-        self.controller.register_host(host)
     }
 
     /// Synchronizes open Tickets into controller state while preserving Session bindings.
@@ -232,25 +311,27 @@ where
             return Ok(());
         }
 
-        let sessions: Vec<(SessionId, SessionStatus)> = self
+        let session_ids: Vec<SessionId> = self
             .controller
             .sessions()
             .iter()
-            .map(|session| (session.id, session.status))
+            .map(|session| session.id)
             .collect();
 
         let mut first_error: Option<CoreError> = None;
-        for (session_id, status) in sessions {
+        for session_id in session_ids {
             if let Some(terminal) = self.terminals.get_mut(&session_id)
                 && let Err(err) = terminal.resize(new_size)
                 && first_error.is_none()
             {
                 first_error = Some(err);
             }
-            if matches!(
-                status,
-                SessionStatus::Running | SessionStatus::NeedsAttention
-            ) && let Err(err) = self.session_backend.resize_session(session_id, new_size)
+            let is_exited = self
+                .detectors
+                .get(&session_id)
+                .is_some_and(SessionStateDetector::is_exited);
+            if !is_exited
+                && let Err(err) = self.session_backend.resize_session(session_id, new_size)
                 && !matches!(err, CoreError::UnknownSession(_))
                 && first_error.is_none()
             {
@@ -267,41 +348,48 @@ where
         }
     }
 
-    /// Drains pending Session output/exit/error events into terminal engines and controller state.
+    /// Drains pending Session events using the last recorded monotonic timestamp.
+    pub fn pump_events(&mut self) -> Result<bool, CoreError> {
+        self.pump_events_at(self.last_timestamp_ms)
+    }
+
+    /// Drains pending Session output/exit/error events and advances liveness & debounce timers at `now_ms`.
     ///
     /// Processes the entire polled batch so a failure on one Session never drops events for others.
-    /// Returns `Ok(true)` when at least one event updated state, or `Err` with the first error encountered.
-    pub fn pump_events(&mut self) -> Result<bool, CoreError> {
-        let events = self.session_backend.poll_events();
-        if events.is_empty() {
-            return Ok(false);
-        }
+    /// Returns `Ok(true)` when at least one event or timer transition updated state, or `Err` with the first error.
+    pub fn pump_events_at(&mut self, now_ms: u64) -> Result<bool, CoreError> {
+        let now_ms = self.last_timestamp_ms.max(now_ms);
+        self.last_timestamp_ms = now_ms;
 
-        let mut first_error: Option<CoreError> = None;
+        let mut first_error: Option<CoreError> = self.deferred_errors.drain(..).next();
+        let events = self.session_backend.poll_events();
+        let mut changed = !events.is_empty();
 
         for event in events {
             let step_result = match event {
                 SessionOutputEvent::Output { session_id, bytes } => {
-                    self.apply_session_output(session_id, &bytes)
+                    self.apply_session_output(session_id, &bytes, now_ms)
                 }
                 SessionOutputEvent::Exited {
                     session_id,
                     exit_code,
                 } => {
-                    let status = match exit_code {
-                        Some(0) | None => SessionStatus::Stopped,
-                        Some(_) => SessionStatus::Error,
+                    let status = match self.detectors.get_mut(&session_id) {
+                        Some(detector) => detector.on_process_exit(exit_code),
+                        None => status_for_exit_code(exit_code),
                     };
-                    ignore_unknown_session(self.controller.set_session_status(session_id, status))
+                    self.reported_focus.remove(&session_id);
+                    self.sync_session_status(session_id, status).map(|_| ())
                 }
                 SessionOutputEvent::Error {
                     session_id,
                     message,
                 } => {
-                    let _ = ignore_unknown_session(
-                        self.controller
-                            .set_session_status(session_id, SessionStatus::Error),
-                    );
+                    let status = match self.detectors.get_mut(&session_id) {
+                        Some(detector) => detector.on_backend_error(),
+                        None => SessionStatus::Error,
+                    };
+                    let _ = self.sync_session_status(session_id, status);
                     Err(CoreError::backend(format!("session {session_id}"), message))
                 }
             };
@@ -313,9 +401,15 @@ where
             }
         }
 
+        match self.poll_liveness_and_timers(now_ms) {
+            Ok(timer_changed) => changed |= timer_changed,
+            Err(err) if first_error.is_none() => first_error = Some(err),
+            Err(_) => {}
+        }
+
         match first_error {
             Some(err) => Err(err),
-            None => Ok(true),
+            None => Ok(changed),
         }
     }
 
@@ -340,19 +434,162 @@ where
         self.terminals.get_mut(&active_id)
     }
 
+    fn is_session_effectively_focused(&self, session_id: SessionId) -> bool {
+        self.window_focused && self.controller.active_session_id() == Some(session_id)
+    }
+
+    fn sync_session_status(
+        &mut self,
+        session_id: SessionId,
+        new_status: SessionStatus,
+    ) -> Result<bool, CoreError> {
+        let effective_focus = self.is_session_effectively_focused(session_id);
+        let expected_unread = new_status == SessionStatus::NeedsAttention && !effective_focus;
+        let current = self
+            .controller
+            .session(session_id)
+            .map(|session| (session.status, session.unread_attention));
+        if current == Some((new_status, expected_unread)) {
+            return Ok(false);
+        }
+        ignore_unknown_session(self.controller.set_session_status_with_focus(
+            session_id,
+            new_status,
+            effective_focus,
+        ))?;
+        Ok(current.is_some())
+    }
+
+    fn reconcile_session_focus(&mut self, session_id: SessionId) -> Result<bool, CoreError> {
+        let effective_focus = self.is_session_effectively_focused(session_id);
+        let mut status_changed = false;
+
+        if let Some(detector) = self.detectors.get_mut(&session_id) {
+            let new_status = detector.on_focus_changed(effective_focus);
+            status_changed |= self.sync_session_status(session_id, new_status)?;
+        }
+
+        let is_exited = self
+            .detectors
+            .get(&session_id)
+            .is_some_and(SessionStateDetector::is_exited);
+        if is_exited {
+            self.reported_focus.remove(&session_id);
+            return Ok(status_changed);
+        }
+
+        let focus_reporting = match self.terminals.get(&session_id) {
+            Some(terminal) => terminal.focus_reporting_enabled()?,
+            None => false,
+        };
+
+        if focus_reporting {
+            if self.reported_focus.get(&session_id).copied() != Some(effective_focus) {
+                let sequence = if effective_focus {
+                    FOCUS_IN_SEQUENCE
+                } else {
+                    FOCUS_OUT_SEQUENCE
+                };
+                ignore_unknown_session(self.session_backend.write_input(session_id, sequence))?;
+                self.reported_focus.insert(session_id, effective_focus);
+            }
+        } else {
+            self.reported_focus.remove(&session_id);
+        }
+
+        Ok(status_changed)
+    }
+
+    fn reconcile_all_focus(&mut self) -> Result<bool, CoreError> {
+        let session_ids: Vec<SessionId> = self
+            .controller
+            .sessions()
+            .iter()
+            .map(|session| session.id)
+            .collect();
+
+        let mut changed = false;
+        let mut first_error: Option<CoreError> = None;
+        for session_id in session_ids {
+            match self.reconcile_session_focus(session_id) {
+                Ok(updated) => changed |= updated,
+                Err(err) if first_error.is_none() => first_error = Some(err),
+                Err(_) => {}
+            }
+        }
+
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(changed),
+        }
+    }
+
+    fn reconcile_all_focus_deferred(&mut self) {
+        if let Err(err) = self.reconcile_all_focus() {
+            self.deferred_errors.push(err);
+        }
+    }
+
+    fn poll_liveness_and_timers(&mut self, now_ms: u64) -> Result<bool, CoreError> {
+        if self.controller.sessions().is_empty() {
+            return Ok(false);
+        }
+
+        // Clamp elapsed interval at zero if callers pass a non-advancing timestamp.
+        let should_poll_liveness = self
+            .last_liveness_poll_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= LIVENESS_POLL_INTERVAL_MS);
+        if should_poll_liveness {
+            self.last_liveness_poll_ms = Some(now_ms);
+        }
+
+        let session_ids: Vec<SessionId> = self
+            .controller
+            .sessions()
+            .iter()
+            .map(|session| session.id)
+            .collect();
+
+        let mut changed = false;
+        let mut first_error: Option<CoreError> = None;
+        for session_id in session_ids {
+            let next_status = {
+                let Some(detector) = self.detectors.get_mut(&session_id) else {
+                    continue;
+                };
+                if detector.is_exited() {
+                    continue;
+                }
+                if should_poll_liveness
+                    && let Some(liveness) = self.session_backend.session_liveness(session_id)
+                {
+                    let _ = detector.on_process_liveness(liveness, now_ms);
+                }
+                detector.on_tick(now_ms)
+            };
+
+            match self.sync_session_status(session_id, next_status) {
+                Ok(updated) => changed |= updated,
+                Err(err) if first_error.is_none() => first_error = Some(err),
+                Err(_) => {}
+            }
+        }
+
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(changed),
+        }
+    }
+
     fn write_user_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
         self.session_backend.write_input(session_id, bytes)?;
         // Typing into a Session snaps scrollback back to the live prompt and clears NeedsAttention.
         if let Some(terminal) = self.terminals.get_mut(&session_id) {
             terminal.scroll_viewport(TerminalScroll::Bottom)?;
         }
-        if self
-            .controller
-            .session(session_id)
-            .is_some_and(|session| session.status == SessionStatus::NeedsAttention)
-        {
-            self.controller
-                .set_session_status(session_id, SessionStatus::Running)?;
+        if let Some(detector) = self.detectors.get_mut(&session_id) {
+            let status = detector.on_user_input(bytes, self.last_timestamp_ms);
+            let _ = self.sync_session_status(session_id, status)?;
         }
         Ok(())
     }
@@ -361,6 +598,7 @@ where
         &mut self,
         session_id: SessionId,
         bytes: &[u8],
+        now_ms: u64,
     ) -> Result<(), CoreError> {
         let Some(terminal) = self.terminals.get_mut(&session_id) else {
             // In-flight bytes for a Session that was already closed can safely be dropped.
@@ -370,25 +608,32 @@ where
         let terminal_events = terminal.drain_events();
         let mut first_error: Option<CoreError> = None;
 
+        // Record Layer 3 byte activity before Layer 1 terminal events so completion markers win the chunk.
+        if let Some(detector) = self.detectors.get_mut(&session_id) {
+            let status = detector.on_output_bytes(bytes.len(), now_ms);
+            if let Err(err) = self.sync_session_status(session_id, status)
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
+        }
+
         for term_event in terminal_events {
+            if let Some(detector) = self.detectors.get_mut(&session_id) {
+                let status = detector.on_terminal_event(&term_event, now_ms);
+                if let Err(err) = self.sync_session_status(session_id, status)
+                    && first_error.is_none()
+                {
+                    first_error = Some(err);
+                }
+            }
+
             let result = match term_event {
                 TerminalEvent::TitleChanged(title) => {
                     if title.trim().is_empty() {
                         Ok(())
                     } else {
                         ignore_unknown_session(self.controller.set_session_title(session_id, title))
-                    }
-                }
-                TerminalEvent::Bell => {
-                    // Only flag background Sessions on raw BEL so hitting Backspace in an active zsh prompt
-                    // does not stick the current Session in NeedsAttention.
-                    if self.controller.active_session_id() != Some(session_id) {
-                        ignore_unknown_session(
-                            self.controller
-                                .set_session_status(session_id, SessionStatus::NeedsAttention),
-                        )
-                    } else {
-                        Ok(())
                     }
                 }
                 TerminalEvent::PtyWrite(reply_bytes) => ignore_unknown_session(
@@ -398,14 +643,23 @@ where
                     self.controller
                         .set_session_working_directory(session_id, pwd),
                 ),
-                TerminalEvent::DesktopNotification { .. }
-                | TerminalEvent::ProgressReport { .. } => Ok(()),
+                TerminalEvent::Bell
+                | TerminalEvent::DesktopNotification { .. }
+                | TerminalEvent::ProgressReport { .. }
+                | TerminalEvent::ProgramStatus(_)
+                | TerminalEvent::ShellIntegration(_) => Ok(()),
             };
             if let Err(err) = result
                 && first_error.is_none()
             {
                 first_error = Some(err);
             }
+        }
+
+        if let Err(err) = self.reconcile_session_focus(session_id)
+            && first_error.is_none()
+        {
+            first_error = Some(err);
         }
 
         match first_error {

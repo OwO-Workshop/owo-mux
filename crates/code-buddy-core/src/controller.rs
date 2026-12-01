@@ -81,6 +81,18 @@ impl CockpitController {
         &self.hosts
     }
 
+    /// Registers an additional Host (such as a configured remote SSH Host like `mini`).
+    pub fn register_host(&mut self, host: Host) -> Result<(), CoreError> {
+        if self.hosts.iter().any(|existing| existing.id == host.id) {
+            return Err(CoreError::backend(
+                "register host",
+                format!("host already registered: {}", host.id),
+            ));
+        }
+        self.hosts.push(host);
+        Ok(())
+    }
+
     /// Returns all tracked Sessions in display order.
     pub fn sessions(&self) -> &[Session] {
         &self.sessions
@@ -121,15 +133,6 @@ impl CockpitController {
     /// Returns the current Keep Alive state.
     pub fn keep_alive(&self) -> &KeepAliveState {
         &self.keep_alive
-    }
-
-    /// Registers a Host if no Host with the same identifier is registered yet.
-    pub fn register_host(&mut self, host: Host) -> bool {
-        if self.hosts.iter().any(|existing| existing.id == host.id) {
-            return false;
-        }
-        self.hosts.push(host);
-        true
     }
 
     /// Returns all currently tracked Tickets.
@@ -388,6 +391,16 @@ impl CockpitController {
         status: SessionStatus,
     ) -> Result<(), CoreError> {
         let is_active = self.active_session_id == Some(session_id);
+        self.set_session_status_with_focus(session_id, status, is_active)
+    }
+
+    /// Updates a Session's live status using explicit effective-focus state (including window blur).
+    pub fn set_session_status_with_focus(
+        &mut self,
+        session_id: SessionId,
+        status: SessionStatus,
+        is_effectively_focused: bool,
+    ) -> Result<(), CoreError> {
         let session = self
             .sessions
             .iter_mut()
@@ -395,11 +408,8 @@ impl CockpitController {
             .ok_or(CoreError::UnknownSession(session_id))?;
 
         session.status = status;
-        if status == SessionStatus::NeedsAttention && !is_active {
-            session.unread_attention = true;
-        } else if status != SessionStatus::NeedsAttention {
-            session.unread_attention = false;
-        }
+        session.unread_attention =
+            status == SessionStatus::NeedsAttention && !is_effectively_focused;
         Ok(())
     }
 
