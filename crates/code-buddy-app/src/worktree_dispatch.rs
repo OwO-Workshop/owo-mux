@@ -11,7 +11,7 @@ use code_buddy_core::{
     parse_github_remote_url,
 };
 
-pub use code_buddy_core::decode_working_directory_path;
+pub use code_buddy_core::{decode_working_directory_path, shell_single_quote};
 
 /// Stdout marker emitted by the remote SSH worktree helper when `.code-buddy/setup.sh` runs.
 const SETUP_HOOK_MARKER: &str = "CB_SETUP_HOOK_RAN";
@@ -38,21 +38,6 @@ pub struct DispatchSpawnCommand {
     pub program: Option<String>,
     pub args: Vec<String>,
     pub working_directory: Option<String>,
-}
-
-/// Wraps `input` in POSIX single quotes (`'...'`), escaping embedded single quotes safely.
-pub fn shell_single_quote(input: &str) -> String {
-    let mut quoted = String::with_capacity(input.len() + 2);
-    quoted.push('\'');
-    for ch in input.chars() {
-        if ch == '\'' {
-            quoted.push_str("'\\''");
-        } else {
-            quoted.push(ch);
-        }
-    }
-    quoted.push('\'');
-    quoted
 }
 
 /// Builds the remote POSIX shell script that validates the repo, creates the worktree, runs

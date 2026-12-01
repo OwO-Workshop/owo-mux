@@ -460,3 +460,51 @@ fn runtime_sends_keys_and_reads_visible_text_for_specific_sessions() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn dropped_path_paste_targets_captured_session_across_tab_switches_and_handles_closed_session()
+-> Result<(), CoreError> {
+    let initial_size = TerminalSize::new(40, 10, 8, 16)?;
+    let mut runtime = CockpitRuntime::new(
+        Host::local(HostId::new("mbp"), "MacBook Pro"),
+        SimSessionBackend::new(),
+        initial_size,
+        build_sim_terminal,
+    );
+    let remote_host = Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini");
+    runtime.register_host(remote_host)?;
+
+    let target_session = runtime.spawn_session(
+        &HostId::new("mini"),
+        "mini-agent".into(),
+        None,
+        Vec::new(),
+        None,
+    )?;
+    let other_session = runtime.spawn_local_session("mbp-shell".into(), None)?;
+    assert_eq!(
+        runtime.controller().active_session_id(),
+        Some(other_session)
+    );
+
+    let payload = "/Volumes/Tabletop/.tmp/code-buddy-drops/d1/spec.md";
+    runtime.send_paste_to_session(target_session, payload)?;
+
+    assert_eq!(
+        runtime.session_backend().written_input(target_session),
+        Some(payload.as_bytes())
+    );
+    assert_eq!(
+        runtime.session_backend().written_input(other_session),
+        Some(&[][..])
+    );
+
+    runtime.close_session(target_session)?;
+    let after_close = runtime.send_paste_to_session(target_session, payload);
+    assert_eq!(after_close, Err(CoreError::UnknownSession(target_session)));
+    assert_eq!(
+        runtime.session_backend().written_input(other_session),
+        Some(&[][..])
+    );
+    Ok(())
+}

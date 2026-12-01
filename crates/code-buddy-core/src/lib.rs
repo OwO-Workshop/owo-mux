@@ -69,7 +69,10 @@ pub use host_config::{
     MAX_CONTROL_PATH_BYTES, REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig,
     build_remote_tmux_command, build_ssh_control_args, default_control_socket_path,
 };
-pub use input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
+pub use input::{
+    DropPathError, KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes,
+    format_dropped_paths, format_shell_path, shell_single_quote,
+};
 pub use json::{
     JsonValue, MAX_CUSTOM_SPRITE_RGBA_BYTES, MAX_JSON_DEPTH, decode_base64, parse_json,
 };

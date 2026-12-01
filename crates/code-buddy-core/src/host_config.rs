@@ -149,6 +149,8 @@ pub struct RemoteHostConfig {
     /// Optional OpenSSH `-L` loopback forwards (for example `1455:localhost:1455` for `codex` OAuth).
     pub local_forwards: Vec<String>,
     pub default_working_directory: Option<String>,
+    /// Optional absolute remote directory where dropped files/folders are staged before pasting paths.
+    pub drop_staging_dir: Option<String>,
 }
 
 impl RemoteHostConfig {
@@ -172,6 +174,7 @@ impl RemoteHostConfig {
             pause_after_secs: DEFAULT_PAUSE_AFTER_SECS,
             local_forwards: Vec::new(),
             default_working_directory: None,
+            drop_staging_dir: None,
         };
         config.validate()?;
         Ok(config)
@@ -224,6 +227,21 @@ impl RemoteHostConfig {
                 host_id: host_id.to_string(),
                 field: "default_working_directory",
                 reason: "must be a non-empty path without control characters".into(),
+            });
+        }
+
+        if let Some(dir) = &self.drop_staging_dir
+            && (dir.trim().is_empty()
+                || !dir.starts_with('/')
+                || dir
+                    .bytes()
+                    .any(|byte| byte == 0 || byte == b'\n' || byte == b'\r'))
+        {
+            return Err(HostConfigError::InvalidField {
+                host_id: host_id.to_string(),
+                field: "drop_staging_dir",
+                reason: "must be an absolute path starting with '/' without control characters"
+                    .into(),
             });
         }
 
@@ -604,6 +622,7 @@ struct HostDraft {
     pause_after_secs: Option<u32>,
     local_forwards: Vec<String>,
     default_working_directory: Option<String>,
+    drop_staging_dir: Option<String>,
 }
 
 impl HostDraft {
@@ -625,6 +644,7 @@ impl HostDraft {
             pause_after_secs: None,
             local_forwards: Vec::new(),
             default_working_directory: None,
+            drop_staging_dir: None,
         }
     }
 
@@ -674,6 +694,7 @@ impl HostDraft {
             "default_working_directory" => {
                 self.default_working_directory = Some(parse_toml_string(value, line)?)
             }
+            "drop_staging_dir" => self.drop_staging_dir = Some(parse_toml_string(value, line)?),
             other => {
                 return Err(HostConfigError::UnknownField {
                     host_id: self.host_id_hint(),
@@ -722,6 +743,7 @@ impl HostDraft {
             pause_after_secs: self.pause_after_secs.unwrap_or(DEFAULT_PAUSE_AFTER_SECS),
             local_forwards: self.local_forwards,
             default_working_directory: self.default_working_directory,
+            drop_staging_dir: self.drop_staging_dir,
         };
         config.validate()?;
         Ok(config)
