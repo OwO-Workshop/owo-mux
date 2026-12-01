@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# ship.sh: build code-buddy in release mode on mini, publish play-kit/code-buddy + play-kit/VERSION,
+# and atomically update ~/.cargo/bin/code-buddy. Nothing is pushed to mbp; mbp pulls via update-mbp.sh.
+set -euo pipefail
+
+usage() {
+    cat >&2 <<USAGE
+Usage:
+  $0 [--no-build]
+
+Options:
+  --no-build   Skip \`cargo build --release --bin code-buddy\` and publish the existing binary
+  -h, --help   Print this help message
+USAGE
+}
+
+NO_BUILD=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --no-build)
+            NO_BUILD=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "error: unknown argument: $1" >&2
+            usage
+            exit 2
+            ;;
+    esac
+done
+
+REPO_ROOT="${CODE_BUDDY_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+PLAY_KIT_DIR="${CODE_BUDDY_PLAY_KIT_DIR:-${REPO_ROOT}/play-kit}"
+INSTALL_BIN="${CODE_BUDDY_INSTALL_BIN:-${HOME}/.cargo/bin/code-buddy}"
+RSYNC_BIN="${CODE_BUDDY_RSYNC_BIN:-rsync}"
+
+if [[ -z "${TMPDIR:-}" ]]; then
+    if [[ -d "/Volumes/Tabletop" ]]; then
+        export TMPDIR="/Volumes/Tabletop/.tmp"
+    else
+        echo "error: /Volumes/Tabletop is not mounted and TMPDIR is unset; refusing to spill build temp files onto internal disk" >&2
+        exit 1
+    fi
+fi
+mkdir -p "${TMPDIR}"
+
+if ! command -v "${RSYNC_BIN}" >/dev/null 2>&1; then
+    echo "error: rsync not found: ${RSYNC_BIN}" >&2
+    exit 1
+fi
+
+resolve_cargo_bin() {
+    if [[ -n "${CODE_BUDDY_CARGO_BIN:-}" ]]; then
+        printf '%s' "${CODE_BUDDY_CARGO_BIN}"
+        return 0
+    fi
+    if [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
+        printf '%s' "${HOME}/.cargo/bin/cargo"
+        return 0
+    fi
+    if command -v cargo >/dev/null 2>&1; then
+        command -v cargo
+        return 0
+    fi
+    echo "error: cargo binary not found in ~/.cargo/bin/cargo or PATH" >&2
+    return 1
+}
+
+git_sha="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
+git_short_sha="$(git -C "${REPO_ROOT}" rev-parse --short HEAD)"
+built_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+if [[ "${NO_BUILD}" -eq 0 ]]; then
+    CARGO_BIN="$(resolve_cargo_bin)"
+    (cd "${REPO_ROOT}" && "${CARGO_BIN}" build --release --bin code-buddy)
+fi
+
+if [[ -n "${CODE_BUDDY_BIN:-}" ]]; then
+    SRC_BIN="${CODE_BUDDY_BIN}"
+else
+    CARGO_BIN="$(resolve_cargo_bin)"
+    target_dir="$(
+        cd "${REPO_ROOT}" && "${CARGO_BIN}" metadata --no-deps --format-version 1 \
+            | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'
+    )"
+    if [[ -z "${target_dir}" ]]; then
+        echo "error: cargo metadata returned empty target_directory" >&2
+        exit 1
+    fi
+    SRC_BIN="${target_dir}/release/code-buddy"
+fi
+
+if [[ ! -f "${SRC_BIN}" || ! -x "${SRC_BIN}" ]]; then
+    echo "error: built code-buddy binary not found or not executable: ${SRC_BIN}" >&2
+    exit 1
+fi
+
+version_tmp="$(mktemp "${TMPDIR}/code-buddy-version.XXXXXX")"
+cleanup() {
+    rm -f "${version_tmp}"
+}
+trap cleanup EXIT
+
+cat > "${version_tmp}" <<VERSION
+sha=${git_sha}
+short_sha=${git_short_sha}
+built_at=${built_at}
+VERSION
+
+mkdir -p "${PLAY_KIT_DIR}" "$(dirname "${INSTALL_BIN}")"
+# --ignore-times forces rsync to stage a temp file and atomically rename(), never mutating a running binary in place.
+"${RSYNC_BIN}" -a --ignore-times "${SRC_BIN}" "${PLAY_KIT_DIR}/code-buddy"
+"${RSYNC_BIN}" -a --ignore-times "${version_tmp}" "${PLAY_KIT_DIR}/VERSION"
+"${RSYNC_BIN}" -a --ignore-times "${SRC_BIN}" "${INSTALL_BIN}"
+
+printf 'published %s (%s) to %s and %s; on mbp run ./scripts/update-mbp.sh\n' \
+    "${git_short_sha}" "${built_at}" "${PLAY_KIT_DIR}" "${INSTALL_BIN}"

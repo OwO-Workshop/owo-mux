@@ -14,6 +14,40 @@ Native macOS Rust desktop cockpit for organizing parallel AI coding agents (`agy
 cargo run -p code-buddy-app
 ```
 
+## Pull-Only Ship (`mini`) & Update (`mbp`)
+
+Code Buddy follows the pull-only workflow (`mini` builds and publishes into gitignored `play-kit/`; `mbp` pulls into `~/Documents/Countertop/code-buddy/`):
+
+- **Build and publish on `mini`** (optional symlink at `~/.local/bin/code-buddy-ship`):
+
+```bash
+./scripts/ship.sh
+```
+
+- **Pull update and cleanly restart on `mbp`** (optional alias `code-buddy-update`):
+
+```bash
+./scripts/update-mbp.sh
+```
+
+- **Snapshot live sessions** (JSON to stdout, optional `--out <path>`):
+
+```bash
+./scripts/restore-sessions.sh snapshot
+```
+
+- **Restore any missing sessions from a snapshot** (idempotent via `code-buddy ctl`):
+
+```bash
+./scripts/restore-sessions.sh restore
+```
+
+- **Run the ship/update/restore mock-fixture test suite:**
+
+```bash
+./scripts/test-ship-and-update.sh
+```
+
 ## Opt-In MCP Customization Server
 
 Code Buddy never edits your agent configs or injects system prompts automatically. While running, the desktop app listens on a user-only `0o600` Unix domain socket (`~/Library/Application Support/code-buddy/control.sock`).
