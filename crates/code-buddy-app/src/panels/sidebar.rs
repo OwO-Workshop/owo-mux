@@ -15,7 +15,7 @@ use crate::panels::buddies_sliver::{
     BUDDY_META_FONT_PX, BUDDY_META_LINE_HEIGHT_PX, render_lid_safe_badge,
     render_sidebar_footer_controls, resolve_buddy_sprite_source,
 };
-use crate::panels::{BuddiesSliverState, KeepAlivePanelProps, status_color};
+use crate::panels::{AmbientFooterProps, BuddiesSliverState, KeepAlivePanelProps, status_color};
 use crate::sidebar_rename::InlineSessionRename;
 use crate::theme;
 
@@ -159,6 +159,7 @@ pub(crate) fn render_sidebar_panel(
     active_rename: Option<&InlineSessionRename>,
     now_ms: u64,
     keep_alive_props: KeepAlivePanelProps<'_>,
+    ambient_props: AmbientFooterProps,
     colors: ThemeColors,
     window: &mut Window,
     cx: &mut Context<CockpitShell>,
@@ -484,7 +485,8 @@ pub(crate) fn render_sidebar_panel(
         );
     }
 
-    let footer_controls = render_sidebar_footer_controls(controller, keep_alive_props, colors, cx);
+    let footer_controls =
+        render_sidebar_footer_controls(controller, keep_alive_props, ambient_props, colors, cx);
 
     div()
         .flex_shrink_0()

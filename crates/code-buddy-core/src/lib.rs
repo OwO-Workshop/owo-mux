@@ -1,5 +1,6 @@
 //! Pure-Rust domain model, state machine, and port traits for Code Buddy.
 
+mod ambient;
 mod artifacts;
 mod buddies;
 mod control;
@@ -20,6 +21,13 @@ mod theme;
 mod tickets;
 mod tmux_control;
 
+pub use ambient::{
+    AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_INTERVAL_MS, AMBIENT_FRAME_WIDTH, AMBIENT_PHASE_SPEED,
+    AMBIENT_SCHEMA_VERSION, AMBIENT_TARGET_FPS, AmbientPersistenceError, AmbientPreset,
+    AmbientSliverState, DEFAULT_AMBIENT_STATE_RELATIVE_PATH, MAX_AMBIENT_HEIGHT, MAX_AMBIENT_WIDTH,
+    default_ambient_state_path, fast_sin, load_ambient_state, parse_ambient_state,
+    render_ambient_frame, render_ambient_pixel, save_ambient_state_atomic, serialize_ambient_state,
+};
 pub use artifacts::{
     ArtifactError, ArtifactKind, ArtifactResolver, DEFAULT_ENTRY_FILENAME, DirectoryFingerprint,
     ResolvedArtifact, ResolvedAsset, WebViewBounds, compute_artifact_fingerprint,

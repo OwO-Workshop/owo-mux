@@ -6,6 +6,7 @@ use gpui::{Context, FontWeight, ImageSource, MouseButton, Window, div, prelude::
 
 use crate::buddy_sprites::BuddySpriteAtlas;
 use crate::cockpit_shell::CockpitShell;
+use crate::panels::AmbientFooterProps;
 use crate::theme;
 
 /// Width in logical pixels of the Keep Alive popover (wide enough to display honest clamshell copy without cramped line wraps).
@@ -190,10 +191,11 @@ pub(crate) const fn right_drawer_footer_label(
     }
 }
 
-/// Renders the compact Left Sidebar footer toolbar holding the Keep Alive toggle + `ⓘ` trigger and right-drawer toggle.
+/// Renders the compact Left Sidebar footer toolbar holding the Keep Alive toggle + `ⓘ` trigger, ambient sliver toggle, and right-drawer toggle.
 pub(super) fn render_sidebar_footer_controls(
     controller: &CockpitController,
     keep_alive_props: KeepAlivePanelProps<'_>,
+    ambient_props: AmbientFooterProps,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
@@ -204,6 +206,16 @@ pub(super) fn render_sidebar_footer_controls(
     let drawer_open = active_right_tab.is_some();
     let drawer_button_label = right_drawer_footer_label(active_right_tab, last_right_tab);
     let keep_alive_accent = clamshell_accent_color(keep_alive.clamshell_behavior, colors);
+    let ambient_label = if ambient_props.visible {
+        format!("Ambient · {}", ambient_props.preset.label())
+    } else {
+        "Ambient Sliver".to_string()
+    };
+    let ambient_dot_color = if ambient_props.visible {
+        colors.status_running
+    } else {
+        colors.status_stopped
+    };
 
     div()
         .flex_shrink_0()
@@ -297,6 +309,73 @@ pub(super) fn render_sidebar_footer_controls(
                             }),
                         )
                         .child(if popover_open { "◂" } else { "ⓘ" }),
+                ),
+        )
+        .child(
+            div()
+                .id("toggle-ambient-sliver")
+                .w_full()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .bg(if ambient_props.visible {
+                    rgb(colors.bg_surface_active)
+                } else {
+                    rgb(colors.bg_surface)
+                })
+                .border_1()
+                .border_color(if ambient_props.visible {
+                    rgb(colors.border_accent)
+                } else {
+                    rgb(colors.border_subtle)
+                })
+                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| {
+                        cx.stop_propagation();
+                        shell.toggle_ambient_sliver(window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(theme::KEEP_ALIVE_STATUS_DOT_PX))
+                                .rounded_full()
+                                .bg(rgb(ambient_dot_color)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if ambient_props.visible {
+                                    rgb(colors.text_primary)
+                                } else {
+                                    rgb(colors.text_secondary)
+                                })
+                                .child(ambient_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(colors.text_muted))
+                        .child("⌘⇧V"),
                 ),
         )
         .child(

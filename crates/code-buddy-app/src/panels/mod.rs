@@ -1,3 +1,4 @@
+mod ambient_sliver;
 mod artifact_webview;
 mod buddies_sliver;
 mod sidebar;
@@ -9,6 +10,7 @@ use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
 use crate::cockpit_shell::CockpitShell;
 use crate::theme;
 
+pub(crate) use ambient_sliver::{AmbientFooterProps, AmbientSliverHost, render_ambient_sliver};
 pub(crate) use artifact_webview::{
     ArtifactInputAction, ArtifactInputState, ArtifactPanelHost, render_artifact_tab_content,
 };
