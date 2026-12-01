@@ -9,19 +9,22 @@ use std::time::{Duration, Instant};
 
 use code_buddy_core::{
     ActiveRepoResolution, ArtifactResolver, ArtifactTarget, CockpitController, CockpitRuntime,
-    CodeBuddyConfig, ControlCommand, ControlError, CoreError, DispatchPlan, DispatchRequest, Host,
-    HostId, HostKind, JsonValue, KeepAliveController, KeyModifiers, LayoutPreset, McpConfig,
-    McpPolicy, PanelSlot, PersistedSession, RegisteredWasmPanel, RemoteHostConfig, RepoSlug,
-    RightDrawerTab, SessionBackend, SessionId, TerminalBackend, TerminalKeyInput, TerminalScroll,
-    TerminalSize, TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
+    CodeBuddyConfig, ControlCommand, ControlError, CoreError, CycleDirection, DispatchPlan,
+    DispatchRequest, FocusTarget, Host, HostId, HostKind, JsonValue, KeepAliveController,
+    KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot, PersistedSession,
+    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
+    SessionStatus, TerminalBackend, TerminalKeyInput, TerminalScroll, TerminalSize,
+    TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
     TicketsConfig, UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command,
     apply_layout_to_runtime, apply_restored_session_metadata, artifact_kind_wire_name,
     capture_persisted_sessions, decode_working_directory_path, default_sessions_state_path,
-    execute_get_session_status, execute_list_sessions, execute_send_keys, execute_set_theme,
-    group_tickets, load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
-    merge_watched_repos, plan_worktree_dispatch, resolve_active_session_repo,
-    resolve_restored_working_directory, save_sessions_state_atomic, serialize_panels_payload,
-    serialize_tickets_payload, session_id_to_json, take_matching_persisted_remote,
+    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
+    execute_set_theme, group_tickets, load_sessions_state, match_configured_repo_for_dir,
+    merge_repo_ticket_records, merge_watched_repos, plan_worktree_dispatch,
+    resolve_active_session_repo, resolve_restored_working_directory, resolve_target_session_id,
+    save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
+    serialize_cycle_result, serialize_panels_payload, serialize_tickets_payload,
+    session_id_to_json, take_matching_persisted_remote,
 };
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton,
@@ -79,6 +82,8 @@ const ARTIFACT_HOT_RELOAD_INTERVAL: Duration = Duration::from_millis(350);
 const CONTROL_COMMAND_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
 /// Debounce window in milliseconds before flushing working-directory-only changes to `sessions.json`.
 const SESSIONS_CWD_SAVE_DEBOUNCE_MS: u64 = 1_000;
+/// Brief delay after replying to `quit` so the control socket flushes the JSON response before `[NSApp terminate:]` runs (`PROG-051`).
+const CONTROL_QUIT_FLUSH_DELAY: Duration = Duration::from_millis(50);
 
 type LiveRuntime = CockpitRuntime<MultiHostSessionBackend, GhosttyTerminalBackend>;
 
@@ -715,6 +720,9 @@ impl CockpitShell {
         }
         let mut ui_changed = false;
         for request in pending {
+            if self.control_rx.is_none() {
+                break;
+            }
             if request.timed_out.load(Ordering::SeqCst) {
                 continue;
             }
@@ -724,7 +732,7 @@ impl CockpitShell {
         ui_changed
     }
 
-    /// Routes one validated `ControlCommand` to either async `dispatch_ticket` execution or synchronous handling.
+    /// Routes one validated `ControlCommand` to either async `dispatch_ticket`/`quit` execution or synchronous handling.
     fn execute_control_command(
         &mut self,
         command: ControlCommand,
@@ -741,6 +749,28 @@ impl CockpitShell {
                 self.execute_control_dispatch_ticket(
                     ticket_id, host_id, agent, reply, timed_out, cx,
                 );
+                false
+            }
+            ControlCommand::Quit => {
+                self.control_rx = None;
+                self.persist_sessions_on_quit();
+                let mut out = BTreeMap::new();
+                out.insert("quitting".into(), JsonValue::Bool(true));
+                let _ = reply.send(Ok(JsonValue::Object(out)));
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(CONTROL_QUIT_FLUSH_DELAY)
+                        .await;
+                    if let Err(err) = this.update(cx, |shell, _cx| {
+                        shell.shutdown_control_socket();
+                    }) {
+                        eprintln!("code-buddy control quit socket cleanup skipped: {err}");
+                    }
+                    if let Err(err) = cx.update(|cx| cx.quit()) {
+                        eprintln!("code-buddy control quit dispatch failed: {err}");
+                    }
+                })
+                .detach();
                 false
             }
             other => {
@@ -992,13 +1022,64 @@ impl CockpitShell {
                 ),
                 false,
             ),
-            ControlCommand::FocusSession {
-                session_id,
+            ControlCommand::FocusSession { target, activate } => {
+                let resolved_id = match target {
+                    FocusTarget::SessionId(session_id) => {
+                        if self.runtime.controller().session(session_id).is_none() {
+                            return (
+                                Err(ControlError::Core(CoreError::UnknownSession(session_id))),
+                                false,
+                            );
+                        }
+                        session_id
+                    }
+                    FocusTarget::Index(one_based_index) => {
+                        let sessions = self.runtime.controller().sessions();
+                        let Some(session) = one_based_index
+                            .checked_sub(1)
+                            .and_then(|idx| sessions.get(idx))
+                        else {
+                            return (
+                                Err(ControlError::Core(CoreError::SessionIndexOutOfRange {
+                                    index: one_based_index,
+                                    count: sessions.len(),
+                                })),
+                                false,
+                            );
+                        };
+                        session.id
+                    }
+                };
+                if activate && let Err(err) = self.ensure_window_activatable(cx) {
+                    return (Err(err), false);
+                }
+                let previous_active = self.runtime.controller().active_session_id();
+                if let Err(err) = self.runtime.focus_session(resolved_id) {
+                    return (Err(ControlError::Core(err)), false);
+                }
+                self.finish_control_focus_transition(
+                    previous_active != Some(resolved_id),
+                    activate,
+                    cx,
+                )
+                .map(|()| {
+                    let mut out = BTreeMap::new();
+                    out.insert("focused".into(), JsonValue::Bool(true));
+                    out.insert("active_session_id".into(), session_id_to_json(resolved_id));
+                    out.insert("activated".into(), JsonValue::Bool(activate));
+                    JsonValue::Object(out)
+                })
+                .map_or_else(|err| (Err(err), true), |payload| (Ok(payload), true))
+            }
+            ControlCommand::CycleSession {
+                direction,
                 activate,
             } => {
-                if self.runtime.controller().session(session_id).is_none() {
+                if self.runtime.controller().sessions().is_empty() {
                     return (
-                        Err(ControlError::Core(CoreError::UnknownSession(session_id))),
+                        Err(ControlError::ExecutionFailed(
+                            "no sessions open to cycle".into(),
+                        )),
                         false,
                     );
                 }
@@ -1006,19 +1087,76 @@ impl CockpitShell {
                     return (Err(err), false);
                 }
                 let previous_active = self.runtime.controller().active_session_id();
-                if let Err(err) = self.runtime.focus_session(session_id) {
-                    return (Err(ControlError::Core(err)), false);
-                }
-                self.pending_terminal_focus = true;
-                self.finish_session_focus_change(previous_active != Some(session_id), None, cx);
-                if activate && let Err(err) = self.activate_foreground_window(cx) {
+                let focused_id = match direction {
+                    CycleDirection::Next => self.runtime.focus_next_session(),
+                    CycleDirection::Prev => self.runtime.focus_previous_session(),
+                };
+                let Some(focused_id) = focused_id else {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "no sessions open to cycle".into(),
+                        )),
+                        false,
+                    );
+                };
+                if let Err(err) = self.finish_control_focus_transition(
+                    previous_active != Some(focused_id),
+                    activate,
+                    cx,
+                ) {
                     return (Err(err), true);
                 }
-                let mut out = BTreeMap::new();
-                out.insert("focused".into(), JsonValue::Bool(true));
-                out.insert("active_session_id".into(), session_id_to_json(session_id));
-                out.insert("activated".into(), JsonValue::Bool(activate));
-                (Ok(JsonValue::Object(out)), true)
+                let payload = serialize_cycle_result(
+                    self.runtime.controller(),
+                    &self.buddies.controller,
+                    self.elapsed_ms(),
+                    direction,
+                    focused_id,
+                    activate,
+                );
+                (Ok(payload), true)
+            }
+            ControlCommand::FocusNextAttention { activate } => {
+                let has_attention = self
+                    .runtime
+                    .controller()
+                    .sessions()
+                    .iter()
+                    .any(|session| session.status == SessionStatus::NeedsAttention);
+                if !has_attention {
+                    return (
+                        Ok(serialize_attention_result(
+                            self.runtime.controller(),
+                            &self.buddies.controller,
+                            self.elapsed_ms(),
+                            None,
+                            false,
+                        )),
+                        false,
+                    );
+                }
+                if activate && let Err(err) = self.ensure_window_activatable(cx) {
+                    return (Err(err), false);
+                }
+                let previous_active = self.runtime.controller().active_session_id();
+                let focused_id = self.runtime.focus_next_attention_session();
+                if let Some(id) = focused_id
+                    && let Err(err) = self.finish_control_focus_transition(
+                        previous_active != Some(id),
+                        activate,
+                        cx,
+                    )
+                {
+                    return (Err(err), true);
+                }
+                let payload = serialize_attention_result(
+                    self.runtime.controller(),
+                    &self.buddies.controller,
+                    self.elapsed_ms(),
+                    focused_id,
+                    activate,
+                );
+                (Ok(payload), focused_id.is_some())
             }
             ControlCommand::Activate => {
                 if let Err(err) = self.activate_foreground_window(cx) {
@@ -1070,14 +1208,7 @@ impl CockpitShell {
                         if let Some(next_number) = self.next_session_label_number.checked_add(1) {
                             self.next_session_label_number = next_number;
                         }
-                        self.last_error = None;
-                        self.snapshot_dirty = true;
-                        self.scroll_pixel_remainder = 0.0;
-                        self.pending_terminal_focus = true;
-                        self.user_switched_session = true;
-                        self.persist_sessions_now();
-                        self.sync_active_session_repo(cx);
-                        if activate && let Err(err) = self.activate_foreground_window(cx) {
+                        if let Err(err) = self.finish_control_focus_transition(true, activate, cx) {
                             return (Err(err), true);
                         }
                         let mut out = BTreeMap::new();
@@ -1097,18 +1228,44 @@ impl CockpitShell {
                     Err(err) => (Err(ControlError::Core(err)), false),
                 }
             }
+            ControlCommand::CloseSession { session_id } => {
+                let target_id = match resolve_target_session_id(
+                    self.runtime.controller(),
+                    session_id,
+                    "no active session to close",
+                ) {
+                    Ok(id) => id,
+                    Err(err) => return (Err(err), false),
+                };
+                match self.close_session_inner(target_id, cx) {
+                    Ok(()) => (
+                        Ok(serialize_close_result(self.runtime.controller(), target_id)),
+                        true,
+                    ),
+                    Err(err) => (Err(ControlError::Core(err)), true),
+                }
+            }
             ControlCommand::SendKeys {
                 session_id,
                 text,
+                keys,
                 enter,
                 bracketed_paste,
             } => {
-                match execute_send_keys(&mut self.runtime, session_id, text, enter, bracketed_paste)
-                {
+                let target_was_active = session_id.is_none()
+                    || self.runtime.controller().active_session_id() == session_id;
+                match execute_send_keys(
+                    &mut self.runtime,
+                    session_id,
+                    text,
+                    &keys,
+                    enter,
+                    bracketed_paste,
+                ) {
                     Ok(payload) => {
                         self.last_error = None;
                         self.snapshot_dirty = true;
-                        if self.runtime.controller().active_session_id() == Some(session_id) {
+                        if target_was_active {
                             self.terminal_selection.clear();
                         }
                         (Ok(payload), true)
@@ -1116,9 +1273,12 @@ impl CockpitShell {
                     Err(err) => (Err(err), false),
                 }
             }
-            ControlCommand::DispatchTicket { .. } => (
+            ControlCommand::ReadTerminal { session_id } => {
+                (execute_read_terminal(&mut self.runtime, session_id), false)
+            }
+            ControlCommand::DispatchTicket { .. } | ControlCommand::Quit => (
                 Err(ControlError::ExecutionFailed(
-                    "dispatch_ticket must run on the async dispatcher".into(),
+                    "async control command must run on the async dispatcher".into(),
                 )),
                 false,
             ),
@@ -1413,26 +1573,63 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Closes `session_id`, prunes orphaned Buddy overrides, and refreshes Tickets Panel links and active repo state.
-    pub(crate) fn close_session_by_id(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+    /// Resets transient view state via `finish_session_focus_change`, clears terminal selection, and activates the window if requested (`RULE-027`).
+    fn finish_control_focus_transition(
+        &mut self,
+        active_changed: bool,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ControlError> {
+        self.pending_terminal_focus = true;
+        self.terminal_selection.clear();
+        self.finish_session_focus_change(active_changed, None, cx);
+        if activate {
+            self.activate_foreground_window(cx)?;
+        }
+        Ok(())
+    }
+
+    /// Closes `session_id`, prunes orphaned Buddy overrides, persists sessions, and refreshes Tickets Panel links and active repo state (`RULE-027`).
+    fn close_session_inner(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CoreError> {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
+        let was_active = self.runtime.controller().active_session_id() == Some(session_id);
         let close_result = self.runtime.close_session(session_id);
+        let removed_from_controller = self.runtime.controller().session(session_id).is_none();
         self.buddies
             .controller
             .prune_closed_sessions(self.runtime.controller().sessions());
-        if let Err(err) = close_result {
-            self.last_error = Some(err.to_string());
-        } else {
-            self.last_error = None;
+        if removed_from_controller {
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
+            if was_active {
+                self.terminal_selection.clear();
+            }
             self.artifact_input.blur();
             self.user_switched_session = true;
             self.persist_sessions_now();
             self.sync_active_session_repo(cx);
             self.sync_tickets_to_controller();
         }
+        match close_result {
+            Ok(()) => {
+                self.last_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Closes `session_id`, prunes orphaned Buddy overrides, and refreshes Tickets Panel links and active repo state.
+    pub(crate) fn close_session_by_id(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        let _ = self.close_session_inner(session_id, cx);
         cx.notify();
     }
 

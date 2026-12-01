@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
@@ -10,11 +11,13 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use code_buddy_core::{
-    ControlCommand, ControlError, ControlServer, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH,
-    HealthReport, HealthStatus, JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR, JsonValue,
-    MAX_CONTROL_MESSAGE_BYTES, McpConfig, McpPolicy, McpServer, UiHeartbeat,
-    decode_control_health_response, decode_control_socket_response, encode_control_health_request,
-    encode_control_socket_request, handle_control_socket_line_with_health, jsonrpc_error_line,
+    ControlCommand, ControlError, ControlServer, CycleDirection,
+    DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, FocusTarget, HealthReport, HealthStatus, HostId,
+    JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR, JsonValue, MAX_CONTROL_MESSAGE_BYTES,
+    MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES, McpConfig, McpPolicy, McpServer, SessionId,
+    SessionStatus, UiHeartbeat, decode_control_health_response, decode_control_socket_response,
+    encode_control_ctl_request, encode_control_health_request, encode_control_socket_request,
+    handle_control_socket_line_with_health, jsonrpc_error_line, parse_terminal_key_name,
     validate_unix_socket_path,
 };
 
@@ -43,9 +46,13 @@ const MAX_EOL_BYTES: usize = 2;
 /// Typed CLI parsing errors (`PROG-069`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliError {
-    /// A flag requiring a path value was missing its argument or followed by another flag.
+    /// A flag requiring a value was missing its argument or followed by another flag where disallowed.
     MissingValue(&'static str),
-    /// An unrecognized argument was passed to `code-buddy`, `code-buddy mcp`, or `code-buddy health`.
+    /// A flag or positional argument failed validation.
+    InvalidValue { flag: &'static str, message: String },
+    /// A subcommand group (`code-buddy ctl`, `code-buddy ctl sessions`) was invoked without a leaf action.
+    MissingSubcommand(&'static str),
+    /// An unrecognized argument was passed to `code-buddy`, `code-buddy mcp`, `code-buddy health`, or `code-buddy ctl`.
     UnknownArgument {
         command: &'static str,
         argument: String,
@@ -55,7 +62,13 @@ pub enum CliError {
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingValue(flag) => write!(f, "missing path value after `{flag}`"),
+            Self::MissingValue(flag) => write!(f, "missing value after `{flag}`"),
+            Self::InvalidValue { flag, message } => {
+                write!(f, "invalid value for `{flag}`: {message}")
+            }
+            Self::MissingSubcommand(command) => {
+                write!(f, "missing subcommand for `{command}`")
+            }
             Self::UnknownArgument { command, argument } => {
                 write!(f, "unknown argument for `{command}`: `{argument}`")
             }
@@ -81,20 +94,43 @@ pub enum CliCommand {
     },
     /// Probe the running Code Buddy desktop app's non-blocking health endpoint and print JSON (`PROG-012`, `PROG-013`).
     Health { socket_path: Option<PathBuf> },
+    /// Execute a native local CLI control command against the running desktop app over `control.sock` (`PROG-010`, `PROG-012`).
+    Ctl {
+        command: ControlCommand,
+        socket_path: Option<PathBuf>,
+    },
     /// Print CLI usage and exit cleanly.
     Help,
 }
 
-/// Returns concise one-screen CLI usage text for `code-buddy --help`.
+/// Returns concise CLI usage text covering desktop launch, `mcp`, `health`, and every `ctl` subcommand.
 pub fn cli_usage_text() -> &'static str {
     "Usage:
   code-buddy [--allow-orchestrate] [--socket <path>]
   code-buddy mcp [--allow-orchestrate] [--socket <path>] [--config <path>]
   code-buddy health [--socket <path>]
+  code-buddy ctl [--socket <path>] <subcommand> [options]
+
+Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure):
+  code-buddy ctl activate
+  code-buddy ctl quit
+  code-buddy ctl sessions list [--host <id>] [--status <running|needs_attention|stopped|error>]
+  code-buddy ctl sessions focus (<id> | --index <1..N>) [--no-activate]
+  code-buddy ctl sessions cycle (next | prev) [--no-activate]
+  code-buddy ctl sessions next-attention [--no-activate]
+  code-buddy ctl sessions create [--host <id>] [--title <t>] [--cwd <dir>] [--program <p>] [--arg <a>]... [--no-activate]
+  code-buddy ctl sessions close [<id>]
+  code-buddy ctl send [--session <id>] [--text <str>] [--paste] [--enter] [--key <name>]...
+  code-buddy ctl read [--session <id>]
+
+Send Keys:
+  Supported --key names: ctrl-<key> (e.g. ctrl-c, ctrl-d, ctrl-z), escape, tab, shift-tab,
+  enter, backspace, space, up, down, left, right, home, end, page-up, page-down, insert,
+  delete, f1..f12. Payload order: --text, then each --key in order, then --enter.
 
 Options:
-  --allow-orchestrate   Opt into cross-session orchestrate tools (create_session, dispatch_ticket, send_keys).
-  --socket <path>       Override the 0o600 Unix control socket path.
+  --allow-orchestrate   Opt into cross-session orchestrate MCP tools (code-buddy / code-buddy mcp).
+  --socket <path>       Override the 0o600 Unix control socket path (accepted anywhere after ctl).
   --config <path>       Override ~/.config/code-buddy/config.toml (mcp subcommand).
   -h, --help            Print this help message."
 }
@@ -117,6 +153,11 @@ where
     }
 
     let first_arg = remaining.first().map(String::as_str);
+    if first_arg == Some("ctl") {
+        remaining.remove(0);
+        return parse_ctl_args(remaining);
+    }
+
     let is_mcp = first_arg == Some("mcp");
     let is_health = first_arg == Some("health");
     if is_mcp || is_health {
@@ -186,6 +227,623 @@ where
             allow_orchestrate,
             socket_path,
         })
+    }
+}
+
+/// Parses `code-buddy ctl ...` arguments into a validated `CliCommand::Ctl` or `CliCommand::Help`.
+fn parse_ctl_args(args: Vec<String>) -> Result<CliCommand, CliError> {
+    let mut socket_path: Option<PathBuf> = None;
+    let mut cursor = args.into_iter();
+    let mut subcommand: Option<String> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(CliError::UnknownArgument {
+                command: "code-buddy ctl",
+                argument: arg,
+            });
+        }
+        subcommand = Some(arg);
+        break;
+    }
+
+    let Some(subcommand) = subcommand else {
+        return Err(CliError::MissingSubcommand("code-buddy ctl"));
+    };
+
+    match subcommand.as_str() {
+        "activate" => parse_ctl_no_arg_command(
+            "code-buddy ctl activate",
+            ControlCommand::Activate,
+            cursor,
+            socket_path,
+        ),
+        "quit" => parse_ctl_no_arg_command(
+            "code-buddy ctl quit",
+            ControlCommand::Quit,
+            cursor,
+            socket_path,
+        ),
+        "sessions" => parse_ctl_sessions_args(cursor, socket_path),
+        "send" => parse_ctl_send_args(cursor, socket_path),
+        "read" => parse_ctl_read_args(cursor, socket_path),
+        _ => Err(CliError::UnknownArgument {
+            command: "code-buddy ctl",
+            argument: subcommand,
+        }),
+    }
+}
+
+/// Parses zero-argument `code-buddy ctl` subcommands (`activate`, `quit`), accepting only `--socket` and `--help`.
+fn parse_ctl_no_arg_command(
+    command_name: &'static str,
+    command: ControlCommand,
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: command_name,
+            argument: arg,
+        });
+    }
+    Ok(CliCommand::Ctl {
+        command,
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl sessions <list|focus|cycle|next-attention|create|close> ...`.
+fn parse_ctl_sessions_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut action: Option<String> = None;
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(CliError::UnknownArgument {
+                command: "code-buddy ctl sessions",
+                argument: arg,
+            });
+        }
+        action = Some(arg);
+        break;
+    }
+
+    let Some(action) = action else {
+        return Err(CliError::MissingSubcommand("code-buddy ctl sessions"));
+    };
+
+    match action.as_str() {
+        "list" => parse_ctl_sessions_list(cursor, socket_path),
+        "focus" => parse_ctl_sessions_focus(cursor, socket_path),
+        "cycle" => parse_ctl_sessions_cycle(cursor, socket_path),
+        "next-attention" => parse_ctl_sessions_next_attention(cursor, socket_path),
+        "create" => parse_ctl_sessions_create(cursor, socket_path),
+        "close" => parse_ctl_sessions_close(cursor, socket_path),
+        _ => Err(CliError::UnknownArgument {
+            command: "code-buddy ctl sessions",
+            argument: action,
+        }),
+    }
+}
+
+/// Parses `code-buddy ctl sessions list [--host <id>] [--status <status>]`.
+fn parse_ctl_sessions_list(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut host_id: Option<HostId> = None;
+    let mut status: Option<SessionStatus> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--host", &mut cursor)? {
+            host_id = Some(HostId::new(value));
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--status", &mut cursor)? {
+            status = Some(parse_cli_session_status(&value)?);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl sessions list",
+            argument: arg,
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::ListSessions { host_id, status },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl sessions focus (<id> | --index <1..N>) [--no-activate]`.
+fn parse_ctl_sessions_focus(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut session_id: Option<SessionId> = None;
+    let mut index: Option<usize> = None;
+    let mut activate = true;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+            continue;
+        }
+        if arg == "--no-activate" {
+            activate = false;
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--index", &mut cursor)? {
+            if index.is_some() {
+                return Err(CliError::InvalidValue {
+                    flag: "--index",
+                    message: "`--index` may only be specified once".into(),
+                });
+            }
+            index = Some(parse_cli_one_based_index(&value)?);
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(CliError::UnknownArgument {
+                command: "code-buddy ctl sessions focus",
+                argument: arg,
+            });
+        }
+        if session_id.is_some() {
+            return Err(CliError::UnknownArgument {
+                command: "code-buddy ctl sessions focus",
+                argument: arg,
+            });
+        }
+        session_id = Some(parse_cli_session_id("<id>", &arg)?);
+    }
+
+    let target = match (session_id, index) {
+        (Some(id), None) => FocusTarget::SessionId(id),
+        (None, Some(idx)) => FocusTarget::Index(idx),
+        (Some(_), Some(_)) => {
+            return Err(CliError::InvalidValue {
+                flag: "sessions focus",
+                message: "specify either `<id>` or `--index <1..N>`, not both".into(),
+            });
+        }
+        (None, None) => {
+            return Err(CliError::InvalidValue {
+                flag: "sessions focus",
+                message: "specify either `<id>` or `--index <1..N>`".into(),
+            });
+        }
+    };
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::FocusSession { target, activate },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl sessions cycle (next | prev) [--no-activate]`.
+fn parse_ctl_sessions_cycle(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut direction: Option<CycleDirection> = None;
+    let mut activate = true;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+            continue;
+        }
+        if arg == "--no-activate" {
+            activate = false;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(CliError::UnknownArgument {
+                command: "code-buddy ctl sessions cycle",
+                argument: arg,
+            });
+        }
+        if direction.is_some() {
+            return Err(CliError::UnknownArgument {
+                command: "code-buddy ctl sessions cycle",
+                argument: arg,
+            });
+        }
+        direction = Some(
+            CycleDirection::parse(&arg).map_err(|err| CliError::InvalidValue {
+                flag: "direction",
+                message: err.to_string(),
+            })?,
+        );
+    }
+
+    let Some(direction) = direction else {
+        return Err(CliError::InvalidValue {
+            flag: "direction",
+            message: "expected `next` or `prev`".into(),
+        });
+    };
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::CycleSession {
+            direction,
+            activate,
+        },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl sessions next-attention [--no-activate]`.
+fn parse_ctl_sessions_next_attention(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut activate = true;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+            continue;
+        }
+        if arg == "--no-activate" {
+            activate = false;
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl sessions next-attention",
+            argument: arg,
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::FocusNextAttention { activate },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl sessions create [--host <id>] [--title <t>] [--cwd <dir>] [--program <p>] [--arg <a>]... [--no-activate]`.
+fn parse_ctl_sessions_create(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut host_id: Option<HostId> = None;
+    let mut title: Option<String> = None;
+    let mut working_directory: Option<String> = None;
+    let mut program: Option<String> = None;
+    let mut args: Vec<String> = Vec::new();
+    let mut activate = true;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+            continue;
+        }
+        if arg == "--no-activate" {
+            activate = false;
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--host", &mut cursor)? {
+            host_id = Some(HostId::new(value));
+            continue;
+        }
+        if let Some(value) = take_raw_option(&arg, "--title", &mut cursor)? {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::InvalidValue {
+                    flag: "--title",
+                    message: "title cannot be empty".into(),
+                });
+            }
+            title = Some(trimmed.to_string());
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--cwd", &mut cursor)? {
+            working_directory = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--program", &mut cursor)? {
+            program = Some(value);
+            continue;
+        }
+        if let Some(value) = take_raw_option(&arg, "--arg", &mut cursor)? {
+            args.push(value);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl sessions create",
+            argument: arg,
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::CreateSession {
+            host_id,
+            title,
+            working_directory,
+            program,
+            args,
+            activate,
+        },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl sessions close [<id>]`.
+fn parse_ctl_sessions_close(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut session_id: Option<SessionId> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(CliError::UnknownArgument {
+                command: "code-buddy ctl sessions close",
+                argument: arg,
+            });
+        }
+        if session_id.is_some() {
+            return Err(CliError::UnknownArgument {
+                command: "code-buddy ctl sessions close",
+                argument: arg,
+            });
+        }
+        session_id = Some(parse_cli_session_id("<id>", &arg)?);
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::CloseSession { session_id },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl send [--session <id>] [--text <str>] [--paste] [--enter] [--key <name>]...`.
+fn parse_ctl_send_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut session_id: Option<SessionId> = None;
+    let mut text = String::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut enter = false;
+    let mut bracketed_paste = false;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+            continue;
+        }
+        if arg == "--paste" {
+            bracketed_paste = true;
+            continue;
+        }
+        if arg == "--enter" {
+            enter = true;
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--session", &mut cursor)? {
+            session_id = Some(parse_cli_session_id("--session", &value)?);
+            continue;
+        }
+        if let Some(value) = take_raw_option(&arg, "--text", &mut cursor)? {
+            if value.len() > MAX_SEND_KEYS_BYTES {
+                return Err(CliError::InvalidValue {
+                    flag: "--text",
+                    message: format!(
+                        "`--text` exceeds maximum {MAX_SEND_KEYS_BYTES} bytes ({})",
+                        value.len()
+                    ),
+                });
+            }
+            text = value;
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--key", &mut cursor)? {
+            parse_terminal_key_name(&value).map_err(|err| CliError::InvalidValue {
+                flag: "--key",
+                message: err.to_string(),
+            })?;
+            keys.push(value.trim().to_ascii_lowercase());
+            if keys.len() > MAX_SEND_KEY_EVENTS {
+                return Err(CliError::InvalidValue {
+                    flag: "--key",
+                    message: format!("`--key` exceeds maximum {MAX_SEND_KEY_EVENTS} events"),
+                });
+            }
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl send",
+            argument: arg,
+        });
+    }
+
+    if text.is_empty() && keys.is_empty() && !enter {
+        return Err(CliError::InvalidValue {
+            flag: "send",
+            message: "specify at least one of `--text`, `--key`, or `--enter`".into(),
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::SendKeys {
+            session_id,
+            text,
+            keys,
+            enter,
+            bracketed_paste,
+        },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl read [--session <id>]`.
+fn parse_ctl_read_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut session_id: Option<SessionId> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--session", &mut cursor)? {
+            session_id = Some(parse_cli_session_id("--session", &value)?);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl read",
+            argument: arg,
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::ReadTerminal { session_id },
+        socket_path,
+    })
+}
+
+/// Consumes `--socket <path>` or `--socket=<path>` if `arg` matches, updating `socket_path`.
+fn try_consume_socket_flag(
+    arg: &str,
+    cursor: &mut std::vec::IntoIter<String>,
+    socket_path: &mut Option<PathBuf>,
+) -> Result<bool, CliError> {
+    if let Some(value) = arg.strip_prefix("--socket=") {
+        *socket_path = Some(validate_flag_value("--socket", value)?);
+        return Ok(true);
+    }
+    if arg == "--socket" {
+        let value = cursor.next().ok_or(CliError::MissingValue("--socket"))?;
+        *socket_path = Some(validate_flag_value("--socket", &value)?);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Parses `--flag <val>` or `--flag=<val>`, preserving arbitrary raw strings including `-`-prefixed values (such as `--arg -lic` or `--text -v`).
+fn take_raw_option(
+    arg: &str,
+    flag: &'static str,
+    cursor: &mut std::vec::IntoIter<String>,
+) -> Result<Option<String>, CliError> {
+    if let Some(rest) = arg.strip_prefix(flag)
+        && let Some(value) = rest.strip_prefix('=')
+    {
+        return Ok(Some(value.to_string()));
+    }
+    if arg == flag {
+        let value = cursor.next().ok_or(CliError::MissingValue(flag))?;
+        return Ok(Some(value));
+    }
+    Ok(None)
+}
+
+/// Parses `--flag <val>` or `--flag=<val>`, trimming and rejecting empty or flag-like values.
+fn take_non_empty_option(
+    arg: &str,
+    flag: &'static str,
+    cursor: &mut std::vec::IntoIter<String>,
+) -> Result<Option<String>, CliError> {
+    let Some(raw) = take_raw_option(arg, flag, cursor)? else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(CliError::MissingValue(flag));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Parses a CLI session identifier (`<n>` or `session-<n>`) into a `SessionId`.
+fn parse_cli_session_id(flag: &'static str, raw: &str) -> Result<SessionId, CliError> {
+    let trimmed = raw.trim();
+    let numeric = trimmed.strip_prefix("session-").unwrap_or(trimmed);
+    let parsed = numeric
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| CliError::InvalidValue {
+            flag,
+            message: format!("expected positive integer or `session-<n>`, got `{raw}`"),
+        })?;
+    Ok(SessionId::new(parsed))
+}
+
+/// Parses a 1-based CLI `--index` argument (`>= 1`).
+fn parse_cli_one_based_index(raw: &str) -> Result<usize, CliError> {
+    let parsed = raw
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|index| *index >= 1)
+        .ok_or_else(|| CliError::InvalidValue {
+            flag: "--index",
+            message: format!("expected 1-based positive integer, got `{raw}`"),
+        })?;
+    Ok(parsed)
+}
+
+/// Parses a CLI `--status` filter for `code-buddy ctl sessions list`.
+fn parse_cli_session_status(raw: &str) -> Result<SessionStatus, CliError> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "running" => Ok(SessionStatus::Running),
+        "needs_attention" => Ok(SessionStatus::NeedsAttention),
+        "stopped" => Ok(SessionStatus::Stopped),
+        "error" => Ok(SessionStatus::Error),
+        _ => Err(CliError::InvalidValue {
+            flag: "--status",
+            message: format!(
+                "unknown status `{raw}` (expected running, needs_attention, stopped, or error)"
+            ),
+        }),
     }
 }
 
@@ -705,6 +1363,61 @@ impl UnixControlClient {
     pub fn new(socket_path: PathBuf) -> Self {
         Self { socket_path }
     }
+
+    /// Executes a validated `ControlCommand` over the native `ctl/call` CLI channel on `control.sock`.
+    pub fn execute_ctl(&mut self, command: ControlCommand) -> Result<JsonValue, ControlError> {
+        self.send_command_with(command, encode_control_ctl_request)
+    }
+
+    /// Sends one encoded JSON-RPC 2.0 request over `control.sock` and decodes its typed result (`RULE-027`).
+    fn send_command_with(
+        &mut self,
+        command: ControlCommand,
+        encode: fn(i64, &ControlCommand) -> String,
+    ) -> Result<JsonValue, ControlError> {
+        verify_client_socket_safety(&self.socket_path)?;
+        let tool_name = command.tool_name();
+        let tier = command.tier();
+        let request_line = encode(SOCKET_CLIENT_REQUEST_ID, &command);
+
+        let mut stream = UnixStream::connect(&self.socket_path).map_err(|err| {
+            ControlError::ServerUnavailable {
+                path: self.socket_path.clone(),
+                message: err.to_string(),
+            }
+        })?;
+        stream
+            .set_read_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT))
+            .map_err(|err| ControlError::Io {
+                context: "set control client read timeout".into(),
+                message: err.to_string(),
+            })?;
+        stream
+            .set_write_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT))
+            .map_err(|err| ControlError::Io {
+                context: "set control client write timeout".into(),
+                message: err.to_string(),
+            })?;
+
+        writeln!(stream, "{request_line}").map_err(|err| ControlError::Io {
+            context: "write control socket request".into(),
+            message: err.to_string(),
+        })?;
+        stream.flush().map_err(|err| ControlError::Io {
+            context: "flush control socket request".into(),
+            message: err.to_string(),
+        })?;
+
+        let mut reader = BufReader::new(stream);
+        let Some(response_line) = read_bounded_line(&mut reader, MAX_CONTROL_MESSAGE_BYTES)? else {
+            return Err(ControlError::ServerUnavailable {
+                path: self.socket_path.clone(),
+                message: "control socket closed before replying".into(),
+            });
+        };
+
+        decode_control_socket_response(SOCKET_CLIENT_REQUEST_ID, tool_name, tier, &response_line)
+    }
 }
 
 /// Validates that `meta` describes a direct, non-symlink Unix socket with no group/other permission bits set.
@@ -937,49 +1650,59 @@ pub fn run_health_cli(socket_path_override: Option<PathBuf>) -> HealthReport {
 
 impl ControlServer for UnixControlClient {
     fn execute(&mut self, command: ControlCommand) -> Result<JsonValue, ControlError> {
-        verify_client_socket_safety(&self.socket_path)?;
-        let tool_name = command.tool_name();
-        let tier = command.tier();
-        let request_line = encode_control_socket_request(SOCKET_CLIENT_REQUEST_ID, &command);
-
-        let mut stream = UnixStream::connect(&self.socket_path).map_err(|err| {
-            ControlError::ServerUnavailable {
-                path: self.socket_path.clone(),
-                message: err.to_string(),
-            }
-        })?;
-        stream
-            .set_read_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT))
-            .map_err(|err| ControlError::Io {
-                context: "set control client read timeout".into(),
-                message: err.to_string(),
-            })?;
-        stream
-            .set_write_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT))
-            .map_err(|err| ControlError::Io {
-                context: "set control client write timeout".into(),
-                message: err.to_string(),
-            })?;
-
-        writeln!(stream, "{request_line}").map_err(|err| ControlError::Io {
-            context: "write control socket request".into(),
-            message: err.to_string(),
-        })?;
-        stream.flush().map_err(|err| ControlError::Io {
-            context: "flush control socket request".into(),
-            message: err.to_string(),
-        })?;
-
-        let mut reader = BufReader::new(stream);
-        let Some(response_line) = read_bounded_line(&mut reader, MAX_CONTROL_MESSAGE_BYTES)? else {
-            return Err(ControlError::ServerUnavailable {
-                path: self.socket_path.clone(),
-                message: "control socket closed before replying".into(),
-            });
-        };
-
-        decode_control_socket_response(SOCKET_CLIENT_REQUEST_ID, tool_name, tier, &response_line)
+        self.send_command_with(command, encode_control_socket_request)
     }
+}
+
+/// Resolves the target `control.sock` path and executes a validated `code-buddy ctl` command (`PROG-010`, `PROG-012`).
+pub fn run_ctl_cli(
+    command: ControlCommand,
+    socket_path_override: Option<PathBuf>,
+) -> Result<JsonValue, ControlError> {
+    let socket_path = match socket_path_override {
+        Some(override_path) => McpConfig::default().resolve_socket_path(Some(&override_path))?,
+        None => {
+            let config = McpConfig::load_default()?;
+            config.resolve_socket_path(None)?
+        }
+    };
+    UnixControlClient::new(socket_path).execute_ctl(command)
+}
+
+/// Formats a `ControlError` as a typed, machine-readable JSON error object for `code-buddy ctl` stdout (`PROG-012`, `PROG-069`).
+pub fn format_ctl_error_json(err: &ControlError) -> JsonValue {
+    let code = match err {
+        ControlError::InvalidParams { .. } | ControlError::UnknownTool(_) => "invalid_params",
+        ControlError::CapabilityDenied { .. } => "capability_denied",
+        ControlError::ServerUnavailable { .. } => "server_unavailable",
+        ControlError::UnsafeSocketPath { .. }
+        | ControlError::SocketPathTooLong { .. }
+        | ControlError::AlreadyListening { .. } => "unsafe_socket",
+        ControlError::ParseError(_)
+        | ControlError::InvalidRequest(_)
+        | ControlError::MethodNotFound(_) => "parse_error",
+        ControlError::Io { .. } => "io_error",
+        ControlError::ExecutionFailed(_)
+        | ControlError::Core(_)
+        | ControlError::Artifact(_)
+        | ControlError::Buddy(_) => "execution_failed",
+    };
+    build_cli_error_json(code, &err.to_string())
+}
+
+/// Formats a `CliError` as a typed, machine-readable JSON error object for `code-buddy ctl` stdout (`PROG-012`, `PROG-069`).
+pub fn format_cli_error_json(err: &CliError) -> JsonValue {
+    build_cli_error_json("invalid_arguments", &err.to_string())
+}
+
+/// Constructs `{"error":{"code":<code>,"message":<message>}}` (`RULE-027`).
+fn build_cli_error_json(code: &str, message: &str) -> JsonValue {
+    let mut inner = BTreeMap::new();
+    inner.insert("code".into(), JsonValue::String(code.into()));
+    inner.insert("message".into(), JsonValue::String(message.into()));
+    let mut outer = BTreeMap::new();
+    outer.insert("error".into(), JsonValue::Object(inner));
+    JsonValue::Object(outer)
 }
 
 /// Runs the strictly opt-in `code-buddy mcp` stdio server against `control.sock`.

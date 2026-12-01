@@ -82,8 +82,8 @@ pub trait SessionBackend {
 #[cfg(any(test, feature = "sim"))]
 #[derive(Debug, Clone)]
 struct SimSessionRecord {
-    /// Optional Session title passed at spawn time.
-    title: Option<String>,
+    /// Original spawn configuration recorded for test assertions.
+    spawn_config: SessionSpawnConfig,
     /// Concatenated raw bytes written via `write_input` for test assertions.
     written_input: Vec<u8>,
     /// Latest `TerminalSize` applied via spawn or `resize_session`.
@@ -143,7 +143,14 @@ impl SimSessionBackend {
     pub fn recorded_title(&self, session_id: SessionId) -> Option<&str> {
         self.sessions
             .get(&session_id)
-            .and_then(|record| record.title.as_deref())
+            .and_then(|record| record.spawn_config.title.as_deref())
+    }
+
+    /// Returns the full `SessionSpawnConfig` recorded when `session_id` was spawned.
+    pub fn spawn_config(&self, session_id: SessionId) -> Option<&SessionSpawnConfig> {
+        self.sessions
+            .get(&session_id)
+            .map(|record| &record.spawn_config)
     }
 
     /// Sets simulated foreground process liveness for a Session so tests can exercise Layer 2.
@@ -228,12 +235,14 @@ impl SessionBackend for SimSessionBackend {
         if self.sessions.contains_key(&config.session_id) {
             return Err(CoreError::DuplicateSession(config.session_id));
         }
+        let session_id = config.session_id;
+        let current_size = config.initial_size;
         self.sessions.insert(
-            config.session_id,
+            session_id,
             SimSessionRecord {
-                title: config.title,
+                spawn_config: config,
                 written_input: Vec::new(),
-                current_size: config.initial_size,
+                current_size,
                 liveness: None,
                 working_directory: None,
             },
