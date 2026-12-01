@@ -306,7 +306,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         );
     }
 
-    // Opted-in server exposes all 15 tools.
+    // Opted-in server exposes all 16 tools.
     let sim_opt_in = SimControlServer::new_with_local_session()?;
     let mut opt_in_server = McpServer::new(McpPolicy::with_orchestrate(true), sim_opt_in);
     let listed_opt_in = call_mcp(
@@ -556,6 +556,65 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         .buddies()
         .project_buddies(server.backend().runtime().controller(), 0);
     assert_eq!(buddies_trophy[0].species, BuddySpecies::Diamond);
+
+    // Failure paths for set_buddy_species must reject invalid input and leave species unchanged (PROG-019).
+    let mut bad_species_args = BTreeMap::new();
+    bad_species_args.insert("session_id".into(), JsonValue::Integer(1));
+    bad_species_args.insert("species".into(), JsonValue::String("dragon".into()));
+    let bad_species_resp = call_tool(
+        &mut server,
+        82,
+        "set_buddy_species",
+        JsonValue::Object(bad_species_args),
+    )?;
+    assert_eq!(
+        bad_species_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let mut extra_key_args = BTreeMap::new();
+    extra_key_args.insert("session_id".into(), JsonValue::Integer(1));
+    extra_key_args.insert("species".into(), JsonValue::String("mumbo".into()));
+    extra_key_args.insert("clear".into(), JsonValue::Bool(true));
+    let extra_key_resp = call_tool(
+        &mut server,
+        83,
+        "set_buddy_species",
+        JsonValue::Object(extra_key_args),
+    )?;
+    assert_eq!(
+        extra_key_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let mut unknown_session_args = BTreeMap::new();
+    unknown_session_args.insert("session_id".into(), JsonValue::Integer(999));
+    unknown_session_args.insert("species".into(), JsonValue::String("mumbo".into()));
+    let unknown_session_resp = call_tool(
+        &mut server,
+        84,
+        "set_buddy_species",
+        JsonValue::Object(unknown_session_args),
+    )?;
+    assert_eq!(
+        unknown_session_resp
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let buddies_unchanged = server
+        .backend()
+        .buddies()
+        .project_buddies(server.backend().runtime().controller(), 0);
+    assert_eq!(buddies_unchanged[0].species, BuddySpecies::Diamond);
 
     // 7b. set_buddy_sprite (legacy alias, custom RGBA base64, and clear)
     let mut sprite_args = BTreeMap::new();

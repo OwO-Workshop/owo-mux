@@ -168,7 +168,7 @@ pub struct Panel {
     pub visible: bool,
 }
 
-/// Unique identifier for an animated pixel-art animal Buddy.
+/// Unique identifier for an animated pixel-art Buddy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BuddyId(u64);
 

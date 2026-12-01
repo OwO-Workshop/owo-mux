@@ -5,7 +5,7 @@ Native macOS Rust desktop cockpit for organizing parallel AI coding agents (`agy
 ## Workspace Layout
 
 - `crates/code-buddy-core` — pure-Rust domain model (`GLOSSARY.md` types), `CockpitController`, `CockpitRuntime`, MCP JSON-RPC 2.0 protocol handler (`ControlServer`), VT key/paste encoders, and port traits (`TerminalBackend`, `SessionBackend`, `TicketSource`, `ControlServer`, `PowerAssertion`) with compile-time gated sim adapters.
-- `crates/code-buddy-app` — native macOS GPUI 4-panel desktop shell (`code-buddy`) backed by `libghostty-vt 1.0` (`ghostty-vt`), native local PTYs (`portable-pty`), remote `tmux -C` over SSH, docked `wry` Artifact & WASM Panels, GPUI Metal Animal Buddies, and the opt-in `code-buddy mcp` stdio server over a user-only `0o600` Unix socket.
+- `crates/code-buddy-app` — native macOS GPUI 4-panel desktop shell (`code-buddy`) backed by `libghostty-vt 1.0` (`ghostty-vt`), native local PTYs (`portable-pty`), remote `tmux -C` over SSH, docked `wry` Artifact & WASM Panels, GPUI Metal Fitness Frenzy Buddies, and the opt-in `code-buddy mcp` stdio server over a user-only `0o600` Unix socket.
 
 ## Development
 
@@ -39,7 +39,7 @@ args = ["mcp"]
 
 ### Capability Tiers (Fail-Closed by Default)
 
-- **`customize` + `read` (default):** `list_panels`, `open_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `list_tickets`.
+- **`customize` + `read` (default):** `list_panels`, `open_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `list_tickets`.
 - **`orchestrate` (disabled fail-closed by default):** `create_session`, `dispatch_ticket`, `send_keys`.
 
 To opt into cross-session `orchestrate` tools, either set it in `~/.config/code-buddy/config.toml`:

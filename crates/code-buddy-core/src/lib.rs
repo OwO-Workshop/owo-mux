@@ -29,8 +29,7 @@ pub use buddies::{
     MAX_BUDDY_NOTE_DISPLAY_CHARS, MAX_CUSTOM_NOTE_CHARS, MAX_CUSTOM_SPRITE_DIM,
     MAX_PILL_LABEL_CHARS, SNOOZING_FRAME_DURATION_MS, TYPING_FRAME_DURATION_MS,
     WAVING_FRAME_DURATION_MS, compact_pill_label, frame_index_at, frame_index_for_session,
-    frame_index_for_species, frame_index_for_species_session, parse_species_name, pose_for_status,
-    species_index,
+    parse_species_name, pose_for_status, species_index,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use control::SimControlServer;

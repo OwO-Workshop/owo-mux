@@ -21,6 +21,10 @@ pub const MAX_UPSCALED_SPRITE_DIM: u32 = 512;
 pub const MAX_CACHED_CUSTOM_SPRITES: usize = 64;
 /// Solid purple backdrop color in `robot_spritesheet_full.png` keyed out to full transparency.
 pub const ROBOT_BACKGROUND_KEY_RGBA: [u8; 4] = [118, 66, 138, 255];
+/// Fully transparent RGBA pixel value used when keying out backdrop pixels.
+const TRANSPARENT_RGBA: [u8; 4] = [0, 0, 0, 0];
+/// Native 1:1 integer blit scale used for `LilCoach` and `misc_sprite_sheet.png` markers on the 32x32 canvas.
+const NATIVE_BLIT_SCALE: usize = 1;
 
 /// Number of bytes per RGBA pixel.
 const RGBA_BYTES_PER_PIXEL: usize = 4;
@@ -90,14 +94,50 @@ const ROBOT_BASE_X: i32 = 10;
 /// Vertical origin bottom-aligning 12x19 `LilCoach` sprites with 2 px foot clearance inside the 32x32 canvas.
 const ROBOT_BASE_Y: i32 = 11;
 
-/// Cropped bounding rectangle (`x, y, w, h`) for yellow `mark__!` in `misc_sprite_sheet.png` tile `(0, 0)`.
-const MARK_EXCLAMATION_RECT: (usize, usize, usize, usize) = (6, 2, 5, 13);
-/// Cropped bounding rectangle (`x, y, w, h`) for white `mark__?` in `misc_sprite_sheet.png` tile `(0, 1)`.
-const MARK_QUESTION_RECT: (usize, usize, usize, usize) = (3, 19, 11, 11);
+/// Source rectangle inside an RGBA sprite sheet.
+#[derive(Clone, Copy)]
+struct SpriteRect {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
+
+/// Cropped bounding rectangle for yellow `mark__!` in `misc_sprite_sheet.png` tile `(0, 0)`.
+const MARK_EXCLAMATION_RECT: SpriteRect = SpriteRect {
+    x: 6,
+    y: 2,
+    width: 5,
+    height: 13,
+};
+/// Cropped bounding rectangle for white `mark__?` in `misc_sprite_sheet.png` tile `(0, 1)`.
+const MARK_QUESTION_RECT: SpriteRect = SpriteRect {
+    x: 3,
+    y: 19,
+    width: 11,
+    height: 11,
+};
 /// Top-right canvas x-origin for `mark__!` during `BuddyPose::Waving`.
 const MARK_EXCLAMATION_DST_X: i32 = 26;
 /// Top-right canvas x-origin for red-tinted `mark__?` during `BuddyPose::Alarmed`.
 const MARK_QUESTION_DST_X: i32 = 20;
+
+/// Vertical hop offsets per frame for 8-frame `pets.png` sprites in `BuddyPose::Waving`.
+const PETS_WAVING_DY: [i32; PETS_SHEET_FRAME_COUNT] = [0, -3, -2, -1, 0, -3, -2, -1];
+/// Vertical hop offsets per frame for 7-frame `LilCoach` in `BuddyPose::Waving` (wrap-continuous across 6 -> 0).
+const ROBOT_WAVING_DY: [i32; ROBOT_SHEET_FRAME_COUNT] = [0, -2, -3, -3, -2, -1, -1];
+/// Vertical bob y-origins for `mark__!` on 8-frame sheets.
+const PETS_MARKER_Y: [i32; PETS_SHEET_FRAME_COUNT] = [1, 0, 1, 0, 1, 0, 1, 0];
+/// Vertical bob y-origins for `mark__!` and `mark__?` on 7-frame `LilCoach` (wrap-continuous across 6 -> 0).
+const ROBOT_MARKER_Y: [i32; ROBOT_SHEET_FRAME_COUNT] = [1, 0, 1, 0, 1, 2, 0];
+/// Horizontal wiggle offsets per frame for 8-frame `pets.png` sprites in `BuddyPose::Alarmed`.
+const PETS_ALARMED_DX: [i32; PETS_SHEET_FRAME_COUNT] = [-2, 2, -2, 2, -2, 2, -2, 2];
+/// Vertical jitter offsets per frame for 8-frame `pets.png` sprites in `BuddyPose::Alarmed`.
+const PETS_ALARMED_DY: [i32; PETS_SHEET_FRAME_COUNT] = [0, -1, 0, 0, 0, -1, 0, 0];
+/// Horizontal wiggle offsets per frame for 7-frame `LilCoach` in `BuddyPose::Alarmed` (passes through 0 on frame 6).
+const ROBOT_ALARMED_DX: [i32; ROBOT_SHEET_FRAME_COUNT] = [-2, 2, -2, 2, -2, 2, 0];
+/// Vertical jitter offsets per frame for 7-frame `LilCoach` in `BuddyPose::Alarmed`.
+const ROBOT_ALARMED_DY: [i32; ROBOT_SHEET_FRAME_COUNT] = [0, -1, 0, -1, 0, -1, 0];
 
 /// RGB multiplier (`166 / 255 ≈ 65%`) dimming `BuddyPose::Snoozing` sprites so active Buddies stand out.
 const SNOOZING_DIM_RGB: [u8; 3] = [166, 166, 166];
@@ -180,21 +220,22 @@ fn load_fitness_frenzy_sheets() -> Result<&'static FitnessFrenzySheets, SpriteEr
                 ROBOT_FIRST_FRAME_X
                     + (ROBOT_SHEET_FRAME_COUNT - 1) * ROBOT_FRAME_STRIDE_X
                     + ROBOT_FRAME_WIDTH,
-                ROBOT_RUN_START_Y + ROBOT_FRAME_HEIGHT,
+                (ROBOT_IDLE_START_Y + ROBOT_FRAME_HEIGHT)
+                    .max(ROBOT_RUN_START_Y + ROBOT_FRAME_HEIGHT),
             )?;
             validate_sheet_bounds(
                 "misc_sprite_sheet.png",
                 &misc,
-                (MARK_EXCLAMATION_RECT.0 + MARK_EXCLAMATION_RECT.2)
-                    .max(MARK_QUESTION_RECT.0 + MARK_QUESTION_RECT.2),
-                (MARK_EXCLAMATION_RECT.1 + MARK_EXCLAMATION_RECT.3)
-                    .max(MARK_QUESTION_RECT.1 + MARK_QUESTION_RECT.3),
+                (MARK_EXCLAMATION_RECT.x + MARK_EXCLAMATION_RECT.width)
+                    .max(MARK_QUESTION_RECT.x + MARK_QUESTION_RECT.width),
+                (MARK_EXCLAMATION_RECT.y + MARK_EXCLAMATION_RECT.height)
+                    .max(MARK_QUESTION_RECT.y + MARK_QUESTION_RECT.height),
             )?;
 
             // Key out the solid purple backdrop in robot_spritesheet_full.png once on load.
             for pixel in robot.rgba.as_chunks_mut::<RGBA_BYTES_PER_PIXEL>().0 {
                 if *pixel == ROBOT_BACKGROUND_KEY_RGBA {
-                    *pixel = [0, 0, 0, 0];
+                    *pixel = TRANSPARENT_RGBA;
                 }
             }
 
@@ -226,6 +267,28 @@ pub fn decode_rgba_png(png_bytes: &[u8]) -> Result<RgbaSpriteBuffer, SpriteError
     let mut reader = decoder
         .read_info()
         .map_err(|err| SpriteError::PngDecode(err.to_string()))?;
+
+    // Validate output format and dimension caps before allocating decode memory (`PROG-064`).
+    let (out_color, out_depth) = reader.output_color_type();
+    if out_color != png::ColorType::Rgba || out_depth != png::BitDepth::Eight {
+        return Err(SpriteError::PngDecode(format!(
+            "expected 8-bit RGBA PNG, got {out_color:?}/{out_depth:?}"
+        )));
+    }
+    let header_width = reader.info().width;
+    let header_height = reader.info().height;
+    if header_width == 0
+        || header_height == 0
+        || header_width > MAX_UPSCALED_SPRITE_DIM
+        || header_height > MAX_UPSCALED_SPRITE_DIM
+    {
+        return Err(SpriteError::InvalidDimensions {
+            width: header_width,
+            height: header_height,
+        });
+    }
+
+    let expected_len = checked_rgba_byte_len(header_width, header_height)?;
     let output_len = reader
         .output_buffer_size()
         .ok_or(SpriteError::ArithmeticOverflow)?;
@@ -234,15 +297,7 @@ pub fn decode_rgba_png(png_bytes: &[u8]) -> Result<RgbaSpriteBuffer, SpriteError
         .next_frame(&mut rgba)
         .map_err(|err| SpriteError::PngDecode(err.to_string()))?;
 
-    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
-        return Err(SpriteError::PngDecode(format!(
-            "expected 8-bit RGBA PNG, got {:?}/{:?}",
-            info.color_type, info.bit_depth
-        )));
-    }
     rgba.truncate(info.buffer_size());
-
-    let expected_len = checked_rgba_byte_len(info.width, info.height)?;
     if rgba.len() != expected_len {
         return Err(SpriteError::BufferLengthMismatch {
             expected: expected_len,
@@ -618,7 +673,6 @@ impl PixelCanvas {
             || y < 0
             || x >= BUDDY_SPRITE_GRID_SIZE as i32
             || y >= BUDDY_SPRITE_GRID_SIZE as i32
-            || color[3] == 0
         {
             return;
         }
@@ -626,24 +680,24 @@ impl PixelCanvas {
         self.rgba[offset..offset + RGBA_BYTES_PER_PIXEL].copy_from_slice(&color);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn blit_region(
         &mut self,
         sheet: &RgbaSpriteBuffer,
-        src_x: usize,
-        src_y: usize,
-        src_w: usize,
-        src_h: usize,
-        dst_x: i32,
-        dst_y: i32,
+        src: SpriteRect,
+        dst: (i32, i32),
         scale: usize,
         rgb_tint: Option<[u8; 3]>,
     ) {
         let sheet_w = sheet.width as usize;
-        for sy in 0..src_h {
-            let row_base = (src_y + sy) * sheet_w;
-            for sx in 0..src_w {
-                let px_off = (row_base + src_x + sx) * RGBA_BYTES_PER_PIXEL;
+        let sheet_h = sheet.height as usize;
+        // Sheet bounds are validated once in load_fitness_frenzy_sheets (`PROG-068`).
+        assert!(src.x + src.width <= sheet_w && src.y + src.height <= sheet_h);
+
+        let (dst_x, dst_y) = dst;
+        for sy in 0..src.height {
+            let row_base = (src.y + sy) * sheet_w;
+            for sx in 0..src.width {
+                let px_off = (row_base + src.x + sx) * RGBA_BYTES_PER_PIXEL;
                 let Some(src_px) = sheet.rgba.get(px_off..px_off + RGBA_BYTES_PER_PIXEL) else {
                     continue;
                 };
@@ -711,23 +765,26 @@ pub fn render_buddy_base_sprite(
 ) -> Result<RgbaSpriteBuffer, SpriteError> {
     let sheets = load_fitness_frenzy_sheets()?;
     let frame = frame_index % species.frame_count();
+    let is_robot = species == BuddySpecies::LilCoach;
     let mut canvas = PixelCanvas::new();
 
     let (dx, dy) = match pose {
         BuddyPose::Typing | BuddyPose::Snoozing => (0, 0),
-        BuddyPose::Waving => (
-            0,
-            match frame % 4 {
-                1 => -3,
-                2 => -2,
-                3 => -1,
-                _ => 0,
-            },
-        ),
-        BuddyPose::Alarmed => (
-            if frame.is_multiple_of(2) { -2 } else { 2 },
-            if frame % 4 == 1 { -1 } else { 0 },
-        ),
+        BuddyPose::Waving => {
+            let hop_y = if is_robot {
+                ROBOT_WAVING_DY[frame]
+            } else {
+                PETS_WAVING_DY[frame]
+            };
+            (0, hop_y)
+        }
+        BuddyPose::Alarmed => {
+            if is_robot {
+                (ROBOT_ALARMED_DX[frame], ROBOT_ALARMED_DY[frame])
+            } else {
+                (PETS_ALARMED_DX[frame], PETS_ALARMED_DY[frame])
+            }
+        }
     };
 
     let pet_tint = if pose == BuddyPose::Snoozing {
@@ -738,14 +795,16 @@ pub fn render_buddy_base_sprite(
 
     match pets_sheet_row(species) {
         Some(row_index) => {
+            let src = SpriteRect {
+                x: frame * PETS_TILE_SIZE,
+                y: row_index * PETS_TILE_SIZE,
+                width: PETS_TILE_SIZE,
+                height: PETS_TILE_SIZE,
+            };
             canvas.blit_region(
                 &sheets.pets,
-                frame * PETS_TILE_SIZE,
-                row_index * PETS_TILE_SIZE,
-                PETS_TILE_SIZE,
-                PETS_TILE_SIZE,
-                PETS_BASE_X + dx,
-                PETS_BASE_Y + dy,
+                src,
+                (PETS_BASE_X + dx, PETS_BASE_Y + dy),
                 PETS_BLIT_SCALE,
                 pet_tint,
             );
@@ -756,49 +815,44 @@ pub fn render_buddy_base_sprite(
             } else {
                 ROBOT_RUN_START_Y
             };
-            let src_x = ROBOT_FIRST_FRAME_X + frame * ROBOT_FRAME_STRIDE_X;
+            let src = SpriteRect {
+                x: ROBOT_FIRST_FRAME_X + frame * ROBOT_FRAME_STRIDE_X,
+                y: row_start_y,
+                width: ROBOT_FRAME_WIDTH,
+                height: ROBOT_FRAME_HEIGHT,
+            };
             canvas.blit_region(
                 &sheets.robot,
-                src_x,
-                row_start_y,
-                ROBOT_FRAME_WIDTH,
-                ROBOT_FRAME_HEIGHT,
-                ROBOT_BASE_X + dx,
-                ROBOT_BASE_Y + dy,
-                1,
+                src,
+                (ROBOT_BASE_X + dx, ROBOT_BASE_Y + dy),
+                NATIVE_BLIT_SCALE,
                 pet_tint,
             );
         }
     }
 
+    let marker_y = if is_robot {
+        ROBOT_MARKER_Y[frame]
+    } else {
+        PETS_MARKER_Y[frame]
+    };
+
     match pose {
         BuddyPose::Waving => {
-            let (mx, my, mw, mh) = MARK_EXCLAMATION_RECT;
-            let bob_y = if frame.is_multiple_of(2) { 1 } else { 0 };
             canvas.blit_region(
                 &sheets.misc,
-                mx,
-                my,
-                mw,
-                mh,
-                MARK_EXCLAMATION_DST_X,
-                bob_y,
-                1,
+                MARK_EXCLAMATION_RECT,
+                (MARK_EXCLAMATION_DST_X, marker_y),
+                NATIVE_BLIT_SCALE,
                 None,
             );
         }
         BuddyPose::Alarmed => {
-            let (mx, my, mw, mh) = MARK_QUESTION_RECT;
-            let shake_y = if frame.is_multiple_of(2) { 1 } else { 0 };
             canvas.blit_region(
                 &sheets.misc,
-                mx,
-                my,
-                mw,
-                mh,
-                MARK_QUESTION_DST_X,
-                shake_y,
-                1,
+                MARK_QUESTION_RECT,
+                (MARK_QUESTION_DST_X, marker_y),
+                NATIVE_BLIT_SCALE,
                 Some(ALARM_QUESTION_TINT_RGB),
             );
         }

@@ -262,22 +262,13 @@ fn resolve_buddy_sprite_source(
 ) -> Option<ImageSource> {
     let target_image = if let Some(custom_grid) = buddy.custom_sprite.as_ref() {
         match sprite_atlas.custom_image(custom_grid) {
-            Ok(image) => Some(image),
+            Ok(image) => image,
             Err(err) => {
                 eprintln!(
                     "code-buddy failed to build custom buddy sprite for {}: {err}",
                     buddy.session_id
                 );
-                match sprite_atlas.builtin_image(buddy.species, buddy.pose, buddy.frame_index) {
-                    Ok(fallback) => Some(fallback),
-                    Err(builtin_err) => {
-                        eprintln!(
-                            "code-buddy failed to decode built-in buddy sprite for {}: {builtin_err}",
-                            buddy.session_id
-                        );
-                        None
-                    }
-                }
+                lookup_builtin_sprite(buddy, sprite_atlas)?
             }
         }
     } else {
@@ -291,27 +282,35 @@ fn resolve_buddy_sprite_source(
             Ok(None) => {}
             Err(err) => {
                 eprintln!(
-                    "code-buddy failed to warm buddy sprite frames for {}: {err}",
-                    buddy.session_id
-                );
-            }
-        }
-        match sprite_atlas.builtin_image(buddy.species, buddy.pose, buddy.frame_index) {
-            Ok(image) => Some(image),
-            Err(err) => {
-                eprintln!(
                     "code-buddy failed to decode built-in buddy sprite for {}: {err}",
                     buddy.session_id
                 );
-                None
+                return None;
             }
         }
-    }?;
+        lookup_builtin_sprite(buddy, sprite_atlas)?
+    };
 
     Some(match target_image.clone().use_render_image(window, cx) {
         Some(render_image) => ImageSource::Render(render_image),
         None => ImageSource::Image(target_image),
     })
+}
+
+fn lookup_builtin_sprite(
+    buddy: &BuddyViewState,
+    sprite_atlas: &mut BuddySpriteAtlas,
+) -> Option<std::sync::Arc<gpui::Image>> {
+    match sprite_atlas.builtin_image(buddy.species, buddy.pose, buddy.frame_index) {
+        Ok(image) => Some(image),
+        Err(err) => {
+            eprintln!(
+                "code-buddy failed to decode built-in buddy sprite for {}: {err}",
+                buddy.session_id
+            );
+            None
+        }
+    }
 }
 
 fn render_buddy_card(

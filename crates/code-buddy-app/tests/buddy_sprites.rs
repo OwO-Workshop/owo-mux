@@ -112,6 +112,16 @@ fn lil_coach_keys_out_purple_backdrop_and_switches_between_idle_and_run_rows() -
         run_mask, idle_mask,
         "LilCoach Typing (RUN) and Snoozing (IDLE) must come from distinct animation rows"
     );
+
+    // 7-frame wrap continuity: frame 6 -> frame 0 must never stall on identical Alarmed/Waving frames.
+    for pose in [BuddyPose::Waving, BuddyPose::Alarmed] {
+        let last_frame = render_buddy_base_sprite(BuddySpecies::LilCoach, pose, 6)?;
+        let first_frame = render_buddy_base_sprite(BuddySpecies::LilCoach, pose, 0)?;
+        assert_ne!(
+            last_frame.rgba, first_frame.rgba,
+            "LilCoach {pose:?} stalled across the 6 -> 0 wrap boundary"
+        );
+    }
     Ok(())
 }
 
@@ -181,16 +191,64 @@ fn poses_composite_real_misc_markers_and_dim_snoozing_buddies() -> TestResult {
         .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
         .sum();
     assert!(
-        snoozing_luma < typing_luma,
-        "Snoozing sprite luminance ({snoozing_luma}) must be dimmed below Typing ({typing_luma})"
+        snoozing_luma > 0 && snoozing_luma < typing_luma,
+        "Snoozing sprite luminance ({snoozing_luma}) must remain visible yet dimmed below Typing ({typing_luma})"
+    );
+    let typing_mask: Vec<bool> = typing
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| px[3] > 0)
+        .collect();
+    let snoozing_mask: Vec<bool> = snoozing
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| px[3] > 0)
+        .collect();
+    assert_eq!(
+        typing_mask, snoozing_mask,
+        "Snoozing pets.png sprite must keep the exact same silhouette mask as Typing"
     );
     Ok(())
 }
 
 #[test]
-fn png_decoder_rejects_corrupted_bytes_and_round_trips_encoded_rgba() -> TestResult {
+fn png_decoder_rejects_corrupted_or_oversized_bytes_and_round_trips_encoded_rgba() -> TestResult {
     let invalid = decode_rgba_png(b"not a png");
     assert!(matches!(invalid, Err(SpriteError::PngDecode(_))));
+
+    // Crafted IHDR claiming MAX_UPSCALED_SPRITE_DIM + 1 width must fail before allocating decode buffers (PROG-064).
+    let oversized_dim = MAX_UPSCALED_SPRITE_DIM + 1;
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&oversized_dim.to_be_bytes());
+    ihdr.extend_from_slice(&1u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut crafted = Vec::new();
+    crafted.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    crafted.extend_from_slice(&13u32.to_be_bytes());
+    crafted.extend_from_slice(b"IHDR");
+    crafted.extend_from_slice(&ihdr);
+    let mut crc_input = Vec::with_capacity(17);
+    crc_input.extend_from_slice(b"IHDR");
+    crc_input.extend_from_slice(&ihdr);
+    crafted.extend_from_slice(&reference_crc32(&crc_input).to_be_bytes());
+    // Minimal IDAT chunk header so `png::Decoder::read_info` stops before pixel decode.
+    crafted.extend_from_slice(&0u32.to_be_bytes());
+    crafted.extend_from_slice(b"IDAT");
+    crafted.extend_from_slice(&reference_crc32(b"IDAT").to_be_bytes());
+    crafted.extend_from_slice(&0u32.to_be_bytes());
+    crafted.extend_from_slice(b"IEND");
+    crafted.extend_from_slice(&reference_crc32(b"IEND").to_be_bytes());
+    assert_eq!(
+        decode_rgba_png(&crafted),
+        Err(SpriteError::InvalidDimensions {
+            width: oversized_dim,
+            height: 1,
+        })
+    );
 
     let base = render_buddy_base_sprite(BuddySpecies::Crypto, BuddyPose::Waving, 3)?;
     let encoded = encode_rgba_png(&base.rgba, base.width, base.height)?;

@@ -4,8 +4,8 @@ use code_buddy_core::{
     MAX_BUDDY_NOTE_DISPLAY_CHARS, MAX_CUSTOM_NOTE_CHARS, MAX_CUSTOM_SPRITE_DIM,
     MAX_PILL_LABEL_CHARS, SNOOZING_FRAME_DURATION_MS, SessionId, SessionStatus,
     TYPING_FRAME_DURATION_MS, Ticket, TicketId, TicketState, WAVING_FRAME_DURATION_MS,
-    compact_pill_label, frame_index_at, frame_index_for_session, frame_index_for_species,
-    frame_index_for_species_session, parse_species_name, pose_for_status, species_index,
+    compact_pill_label, frame_index_at, frame_index_for_session, parse_species_name,
+    pose_for_status, species_index,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -45,68 +45,93 @@ fn animation_frame_boundaries_advance_deterministically_for_eight_and_seven_fram
     ];
 
     for (pose, duration_ms) in cases {
-        assert_eq!(frame_index_at(pose, 0), 0);
-        assert_eq!(frame_index_at(pose, duration_ms - 1), 0);
-        assert_eq!(frame_index_at(pose, duration_ms), 1);
-        assert_eq!(frame_index_at(pose, duration_ms * 7), 7);
+        // pets.png species use all 8 animation frames with tight two-sided boundaries (PROG-020).
+        assert_eq!(BuddySpecies::Mumbo.frame_count(), 8);
+        assert_eq!(frame_index_at(BuddySpecies::Mumbo, pose, 0), 0);
         assert_eq!(
-            frame_index_at(pose, duration_ms * BUDDY_ANIMATION_FRAME_COUNT as u64),
+            frame_index_at(BuddySpecies::Mumbo, pose, duration_ms - 1),
             0
         );
-        assert!(frame_index_at(pose, u64::MAX) < BUDDY_ANIMATION_FRAME_COUNT);
+        assert_eq!(frame_index_at(BuddySpecies::Mumbo, pose, duration_ms), 1);
+        assert_eq!(
+            frame_index_at(BuddySpecies::Mumbo, pose, duration_ms * 8 - 1),
+            7
+        );
+        assert_eq!(
+            frame_index_at(
+                BuddySpecies::Mumbo,
+                pose,
+                duration_ms * BUDDY_ANIMATION_FRAME_COUNT as u64
+            ),
+            0
+        );
+        assert!(frame_index_at(BuddySpecies::Mumbo, pose, u64::MAX) < BUDDY_ANIMATION_FRAME_COUNT);
 
         // LilCoach uses robot_spritesheet_full.png (7 frames) and wraps cleanly at 7 without stutter.
         assert_eq!(BuddySpecies::LilCoach.frame_count(), 7);
         assert_eq!(
-            frame_index_for_species(BuddySpecies::LilCoach, pose, duration_ms * 6),
+            frame_index_at(BuddySpecies::LilCoach, pose, duration_ms * 7 - 1),
             6
         );
         assert_eq!(
-            frame_index_for_species(BuddySpecies::LilCoach, pose, duration_ms * 7),
+            frame_index_at(BuddySpecies::LilCoach, pose, duration_ms * 7),
             0
         );
-        assert!(frame_index_for_species(BuddySpecies::LilCoach, pose, u64::MAX) < 7);
-
-        // pets.png species use all 8 animation frames.
-        assert_eq!(BuddySpecies::Mumbo.frame_count(), 8);
-        assert_eq!(
-            frame_index_for_species(BuddySpecies::Mumbo, pose, duration_ms * 7),
-            7
-        );
-        assert_eq!(
-            frame_index_for_species(BuddySpecies::Mumbo, pose, duration_ms * 8),
-            0
-        );
+        assert!(frame_index_at(BuddySpecies::LilCoach, pose, u64::MAX) < 7);
     }
 }
 
 #[test]
-fn session_frame_stagger_is_deterministic_and_desynchronizes_parallel_buddies() {
+fn session_frame_stagger_uses_whole_frames_without_mid_frame_repaint_churn() {
     let session_1 = SessionId::new(1);
     let session_2 = SessionId::new(2);
     let session_3 = SessionId::new(3);
+    let session_8 = SessionId::new(8);
 
-    // Session 1 has zero stagger; at t = 70 ms (Typing = 125 ms), session 1 is frame 0 while session 2 (70+55=125) is frame 1.
-    assert_eq!(frame_index_for_session(session_1, BuddyPose::Typing, 0), 0);
-    assert_eq!(frame_index_for_session(session_1, BuddyPose::Typing, 70), 0);
-    assert_eq!(frame_index_for_session(session_2, BuddyPose::Typing, 70), 1);
-    assert_eq!(frame_index_for_session(session_3, BuddyPose::Typing, 15), 1);
+    // Parallel Buddies display distinct frames at t = 0 while advancing on shared 125 ms boundaries.
     assert_eq!(
-        frame_index_for_species_session(
-            BuddySpecies::LilCoach,
+        frame_index_for_session(BuddySpecies::Mumbo, session_1, BuddyPose::Typing, 0),
+        0
+    );
+    assert_eq!(
+        frame_index_for_session(BuddySpecies::Mumbo, session_2, BuddyPose::Typing, 0),
+        1
+    );
+    assert_eq!(
+        frame_index_for_session(BuddySpecies::Mumbo, session_3, BuddyPose::Typing, 0),
+        2
+    );
+    // Mid-frame timestamps never trigger extra ticks for staggered sessions.
+    assert_eq!(
+        frame_index_for_session(
+            BuddySpecies::Mumbo,
             session_2,
-            BuddyPose::Waving,
-            9_999
+            BuddyPose::Typing,
+            TYPING_FRAME_DURATION_MS - 1
         ),
-        frame_index_for_species_session(
-            BuddySpecies::LilCoach,
+        1
+    );
+    assert_eq!(
+        frame_index_for_session(
+            BuddySpecies::Mumbo,
             session_2,
-            BuddyPose::Waving,
-            9_999
-        )
+            BuddyPose::Typing,
+            TYPING_FRAME_DURATION_MS
+        ),
+        2
+    );
+
+    // Session 8 wraps slot modulo 7 for LilCoach (slot 0) vs modulo 8 for Mumbo (slot 7).
+    assert_eq!(
+        frame_index_for_session(BuddySpecies::LilCoach, session_8, BuddyPose::Typing, 0),
+        0
+    );
+    assert_eq!(
+        frame_index_for_session(BuddySpecies::Mumbo, session_8, BuddyPose::Typing, 0),
+        7
     );
     assert!(
-        frame_index_for_species_session(
+        frame_index_for_session(
             BuddySpecies::LilCoach,
             SessionId::new(0),
             BuddyPose::Alarmed,

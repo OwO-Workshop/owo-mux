@@ -79,7 +79,7 @@ struct PendingControlRequest {
 ///
 /// Hosts the four canonical Panel slots:
 /// 1. Left Sidebar Panel (Hosts & Sessions)
-/// 2. Top-Middle Animal Buddies GPUI Metal sliver
+/// 2. Top-Middle Buddies GPUI Metal sliver
 /// 3. Center interactive raw Terminal Panel
 /// 4. Collapsible Right Tickets Panel
 pub struct CockpitShell {

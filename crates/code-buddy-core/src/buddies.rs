@@ -25,8 +25,6 @@ pub const MAX_PILL_LABEL_CHARS: usize = 16;
 pub const MAX_CUSTOM_NOTE_CHARS: usize = 32;
 /// Maximum character count rendered inline beside a Buddy sprite so cards stay compact inside the 56 px sliver.
 pub const MAX_BUDDY_NOTE_DISPLAY_CHARS: usize = 18;
-/// Phase stagger step in milliseconds between consecutive Sessions so parallel Buddies move organically.
-const SESSION_PHASE_STAGGER_MS: u64 = 55;
 /// Number of RGBA channels per pixel in custom sprite buffers.
 const RGBA_BYTES_PER_PIXEL: usize = 4;
 /// FNV-1a 64-bit offset basis for deterministic frame signature hashing.
@@ -37,13 +35,13 @@ const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 /// Visual animation pose derived from a Session's live status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuddyPose {
-    /// Session is actively running (`SessionStatus::Running`) — Buddy types at a tiny keyboard.
+    /// Session is actively running (`SessionStatus::Running`) — lively 8 FPS sprite animation (`LilCoach` plays `RUN`).
     Typing,
-    /// Session requires user input (`SessionStatus::NeedsAttention`) — Buddy waves with `!`.
+    /// Session requires user input (`SessionStatus::NeedsAttention`) — energetic hop with Fitness Frenzy `!` marker.
     Waving,
-    /// Session is stopped (`SessionStatus::Stopped`) — Buddy snoozes with drifting `zZz`.
+    /// Session is stopped (`SessionStatus::Stopped`) — slow dimmed idle (`LilCoach` plays `IDLE`).
     Snoozing,
-    /// Session encountered an error (`SessionStatus::Error`) — Buddy shakes with alarmed sparks.
+    /// Session encountered an error (`SessionStatus::Error`) — urgent wiggle with alert-red Fitness Frenzy `?` marker.
     Alarmed,
 }
 
@@ -72,7 +70,7 @@ impl BuddyPose {
     }
 }
 
-/// Typed validation errors for Buddy customization seams (`set_buddy_sprite`, `set_buddy_note`).
+/// Typed validation errors for Buddy customization seams (`set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuddyError {
     /// Supplied species string did not match any supported `BuddySpecies`.
@@ -186,7 +184,7 @@ impl CustomSpriteGrid {
 /// Optional sprite override stored per Session for MCP customization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuddySpriteOverride {
-    /// Render a different built-in animal species instead of the default rotation.
+    /// Render a different built-in Fitness Frenzy species instead of the default rotation.
     Species(BuddySpecies),
     /// Render a validated custom RGBA pixel-art grid instead of the built-in species sheet.
     CustomGrid(CustomSpriteGrid),
@@ -383,7 +381,7 @@ impl BuddyStateController {
         };
 
         let pose = pose_for_status(session.status);
-        let frame_index = frame_index_for_species_session(species, session.id, pose, now_ms);
+        let frame_index = frame_index_for_session(species, session.id, pose, now_ms);
         let lid_safe_badge = controller
             .hosts()
             .iter()
@@ -416,49 +414,29 @@ pub const fn pose_for_status(status: SessionStatus) -> BuddyPose {
     }
 }
 
-/// Returns the deterministic animation frame index (`0..BUDDY_ANIMATION_FRAME_COUNT`) at `now_ms`.
-pub const fn frame_index_at(pose: BuddyPose, now_ms: u64) -> usize {
-    frame_index_mod(pose, now_ms, BUDDY_ANIMATION_FRAME_COUNT)
-}
-
 /// Returns the deterministic animation frame index (`0..species.frame_count()`) at `now_ms`.
-pub const fn frame_index_for_species(species: BuddySpecies, pose: BuddyPose, now_ms: u64) -> usize {
-    frame_index_mod(pose, now_ms, species.frame_count())
+pub const fn frame_index_at(species: BuddySpecies, pose: BuddyPose, now_ms: u64) -> usize {
+    let duration_ms = pose.frame_duration_ms();
+    let step = now_ms / duration_ms;
+    (step % species.frame_count() as u64) as usize
 }
 
-/// Returns the deterministic animation frame index for a specific Session with organic phase stagger.
-pub const fn frame_index_for_session(session_id: SessionId, pose: BuddyPose, now_ms: u64) -> usize {
-    frame_index_for_session_mod(session_id, pose, now_ms, BUDDY_ANIMATION_FRAME_COUNT)
-}
-
-/// Returns the deterministic animation frame index for a specific Session and species with organic phase stagger.
-pub const fn frame_index_for_species_session(
+/// Returns the deterministic animation frame index for a specific Session with whole-frame stagger.
+///
+/// Staggering by whole frames instead of milliseconds keeps parallel Buddies on distinct frames
+/// while advancing all sessions in the same pose on shared tick boundaries (avoiding ~60 FPS repaints).
+pub const fn frame_index_for_session(
     species: BuddySpecies,
     session_id: SessionId,
     pose: BuddyPose,
     now_ms: u64,
 ) -> usize {
-    frame_index_for_session_mod(session_id, pose, now_ms, species.frame_count())
-}
-
-const fn frame_index_mod(pose: BuddyPose, now_ms: u64, frame_count: usize) -> usize {
-    let duration_ms = pose.frame_duration_ms();
-    let step = now_ms / duration_ms;
-    (step % frame_count as u64) as usize
-}
-
-const fn frame_index_for_session_mod(
-    session_id: SessionId,
-    pose: BuddyPose,
-    now_ms: u64,
-    frame_count: usize,
-) -> usize {
+    let frame_count = species.frame_count() as u64;
     // Session 1 has zero offset; clamp raw id 0 to slot 0 so stagger never underflows.
-    let stagger_slot = session_id.raw().saturating_sub(1) % frame_count as u64;
-    let phase_offset_ms = stagger_slot * SESSION_PHASE_STAGGER_MS;
+    let stagger_slot = session_id.raw().saturating_sub(1) % frame_count;
+    let step = now_ms / pose.frame_duration_ms();
     // Wrapping add preserves total monotonicity even near u64::MAX without panicking.
-    let shifted_ms = now_ms.wrapping_add(phase_offset_ms);
-    frame_index_mod(pose, shifted_ms, frame_count)
+    (step.wrapping_add(stagger_slot) % frame_count) as usize
 }
 
 /// Returns the zero-based index of a `BuddySpecies` matching `BuddySpecies::ALL`.
