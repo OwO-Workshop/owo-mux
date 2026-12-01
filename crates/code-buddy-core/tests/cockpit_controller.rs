@@ -4,6 +4,7 @@ use code_buddy_core::{
     TicketState,
 };
 
+/// Builds a local MacBook Pro `Host` fixture for controller unit tests.
 fn local_host() -> Host {
     Host::local(HostId::new("mbp"), "MacBook Pro")
 }
@@ -69,7 +70,6 @@ fn session_keyboard_navigation_supports_one_based_jump_and_wrap_around() -> Resu
     let s3 = controller.create_session(&HostId::new("mbp"), "three".into(), None)?;
     assert_eq!(controller.active_session_id(), Some(s3));
 
-    // Boundary check on both sides for Cmd+1..9
     assert_eq!(
         controller.focus_session_by_number(0),
         Err(CoreError::SessionIndexOutOfRange { index: 0, count: 3 })
@@ -83,11 +83,9 @@ fn session_keyboard_navigation_supports_one_based_jump_and_wrap_around() -> Resu
     assert_eq!(controller.focus_session_by_number(1)?, s1);
     assert_eq!(controller.active_session_id(), Some(s1));
 
-    // Cmd+Option+Up wraps from first to last
     assert_eq!(controller.focus_previous_session(), Some(s3));
     assert_eq!(controller.active_session_id(), Some(s3));
 
-    // Cmd+Option+Down wraps from last to first
     assert_eq!(controller.focus_next_session(), Some(s1));
     assert_eq!(controller.focus_next_session(), Some(s2));
     assert_eq!(controller.active_session_id(), Some(s2));

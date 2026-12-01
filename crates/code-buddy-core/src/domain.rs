@@ -28,15 +28,22 @@ pub enum HostKind {
     /// The local MacBook Pro running direct native PTYs.
     Local,
     /// A remote SSH Host (such as `mini`) reached via `tmux -CC`.
-    RemoteSsh { alias: String },
+    RemoteSsh {
+        /// SSH config host alias passed to `ssh` when attaching to the remote `tmux` server.
+        alias: String,
+    },
 }
 
 /// A machine capable of running coding agent terminals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Host {
+    /// Unique Host identifier used across config, persistence, and JSON-RPC wire payloads.
     pub id: HostId,
+    /// Human-readable Host display name rendered in the Sidebar and Keep Alive popover.
     pub label: String,
+    /// Transport mechanism (`Local` PTY vs `RemoteSsh` `tmux -CC`) backing Sessions on this Host.
     pub kind: HostKind,
+    /// Whether Sessions on this Host survive closing the local laptop lid (`true` for remote Hosts).
     pub is_lid_safe: bool,
 }
 
@@ -89,9 +96,13 @@ impl fmt::Display for SessionId {
 /// Live lifecycle status for a Session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionStatus {
+    /// Terminal process is actively running and producing or awaiting normal work.
     Running,
+    /// Agent or shell signaled it needs human input or review (OSC 7501/9/777/133/BEL or silence).
     NeedsAttention,
+    /// Underlying terminal process exited cleanly or was stopped.
     Stopped,
+    /// Terminal transport or agent reported an error condition.
     Error,
 }
 
@@ -110,13 +121,21 @@ impl SessionStatus {
 /// A single persistent terminal process running on a Host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
+    /// Unique monotonic identifier for this Session within the current app run.
     pub id: SessionId,
+    /// User-visible Session title shown in the Sidebar row and Terminal header.
     pub title: String,
+    /// Identifier of the Host executing this Session.
     pub host_id: HostId,
+    /// Latest known working directory reported via spawn args, OSC 7, or Host cwd probe.
     pub working_directory: Option<String>,
+    /// Current detected lifecycle status driving status dots and Buddy pose animations.
     pub status: SessionStatus,
+    /// Identifier of the animated Buddy paired 1-to-1 with this Session.
     pub buddy_id: BuddyId,
+    /// Linked GitHub Ticket identifier if this Session was dispatched from or attached to a Ticket.
     pub linked_ticket_id: Option<TicketId>,
+    /// True when `NeedsAttention` fired while this Session was unfocused and has not yet been acknowledged.
     pub unread_attention: bool,
 }
 
@@ -139,10 +158,15 @@ impl PanelId {
 /// Canonical layout slot for a modular Panel inside the Code Buddy window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PanelSlot {
+    /// Left-hand Sessions and Keep Alive navigation rail.
     Sidebar,
+    /// Inline animated Buddy sprites displayed alongside Sidebar Session rows.
     BuddiesSliver,
+    /// Primary GPU-rendered terminal viewport occupying the center column.
     Terminal,
+    /// Tickets tab inside the unified collapsible right-hand drawer.
     Tickets,
+    /// Artifacts (`WKWebView`) tab inside the unified collapsible right-hand drawer.
     Artifact,
 }
 
@@ -162,7 +186,9 @@ impl PanelSlot {
 /// Active tab inside the unified collapsible right-hand drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RightDrawerTab {
+    /// GitHub Issues list, filter controls, and worktree Dispatch launcher.
     Tickets,
+    /// Docked `WKWebView` viewer for URLs, local HTML/CSS/SVG, and WASM modules.
     Artifact,
 }
 
@@ -187,9 +213,13 @@ impl RightDrawerTab {
 /// A modular, dockable UI region inside the Code Buddy window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Panel {
+    /// Stable string identifier serialized in `list_panels` and layout commands.
     pub id: PanelId,
+    /// Canonical layout slot represented by this Panel.
     pub slot: PanelSlot,
+    /// Human-readable Panel heading displayed in UI chrome.
     pub title: String,
+    /// Whether this Panel is currently visible in the cockpit layout.
     pub visible: bool,
 }
 
@@ -212,18 +242,31 @@ pub const ROBOT_SHEET_FRAME_COUNT: usize = 7;
 /// Supported Fitness Frenzy pixel-art sprite pets for a Buddy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuddySpecies {
+    /// Mumbo pet sprite (8-frame sheet).
     Mumbo,
+    /// Crypto pet sprite (8-frame sheet).
     Crypto,
+    /// Lil Coach robot sprite (7-frame sheet).
     LilCoach,
+    /// Jumper pet sprite (8-frame sheet).
     Jumper,
+    /// Shiney pet sprite (8-frame sheet).
     Shiney,
+    /// Mr. Melts pet sprite (8-frame sheet).
     MrMelts,
+    /// Cake pet sprite (8-frame sheet).
     Cake,
+    /// Caky3 pet sprite (8-frame sheet).
     Caky3,
+    /// Mini Coach pet sprite (8-frame sheet).
     MiniCoach,
+    /// Bronze trophy cup sprite (8-frame sheet).
     Bronze,
+    /// Silver trophy cup sprite (8-frame sheet).
     Silver,
+    /// Gold trophy cup sprite (8-frame sheet).
     Gold,
+    /// Diamond trophy cup sprite (8-frame sheet).
     Diamond,
 }
 
@@ -323,9 +366,13 @@ impl BuddySpecies {
 /// The animated Fitness Frenzy pixel-art sprite pet representing a single Session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Buddy {
+    /// Unique identifier for this Buddy paired with its Session.
     pub id: BuddyId,
+    /// Identifier of the owning Session whose status drives this Buddy's pose.
     pub session_id: SessionId,
+    /// Pixel-art species currently rendered for this Buddy.
     pub species: BuddySpecies,
+    /// Optional short status note set by an agent via MCP `set_buddy_note`.
     pub note: Option<String>,
 }
 
@@ -354,9 +401,13 @@ impl fmt::Display for TicketId {
 /// Grouping state for a Ticket inside the right-hand Tickets Panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketState {
+    /// Open Ticket with zero open blockers, ready to be dispatched to an agent.
     Frontier,
+    /// Open Ticket currently linked to an active coding agent Session.
     Active,
+    /// Open Ticket blocked by one or more still-open dependency Tickets.
     Blocked,
+    /// Closed Ticket no longer requiring work.
     Closed,
 }
 
@@ -375,11 +426,17 @@ impl TicketState {
 /// A tracked unit of work shown in the Tickets Panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ticket {
+    /// Canonical Ticket identifier (`owner/repo#number`).
     pub id: TicketId,
+    /// GitHub issue number within `repository`.
     pub number: u64,
+    /// Repository slug (`owner/repo`) owning this Ticket.
     pub repository: String,
+    /// Issue title displayed in the Tickets Panel list.
     pub title: String,
+    /// Computed workflow bucket (`Frontier`, `Active`, `Blocked`, or `Closed`).
     pub state: TicketState,
+    /// Active Session currently linked to this Ticket, if any.
     pub linked_session_id: Option<SessionId>,
 }
 
@@ -397,24 +454,34 @@ impl ArtifactId {
 /// Backing resource of an Artifact rendered inside an Artifact Panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactTarget {
+    /// Live `http://` or `https://` URL loaded directly in `WKWebView`.
     Url(String),
+    /// Single local HTML file served over a loopback HTTP server.
     LocalHtmlFile(String),
+    /// Local directory containing `index.html` and static assets served over loopback HTTP.
     LocalHtmlDirectory(String),
+    /// Local Rust → WASM module bundle directory served with hot-reload over loopback HTTP.
     WasmModuleDirectory(String),
 }
 
 /// A reviewable output produced by a coding agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Artifact {
+    /// Unique identifier for this Artifact.
     pub id: ArtifactId,
+    /// Display title shown in the Artifacts tab header.
     pub title: String,
+    /// Backing URL, local HTML path, or WASM bundle directory to render.
     pub target: ArtifactTarget,
 }
 
 /// Current state of the workspace Keep Alive toggle and local power environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeepAliveState {
+    /// True when the user has enabled the local macOS sleep assertion.
     pub enabled: bool,
+    /// True when the local Mac is currently connected to AC wall power.
     pub on_ac_power: bool,
+    /// True when at least one external display is attached (enabling macOS closed-lid clamshell mode).
     pub external_display_connected: bool,
 }

@@ -39,8 +39,11 @@ pub(crate) enum ArtifactInputAction {
 /// Pure-Rust editing and focus state for the Artifacts tab inline URL / local file path input.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ArtifactInputState {
+    /// Current single-line URL or filesystem path text in the input field.
     value: String,
+    /// Whether this input currently intercepts keyboard events instead of forwarding to the PTY.
     focused: bool,
+    /// Whether the entire input text is highlighted (`Cmd+A`) so the next edit replaces it.
     selected_all: bool,
 }
 
@@ -221,16 +224,27 @@ fn sanitize_single_line(raw: &str) -> String {
 /// Field declaration order is load-bearing: `webview` drops before `server` so `WKWebView`
 /// detaches its child `NSView` before the local loopback listener shuts down.
 pub struct ArtifactPanelHost {
+    /// Lazily mounted native `WKWebView` child attached to the GPUI window once an Artifact opens.
     webview: Option<WebView>,
+    /// Local loopback HTTP server serving local HTML/WASM Artifacts and tracking hot-reload revisions.
     server: Option<ArtifactServer>,
+    /// Validated Artifact currently open in the host, if any.
     active_artifact: Option<ResolvedArtifact>,
+    /// Optional header display title override supplied via MCP (`open_artifact` / `register_wasm_panel`).
     custom_title: Option<String>,
+    /// Active URL currently loaded or queued for loading in `WKWebView`.
     active_url: Option<String>,
+    /// Last logical window bounds applied to `WKWebView`, invalidated when re-shown to avoid stale frames.
     synced_bounds: Option<WebViewBounds>,
+    /// URL whose last native `WKWebView` mount attempt failed, latching retries until reload or target change.
     failed_mount_url: Option<String>,
+    /// Desired visibility controlled by the right-drawer tab state (`true` when the Artifacts tab is open).
     desired_visible: bool,
+    /// Cached native `NSView` hidden flag mirroring the last successful `webview.set_visible` call.
     webview_hidden: bool,
+    /// Monotonic hot-reload revision reported by `server` for local/WASM Artifacts, or `None` for URLs.
     revision: Option<u64>,
+    /// Latest user-visible load, navigation, or WebKit error banner shown in the Artifacts header.
     error_message: Option<String>,
 }
 
@@ -875,6 +889,7 @@ pub(crate) fn render_artifact_tab_content(
         })
 }
 
+/// Renders a compact toolbar button inside the Artifacts header with primary or subtle surface styling.
 fn artifact_toolbar_button(
     id: &'static str,
     label: &'static str,
@@ -911,10 +926,12 @@ fn artifact_toolbar_button(
         .child(label)
 }
 
+/// Resolves the temporary directory path used to materialize a built-in sample Artifact bundle.
 fn sample_artifact_directory(folder_name: &str) -> PathBuf {
     std::env::temp_dir().join(folder_name)
 }
 
+/// Converts logical `WebViewBounds` into a `wry::Rect` for native `WKWebView` placement.
 fn to_wry_rect(bounds: WebViewBounds) -> Rect {
     Rect {
         position: LogicalPosition::new(f64::from(bounds.x), f64::from(bounds.y)).into(),
@@ -930,13 +947,17 @@ mod tests {
     use super::*;
     use code_buddy_core::ArtifactKind;
 
+    /// Monotonic counter isolating per-test temporary fixture directories across parallel test threads.
     static NEXT_HOST_TEST_DIR_ID: AtomicU64 = AtomicU64::new(1);
 
+    /// RAII temporary fixture directory removed automatically when a host unit test finishes.
     struct TestFixtureDir {
+        /// Absolute path of the created temporary fixture directory.
         path: PathBuf,
     }
 
     impl TestFixtureDir {
+        /// Creates a fresh unique temporary directory prefixed with `prefix` under `std::env::temp_dir()`.
         fn new(prefix: &str) -> Result<Self, std::io::Error> {
             let id = NEXT_HOST_TEST_DIR_ID.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
