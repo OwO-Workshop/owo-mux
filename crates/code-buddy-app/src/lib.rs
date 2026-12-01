@@ -23,7 +23,8 @@ pub use ghostty_backend::GhosttyTerminalBackend;
 pub use local_pty::LocalPtySessionBackend;
 pub use worktree_dispatch::{
     DispatchSpawnCommand, PreparedWorktree, build_dispatch_spawn_command,
-    discover_git_repo_from_dir, prepare_worktree_for_host, shell_single_quote,
+    build_remote_worktree_script, decode_working_directory_path, discover_git_repo_from_dir,
+    prepare_worktree_for_host, shell_single_quote,
 };
 
 actions!(code_buddy, [QuitApp]);

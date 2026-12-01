@@ -1,19 +1,22 @@
-#![cfg(feature = "sim")]
-
 use std::collections::HashMap;
+#[cfg(feature = "sim")]
 use std::future::Future;
+#[cfg(feature = "sim")]
 use std::pin::Pin;
+#[cfg(feature = "sim")]
 use std::task::{Context, Poll, Waker};
 
 use code_buddy_core::{
     CockpitController, CoreError, DEFAULT_DISPATCH_AGENT, DEFAULT_DISPATCH_HOST, DispatchRequest,
-    Host, HostId, READY_FOR_AGENT_LABEL, RepoSlug, SessionId, SimTicketSource, TicketFilter,
-    TicketId, TicketRecord, TicketSource, TicketState, WORKTREE_SETUP_HOOK_RELATIVE_PATH,
-    build_agent_invocation, extract_fallback_blockers, extract_fallback_parent, group_tickets,
-    merge_watched_repos, parse_github_remote_url, parse_tickets_config, plan_worktree_dispatch,
-    slugify_issue_title,
+    Host, HostId, READY_FOR_AGENT_LABEL, RepoSlug, SessionId, TicketFilter, TicketId, TicketRecord,
+    TicketState, build_agent_invocation, extract_fallback_blockers, extract_fallback_parent,
+    group_tickets, merge_watched_repos, parse_github_remote_url, parse_tickets_config,
+    plan_worktree_dispatch, slugify_issue_title,
 };
+#[cfg(feature = "sim")]
+use code_buddy_core::{SimTicketSource, TicketSource};
 
+#[cfg(feature = "sim")]
 fn block_on_ready<T, F: Future<Output = Result<T, CoreError>>>(future: F) -> Result<T, CoreError> {
     let mut cx = Context::from_waker(Waker::noop());
     let mut pinned = Box::pin(future);
@@ -46,15 +49,14 @@ fn sample_ticket(repo: &RepoSlug, number: u64, title: &str) -> TicketRecord {
 }
 
 #[test]
-fn repo_slug_validates_owner_and_name_boundaries() -> Result<(), CoreError> {
-    let valid = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+fn repo_slug_validates_and_normalizes_case() -> Result<(), CoreError> {
+    let valid = RepoSlug::parse("ConstDecimalsErrno/Code-Buddy")?;
     assert_eq!(valid.owner(), "constdecimalserrno");
     assert_eq!(valid.name(), "code-buddy");
     assert_eq!(valid.full_name(), "constdecimalserrno/code-buddy");
-    assert_eq!(
-        valid.ticket_id(15),
-        TicketId::new("constdecimalserrno/code-buddy#15")
-    );
+    let ticket_id = valid.ticket_id(15);
+    assert_eq!(ticket_id, TicketId::new("constdecimalserrno/code-buddy#15"));
+    assert_eq!(RepoSlug::from_ticket_id(&ticket_id), Some(valid));
 
     for bad in [
         "",
@@ -75,6 +77,7 @@ fn repo_slug_validates_owner_and_name_boundaries() -> Result<(), CoreError> {
     Ok(())
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn sim_ticket_source_lists_gets_claims_comments_and_injects_errors() -> Result<(), CoreError> {
     let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
@@ -84,9 +87,9 @@ fn sim_ticket_source_lists_gets_claims_comments_and_injects_errors() -> Result<(
     let mut closed_ticket = sample_ticket(&repo, 11, "Done shell");
     closed_ticket.is_open = false;
 
-    source.seed_ticket(sample_ticket(&repo, 15, "Tickets panel"));
-    source.seed_ticket(closed_ticket);
-    source.seed_ticket(sample_ticket(&other_repo, 1, "Other repo issue"));
+    source.seed_ticket(sample_ticket(&repo, 15, "Tickets panel"))?;
+    source.seed_ticket(closed_ticket)?;
+    source.seed_ticket(sample_ticket(&other_repo, 1, "Other repo issue"))?;
 
     let open = block_on_ready(source.list_open(&repo))?;
     assert_eq!(open.len(), 1);
@@ -99,15 +102,18 @@ fn sim_ticket_source_lists_gets_claims_comments_and_injects_errors() -> Result<(
     let missing = block_on_ready(source.get(&repo, 999))?;
     assert_eq!(missing, None);
 
-    block_on_ready(source.claim(&repo, 15))?;
+    // Lazy evaluation: creating the future without polling does not mutate claimed_tickets.
+    let pending_claim = source.claim(&repo, 15);
+    assert!(source.claimed_tickets()?.is_empty());
+    block_on_ready(pending_claim)?;
     block_on_ready(source.comment(&repo, 15, "Claimed by agent"))?;
-    assert_eq!(source.claimed_tickets(), vec![(repo.clone(), 15)]);
+    assert_eq!(source.claimed_tickets()?, vec![(repo.clone(), 15)]);
     assert_eq!(
-        source.recorded_comments(),
+        source.recorded_comments()?,
         vec![(repo.clone(), 15, "Claimed by agent".to_string())]
     );
 
-    source.fail_next_call("gh list_open", "auth expired");
+    source.fail_next_call("gh list_open", "auth expired")?;
     assert_eq!(
         block_on_ready(source.list_open(&repo)),
         Err(CoreError::backend("gh list_open", "auth expired"))
@@ -116,7 +122,8 @@ fn sim_ticket_source_lists_gets_claims_comments_and_injects_errors() -> Result<(
 }
 
 #[test]
-fn grouping_classifies_frontier_active_blocked_and_filters_by_repo() -> Result<(), CoreError> {
+fn grouping_classifies_frontier_active_blocked_and_counts_active_blockers() -> Result<(), CoreError>
+{
     let main_repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
     let side_repo = RepoSlug::parse("constdecimalserrno/side-project")?;
 
@@ -132,7 +139,8 @@ fn grouping_classifies_frontier_active_blocked_and_filters_by_repo() -> Result<(
     t18_native_blocked.open_blocker_count = 4;
 
     let mut t19_fallback_blocked = sample_ticket(&main_repo, 19, "Follow-up task");
-    t19_fallback_blocked.blocked_by_numbers = vec![15];
+    // #11 is closed, #15 is open, #19 is self-reference -> active_blocker_count must be 1.
+    t19_fallback_blocked.blocked_by_numbers = vec![11, 15, 19];
 
     let mut t20_closed_blocker = sample_ticket(&main_repo, 20, "Unblocked after #11 closed");
     t20_closed_blocker.blocked_by_numbers = vec![11];
@@ -187,12 +195,12 @@ fn grouping_classifies_frontier_active_blocked_and_filters_by_repo() -> Result<(
         ]
     );
 
-    let blocked_numbers: Vec<u64> = all_grouped
+    let blocked_summary: Vec<(u64, u32)> = all_grouped
         .blocked
         .iter()
-        .map(|g| g.record.number)
+        .map(|g| (g.record.number, g.active_blocker_count))
         .collect();
-    assert_eq!(blocked_numbers, vec![18, 19]);
+    assert_eq!(blocked_summary, vec![(18, 4), (19, 1)]);
 
     let current_only = group_tickets(
         &records,
@@ -214,8 +222,8 @@ fn grouping_classifies_frontier_active_blocked_and_filters_by_repo() -> Result<(
 }
 
 #[test]
-fn fallback_body_parsers_extract_blockers_and_parent() {
-    let body = "Part of #10\nBlocked by: #12, #15 and #17\n\nDetails follow.";
+fn fallback_body_parsers_extract_blockers_and_parent_respecting_boundaries() {
+    let body = "Part of #10\nBlocked by: #12, #15 and (#17), ignore https://example.com/#99 and other/repo#88\n\nDetails follow.";
     assert_eq!(extract_fallback_parent(body), Some(10));
     assert_eq!(extract_fallback_blockers(body), vec![12, 15, 17]);
 
@@ -224,8 +232,7 @@ fn fallback_body_parsers_extract_blockers_and_parent() {
 }
 
 #[test]
-fn config_parser_handles_defaults_tables_multiline_arrays_and_rejects_bad_toml()
--> Result<(), CoreError> {
+fn config_parser_validates_known_sections_and_skips_foreign_sections() -> Result<(), CoreError> {
     let empty = parse_tickets_config("")?;
     assert!(empty.watched_repos.is_empty());
     assert_eq!(empty.default_host, HostId::new(DEFAULT_DISPATCH_HOST));
@@ -236,7 +243,7 @@ fn config_parser_handles_defaults_tables_multiline_arrays_and_rejects_bad_toml()
 # Watched GitHub repositories
 [tickets]
 watched_repos = [
-  "constdecimalserrno/code-buddy",
+  "ConstDecimalsErrno/Code-Buddy",
   "constdecimalserrno/harness",
 ]
 
@@ -246,6 +253,13 @@ default_agent = "claude"
 
 [repos]
 "constdecimalserrno/code-buddy" = "/Volumes/Tabletop/Office/code-buddy"
+
+[hosts]
+# Foreign sections using richer TOML syntax must not break Tickets config loading.
+ssh.mini = { alias = "mini", persist = true }
+notes = """
+multiline string in foreign section
+"""
 "#;
 
     let parsed = parse_tickets_config(toml_text)?;
@@ -266,23 +280,37 @@ default_agent = "claude"
         Some("/Volumes/Tabletop/Office/code-buddy")
     );
 
-    let bad_slug = parse_tickets_config("[tickets]\nwatched_repos = [\"invalid-slug\"]\n");
-    assert!(matches!(bad_slug, Err(CoreError::InvalidConfig { .. })));
-
-    let bad_syntax = parse_tickets_config("[tickets\nwatched_repos = []\n");
-    assert!(matches!(bad_syntax, Err(CoreError::InvalidConfig { .. })));
-
-    let empty_agent = parse_tickets_config("[dispatch]\ndefault_agent = \"   \"\n");
-    assert!(matches!(empty_agent, Err(CoreError::InvalidConfig { .. })));
+    // Exact key assertions on invalid configs (PROG-019, PROG-075).
+    assert!(matches!(
+        parse_tickets_config("[tickets]\nwatched_repos = [\"invalid-slug\"]\n"),
+        Err(CoreError::InvalidConfig { key, .. }) if key == "tickets.watched_repos"
+    ));
+    assert!(matches!(
+        parse_tickets_config("[tickets]\nwatched_repo = []\n"),
+        Err(CoreError::InvalidConfig { key, .. }) if key == "tickets.watched_repo"
+    ));
+    assert!(matches!(
+        parse_tickets_config("[dispatch]\ndefault_host = \"-oProxyCommand=bad\"\n"),
+        Err(CoreError::InvalidConfig { key, .. }) if key == "dispatch.default_host"
+    ));
+    assert!(matches!(
+        parse_tickets_config("[dispatch]\ndefault_agent = \"claude --model opus\"\n"),
+        Err(CoreError::InvalidConfig { key, .. }) if key == "dispatch.default_agent"
+    ));
+    assert!(matches!(
+        parse_tickets_config("[tickets\nwatched_repos = []\n"),
+        Err(CoreError::InvalidConfig { key, .. }) if key == "line 1"
+    ));
     Ok(())
 }
 
 #[test]
-fn github_remote_url_parser_and_watched_repo_merger_deduplicate_cleanly() -> Result<(), CoreError> {
+fn github_remote_url_parser_and_watched_repo_merger_deduplicate_case_insensitively()
+-> Result<(), CoreError> {
     let expected = RepoSlug::parse("constdecimalserrno/code-buddy")?;
     for url in [
         "https://github.com/constdecimalserrno/code-buddy.git",
-        "https://github.com/constdecimalserrno/code-buddy",
+        "https://github.com/ConstDecimalsErrno/Code-Buddy",
         "git@github.com:constdecimalserrno/code-buddy.git",
         "ssh://git@github.com/constdecimalserrno/code-buddy.git",
     ] {
@@ -304,8 +332,7 @@ fn github_remote_url_parser_and_watched_repo_merger_deduplicate_cleanly() -> Res
 }
 
 #[test]
-fn worktree_dispatch_planner_builds_paths_branches_and_agent_invocations() -> Result<(), CoreError>
-{
+fn worktree_dispatch_planner_builds_paths_branches_and_validates_fields() -> Result<(), CoreError> {
     assert_eq!(
         slugify_issue_title("Build: Right-hand GitHub Issues Tickets Panel & 1-click Dispatch!"),
         "build-right-hand-github-issues-tickets-panel-1-c"
@@ -331,10 +358,6 @@ fn worktree_dispatch_planner_builds_paths_branches_and_agent_invocations() -> Re
         "/Volumes/Tabletop/Office/code-buddy-wt/issue-15"
     );
     assert_eq!(plan.branch_name, "cb/15-build-right-hand-tickets-panel");
-    assert_eq!(
-        plan.setup_script_relative_path,
-        WORKTREE_SETUP_HOOK_RELATIVE_PATH
-    );
     assert_eq!(plan.host_id, HostId::new("mini"));
     assert_eq!(plan.agent_command, "agy");
     assert_eq!(plan.agent_args.len(), 2);
@@ -352,29 +375,48 @@ fn worktree_dispatch_planner_builds_paths_branches_and_agent_invocations() -> Re
     );
     assert!(build_agent_invocation("zsh", "seed prompt").is_empty());
 
-    let empty_root = plan_worktree_dispatch(&DispatchRequest {
-        ticket,
-        repo_root: "   ".into(),
-        host_id: HostId::new("mini"),
-        agent_command: "agy".into(),
-    });
     assert!(matches!(
-        empty_root,
-        Err(CoreError::InvalidDispatchRequest { .. })
+        plan_worktree_dispatch(&DispatchRequest {
+            ticket: ticket.clone(),
+            repo_root: "   ".into(),
+            host_id: HostId::new("mini"),
+            agent_command: "agy".into(),
+        }),
+        Err(CoreError::InvalidDispatchRequest { field, .. }) if field == "repo_root"
+    ));
+    assert!(matches!(
+        plan_worktree_dispatch(&DispatchRequest {
+            ticket: ticket.clone(),
+            repo_root: "/tmp/demo".into(),
+            host_id: HostId::new("-oBad"),
+            agent_command: "agy".into(),
+        }),
+        Err(CoreError::InvalidDispatchRequest { field, .. }) if field == "host_id"
+    ));
+    assert!(matches!(
+        plan_worktree_dispatch(&DispatchRequest {
+            ticket,
+            repo_root: "/tmp/demo".into(),
+            host_id: HostId::new("mini"),
+            agent_command: "agy --bad".into(),
+        }),
+        Err(CoreError::InvalidDispatchRequest { field, .. }) if field == "agent_command"
     ));
     Ok(())
 }
 
 #[test]
-fn controller_links_ticket_session_and_buddy_and_focuses_linked_session() -> Result<(), CoreError> {
+fn controller_links_relinks_and_closes_ticket_session_and_buddy_cleanly() -> Result<(), CoreError> {
     let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
     assert!(controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini")));
     assert!(!controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini")));
 
     let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
-    let ticket_rec = sample_ticket(&repo, 15, "Tickets panel");
+    let ticket_15 = sample_ticket(&repo, 15, "Tickets panel");
+    let ticket_16 = sample_ticket(&repo, 16, "Keep alive");
     controller.sync_tickets(vec![
-        ticket_rec.to_domain_ticket(TicketState::Frontier, None),
+        ticket_15.to_domain_ticket(TicketState::Frontier, None),
+        ticket_16.to_domain_ticket(TicketState::Frontier, None),
     ]);
 
     let s1 = controller.create_session(&HostId::new("mbp"), "shell-1".into(), None)?;
@@ -388,14 +430,14 @@ fn controller_links_ticket_session_and_buddy_and_focuses_linked_session() -> Res
 
     controller.link_session_to_ticket(
         s2,
-        ticket_rec.id.clone(),
+        ticket_15.id.clone(),
         Some("#15 Tickets panel".into()),
     )?;
     assert_eq!(
         controller
             .session(s2)
             .and_then(|s| s.linked_ticket_id.as_ref()),
-        Some(&ticket_rec.id)
+        Some(&ticket_15.id)
     );
     assert_eq!(
         controller
@@ -407,9 +449,28 @@ fn controller_links_ticket_session_and_buddy_and_focuses_linked_session() -> Res
     assert_eq!(controller.tickets()[0].state, TicketState::Active);
 
     // Clicking the linked Ticket focuses Session 2 immediately.
-    let focused = controller.focus_ticket_session(&ticket_rec.id)?;
-    assert_eq!(focused, s2);
+    assert_eq!(controller.focus_ticket_session(&ticket_15.id)?, s2);
     assert_eq!(controller.active_session_id(), Some(s2));
+
+    // Re-linking ticket #15 to s1 clears s2's link and Buddy note.
+    controller.link_session_to_ticket(s1, ticket_15.id.clone(), Some("#15 moved".into()))?;
+    assert_eq!(
+        controller
+            .session(s2)
+            .and_then(|s| s.linked_ticket_id.as_ref()),
+        None
+    );
+    assert_eq!(
+        controller
+            .buddy_for_session(s2)
+            .and_then(|b| b.note.as_deref()),
+        None
+    );
+
+    // Closing s1 unlinks ticket #15 and resets its state from Active to Frontier.
+    controller.close_session(s1)?;
+    assert_eq!(controller.tickets()[0].linked_session_id, None);
+    assert_eq!(controller.tickets()[0].state, TicketState::Frontier);
 
     // Unlinked ticket returns UnknownTicket.
     let unknown_ticket = TicketId::new("constdecimalserrno/code-buddy#999");

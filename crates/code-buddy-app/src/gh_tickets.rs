@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -21,9 +21,16 @@ const FALLBACK_GH_PATHS: [&str; 2] = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh
 /// Captured exit status and streams from a `gh` CLI invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
-    pub exit_code: i32,
+    /// Exit code returned by the child process, or `None` if terminated by a signal (PROG-055).
+    pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+}
+
+impl CommandOutput {
+    fn is_success(&self) -> bool {
+        self.exit_code == Some(0)
+    }
 }
 
 /// Transport seam behind `GhTicketSource` (PROG-043) so unit tests exercise the real parser and CLI arg builder.
@@ -58,6 +65,7 @@ impl GhCommandRunner for SystemGhRunner {
         let mut command = Command::new(&self.binary_path);
         command
             .args(args)
+            .env("GH_PROMPT_DISABLED", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -74,20 +82,28 @@ impl GhCommandRunner for SystemGhRunner {
             )
         })?;
 
+        let mut write_error: Option<std::io::Error> = None;
         if let Some(body) = stdin
             && let Some(mut child_stdin) = child.stdin.take()
+            && let Err(err) = child_stdin.write_all(body.as_bytes())
+            && err.kind() != ErrorKind::BrokenPipe
         {
-            child_stdin
-                .write_all(body.as_bytes())
-                .map_err(|err| CoreError::backend("write gh stdin", err.to_string()))?;
+            write_error = Some(err);
         }
 
+        // Always wait on the child process so zombies never leak and real `gh` stderr is preserved.
         let output = child
             .wait_with_output()
             .map_err(|err| CoreError::backend("wait for gh CLI", err.to_string()))?;
 
+        if let Some(err) = write_error
+            && output.status.success()
+        {
+            return Err(CoreError::backend("write gh stdin", err.to_string()));
+        }
+
         Ok(CommandOutput {
-            exit_code: output.status.code().unwrap_or(-1),
+            exit_code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
@@ -118,6 +134,8 @@ fn resolve_gh_binary() -> String {
 }
 
 /// `TicketSource` adapter backed by the locally authenticated `gh` CLI (ADR-0003).
+///
+/// Blocking subprocess execution is intended to be awaited inside a background executor thread pool.
 pub struct GhTicketSource<R: GhCommandRunner = SystemGhRunner> {
     runner: R,
 }
@@ -148,8 +166,7 @@ impl<R: GhCommandRunner> GhTicketSource<R> {
         &self.runner
     }
 
-    /// Synchronously lists open Tickets for `repo` (convenient inside background thread pools).
-    pub fn list_open_sync(&self, repo: &RepoSlug) -> Result<Vec<TicketRecord>, CoreError> {
+    fn run_list_open(&self, repo: &RepoSlug) -> Result<Vec<TicketRecord>, CoreError> {
         let endpoint = format!("repos/{repo}/issues?state=open&per_page={GH_ISSUES_PER_PAGE}");
         let args = vec![
             "api".to_string(),
@@ -158,7 +175,7 @@ impl<R: GhCommandRunner> GhTicketSource<R> {
             endpoint,
         ];
         let output = self.runner.run(&args, None)?;
-        if output.exit_code != 0 {
+        if !output.is_success() {
             return Err(CoreError::backend(
                 format!("gh list_open {repo}"),
                 non_empty_error(&output),
@@ -167,16 +184,17 @@ impl<R: GhCommandRunner> GhTicketSource<R> {
         parse_gh_issues_json(repo, &output.stdout)
     }
 
-    /// Synchronously fetches a single Ticket by number, mapping HTTP 404 to `Ok(None)` (PROG-074).
-    pub fn get_sync(
-        &self,
-        repo: &RepoSlug,
-        number: u64,
-    ) -> Result<Option<TicketRecord>, CoreError> {
+    fn run_get(&self, repo: &RepoSlug, number: u64) -> Result<Option<TicketRecord>, CoreError> {
+        if number == 0 {
+            return Err(CoreError::InvalidDispatchRequest {
+                field: "issue_number".to_string(),
+                message: "issue number must be positive".to_string(),
+            });
+        }
         let endpoint = format!("repos/{repo}/issues/{number}");
         let args = vec!["api".to_string(), endpoint];
         let output = self.runner.run(&args, None)?;
-        if output.exit_code != 0 {
+        if !output.is_success() {
             if is_not_found_stderr(&output.stderr) {
                 return Ok(None);
             }
@@ -188,8 +206,13 @@ impl<R: GhCommandRunner> GhTicketSource<R> {
         parse_gh_issue_json(repo, &output.stdout)
     }
 
-    /// Synchronously claims a Ticket by assigning it to `@me`.
-    pub fn claim_sync(&self, repo: &RepoSlug, number: u64) -> Result<(), CoreError> {
+    fn run_claim(&self, repo: &RepoSlug, number: u64) -> Result<(), CoreError> {
+        if number == 0 {
+            return Err(CoreError::InvalidDispatchRequest {
+                field: "issue_number".to_string(),
+                message: "issue number must be positive".to_string(),
+            });
+        }
         let args = vec![
             "issue".to_string(),
             "edit".to_string(),
@@ -200,7 +223,7 @@ impl<R: GhCommandRunner> GhTicketSource<R> {
             "@me".to_string(),
         ];
         let output = self.runner.run(&args, None)?;
-        if output.exit_code != 0 {
+        if !output.is_success() {
             return Err(CoreError::backend(
                 format!("gh claim {repo}#{number}"),
                 non_empty_error(&output),
@@ -209,8 +232,19 @@ impl<R: GhCommandRunner> GhTicketSource<R> {
         Ok(())
     }
 
-    /// Synchronously posts a comment body via `--body-file -` on stdin.
-    pub fn comment_sync(&self, repo: &RepoSlug, number: u64, body: &str) -> Result<(), CoreError> {
+    fn run_comment(&self, repo: &RepoSlug, number: u64, body: &str) -> Result<(), CoreError> {
+        if number == 0 {
+            return Err(CoreError::InvalidDispatchRequest {
+                field: "issue_number".to_string(),
+                message: "issue number must be positive".to_string(),
+            });
+        }
+        if body.trim().is_empty() {
+            return Err(CoreError::InvalidDispatchRequest {
+                field: "comment_body".to_string(),
+                message: "comment body cannot be empty".to_string(),
+            });
+        }
         let args = vec![
             "issue".to_string(),
             "comment".to_string(),
@@ -221,7 +255,7 @@ impl<R: GhCommandRunner> GhTicketSource<R> {
             "-".to_string(),
         ];
         let output = self.runner.run(&args, Some(body))?;
-        if output.exit_code != 0 {
+        if !output.is_success() {
             return Err(CoreError::backend(
                 format!("gh comment {repo}#{number}"),
                 non_empty_error(&output),
@@ -233,7 +267,7 @@ impl<R: GhCommandRunner> GhTicketSource<R> {
 
 impl<R: GhCommandRunner> TicketSource for GhTicketSource<R> {
     fn list_open<'a>(&'a self, repo: &'a RepoSlug) -> TicketFuture<'a, Vec<TicketRecord>> {
-        Box::pin(async move { self.list_open_sync(repo) })
+        Box::pin(async move { self.run_list_open(repo) })
     }
 
     fn get<'a>(
@@ -241,11 +275,11 @@ impl<R: GhCommandRunner> TicketSource for GhTicketSource<R> {
         repo: &'a RepoSlug,
         number: u64,
     ) -> TicketFuture<'a, Option<TicketRecord>> {
-        Box::pin(async move { self.get_sync(repo, number) })
+        Box::pin(async move { self.run_get(repo, number) })
     }
 
     fn claim<'a>(&'a self, repo: &'a RepoSlug, number: u64) -> TicketFuture<'a, ()> {
-        Box::pin(async move { self.claim_sync(repo, number) })
+        Box::pin(async move { self.run_claim(repo, number) })
     }
 
     fn comment<'a>(
@@ -254,7 +288,7 @@ impl<R: GhCommandRunner> TicketSource for GhTicketSource<R> {
         number: u64,
         body: &'a str,
     ) -> TicketFuture<'a, ()> {
-        Box::pin(async move { self.comment_sync(repo, number, body) })
+        Box::pin(async move { self.run_comment(repo, number, body) })
     }
 }
 
@@ -267,11 +301,15 @@ fn non_empty_error(output: &CommandOutput) -> String {
     if !stdout.is_empty() {
         return stdout.to_string();
     }
-    format!("gh exited with code {}", output.exit_code)
+    match output.exit_code {
+        Some(code) => format!("gh exited with code {code}"),
+        None => "gh terminated by signal".to_string(),
+    }
 }
 
+/// Matches explicit GitHub CLI HTTP 404 markers without false-matching issue `#404` URLs in other errors.
 fn is_not_found_stderr(stderr: &str) -> bool {
-    stderr.contains("404") || stderr.contains("Not Found")
+    stderr.contains("HTTP 404") || stderr.contains("404 Not Found")
 }
 
 /// Loads `~/.config/code-buddy/config.toml`, returning default settings if the file does not exist (PROG-074).
@@ -285,26 +323,43 @@ pub fn load_tickets_config() -> Result<TicketsConfig, CoreError> {
 
 /// Loads a `TicketsConfig` from `path`, returning defaults on `NotFound` and errors on malformed TOML.
 pub fn load_tickets_config_from_path(path: &Path) -> Result<TicketsConfig, CoreError> {
-    match fs::read_to_string(path) {
-        Ok(contents) => parse_tickets_config(&contents),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(TicketsConfig::default()),
-        Err(err) => Err(CoreError::InvalidConfig {
-            key: path.to_string_lossy().into_owned(),
-            message: err.to_string(),
-        }),
+    let mut config = match fs::read_to_string(path) {
+        Ok(contents) => parse_tickets_config(&contents)?,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(TicketsConfig::default()),
+        Err(err) => {
+            return Err(CoreError::InvalidConfig {
+                key: path.to_string_lossy().into_owned(),
+                message: err.to_string(),
+            });
+        }
+    };
+
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_str = home.to_string_lossy();
+        for configured_path in config.repo_paths.values_mut() {
+            if let Some(stripped) = configured_path.strip_prefix("~/") {
+                *configured_path = format!("{home_str}/{stripped}");
+            }
+        }
     }
+
+    Ok(config)
 }
 
 /// Parses a `gh api` open-issues JSON response (single array or `--paginate --slurp` nested page arrays).
 ///
-/// Pull requests included by GitHub's `/issues` endpoint are filtered out automatically.
+/// Pull requests included by GitHub's `/issues` endpoint are filtered out automatically, and
+/// duplicate issue numbers across offset pages are deduplicated.
 pub fn parse_gh_issues_json(
     repo: &RepoSlug,
     json_source: &str,
 ) -> Result<Vec<TicketRecord>, CoreError> {
     let trimmed = json_source.trim();
     if trimmed.is_empty() {
-        return Ok(Vec::new());
+        return Err(CoreError::backend(
+            "parse gh issues JSON",
+            "empty JSON response from gh CLI",
+        ));
     }
 
     let root = parse_json(trimmed)?;
@@ -316,17 +371,22 @@ pub fn parse_gh_issues_json(
     };
 
     let mut records = Vec::new();
+    let mut seen_numbers = HashSet::new();
     for item in items {
         match item {
             JsonValue::Array(page) => {
                 for issue_value in page {
-                    if let Some(record) = convert_issue_value(repo, &issue_value)? {
+                    if let Some(record) = convert_issue_value(repo, &issue_value)?
+                        && seen_numbers.insert(record.number)
+                    {
                         records.push(record);
                     }
                 }
             }
             JsonValue::Object(_) => {
-                if let Some(record) = convert_issue_value(repo, &item)? {
+                if let Some(record) = convert_issue_value(repo, &item)?
+                    && seen_numbers.insert(record.number)
+                {
                     records.push(record);
                 }
             }
@@ -447,12 +507,12 @@ fn convert_issue_value(
             let total = summary
                 .get("total")
                 .and_then(JsonValue::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
+                .and_then(|value| u32::try_from(value).ok())
                 .unwrap_or(0);
             let completed = summary
                 .get("completed")
                 .and_then(JsonValue::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
+                .and_then(|value| u32::try_from(value).ok())
                 .unwrap_or(0);
             (total, completed)
         })
@@ -463,7 +523,7 @@ fn convert_issue_value(
         .and_then(JsonValue::as_object)
         .and_then(|summary| summary.get("blocked_by"))
         .and_then(JsonValue::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
+        .and_then(|value| u32::try_from(value).ok())
         .unwrap_or(0);
 
     let blocked_by_numbers = extract_fallback_blockers(&body);
@@ -491,11 +551,11 @@ fn parse_trailing_issue_number(url: &str) -> Option<u64> {
     segment.parse::<u64>().ok().filter(|&n| n > 0)
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum JsonValue {
     Null,
     Bool(bool),
-    Number(f64, Option<u64>),
+    Number(Option<u64>),
     String(String),
     Array(Vec<JsonValue>),
     Object(HashMap<String, JsonValue>),
@@ -511,7 +571,7 @@ impl JsonValue {
 
     fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Number(_, exact_u64) => *exact_u64,
+            Self::Number(exact_u64) => *exact_u64,
             _ => None,
         }
     }
@@ -536,6 +596,7 @@ struct JsonParser<'a> {
     pos: usize,
 }
 
+// shortcut: self-contained RFC 8259 parser keeps Cargo.toml/Cargo.lock untouched across parallel branches.
 fn parse_json(input: &str) -> Result<JsonValue, CoreError> {
     let mut parser = JsonParser {
         bytes: input.as_bytes(),
@@ -605,7 +666,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<JsonValue, CoreError> {
-        self.pos += 1; // skip '{'
+        self.pos += 1;
         self.skip_whitespace();
         let mut map = HashMap::new();
         if self.peek() == Some(b'}') {
@@ -639,7 +700,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue, CoreError> {
-        self.pos += 1; // skip '['
+        self.pos += 1;
         self.skip_whitespace();
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
@@ -693,7 +754,6 @@ impl<'a> JsonParser<'a> {
                         b'u' => {
                             let code_unit = self.parse_hex4()?;
                             if (0xD800..=0xDBFF).contains(&code_unit) {
-                                // High surrogate must be followed by `\uXXXX` low surrogate.
                                 if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
                                     return Err(self.error("missing low surrogate escape"));
                                 }
@@ -742,6 +802,9 @@ impl<'a> JsonParser<'a> {
         let Some(hex_bytes) = self.bytes.get(self.pos..self.pos + 4) else {
             return Err(self.error("truncated \\uXXXX escape"));
         };
+        if !hex_bytes.iter().all(u8::is_ascii_hexdigit) {
+            return Err(self.error("invalid hex digits in \\uXXXX escape"));
+        }
         let hex_str =
             std::str::from_utf8(hex_bytes).map_err(|_| self.error("non-UTF-8 hex escape"))?;
         let value = u16::from_str_radix(hex_str, 16)
@@ -756,11 +819,18 @@ impl<'a> JsonParser<'a> {
             self.pos += 1;
         }
         let digits_start = self.pos;
-        while let Some(byte) = self.peek() {
-            if byte.is_ascii_digit() {
-                self.pos += 1;
-            } else {
-                break;
+        if self.peek() == Some(b'0') {
+            self.pos += 1;
+            if self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                return Err(self.error("leading zeros are not allowed in JSON numbers"));
+            }
+        } else {
+            while let Some(byte) = self.peek() {
+                if byte.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
             }
         }
         if self.pos == digits_start {
@@ -806,11 +876,14 @@ impl<'a> JsonParser<'a> {
         let float_val = number_str
             .parse::<f64>()
             .map_err(|_| self.error("invalid floating-point JSON number"))?;
+        if !float_val.is_finite() {
+            return Err(self.error("non-finite JSON number"));
+        }
         let exact_u64 = if is_integer && !number_str.starts_with('-') {
             number_str.parse::<u64>().ok()
         } else {
             None
         };
-        Ok(JsonValue::Number(float_val, exact_u64))
+        Ok(JsonValue::Number(exact_u64))
     }
 }

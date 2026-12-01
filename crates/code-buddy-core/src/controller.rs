@@ -176,24 +176,29 @@ impl CockpitController {
             .position(|candidate| candidate.id == session_id)
             .ok_or(CoreError::UnknownSession(session_id))?;
 
+        let mut detached_sessions = Vec::new();
         for session in &mut self.sessions {
             if session.linked_ticket_id.as_ref() == Some(&ticket_id) && session.id != session_id {
                 session.linked_ticket_id = None;
+                detached_sessions.push(session.id);
             }
         }
         self.sessions[session_index].linked_ticket_id = Some(ticket_id.clone());
 
-        if let Some(buddy) = self
-            .buddies
-            .iter_mut()
-            .find(|candidate| candidate.session_id == session_id)
-        {
-            buddy.note = buddy_note;
+        for buddy in &mut self.buddies {
+            if detached_sessions.contains(&buddy.session_id) {
+                buddy.note = None;
+            } else if buddy.session_id == session_id {
+                buddy.note = buddy_note.clone();
+            }
         }
 
         for ticket in &mut self.tickets {
             if ticket.linked_session_id == Some(session_id) && ticket.id != ticket_id {
                 ticket.linked_session_id = None;
+                if ticket.state == TicketState::Active {
+                    ticket.state = TicketState::Frontier;
+                }
             }
             if ticket.id == ticket_id {
                 ticket.linked_session_id = Some(session_id);
@@ -292,6 +297,9 @@ impl CockpitController {
         for ticket in &mut self.tickets {
             if ticket.linked_session_id == Some(session_id) {
                 ticket.linked_session_id = None;
+                if ticket.state == TicketState::Active {
+                    ticket.state = TicketState::Frontier;
+                }
             }
         }
 

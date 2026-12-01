@@ -36,7 +36,7 @@ const MAX_DISPATCH_SESSION_TITLE_LEN: usize = 44;
 /// Boxed `Send` future returned by async `TicketSource` trait methods so the trait stays object-safe.
 pub type TicketFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, CoreError>> + Send + 'a>>;
 
-/// Validated `owner/repo` GitHub repository slug.
+/// Validated, ASCII-lowercased `owner/repo` GitHub repository slug.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RepoSlug {
     owner: String,
@@ -44,7 +44,7 @@ pub struct RepoSlug {
 }
 
 impl RepoSlug {
-    /// Validates and parses an `owner/repo` repository slug, rejecting traversal or malformed input.
+    /// Validates and normalizes an `owner/repo` repository slug, rejecting traversal or malformed input.
     pub fn parse(raw: &str) -> Result<Self, CoreError> {
         let trimmed = raw.trim();
         let mut parts = trimmed.split('/');
@@ -58,17 +58,17 @@ impl RepoSlug {
             return Err(CoreError::InvalidRepoSlug(raw.to_string()));
         }
         Ok(Self {
-            owner: owner.to_string(),
-            name: name.to_string(),
+            owner: owner.to_ascii_lowercase(),
+            name: name.to_ascii_lowercase(),
         })
     }
 
-    /// Returns the repository owner segment.
+    /// Returns the normalized repository owner segment.
     pub fn owner(&self) -> &str {
         &self.owner
     }
 
-    /// Returns the repository name segment.
+    /// Returns the normalized repository name segment.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -81,6 +81,12 @@ impl RepoSlug {
     /// Builds the canonical `TicketId` (`owner/repo#<number>`) for an issue in this repository.
     pub fn ticket_id(&self, number: u64) -> TicketId {
         TicketId::new(format!("{}/{}#{number}", self.owner, self.name))
+    }
+
+    /// Extracts the `RepoSlug` prefix from a canonical `TicketId` (`owner/repo#<number>`).
+    pub fn from_ticket_id(ticket_id: &TicketId) -> Option<Self> {
+        let (repo_part, _number_part) = ticket_id.as_str().rsplit_once('#')?;
+        Self::parse(repo_part).ok()
     }
 }
 
@@ -97,6 +103,21 @@ fn is_valid_slug_segment(segment: &str) -> bool {
     segment
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn is_valid_host_alias(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && host
+            .bytes()
+            .all(|byte| !byte.is_ascii_whitespace() && !byte.is_ascii_control())
+}
+
+fn is_valid_agent_command(command: &str) -> bool {
+    !command.is_empty()
+        && command
+            .bytes()
+            .all(|byte| !byte.is_ascii_whitespace() && !byte.is_ascii_control())
 }
 
 /// Rich Ticket metadata returned by a `TicketSource` adapter.
@@ -177,12 +198,14 @@ pub enum TicketFilter {
     AllWatchedRepos,
 }
 
-/// A Ticket classified into a Tickets Panel section alongside any linked live Session.
+/// A Ticket classified into a Tickets Panel section alongside any linked live Session and active blocker count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupedTicket {
     pub record: TicketRecord,
     pub state: TicketState,
     pub linked_session_id: Option<SessionId>,
+    /// Effective open blocker count (native GitHub count when nonzero, otherwise open fallback references).
+    pub active_blocker_count: u32,
 }
 
 /// Open Tickets grouped into the three canonical Tickets Panel sections.
@@ -235,31 +258,45 @@ pub fn group_tickets(
             }
         }
 
+        let open_in_repo = open_numbers_by_repo.get(&record.repository);
+        let open_fallback_count = record
+            .blocked_by_numbers
+            .iter()
+            .filter(|&&blocker_number| {
+                blocker_number != record.number
+                    && open_in_repo.is_some_and(|open_set| open_set.contains(&blocker_number))
+            })
+            .count();
+        let fallback_count_u32 = u32::try_from(open_fallback_count).unwrap_or(u32::MAX);
+        let active_blocker_count = if record.open_blocker_count > 0 {
+            record.open_blocker_count
+        } else {
+            fallback_count_u32
+        };
+
         if let Some(&session_id) = linked_sessions.get(&record.id) {
             grouped.active.push(GroupedTicket {
                 record: record.clone(),
                 state: TicketState::Active,
                 linked_session_id: Some(session_id),
+                active_blocker_count,
             });
             continue;
         }
 
-        let open_in_repo = open_numbers_by_repo.get(&record.repository);
-        let has_open_fallback_blocker = record.blocked_by_numbers.iter().any(|blocker_number| {
-            open_in_repo.is_some_and(|open_set| open_set.contains(blocker_number))
-        });
-
-        if record.open_blocker_count > 0 || has_open_fallback_blocker {
+        if active_blocker_count > 0 {
             grouped.blocked.push(GroupedTicket {
                 record: record.clone(),
                 state: TicketState::Blocked,
                 linked_session_id: None,
+                active_blocker_count,
             });
         } else {
             grouped.frontier.push(GroupedTicket {
                 record: record.clone(),
                 state: TicketState::Frontier,
                 linked_session_id: None,
+                active_blocker_count: 0,
             });
         }
     }
@@ -294,23 +331,34 @@ pub fn group_tickets(
 pub fn extract_fallback_blockers(body: &str) -> Vec<u64> {
     let mut blockers = Vec::new();
     for line in body.lines() {
-        let trimmed = line.trim();
-        let lower = trimmed.to_ascii_lowercase();
+        let lower = line.trim().to_ascii_lowercase();
         let Some(rest) = lower.strip_prefix("blocked by:") else {
             continue;
         };
-        let mut cursor = rest;
-        while let Some(hash_index) = cursor.find('#') {
-            let after_hash = &cursor[hash_index + 1..];
-            let digits_len = after_hash.bytes().take_while(u8::is_ascii_digit).count();
-            if digits_len > 0
-                && let Ok(number) = after_hash[..digits_len].parse::<u64>()
-                && number > 0
-                && !blockers.contains(&number)
-            {
-                blockers.push(number);
+        let bytes = rest.as_bytes();
+        let mut cursor = 0;
+        while cursor < bytes.len() {
+            if bytes[cursor] == b'#' {
+                let valid_boundary = cursor == 0
+                    || matches!(bytes[cursor - 1], b' ' | b'\t' | b',' | b';' | b'(' | b'[');
+                if valid_boundary {
+                    let digit_start = cursor + 1;
+                    let mut digit_end = digit_start;
+                    while digit_end < bytes.len() && bytes[digit_end].is_ascii_digit() {
+                        digit_end += 1;
+                    }
+                    if digit_end > digit_start
+                        && let Ok(number) = rest[digit_start..digit_end].parse::<u64>()
+                        && number > 0
+                        && !blockers.contains(&number)
+                    {
+                        blockers.push(number);
+                    }
+                    cursor = digit_end;
+                    continue;
+                }
             }
-            cursor = &after_hash[digits_len..];
+            cursor += 1;
         }
     }
     blockers
@@ -360,9 +408,10 @@ pub fn default_config_path(home_dir: &Path) -> PathBuf {
 
 /// Parses `~/.config/code-buddy/config.toml` into a validated `TicketsConfig` (PROG-075).
 ///
-/// Supports `[tickets]`, `[dispatch]`, and `[repos]` tables (as well as top-level fallbacks for
-/// `watched_repos`, `default_host`, and `default_agent`), single- and multi-line string arrays,
-/// `#` comments, and quoted keys.
+/// Strictly validates `[tickets]`, `[dispatch]`, `[repos]`, and top-level keys (`watched_repos`,
+/// `default_host`, `default_agent`). Unrecognized sections (such as `[hosts]` or `[mcp]`) are
+/// skipped cleanly so sibling features can store richer TOML in the same file.
+// shortcut: minimal TOML subset parser avoids adding a `toml` dependency to zero-dep `code-buddy-core`.
 pub fn parse_tickets_config(toml_source: &str) -> Result<TicketsConfig, CoreError> {
     let mut config = TicketsConfig::default();
     let mut current_section = String::new();
@@ -378,6 +427,20 @@ pub fn parse_tickets_config(toml_source: &str) -> Result<TicketsConfig, CoreErro
         }
 
         if let Some(after_open) = stripped.strip_prefix('[') {
+            if after_open.starts_with('[') {
+                // Skip TOML array-of-tables headers such as `[[hosts]]` belonging to other modules.
+                if let Some(inner) = after_open
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix("]]"))
+                {
+                    let trimmed_section = inner.trim();
+                    if !trimmed_section.is_empty() {
+                        current_section = format!("[[{trimmed_section}]]");
+                        line_index += 1;
+                        continue;
+                    }
+                }
+            }
             let Some(section_name) = after_open.strip_suffix(']') else {
                 return Err(CoreError::InvalidConfig {
                     key: format!("line {line_number}"),
@@ -396,6 +459,12 @@ pub fn parse_tickets_config(toml_source: &str) -> Result<TicketsConfig, CoreErro
             continue;
         }
 
+        if !is_known_tickets_section(&current_section) {
+            // Skip entries inside foreign sections (for example `[hosts]` or `[mcp]`) without failing on richer TOML.
+            line_index += 1;
+            continue;
+        }
+
         let Some((raw_key, raw_value_first_line)) = split_toml_key_value(stripped) else {
             return Err(CoreError::InvalidConfig {
                 key: format!("line {line_number}"),
@@ -406,7 +475,6 @@ pub fn parse_tickets_config(toml_source: &str) -> Result<TicketsConfig, CoreErro
         let key = parse_toml_key(raw_key, line_number)?;
         let mut combined_value = raw_value_first_line.trim().to_string();
 
-        // Accumulate multi-line arrays until the closing `]` outside string literals.
         if combined_value.starts_with('[') && !array_brackets_balanced(&combined_value) {
             while !array_brackets_balanced(&combined_value) {
                 line_index += 1;
@@ -435,6 +503,10 @@ pub fn parse_tickets_config(toml_source: &str) -> Result<TicketsConfig, CoreErro
     }
 
     Ok(config)
+}
+
+fn is_known_tickets_section(section: &str) -> bool {
+    matches!(section, "" | "tickets" | "dispatch" | "repos")
 }
 
 fn apply_config_entry(
@@ -468,10 +540,12 @@ fn apply_config_entry(
         ("" | "dispatch", "default_host") => {
             let host = parse_toml_string(raw_value, &qualified_key, line_number)?;
             let trimmed = host.trim();
-            if trimmed.is_empty() {
+            if !is_valid_host_alias(trimmed) {
                 return Err(CoreError::InvalidConfig {
                     key: qualified_key,
-                    message: format!("default_host cannot be empty at line {line_number}"),
+                    message: format!(
+                        "default_host `{trimmed}` must be non-empty, contain no whitespace, and not start with `-` (line {line_number})"
+                    ),
                 });
             }
             config.default_host = HostId::new(trimmed);
@@ -479,10 +553,12 @@ fn apply_config_entry(
         ("" | "dispatch", "default_agent") => {
             let agent = parse_toml_string(raw_value, &qualified_key, line_number)?;
             let trimmed = agent.trim();
-            if trimmed.is_empty() {
+            if !is_valid_agent_command(trimmed) {
                 return Err(CoreError::InvalidConfig {
                     key: qualified_key,
-                    message: format!("default_agent cannot be empty at line {line_number}"),
+                    message: format!(
+                        "default_agent `{trimmed}` must be a single command name or path without whitespace (line {line_number})"
+                    ),
                 });
             }
             config.default_agent = trimmed.to_string();
@@ -494,29 +570,37 @@ fn apply_config_entry(
             })?;
             let path = parse_toml_string(raw_value, &qualified_key, line_number)?;
             let trimmed = path.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed.contains('\0') {
                 return Err(CoreError::InvalidConfig {
                     key: qualified_key,
-                    message: format!("repo path cannot be empty at line {line_number}"),
+                    message: format!(
+                        "repo path cannot be empty or contain NUL at line {line_number}"
+                    ),
                 });
             }
             config.repo_paths.insert(slug, trimmed.to_string());
         }
+        ("tickets" | "dispatch", _) => {
+            return Err(CoreError::InvalidConfig {
+                key: qualified_key,
+                message: format!("unknown config key at line {line_number}"),
+            });
+        }
         _ => {
-            // Preserve forward compatibility with unrelated sections (such as [hosts] or [mcp]).
+            // Top-level keys belonging to other features stay allowed for forward compatibility.
         }
     }
 
     Ok(())
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
+/// Visits every byte in `input` outside single- and double-quoted TOML string literals.
+fn find_unquoted_byte(input: &str, target: u8) -> Option<usize> {
     let mut in_double_quotes = false;
     let mut in_single_quotes = false;
     let mut escaped = false;
 
-    for (index, &byte) in bytes.iter().enumerate() {
+    for (index, byte) in input.bytes().enumerate() {
         if escaped {
             escaped = false;
             continue;
@@ -538,46 +622,23 @@ fn strip_toml_comment(line: &str) -> &str {
         match byte {
             b'"' => in_double_quotes = true,
             b'\'' => in_single_quotes = true,
-            b'#' => return &line[..index],
-            _ => {}
-        }
-    }
-    line
-}
-
-fn split_toml_key_value(line: &str) -> Option<(&str, &str)> {
-    let bytes = line.as_bytes();
-    let mut in_double_quotes = false;
-    let mut in_single_quotes = false;
-    let mut escaped = false;
-
-    for (index, &byte) in bytes.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double_quotes {
-            if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_double_quotes = false;
-            }
-            continue;
-        }
-        if in_single_quotes {
-            if byte == b'\'' {
-                in_single_quotes = false;
-            }
-            continue;
-        }
-        match byte {
-            b'"' => in_double_quotes = true,
-            b'\'' => in_single_quotes = true,
-            b'=' => return Some((line[..index].trim(), line[index + 1..].trim())),
+            found if found == target => return Some(index),
             _ => {}
         }
     }
     None
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    match find_unquoted_byte(line, b'#') {
+        Some(comment_index) => &line[..comment_index],
+        None => line,
+    }
+}
+
+fn split_toml_key_value(line: &str) -> Option<(&str, &str)> {
+    let equals_index = find_unquoted_byte(line, b'=')?;
+    Some((line[..equals_index].trim(), line[equals_index + 1..].trim()))
 }
 
 fn parse_toml_key(raw: &str, line_number: usize) -> Result<String, CoreError> {
@@ -592,7 +653,7 @@ fn parse_toml_key(raw: &str, line_number: usize) -> Result<String, CoreError> {
         parse_toml_string(trimmed, &format!("line {line_number}"), line_number)
     } else if trimmed
         .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
     {
         Ok(trimmed.to_string())
     } else {
@@ -631,8 +692,12 @@ fn array_brackets_balanced(value: &str) -> bool {
         match byte {
             b'"' => in_double_quotes = true,
             b'\'' => in_single_quotes = true,
-            b'[' => depth = depth.saturating_add(1),
+            b'[' => {
+                // Clamp nesting depth to usize::MAX rather than wrapping on pathological input.
+                depth = depth.saturating_add(1);
+            }
             b']' => {
+                // Clamp unmatched closing brackets to 0 so balance check remains panic-free.
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     return true;
@@ -800,12 +865,10 @@ pub struct DispatchPlan {
     pub worktree_parent_dir: String,
     pub worktree_path: String,
     pub branch_name: String,
-    pub setup_script_relative_path: String,
     pub host_id: HostId,
     pub agent_command: String,
     pub agent_args: Vec<String>,
     pub session_title: String,
-    pub initial_prompt: String,
     pub buddy_note: String,
 }
 
@@ -850,13 +913,13 @@ pub fn build_agent_invocation(agent_command: &str, initial_prompt: &str) -> Vec<
 }
 
 /// Validates `request` and computes the worktree path (`../<repo>-wt/issue-<n>`), branch (`cb/<n>-<slug>`),
-/// optional `.code-buddy/setup.sh` hook, and native CLI launch invocation.
+/// and native CLI launch invocation.
 pub fn plan_worktree_dispatch(request: &DispatchRequest) -> Result<DispatchPlan, CoreError> {
     let trimmed_root = request.repo_root.trim().trim_end_matches('/');
-    if trimmed_root.is_empty() {
+    if trimmed_root.is_empty() || trimmed_root.contains('\0') {
         return Err(CoreError::InvalidDispatchRequest {
             field: "repo_root".to_string(),
-            message: "repository checkout path cannot be empty".to_string(),
+            message: "repository checkout path cannot be empty or contain NUL".to_string(),
         });
     }
     if request.ticket.number == 0 {
@@ -866,16 +929,19 @@ pub fn plan_worktree_dispatch(request: &DispatchRequest) -> Result<DispatchPlan,
         });
     }
     let trimmed_agent = request.agent_command.trim();
-    if trimmed_agent.is_empty() {
+    if !is_valid_agent_command(trimmed_agent) {
         return Err(CoreError::InvalidDispatchRequest {
             field: "agent_command".to_string(),
-            message: "agent command cannot be empty".to_string(),
+            message: "agent command must be a single command name or path without whitespace"
+                .to_string(),
         });
     }
-    if request.host_id.as_str().trim().is_empty() {
+    let trimmed_host = request.host_id.as_str().trim();
+    if !is_valid_host_alias(trimmed_host) {
         return Err(CoreError::InvalidDispatchRequest {
             field: "host_id".to_string(),
-            message: "host cannot be empty".to_string(),
+            message: "host must be non-empty, contain no whitespace, and not start with `-`"
+                .to_string(),
         });
     }
 
@@ -890,14 +956,14 @@ pub fn plan_worktree_dispatch(request: &DispatchRequest) -> Result<DispatchPlan,
         })?;
     let parent_dir = root_path
         .parent()
-        .filter(|p| !p.as_os_str().is_empty())
+        .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or_else(|| CoreError::InvalidDispatchRequest {
             field: "repo_root".to_string(),
             message: format!("repository path `{trimmed_root}` must have a parent directory"),
         })?;
 
-    let wt_parent = parent_dir.join(format!("{repo_dir_name}-wt"));
-    let wt_path = wt_parent.join(format!("issue-{}", request.ticket.number));
+    let worktree_parent_dir = parent_dir.join(format!("{repo_dir_name}-wt"));
+    let worktree_path = worktree_parent_dir.join(format!("issue-{}", request.ticket.number));
     let slug = slugify_issue_title(&request.ticket.title);
     let branch_name = format!("cb/{}-{slug}", request.ticket.number);
 
@@ -917,15 +983,13 @@ pub fn plan_worktree_dispatch(request: &DispatchRequest) -> Result<DispatchPlan,
         repository: request.ticket.repository.clone(),
         issue_number: request.ticket.number,
         repo_root: trimmed_root.to_string(),
-        worktree_parent_dir: wt_parent.to_string_lossy().into_owned(),
-        worktree_path: wt_path.to_string_lossy().into_owned(),
+        worktree_parent_dir: worktree_parent_dir.to_string_lossy().into_owned(),
+        worktree_path: worktree_path.to_string_lossy().into_owned(),
         branch_name,
-        setup_script_relative_path: WORKTREE_SETUP_HOOK_RELATIVE_PATH.to_string(),
-        host_id: request.host_id.clone(),
+        host_id: HostId::new(trimmed_host),
         agent_command: trimmed_agent.to_string(),
         agent_args,
         session_title,
-        initial_prompt,
         buddy_note,
     })
 }
@@ -935,6 +999,7 @@ fn truncate_display_title(title: &str, max_chars: usize) -> String {
     if char_count <= max_chars {
         return title.to_string();
     }
+    // Clamp prefix length to 0 if max_chars is 0 so ellipsis rendering never underflows.
     let prefix: String = title.chars().take(max_chars.saturating_sub(1)).collect();
     format!("{prefix}…")
 }
@@ -963,39 +1028,37 @@ impl SimTicketSource {
     }
 
     /// Seeds or replaces a Ticket record in the simulated store.
-    pub fn seed_ticket(&self, record: TicketRecord) {
-        if let Ok(mut guard) = self.state.lock() {
-            if let Some(existing) = guard.tickets.iter_mut().find(|candidate| {
-                candidate.repository == record.repository && candidate.number == record.number
-            }) {
-                *existing = record;
-            } else {
-                guard.tickets.push(record);
-            }
+    pub fn seed_ticket(&self, record: TicketRecord) -> Result<(), CoreError> {
+        let mut guard = self.lock_state()?;
+        if let Some(existing) = guard.tickets.iter_mut().find(|candidate| {
+            candidate.repository == record.repository && candidate.number == record.number
+        }) {
+            *existing = record;
+        } else {
+            guard.tickets.push(record);
         }
+        Ok(())
     }
 
     /// Injects a failure on the next `TicketSource` call.
-    pub fn fail_next_call(&self, context: impl Into<String>, message: impl Into<String>) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.fail_next = Some((context.into(), message.into()));
-        }
+    pub fn fail_next_call(
+        &self,
+        context: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Result<(), CoreError> {
+        let mut guard = self.lock_state()?;
+        guard.fail_next = Some((context.into(), message.into()));
+        Ok(())
     }
 
     /// Returns all `(repo, number)` pairs recorded by `claim`.
-    pub fn claimed_tickets(&self) -> Vec<(RepoSlug, u64)> {
-        self.state
-            .lock()
-            .map(|guard| guard.claimed.clone())
-            .unwrap_or_default()
+    pub fn claimed_tickets(&self) -> Result<Vec<(RepoSlug, u64)>, CoreError> {
+        Ok(self.lock_state()?.claimed.clone())
     }
 
     /// Returns all `(repo, number, body)` tuples recorded by `comment`.
-    pub fn recorded_comments(&self) -> Vec<(RepoSlug, u64, String)> {
-        self.state
-            .lock()
-            .map(|guard| guard.comments.clone())
-            .unwrap_or_default()
+    pub fn recorded_comments(&self) -> Result<Vec<(RepoSlug, u64, String)>, CoreError> {
+        Ok(self.lock_state()?.comments.clone())
     }
 
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, SimTicketState>, CoreError> {
@@ -1008,19 +1071,18 @@ impl SimTicketSource {
 #[cfg(any(test, feature = "sim"))]
 impl TicketSource for SimTicketSource {
     fn list_open<'a>(&'a self, repo: &'a RepoSlug) -> TicketFuture<'a, Vec<TicketRecord>> {
-        let result = self.lock_state().and_then(|mut guard| {
+        Box::pin(async move {
+            let mut guard = self.lock_state()?;
             if let Some((context, message)) = guard.fail_next.take() {
                 return Err(CoreError::backend(context, message));
             }
-            let open = guard
+            Ok(guard
                 .tickets
                 .iter()
                 .filter(|ticket| ticket.is_open && &ticket.repository == repo)
                 .cloned()
-                .collect();
-            Ok(open)
-        });
-        Box::pin(async move { result })
+                .collect())
+        })
     }
 
     fn get<'a>(
@@ -1028,29 +1090,28 @@ impl TicketSource for SimTicketSource {
         repo: &'a RepoSlug,
         number: u64,
     ) -> TicketFuture<'a, Option<TicketRecord>> {
-        let result = self.lock_state().and_then(|mut guard| {
+        Box::pin(async move {
+            let mut guard = self.lock_state()?;
             if let Some((context, message)) = guard.fail_next.take() {
                 return Err(CoreError::backend(context, message));
             }
-            let found = guard
+            Ok(guard
                 .tickets
                 .iter()
                 .find(|ticket| &ticket.repository == repo && ticket.number == number)
-                .cloned();
-            Ok(found)
-        });
-        Box::pin(async move { result })
+                .cloned())
+        })
     }
 
     fn claim<'a>(&'a self, repo: &'a RepoSlug, number: u64) -> TicketFuture<'a, ()> {
-        let result = self.lock_state().and_then(|mut guard| {
+        Box::pin(async move {
+            let mut guard = self.lock_state()?;
             if let Some((context, message)) = guard.fail_next.take() {
                 return Err(CoreError::backend(context, message));
             }
             guard.claimed.push((repo.clone(), number));
             Ok(())
-        });
-        Box::pin(async move { result })
+        })
     }
 
     fn comment<'a>(
@@ -1059,7 +1120,8 @@ impl TicketSource for SimTicketSource {
         number: u64,
         body: &'a str,
     ) -> TicketFuture<'a, ()> {
-        let result = self.lock_state().and_then(|mut guard| {
+        Box::pin(async move {
+            let mut guard = self.lock_state()?;
             if let Some((context, message)) = guard.fail_next.take() {
                 return Err(CoreError::backend(context, message));
             }
@@ -1067,7 +1129,6 @@ impl TicketSource for SimTicketSource {
                 .comments
                 .push((repo.clone(), number, body.to_string()));
             Ok(())
-        });
-        Box::pin(async move { result })
+        })
     }
 }
