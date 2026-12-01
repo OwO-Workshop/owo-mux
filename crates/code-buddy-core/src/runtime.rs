@@ -547,7 +547,21 @@ where
         }
         match self.terminals.get(&session_id) {
             Some(terminal) => Ok(terminal.size()),
-            None => Ok(self.viewport_size),
+            None => Err(CoreError::UnknownSession(session_id)),
+        }
+    }
+
+    /// Returns `(bracketed_paste_enabled, application_cursor_keys_enabled)` for `session_id` before any write (`PROG-064`).
+    pub fn session_terminal_modes(&self, session_id: SessionId) -> Result<(bool, bool), CoreError> {
+        if self.controller.session(session_id).is_none() {
+            return Err(CoreError::UnknownSession(session_id));
+        }
+        match self.terminals.get(&session_id) {
+            Some(terminal) => Ok((
+                terminal.bracketed_paste_enabled()?,
+                terminal.application_cursor_keys_enabled()?,
+            )),
+            None => Ok((false, false)),
         }
     }
 

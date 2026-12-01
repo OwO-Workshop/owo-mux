@@ -20,7 +20,7 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::host_config::{CodeBuddyConfig, parse_toml_string, strip_toml_comment};
-use crate::input::{KeyModifiers, TerminalKeyInput, encode_key_input};
+use crate::input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
 use crate::json::{JsonValue, decode_base64, parse_json};
 use crate::runtime::CockpitRuntime;
 use crate::session_backend::SessionBackend;
@@ -234,11 +234,11 @@ impl From<BuddyError> for ControlError {
 /// Capability tier governing each Code Buddy MCP tool per `ADR-0004`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CapabilityTier {
-    /// Read-only inspection and non-mutating focus/window navigation (`focus_session`, `activate`, enabled by default).
+    /// Read-only inspection and non-mutating focus/window navigation (`focus_session`, `cycle_session`, `focus_next_attention`, `activate`, enabled by default).
     Read,
     /// Visual customization: Panels, Artifacts, Rust -> WASM Panels, themes, and Buddies (enabled by default).
     Customize,
-    /// High-privilege cross-session orchestration: `create_session`, `dispatch_ticket`, `send_keys` (fail-closed by default).
+    /// High-privilege cross-session orchestration: `create_session`, `close_session`, `dispatch_ticket`, `send_keys`, `read_terminal`, `quit` (fail-closed by default in MCP).
     Orchestrate,
 }
 
@@ -324,7 +324,7 @@ impl McpPolicy {
 /// Parsed `[mcp]` configuration loaded from `~/.config/code-buddy/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct McpConfig {
-    /// Explicitly opts into `orchestrate` tools (`create_session`, `dispatch_ticket`, `send_keys`). Defaults to `false`.
+    /// Explicitly opts into `orchestrate` MCP tools (`create_session`, `close_session`, `dispatch_ticket`, `send_keys`, `read_terminal`, `quit`). Defaults to `false`.
     pub allow_orchestrate: bool,
     /// Optional override for the control Unix domain socket path.
     pub socket_path: Option<PathBuf>,
@@ -738,15 +738,61 @@ pub fn parse_terminal_key_name(raw: &str) -> Result<TerminalKeyInput, ControlErr
     }
 
     let key = match rest {
-        "enter" | "return" => "enter",
-        "escape" | "esc" => "escape",
-        "tab" => "tab",
+        "enter" | "return" => {
+            if modifiers.control || (modifiers.alt && modifiers.shift) {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            "enter"
+        }
+        "escape" | "esc" => {
+            if modifiers.control || modifiers.alt || modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            "escape"
+        }
+        "tab" => {
+            if modifiers.control || modifiers.alt {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            "tab"
+        }
         "backtab" => {
+            if modifiers.control || modifiers.alt || modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
             modifiers.shift = true;
             "tab"
         }
-        "backspace" | "bs" => "backspace",
-        "space" => "space",
+        "backspace" | "bs" => {
+            if modifiers.control || modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            "backspace"
+        }
+        "space" => {
+            if modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
+            "space"
+        }
         "up" => "up",
         "down" => "down",
         "left" => "left",
@@ -765,6 +811,12 @@ pub fn parse_terminal_key_name(raw: &str) -> Result<TerminalKeyInput, ControlErr
                 && other.len() == 1
                 && other.as_bytes()[0].is_ascii_graphic() =>
         {
+            if modifiers.control && modifiers.shift {
+                return Err(ControlError::InvalidParams {
+                    tool: "send_keys".into(),
+                    message: format!("unsupported modifier combination for key `{raw}`"),
+                });
+            }
             other
         }
         _ => {
@@ -1756,16 +1808,14 @@ fn optional_session_id(
     }
 }
 
-/// Parses a JSON integer or `"session-<n>"` / `"<n>"` string into a validated `SessionId`.
-fn parse_session_id_json_value(tool: &str, value: &JsonValue) -> Result<SessionId, ControlError> {
-    let parsed = match value {
-        JsonValue::Integer(num) if *num > 0 => u64::try_from(*num).ok(),
-        JsonValue::String(raw) => {
-            let trimmed = raw.trim();
-            let numeric = trimmed.strip_prefix("session-").unwrap_or(trimmed);
-            numeric.parse::<u64>().ok().filter(|id| *id > 0)
-        }
-        _ => None,
+/// Parses a string session identifier (`"<n>"` or `"session-<n>"`, ASCII digits only, `>= 1`) into a `SessionId` (`RULE-027`).
+pub fn parse_session_id_str(tool: &str, raw: &str) -> Result<SessionId, ControlError> {
+    let trimmed = raw.trim();
+    let numeric = trimmed.strip_prefix("session-").unwrap_or(trimmed);
+    let parsed = if !numeric.is_empty() && numeric.bytes().all(|byte| byte.is_ascii_digit()) {
+        numeric.parse::<u64>().ok().filter(|id| *id > 0)
+    } else {
+        None
     };
     let Some(raw_id) = parsed else {
         return Err(ControlError::InvalidParams {
@@ -1776,19 +1826,61 @@ fn parse_session_id_json_value(tool: &str, value: &JsonValue) -> Result<SessionI
     Ok(SessionId::new(raw_id))
 }
 
-/// Extracts a required 1-based positive integer index field `key` (`>= 1`).
+/// Parses a JSON integer or `"session-<n>"` / `"<n>"` string into a validated `SessionId`.
+fn parse_session_id_json_value(tool: &str, value: &JsonValue) -> Result<SessionId, ControlError> {
+    match value {
+        JsonValue::Integer(num) if *num > 0 => {
+            u64::try_from(*num)
+                .map(SessionId::new)
+                .map_err(|_| ControlError::InvalidParams {
+                    tool: tool.into(),
+                    message: "`session_id` must be a positive integer or `session-<n>`".into(),
+                })
+        }
+        JsonValue::String(raw) => parse_session_id_str(tool, raw),
+        _ => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: "`session_id` must be a positive integer or `session-<n>`".into(),
+        }),
+    }
+}
+
+/// Parses a 1-based positive integer index string (`1..=i64::MAX`, ASCII digits only) (`RULE-027`).
+pub fn parse_one_based_index_str(tool: &str, raw: &str) -> Result<usize, ControlError> {
+    let trimmed = raw.trim();
+    let parsed_i64 = if !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        trimmed.parse::<i64>().ok().filter(|idx| *idx >= 1)
+    } else {
+        None
+    };
+    let Some(valid_i64) = parsed_i64 else {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!(
+                "expected 1-based positive integer <= {}, got `{raw}`",
+                i64::MAX
+            ),
+        });
+    };
+    usize::try_from(valid_i64).map_err(|_| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: "index exceeds platform range".into(),
+    })
+}
+
+/// Extracts a required 1-based positive integer index field `key` (`1..=i64::MAX`).
 fn require_one_based_index(
     tool: &str,
     args: &BTreeMap<String, JsonValue>,
     key: &str,
 ) -> Result<usize, ControlError> {
-    let Some(raw) = args.get(key).and_then(JsonValue::as_u64) else {
+    let Some(raw) = args.get(key).and_then(JsonValue::as_i64) else {
         return Err(ControlError::InvalidParams {
             tool: tool.into(),
             message: format!("field `{key}` must be a positive integer >= 1"),
         });
     };
-    if raw == 0 {
+    if raw < 1 {
         return Err(ControlError::InvalidParams {
             tool: tool.into(),
             message: format!("field `{key}` must be >= 1"),
@@ -1800,8 +1892,8 @@ fn require_one_based_index(
     })
 }
 
-/// Parses a `list_sessions` status filter string (`running`, `needs_attention`, `stopped`, or `error`), normalizing hyphens.
-fn parse_session_status(raw: &str) -> Result<SessionStatus, ControlError> {
+/// Parses a `list_sessions` status filter string (`running`, `needs_attention`, `stopped`, or `error`), normalizing hyphens (`RULE-027`).
+pub fn parse_session_status(raw: &str) -> Result<SessionStatus, ControlError> {
     match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
         "running" => Ok(SessionStatus::Running),
         "needs_attention" => Ok(SessionStatus::NeedsAttention),
@@ -1987,23 +2079,22 @@ pub fn resolve_target_session_id(
     session_id: Option<SessionId>,
     empty_error: &str,
 ) -> Result<SessionId, ControlError> {
-    match session_id {
-        Some(explicit) => {
-            if controller.session(explicit).is_none() {
-                return Err(ControlError::Core(CoreError::UnknownSession(explicit)));
-            }
-            Ok(explicit)
-        }
+    let candidate = match session_id {
+        Some(explicit) => explicit,
         None => controller
             .active_session_id()
-            .ok_or_else(|| ControlError::ExecutionFailed(empty_error.into())),
+            .ok_or_else(|| ControlError::ExecutionFailed(empty_error.into()))?,
+    };
+    if controller.session(candidate).is_none() {
+        return Err(ControlError::Core(CoreError::UnknownSession(candidate)));
     }
+    Ok(candidate)
 }
 
 /// Shared `send_keys` executor used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
 ///
-/// Validates all key names and resolves the target Session before writing any bytes (`PROG-064`).
-/// Sends `text` (respecting `bracketed_paste`), then each named key in `keys`, then `\r` when `enter` is set.
+/// Validates all key names, resolves the target Session, and queries terminal modes BEFORE writing
+/// any bytes (`PROG-064`), then sends the combined encoded payload in a single `send_raw_input` write.
 pub fn execute_send_keys<S: SessionBackend, T: TerminalBackend>(
     runtime: &mut CockpitRuntime<S, T>,
     session_id: Option<SessionId>,
@@ -2021,29 +2112,32 @@ pub fn execute_send_keys<S: SessionBackend, T: TerminalBackend>(
         .iter()
         .map(|name| parse_terminal_key_name(name))
         .collect::<Result<Vec<_>, _>>()?;
+    let (terminal_bracketed_paste, app_cursor_keys) = runtime.session_terminal_modes(target_id)?;
 
-    let mut sent_bytes: usize = 0;
+    let mut payload = Vec::new();
     if !text.is_empty() {
-        let count = if bracketed_paste {
-            runtime.send_paste_to_session(target_id, &text)?
+        if bracketed_paste {
+            payload.extend_from_slice(&encode_paste_bytes(&text, terminal_bracketed_paste));
         } else {
-            let payload = text.into_bytes();
-            let len = payload.len();
-            runtime.send_raw_input(target_id, &payload)?;
-            len
-        };
-        sent_bytes = sent_bytes.saturating_add(count);
+            payload.extend_from_slice(text.as_bytes());
+        }
     }
-
     for key_input in &parsed_keys {
-        let count = runtime.send_key_to_session(target_id, key_input)?;
-        sent_bytes = sent_bytes.saturating_add(count);
+        let Some(encoded) = encode_key_input(key_input, app_cursor_keys) else {
+            return Err(ControlError::InvalidParams {
+                tool: "send_keys".into(),
+                message: format!("unsupported key `{}`", key_input.key),
+            });
+        };
+        payload.extend_from_slice(&encoded);
+    }
+    if enter {
+        payload.push(b'\r');
     }
 
-    if enter {
-        runtime.send_raw_input(target_id, b"\r")?;
-        // Clamp byte count telemetry at usize::MAX on pathological inputs (`PROG-072`).
-        sent_bytes = sent_bytes.saturating_add(1);
+    let sent_bytes = payload.len();
+    if !payload.is_empty() {
+        runtime.send_raw_input(target_id, &payload)?;
     }
 
     let mut out = BTreeMap::new();
@@ -2096,6 +2190,18 @@ pub fn execute_read_terminal<S: SessionBackend, T: TerminalBackend>(
     Ok(JsonValue::Object(out))
 }
 
+/// Serializes an optional Session ID with its live Buddy view, returning `JsonValue::Null` if absent (`RULE-027`).
+fn serialize_optional_session_by_id(
+    controller: &CockpitController,
+    buddies: &BuddyStateController,
+    now_ms: u64,
+    session_id: Option<SessionId>,
+) -> JsonValue {
+    session_id
+        .and_then(|id| execute_get_session_status(controller, buddies, now_ms, id).ok())
+        .unwrap_or(JsonValue::Null)
+}
+
 /// Shared serializer for `cycle_session` responses (`RULE-027`).
 pub fn serialize_cycle_result(
     controller: &CockpitController,
@@ -2105,15 +2211,6 @@ pub fn serialize_cycle_result(
     focused_id: SessionId,
     activated: bool,
 ) -> JsonValue {
-    let projected = buddies.project_buddies(controller, now_ms);
-    let session_json = controller
-        .session(focused_id)
-        .map_or(JsonValue::Null, |session| {
-            let buddy_view = projected
-                .iter()
-                .find(|buddy| buddy.session_id == session.id);
-            serialize_session_payload(session, controller.active_session_id(), buddy_view)
-        });
     let mut out = BTreeMap::new();
     out.insert("focused".into(), JsonValue::Bool(true));
     out.insert(
@@ -2121,7 +2218,10 @@ pub fn serialize_cycle_result(
         JsonValue::String(direction.as_str().into()),
     );
     out.insert("active_session_id".into(), session_id_to_json(focused_id));
-    out.insert("session".into(), session_json);
+    out.insert(
+        "session".into(),
+        serialize_optional_session_by_id(controller, buddies, now_ms, Some(focused_id)),
+    );
     out.insert("activated".into(), JsonValue::Bool(activated));
     JsonValue::Object(out)
 }
@@ -2135,14 +2235,6 @@ pub fn serialize_attention_result(
     activated: bool,
 ) -> JsonValue {
     let active_id = controller.active_session_id();
-    let session_json = focused_id
-        .and_then(|id| {
-            let session = controller.session(id)?;
-            let projected = buddies.project_buddies(controller, now_ms);
-            let buddy_view = projected.iter().find(|buddy| buddy.session_id == id);
-            Some(serialize_session_payload(session, active_id, buddy_view))
-        })
-        .unwrap_or(JsonValue::Null);
     let mut out = BTreeMap::new();
     out.insert("focused".into(), JsonValue::Bool(focused_id.is_some()));
     out.insert(
@@ -2152,7 +2244,10 @@ pub fn serialize_attention_result(
             None => JsonValue::Null,
         },
     );
-    out.insert("session".into(), session_json);
+    out.insert(
+        "session".into(),
+        serialize_optional_session_by_id(controller, buddies, now_ms, focused_id),
+    );
     out.insert(
         "activated".into(),
         JsonValue::Bool(focused_id.is_some() && activated),
@@ -2461,12 +2556,33 @@ fn parse_and_authorize_tool_call(
     ControlCommand::from_tool_call(tool_name, &arguments)
 }
 
+/// Returns `true` for the session/terminal commands exposed on the native `code-buddy ctl` (`ctl/call`) channel.
+fn is_ctl_tool_name(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "activate"
+            | "quit"
+            | "list_sessions"
+            | "focus_session"
+            | "cycle_session"
+            | "focus_next_attention"
+            | "create_session"
+            | "close_session"
+            | "send_keys"
+            | "read_terminal"
+    )
+}
+
 /// Validates a native `ctl/call` request arriving over the user-only `0o600` control socket.
 ///
-/// Enforces full `ControlCommand::from_tool_call` schema validation (`PROG-064`) while granting
-/// full local control to `code-buddy ctl` without weakening MCP `tools/call` fail-closed gating.
+/// Restricts `ctl/call` to the explicit `code-buddy ctl` command allowlist and enforces full
+/// `ControlCommand::from_tool_call` schema validation (`PROG-064`), while keeping MCP `tools/call`
+/// strictly fail-closed under `McpPolicy`.
 fn parse_ctl_call(params: &JsonValue) -> Result<ControlCommand, ControlError> {
     let (tool_name, arguments) = extract_call_params("ctl/call", params)?;
+    if !is_ctl_tool_name(tool_name) {
+        return Err(ControlError::UnknownTool(tool_name.to_string()));
+    }
     ControlCommand::from_tool_call(tool_name, &arguments)
 }
 
@@ -2903,8 +3019,9 @@ impl UiHeartbeat {
 /// Handles one JSON-RPC 2.0 request arriving directly on the `0o600` Unix control socket,
 /// delegating `"health"` to the non-blocking `health` callback without touching `dispatch`.
 ///
-/// Shares `parse_jsonrpc_envelope` and `parse_and_authorize_tool_call` with `McpServer` (`RULE-027`)
-/// so raw socket clients can never bypass the server's fail-closed `orchestrate` gate.
+/// `"tools/call"` shares `parse_and_authorize_tool_call` with `McpServer` (`RULE-027`) so MCP
+/// callers (`code-buddy mcp`) remain strictly fail-closed under `policy`. `"ctl/call"` validates
+/// and dispatches the local `code-buddy ctl` CLI allowlist over the user-only `0o600` socket.
 pub fn handle_control_socket_line_with_health<F, H>(
     line: &str,
     policy: McpPolicy,
@@ -2918,8 +3035,8 @@ where
     handle_control_socket_line_inner(line, policy, Some(&mut health), &mut dispatch)
 }
 
-/// Handles one JSON-RPC 2.0 `tools/call` request arriving directly on the `0o600` Unix control socket
-/// without a health provider (replies `-32601` to `"health"`).
+/// Handles one JSON-RPC 2.0 `tools/call` or `ctl/call` request arriving directly on the `0o600`
+/// Unix control socket without a health provider (replies `-32601` to `"health"`).
 pub fn handle_control_socket_line<F>(line: &str, policy: McpPolicy, mut dispatch: F) -> String
 where
     F: FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
@@ -2951,20 +3068,13 @@ fn handle_control_socket_line_inner(
                 "unsupported control socket method `health`",
             ),
         },
-        "tools/call" => {
-            let command = match parse_and_authorize_tool_call(&envelope.params, policy) {
-                Ok(cmd) => cmd,
-                Err(err) => {
-                    return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
-                }
+        "tools/call" | "ctl/call" => {
+            let parsed = if envelope.method == "tools/call" {
+                parse_and_authorize_tool_call(&envelope.params, policy)
+            } else {
+                parse_ctl_call(&envelope.params)
             };
-            match dispatch(command) {
-                Ok(payload) => jsonrpc_result_line(response_id, payload),
-                Err(err) => jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string()),
-            }
-        }
-        "ctl/call" => {
-            let command = match parse_ctl_call(&envelope.params) {
+            let command = match parsed {
                 Ok(cmd) => cmd,
                 Err(err) => {
                     return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
@@ -3093,6 +3203,9 @@ pub fn decode_control_socket_response(
                 tool: tool_name.into(),
                 message,
             },
+            JSONRPC_METHOD_NOT_FOUND => ControlError::MethodNotFound(message),
+            JSONRPC_PARSE_ERROR => ControlError::ParseError(message),
+            JSONRPC_INVALID_REQUEST => ControlError::InvalidRequest(message),
             _ => ControlError::ExecutionFailed(message),
         }),
     }
@@ -3742,6 +3855,11 @@ impl SimControlServer {
         self.quit_requested
     }
 
+    /// Increments the simulated foreground window activation telemetry counter, clamping at `u64::MAX` (`PROG-072`, `RULE-027`).
+    fn record_window_activation(&mut self) {
+        self.window_activations = self.window_activations.saturating_add(1);
+    }
+
     /// Returns a read-only reference to the simulated `CockpitRuntime`.
     pub fn runtime(&self) -> &CockpitRuntime<SimSessionBackend, SimTerminalBackend> {
         &self.runtime
@@ -3974,7 +4092,7 @@ impl ControlServer for SimControlServer {
                 }
                 .ok_or_else(|| ControlError::ExecutionFailed("no sessions open to cycle".into()))?;
                 if activate {
-                    self.window_activations = self.window_activations.saturating_add(1);
+                    self.record_window_activation();
                 }
                 Ok(serialize_cycle_result(
                     self.runtime.controller(),
@@ -3988,7 +4106,7 @@ impl ControlServer for SimControlServer {
             ControlCommand::FocusNextAttention { activate } => {
                 let focused_id = self.runtime.focus_next_attention_session();
                 if focused_id.is_some() && activate {
-                    self.window_activations = self.window_activations.saturating_add(1);
+                    self.record_window_activation();
                 }
                 Ok(serialize_attention_result(
                     self.runtime.controller(),
@@ -4058,10 +4176,13 @@ impl ControlServer for SimControlServer {
                     session_id,
                     "no active session to close",
                 )?;
-                self.runtime.close_session(target_id)?;
-                self.buddies
-                    .prune_closed_sessions(self.runtime.controller().sessions());
-                self.sync_tickets();
+                let close_result = self.runtime.close_session(target_id);
+                if self.runtime.controller().session(target_id).is_none() {
+                    self.buddies
+                        .prune_closed_sessions(self.runtime.controller().sessions());
+                    self.sync_tickets();
+                }
+                close_result?;
                 Ok(serialize_close_result(self.runtime.controller(), target_id))
             }
             ControlCommand::DispatchTicket {

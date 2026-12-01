@@ -17,8 +17,8 @@ use code_buddy_core::{
     MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES, McpConfig, McpPolicy, McpServer, SessionId,
     SessionStatus, UiHeartbeat, decode_control_health_response, decode_control_socket_response,
     encode_control_ctl_request, encode_control_health_request, encode_control_socket_request,
-    handle_control_socket_line_with_health, jsonrpc_error_line, parse_terminal_key_name,
-    validate_unix_socket_path,
+    handle_control_socket_line_with_health, jsonrpc_error_line, parse_one_based_index_str,
+    parse_session_id_str, parse_session_status, parse_terminal_key_name, validate_unix_socket_path,
 };
 
 /// Strict POSIX directory permissions for the control socket's dedicated parent folder (`rwx------`).
@@ -188,25 +188,12 @@ where
             allow_orchestrate = true;
             continue;
         }
-        if let Some(value) = arg.strip_prefix("--socket=") {
-            socket_path = Some(validate_flag_value("--socket", value)?);
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, false)? {
             continue;
         }
-        if arg == "--socket" {
-            let value = cursor.next().ok_or(CliError::MissingValue("--socket"))?;
-            socket_path = Some(validate_flag_value("--socket", &value)?);
+        if is_mcp && try_consume_path_flag(&arg, "--config", &mut cursor, &mut config_path, false)?
+        {
             continue;
-        }
-        if is_mcp {
-            if let Some(value) = arg.strip_prefix("--config=") {
-                config_path = Some(validate_flag_value("--config", value)?);
-                continue;
-            }
-            if arg == "--config" {
-                let value = cursor.next().ok_or(CliError::MissingValue("--config"))?;
-                config_path = Some(validate_flag_value("--config", &value)?);
-                continue;
-            }
         }
         return Err(CliError::UnknownArgument {
             command: command_name,
@@ -230,32 +217,44 @@ where
     }
 }
 
-/// Parses `code-buddy ctl ...` arguments into a validated `CliCommand::Ctl` or `CliCommand::Help`.
-fn parse_ctl_args(args: Vec<String>) -> Result<CliCommand, CliError> {
-    let mut socket_path: Option<PathBuf> = None;
-    let mut cursor = args.into_iter();
-    let mut subcommand: Option<String> = None;
+/// Scans leading `--help` / `--socket` options until the next positional subcommand token (`RULE-027`).
+enum SubcommandScan {
+    Help,
+    Token(String),
+}
 
+fn consume_subcommand_token(
+    command_name: &'static str,
+    cursor: &mut std::vec::IntoIter<String>,
+    socket_path: &mut Option<PathBuf>,
+) -> Result<SubcommandScan, CliError> {
     while let Some(arg) = cursor.next() {
         if arg == "-h" || arg == "--help" {
-            return Ok(CliCommand::Help);
+            return Ok(SubcommandScan::Help);
         }
-        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+        if try_consume_socket_flag(&arg, cursor, socket_path, true)? {
             continue;
         }
         if arg.starts_with('-') {
             return Err(CliError::UnknownArgument {
-                command: "code-buddy ctl",
+                command: command_name,
                 argument: arg,
             });
         }
-        subcommand = Some(arg);
-        break;
+        return Ok(SubcommandScan::Token(arg));
     }
+    Err(CliError::MissingSubcommand(command_name))
+}
 
-    let Some(subcommand) = subcommand else {
-        return Err(CliError::MissingSubcommand("code-buddy ctl"));
-    };
+/// Parses `code-buddy ctl ...` arguments into a validated `CliCommand::Ctl` or `CliCommand::Help`.
+fn parse_ctl_args(args: Vec<String>) -> Result<CliCommand, CliError> {
+    let mut socket_path: Option<PathBuf> = None;
+    let mut cursor = args.into_iter();
+    let subcommand =
+        match consume_subcommand_token("code-buddy ctl", &mut cursor, &mut socket_path)? {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
 
     match subcommand.as_str() {
         "activate" => parse_ctl_no_arg_command(
@@ -291,7 +290,7 @@ fn parse_ctl_no_arg_command(
         if arg == "-h" || arg == "--help" {
             return Ok(CliCommand::Help);
         }
-        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
             continue;
         }
         return Err(CliError::UnknownArgument {
@@ -310,27 +309,11 @@ fn parse_ctl_sessions_args(
     mut cursor: std::vec::IntoIter<String>,
     mut socket_path: Option<PathBuf>,
 ) -> Result<CliCommand, CliError> {
-    let mut action: Option<String> = None;
-    while let Some(arg) = cursor.next() {
-        if arg == "-h" || arg == "--help" {
-            return Ok(CliCommand::Help);
-        }
-        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
-            continue;
-        }
-        if arg.starts_with('-') {
-            return Err(CliError::UnknownArgument {
-                command: "code-buddy ctl sessions",
-                argument: arg,
-            });
-        }
-        action = Some(arg);
-        break;
-    }
-
-    let Some(action) = action else {
-        return Err(CliError::MissingSubcommand("code-buddy ctl sessions"));
-    };
+    let action =
+        match consume_subcommand_token("code-buddy ctl sessions", &mut cursor, &mut socket_path)? {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
 
     match action.as_str() {
         "list" => parse_ctl_sessions_list(cursor, socket_path),
@@ -358,15 +341,22 @@ fn parse_ctl_sessions_list(
         if arg == "-h" || arg == "--help" {
             return Ok(CliCommand::Help);
         }
-        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
             continue;
         }
         if let Some(value) = take_non_empty_option(&arg, "--host", &mut cursor)? {
+            reject_duplicate_option(&host_id, "--host")?;
             host_id = Some(HostId::new(value));
             continue;
         }
-        if let Some(value) = take_non_empty_option(&arg, "--status", &mut cursor)? {
-            status = Some(parse_cli_session_status(&value)?);
+        if let Some(value) = take_validated_option(&arg, "--status", &mut cursor)? {
+            reject_duplicate_option(&status, "--status")?;
+            status = Some(
+                parse_session_status(&value).map_err(|err| CliError::InvalidValue {
+                    flag: "--status",
+                    message: err.to_string(),
+                })?,
+            );
             continue;
         }
         return Err(CliError::UnknownArgument {
@@ -394,21 +384,23 @@ fn parse_ctl_sessions_focus(
         if arg == "-h" || arg == "--help" {
             return Ok(CliCommand::Help);
         }
-        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
             continue;
         }
         if arg == "--no-activate" {
             activate = false;
             continue;
         }
-        if let Some(value) = take_non_empty_option(&arg, "--index", &mut cursor)? {
-            if index.is_some() {
-                return Err(CliError::InvalidValue {
-                    flag: "--index",
-                    message: "`--index` may only be specified once".into(),
-                });
-            }
-            index = Some(parse_cli_one_based_index(&value)?);
+        if let Some(value) = take_validated_option(&arg, "--index", &mut cursor)? {
+            reject_duplicate_option(&index, "--index")?;
+            index = Some(
+                parse_one_based_index_str("focus_session", &value).map_err(|err| {
+                    CliError::InvalidValue {
+                        flag: "--index",
+                        message: err.to_string(),
+                    }
+                })?,
+            );
             continue;
         }
         if arg.starts_with('-') {
@@ -461,7 +453,7 @@ fn parse_ctl_sessions_cycle(
         if arg == "-h" || arg == "--help" {
             return Ok(CliCommand::Help);
         }
-        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
             continue;
         }
         if arg == "--no-activate" {
@@ -515,7 +507,7 @@ fn parse_ctl_sessions_next_attention(
         if arg == "-h" || arg == "--help" {
             return Ok(CliCommand::Help);
         }
-        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
             continue;
         }
         if arg == "--no-activate" {
@@ -550,7 +542,7 @@ fn parse_ctl_sessions_create(
         if arg == "-h" || arg == "--help" {
             return Ok(CliCommand::Help);
         }
-        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
             continue;
         }
         if arg == "--no-activate" {
@@ -558,10 +550,12 @@ fn parse_ctl_sessions_create(
             continue;
         }
         if let Some(value) = take_non_empty_option(&arg, "--host", &mut cursor)? {
+            reject_duplicate_option(&host_id, "--host")?;
             host_id = Some(HostId::new(value));
             continue;
         }
         if let Some(value) = take_raw_option(&arg, "--title", &mut cursor)? {
+            reject_duplicate_option(&title, "--title")?;
             let trimmed = value.trim();
             if trimmed.is_empty() {
                 return Err(CliError::InvalidValue {
@@ -573,10 +567,12 @@ fn parse_ctl_sessions_create(
             continue;
         }
         if let Some(value) = take_non_empty_option(&arg, "--cwd", &mut cursor)? {
+            reject_duplicate_option(&working_directory, "--cwd")?;
             working_directory = Some(value);
             continue;
         }
         if let Some(value) = take_non_empty_option(&arg, "--program", &mut cursor)? {
+            reject_duplicate_option(&program, "--program")?;
             program = Some(value);
             continue;
         }
@@ -614,7 +610,7 @@ fn parse_ctl_sessions_close(
         if arg == "-h" || arg == "--help" {
             return Ok(CliCommand::Help);
         }
-        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
             continue;
         }
         if arg.starts_with('-') {
@@ -644,7 +640,7 @@ fn parse_ctl_send_args(
     mut socket_path: Option<PathBuf>,
 ) -> Result<CliCommand, CliError> {
     let mut session_id: Option<SessionId> = None;
-    let mut text = String::new();
+    let mut text: Option<String> = None;
     let mut keys: Vec<String> = Vec::new();
     let mut enter = false;
     let mut bracketed_paste = false;
@@ -653,7 +649,7 @@ fn parse_ctl_send_args(
         if arg == "-h" || arg == "--help" {
             return Ok(CliCommand::Help);
         }
-        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
             continue;
         }
         if arg == "--paste" {
@@ -664,11 +660,13 @@ fn parse_ctl_send_args(
             enter = true;
             continue;
         }
-        if let Some(value) = take_non_empty_option(&arg, "--session", &mut cursor)? {
+        if let Some(value) = take_validated_option(&arg, "--session", &mut cursor)? {
+            reject_duplicate_option(&session_id, "--session")?;
             session_id = Some(parse_cli_session_id("--session", &value)?);
             continue;
         }
         if let Some(value) = take_raw_option(&arg, "--text", &mut cursor)? {
+            reject_duplicate_option(&text, "--text")?;
             if value.len() > MAX_SEND_KEYS_BYTES {
                 return Err(CliError::InvalidValue {
                     flag: "--text",
@@ -678,10 +676,10 @@ fn parse_ctl_send_args(
                     ),
                 });
             }
-            text = value;
+            text = Some(value);
             continue;
         }
-        if let Some(value) = take_non_empty_option(&arg, "--key", &mut cursor)? {
+        if let Some(value) = take_validated_option(&arg, "--key", &mut cursor)? {
             parse_terminal_key_name(&value).map_err(|err| CliError::InvalidValue {
                 flag: "--key",
                 message: err.to_string(),
@@ -701,6 +699,7 @@ fn parse_ctl_send_args(
         });
     }
 
+    let text = text.unwrap_or_default();
     if text.is_empty() && keys.is_empty() && !enter {
         return Err(CliError::InvalidValue {
             flag: "send",
@@ -731,10 +730,11 @@ fn parse_ctl_read_args(
         if arg == "-h" || arg == "--help" {
             return Ok(CliCommand::Help);
         }
-        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path)? {
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
             continue;
         }
-        if let Some(value) = take_non_empty_option(&arg, "--session", &mut cursor)? {
+        if let Some(value) = take_validated_option(&arg, "--session", &mut cursor)? {
+            reject_duplicate_option(&session_id, "--session")?;
             session_id = Some(parse_cli_session_id("--session", &value)?);
             continue;
         }
@@ -750,19 +750,50 @@ fn parse_ctl_read_args(
     })
 }
 
-/// Consumes `--socket <path>` or `--socket=<path>` if `arg` matches, updating `socket_path`.
+/// Rejects repeated single-value options loudly instead of silently overwriting earlier values (`PROG-075`).
+fn reject_duplicate_option<T>(existing: &Option<T>, flag: &'static str) -> Result<(), CliError> {
+    if existing.is_some() {
+        return Err(CliError::InvalidValue {
+            flag,
+            message: format!("`{flag}` may only be specified once"),
+        });
+    }
+    Ok(())
+}
+
+/// Consumes `--socket <path>` or `--socket=<path>` if `arg` matches, updating `socket_path` (`RULE-027`).
 fn try_consume_socket_flag(
     arg: &str,
     cursor: &mut std::vec::IntoIter<String>,
     socket_path: &mut Option<PathBuf>,
+    reject_duplicate: bool,
 ) -> Result<bool, CliError> {
-    if let Some(value) = arg.strip_prefix("--socket=") {
-        *socket_path = Some(validate_flag_value("--socket", value)?);
+    try_consume_path_flag(arg, "--socket", cursor, socket_path, reject_duplicate)
+}
+
+/// Consumes a path-taking `--flag <path>` or `--flag=<path>`, optionally rejecting duplicates (`RULE-027`).
+fn try_consume_path_flag(
+    arg: &str,
+    flag: &'static str,
+    cursor: &mut std::vec::IntoIter<String>,
+    target: &mut Option<PathBuf>,
+    reject_duplicate: bool,
+) -> Result<bool, CliError> {
+    if let Some(rest) = arg.strip_prefix(flag)
+        && let Some(value) = rest.strip_prefix('=')
+    {
+        if reject_duplicate {
+            reject_duplicate_option(target, flag)?;
+        }
+        *target = Some(validate_flag_value(flag, value)?);
         return Ok(true);
     }
-    if arg == "--socket" {
-        let value = cursor.next().ok_or(CliError::MissingValue("--socket"))?;
-        *socket_path = Some(validate_flag_value("--socket", &value)?);
+    if arg == flag {
+        if reject_duplicate {
+            reject_duplicate_option(target, flag)?;
+        }
+        let value = cursor.next().ok_or(CliError::MissingValue(flag))?;
+        *target = Some(validate_flag_value(flag, &value)?);
         return Ok(true);
     }
     Ok(false)
@@ -786,65 +817,71 @@ fn take_raw_option(
     Ok(None)
 }
 
-/// Parses `--flag <val>` or `--flag=<val>`, trimming and rejecting empty or flag-like values.
+/// Parses `--flag <val>` or `--flag=<val>`, returning `MissingValue` only when absent or followed by another `--flag`,
+/// while forwarding explicit `=` values and negative numeric tokens (such as `-1`) to the caller's typed validator.
+fn take_validated_option(
+    arg: &str,
+    flag: &'static str,
+    cursor: &mut std::vec::IntoIter<String>,
+) -> Result<Option<String>, CliError> {
+    if let Some(rest) = arg.strip_prefix(flag)
+        && let Some(value) = rest.strip_prefix('=')
+    {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::MissingValue(flag));
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    if arg == flag {
+        let raw = cursor.next().ok_or(CliError::MissingValue(flag))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::MissingValue(flag));
+        }
+        let is_negative_number = trimmed
+            .strip_prefix('-')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+        if trimmed.starts_with('-') && !is_negative_number {
+            return Err(CliError::MissingValue(flag));
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    Ok(None)
+}
+
+/// Parses `--flag <val>` or `--flag=<val>`, trimming and rejecting empty or non-`=` flag-like values.
 fn take_non_empty_option(
     arg: &str,
     flag: &'static str,
     cursor: &mut std::vec::IntoIter<String>,
 ) -> Result<Option<String>, CliError> {
-    let Some(raw) = take_raw_option(arg, flag, cursor)? else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
-        return Err(CliError::MissingValue(flag));
+    if let Some(rest) = arg.strip_prefix(flag)
+        && let Some(value) = rest.strip_prefix('=')
+    {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::MissingValue(flag));
+        }
+        return Ok(Some(trimmed.to_string()));
     }
-    Ok(Some(trimmed.to_string()))
+    if arg == flag {
+        let raw = cursor.next().ok_or(CliError::MissingValue(flag))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return Err(CliError::MissingValue(flag));
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    Ok(None)
 }
 
-/// Parses a CLI session identifier (`<n>` or `session-<n>`) into a `SessionId`.
+/// Parses a CLI session identifier (`<n>` or `session-<n>`) via `code_buddy_core::parse_session_id_str` (`RULE-027`).
 fn parse_cli_session_id(flag: &'static str, raw: &str) -> Result<SessionId, CliError> {
-    let trimmed = raw.trim();
-    let numeric = trimmed.strip_prefix("session-").unwrap_or(trimmed);
-    let parsed = numeric
-        .parse::<u64>()
-        .ok()
-        .filter(|id| *id > 0)
-        .ok_or_else(|| CliError::InvalidValue {
-            flag,
-            message: format!("expected positive integer or `session-<n>`, got `{raw}`"),
-        })?;
-    Ok(SessionId::new(parsed))
-}
-
-/// Parses a 1-based CLI `--index` argument (`>= 1`).
-fn parse_cli_one_based_index(raw: &str) -> Result<usize, CliError> {
-    let parsed = raw
-        .trim()
-        .parse::<usize>()
-        .ok()
-        .filter(|index| *index >= 1)
-        .ok_or_else(|| CliError::InvalidValue {
-            flag: "--index",
-            message: format!("expected 1-based positive integer, got `{raw}`"),
-        })?;
-    Ok(parsed)
-}
-
-/// Parses a CLI `--status` filter for `code-buddy ctl sessions list`.
-fn parse_cli_session_status(raw: &str) -> Result<SessionStatus, CliError> {
-    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-        "running" => Ok(SessionStatus::Running),
-        "needs_attention" => Ok(SessionStatus::NeedsAttention),
-        "stopped" => Ok(SessionStatus::Stopped),
-        "error" => Ok(SessionStatus::Error),
-        _ => Err(CliError::InvalidValue {
-            flag: "--status",
-            message: format!(
-                "unknown status `{raw}` (expected running, needs_attention, stopped, or error)"
-            ),
-        }),
-    }
+    parse_session_id_str(flag, raw).map_err(|err| CliError::InvalidValue {
+        flag,
+        message: err.to_string(),
+    })
 }
 
 /// Rejects empty or flag-like values passed to path-taking CLI options, returning `CliError::MissingValue`.
@@ -861,8 +898,9 @@ type DispatchFn = Arc<dyn Fn(ControlCommand) -> Result<JsonValue, ControlError> 
 /// Running `0o600` Unix domain socket server hosted by the GPUI desktop app (and integration tests).
 ///
 /// Uses a blocking `UnixListener::accept` loop (zero idle battery wakeups), enforces server-side
-/// fail-closed `McpPolicy` checks on every incoming request before dispatching, and cleanly unlinks
-/// its own socket file on `Drop` only when its `(dev, ino)` still matches.
+/// fail-closed `McpPolicy` checks on `"tools/call"` (MCP proxy), validates the local `code-buddy ctl`
+/// allowlist on `"ctl/call"`, answers `"health"` without blocking on the UI thread, and cleanly
+/// unlinks its own socket file on `Drop` only when its `(dev, ino)` still matches.
 pub struct UnixControlListener {
     socket_path: PathBuf,
     bound_identity: (u64, u64),
@@ -1678,9 +1716,8 @@ pub fn format_ctl_error_json(err: &ControlError) -> JsonValue {
         ControlError::UnsafeSocketPath { .. }
         | ControlError::SocketPathTooLong { .. }
         | ControlError::AlreadyListening { .. } => "unsafe_socket",
-        ControlError::ParseError(_)
-        | ControlError::InvalidRequest(_)
-        | ControlError::MethodNotFound(_) => "parse_error",
+        ControlError::MethodNotFound(_) => "unsupported_method",
+        ControlError::ParseError(_) | ControlError::InvalidRequest(_) => "parse_error",
         ControlError::Io { .. } => "io_error",
         ControlError::ExecutionFailed(_)
         | ControlError::Core(_)

@@ -1691,10 +1691,18 @@ fn parse_terminal_key_name_covers_all_required_keys_and_rejects_invalid_names() 
         ("ctrl-c", b"\x03", b"\x03"),
         ("CTRL-D", b"\x04", b"\x04"),
         ("ctrl-z", b"\x1a", b"\x1a"),
+        ("ctrl-space", b"\x00", b"\x00"),
+        ("alt-b", b"\x1bb", b"\x1bb"),
+        ("alt-enter", b"\x1b\r", b"\x1b\r"),
+        ("shift-enter", b"\n", b"\n"),
+        ("alt-backspace", b"\x1b\x7f", b"\x1b\x7f"),
+        ("f1", b"\x1bOP", b"\x1bOP"),
+        ("ctrl-left", b"\x1b[1;5D", b"\x1b[1;5D"),
         ("escape", b"\x1b", b"\x1b"),
         ("esc", b"\x1b", b"\x1b"),
         ("tab", b"\t", b"\t"),
         ("shift-tab", b"\x1b[Z", b"\x1b[Z"),
+        ("backtab", b"\x1b[Z", b"\x1b[Z"),
         ("enter", b"\r", b"\r"),
         ("return", b"\r", b"\r"),
         ("backspace", b"\x7f", b"\x7f"),
@@ -1724,7 +1732,27 @@ fn parse_terminal_key_name_covers_all_required_keys_and_rejects_invalid_names() 
         );
     }
 
-    for invalid in ["", "   ", "bogus", "ctrl-1", "cmd-q", "ctrl-", "meta-a"] {
+    for invalid in [
+        "",
+        "   ",
+        "bogus",
+        "ctrl-1",
+        "cmd-q",
+        "ctrl-",
+        "meta-a",
+        "ctrl-ctrl-c",
+        "ctrl-enter",
+        "alt-shift-enter",
+        "ctrl-tab",
+        "alt-tab",
+        "shift-backtab",
+        "ctrl-backspace",
+        "shift-backspace",
+        "ctrl-escape",
+        "alt-escape",
+        "shift-escape",
+        "shift-space",
+    ] {
         assert!(
             matches!(
                 parse_terminal_key_name(invalid),
@@ -2169,5 +2197,160 @@ fn expanded_session_navigation_close_send_keys_read_terminal_and_quit_commands()
         ControlCommand::from_tool_call(quit_cmd.tool_name(), &quit_cmd.to_wire_params())?,
         quit_cmd
     );
+
+    let mut exact_upper = BTreeMap::new();
+    exact_upper.insert("index".into(), JsonValue::Integer(3));
+    assert!(
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(exact_upper)).is_ok()
+    );
+
+    let mut sim_bounds = SimControlServer::new_with_local_session()?;
+    let second_b = sim_bounds
+        .runtime_mut()
+        .spawn_local_session("two".into(), None)?;
+    assert_eq!(
+        sim_bounds
+            .execute(ControlCommand::FocusSession {
+                target: FocusTarget::Index(2),
+                activate: false,
+            })?
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(second_b.raw())
+    );
+    let oob_err = sim_bounds.execute(ControlCommand::FocusSession {
+        target: FocusTarget::Index(3),
+        activate: false,
+    });
+    assert_eq!(
+        oob_err,
+        Err(ControlError::Core(CoreError::SessionIndexOutOfRange {
+            index: 3,
+            count: 2,
+        }))
+    );
+    assert_eq!(
+        sim_bounds.runtime().controller().active_session_id(),
+        Some(second_b)
+    );
+
+    let bad_send = sim_bounds.execute(ControlCommand::SendKeys {
+        session_id: Some(SessionId::new(1)),
+        text: "must-not-write".into(),
+        keys: vec!["ctrl-enter".into()],
+        enter: true,
+        bracketed_paste: false,
+    });
+    assert!(matches!(bad_send, Err(ControlError::InvalidParams { .. })));
+    assert_eq!(
+        sim_bounds
+            .runtime()
+            .session_backend()
+            .written_input(SessionId::new(1)),
+        Some(&b""[..])
+    );
+
+    let max_keys_ok: Vec<JsonValue> = (0..code_buddy_core::MAX_SEND_KEY_EVENTS)
+        .map(|_| JsonValue::String("up".into()))
+        .collect();
+    let mut exact_keys_args = BTreeMap::new();
+    exact_keys_args.insert("keys".into(), JsonValue::Array(max_keys_ok));
+    assert!(
+        ControlCommand::from_tool_call("send_keys", &JsonValue::Object(exact_keys_args)).is_ok()
+    );
+
+    let over_keys: Vec<JsonValue> = (0..=code_buddy_core::MAX_SEND_KEY_EVENTS)
+        .map(|_| JsonValue::String("up".into()))
+        .collect();
+    let mut over_keys_args = BTreeMap::new();
+    over_keys_args.insert("keys".into(), JsonValue::Array(over_keys));
+    assert!(matches!(
+        ControlCommand::from_tool_call("send_keys", &JsonValue::Object(over_keys_args)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut plus_id_args = BTreeMap::new();
+    plus_id_args.insert("session_id".into(), JsonValue::String("+1".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("focus_session", &JsonValue::Object(plus_id_args)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let closed_explicit = sim_bounds.execute(ControlCommand::CloseSession {
+        session_id: Some(second_b),
+    })?;
+    assert_eq!(
+        closed_explicit
+            .get("session_id")
+            .and_then(JsonValue::as_u64),
+        Some(second_b.raw())
+    );
+    assert_eq!(
+        sim_bounds.execute(ControlCommand::CloseSession {
+            session_id: Some(SessionId::new(999)),
+        }),
+        Err(ControlError::Core(CoreError::UnknownSession(
+            SessionId::new(999)
+        )))
+    );
+    assert_eq!(
+        sim_bounds.execute(ControlCommand::ReadTerminal {
+            session_id: Some(SessionId::new(999)),
+        }),
+        Err(ControlError::Core(CoreError::UnknownSession(
+            SessionId::new(999)
+        )))
+    );
+
+    let _ = sim_bounds.execute(ControlCommand::CloseSession { session_id: None })?;
+    assert!(sim_bounds.runtime().controller().sessions().is_empty());
+    assert!(matches!(
+        sim_bounds.execute(ControlCommand::CycleSession {
+            direction: CycleDirection::Next,
+            activate: false,
+        }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+    assert!(matches!(
+        sim_bounds.execute(ControlCommand::CloseSession { session_id: None }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+    assert!(matches!(
+        sim_bounds.execute(ControlCommand::SendKeys {
+            session_id: None,
+            text: "hi".into(),
+            keys: Vec::new(),
+            enter: false,
+            bracketed_paste: false,
+        }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+    assert!(matches!(
+        sim_bounds.execute(ControlCommand::ReadTerminal { session_id: None }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+
+    let non_ctl_line = r#"{"jsonrpc":"2.0","id":30,"method":"ctl/call","params":{"name":"dispatch_ticket","arguments":{"ticket_id":"constdecimalserrno/code-buddy#18"}}}"#;
+    let non_ctl_resp = handle_control_socket_line_with_health(
+        non_ctl_line,
+        McpPolicy::default(),
+        || JsonValue::Object(BTreeMap::new()),
+        |cmd| sim_bounds.execute(cmd),
+    );
+    assert!(matches!(
+        decode_control_socket_response(
+            30,
+            "dispatch_ticket",
+            CapabilityTier::Orchestrate,
+            &non_ctl_resp
+        ),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let method_not_found_line = r#"{"jsonrpc":"2.0","id":31,"error":{"code":-32601,"message":"unsupported control socket method `ctl/call`"}}"#;
+    assert!(matches!(
+        decode_control_socket_response(31, "activate", CapabilityTier::Read, method_not_found_line),
+        Err(ControlError::MethodNotFound(_))
+    ));
     Ok(())
 }

@@ -1237,6 +1237,112 @@ fn ctl_cli_argument_parser_covers_all_subcommands_dash_prefixed_values_and_error
         ]),
         Err(CliError::InvalidValue { .. })
     ));
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "sessions".into(),
+            "focus".into(),
+            "--index".into(),
+            "-1".into(),
+        ]),
+        Err(CliError::InvalidValue {
+            flag: "--index",
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "sessions".into(),
+            "focus".into(),
+            "--index=-1".into(),
+        ]),
+        Err(CliError::InvalidValue {
+            flag: "--index",
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "sessions".into(),
+            "focus".into(),
+            "--index".into(),
+            "9223372036854775808".into(),
+        ]),
+        Err(CliError::InvalidValue {
+            flag: "--index",
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "send".into(),
+            "--session".into(),
+            "+1".into(),
+            "--enter".into(),
+        ]),
+        Err(CliError::InvalidValue {
+            flag: "--session",
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "send".into(),
+            "--text".into(),
+            "first".into(),
+            "--text".into(),
+            "second".into(),
+        ]),
+        Err(CliError::InvalidValue { flag: "--text", .. })
+    ));
+    assert!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "send".into(),
+            "--text".into(),
+            "x".repeat(code_buddy_core::MAX_SEND_KEYS_BYTES),
+        ])
+        .is_ok()
+    );
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "send".into(),
+            "--text".into(),
+            "x".repeat(code_buddy_core::MAX_SEND_KEYS_BYTES + 1),
+        ]),
+        Err(CliError::InvalidValue { flag: "--text", .. })
+    ));
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "send".into(),
+            "--text".into(),
+            "--help".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::SendKeys {
+                session_id: None,
+                text: "--help".into(),
+                keys: Vec::new(),
+                enter: false,
+                bracketed_paste: false,
+            },
+            socket_path: None,
+        }
+    );
 
     let usage = cli_usage_text();
     for required_fragment in [
@@ -1516,5 +1622,115 @@ fn ctl_cli_binary_executes_every_command_over_0600_socket_while_mcp_stays_fail_c
             .and_then(JsonValue::as_str),
         Some("invalid_arguments")
     );
+
+    let (focus_id_code, focus_id_json) = run_ctl_cli_command(&[
+        "ctl",
+        "sessions",
+        "focus",
+        "2",
+        "--no-activate",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(focus_id_code, Some(0));
+    assert_eq!(
+        focus_id_json
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(2)
+    );
+
+    let (paste_code, _) = run_ctl_cli_command(&[
+        "ctl",
+        "send",
+        "--session",
+        "2",
+        "--text",
+        "-v",
+        "--paste",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(paste_code, Some(0));
+
+    let (read_s2_code, read_s2_json) =
+        run_ctl_cli_command(&["ctl", "read", "--session", "2", "--socket", &sock_str])?;
+    assert_eq!(read_s2_code, Some(0));
+    assert_eq!(
+        read_s2_json.get("session_id").and_then(JsonValue::as_u64),
+        Some(2)
+    );
+
+    let (close_s2_code, close_s2_json) =
+        run_ctl_cli_command(&["ctl", "sessions", "close", "2", "--socket", &sock_str])?;
+    assert_eq!(close_s2_code, Some(0));
+    assert_eq!(
+        close_s2_json.get("session_id").and_then(JsonValue::as_u64),
+        Some(2)
+    );
+    assert_eq!(
+        close_s2_json
+            .get("remaining_sessions")
+            .and_then(JsonValue::as_u64),
+        Some(0)
+    );
+
+    let unsafe_sock = dir.path().join("unsafe.sock");
+    let _unsafe_listener = UnixListener::bind(&unsafe_sock)?;
+    fs::set_permissions(&unsafe_sock, Permissions::from_mode(0o666))?;
+    let unsafe_str = unsafe_sock.to_string_lossy().into_owned();
+    let (unsafe_code, unsafe_json) =
+        run_ctl_cli_command(&["ctl", "sessions", "list", "--socket", &unsafe_str])?;
+    assert_eq!(unsafe_code, Some(1));
+    assert_eq!(
+        unsafe_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("unsafe_socket")
+    );
+
+    let old_sock = dir.path().join("legacy-ctl.sock");
+    let old_listener = UnixListener::bind(&old_sock)?;
+    fs::set_permissions(&old_sock, Permissions::from_mode(0o600))?;
+    let old_thread = thread::spawn(move || {
+        if let Ok((stream, _)) = old_listener.accept()
+            && let Ok(mut writer) = stream.try_clone()
+        {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() {
+                let _ = writeln!(
+                    writer,
+                    r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":-32601,"message":"unsupported control socket method `ctl/call`"}}}}"#
+                );
+                let _ = writer.flush();
+            }
+        }
+    });
+    let old_str = old_sock.to_string_lossy().into_owned();
+    let (old_code, old_json) = run_ctl_cli_command(&["ctl", "activate", "--socket", &old_str])?;
+    assert_eq!(old_code, Some(1));
+    assert_eq!(
+        old_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("unsupported_method")
+    );
+    old_thread
+        .join()
+        .map_err(|_| "legacy ctl listener thread panicked")?;
+
+    let mut help_cmd = Command::new(env!("CARGO_BIN_EXE_code-buddy"));
+    help_cmd
+        .args(["ctl", "--help"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let help_out = spawn_command_guarded(&mut help_cmd)?.wait_with_output()?;
+    assert_eq!(help_out.status.code(), Some(0));
+    let help_stdout = String::from_utf8(help_out.stdout)?;
+    assert!(help_stdout.contains("code-buddy ctl sessions create"));
     Ok(())
 }
