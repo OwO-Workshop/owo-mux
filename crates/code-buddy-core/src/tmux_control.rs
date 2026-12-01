@@ -552,13 +552,6 @@ pub fn encode_new_window(
     program: Option<&str>,
     args: &[String],
 ) -> Result<String, TmuxProtocolError> {
-    if program.is_none() && !args.is_empty() {
-        return Err(TmuxProtocolError::InvalidCommandArgument {
-            argument: args.join(" "),
-            reason: "cannot pass command arguments without an executable program".into(),
-        });
-    }
-
     let mut command = format!("new-window -P -F \"{TMUX_PANE_FORMAT_STRING}\"");
 
     if let Some(window_title) = title {
@@ -575,7 +568,7 @@ pub fn encode_new_window(
         if !trimmed.is_empty() {
             validate_no_control_chars(trimmed)?;
             command.push_str(" -c ");
-            command.push_str(&quote_tmux_arg(trimmed));
+            command.push_str(&encode_tmux_working_directory(trimmed));
         }
     }
 
@@ -601,10 +594,34 @@ pub fn encode_new_window(
                 command.push_str(&quote_tmux_arg(arg));
             }
         }
+    } else if !args.is_empty() {
+        // Match local PTY parity: `program: None` + `args` launches the remote user's login shell with `args`.
+        let mut shell_exec = String::from("exec \"${SHELL:-/bin/zsh}\"");
+        for arg in args {
+            validate_no_control_chars(arg)?;
+            shell_exec.push(' ');
+            shell_exec.push_str(&quote_tmux_arg(arg));
+        }
+        command.push_str(" -- ");
+        command.push_str(&quote_tmux_arg(&shell_exec));
     }
 
     command.push('\n');
     Ok(command)
+}
+
+fn encode_tmux_working_directory(path: &str) -> String {
+    if path == "~" {
+        return "~".to_string();
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        let trimmed_rest = rest.trim_start_matches('/');
+        if trimmed_rest.is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", quote_tmux_arg(trimmed_rest));
+    }
+    quote_tmux_arg(path)
 }
 
 /// Encodes `set-option -p -t %<pane> remain-on-exit on|off` so dead panes expose `pane_dead_status`.

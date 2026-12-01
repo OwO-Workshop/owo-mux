@@ -8,6 +8,10 @@ use crate::domain::{Host, HostId};
 use crate::error::CoreError;
 use crate::tmux_control::{DEFAULT_PAUSE_AFTER_SECS, quote_tmux_arg};
 
+/// Default local Host identifier when `[local]` is omitted from `config.toml`.
+pub const DEFAULT_LOCAL_HOST_ID: &str = "mbp";
+/// Default local Host display label when `[local]` is omitted from `config.toml`.
+pub const DEFAULT_LOCAL_HOST_LABEL: &str = "MacBook Pro";
 /// Default anchor tmux session name created when no pre-existing session is present on a remote Host.
 pub const DEFAULT_TMUX_SESSION_NAME: &str = "code-buddy";
 /// Default OpenSSH `ControlPersist` lifetime in seconds (10 minutes) keeping multiplexed sockets warm.
@@ -84,6 +88,46 @@ impl From<HostConfigError> for CoreError {
     }
 }
 
+/// Configuration for the local Host running Code Buddy (`[local]` in `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalHostConfig {
+    pub id: HostId,
+    pub label: String,
+}
+
+impl Default for LocalHostConfig {
+    fn default() -> Self {
+        Self {
+            id: HostId::new(DEFAULT_LOCAL_HOST_ID),
+            label: DEFAULT_LOCAL_HOST_LABEL.to_string(),
+        }
+    }
+}
+
+impl LocalHostConfig {
+    /// Builds a validated local Host configuration (`PROG-075`).
+    pub fn new(id: HostId, label: impl Into<String>) -> Result<Self, HostConfigError> {
+        let config = Self {
+            id,
+            label: label.into(),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Converts this config entry into a local domain `Host`.
+    pub fn to_host(&self) -> Host {
+        Host::local(self.id.clone(), self.label.clone())
+    }
+
+    /// Validates the local Host identifier and label before registering the Host (`PROG-075`).
+    pub fn validate(&self) -> Result<(), HostConfigError> {
+        validate_host_id(self.id.as_str())?;
+        validate_host_label(self.id.as_str(), &self.label)?;
+        Ok(())
+    }
+}
+
 /// Configuration for a single remote SSH Host reached via `tmux` Control Mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteHostConfig {
@@ -141,25 +185,8 @@ impl RemoteHostConfig {
     /// Validates all required fields and safety constraints before opening any connection (`PROG-075`).
     pub fn validate(&self) -> Result<(), HostConfigError> {
         let host_id = self.id.as_str();
-        if host_id.trim().is_empty()
-            || !host_id.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
-            })
-        {
-            return Err(HostConfigError::InvalidField {
-                host_id: host_id.to_string(),
-                field: "id",
-                reason: "must contain only ASCII letters, digits, '-', '_', or '.'".into(),
-            });
-        }
-
-        if self.label.trim().is_empty() {
-            return Err(HostConfigError::InvalidField {
-                host_id: host_id.to_string(),
-                field: "label",
-                reason: "cannot be empty".into(),
-            });
-        }
+        validate_host_id(host_id)?;
+        validate_host_label(host_id, &self.label)?;
 
         validate_ssh_token(host_id, "ssh_alias", &self.ssh_alias, true)?;
         validate_ssh_token(host_id, "tmux_session", &self.tmux_session, false)?;
@@ -207,10 +234,25 @@ impl RemoteHostConfig {
 /// Top-level Code Buddy user configuration loaded from `~/.config/code-buddy/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CodeBuddyConfig {
+    pub local: Option<LocalHostConfig>,
     pub hosts: Vec<RemoteHostConfig>,
 }
 
 impl CodeBuddyConfig {
+    /// Returns the configured `[local]` Host or the deterministic default fallback when omitted.
+    pub fn resolved_local_host(&self) -> LocalHostConfig {
+        self.local.clone().unwrap_or_default()
+    }
+
+    /// Returns remote Host entries excluding any entry matching the resolved local Host ID
+    /// so a shared `config.toml` works on both `mbp` and `mini` without self-SSH errors (`RULE-027`).
+    pub fn effective_remote_hosts(&self) -> Vec<&RemoteHostConfig> {
+        let local_id = self.resolved_local_host().id;
+        self.hosts
+            .iter()
+            .filter(|remote| remote.id != local_id)
+            .collect()
+    }
     /// Resolves the canonical config file path (`$XDG_CONFIG_HOME/code-buddy/config.toml` or `~/.config/code-buddy/config.toml`).
     pub fn default_path() -> Option<PathBuf> {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
@@ -252,11 +294,12 @@ impl CodeBuddyConfig {
         Self::parse_toml(&content)
     }
 
-    /// Parses and validates `[hosts.<id>]` and `[[hosts]]` tables from `config.toml`.
+    /// Parses and validates `[local]`, `[hosts.<id>]`, and `[[hosts]]` tables from `config.toml`.
     ///
     /// Unknown top-level sibling sections (such as `[tickets]` or `[keep_alive]`) are ignored
     /// so other Code Buddy panels can share `~/.config/code-buddy/config.toml` cleanly.
     pub fn parse_toml(source: &str) -> Result<Self, HostConfigError> {
+        let mut local_draft: Option<LocalDraft> = None;
         let mut drafts: Vec<HostDraft> = Vec::new();
         let mut section = ParserSection::Root;
 
@@ -272,13 +315,20 @@ impl CodeBuddyConfig {
                 .and_then(|value| value.strip_suffix("]]"))
             {
                 let header = inner.trim();
-                if let ParserSection::Host(finished) =
-                    std::mem::replace(&mut section, ParserSection::Ignored)
-                {
-                    drafts.push(*finished);
-                }
+                finish_section(
+                    std::mem::replace(&mut section, ParserSection::Ignored),
+                    &mut local_draft,
+                    &mut drafts,
+                    line_num,
+                )?;
                 if header == "hosts" {
                     section = ParserSection::Host(Box::new(HostDraft::new(None, false)));
+                } else if header == "local" {
+                    return Err(HostConfigError::Parse {
+                        line: line_num,
+                        message: "[local] must be a single table, not an array table [[local]]"
+                            .into(),
+                    });
                 }
                 continue;
             }
@@ -288,12 +338,21 @@ impl CodeBuddyConfig {
                 .and_then(|value| value.strip_suffix(']'))
             {
                 let header = inner.trim();
-                if let ParserSection::Host(finished) =
-                    std::mem::replace(&mut section, ParserSection::Ignored)
-                {
-                    drafts.push(*finished);
-                }
-                if let Some(host_id) = header.strip_prefix("hosts.") {
+                finish_section(
+                    std::mem::replace(&mut section, ParserSection::Ignored),
+                    &mut local_draft,
+                    &mut drafts,
+                    line_num,
+                )?;
+                if header == "local" {
+                    if local_draft.is_some() {
+                        return Err(HostConfigError::Parse {
+                            line: line_num,
+                            message: "duplicate [local] section in config.toml".into(),
+                        });
+                    }
+                    section = ParserSection::Local(LocalDraft::new());
+                } else if let Some(host_id) = header.strip_prefix("hosts.") {
                     let parsed_id = unquote_or_bare_key(host_id.trim(), line_num)?;
                     section = ParserSection::Host(Box::new(HostDraft::new(Some(parsed_id), true)));
                 }
@@ -301,6 +360,16 @@ impl CodeBuddyConfig {
             }
 
             match &mut section {
+                ParserSection::Local(draft) => {
+                    let (raw_key, raw_value) =
+                        stripped
+                            .split_once('=')
+                            .ok_or_else(|| HostConfigError::Parse {
+                                line: line_num,
+                                message: format!("expected 'key = value', got {stripped:?}"),
+                            })?;
+                    draft.apply_field(raw_key.trim(), raw_value.trim(), line_num)?;
+                }
                 ParserSection::Host(draft) => {
                     let (raw_key, raw_value) =
                         stripped
@@ -321,9 +390,14 @@ impl CodeBuddyConfig {
             }
         }
 
-        if let ParserSection::Host(finished) = section {
-            drafts.push(*finished);
-        }
+        finish_section(
+            section,
+            &mut local_draft,
+            &mut drafts,
+            source.lines().count(),
+        )?;
+
+        let local = local_draft.map(LocalDraft::finish).transpose()?;
 
         let mut seen_ids = HashSet::new();
         let mut hosts = Vec::with_capacity(drafts.len());
@@ -335,7 +409,7 @@ impl CodeBuddyConfig {
             hosts.push(host);
         }
 
-        Ok(Self { hosts })
+        Ok(Self { local, hosts })
     }
 }
 
@@ -446,10 +520,87 @@ pub fn build_ssh_control_args(
 enum ParserSection {
     /// Top-level keys outside any table header.
     Root,
+    /// Currently accumulating fields for the optional `[local]` Host table.
+    Local(LocalDraft),
     /// Currently accumulating fields for one remote Host table.
     Host(Box<HostDraft>),
     /// Foreign table belonging to another feature (`[tickets]`, `[mcp]`, etc.), skipped cleanly.
     Ignored,
+}
+
+fn finish_section(
+    section: ParserSection,
+    local_draft: &mut Option<LocalDraft>,
+    drafts: &mut Vec<HostDraft>,
+    line: usize,
+) -> Result<(), HostConfigError> {
+    match section {
+        ParserSection::Local(finished) => {
+            if local_draft.is_some() {
+                return Err(HostConfigError::Parse {
+                    line,
+                    message: "duplicate [local] section in config.toml".into(),
+                });
+            }
+            *local_draft = Some(finished);
+        }
+        ParserSection::Host(finished) => drafts.push(*finished),
+        ParserSection::Root | ParserSection::Ignored => {}
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct LocalDraft {
+    seen_keys: HashSet<String>,
+    id: Option<String>,
+    label: Option<String>,
+}
+
+impl LocalDraft {
+    fn new() -> Self {
+        Self {
+            seen_keys: HashSet::new(),
+            id: None,
+            label: None,
+        }
+    }
+
+    fn apply_field(&mut self, key: &str, value: &str, line: usize) -> Result<(), HostConfigError> {
+        if !self.seen_keys.insert(key.to_string()) {
+            return Err(HostConfigError::Parse {
+                line,
+                message: format!("duplicate key {key:?} in [local] section"),
+            });
+        }
+        match key {
+            "id" => self.id = Some(parse_toml_string(value, line)?),
+            "label" => self.label = Some(parse_toml_string(value, line)?),
+            other => {
+                return Err(HostConfigError::UnknownField {
+                    host_id: "local".into(),
+                    field: other.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<LocalHostConfig, HostConfigError> {
+        let (id, label) = match (self.id, self.label) {
+            (Some(id), Some(label)) => (id, label),
+            (Some(id), None) => {
+                let label = id.clone();
+                (id, label)
+            }
+            (None, Some(label)) => (DEFAULT_LOCAL_HOST_ID.to_string(), label),
+            (None, None) => (
+                DEFAULT_LOCAL_HOST_ID.to_string(),
+                DEFAULT_LOCAL_HOST_LABEL.to_string(),
+            ),
+        };
+        LocalHostConfig::new(HostId::new(id), label)
+    }
 }
 
 /// Mutable builder accumulating fields for one remote SSH Host entry before `RemoteHostConfig::validate`.
@@ -622,6 +773,32 @@ fn fnv1a_64_pair(first: &str, second: &str) -> u64 {
         hash = hash.wrapping_mul(FNV1A_64_PRIME);
     }
     hash
+}
+
+fn validate_host_id(host_id: &str) -> Result<(), HostConfigError> {
+    if host_id.trim().is_empty()
+        || !host_id.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
+        })
+    {
+        return Err(HostConfigError::InvalidField {
+            host_id: host_id.to_string(),
+            field: "id",
+            reason: "must contain only ASCII letters, digits, '-', '_', or '.'".into(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_host_label(host_id: &str, label: &str) -> Result<(), HostConfigError> {
+    if label.trim().is_empty() {
+        return Err(HostConfigError::InvalidField {
+            host_id: host_id.to_string(),
+            field: "label",
+            reason: "cannot be empty".into(),
+        });
+    }
+    Ok(())
 }
 
 /// Validates that an SSH argument token is non-empty, free of whitespace/control chars, and optionally not starting with `'-'`.

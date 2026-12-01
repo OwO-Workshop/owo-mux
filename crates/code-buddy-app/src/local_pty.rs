@@ -93,6 +93,41 @@ impl SessionBackend for LocalPtySessionBackend {
             return Err(CoreError::DuplicateSession(config.session_id));
         }
 
+        // Resolve program, args, and working directory before opening a PTY (PROG-064).
+        let (program, args, is_interactive_shell) = match config.program {
+            Some(explicit_program) => {
+                let trimmed = explicit_program.trim();
+                if trimmed.is_empty() {
+                    return Err(CoreError::backend(
+                        "spawn local pty",
+                        "program cannot be empty",
+                    ));
+                }
+                let interactive = is_interactive_shell_invocation(trimmed, &config.args);
+                (trimmed.to_string(), config.args, interactive)
+            }
+            None => {
+                let shell = Self::default_login_shell();
+                let mut shell_args = config.args;
+                if shell_args.is_empty() {
+                    // Start as a login shell so PATH and CLI OAuth credentials match iTerm2.
+                    shell_args.push("-l".to_string());
+                }
+                let interactive = is_interactive_shell_invocation(&shell, &shell_args);
+                (shell, shell_args, interactive)
+            }
+        };
+
+        let resolved_cwd = match config.working_directory {
+            Some(raw_dir) => {
+                let home = std::env::var("HOME").ok();
+                Some(expand_tilde_with_home(&raw_dir, home.as_deref())?)
+            }
+            None => std::env::var("HOME")
+                .ok()
+                .filter(|home| !home.trim().is_empty()),
+        };
+
         let pty_system = native_pty_system();
         let pty_pair = pty_system
             .openpty(to_pty_size(config.initial_size))
@@ -108,31 +143,12 @@ impl SessionBackend for LocalPtySessionBackend {
             .take_writer()
             .map_err(|err| CoreError::backend("take pty writer", err.to_string()))?;
 
-        let (program, args, is_interactive_shell) = match config.program {
-            Some(explicit_program) => {
-                let interactive = is_interactive_shell_invocation(&explicit_program, &config.args);
-                (explicit_program, config.args, interactive)
-            }
-            None => {
-                let shell = Self::default_login_shell();
-                let mut shell_args = config.args;
-                if shell_args.is_empty() {
-                    // Start as a login shell so PATH and CLI OAuth credentials match iTerm2.
-                    shell_args.push("-l".to_string());
-                }
-                let interactive = is_interactive_shell_invocation(&shell, &shell_args);
-                (shell, shell_args, interactive)
-            }
-        };
-
         let mut command = CommandBuilder::new(program);
         for arg in args {
             command.arg(arg);
         }
-        if let Some(dir) = config.working_directory {
+        if let Some(dir) = resolved_cwd {
             command.cwd(dir);
-        } else if let Ok(home) = std::env::var("HOME") {
-            command.cwd(home);
         }
         for env_key in SCRUBBED_PARENT_ENV_VARS {
             command.env_remove(env_key);
@@ -316,8 +332,14 @@ impl SessionBackend for LocalPtySessionBackend {
             .filter(|&pid| pid > 0)
             .and_then(|pid| u32::try_from(pid).ok());
         let foreground_job_active = if session.is_interactive_shell {
-            foreground_pgid
-                .is_some_and(|pgid| session.shell_pid.is_none_or(|shell_pid| pgid != shell_pid))
+            foreground_pgid.is_some_and(|pgid| {
+                if session.shell_pid.is_none_or(|shell_pid| pgid != shell_pid) {
+                    return true;
+                }
+                // Handle zsh's tail-exec optimization (`zsh -lic "/bin/sleep 1"`), where the
+                // spawned command replaces `shell_pid` in-place while keeping `pgid == shell_pid`.
+                foreground_pid_is_non_shell(pgid)
+            })
         } else {
             foreground_pgid.is_some()
         };
@@ -359,15 +381,103 @@ impl Drop for LocalPtySessionBackend {
     }
 }
 
-/// Returns `true` when `program` is a known shell invoked interactively without `-c`, where POSIX job control applies.
+fn expand_tilde_with_home(raw: &str, home: Option<&str>) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        let resolved_home = home
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                CoreError::backend(
+                    "expand working directory",
+                    "cannot expand '~': HOME is not set",
+                )
+            })?;
+        return Ok(resolved_home.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let resolved_home = home
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                CoreError::backend(
+                    "expand working directory",
+                    "cannot expand '~/': HOME is not set",
+                )
+            })?;
+        let trimmed_rest = rest.trim_start_matches('/');
+        if trimmed_rest.is_empty() {
+            return Ok(resolved_home.to_string());
+        }
+        let joined = std::path::Path::new(resolved_home).join(trimmed_rest);
+        return Ok(joined.to_string_lossy().into_owned());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Returns `true` when `program` is a known shell invoked interactively (including `-i -c` wrappers) where POSIX job control applies.
 fn is_interactive_shell_invocation(program: &str, args: &[String]) -> bool {
     let basename = program.rsplit('/').next().unwrap_or(program);
     if !INTERACTIVE_SHELL_NAMES.contains(&basename) {
         return false;
     }
-    !args
-        .iter()
-        .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg.as_bytes().contains(&b'c'))
+    let mut has_c_flag = false;
+    let mut has_i_flag = false;
+    let mut skip_next_option_value = false;
+
+    for arg in args {
+        if skip_next_option_value {
+            skip_next_option_value = false;
+            continue;
+        }
+        if arg == "--" || !arg.starts_with('-') || arg == "-" {
+            break;
+        }
+        if arg == "--interactive" {
+            has_i_flag = true;
+            continue;
+        }
+        if arg == "--command" {
+            has_c_flag = true;
+            break;
+        }
+        if arg.starts_with("--") {
+            continue;
+        }
+        let flags = &arg.as_bytes()[1..];
+        if flags.contains(&b'i') {
+            has_i_flag = true;
+        }
+        if flags.contains(&b'c') {
+            has_c_flag = true;
+            // The next positional argument is the `-c` command string, not shell flags.
+            break;
+        }
+        if flags.last() == Some(&b'o') {
+            skip_next_option_value = true;
+        }
+    }
+
+    // Plain login shells (`zsh -l`) and interactive command wrappers (`zsh -lic "...; exec zsh -l"`)
+    // enable POSIX job control so `tcgetpgrp` distinguishes active child jobs from an idle prompt.
+    !has_c_flag || has_i_flag
+}
+
+#[cfg(target_os = "macos")]
+fn foreground_pid_is_non_shell(pgid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pgid) else {
+        return false;
+    };
+    let Some(name) = macos_cwd::process_name(pid) else {
+        return false;
+    };
+    let normalized = name.strip_prefix('-').unwrap_or(&name);
+    !INTERACTIVE_SHELL_NAMES.contains(&normalized)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn foreground_pid_is_non_shell(_pgid: u32) -> bool {
+    false
 }
 
 /// Terminates a child process via `killer`, treating `ESRCH` (already exited) as success.
@@ -406,6 +516,8 @@ mod macos_cwd {
     const PROC_PIDVNODEPATHINFO: c_int = 9;
     /// `MAXPATHLEN` (`PATH_MAX`) byte buffer length from macOS `<sys/param.h>`.
     const MACOS_MAXPATHLEN: usize = 1024;
+    /// Buffer length for macOS `proc_name` (`2 * MAXCOMLEN` = 32 is sufficient; 256 gives headroom).
+    const MACOS_PROC_NAME_BUF_LEN: usize = 256;
     /// Expected ABI byte size of `struct proc_vnodepathinfo` on 64-bit macOS.
     const EXPECTED_PROC_VNODEPATHINFO_BYTES: usize = 2352;
 
@@ -466,7 +578,7 @@ mod macos_cwd {
 
     const _: () = assert!(size_of::<ProcVNodePathInfo>() == EXPECTED_PROC_VNODEPATHINFO_BYTES);
 
-    // SAFETY: Signature matches Apple's macOS SDK header `<libproc.h>`.
+    // SAFETY: Signatures match Apple's macOS SDK header `<libproc.h>`.
     unsafe extern "C" {
         fn proc_pidinfo(
             pid: c_int,
@@ -475,6 +587,34 @@ mod macos_cwd {
             buffer: *mut c_void,
             buffersize: c_int,
         ) -> c_int;
+
+        fn proc_name(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+    }
+
+    /// Queries the live executable name of `pid` via macOS `proc_name`.
+    pub(super) fn process_name(pid: i32) -> Option<String> {
+        if pid <= 0 {
+            return None;
+        }
+        let mut buffer = [0_u8; MACOS_PROC_NAME_BUF_LEN];
+        let buffer_size = u32::try_from(buffer.len()).ok()?;
+        // SAFETY: `buffer` is valid writable storage of length `buffer_size`.
+        let written = unsafe { proc_name(pid, buffer.as_mut_ptr().cast::<c_void>(), buffer_size) };
+        if written <= 0 {
+            return None;
+        }
+        let len = usize::try_from(written).ok()?.min(buffer.len());
+        let nul_pos = buffer[..len]
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(len);
+        if nul_pos == 0 {
+            return None;
+        }
+        std::str::from_utf8(&buffer[..nul_pos])
+            .ok()
+            .filter(|name| !name.is_empty())
+            .map(ToString::to_string)
     }
 
     /// Queries the live current working directory of `pid` via macOS `proc_pidinfo(PROC_PIDVNODEPATHINFO)`.
@@ -510,5 +650,74 @@ mod macos_cwd {
             .ok()
             .filter(|path| !path.is_empty())
             .map(ToString::to_string)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{expand_tilde_with_home, is_interactive_shell_invocation};
+    use code_buddy_core::CoreError;
+
+    #[test]
+    fn expand_tilde_with_home_handles_bare_subpath_named_user_and_missing_home()
+    -> Result<(), CoreError> {
+        assert_eq!(
+            expand_tilde_with_home("~", Some("/Users/mini"))?,
+            "/Users/mini"
+        );
+        assert_eq!(
+            expand_tilde_with_home("~/", Some("/Users/mini"))?,
+            "/Users/mini"
+        );
+        assert_eq!(
+            expand_tilde_with_home("~/Office/code-buddy", Some("/Users/mini/"))?,
+            "/Users/mini/Office/code-buddy"
+        );
+        assert_eq!(
+            expand_tilde_with_home("~alice/work", Some("/Users/mini"))?,
+            "~alice/work"
+        );
+        assert_eq!(
+            expand_tilde_with_home("/Volumes/Tabletop/Office", None)?,
+            "/Volumes/Tabletop/Office"
+        );
+        assert!(matches!(
+            expand_tilde_with_home("~", None),
+            Err(CoreError::BackendFailure { .. })
+        ));
+        assert!(matches!(
+            expand_tilde_with_home("~/Office", Some("   ")),
+            Err(CoreError::BackendFailure { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn is_interactive_shell_invocation_distinguishes_lic_wrappers_from_non_interactive_c() {
+        assert!(is_interactive_shell_invocation("/bin/zsh", &["-l".into()]));
+        assert!(is_interactive_shell_invocation(
+            "/bin/zsh",
+            &["-lic".into(), "agy; exec zsh -l".into()]
+        ));
+        assert!(is_interactive_shell_invocation(
+            "/bin/zsh",
+            &["-i".into(), "-c".into(), "agy; exec zsh -l".into()]
+        ));
+        assert!(is_interactive_shell_invocation(
+            "/bin/zsh",
+            &["-l".into(), "--".into(), "-c".into()]
+        ));
+        assert!(!is_interactive_shell_invocation(
+            "/bin/sh",
+            &["-c".into(), "/bin/sleep 1".into()]
+        ));
+        assert!(!is_interactive_shell_invocation(
+            "/bin/zsh",
+            &["-lc".into(), "echo hi".into()]
+        ));
+        assert!(!is_interactive_shell_invocation(
+            "/usr/bin/env",
+            &["-i".into()]
+        ));
     }
 }

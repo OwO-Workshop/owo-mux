@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 
 use code_buddy_core::{
     CoreError, HostId, RemoteHostConfig, SessionBackend, SessionId, SessionOutputEvent,
-    SessionSpawnConfig, TerminalSize, TmuxCommandBlock, TmuxControlEvent, TmuxControlParser,
-    TmuxFlowController, TmuxPaneInfo, TmuxPassthroughUnwrapper, build_remote_tmux_command,
-    build_ssh_control_args, default_control_socket_path, encode_capture_pane, encode_detach_client,
-    encode_kill_pane, encode_list_panes, encode_new_window, encode_refresh_client_pause_after,
-    encode_refresh_client_size, encode_send_keys_hex, encode_set_remain_on_exit, parse_pane_list,
-    parse_pane_row, validate_pane_id, validate_window_id,
+    SessionProcessLiveness, SessionSpawnConfig, TerminalSize, TmuxCommandBlock, TmuxControlEvent,
+    TmuxControlParser, TmuxFlowController, TmuxPaneInfo, TmuxPassthroughUnwrapper,
+    build_remote_tmux_command, build_ssh_control_args, default_control_socket_path,
+    encode_capture_pane, encode_detach_client, encode_kill_pane, encode_list_panes,
+    encode_new_window, encode_refresh_client_pause_after, encode_refresh_client_size,
+    encode_send_keys_hex, encode_set_remain_on_exit, parse_pane_list, parse_pane_row,
+    validate_pane_id, validate_window_id,
 };
 
 use crate::local_pty::LocalPtySessionBackend;
@@ -978,7 +979,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     .as_deref()
                     .or(self.host_config.default_working_directory.as_deref());
                 let cmd_str = match encode_new_window(
-                    None,
+                    config.title.as_deref(),
                     working_dir,
                     config.program.as_deref(),
                     &config.args,
@@ -1618,6 +1619,17 @@ impl SessionBackend for MultiHostSessionBackend {
             }
         }
         events
+    }
+
+    fn session_liveness(&self, session_id: SessionId) -> Option<SessionProcessLiveness> {
+        let host_id = self.session_hosts.get(&session_id)?;
+        if host_id == &self.local_host_id {
+            self.local.session_liveness(session_id)
+        } else {
+            self.remotes
+                .get(host_id)
+                .and_then(|remote| remote.session_liveness(session_id))
+        }
     }
 
     fn session_working_directory(&self, session_id: SessionId) -> Option<String> {

@@ -223,6 +223,7 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
         .spawn_session(code_buddy_core::SessionSpawnConfig {
             session_id: adopted_id,
             host_id: remote_host_id,
+            title: None,
             program: None,
             args: Vec::new(),
             working_directory: None,
@@ -327,5 +328,32 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
         Some("/Volumes/Tabletop/Office/snake")
     );
     assert!(!runtime.refresh_active_session_working_directory()?);
+    Ok(())
+}
+
+#[test]
+fn runtime_exposes_configured_local_host_id_and_forwards_spawn_title() -> Result<(), CoreError> {
+    let initial_size = TerminalSize::new(40, 10, 8, 16)?;
+    let mini_id = HostId::new("mini");
+    let mut runtime = CockpitRuntime::new(
+        Host::local(mini_id.clone(), "Mac Mini"),
+        SimSessionBackend::new(),
+        initial_size,
+        build_sim_terminal,
+    );
+
+    assert_eq!(runtime.local_host_id(), &mini_id);
+
+    let session_id = runtime.spawn_session(
+        &mini_id,
+        "agy-work".into(),
+        Some("/bin/zsh".into()),
+        vec!["-lic".into(), "agy; exec zsh -l".into()],
+        Some("~/Office".into()),
+    )?;
+    assert_eq!(
+        runtime.session_backend().recorded_title(session_id),
+        Some("agy-work")
+    );
     Ok(())
 }

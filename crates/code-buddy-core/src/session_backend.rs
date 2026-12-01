@@ -17,6 +17,8 @@ pub struct SessionProcessLiveness {
 pub struct SessionSpawnConfig {
     pub session_id: SessionId,
     pub host_id: HostId,
+    /// Optional Session title passed to backends that name windows (for example `tmux new-window -n`).
+    pub title: Option<String>,
     /// Optional explicit executable path. When `None`, the backend launches the user's login shell.
     pub program: Option<String>,
     pub args: Vec<String>,
@@ -80,6 +82,8 @@ pub trait SessionBackend {
 #[cfg(any(test, feature = "sim"))]
 #[derive(Debug, Clone)]
 struct SimSessionRecord {
+    /// Optional Session title passed at spawn time.
+    title: Option<String>,
     /// Concatenated raw bytes written via `write_input` for test assertions.
     written_input: Vec<u8>,
     /// Latest `TerminalSize` applied via spawn or `resize_session`.
@@ -133,6 +137,13 @@ impl SimSessionBackend {
         self.sessions
             .get(&session_id)
             .map(|record| record.current_size)
+    }
+
+    /// Returns the recorded spawn title for a simulated Session, if any.
+    pub fn recorded_title(&self, session_id: SessionId) -> Option<&str> {
+        self.sessions
+            .get(&session_id)
+            .and_then(|record| record.title.as_deref())
     }
 
     /// Sets simulated foreground process liveness for a Session so tests can exercise Layer 2.
@@ -220,6 +231,7 @@ impl SessionBackend for SimSessionBackend {
         self.sessions.insert(
             config.session_id,
             SimSessionRecord {
+                title: config.title,
                 written_input: Vec::new(),
                 current_size: config.initial_size,
                 liveness: None,

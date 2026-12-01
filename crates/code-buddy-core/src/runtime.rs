@@ -81,6 +81,11 @@ where
         }
     }
 
+    /// Returns the configured identifier of the local Host running this runtime.
+    pub fn local_host_id(&self) -> &HostId {
+        &self.local_host_id
+    }
+
     /// Returns a read-only view of the underlying `CockpitController`.
     pub fn controller(&self) -> &CockpitController {
         &self.controller
@@ -150,9 +155,9 @@ where
             .as_deref()
             .and_then(decode_working_directory_path);
         let previous_active = self.controller.active_session_id();
-        let session_id = self
-            .controller
-            .create_session(host_id, title, normalized_dir.clone())?;
+        let session_id =
+            self.controller
+                .create_session(host_id, title.clone(), normalized_dir.clone())?;
 
         let terminal = match (self.terminal_factory)(self.viewport_size) {
             Ok(terminal) => terminal,
@@ -166,6 +171,7 @@ where
         let spawn_result = self.session_backend.spawn_session(SessionSpawnConfig {
             session_id,
             host_id: host_id.clone(),
+            title: Some(title),
             program,
             args,
             working_directory: normalized_dir,
