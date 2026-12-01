@@ -15,5 +15,6 @@ case "$MODE" in
         ;;
 esac
 
+python3 scripts/check-comments.py
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

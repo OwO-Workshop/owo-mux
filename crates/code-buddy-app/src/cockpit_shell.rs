@@ -71,9 +71,13 @@ const CONTROL_COMMAND_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
 
 type LiveRuntime = CockpitRuntime<MultiHostSessionBackend, GhosttyTerminalBackend>;
 
+/// Queued `control.sock` request sent from the socket listener thread to the GPUI main thread.
 struct PendingControlRequest {
+    /// Validated, capability-authorized control command to execute on `CockpitShell`.
     command: ControlCommand,
+    /// One-shot synchronous channel carrying the JSON result or error back to the socket handler.
     reply: mpsc::SyncSender<Result<JsonValue, ControlError>>,
+    /// Shared cancellation flag set by the socket thread if `CONTROL_COMMAND_REPLY_TIMEOUT` expires before execution.
     timed_out: Arc<AtomicBool>,
 }
 
@@ -84,34 +88,63 @@ struct PendingControlRequest {
 /// 2. Full-height Center interactive raw Terminal Panel (with optional Artifact split)
 /// 3. Collapsible Right Tickets Panel
 pub struct CockpitShell {
+    /// Core multi-host session and libghostty terminal runtime driving all PTYs and state machines.
     runtime: LiveRuntime,
+    /// Inline Sidebar Buddy animation controller, sprite atlas, and frame-signature polling cache.
     buddies: BuddiesSliverState,
+    /// Tracks macOS window activation so background Buddy polling pauses when unfocused.
     window_is_active: bool,
+    /// Unprivileged IOKit `IOPMAssertion` controller and AC/battery/display clamshell probe state.
     keep_alive: KeepAliveController<MacOsPowerAssertion>,
+    /// Whether the Keep Alive clamshell status popover is open beside the Sidebar footer.
     keep_alive_popover_open: bool,
+    /// Latest IOKit power/display probe error displayed inside the Keep Alive popover.
     keep_alive_error: Option<String>,
+    /// Counter of 16 ms PTY poll ticks elapsed since the last ~2 s power/display environment probe.
     power_poll_ticks: u32,
+    /// GPUI focus handle kept on the shell root so terminal keystrokes and shortcuts route reliably.
     focus_handle: FocusHandle,
+    /// Cached `TerminalSnapshot` for the active Session, refreshed only when `snapshot_dirty` or resized.
     cached_snapshot: Option<TerminalSnapshot>,
+    /// Marks `cached_snapshot` stale after PTY output, resize, input, scroll, or Session switches.
     snapshot_dirty: bool,
+    /// Sub-line vertical scroll remainder carried across high-resolution macOS trackpad wheel events.
     scroll_pixel_remainder: f32,
+    /// Monotonic counter appended to default labels of newly spawned Sessions (`#2`, `#3`, ...).
     next_session_label_number: u64,
+    /// Docked WKWebView Artifact Panel host managing local HTML/WASM serving and hot-reload.
     artifact_panel: ArtifactPanelHost,
+    /// Latest top-level runtime or startup error rendered in the Terminal Panel banner.
     last_error: Option<String>,
+    /// Right-hand Tickets Panel state, caches, background sync handles, and Dispatch launcher.
     tickets: TicketsPanelState,
+    /// Parsed `[[hosts]]` SSH configs indexed by `HostId` for remote git probes and worktree dispatch.
     remote_host_configs: HashMap<HostId, RemoteHostConfig>,
+    /// Last observed `(active_session_id, host_id, normalized_cwd)` used to short-circuit idle 60 Hz repo syncs.
     last_active_session_cwd: Option<(SessionId, HostId, Option<String>)>,
+    /// Currently active named `ThemePreset` (`Midnight`, `Dusk`, etc.) exposed to MCP customization.
     theme_preset: ThemePreset,
+    /// Resolved RGB hex palette derived from `theme_preset` plus any MCP color overrides.
     theme_colors: ThemeColors,
+    /// Custom Rust -> WASM visualization Panels registered via MCP `register_wasm_panel`, keyed by id.
     registered_wasm_panels: BTreeMap<String, RegisteredWasmPanel>,
+    /// Identifier of the registered WASM Panel currently loaded in the Artifact Panel, if any.
     active_wasm_panel_id: Option<String>,
+    /// Tickets currently undergoing background worktree creation to block duplicate concurrent dispatches.
     in_flight_dispatches: HashSet<TicketId>,
+    /// Defers `focus_handle.focus(window)` to the next `render` pass when an MCP command focuses a Session without a `Window` handle.
     pending_terminal_focus: bool,
+    /// Receiving end of control commands forwarded from `UnixControlListener`.
     control_rx: Option<mpsc::Receiver<PendingControlRequest>>,
+    /// Owned `0o600` Unix control socket listener; dropped on shutdown to stop accepting and unlink `control.sock`.
     _control_listener: Option<UnixControlListener>,
+    /// Monotonic shell launch timestamp used to compute `elapsed_ms()` for timers and Buddy animations.
     started_at: Instant,
+    /// GPUI window-activation observer subscription kept alive for the lifetime of the shell.
     _activation_subscription: Subscription,
+    /// Background 60 Hz polling task draining PTYs, remote tmux, control commands, and Buddy animations.
     _poll_task: Task<()>,
+    /// Background 350 ms polling task checking local Artifact HTML/WASM files for hot-reload changes.
     _hot_reload_task: Task<()>,
 }
 
@@ -246,7 +279,6 @@ impl CockpitShell {
                         should_notify = true;
                     }
 
-                    // Poll power/display state every ~2s only while Keep Alive is active or the popover is visible.
                     if shell.keep_alive.is_enabled() || shell.keep_alive_popover_open {
                         // Clamp tick counter at u32::MAX so the >= threshold check still fires without overflowing.
                         shell.power_poll_ticks = shell.power_poll_ticks.saturating_add(1);
@@ -359,6 +391,7 @@ impl CockpitShell {
         shell
     }
 
+    /// Adopts newly discovered remote tmux panes (rolling back on bind failure) and pumps all Session events at `now_ms`.
     fn poll_and_adopt_remote_events(&mut self, now_ms: u64) -> Result<bool, CoreError> {
         let mut changed = false;
         let mut first_error: Option<CoreError> = None;
@@ -416,6 +449,7 @@ impl CockpitShell {
         }
     }
 
+    /// Returns monotonic milliseconds elapsed since shell creation, saturating at `u64::MAX`.
     fn elapsed_ms(&self) -> u64 {
         // Clamp monotonic uptime to u64::MAX (~584 million years) so elapsed timestamps never fail.
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
@@ -448,6 +482,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// GPUI action handler routing `ResetLayout` (`Cmd+Shift+0`) to `reset_panel_layout`.
     fn handle_reset_layout(
         &mut self,
         _: &ResetLayout,
@@ -457,6 +492,8 @@ impl CockpitShell {
         self.reset_panel_layout(window, cx);
     }
 
+    /// Drains pending `control.sock` commands on the GPUI thread, skipping any whose caller already timed out.
+    /// Returns `true` if any command mutated UI state requiring a repaint.
     fn drain_control_commands(&mut self, cx: &mut Context<Self>) -> bool {
         let mut pending = Vec::new();
         if let Some(rx) = &self.control_rx {
@@ -475,6 +512,7 @@ impl CockpitShell {
         ui_changed
     }
 
+    /// Routes one validated `ControlCommand` to either async `dispatch_ticket` execution or synchronous handling.
     fn execute_control_command(
         &mut self,
         command: ControlCommand,
@@ -501,6 +539,7 @@ impl CockpitShell {
         }
     }
 
+    /// Executes a synchronous `ControlCommand` against `CockpitShell`, returning `(json_result, ui_changed)`.
     fn execute_sync_control_command(
         &mut self,
         command: ControlCommand,
@@ -820,6 +859,7 @@ impl CockpitShell {
         }
     }
 
+    /// Spawns and links a Session for a prepared worktree `DispatchPlan`, rolling back on link failure and claiming the issue asynchronously.
     fn finish_dispatched_session(
         &mut self,
         plan: &DispatchPlan,
@@ -900,6 +940,7 @@ impl CockpitShell {
         Ok(session_id)
     }
 
+    /// Validates and executes an async MCP `dispatch_ticket` request on a background executor, replying over `reply`.
     fn execute_control_dispatch_ticket(
         &mut self,
         ticket_id: TicketId,
@@ -1051,6 +1092,7 @@ impl CockpitShell {
         .detach();
     }
 
+    /// Spawns a new interactive login shell Session on the local Host and focuses it.
     pub(crate) fn spawn_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let label_number = self.next_session_label_number;
         let title = format!("{} #{label_number}", default_shell_label());
@@ -1058,6 +1100,7 @@ impl CockpitShell {
         self.finish_session_spawn(result, window, cx);
     }
 
+    /// Spawns a new interactive Session on the specified `host_id` (local or remote SSH) and focuses it.
     pub(crate) fn spawn_new_session_on_host(
         &mut self,
         host_id: HostId,
@@ -1072,6 +1115,7 @@ impl CockpitShell {
         self.finish_session_spawn(result, window, cx);
     }
 
+    /// Completes UI bookkeeping after a Session spawn attempt, advancing the label counter and focusing the terminal on success or surfacing `last_error`.
     fn finish_session_spawn(
         &mut self,
         result: Result<SessionId, CoreError>,
@@ -1096,6 +1140,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Closes `session_id`, prunes orphaned Buddy overrides, and refreshes Tickets Panel links and active repo state.
     pub(crate) fn close_session_by_id(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
         let close_result = self.runtime.close_session(session_id);
         self.buddies
@@ -1113,6 +1158,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Focuses `session_id`, marks the terminal snapshot dirty, syncs the active repository, and returns keyboard focus to the terminal.
     pub(crate) fn focus_session_by_id(
         &mut self,
         session_id: SessionId,
@@ -1131,6 +1177,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Cycles focus to the next Session with unread `NeedsAttention` status (`Cmd+Shift+U`) and syncs its repository.
     pub(crate) fn jump_next_attention_session(
         &mut self,
         window: &mut Window,
@@ -1146,6 +1193,7 @@ impl CockpitShell {
         }
     }
 
+    /// GPUI action handler routing `JumpNextAttention` (`Cmd+Shift+U`) to `jump_next_attention_session`.
     fn handle_jump_next_attention(
         &mut self,
         _: &JumpNextAttention,
@@ -1155,6 +1203,7 @@ impl CockpitShell {
         self.jump_next_attention_session(window, cx);
     }
 
+    /// Toggles the right-hand Tickets Panel (`Cmd+B` / `Cmd+Shift+T`), cancelling any open Dispatch launcher when hidden.
     pub(crate) fn toggle_tickets_panel(&mut self, cx: &mut Context<Self>) {
         match self.runtime.toggle_panel(PanelSlot::Tickets) {
             Ok(is_visible) => {
@@ -1171,6 +1220,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Switches the Tickets Panel filter; clicking `CurrentRepo` immediately refreshes the active Session's cwd and triggers repo discovery/auto-fetch.
     pub(crate) fn set_ticket_filter(&mut self, filter: TicketFilter, cx: &mut Context<Self>) {
         self.tickets.filter = filter;
         if filter == TicketFilter::CurrentRepo {
@@ -1183,6 +1233,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Focuses the live Session linked to `ticket_id`, surfacing any lookup error in the Tickets Panel banner.
     pub(crate) fn focus_ticket_by_id(
         &mut self,
         ticket_id: &TicketId,
@@ -1202,6 +1253,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Opens the Enter-to-go Dispatch launcher for `ticket`, or focuses its existing Session if already linked so Tickets are never dispatched twice.
     pub(crate) fn open_dispatch_launcher(
         &mut self,
         ticket: TicketRecord,
@@ -1216,7 +1268,6 @@ impl CockpitShell {
         {
             return;
         }
-        // If this Ticket is already linked to a live Session, focus it instead of dispatching twice.
         if self
             .runtime
             .controller()
@@ -1232,11 +1283,13 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Closes the Dispatch launcher and invalidates any in-flight worktree launch task.
     pub(crate) fn cancel_ticket_dispatch(&mut self, cx: &mut Context<Self>) {
         self.tickets.cancel_dispatch();
         cx.notify();
     }
 
+    /// Updates the Dispatch launcher's selected Host, re-resolves its checkout root, and recomputes the preview.
     pub(crate) fn select_dispatch_host(&mut self, host_id: HostId, cx: &mut Context<Self>) {
         let is_launching = self
             .tickets
@@ -1271,6 +1324,7 @@ impl CockpitShell {
         }
     }
 
+    /// Updates the Dispatch launcher's selected agent CLI command and recomputes the preview.
     pub(crate) fn select_dispatch_agent(&mut self, agent: String, cx: &mut Context<Self>) {
         if let Some(launcher) = &mut self.tickets.dispatch_launcher {
             if launcher.launching {
@@ -1283,6 +1337,7 @@ impl CockpitShell {
         }
     }
 
+    /// Runs a background discovery + `TicketSource::list_open` sweep across watched and Session-discovered repos, merging non-stale generations.
     pub(crate) fn refresh_tickets(&mut self, cx: &mut Context<Self>) {
         let discovery_targets = self.collect_discovery_targets();
         let repo_paths = self.tickets.config.repo_paths.clone();
@@ -1430,6 +1485,7 @@ impl CockpitShell {
         self.tickets.refresh_task = Some(task);
     }
 
+    /// Starts background worktree creation for the open Dispatch launcher, then spawns, links, and claims the Session on completion.
     pub(crate) fn confirm_ticket_dispatch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(launcher) = self.tickets.dispatch_launcher.as_mut() else {
             return;
@@ -1522,6 +1578,7 @@ impl CockpitShell {
         self.tickets.dispatch_task = Some(task);
     }
 
+    /// Collects deduplicated `(HostId, normalized_dir)` targets from the local process cwd and all open Sessions for background repo discovery.
     fn collect_discovery_targets(&self) -> Vec<RepoDiscoveryTarget> {
         let controller = self.runtime.controller();
         let mut seen: HashSet<(HostId, String)> = HashSet::new();
@@ -1568,6 +1625,7 @@ impl CockpitShell {
         targets
     }
 
+    /// Returns the `(HostId, normalized_dir)` cache key for the currently active Session, if it has a valid working directory.
     fn active_session_lookup_key(&self) -> Option<(HostId, String)> {
         let controller = self.runtime.controller();
         let active_id = controller.active_session_id()?;
@@ -1579,6 +1637,7 @@ impl CockpitShell {
         Some((session.host_id.clone(), normalized_dir))
     }
 
+    /// Captures the active Session's `(SessionId, HostId, normalized_dir)` tuple for cwd change detection.
     fn active_session_cwd_snapshot(&self) -> Option<(SessionId, HostId, Option<String>)> {
         let controller = self.runtime.controller();
         let active_id = controller.active_session_id()?;
@@ -1590,6 +1649,7 @@ impl CockpitShell {
         Some((active_id, session.host_id.clone(), normalized_dir))
     }
 
+    /// Re-runs `sync_active_session_repo` only when the active Session or its working directory has changed; returns `true` if synced.
     fn sync_active_session_repo_if_cwd_changed(&mut self, cx: &mut Context<Self>) -> bool {
         // Fast borrowed comparison avoids per-tick heap allocations during idle 60 Hz polling.
         let controller = self.runtime.controller();
@@ -1617,6 +1677,7 @@ impl CockpitShell {
         true
     }
 
+    /// Forces an immediate backend cwd refresh for the active Session before syncing its repository and auto-fetching tickets.
     fn refresh_active_session_cwd_and_repo(&mut self, cx: &mut Context<Self>) {
         if let Err(err) = self.runtime.refresh_active_session_working_directory() {
             self.last_error = Some(err.to_string());
@@ -1624,10 +1685,12 @@ impl CockpitShell {
         self.sync_active_session_repo(cx);
     }
 
+    /// Resolves the active Session's repository, launching background git/SSH discovery or ticket auto-fetch when needed.
     fn sync_active_session_repo(&mut self, cx: &mut Context<Self>) {
         self.sync_active_session_repo_inner(true, cx);
     }
 
+    /// Resolves `current_repo` from `[repos]` and `dir_repo_cache`, optionally triggering background discovery/auto-fetch when `allow_background_io` is `true`.
     fn sync_active_session_repo_inner(
         &mut self,
         allow_background_io: bool,
@@ -1679,6 +1742,7 @@ impl CockpitShell {
         self.tickets.update_loading_flag(active_key.as_ref());
     }
 
+    /// Spawns a deduplicated background git/SSH probe for `(host_id, normalized_dir)`, caching `Ok(Some/None)` without caching transport errors.
     fn spawn_background_repo_lookup(
         &mut self,
         host_id: HostId,
@@ -1753,6 +1817,7 @@ impl CockpitShell {
         .detach();
     }
 
+    /// Fetches open Tickets for a single `repo` in the background, guarded by per-repo fetch generations against stale overwrites.
     fn fetch_tickets_for_repo(&mut self, repo: RepoSlug, cx: &mut Context<Self>) {
         if !self.tickets.in_flight_repo_fetches.insert(repo.clone()) {
             return;
@@ -1804,6 +1869,7 @@ impl CockpitShell {
         .detach();
     }
 
+    /// Projects all fetched `TicketRecord`s into `CockpitRuntime` domain tickets and rebuilds the panel's cached sections.
     fn sync_tickets_to_controller(&mut self) {
         let linked = self.runtime.controller().linked_sessions_by_ticket();
         let all_grouped = group_tickets(
@@ -1827,6 +1893,7 @@ impl CockpitShell {
         self.tickets.rebuild_grouped(self.runtime.controller());
     }
 
+    /// Toggles the unprivileged macOS Keep Alive IOKit assertion and refreshes live AC/battery/display telemetry.
     pub(crate) fn toggle_keep_alive(&mut self, cx: &mut Context<Self>) {
         match self.keep_alive.toggle() {
             Ok(state) => {
@@ -1845,6 +1912,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Toggles visibility of the Keep Alive clamshell popover, immediately refreshing power telemetry when opened.
     pub(crate) fn toggle_keep_alive_popover(&mut self, cx: &mut Context<Self>) {
         self.keep_alive_popover_open = !self.keep_alive_popover_open;
         self.power_poll_ticks = 0;
@@ -1854,6 +1922,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Queries macOS AC/battery and external-display state via `keep_alive`, returning `true` if telemetry or error changed.
     fn poll_keep_alive_environment(&mut self) -> bool {
         let previous_env = self.keep_alive.environment();
         let previous_error = self.keep_alive_error.clone();
@@ -1871,6 +1940,7 @@ impl CockpitShell {
         }
     }
 
+    /// Toggles the docked Artifact Panel (`Cmd+Shift+A`), closing any mounted WKWebView and restoring terminal focus when hidden.
     pub(crate) fn toggle_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.runtime.toggle_panel(PanelSlot::Artifact) {
             Ok(visible) => {
@@ -1888,6 +1958,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Opens the built-in sample Rust -> WASM Artifact inside the docked Artifact Panel.
     pub(crate) fn open_sample_wasm_artifact(&mut self, cx: &mut Context<Self>) {
         if !self.ensure_artifact_panel_open() {
             cx.notify();
@@ -1900,6 +1971,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Opens the built-in sample HTML Artifact inside the docked Artifact Panel.
     pub(crate) fn open_sample_html_artifact(&mut self, cx: &mut Context<Self>) {
         if !self.ensure_artifact_panel_open() {
             cx.notify();
@@ -1912,6 +1984,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Resolves and opens an `http(s)` URL or local HTML/WASM path from the macOS clipboard in the Artifact Panel.
     pub(crate) fn open_clipboard_artifact(&mut self, cx: &mut Context<Self>) {
         if !self.ensure_artifact_panel_open() {
             cx.notify();
@@ -1931,6 +2004,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Reloads the currently mounted Artifact Panel WebView, surfacing any reload error in the panel banner.
     pub(crate) fn reload_artifact_panel(&mut self, cx: &mut Context<Self>) {
         if let Err(err) = self.artifact_panel.reload() {
             self.artifact_panel.set_error(err.to_string());
@@ -1938,6 +2012,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Unmounts the Artifact WKWebView, hides the Artifact Panel slot, and returns keyboard focus to the terminal.
     pub(crate) fn close_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.artifact_panel.close();
         self.active_wasm_panel_id = None;
@@ -1953,6 +2028,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Synchronizes the native `WKWebView` child frame to GPUI's measured Artifact container `bounds`.
     pub(crate) fn sync_artifact_webview_bounds(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -1964,6 +2040,7 @@ impl CockpitShell {
         }
     }
 
+    /// Ensures `PanelSlot::Artifact` is visible before loading content, returning `false` if toggling fails.
     fn ensure_artifact_panel_open(&mut self) -> bool {
         if !self
             .runtime
@@ -1977,6 +2054,7 @@ impl CockpitShell {
         true
     }
 
+    /// Resizes the active PTY viewport to `bounds` when non-degenerate and returns the latest cached `TerminalSnapshot`.
     fn resize_and_snapshot(
         &mut self,
         bounds: Bounds<gpui::Pixels>,
@@ -1997,7 +2075,6 @@ impl CockpitShell {
                 TERMINAL_LINE_HEIGHT_PX,
             );
             if self.runtime.controller().sessions().is_empty() {
-                // Keep cached snapshot empty when no Session is active.
                 self.cached_snapshot = None;
                 self.snapshot_dirty = false;
                 return None;
@@ -2035,6 +2112,7 @@ impl CockpitShell {
         self.cached_snapshot.clone()
     }
 
+    /// Dispatches keyboard events to `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -2111,6 +2189,7 @@ impl CockpitShell {
         }
     }
 
+    /// Executes cockpit `Cmd+<key>` shortcuts, leaving `Cmd+Ctrl+<key>` untouched for macOS/window-manager bindings; returns `true` if handled.
     fn handle_command_shortcut(
         &mut self,
         key: &str,
@@ -2120,7 +2199,6 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        // Never intercept Cmd+Ctrl+<key> combinations as cockpit shortcuts.
         if control {
             return false;
         }
@@ -2236,6 +2314,7 @@ impl CockpitShell {
         false
     }
 
+    /// Translates discrete line or smooth pixel scroll-wheel events into bounded viewport scrollback deltas.
     fn handle_scroll_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
         let delta_lines = match event.delta {
             ScrollDelta::Lines(point) => {
@@ -2290,6 +2369,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Renders the center full-height raw Terminal canvas (plus top error banner or empty-state prompt).
     fn render_terminal_panel(&self, is_focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.theme_colors;
         let shell_entity = cx.entity().clone();
@@ -2358,6 +2438,7 @@ impl CockpitShell {
                     .child("Press ⌘N to start a local interactive Terminal Session.")
             })
     }
+    /// Renders the compact bottom status strip showing WKWebView mount state and Artifact Panel launcher buttons.
     fn render_artifact_launcher_bar(
         &self,
         artifact_visible: bool,
@@ -2550,6 +2631,7 @@ impl Render for CockpitShell {
     }
 }
 
+/// Extracts the executable basename from the user's login shell path, falling back to `"shell"`.
 fn default_shell_label() -> String {
     let shell_path = LocalPtySessionBackend::default_login_shell();
     shell_path
@@ -2560,10 +2642,15 @@ fn default_shell_label() -> String {
         .to_string()
 }
 
+/// Owned snapshot of one local or remote directory passed into background git repository discovery.
 struct RepoDiscoveryTarget {
+    /// Owning Host identifier used to scope `dir_repo_cache` entries and remote SSH probes.
     host_id: HostId,
+    /// Host transport kind (`Local` or `RemoteSsh`) selecting local git vs SSH ControlPersist probing.
     host_kind: HostKind,
+    /// Optional parsed `[[hosts]]` SSH settings required to reuse the ControlPersist socket on remote Hosts.
     remote_config: Option<RemoteHostConfig>,
+    /// Decoded, trailing-slash-normalized filesystem path to probe on `host_id`.
     normalized_dir: String,
 }
 
@@ -2594,6 +2681,7 @@ fn probe_repo_for_target(
     }
 }
 
+/// Parses an ASCII shortcut digit `"1".."9"` into a 1-based Session index, returning `None` for any other key.
 fn parse_one_based_digit(key: &str) -> Option<usize> {
     match key {
         "1" => Some(1),
@@ -2609,6 +2697,8 @@ fn parse_one_based_digit(key: &str) -> Option<usize> {
     }
 }
 
+/// Loads `[mcp]` config, resolves `control.sock`, and binds `UnixControlListener` forwarding requests into an `mpsc` channel.
+/// Returns `(receiver, listener, startup_error)`; if another live instance already owns the socket, returns `(None, None, None)`.
 fn start_control_socket_listener(
     options: &LaunchOptions,
 ) -> (

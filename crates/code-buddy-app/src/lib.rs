@@ -57,6 +57,10 @@ pub fn launch_app() {
 }
 
 /// Launches the native macOS GPUI Code Buddy desktop window with explicit `LaunchOptions`.
+///
+/// Binds global menu actions (`Cmd+Q`, `Cmd+Shift+U`, `Cmd+Shift+0`), opens a centered
+/// `CockpitShell` window, hooks `control.sock` cleanup on app quit, and exits if window
+/// creation fails.
 pub fn launch_app_with_options(options: LaunchOptions) {
     Application::new().run(move |cx: &mut App| {
         cx.bind_keys([
@@ -117,7 +121,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                         shell.reset_panel_layout(window, cx);
                     });
                 });
-                // Explicitly unlink the 0o600 control socket on Cmd+Q before `[NSApp terminate:]` exits.
+                // Unlink the 0o600 control socket before `[NSApp terminate:]` bypasses Rust `Drop` on Cmd+Q.
                 cx.on_app_quit(move |cx| {
                     let _ = window_handle.update(cx, |shell, _window, _cx| {
                         shell.shutdown_control_socket();

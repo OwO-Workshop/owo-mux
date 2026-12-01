@@ -1,0 +1,13 @@
+{
+  "ceiling": 27,
+  "files": [
+    "crates/code-buddy-app/src/cockpit_shell.rs",
+    "crates/code-buddy-app/src/lib.rs",
+    "crates/code-buddy-app/src/panels/buddies_sliver.rs",
+    "crates/code-buddy-app/src/panels/mod.rs",
+    "crates/code-buddy-app/src/panels/sidebar.rs",
+    "crates/code-buddy-app/src/panels/tickets.rs",
+    "crates/code-buddy-app/src/theme.rs",
+    "crates/code-buddy-core/src/control.rs"
+  ]
+}
