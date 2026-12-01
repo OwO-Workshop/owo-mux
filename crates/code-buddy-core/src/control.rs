@@ -365,6 +365,7 @@ impl McpConfig {
     }
 }
 
+/// Reads `$HOME` from the environment, failing with `UnsafeSocketPath` if unset or blank.
 fn read_home_dir() -> Result<String, ControlError> {
     let home = std::env::var("HOME").map_err(|_| ControlError::UnsafeSocketPath {
         path: PathBuf::from(DEFAULT_CONTROL_SOCKET_RELATIVE_PATH),
@@ -379,6 +380,7 @@ fn read_home_dir() -> Result<String, ControlError> {
     Ok(home)
 }
 
+/// Expands a leading `~` or `~/` prefix using `$HOME`, leaving all other paths untouched.
 fn expand_tilde_path(path: &Path) -> Result<PathBuf, ControlError> {
     let Some(raw) = path.to_str() else {
         return Ok(path.to_path_buf());
@@ -550,6 +552,7 @@ fn parse_toml_table_header(stripped: &str) -> Option<&str> {
     None
 }
 
+/// Returns `true` if `name` is a non-empty, comma-free TOML table header identifier.
 fn is_valid_table_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|byte| {
@@ -561,8 +564,11 @@ fn is_valid_table_name(name: &str) -> bool {
 /// Named Panel layout presets applied by `set_layout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutPreset {
+    /// Sidebar, inline Buddies, and Tickets visible; Artifact hidden.
     Default,
+    /// Inline Buddies enabled; Sidebar, Tickets, and Artifact hidden for full-width Terminal focus.
     Focus,
+    /// Sidebar, inline Buddies, and Artifact visible; Tickets hidden for side-by-side review.
     Review,
 }
 
@@ -1210,6 +1216,7 @@ impl ControlCommand {
     }
 }
 
+/// Validates that a custom WASM Panel `id` does not shadow a built-in Panel and uses 1..=64 ASCII `[A-Za-z0-9_-]` chars.
 fn validate_wasm_panel_id(id: &str) -> Result<(), ControlError> {
     let lower = id.to_ascii_lowercase();
     if RESERVED_PANEL_IDS.contains(&lower.as_str()) {
@@ -1233,6 +1240,7 @@ fn validate_wasm_panel_id(id: &str) -> Result<(), ControlError> {
     Ok(())
 }
 
+/// Rejects any argument key not listed in `allowed` with `ControlError::InvalidParams`.
 fn reject_unknown_keys(
     tool: &str,
     args: &BTreeMap<String, JsonValue>,
@@ -1249,6 +1257,7 @@ fn reject_unknown_keys(
     Ok(())
 }
 
+/// Extracts and trims a required non-empty string field `key`, returning `InvalidParams` if absent, non-string, or blank.
 fn require_non_empty_string(
     tool: &str,
     args: &BTreeMap<String, JsonValue>,
@@ -1270,6 +1279,7 @@ fn require_non_empty_string(
     Ok(trimmed.to_string())
 }
 
+/// Extracts an optional non-empty string field `key` (`None`/`null` -> `Ok(None)`), failing on blank or non-string values.
 fn optional_non_empty_string(
     tool: &str,
     args: &BTreeMap<String, JsonValue>,
@@ -1294,6 +1304,7 @@ fn optional_non_empty_string(
     }
 }
 
+/// Extracts an optional boolean field `key` (`None`/`null` -> `Ok(None)`), failing with `InvalidParams` on other types.
 fn optional_bool(
     tool: &str,
     args: &BTreeMap<String, JsonValue>,
@@ -1309,6 +1320,7 @@ fn optional_bool(
     }
 }
 
+/// Extracts an optional array-of-strings field `key` (`None`/`null` -> empty `Vec`), failing if any element is not a string.
 fn optional_string_array(
     tool: &str,
     args: &BTreeMap<String, JsonValue>,
@@ -1336,6 +1348,7 @@ fn optional_string_array(
     }
 }
 
+/// Extracts a required unsigned 32-bit integer field `key`, returning `InvalidParams` if absent, negative, or above `u32::MAX`.
 fn require_u32(
     tool: &str,
     args: &BTreeMap<String, JsonValue>,
@@ -1353,6 +1366,7 @@ fn require_u32(
     })
 }
 
+/// Extracts a required `session_id` accepting a positive integer or `"session-<n>"` / `"<n>"` string.
 fn require_session_id(
     tool: &str,
     args: &BTreeMap<String, JsonValue>,
@@ -1381,6 +1395,7 @@ fn require_session_id(
     Ok(SessionId::new(raw_id))
 }
 
+/// Parses a `list_sessions` status filter string (`running`, `needs_attention`, `stopped`, or `error`), normalizing hyphens.
 fn parse_session_status(raw: &str) -> Result<SessionStatus, ControlError> {
     match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
         "running" => Ok(SessionStatus::Running),
@@ -1396,6 +1411,7 @@ fn parse_session_status(raw: &str) -> Result<SessionStatus, ControlError> {
     }
 }
 
+/// Parses a `list_tickets` state filter string (`frontier`, `active`, `blocked`, or `closed`).
 fn parse_ticket_state(raw: &str) -> Result<TicketState, ControlError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "frontier" => Ok(TicketState::Frontier),
@@ -1810,12 +1826,17 @@ pub trait ControlServer: Send {
     fn execute(&mut self, command: ControlCommand) -> Result<JsonValue, ControlError>;
 }
 
+/// Validated JSON-RPC 2.0 request or notification envelope parsed from a wire line.
 struct JsonRpcEnvelope {
+    /// Request identifier (`None` for notifications, which must receive no reply).
     id: Option<JsonValue>,
+    /// JSON-RPC method name (such as `"initialize"`, `"ping"`, `"tools/list"`, or `"tools/call"`).
     method: String,
+    /// Raw JSON `params` payload, defaulting to `JsonValue::Null` when omitted.
     params: JsonValue,
 }
 
+/// Parses a single JSON-RPC 2.0 line, returning `(error_id, ControlError)` on malformed JSON or invalid envelope fields.
 fn parse_jsonrpc_envelope(line: &str) -> Result<JsonRpcEnvelope, (JsonValue, ControlError)> {
     let parsed = parse_json(line.trim()).map_err(|err| (JsonValue::Null, err))?;
     let Some(obj) = parsed.as_object() else {
@@ -1864,6 +1885,7 @@ fn parse_jsonrpc_envelope(line: &str) -> Result<JsonRpcEnvelope, (JsonValue, Con
     })
 }
 
+/// Authorizes a `tools/call` tool name against `policy` before parsing its `arguments` into a `ControlCommand`.
 fn parse_and_authorize_tool_call(
     params: &JsonValue,
     policy: McpPolicy,
@@ -2091,6 +2113,7 @@ pub fn jsonrpc_error_line(id: JsonValue, code: i64, message: &str) -> String {
     JsonValue::Object(obj).to_json_string()
 }
 
+/// Formats a compact JSON-RPC 2.0 success response line containing `id` and `result`.
 fn jsonrpc_result_line(id: JsonValue, result: JsonValue) -> String {
     let mut obj = BTreeMap::new();
     obj.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
@@ -2099,6 +2122,7 @@ fn jsonrpc_result_line(id: JsonValue, result: JsonValue) -> String {
     JsonValue::Object(obj).to_json_string()
 }
 
+/// Wraps a structured tool JSON payload inside the MCP `content` array with `isError: false`.
 fn wrap_mcp_tool_success(payload: JsonValue) -> JsonValue {
     let text = payload.to_json_string();
     let mut item = BTreeMap::new();
@@ -2114,6 +2138,7 @@ fn wrap_mcp_tool_success(payload: JsonValue) -> JsonValue {
     JsonValue::Object(result)
 }
 
+/// Wraps an execution error message inside the MCP `content` array with `isError: true`.
 fn wrap_mcp_tool_error(message: &str) -> JsonValue {
     let mut item = BTreeMap::new();
     item.insert("type".into(), JsonValue::String("text".into()));
@@ -2128,6 +2153,7 @@ fn wrap_mcp_tool_error(message: &str) -> JsonValue {
     JsonValue::Object(result)
 }
 
+/// Builds the MCP `initialize` result advertising `MCP_PROTOCOL_VERSION`, tool capability, and server version.
 fn build_initialize_result() -> JsonValue {
     let mut tools_cap = BTreeMap::new();
     tools_cap.insert("listChanged".into(), JsonValue::Bool(false));
@@ -2152,6 +2178,7 @@ fn build_initialize_result() -> JsonValue {
     JsonValue::Object(result)
 }
 
+/// Builds the MCP `tools/list` catalog, omitting `orchestrate` tools unless `policy.allow_orchestrate()` is enabled.
 fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
     let mut tools = vec![
         tool_descriptor(
@@ -2482,16 +2509,21 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
     JsonValue::Object(result)
 }
 
+/// JSON Schema property type emitted by `json_object_schema` for MCP `tools/list` descriptors.
 #[derive(Clone, Copy)]
 enum SchemaType {
+    /// Single primitive JSON Schema type name (such as `"string"`, `"boolean"`, or `"integer"`).
     Scalar(&'static str),
+    /// Nullable string schema `["string", "null"]` used for optional clearable fields.
     NullableString,
+    /// Array-of-strings schema `{ "type": "array", "items": { "type": "string" } }`.
     StringArray,
 }
 
 /// Shared MCP schema description listing all built-in Fitness Frenzy Buddy species slugs.
 const BUILTIN_SPECIES_SCHEMA_HELP: &str = "Built-in Fitness Frenzy species: mumbo, crypto, lil_coach, jumper, shiney, mr_melts, cake, caky3, mini_coach, bronze, silver, gold, diamond";
 
+/// Extracts and validates the required `species` field against built-in Fitness Frenzy species names and legacy aliases.
 fn require_buddy_species(
     tool: &str,
     args: &BTreeMap<String, JsonValue>,
@@ -2503,6 +2535,7 @@ fn require_buddy_species(
     })
 }
 
+/// Builds a single MCP `tools/list` tool descriptor object with `name`, `description`, and `inputSchema`.
 fn tool_descriptor(name: &str, description: &str, input_schema: JsonValue) -> JsonValue {
     let mut tool = BTreeMap::new();
     tool.insert("name".into(), JsonValue::String(name.into()));
@@ -2511,6 +2544,7 @@ fn tool_descriptor(name: &str, description: &str, input_schema: JsonValue) -> Js
     JsonValue::Object(tool)
 }
 
+/// Builds a strict (`additionalProperties: false`) JSON Schema `object` definition from property tuples and required keys.
 fn json_object_schema(properties: &[(&str, SchemaType, &str)], required: &[&str]) -> JsonValue {
     let mut props_map = BTreeMap::new();
     for (prop_name, prop_type, description) in properties {
@@ -2630,6 +2664,7 @@ impl SimControlServer {
         self.sync_tickets();
     }
 
+    /// Regroups `ticket_records` against current Session links and syncs them into the simulated `CockpitRuntime`.
     fn sync_tickets(&mut self) {
         let linked = self.runtime.controller().linked_sessions_by_ticket();
         let grouped = group_tickets(

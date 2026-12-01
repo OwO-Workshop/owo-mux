@@ -383,7 +383,6 @@ pub(crate) fn render_sidebar_panel(
     }
 
     if buddies_visible {
-        // Release any FIFO-evicted custom sprite handles from GPUI's global asset cache.
         for evicted in buddies_state.sprites.drain_evicted_custom_images() {
             evicted.remove_asset(cx);
         }

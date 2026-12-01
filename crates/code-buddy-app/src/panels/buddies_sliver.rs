@@ -26,8 +26,11 @@ pub(super) const BUDDY_META_LINE_HEIGHT_PX: f32 = 11.0;
 /// Anchor coordinates for the Keep Alive clamshell popover floating beside the Left Sidebar footer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct KeepAlivePopoverAnchor {
+    /// Horizontal offset from the window's left edge in logical pixels, clamped inside narrow viewports.
     left_px: f32,
+    /// Vertical inset from the window's bottom edge in logical pixels.
     bottom_px: f32,
+    /// Rendered popover width in logical pixels, shrunk inside margins when the viewport is narrower than 344 px.
     width_px: f32,
 }
 
@@ -65,8 +68,11 @@ fn should_poll_inline_buddies(cockpit: &CockpitController, window_is_active: boo
 
 /// UI state backing inline Sidebar Buddy sprites and animation frame polling.
 pub(crate) struct BuddiesSliverState {
+    /// Domain controller holding per-Session Buddy species, notes, custom sprites, and animation phase.
     pub(crate) controller: BuddyStateController,
+    /// Lazy PNG sprite atlas caching decoded built-in frames and FIFO-evicted custom RGBA images.
     pub(crate) sprites: BuddySpriteAtlas,
+    /// Hash of the last rendered Buddy frame state, stored so idle ticks skip redundant GPUI repaints.
     last_frame_signature: u64,
 }
 
@@ -102,7 +108,9 @@ impl BuddiesSliverState {
 
 /// Bundled Keep Alive state passed into the Left Sidebar footer controls.
 pub(crate) struct KeepAlivePanelProps<'a> {
+    /// Current AC/battery, display, assertion, and remote Lid-safe summary derived from `KeepAliveController`.
     pub(crate) summary: &'a KeepAliveSummary,
+    /// Whether the Keep Alive clamshell popover is currently visible beside the Sidebar footer.
     pub(crate) popover_open: bool,
 }
 
@@ -150,6 +158,7 @@ pub(super) fn resolve_buddy_sprite_source(
     })
 }
 
+/// Looks up a built-in Fitness Frenzy sprite frame, logging decode failures to stderr and returning `None`.
 fn lookup_builtin_sprite(
     buddy: &BuddyViewState,
     sprite_atlas: &mut BuddySpriteAtlas,
@@ -578,6 +587,7 @@ pub(super) fn render_lid_safe_badge(
     }
 }
 
+/// Renders a two-column label/value telemetry row inside the Keep Alive popover.
 fn render_status_row(
     label: &'static str,
     value: &'static str,
@@ -603,6 +613,7 @@ fn render_status_row(
         )
 }
 
+/// Maps `ClamshellBehavior` to its status accent color (muted when off, green when lid-safe, amber when idle-only).
 const fn clamshell_accent_color(behavior: ClamshellBehavior, colors: ThemeColors) -> u32 {
     match behavior {
         ClamshellBehavior::IdleSleepAllowed => colors.status_stopped,
@@ -649,7 +660,6 @@ mod tests {
         let mut controller = build_controller_with_local_and_remote_hosts()?;
         let mut buddies = BuddiesSliverState::new();
 
-        // No sessions: polling stays paused even when window, Sidebar, and BuddiesSliver are visible.
         assert!(!should_poll_inline_buddies(&controller, true));
         assert!(!buddies.poll_frame_changed_if_visible(&controller, true, 0));
         assert!(!buddies.poll_frame_changed_if_visible(
@@ -661,7 +671,6 @@ mod tests {
         let session_id = controller.create_session(&HostId::new("mbp"), "zsh".to_string(), None)?;
         assert!(should_poll_inline_buddies(&controller, true));
         assert!(buddies.poll_frame_changed_if_visible(&controller, true, 0));
-        // Check both sides of the 8 FPS frame boundary (124 ms stays quiet, 125 ms ticks).
         assert!(!buddies.poll_frame_changed_if_visible(
             &controller,
             true,
@@ -669,7 +678,6 @@ mod tests {
         ));
         assert!(buddies.poll_frame_changed_if_visible(&controller, true, TYPING_FRAME_DURATION_MS));
 
-        // Hiding the Sidebar pauses inline Buddy polling cleanly.
         controller.set_panel_visible(PanelSlot::Sidebar, false)?;
         assert!(!should_poll_inline_buddies(&controller, true));
         assert!(!buddies.poll_frame_changed_if_visible(
@@ -683,7 +691,6 @@ mod tests {
             TYPING_FRAME_DURATION_MS * 3
         ));
 
-        // Restoring Sidebar and hiding BuddiesSliver pauses polling too.
         controller.set_panel_visible(PanelSlot::Sidebar, true)?;
         controller.set_panel_visible(PanelSlot::BuddiesSliver, false)?;
         assert!(!should_poll_inline_buddies(&controller, true));
@@ -693,7 +700,6 @@ mod tests {
             TYPING_FRAME_DURATION_MS * 4
         ));
 
-        // Restoring both while window is inactive still pauses polling.
         controller.set_panel_visible(PanelSlot::BuddiesSliver, true)?;
         assert!(!should_poll_inline_buddies(&controller, false));
         assert!(!buddies.poll_frame_changed_if_visible(
@@ -702,7 +708,6 @@ mod tests {
             TYPING_FRAME_DURATION_MS * 5
         ));
 
-        // Active window + both visible + active session resumes polling.
         assert!(should_poll_inline_buddies(&controller, true));
         assert!(buddies.poll_frame_changed_if_visible(
             &controller,
@@ -710,7 +715,6 @@ mod tests {
             TYPING_FRAME_DURATION_MS * 6
         ));
 
-        // Custom static RGBA sprite triggers once on assignment, then stays silent across ticks.
         buddies
             .controller
             .set_custom_sprite(session_id, 4, 4, vec![255u8; 4 * 4 * 4])?;
@@ -730,7 +734,6 @@ mod tests {
             TYPING_FRAME_DURATION_MS * 8
         ));
 
-        // Updating note or species override triggers a repaint immediately.
         buddies
             .controller
             .set_note(session_id, Some("fixing #29".to_string()))?;
@@ -753,7 +756,6 @@ mod tests {
             TYPING_FRAME_DURATION_MS * 9
         ));
 
-        // Closing the final session pauses polling again.
         controller.close_session(session_id)?;
         assert!(!should_poll_inline_buddies(&controller, true));
         assert!(!buddies.poll_frame_changed_if_visible(
@@ -787,7 +789,6 @@ mod tests {
                 <= COMPACT_WINDOW_WIDTH_PX
         );
 
-        // Both sides of the exact clamping threshold.
         let at_boundary = keep_alive_popover_anchor(clamp_boundary);
         assert_eq!(at_boundary.left_px, preferred_left);
         assert_eq!(at_boundary.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
@@ -796,7 +797,6 @@ mod tests {
         assert_eq!(just_below.left_px, preferred_left - 1.0);
         assert_eq!(just_below.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
 
-        // Narrow window shifts popover left while keeping full width and right margin intact.
         let narrow_anchor = keep_alive_popover_anchor(NARROW_WINDOW_WIDTH_PX);
         assert!(narrow_anchor.left_px >= KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX);
         assert!(narrow_anchor.left_px < preferred_left);
@@ -806,7 +806,6 @@ mod tests {
                 <= NARROW_WINDOW_WIDTH_PX
         );
 
-        // Tiny window shrinks width cleanly inside both horizontal margins without clipping.
         let tiny_anchor = keep_alive_popover_anchor(TINY_WINDOW_WIDTH_PX);
         assert_eq!(tiny_anchor.left_px, KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX);
         assert_eq!(
@@ -818,7 +817,6 @@ mod tests {
                 <= TINY_WINDOW_WIDTH_PX
         );
 
-        // Uninitialized zero viewport falls back safely to the preferred anchor.
         let zero_anchor = keep_alive_popover_anchor(0.0);
         assert_eq!(zero_anchor.left_px, preferred_left);
         assert_eq!(zero_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);

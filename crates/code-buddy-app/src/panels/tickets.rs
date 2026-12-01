@@ -16,18 +16,25 @@ use crate::theme;
 /// Supported preset coding agent CLIs offered in the Enter-to-go Dispatch launcher.
 const DISPATCH_AGENT_PRESETS: [&str; 4] = ["agy", "claude", "codex", "zsh"];
 
-/// Diameter of section accent dots and linked-Session status indicators in the Tickets Panel.
+/// Diameter in logical pixels of section accent dots and linked-Session status indicators in the Tickets Panel (6 px balances `text_xs` headers).
 const TICKET_STATUS_DOT_PX: f32 = 6.0;
 
 /// Active pre-filled state of the Enter-to-go worktree Dispatch launcher.
 #[derive(Debug, Clone)]
 pub(crate) struct DispatchLauncherState {
+    /// Target GitHub Issue being dispatched into a new worktree and Session.
     pub ticket: TicketRecord,
+    /// Target Host selected in the launcher's Host selector pills.
     pub selected_host_id: HostId,
+    /// Coding agent CLI command (preset or custom) selected for the spawned Session.
     pub selected_agent: String,
+    /// Resolved checkout root path for `ticket.repository` on `selected_host_id`, or `None` if unconfigured.
     pub repo_root: Option<String>,
+    /// Precomputed worktree/branch `DispatchPlan` preview, or the validation reason blocking launch.
     pub cached_preview: Result<DispatchPlan, String>,
+    /// `true` while background worktree creation is running so duplicate Enter presses are ignored.
     pub launching: bool,
+    /// Inline launch error returned by worktree creation or Session spawning.
     pub error: Option<String>,
 }
 
@@ -67,6 +74,7 @@ impl DispatchLauncherState {
     }
 }
 
+/// Computes a `DispatchPlan` preview for the launcher, returning an actionable config error if `repo_root` is missing.
 fn compute_preview(
     ticket: &TicketRecord,
     host_id: &HostId,
@@ -90,7 +98,9 @@ fn compute_preview(
 
 /// UI and background-sync state for the collapsible right-hand Tickets Panel.
 pub(crate) struct TicketsPanelState {
+    /// Ticket tracker adapter (`GhTicketSource` in production) used for background issue fetches and claims.
     pub source: Arc<dyn TicketSource>,
+    /// Parsed `[tickets]` and `[repos]` configuration from `~/.config/code-buddy/config.toml`.
     pub config: TicketsConfig,
     /// Local filesystem checkout roots discovered from local Sessions, keyed by `RepoSlug`.
     pub local_discovered_repo_paths: BTreeMap<RepoSlug, String>,
@@ -106,23 +116,33 @@ pub(crate) struct TicketsPanelState {
     pub refreshing_repos: HashSet<RepoSlug>,
     /// Monotonic fetch generation per repo so slower background fetches never clobber newer records.
     pub repo_fetch_generations: HashMap<RepoSlug, u64>,
+    /// Wrapping monotonic counter backing `repo_fetch_generations`.
     pub next_fetch_generation: u64,
     /// `(host_id, normalized_working_dir)` keys with an active background git/SSH probe.
     pub in_flight_dir_lookups: HashSet<(HostId, String)>,
+    /// Resolved repository for the currently active Session, used when `filter` is `CurrentRepo`.
     pub current_repo: Option<RepoSlug>,
+    /// Active Tickets Panel scope filter (`CurrentRepo` or `AllWatchedRepos`).
     pub filter: TicketFilter,
+    /// Latest merged open Ticket records fetched across watched and discovered repositories.
     pub records: Vec<TicketRecord>,
     /// Cached grouped view rebuilt only when tickets, filter, `current_repo`, or Session links change.
     pub cached_grouped: GroupedTickets,
+    /// `true` while a full `refresh_tickets` background sweep is executing.
     pub refresh_in_flight: bool,
+    /// Derived loading indicator shown on the Sync button during refresh, auto-fetch, or active-Session lookup.
     pub loading: bool,
     /// Persistent error from parsing `~/.config/code-buddy/config.toml` (never wiped by refresh).
     pub config_error: Option<String>,
     /// Transient error from `gh` sync or claim operations.
     pub status_error: Option<String>,
+    /// Open Enter-to-go Dispatch confirmation launcher, if the user clicked a Frontier Ticket.
     pub dispatch_launcher: Option<DispatchLauncherState>,
+    /// Wrapping generation counter incremented on launch/cancel so cancelled worktree tasks are ignored on completion.
     pub dispatch_generation: u64,
+    /// Owned GPUI task handle for the latest `refresh_tickets` run (replaced on manual re-sync).
     pub refresh_task: Option<Task<()>>,
+    /// Owned GPUI task handle for the active worktree creation task (dropped on cancel).
     pub dispatch_task: Option<Task<()>>,
 }
 
@@ -480,6 +500,7 @@ pub(crate) fn render_tickets_panel(
         .child(content)
 }
 
+/// Renders a bordered error banner inside the Tickets Panel for config or `gh` sync errors.
 fn render_error_banner(message: &str, colors: ThemeColors) -> impl IntoElement {
     div()
         .p_2()
@@ -492,6 +513,7 @@ fn render_error_banner(message: &str, colors: ThemeColors) -> impl IntoElement {
         .child(message.to_string())
 }
 
+/// Renders a clickable filter pill (`Current Repo` or `All Repos`) that switches `CockpitShell`'s ticket scope.
 fn render_filter_pill(
     colors: ThemeColors,
     id: &'static str,
@@ -535,21 +557,32 @@ fn render_filter_pill(
         .child(label.to_string())
 }
 
+/// Ticket grouping bucket rendered in the Tickets Panel, controlling row click behavior and badges.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SectionKind {
+    /// Unblocked, unassigned Tickets that open the Enter-to-go Dispatch launcher on click.
     Frontier,
+    /// Tickets linked to a live Session that focus that Session on click.
     Active,
+    /// Tickets waiting on open blockers, rendered dimmed and non-dispatchable.
     Blocked,
 }
 
+/// Visual configuration passed into `render_section` for one Tickets Panel bucket.
 struct SectionDisplay<'a> {
+    /// Section heading text displayed above the ticket rows.
     title: &'a str,
+    /// RGB hex accent color for the leading section dot.
     accent_color: u32,
+    /// Whether each row should display its `owner/repo` badge (enabled in `AllWatchedRepos` mode).
     show_repo_badge: bool,
+    /// Grouping bucket controlling row affordances and dimming.
     kind: SectionKind,
+    /// Active theme palette for borders, surfaces, and text.
     colors: ThemeColors,
 }
 
+/// Renders a titled Tickets Panel section (`Frontier`, `Active`, or `Blocked`) or a muted `None` placeholder.
 fn render_section(
     display: SectionDisplay<'_>,
     tickets: &[GroupedTicket],
@@ -616,6 +649,7 @@ fn render_section(
     section
 }
 
+/// Renders one Ticket card with issue number, badges, title, and click action (focus linked Session or open Dispatch launcher).
 fn render_ticket_row(
     ticket: &GroupedTicket,
     controller: &CockpitController,
@@ -787,6 +821,7 @@ fn render_ticket_row(
     row
 }
 
+/// Renders a selectable pill button inside the Dispatch launcher for choosing a target Host or agent CLI.
 fn render_selector_pill(
     colors: ThemeColors,
     id: String,
@@ -823,6 +858,7 @@ fn render_selector_pill(
         .child(label)
 }
 
+/// Renders the inline Enter-to-go Dispatch launcher displaying Host/agent pills, branch/worktree preview, and Launch/Cancel controls.
 fn render_dispatch_launcher(
     controller: &CockpitController,
     launcher: &DispatchLauncherState,
@@ -1069,16 +1105,13 @@ mod tests {
         );
         state.in_flight_dir_lookups.insert(other_key);
 
-        // Background lookup for a different session does not keep the active session loading.
         state.update_loading_flag(Some(&active_key));
         assert!(!state.loading);
 
-        // Lookup for the active session sets loading until resolved.
         state.in_flight_dir_lookups.insert(active_key.clone());
         state.update_loading_flag(Some(&active_key));
         assert!(state.loading);
 
-        // Once current_repo resolves, loading clears unless a ticket fetch is in flight.
         state.current_repo = Some(RepoSlug::parse("constdecimalserrno/a")?);
         state.update_loading_flag(Some(&active_key));
         assert!(!state.loading);

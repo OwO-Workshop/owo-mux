@@ -12,6 +12,7 @@ pub(crate) use buddies_sliver::{
 pub(crate) use sidebar::render_sidebar_panel;
 pub(crate) use tickets::{TicketsPanelState, render_tickets_panel};
 
+/// Maps a `SessionStatus` to its corresponding RGB hex color from `ThemeColors`.
 pub(crate) const fn status_color(status: SessionStatus, colors: ThemeColors) -> u32 {
     match status {
         SessionStatus::Running => colors.status_running,
