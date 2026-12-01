@@ -13,6 +13,14 @@ pub const MAX_CUSTOM_SPRITE_RGBA_BYTES: usize =
     (MAX_CUSTOM_SPRITE_DIM as usize) * (MAX_CUSTOM_SPRITE_DIM as usize) * RGBA_BYTES_PER_PIXEL;
 /// Maximum base64 padding bytes per 4-character quartet that may be discarded after length estimation.
 const MAX_BASE64_PADDING_BYTES: usize = 2;
+/// Base64 sextet offset for lowercase ASCII letters (`a`..=`z`, values 26..=51).
+const BASE64_LOWERCASE_OFFSET: u8 = 26;
+/// Base64 sextet offset for ASCII digits (`0`..=`9`, values 52..=61).
+const BASE64_DIGIT_OFFSET: u8 = 52;
+/// Base64 sextet value for `'+'`.
+const BASE64_PLUS_VALUE: u8 = 62;
+/// Base64 sextet value for `'/'`.
+const BASE64_SLASH_VALUE: u8 = 63;
 
 /// Minimal zero-dependency JSON value used for MCP JSON-RPC 2.0 and control socket framing.
 #[derive(Debug, Clone, PartialEq)]
@@ -456,91 +464,109 @@ impl<'a> JsonParser<'a> {
 
 /// Decodes a standard RFC 4648 base64 string (ignoring ASCII whitespace) with bounded output size.
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, ControlError> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .collect();
+    decode_base64_bounded(input, MAX_CUSTOM_SPRITE_RGBA_BYTES, true).map_err(|message| {
+        ControlError::InvalidParams {
+            tool: "set_buddy_sprite".into(),
+            message,
+        }
+    })
+}
+
+/// Shared bounded RFC 4648 base64 decoder reused by sprite JSON parsing and OSC 52 sim decoding (RULE-027).
+pub(crate) fn decode_base64_bounded(
+    input: &str,
+    max_bytes: usize,
+    require_strict_padding: bool,
+) -> Result<Vec<u8>, String> {
+    let max_encoded_chars = max_bytes
+        .div_ceil(3)
+        .checked_mul(4)
+        .ok_or_else(|| format!("base64 payload exceeds maximum {max_bytes} bytes"))?;
+
+    let mut clean: Vec<u8> = Vec::new();
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if clean.len() >= max_encoded_chars {
+            return Err(format!("base64 payload exceeds maximum {max_bytes} bytes"));
+        }
+        clean.push(byte);
+    }
+
     if clean.is_empty() {
         return Ok(Vec::new());
     }
-    if !clean.len().is_multiple_of(4) {
-        return Err(ControlError::InvalidParams {
-            tool: "set_buddy_sprite".into(),
-            message: "base64 string length must be a multiple of 4".into(),
-        });
+    if require_strict_padding && !clean.len().is_multiple_of(4) {
+        return Err("base64 string length must be a multiple of 4".into());
     }
-    let estimated_len = (clean.len() / 4) * 3;
-    if estimated_len > MAX_CUSTOM_SPRITE_RGBA_BYTES + MAX_BASE64_PADDING_BYTES {
-        return Err(ControlError::InvalidParams {
-            tool: "set_buddy_sprite".into(),
-            message: format!(
-                "base64 sprite payload exceeds maximum {MAX_CUSTOM_SPRITE_RGBA_BYTES} bytes"
-            ),
-        });
+    if clean.len() % 4 == 1 {
+        return Err("invalid base64 length".into());
     }
 
-    let mut out = Vec::with_capacity(estimated_len);
-    let chunk_count = clean.len() / 4;
-    for (chunk_idx, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
-        let is_last = chunk_idx + 1 == chunk_count;
-        let a = decode_base64_sextet(chunk[0])?;
-        let b = decode_base64_sextet(chunk[1])?;
-        let pad_c = chunk[2] == b'=';
-        let pad_d = chunk[3] == b'=';
+    let estimated_len = (clean.len() / 4)
+        .checked_mul(3)
+        .and_then(|base| base.checked_add(MAX_BASE64_PADDING_BYTES))
+        .ok_or_else(|| format!("base64 payload exceeds maximum {max_bytes} bytes"))?;
+    let mut out = Vec::with_capacity(estimated_len.min(max_bytes));
 
-        if (pad_c || pad_d) && !is_last {
-            return Err(ControlError::InvalidParams {
-                tool: "set_buddy_sprite".into(),
-                message: "unexpected '=' padding before final base64 quartet".into(),
-            });
+    let mut index = 0;
+    while index < clean.len() {
+        let remaining = clean.len() - index;
+        let first_sextet = decode_base64_sextet(clean[index])?;
+        let second_byte = clean
+            .get(index + 1)
+            .copied()
+            .ok_or_else(|| "invalid base64 length".to_string())?;
+        let second_sextet = decode_base64_sextet(second_byte)?;
+        let third_byte = clean.get(index + 2).copied();
+        let fourth_byte = clean.get(index + 3).copied();
+
+        // Reject truncated padded quartets such as "AA=" (3 chars ending in a single '=').
+        if third_byte == Some(b'=') && fourth_byte.is_none() {
+            return Err("invalid base64 padding sequence".into());
         }
-        if pad_c && !pad_d {
-            return Err(ControlError::InvalidParams {
-                tool: "set_buddy_sprite".into(),
-                message: "invalid base64 padding sequence".into(),
-            });
+        let third_is_pad = matches!(third_byte, None | Some(b'='));
+        let fourth_is_pad = matches!(fourth_byte, None | Some(b'='));
+
+        if (third_is_pad || fourth_is_pad) && remaining > 4 {
+            return Err("unexpected '=' padding before final base64 quartet".into());
+        }
+        if third_is_pad && !fourth_is_pad {
+            return Err("invalid base64 padding sequence".into());
         }
 
-        let c = if pad_c {
-            0
-        } else {
-            decode_base64_sextet(chunk[2])?
+        let third_sextet = match third_byte {
+            None | Some(b'=') => 0,
+            Some(byte) => decode_base64_sextet(byte)?,
         };
-        let d = if pad_d {
-            0
-        } else {
-            decode_base64_sextet(chunk[3])?
+        let fourth_sextet = match fourth_byte {
+            None | Some(b'=') => 0,
+            Some(byte) => decode_base64_sextet(byte)?,
         };
 
-        out.push((a << 2) | (b >> 4));
-        if !pad_c {
-            out.push((b << 4) | (c >> 2));
+        out.push((first_sextet << 2) | (second_sextet >> 4));
+        if !third_is_pad {
+            out.push((second_sextet << 4) | (third_sextet >> 2));
         }
-        if !pad_d {
-            out.push((c << 6) | d);
+        if !fourth_is_pad {
+            out.push((third_sextet << 6) | fourth_sextet);
         }
-    }
-    if out.len() > MAX_CUSTOM_SPRITE_RGBA_BYTES {
-        return Err(ControlError::InvalidParams {
-            tool: "set_buddy_sprite".into(),
-            message: format!(
-                "decoded sprite payload exceeds maximum {MAX_CUSTOM_SPRITE_RGBA_BYTES} bytes"
-            ),
-        });
+        if out.len() > max_bytes {
+            return Err(format!("decoded payload exceeds maximum {max_bytes} bytes"));
+        }
+        index += 4;
     }
     Ok(out)
 }
 
-fn decode_base64_sextet(byte: u8) -> Result<u8, ControlError> {
+fn decode_base64_sextet(byte: u8) -> Result<u8, String> {
     match byte {
         b'A'..=b'Z' => Ok(byte - b'A'),
-        b'a'..=b'z' => Ok(byte - b'a' + 26),
-        b'0'..=b'9' => Ok(byte - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err(ControlError::InvalidParams {
-            tool: "set_buddy_sprite".into(),
-            message: format!("invalid base64 character 0x{byte:02x}"),
-        }),
+        b'a'..=b'z' => Ok(byte - b'a' + BASE64_LOWERCASE_OFFSET),
+        b'0'..=b'9' => Ok(byte - b'0' + BASE64_DIGIT_OFFSET),
+        b'+' => Ok(BASE64_PLUS_VALUE),
+        b'/' => Ok(BASE64_SLASH_VALUE),
+        _ => Err(format!("invalid base64 character 0x{byte:02x}")),
     }
 }

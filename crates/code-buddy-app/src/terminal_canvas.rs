@@ -1,9 +1,16 @@
 use code_buddy_core::{
-    TerminalRgb, TerminalRow, TerminalSelection, TerminalSize, TerminalSnapshot,
+    SessionId, TerminalCellPoint, TerminalGridGeometry, TerminalRgb, TerminalRow,
+    TerminalSelection, TerminalSelectionMode, TerminalSize, TerminalSnapshot,
+    extract_selected_text, hit_test_terminal_cell,
 };
 use gpui::{
     App, Bounds, ContentMask, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point,
     SharedString, Size, TextRun, UnderlineStyle, Window, fill, outline, px, rgb,
+};
+
+use crate::theme::{
+    TERMINAL_CONTEXT_MENU_HEIGHT_PX, TERMINAL_CONTEXT_MENU_MARGIN_PX,
+    TERMINAL_CONTEXT_MENU_WIDTH_PX, TerminalSelectionColors,
 };
 
 /// Default monospace font family on macOS for terminal cells.
@@ -122,15 +129,248 @@ pub fn measure_cell_width(window: &mut Window) -> Pixels {
     }
 }
 
+/// Session-scoped terminal selection, drag-anchor, cached canvas geometry, and context-menu state.
+///
+/// Binding selection state to `SessionId` ensures switching, spawning, closing, or dispatching
+/// Sessions automatically invalidates prior selections without manual clears at every switch site.
+pub struct TerminalSelectionState {
+    canvas_bounds: Option<Bounds<Pixels>>,
+    cell_width_px: f32,
+    selection: Option<(SessionId, TerminalSelection)>,
+    drag_anchor: Option<(SessionId, TerminalCellPoint)>,
+    drag_mode: TerminalSelectionMode,
+    context_menu: Option<(SessionId, Point<Pixels>)>,
+}
+
+impl TerminalSelectionState {
+    /// Creates an empty selection state seeded with a fallback monospace cell width.
+    pub const fn new(initial_cell_width_px: f32) -> Self {
+        Self {
+            canvas_bounds: None,
+            cell_width_px: initial_cell_width_px,
+            selection: None,
+            drag_anchor: None,
+            drag_mode: TerminalSelectionMode::Character,
+            context_menu: None,
+        }
+    }
+
+    /// Caches the latest painted terminal canvas bounds and measured monospace cell width.
+    pub fn update_geometry(&mut self, bounds: Bounds<Pixels>, cell_width_px: f32) {
+        self.canvas_bounds = Some(bounds);
+        self.cell_width_px = cell_width_px;
+    }
+
+    /// Returns the active selection when it belongs to `active_session_id`.
+    pub fn selection_for(&self, active_session_id: Option<SessionId>) -> Option<TerminalSelection> {
+        let active_id = active_session_id?;
+        self.selection
+            .filter(|(session_id, _)| *session_id == active_id)
+            .map(|(_, selection)| selection)
+    }
+
+    /// Returns the open right-click context menu anchor when it belongs to `active_session_id`.
+    pub fn context_menu_for(&self, active_session_id: Option<SessionId>) -> Option<Point<Pixels>> {
+        let active_id = active_session_id?;
+        self.context_menu
+            .filter(|(session_id, _)| *session_id == active_id)
+            .map(|(_, position)| position)
+    }
+
+    /// Clears all selection, drag, and context-menu state. Returns `true` if any visible state cleared.
+    pub fn clear(&mut self) -> bool {
+        let had_visible = self.selection.is_some() || self.context_menu.is_some();
+        self.selection = None;
+        self.drag_anchor = None;
+        self.context_menu = None;
+        had_visible
+    }
+
+    /// Dismisses only the floating context menu, returning `true` if one was open.
+    pub fn dismiss_context_menu(&mut self) -> bool {
+        self.context_menu.take().is_some()
+    }
+
+    /// Ends any in-progress mouse drag and dismisses the context menu (for example on window blur).
+    pub fn end_interaction(&mut self) -> bool {
+        self.drag_anchor = None;
+        self.dismiss_context_menu()
+    }
+
+    /// Ends an active mouse drag without clearing the finalized selection.
+    pub fn end_drag(&mut self) {
+        self.drag_anchor = None;
+    }
+
+    /// Opens the right-click context menu for `session_id` at `position` without clearing selection.
+    pub fn open_context_menu(&mut self, session_id: SessionId, position: Point<Pixels>) {
+        self.drag_anchor = None;
+        self.context_menu = Some((session_id, position));
+    }
+
+    /// Selects all visible rows in `snapshot` for `session_id` (`Cmd+A`).
+    pub fn select_all(&mut self, session_id: SessionId, snapshot: &TerminalSnapshot) {
+        self.drag_anchor = None;
+        self.context_menu = None;
+        self.selection =
+            TerminalSelection::select_all(snapshot).map(|selection| (session_id, selection));
+    }
+
+    /// Hit-tests window `position` against cached terminal canvas bounds and `snapshot` dimensions.
+    pub fn hit_test(
+        &self,
+        position: Point<Pixels>,
+        snapshot: &TerminalSnapshot,
+    ) -> Option<TerminalCellPoint> {
+        let bounds = self.canvas_bounds?;
+        hit_test_terminal_cell(
+            f32::from(position.x),
+            f32::from(position.y),
+            TerminalGridGeometry {
+                bounds_origin_x: f32::from(bounds.origin.x),
+                bounds_origin_y: f32::from(bounds.origin.y),
+                padding_px: TERMINAL_PADDING_PX,
+                cell_width_px: self.cell_width_px,
+                line_height_px: TERMINAL_LINE_HEIGHT_PX,
+                cols: snapshot.cols,
+                rows: snapshot.rows,
+            },
+        )
+    }
+
+    /// Handles left `mouse_down` on the terminal canvas (single click, double-click word, triple-click line, Shift+click).
+    pub fn handle_left_mouse_down(
+        &mut self,
+        session_id: SessionId,
+        cell: TerminalCellPoint,
+        click_count: usize,
+        shift: bool,
+    ) {
+        self.context_menu = None;
+        if shift && let Some(existing) = self.selection_for(Some(session_id)) {
+            self.selection = Some((session_id, existing.extend_to(cell)));
+            self.drag_anchor = Some((session_id, existing.anchor));
+            self.drag_mode = existing.mode;
+            return;
+        }
+
+        match click_count {
+            0 | 1 => {
+                self.selection = None;
+                self.drag_anchor = Some((session_id, cell));
+                self.drag_mode = TerminalSelectionMode::Character;
+            }
+            2 => {
+                self.drag_anchor = Some((session_id, cell));
+                self.drag_mode = TerminalSelectionMode::Word;
+                self.selection = Some((
+                    session_id,
+                    TerminalSelection::new(cell, cell, TerminalSelectionMode::Word),
+                ));
+            }
+            _ => {
+                self.drag_anchor = Some((session_id, cell));
+                self.drag_mode = TerminalSelectionMode::Line;
+                self.selection = Some((
+                    session_id,
+                    TerminalSelection::new(cell, cell, TerminalSelectionMode::Line),
+                ));
+            }
+        }
+    }
+
+    /// Updates an active mouse drag and returns `true` only when the highlighted selection changed.
+    pub fn handle_mouse_drag(
+        &mut self,
+        active_session_id: Option<SessionId>,
+        position: Point<Pixels>,
+        is_dragging: bool,
+        snapshot: Option<&TerminalSnapshot>,
+    ) -> bool {
+        let Some((drag_session_id, anchor)) = self.drag_anchor else {
+            return false;
+        };
+        if !is_dragging || active_session_id != Some(drag_session_id) {
+            self.drag_anchor = None;
+            return false;
+        }
+        let Some(snapshot) = snapshot else {
+            return false;
+        };
+        let Some(cell) = self.hit_test(position, snapshot) else {
+            return false;
+        };
+
+        let existing = self.selection_for(Some(drag_session_id));
+        let next_selection = match self.drag_mode {
+            TerminalSelectionMode::Character => {
+                if cell != anchor || existing.is_some() {
+                    Some((
+                        drag_session_id,
+                        TerminalSelection::new(anchor, cell, TerminalSelectionMode::Character),
+                    ))
+                } else {
+                    None
+                }
+            }
+            mode => Some((drag_session_id, TerminalSelection::new(anchor, cell, mode))),
+        };
+
+        if next_selection != self.selection {
+            self.selection = next_selection;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Extracts non-empty copyable text for `Cmd+C` / right-click Copy from the active selection only.
+///
+/// Returns `None` when nothing is selected or the selected cells contain only whitespace,
+/// matching standard macOS terminal behavior.
+pub fn resolve_selected_copy_text(
+    snapshot: Option<&TerminalSnapshot>,
+    selection: Option<TerminalSelection>,
+) -> Option<String> {
+    let snapshot = snapshot?;
+    let selection = selection?;
+    let text = extract_selected_text(snapshot, &selection);
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// Clamps the right-click terminal context menu origin inside the active window viewport.
+pub fn clamp_context_menu_origin(
+    click_x: f32,
+    click_y: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> (f32, f32) {
+    let max_x = (viewport_width - TERMINAL_CONTEXT_MENU_WIDTH_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX)
+        .max(TERMINAL_CONTEXT_MENU_MARGIN_PX);
+    let max_y =
+        (viewport_height - TERMINAL_CONTEXT_MENU_HEIGHT_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX)
+            .max(TERMINAL_CONTEXT_MENU_MARGIN_PX);
+    let clamped_x = if click_x.is_finite() {
+        click_x.clamp(TERMINAL_CONTEXT_MENU_MARGIN_PX, max_x)
+    } else {
+        TERMINAL_CONTEXT_MENU_MARGIN_PX
+    };
+    let clamped_y = if click_y.is_finite() {
+        click_y.clamp(TERMINAL_CONTEXT_MENU_MARGIN_PX, max_y)
+    } else {
+        TERMINAL_CONTEXT_MENU_MARGIN_PX
+    };
+    (clamped_x, clamped_y)
+}
+
 /// Paints a `TerminalSnapshot` directly onto the GPUI Metal scene graph inside a strict clip mask.
-#[allow(clippy::too_many_arguments)]
 pub fn paint_terminal_snapshot(
     bounds: Bounds<Pixels>,
     snapshot: &TerminalSnapshot,
     cell_width: Pixels,
     is_focused: bool,
-    selection: Option<&TerminalSelection>,
-    selection_colors: (TerminalRgb, TerminalRgb),
+    selection: Option<(TerminalSelection, TerminalSelectionColors)>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -138,7 +378,6 @@ pub fn paint_terminal_snapshot(
         let default_bg = to_hsla(snapshot.palette.default_bg);
         let default_fg = to_hsla(snapshot.palette.default_fg);
         let cursor_color = snapshot.palette.cursor.map_or(default_fg, to_hsla);
-        let (selection_bg, selection_fg) = selection_colors;
 
         window.paint_quad(fill(bounds, default_bg));
 
@@ -149,32 +388,24 @@ pub fn paint_terminal_snapshot(
             font_size: px(TERMINAL_FONT_SIZE_PX),
         };
         let origin_y = bounds.origin.y + px(TERMINAL_PADDING_PX);
+        // Resolve selection bounds once per frame so Word/Line boundary scans never repeat per row.
+        let resolved_selection = selection.and_then(|(active, colors)| {
+            active
+                .normalized_bounds(snapshot)
+                .map(|bounds_pair| (bounds_pair, colors))
+        });
 
         for (row_index, row) in snapshot.rows_data.iter().enumerate() {
             let row_y = origin_y + metrics.line_height * (row_index as f32);
             if row_y >= bounds.origin.y + bounds.size.height {
                 break;
             }
-            let selected_cols = selection.and_then(|sel| sel.row_col_range(snapshot, row_index));
-            paint_row_backgrounds(
-                row,
-                row_y,
-                metrics,
-                snapshot,
-                selected_cols,
-                selection_bg,
-                window,
-            );
-            paint_row_text(
-                row,
-                row_y,
-                metrics,
-                snapshot,
-                selected_cols,
-                selection_fg,
-                window,
-                cx,
-            );
+            let row_selection = resolved_selection.and_then(|((start, end), colors)| {
+                TerminalSelection::row_col_range_for_bounds(snapshot, start, end, row_index)
+                    .map(|cols| (cols, colors))
+            });
+            paint_row_backgrounds(row, row_y, metrics, snapshot, row_selection, window);
+            paint_row_text(row, row_y, metrics, snapshot, row_selection, window, cx);
         }
 
         if snapshot.cursor.visible
@@ -209,18 +440,18 @@ fn paint_row_backgrounds(
     row_y: Pixels,
     metrics: GridRenderMetrics,
     snapshot: &TerminalSnapshot,
-    selected_cols: Option<(usize, usize)>,
-    selection_bg: TerminalRgb,
+    row_selection: Option<((usize, usize), TerminalSelectionColors)>,
     window: &mut Window,
 ) {
     let mut run_start_col: Option<usize> = None;
     let mut run_bg: Option<TerminalRgb> = None;
 
     for (col_index, cell) in row.cells.iter().enumerate() {
-        let is_selected =
-            selected_cols.is_some_and(|(start, end)| col_index >= start && col_index <= end);
-        let resolved_bg = if is_selected {
-            Some(selection_bg)
+        let selected_bg = row_selection.and_then(|((start, end), colors)| {
+            (col_index >= start && col_index <= end).then_some(colors.background)
+        });
+        let resolved_bg = if let Some(bg) = selected_bg {
+            Some(bg)
         } else if cell.style.inverse {
             Some(cell.style.fg.unwrap_or(snapshot.palette.default_fg))
         } else {
@@ -264,14 +495,12 @@ fn paint_bg_span(
     window.paint_quad(fill(quad_bounds, to_hsla(bg_rgb)));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_row_text(
     row: &TerminalRow,
     row_y: Pixels,
     metrics: GridRenderMetrics,
     snapshot: &TerminalSnapshot,
-    selected_cols: Option<(usize, usize)>,
-    selection_fg: TerminalRgb,
+    row_selection: Option<((usize, usize), TerminalSelectionColors)>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -286,10 +515,11 @@ fn paint_row_text(
             continue;
         }
 
-        let is_selected =
-            selected_cols.is_some_and(|(start, end)| col_index >= start && col_index <= end);
-        let fg = if is_selected {
-            selection_fg
+        let selected_fg = row_selection.and_then(|((start, end), colors)| {
+            (col_index >= start && col_index <= end).then_some(colors.foreground)
+        });
+        let fg = if let Some(fg) = selected_fg {
+            fg
         } else if cell.style.inverse {
             cell.style.bg.unwrap_or(snapshot.palette.default_bg)
         } else {
@@ -468,5 +698,102 @@ mod tests {
         assert_eq!(standard.rows(), 30);
         assert_eq!(standard.cell_width_px(), 8);
         assert_eq!(standard.cell_height_px(), 16);
+    }
+
+    fn sample_snapshot() -> TerminalSnapshot {
+        use code_buddy_core::{TerminalCell, TerminalCellStyle, TerminalCursor, TerminalPalette};
+        let make_row = |text: &str, wrapped: bool| {
+            let mut cells: Vec<TerminalCell> = text
+                .chars()
+                .map(|ch| {
+                    if ch == ' ' {
+                        TerminalCell::blank()
+                    } else {
+                        TerminalCell {
+                            text: ch.to_string(),
+                            style: TerminalCellStyle::default(),
+                            display_width: 1,
+                        }
+                    }
+                })
+                .collect();
+            while cells.len() < 12 {
+                cells.push(TerminalCell::blank());
+            }
+            TerminalRow { cells, wrapped }
+        };
+        TerminalSnapshot {
+            cols: 12,
+            rows: 3,
+            rows_data: vec![
+                make_row("hello world", false),
+                make_row("second line", false),
+                make_row("", false),
+            ],
+            cursor: TerminalCursor {
+                col: 0,
+                row: 0,
+                visible: true,
+            },
+            palette: TerminalPalette::default(),
+        }
+    }
+
+    #[test]
+    fn cmd_c_copies_only_active_selection_and_cmd_a_selects_full_viewport() {
+        let snapshot = sample_snapshot();
+
+        assert_eq!(resolve_selected_copy_text(Some(&snapshot), None), None);
+
+        let blank_sel = TerminalSelection::new(
+            TerminalCellPoint { col: 0, row: 2 },
+            TerminalCellPoint { col: 5, row: 2 },
+            TerminalSelectionMode::Character,
+        );
+        assert_eq!(
+            resolve_selected_copy_text(Some(&snapshot), Some(blank_sel)),
+            None
+        );
+
+        let select_all = TerminalSelection::select_all(&snapshot);
+        assert_eq!(
+            resolve_selected_copy_text(Some(&snapshot), select_all).as_deref(),
+            Some("hello world\nsecond line")
+        );
+    }
+
+    #[test]
+    fn selection_state_auto_invalidates_across_session_switches() {
+        let snapshot = sample_snapshot();
+        let session_a = SessionId::new(1);
+        let session_b = SessionId::new(2);
+        let mut state = TerminalSelectionState::new(8.0);
+
+        state.select_all(session_a, &snapshot);
+        state.open_context_menu(session_a, Point::new(px(40.0), px(40.0)));
+        assert!(state.selection_for(Some(session_a)).is_some());
+        assert!(state.context_menu_for(Some(session_a)).is_some());
+
+        // Switching to session B automatically hides session A's selection and context menu.
+        assert_eq!(state.selection_for(Some(session_b)), None);
+        assert_eq!(state.context_menu_for(Some(session_b)), None);
+        assert_eq!(state.selection_for(None), None);
+    }
+
+    #[test]
+    fn clamp_context_menu_origin_keeps_menu_inside_window_bounds() {
+        let (x, y) = clamp_context_menu_origin(1300.0, 840.0, 1360.0, 860.0);
+        assert_eq!(
+            x,
+            1360.0 - TERMINAL_CONTEXT_MENU_WIDTH_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX
+        );
+        assert_eq!(
+            y,
+            860.0 - TERMINAL_CONTEXT_MENU_HEIGHT_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX
+        );
+
+        let (nan_x, nan_y) = clamp_context_menu_origin(f32::NAN, -20.0, 800.0, 600.0);
+        assert_eq!(nan_x, TERMINAL_CONTEXT_MENU_MARGIN_PX);
+        assert_eq!(nan_y, TERMINAL_CONTEXT_MENU_MARGIN_PX);
     }
 }

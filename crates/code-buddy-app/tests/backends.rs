@@ -536,14 +536,29 @@ fn ghostty_terminal_backend_surfaces_write_only_osc52_and_enforces_size_cap()
     let size = TerminalSize::new(40, 8, 8, 16)?;
     let mut terminal = GhosttyTerminalBackend::new(size)?;
 
-    // Standard OSC 52 clipboard write (BEL and ST terminators).
+    // Standard OSC 52 clipboard write (`c` and omitted default destination, BEL and ST terminators).
     let hello_seq = format!(
-        "\x1b]52;c;{}\x07",
-        encode_base64_for_osc52_test(b"hello tmux")
+        "\x1b]52;c;{}\x07\x1b]52;;{}\x1b\\",
+        encode_base64_for_osc52_test(b"hello tmux"),
+        encode_base64_for_osc52_test(b"default target"),
     );
     terminal.feed_bytes(hello_seq.as_bytes())?;
     let events = terminal.drain_events();
     assert!(events.contains(&TerminalEvent::ClipboardWrite("hello tmux".into())));
+    assert!(events.contains(&TerminalEvent::ClipboardWrite("default target".into())));
+
+    // Non-standard primary selection target (`p`) is ignored on macOS.
+    let primary_seq = format!(
+        "\x1b]52;p;{}\x07",
+        encode_base64_for_osc52_test(b"primary-only")
+    );
+    terminal.feed_bytes(primary_seq.as_bytes())?;
+    assert!(
+        !terminal
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, TerminalEvent::ClipboardWrite(_)))
+    );
 
     // Exact 256 KiB payload is accepted.
     let exact_limit_text = "a".repeat(MAX_OSC52_CLIPBOARD_BYTES);

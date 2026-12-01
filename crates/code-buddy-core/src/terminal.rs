@@ -23,7 +23,8 @@ pub const DEFAULT_TERMINAL_CURSOR: TerminalRgb = TerminalRgb {
     b: 0xFF,
 };
 
-/// Maximum decoded UTF-8 byte length accepted from a write-only OSC 52 clipboard sequence (256 KiB).
+/// Maximum decoded UTF-8 byte length accepted from a write-only OSC 52 clipboard sequence
+/// (256 KiB covers realistic tmux/editor selections while bounding untrusted VT memory use).
 pub const MAX_OSC52_CLIPBOARD_BYTES: usize = 256 * 1024;
 
 /// Standard 8-column terminal horizontal tab stop interval.
@@ -628,6 +629,12 @@ impl TerminalBackend for SimTerminalBackend {
                 new_row.wrapped = same_width && old_row.wrapped;
             }
         }
+        if size.rows() < self.size.rows()
+            && let Some(last_row) = new_grid.last_mut()
+        {
+            // Clear any dangling soft-wrap flag on the truncated bottom row.
+            last_row.wrapped = false;
+        }
         self.size = size;
         self.grid = new_grid;
         self.pending_wrap = false;
@@ -683,75 +690,10 @@ fn parse_osc52_write_payload(value: &str) -> Option<String> {
     if (!target.is_empty() && !target.contains('c')) || encoded.is_empty() || encoded == "?" {
         return None;
     }
-    let decoded = decode_osc52_base64(encoded, MAX_OSC52_CLIPBOARD_BYTES)?;
+    let decoded =
+        crate::json::decode_base64_bounded(encoded, MAX_OSC52_CLIPBOARD_BYTES, false).ok()?;
     if decoded.is_empty() || decoded.len() > MAX_OSC52_CLIPBOARD_BYTES {
         return None;
     }
     String::from_utf8(decoded).ok()
-}
-
-#[cfg(any(test, feature = "sim"))]
-fn decode_osc52_base64(input: &str, max_bytes: usize) -> Option<Vec<u8>> {
-    // Upper bound on base64 characters needed to encode `max_bytes` plus padding.
-    let max_encoded_chars = max_bytes.div_ceil(3).saturating_mul(4);
-    let mut clean: Vec<u8> = Vec::new();
-    for byte in input.bytes() {
-        if byte.is_ascii_whitespace() {
-            continue;
-        }
-        if clean.len() >= max_encoded_chars {
-            return None;
-        }
-        clean.push(byte);
-    }
-    if clean.is_empty() || clean.len() % 4 == 1 {
-        return None;
-    }
-
-    let mut out = Vec::with_capacity((clean.len() / 4).saturating_mul(3) + 2);
-    let mut index = 0;
-    while index < clean.len() {
-        let remaining = clean.len() - index;
-        let b0 = decode_osc52_sextet(clean[index])?;
-        let b1 = decode_osc52_sextet(*clean.get(index + 1)?)?;
-        let c2 = clean.get(index + 2).copied();
-        let c3 = clean.get(index + 3).copied();
-
-        let pad2 = matches!(c2, None | Some(b'='));
-        let pad3 = matches!(c3, None | Some(b'='));
-        if (pad2 || pad3) && remaining > 4 {
-            return None;
-        }
-        if pad2 && !pad3 {
-            return None;
-        }
-
-        let b2 = if pad2 { 0 } else { decode_osc52_sextet(c2?)? };
-        let b3 = if pad3 { 0 } else { decode_osc52_sextet(c3?)? };
-
-        out.push((b0 << 2) | (b1 >> 4));
-        if !pad2 {
-            out.push((b1 << 4) | (b2 >> 2));
-        }
-        if !pad3 {
-            out.push((b2 << 6) | b3);
-        }
-        if out.len() > max_bytes {
-            return None;
-        }
-        index += 4;
-    }
-    Some(out)
-}
-
-#[cfg(any(test, feature = "sim"))]
-fn decode_osc52_sextet(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
 }

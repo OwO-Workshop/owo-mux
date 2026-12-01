@@ -77,8 +77,8 @@ pub use power::{
 };
 pub use runtime::{CockpitRuntime, TerminalFactory, WORKING_DIRECTORY_POLL_INTERVAL_MS};
 pub use selection::{
-    TerminalCellPoint, TerminalSelection, TerminalSelectionMode, extract_selected_text,
-    hit_test_terminal_cell,
+    TerminalCellPoint, TerminalGridGeometry, TerminalSelection, TerminalSelectionMode,
+    extract_selected_text, hit_test_terminal_cell,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use session_backend::SimSessionBackend;

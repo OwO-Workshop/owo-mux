@@ -572,6 +572,7 @@ where
 
     /// Reconciles focus state and DECSET 1004 reporting across all open Sessions, returning the first error without aborting siblings.
     fn reconcile_all_focus(&mut self) -> Result<bool, CoreError> {
+        self.pending_clipboard_write = None;
         let session_ids: Vec<SessionId> = self
             .controller
             .sessions()
@@ -795,7 +796,9 @@ where
                     }
                 }
                 TerminalEvent::ClipboardWrite(text) => {
-                    if self.controller.active_session_id() == Some(session_id)
+                    // Only honor OSC 52 when this Session is active AND the window is focused so
+                    // background tabs or unfocused windows can never overwrite the system clipboard.
+                    if self.is_session_effectively_focused(session_id)
                         && !text.is_empty()
                         && text.len() <= MAX_OSC52_CLIPBOARD_BYTES
                     {
