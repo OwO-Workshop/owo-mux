@@ -427,6 +427,7 @@ impl CockpitShell {
         } else {
             self.artifact_panel.close();
             self.active_wasm_panel_id = None;
+            self.keep_alive_popover_open = false;
             self.last_error = None;
             self.focus_handle.focus(window);
         }
@@ -2188,6 +2189,7 @@ impl Render for CockpitShell {
             .keep_alive
             .summary(controller.hosts(), controller.sessions());
         let popover_open = sidebar_visible && self.keep_alive_popover_open;
+        let viewport_width_px = f32::from(window.viewport_size().width);
         let keep_alive_error = self.keep_alive_error.clone();
         let now_ms = self.elapsed_ms();
         let sidebar_panel = sidebar_visible.then(|| {
@@ -2257,6 +2259,7 @@ impl Render for CockpitShell {
                 el.child(render_keep_alive_popover(
                     &keep_alive_summary,
                     keep_alive_error.as_deref(),
+                    viewport_width_px,
                     colors,
                     cx,
                 ))

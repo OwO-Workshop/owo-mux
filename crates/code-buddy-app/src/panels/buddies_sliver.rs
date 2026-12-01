@@ -10,37 +10,53 @@ use crate::theme;
 
 /// Width in logical pixels of the Keep Alive popover (wide enough to display honest clamshell copy without cramped line wraps).
 const KEEP_ALIVE_POPOVER_WIDTH_PX: f32 = 344.0;
-/// Horizontal gap in logical pixels separating the Keep Alive popover from the Left Sidebar right border.
+/// Horizontal gap in logical pixels separating the Keep Alive popover from the Left Sidebar right border (8 px matches panel gutter spacing).
 const KEEP_ALIVE_POPOVER_HORIZONTAL_GAP_PX: f32 = 8.0;
-/// Bottom inset in logical pixels lifting the Keep Alive popover cleanly above the window bottom edge.
+/// Bottom inset in logical pixels lifting the Keep Alive popover cleanly above the window bottom edge (12 px matches standard `p_3` chrome padding).
 const KEEP_ALIVE_POPOVER_BOTTOM_OFFSET_PX: f32 = 12.0;
-/// Font size in logical pixels for compact inline metadata badges (Lid-safe host and custom note).
-pub(crate) const BUDDY_META_FONT_PX: f32 = 9.0;
-/// Line height in logical pixels for compact inline metadata badges.
-pub(crate) const BUDDY_META_LINE_HEIGHT_PX: f32 = 11.0;
+/// Minimum horizontal inset in logical pixels keeping the Keep Alive popover clear of narrow window edges (8 px matches `p_2` chrome padding).
+const KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX: f32 = 8.0;
+/// Maximum width in logical pixels of the `Lid-safe` host list badge inside the 344 px popover so `"Remote Host Persistence"` never overflows.
+const KEEP_ALIVE_POPOVER_BADGE_MAX_WIDTH_PX: f32 = 160.0;
+/// Font size in logical pixels for compact inline metadata badges (9 px fits Lid-safe and custom notes beneath 14 px session titles).
+pub(super) const BUDDY_META_FONT_PX: f32 = 9.0;
+/// Line height in logical pixels for compact inline metadata badges (11 px gives 2 px vertical breathing room for 9 px labels).
+pub(super) const BUDDY_META_LINE_HEIGHT_PX: f32 = 11.0;
 
 /// Anchor coordinates for the Keep Alive clamshell popover floating beside the Left Sidebar footer.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct KeepAlivePopoverAnchor {
-    pub(crate) left_px: f32,
-    pub(crate) bottom_px: f32,
-    pub(crate) width_px: f32,
+struct KeepAlivePopoverAnchor {
+    left_px: f32,
+    bottom_px: f32,
+    width_px: f32,
 }
 
-/// Computes the non-clipping window-relative anchor placing the Keep Alive popover beside the Sidebar footer.
-pub(crate) const fn keep_alive_popover_anchor() -> KeepAlivePopoverAnchor {
+/// Computes the non-clipping window-relative anchor placing the Keep Alive popover beside the Sidebar footer,
+/// shifting left and shrinking width cleanly when `viewport_width_px` is narrower than the preferred span.
+fn keep_alive_popover_anchor(viewport_width_px: f32) -> KeepAlivePopoverAnchor {
+    let preferred_left_px = theme::SIDEBAR_WIDTH_PX + KEEP_ALIVE_POPOVER_HORIZONTAL_GAP_PX;
+    let available_width_px = (viewport_width_px - 2.0 * KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX).max(0.0);
+    let width_px = if available_width_px > 0.0 {
+        KEEP_ALIVE_POPOVER_WIDTH_PX.min(available_width_px)
+    } else {
+        KEEP_ALIVE_POPOVER_WIDTH_PX
+    };
+    let left_px = if viewport_width_px > 0.0 {
+        let max_left_px = (viewport_width_px - width_px - KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX)
+            .max(KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX);
+        preferred_left_px.min(max_left_px)
+    } else {
+        preferred_left_px
+    };
     KeepAlivePopoverAnchor {
-        left_px: theme::SIDEBAR_WIDTH_PX + KEEP_ALIVE_POPOVER_HORIZONTAL_GAP_PX,
+        left_px,
         bottom_px: KEEP_ALIVE_POPOVER_BOTTOM_OFFSET_PX,
-        width_px: KEEP_ALIVE_POPOVER_WIDTH_PX,
+        width_px,
     }
 }
 
 /// Returns `true` only when inline Sidebar Buddy sprites are visible and have active Sessions to animate.
-pub(crate) fn should_poll_inline_buddies(
-    cockpit: &CockpitController,
-    window_is_active: bool,
-) -> bool {
+fn should_poll_inline_buddies(cockpit: &CockpitController, window_is_active: bool) -> bool {
     window_is_active
         && cockpit.is_panel_visible(PanelSlot::Sidebar)
         && cockpit.is_panel_visible(PanelSlot::BuddiesSliver)
@@ -51,7 +67,7 @@ pub(crate) fn should_poll_inline_buddies(
 pub(crate) struct BuddiesSliverState {
     pub(crate) controller: BuddyStateController,
     pub(crate) sprites: BuddySpriteAtlas,
-    pub(crate) last_frame_signature: u64,
+    last_frame_signature: u64,
 }
 
 impl BuddiesSliverState {
@@ -61,17 +77,6 @@ impl BuddiesSliverState {
             controller: BuddyStateController::new(),
             sprites: BuddySpriteAtlas::new(),
             last_frame_signature: 0,
-        }
-    }
-
-    /// Computes the current visible Buddy signature and returns `true` if a GPUI repaint is needed.
-    pub(crate) fn poll_frame_changed(&mut self, cockpit: &CockpitController, now_ms: u64) -> bool {
-        let signature = self.controller.frame_signature(cockpit, now_ms);
-        if signature != self.last_frame_signature {
-            self.last_frame_signature = signature;
-            true
-        } else {
-            false
         }
     }
 
@@ -85,7 +90,13 @@ impl BuddiesSliverState {
         if !should_poll_inline_buddies(cockpit, window_is_active) {
             return false;
         }
-        self.poll_frame_changed(cockpit, now_ms)
+        let signature = self.controller.frame_signature(cockpit, now_ms);
+        if signature != self.last_frame_signature {
+            self.last_frame_signature = signature;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -96,7 +107,7 @@ pub(crate) struct KeepAlivePanelProps<'a> {
 }
 
 /// Resolves the GPUI Metal `ImageSource` for a Session's built-in or custom Buddy sprite, pre-warming pose frames once.
-pub(crate) fn resolve_buddy_sprite_source(
+pub(super) fn resolve_buddy_sprite_source(
     buddy: &BuddyViewState,
     sprite_atlas: &mut BuddySpriteAtlas,
     window: &mut Window,
@@ -156,7 +167,7 @@ fn lookup_builtin_sprite(
 }
 
 /// Renders the compact Left Sidebar footer toolbar holding the Keep Alive toggle + `ⓘ` trigger and Tickets toggle.
-pub(crate) fn render_sidebar_footer_controls(
+pub(super) fn render_sidebar_footer_controls(
     controller: &CockpitController,
     keep_alive_props: KeepAlivePanelProps<'_>,
     colors: ThemeColors,
@@ -271,7 +282,7 @@ pub(crate) fn render_sidebar_footer_controls(
                 .cursor_pointer()
                 .flex()
                 .items_center()
-                .justify_between()
+                .justify_center()
                 .bg(if tickets_visible {
                     rgb(colors.bg_surface_active)
                 } else {
@@ -296,12 +307,6 @@ pub(crate) fn render_sidebar_footer_controls(
                         } else {
                             "Show Tickets"
                         }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
-                        .child("⌘B"),
                 ),
         )
 }
@@ -311,10 +316,11 @@ pub(crate) fn render_sidebar_footer_controls(
 pub(crate) fn render_keep_alive_popover(
     keep_alive: &KeepAliveSummary,
     keep_alive_probe_error: Option<&str>,
+    viewport_width_px: f32,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let anchor = keep_alive_popover_anchor();
+    let anchor = keep_alive_popover_anchor(viewport_width_px);
     let accent = clamshell_accent_color(keep_alive.clamshell_behavior, colors);
     let display_label = if keep_alive.external_display_connected {
         "Connected"
@@ -466,9 +472,11 @@ pub(crate) fn render_keep_alive_popover(
                         .flex()
                         .items_center()
                         .gap_1p5()
+                        .min_w_0()
                         .child(render_lid_safe_badge(remote_badge, false, colors))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(colors.text_primary))
@@ -538,13 +546,15 @@ pub(crate) fn render_keep_alive_popover(
 }
 
 /// Renders an explicit emerald `Lid-safe` badge used on remote Session rows and in the Keep Alive popover.
-pub(crate) fn render_lid_safe_badge(
+pub(super) fn render_lid_safe_badge(
     label: String,
     compact: bool,
     colors: ThemeColors,
 ) -> impl IntoElement {
     let badge = div()
-        .flex_shrink_0()
+        .min_w_0()
+        .whitespace_nowrap()
+        .truncate()
         .rounded_sm()
         .bg(rgb(colors.bg_panel))
         .border_1()
@@ -555,12 +565,16 @@ pub(crate) fn render_lid_safe_badge(
 
     if compact {
         badge
+            .max_w_full()
             .px_1()
-            .whitespace_nowrap()
             .text_size(px(BUDDY_META_FONT_PX))
             .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
     } else {
-        badge.px_1p5().py_0p5().text_xs()
+        badge
+            .max_w(px(KEEP_ALIVE_POPOVER_BADGE_MAX_WIDTH_PX))
+            .px_1p5()
+            .py_0p5()
+            .text_xs()
     }
 }
 
@@ -603,12 +617,24 @@ const fn clamshell_accent_color(behavior: ClamshellBehavior, colors: ThemeColors
 mod tests {
     use code_buddy_core::{
         BuddyPose, BuddySpecies, CockpitController, Host, HostId, PanelSlot, SessionStatus,
+        TYPING_FRAME_DURATION_MS,
     };
 
-    use super::{BuddiesSliverState, keep_alive_popover_anchor, should_poll_inline_buddies};
+    use super::{
+        BuddiesSliverState, KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX,
+        KEEP_ALIVE_POPOVER_HORIZONTAL_GAP_PX, KEEP_ALIVE_POPOVER_WIDTH_PX,
+        keep_alive_popover_anchor, should_poll_inline_buddies,
+    };
     use crate::theme;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// Compact desktop window width in logical pixels (must fit the full un-clamped popover beside the Sidebar).
+    const COMPACT_WINDOW_WIDTH_PX: f32 = 800.0;
+    /// Narrow tiled window width in logical pixels where the popover must shift left without shrinking.
+    const NARROW_WINDOW_WIDTH_PX: f32 = 520.0;
+    /// Very narrow window width in logical pixels where the popover must both shift left and shrink width.
+    const TINY_WINDOW_WIDTH_PX: f32 = 320.0;
 
     fn build_controller_with_local_and_remote_hosts()
     -> Result<CockpitController, Box<dyn std::error::Error>> {
@@ -626,71 +652,176 @@ mod tests {
         // No sessions: polling stays paused even when window, Sidebar, and BuddiesSliver are visible.
         assert!(!should_poll_inline_buddies(&controller, true));
         assert!(!buddies.poll_frame_changed_if_visible(&controller, true, 0));
-        assert!(!buddies.poll_frame_changed_if_visible(&controller, true, 125));
+        assert!(!buddies.poll_frame_changed_if_visible(
+            &controller,
+            true,
+            TYPING_FRAME_DURATION_MS
+        ));
 
         let session_id = controller.create_session(&HostId::new("mbp"), "zsh".to_string(), None)?;
         assert!(should_poll_inline_buddies(&controller, true));
         assert!(buddies.poll_frame_changed_if_visible(&controller, true, 0));
-        // Mid-frame tick at 60 ms should not trigger a repaint (8 FPS = 125 ms boundary).
-        assert!(!buddies.poll_frame_changed_if_visible(&controller, true, 60));
-        assert!(buddies.poll_frame_changed_if_visible(&controller, true, 125));
+        // Check both sides of the 8 FPS frame boundary (124 ms stays quiet, 125 ms ticks).
+        assert!(!buddies.poll_frame_changed_if_visible(
+            &controller,
+            true,
+            TYPING_FRAME_DURATION_MS - 1
+        ));
+        assert!(buddies.poll_frame_changed_if_visible(&controller, true, TYPING_FRAME_DURATION_MS));
 
         // Hiding the Sidebar pauses inline Buddy polling cleanly.
         controller.set_panel_visible(PanelSlot::Sidebar, false)?;
         assert!(!should_poll_inline_buddies(&controller, true));
-        assert!(!buddies.poll_frame_changed_if_visible(&controller, true, 250));
-        assert!(!buddies.poll_frame_changed_if_visible(&controller, true, 375));
+        assert!(!buddies.poll_frame_changed_if_visible(
+            &controller,
+            true,
+            TYPING_FRAME_DURATION_MS * 2
+        ));
+        assert!(!buddies.poll_frame_changed_if_visible(
+            &controller,
+            true,
+            TYPING_FRAME_DURATION_MS * 3
+        ));
 
         // Restoring Sidebar and hiding BuddiesSliver pauses polling too.
         controller.set_panel_visible(PanelSlot::Sidebar, true)?;
         controller.set_panel_visible(PanelSlot::BuddiesSliver, false)?;
         assert!(!should_poll_inline_buddies(&controller, true));
-        assert!(!buddies.poll_frame_changed_if_visible(&controller, true, 500));
+        assert!(!buddies.poll_frame_changed_if_visible(
+            &controller,
+            true,
+            TYPING_FRAME_DURATION_MS * 4
+        ));
 
         // Restoring both while window is inactive still pauses polling.
         controller.set_panel_visible(PanelSlot::BuddiesSliver, true)?;
         assert!(!should_poll_inline_buddies(&controller, false));
-        assert!(!buddies.poll_frame_changed_if_visible(&controller, false, 625));
+        assert!(!buddies.poll_frame_changed_if_visible(
+            &controller,
+            false,
+            TYPING_FRAME_DURATION_MS * 5
+        ));
 
         // Active window + both visible + active session resumes polling.
         assert!(should_poll_inline_buddies(&controller, true));
-        assert!(buddies.poll_frame_changed_if_visible(&controller, true, 750));
+        assert!(buddies.poll_frame_changed_if_visible(
+            &controller,
+            true,
+            TYPING_FRAME_DURATION_MS * 6
+        ));
 
         // Custom static RGBA sprite triggers once on assignment, then stays silent across ticks.
         buddies
             .controller
             .set_custom_sprite(session_id, 4, 4, vec![255u8; 4 * 4 * 4])?;
-        assert!(buddies.poll_frame_changed_if_visible(&controller, true, 750));
-        assert!(!buddies.poll_frame_changed_if_visible(&controller, true, 875));
-        assert!(!buddies.poll_frame_changed_if_visible(&controller, true, 1_000));
+        assert!(buddies.poll_frame_changed_if_visible(
+            &controller,
+            true,
+            TYPING_FRAME_DURATION_MS * 6
+        ));
+        assert!(!buddies.poll_frame_changed_if_visible(
+            &controller,
+            true,
+            TYPING_FRAME_DURATION_MS * 7
+        ));
+        assert!(!buddies.poll_frame_changed_if_visible(
+            &controller,
+            true,
+            TYPING_FRAME_DURATION_MS * 8
+        ));
 
         // Updating note or species override triggers a repaint immediately.
         buddies
             .controller
             .set_note(session_id, Some("fixing #29".to_string()))?;
-        assert!(buddies.poll_frame_changed_if_visible(&controller, true, 1_000));
+        assert!(buddies.poll_frame_changed_if_visible(
+            &controller,
+            true,
+            TYPING_FRAME_DURATION_MS * 8
+        ));
         buddies
             .controller
             .set_species_override(session_id, BuddySpecies::LilCoach);
-        assert!(buddies.poll_frame_changed_if_visible(&controller, true, 1_000));
-        assert!(buddies.poll_frame_changed_if_visible(&controller, true, 1_125));
+        assert!(buddies.poll_frame_changed_if_visible(
+            &controller,
+            true,
+            TYPING_FRAME_DURATION_MS * 8
+        ));
+        assert!(buddies.poll_frame_changed_if_visible(
+            &controller,
+            true,
+            TYPING_FRAME_DURATION_MS * 9
+        ));
 
         // Closing the final session pauses polling again.
         controller.close_session(session_id)?;
         assert!(!should_poll_inline_buddies(&controller, true));
-        assert!(!buddies.poll_frame_changed_if_visible(&controller, true, 1_250));
+        assert!(!buddies.poll_frame_changed_if_visible(
+            &controller,
+            true,
+            TYPING_FRAME_DURATION_MS * 10
+        ));
         Ok(())
     }
 
     #[test]
-    fn keep_alive_popover_anchors_beside_sidebar_without_clipping() {
-        let anchor = keep_alive_popover_anchor();
-        assert!(anchor.left_px > theme::SIDEBAR_WIDTH_PX);
-        assert!(anchor.bottom_px > 0.0);
-        assert!(anchor.width_px >= 320.0);
-        // Fits cleanly inside the default desktop window and compact 800 px windows.
-        assert!(anchor.left_px + anchor.width_px <= theme::DEFAULT_WINDOW_WIDTH_PX);
-        assert!(anchor.left_px + anchor.width_px <= 800.0);
+    fn keep_alive_popover_anchors_beside_sidebar_and_clamps_on_narrow_windows() {
+        let preferred_left = theme::SIDEBAR_WIDTH_PX + KEEP_ALIVE_POPOVER_HORIZONTAL_GAP_PX;
+        let clamp_boundary =
+            preferred_left + KEEP_ALIVE_POPOVER_WIDTH_PX + KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX;
+
+        let default_anchor = keep_alive_popover_anchor(theme::DEFAULT_WINDOW_WIDTH_PX);
+        assert_eq!(default_anchor.left_px, preferred_left);
+        assert_eq!(default_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
+        assert!(default_anchor.bottom_px > 0.0);
+        assert!(
+            default_anchor.left_px + default_anchor.width_px + KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX
+                <= theme::DEFAULT_WINDOW_WIDTH_PX
+        );
+
+        let compact_anchor = keep_alive_popover_anchor(COMPACT_WINDOW_WIDTH_PX);
+        assert_eq!(compact_anchor.left_px, preferred_left);
+        assert_eq!(compact_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
+        assert!(
+            compact_anchor.left_px + compact_anchor.width_px + KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX
+                <= COMPACT_WINDOW_WIDTH_PX
+        );
+
+        // Both sides of the exact clamping threshold.
+        let at_boundary = keep_alive_popover_anchor(clamp_boundary);
+        assert_eq!(at_boundary.left_px, preferred_left);
+        assert_eq!(at_boundary.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
+
+        let just_below = keep_alive_popover_anchor(clamp_boundary - 1.0);
+        assert_eq!(just_below.left_px, preferred_left - 1.0);
+        assert_eq!(just_below.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
+
+        // Narrow window shifts popover left while keeping full width and right margin intact.
+        let narrow_anchor = keep_alive_popover_anchor(NARROW_WINDOW_WIDTH_PX);
+        assert!(narrow_anchor.left_px >= KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX);
+        assert!(narrow_anchor.left_px < preferred_left);
+        assert_eq!(narrow_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
+        assert!(
+            narrow_anchor.left_px + narrow_anchor.width_px + KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX
+                <= NARROW_WINDOW_WIDTH_PX
+        );
+
+        // Tiny window shrinks width cleanly inside both horizontal margins without clipping.
+        let tiny_anchor = keep_alive_popover_anchor(TINY_WINDOW_WIDTH_PX);
+        assert_eq!(tiny_anchor.left_px, KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX);
+        assert_eq!(
+            tiny_anchor.width_px,
+            TINY_WINDOW_WIDTH_PX - 2.0 * KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX
+        );
+        assert!(
+            tiny_anchor.left_px + tiny_anchor.width_px + KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX
+                <= TINY_WINDOW_WIDTH_PX
+        );
+
+        // Uninitialized zero viewport falls back safely to the preferred anchor.
+        let zero_anchor = keep_alive_popover_anchor(0.0);
+        assert_eq!(zero_anchor.left_px, preferred_left);
+        assert_eq!(zero_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
     }
 
     #[test]
@@ -735,7 +866,7 @@ mod tests {
             let image = buddies
                 .sprites
                 .builtin_image(view.species, view.pose, view.frame_index)?;
-            assert_eq!(&image.bytes[0..8], b"\x89PNG\r\n\x1a\n");
+            assert!(image.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         }
         Ok(())
     }
