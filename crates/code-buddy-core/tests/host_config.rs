@@ -1,11 +1,11 @@
 use std::path::Path;
 
 use code_buddy_core::{
-    CodeBuddyConfig, DEFAULT_CONTROL_PERSIST_SECS, DEFAULT_PAUSE_AFTER_SECS,
-    DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
+    CodeBuddyConfig, DEFAULT_CONTROL_PERSIST_SECS, DEFAULT_LOCAL_HOST_ID, DEFAULT_LOCAL_HOST_LABEL,
+    DEFAULT_PAUSE_AFTER_SECS, DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
     DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_TMUX_SESSION_NAME, HostConfigError, HostId, HostKind,
-    MAX_CONTROL_PATH_BYTES, RemoteHostConfig, build_remote_tmux_command, build_ssh_control_args,
-    default_control_socket_path,
+    LocalHostConfig, MAX_CONTROL_PATH_BYTES, RemoteHostConfig, build_remote_tmux_command,
+    build_ssh_control_args, default_control_socket_path,
 };
 
 #[test]
@@ -270,4 +270,169 @@ fn builds_openssh_control_persist_args_prevents_socket_collisions_and_rejects_ba
         })
     ));
     Ok(())
+}
+
+#[test]
+fn parses_local_section_resolves_defaults_and_filters_self_remote_host()
+-> Result<(), HostConfigError> {
+    let shared_toml = r#"
+        [local]
+        id = "mini"
+        label = "Mac Mini"
+
+        [hosts.mini]
+        label = "Mac Mini"
+        ssh_alias = "mini"
+
+        [hosts.mbp]
+        label = "MacBook Pro"
+        ssh_alias = "mbp"
+    "#;
+
+    let cfg = CodeBuddyConfig::parse_toml(shared_toml)?;
+    assert_eq!(
+        cfg.local,
+        Some(LocalHostConfig::new(HostId::new("mini"), "Mac Mini")?)
+    );
+    let resolved = cfg.resolved_local_host();
+    assert_eq!(resolved.id, HostId::new("mini"));
+    assert_eq!(resolved.label, "Mac Mini");
+    let local_host = resolved.to_host();
+    assert_eq!(local_host.kind, HostKind::Local);
+    assert!(!local_host.is_lid_safe);
+
+    // Raw config preserves all parsed remotes, while effective_remote_hosts skips self-SSH cleanly.
+    assert_eq!(cfg.hosts.len(), 2);
+    let effective: Vec<&HostId> = cfg
+        .effective_remote_hosts()
+        .into_iter()
+        .map(|host| &host.id)
+        .collect();
+    assert_eq!(effective, vec![&HostId::new("mbp")]);
+
+    // Omitting [local] falls back to DEFAULT_LOCAL_HOST_ID / DEFAULT_LOCAL_HOST_LABEL.
+    let omitted = CodeBuddyConfig::parse_toml(
+        r#"
+        [hosts.mbp]
+        ssh_alias = "mbp"
+        [hosts.mini]
+        ssh_alias = "mini"
+        "#,
+    )?;
+    assert_eq!(omitted.local, None);
+    let default_local = omitted.resolved_local_host();
+    assert_eq!(default_local.id, HostId::new(DEFAULT_LOCAL_HOST_ID));
+    assert_eq!(default_local.label, DEFAULT_LOCAL_HOST_LABEL);
+    let effective_default: Vec<&HostId> = omitted
+        .effective_remote_hosts()
+        .into_iter()
+        .map(|host| &host.id)
+        .collect();
+    assert_eq!(effective_default, vec![&HostId::new("mini")]);
+
+    // Partial [local] tables derive missing fields sensibly.
+    let id_only = CodeBuddyConfig::parse_toml("[local]\nid = \"studio\"\n")?;
+    assert_eq!(
+        id_only.local,
+        Some(LocalHostConfig::new(HostId::new("studio"), "studio")?)
+    );
+
+    let label_only = CodeBuddyConfig::parse_toml("[local]\nlabel = \"Work Laptop\"\n")?;
+    assert_eq!(
+        label_only.local,
+        Some(LocalHostConfig::new(
+            HostId::new(DEFAULT_LOCAL_HOST_ID),
+            "Work Laptop"
+        )?)
+    );
+
+    let empty_local = CodeBuddyConfig::parse_toml("[local]\n")?;
+    assert_eq!(empty_local.local, Some(LocalHostConfig::default()));
+
+    let quoted_local = CodeBuddyConfig::parse_toml("[\"local\"]\nid = \"mini\"\n")?;
+    assert_eq!(
+        quoted_local.local,
+        Some(LocalHostConfig::new(HostId::new("mini"), "mini")?)
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_duplicate_or_unknown_local_section_entries() {
+    let duplicate_section = r#"
+        [local]
+        id = "mini"
+        [local]
+        id = "mbp"
+    "#;
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(duplicate_section),
+        Err(HostConfigError::Parse { .. })
+    ));
+
+    let array_local = r#"
+        [[local]]
+        id = "mini"
+    "#;
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(array_local),
+        Err(HostConfigError::Parse { .. })
+    ));
+
+    let unknown_key = r#"
+        [local]
+        id = "mini"
+        ssh_alias = "mini"
+    "#;
+    assert_eq!(
+        CodeBuddyConfig::parse_toml(unknown_key),
+        Err(HostConfigError::UnknownField {
+            host_id: "local".into(),
+            field: "ssh_alias".into(),
+        })
+    );
+
+    let duplicate_key = r#"
+        [local]
+        id = "mini"
+        id = "mbp"
+    "#;
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(duplicate_key),
+        Err(HostConfigError::Parse { .. })
+    ));
+
+    let bad_id = r#"
+        [local]
+        id = "bad host"
+    "#;
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(bad_id),
+        Err(HostConfigError::InvalidField { field: "id", .. })
+    ));
+
+    let empty_label = r#"
+        [local]
+        id = "mini"
+        label = "   "
+    "#;
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(empty_label),
+        Err(HostConfigError::InvalidField { field: "label", .. })
+    ));
+
+    let leading_dash_id = r#"
+        [local]
+        id = "-mini"
+    "#;
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(leading_dash_id),
+        Err(HostConfigError::InvalidField { field: "id", .. })
+    ));
+
+    let control_char_label = "[local]\nid = \"mini\"\nlabel = \"Mac\\nMini\"\n";
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(control_char_label),
+        Err(HostConfigError::InvalidField { field: "label", .. })
+    ));
 }

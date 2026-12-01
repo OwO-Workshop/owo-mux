@@ -323,8 +323,52 @@ fn encoders_produce_valid_tmux_control_commands_and_reject_unsafe_ids()
     let single_prog = encode_new_window(None, None, Some("/my path/agent"), &[])?;
     assert!(single_prog.contains(" -- 'exec '\\''/my path/agent'\\'''\n"));
 
+    // Leading `~` and `~/` working directories expand on the remote host while safely quoting subpaths.
+    let home_bare = encode_new_window(None, Some("~"), None, &[])?;
+    assert!(home_bare.ends_with(" -c ~\n"));
+    let home_slash = encode_new_window(None, Some("~/"), None, &[])?;
+    assert!(home_slash.ends_with(" -c ~\n"));
+    let home_sub = encode_new_window(None, Some("~/Office/my repo"), None, &[])?;
+    assert!(home_sub.ends_with(" -c ~/'Office/my repo'\n"));
+    let home_special = encode_new_window(None, Some("~/a'b $c"), None, &[])?;
+    assert!(home_special.ends_with(" -c ~/'a'\\''b $c'\n"));
+    // Named-user tilde paths stay quoted rather than being rewritten to `$HOME`.
+    let other_user = encode_new_window(None, Some("~alice/work"), None, &[])?;
+    assert!(other_user.ends_with(" -c '~alice/work'\n"));
+    // Literal `#` in working_directory is doubled so `tmux new-window -c` does not expand formats.
+    let hash_dir = encode_new_window(None, Some("~/repo-#S/dir"), None, &[])?;
+    assert!(hash_dir.ends_with(" -c ~/'repo-##S/dir'\n"));
+    let abs_hash_dir = encode_new_window(None, Some("/tmp/#(id)"), None, &[])?;
+    assert!(abs_hash_dir.ends_with(" -c '/tmp/##(id)'\n"));
+
+    // Omitting `program` with non-empty `args` invokes the remote user's default login shell with safely quoted args.
+    let default_shell_args = encode_new_window(
+        Some("agy"),
+        Some("~/Office"),
+        None,
+        &["-lic".into(), "agy --flag; exec zsh -l".into()],
+    )?;
+    assert!(default_shell_args.contains(" -n 'agy'"));
+    assert!(default_shell_args.contains(" -c ~/'Office'"));
+    assert!(default_shell_args.ends_with(
+        " -- 'exec \"${SHELL:-/bin/zsh}\" '\\''-lic'\\'' '\\''agy --flag; exec zsh -l'\\'''\n"
+    ));
+
+    // Control characters (including tabs in pane-metadata fields) and empty explicit programs fail loudly.
     assert!(matches!(
-        encode_new_window(None, None, None, &["-l".into()]),
+        encode_new_window(Some("bad\ttitle"), None, None, &[]),
+        Err(TmuxProtocolError::InvalidCommandArgument { .. })
+    ));
+    assert!(matches!(
+        encode_new_window(None, Some("/tmp/bad\tdir"), None, &[]),
+        Err(TmuxProtocolError::InvalidCommandArgument { .. })
+    ));
+    assert!(matches!(
+        encode_new_window(None, None, None, &["bad\narg".into()]),
+        Err(TmuxProtocolError::InvalidCommandArgument { .. })
+    ));
+    assert!(matches!(
+        encode_new_window(None, None, Some("   "), &[]),
         Err(TmuxProtocolError::InvalidCommandArgument { .. })
     ));
 

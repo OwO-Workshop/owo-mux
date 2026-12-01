@@ -83,6 +83,7 @@ fn sim_session_backend_records_io_resizes_and_rejects_unknown_or_duplicate_sessi
     let spawn_config = SessionSpawnConfig {
         session_id,
         host_id: HostId::new("mbp"),
+        title: Some("zsh".into()),
         program: Some("/bin/zsh".into()),
         args: vec!["-l".into()],
         working_directory: Some("/tmp".into()),

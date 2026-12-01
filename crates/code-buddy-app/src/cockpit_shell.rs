@@ -63,8 +63,6 @@ const SCROLL_LINES_MULTIPLIER: f32 = 3.0;
 const MAX_SCROLL_LINES_PER_EVENT: isize = 200;
 /// Starting counter for numbered Session labels spawned after the initial Session.
 const INITIAL_SESSION_LABEL_NUMBER: u64 = 2;
-/// Canonical Host identifier for the local MacBook Pro running GPUI.
-const LOCAL_HOST_ID: &str = "mbp";
 /// Height of the compact bottom Artifact Panel launcher strip in logical pixels.
 const ARTIFACT_BAR_HEIGHT_PX: f32 = 28.0;
 /// Background polling interval for checking local HTML / Rust → WASM hot-reload changes off the UI thread.
@@ -176,7 +174,15 @@ impl CockpitShell {
             INITIAL_CELL_WIDTH_PX,
             INITIAL_CELL_HEIGHT_PX,
         );
-        let local_host = Host::local(HostId::new(LOCAL_HOST_ID), "MacBook Pro");
+        let mut last_error: Option<String> = None;
+        let loaded_config = match CodeBuddyConfig::load_default() {
+            Ok(config) => config,
+            Err(err) => {
+                last_error = Some(err.to_string());
+                CodeBuddyConfig::default()
+            }
+        };
+        let local_host = loaded_config.resolved_local_host().to_host();
         let multi_backend =
             MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
         let mut runtime = CockpitRuntime::new(
@@ -186,50 +192,30 @@ impl CockpitShell {
             GhosttyTerminalBackend::new,
         );
 
-        let mut last_error: Option<String> = None;
         let mut remote_host_configs: HashMap<HostId, RemoteHostConfig> = HashMap::new();
-        match CodeBuddyConfig::load_default() {
-            Ok(config) => {
-                for remote_host_config in config.hosts {
-                    let host = remote_host_config.to_host();
-                    let host_id = host.id.clone();
-                    if runtime
-                        .controller()
-                        .hosts()
-                        .iter()
-                        .any(|existing| existing.id == host_id)
-                    {
-                        if last_error.is_none() {
-                            last_error = Some(format!("host already registered: {host_id}"));
-                        }
-                        continue;
+        for remote_host_config in loaded_config.effective_remote_hosts() {
+            let host = remote_host_config.to_host();
+            let host_id = host.id.clone();
+            // Construct remote backend BEFORE registering Host in controller (PROG-064).
+            let remote_backend = match RemoteTmuxSessionBackend::new(remote_host_config.clone()) {
+                Ok(backend) => backend,
+                Err(err) => {
+                    if last_error.is_none() {
+                        last_error = Some(err.to_string());
                     }
-                    // Construct remote backend BEFORE registering Host in controller (PROG-064).
-                    let remote_backend =
-                        match RemoteTmuxSessionBackend::new(remote_host_config.clone()) {
-                            Ok(backend) => backend,
-                            Err(err) => {
-                                if last_error.is_none() {
-                                    last_error = Some(err.to_string());
-                                }
-                                continue;
-                            }
-                        };
-                    if let Err(err) = runtime.register_host(host) {
-                        if last_error.is_none() {
-                            last_error = Some(err.to_string());
-                        }
-                        continue;
-                    }
-                    remote_host_configs.insert(host_id.clone(), remote_host_config);
-                    runtime
-                        .session_backend_mut()
-                        .add_remote_host(host_id, remote_backend);
+                    continue;
                 }
+            };
+            if let Err(err) = runtime.register_host(host) {
+                if last_error.is_none() {
+                    last_error = Some(err.to_string());
+                }
+                continue;
             }
-            Err(err) => {
-                last_error = Some(err.to_string());
-            }
+            remote_host_configs.insert(host_id.clone(), remote_host_config.clone());
+            runtime
+                .session_backend_mut()
+                .add_remote_host(host_id, remote_backend);
         }
 
         let (tickets_config, config_error) = match load_tickets_config() {
@@ -893,7 +879,7 @@ impl CockpitShell {
                 if activate && let Err(err) = self.ensure_window_activatable(cx) {
                     return (Err(err), false);
                 }
-                let target_host = host_id.unwrap_or_else(|| HostId::new(LOCAL_HOST_ID));
+                let target_host = host_id.unwrap_or_else(|| self.runtime.local_host_id().clone());
                 let label_number = self.next_session_label_number;
                 let session_title =
                     title.unwrap_or_else(|| format!("{target_host} #{label_number}"));
@@ -1685,7 +1671,7 @@ impl CockpitShell {
         let controller = self.runtime.controller();
         let mut seen: HashSet<(HostId, String)> = HashSet::new();
         let mut targets = Vec::new();
-        let local_host_id = HostId::new(LOCAL_HOST_ID);
+        let local_host_id = self.runtime.local_host_id().clone();
 
         if let Ok(cwd) = std::env::current_dir()
             && let Some(cwd_str) = cwd.to_str()
@@ -1799,7 +1785,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.last_active_session_cwd = self.active_session_cwd_snapshot();
-        let local_host_id = HostId::new(LOCAL_HOST_ID);
+        let local_host_id = self.runtime.local_host_id().clone();
         let fallback_process_cwd = std::env::current_dir()
             .ok()
             .and_then(|cwd| cwd.to_str().map(ToString::to_string));

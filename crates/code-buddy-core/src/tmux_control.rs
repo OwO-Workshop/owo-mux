@@ -14,6 +14,8 @@ const MAX_TMUX_CONTROL_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SEND_KEYS_HEX_CHUNK_BYTES: usize = 256;
 /// Default `refresh-client -f pause-after=<secs>` threshold preventing chatty panes from stalling Ctrl-C.
 pub const DEFAULT_PAUSE_AFTER_SECS: u32 = 5;
+/// Fallback login shell used when `$SHELL` is unset or empty on macOS (`PROG-051`, `RULE-027`).
+pub const DEFAULT_FALLBACK_LOGIN_SHELL: &str = "/bin/zsh";
 /// Bit flag on `%begin`/`%end`/`%error` indicating a command originated from the control client stdin.
 const TMUX_CLIENT_COMMAND_FLAG: u64 = 1;
 /// Byte length of a tmux octal escape (`\` plus 3 octal digits).
@@ -552,19 +554,12 @@ pub fn encode_new_window(
     program: Option<&str>,
     args: &[String],
 ) -> Result<String, TmuxProtocolError> {
-    if program.is_none() && !args.is_empty() {
-        return Err(TmuxProtocolError::InvalidCommandArgument {
-            argument: args.join(" "),
-            reason: "cannot pass command arguments without an executable program".into(),
-        });
-    }
-
     let mut command = format!("new-window -P -F \"{TMUX_PANE_FORMAT_STRING}\"");
 
     if let Some(window_title) = title {
         let trimmed = window_title.trim();
         if !trimmed.is_empty() {
-            validate_no_control_chars(trimmed)?;
+            validate_no_control_or_tab_chars(trimmed)?;
             command.push_str(" -n ");
             command.push_str(&quote_tmux_arg(trimmed));
         }
@@ -573,9 +568,9 @@ pub fn encode_new_window(
     if let Some(dir) = working_directory {
         let trimmed = dir.trim();
         if !trimmed.is_empty() {
-            validate_no_control_chars(trimmed)?;
+            validate_no_control_or_tab_chars(trimmed)?;
             command.push_str(" -c ");
-            command.push_str(&quote_tmux_arg(trimmed));
+            command.push_str(&encode_tmux_working_directory(trimmed));
         }
     }
 
@@ -601,10 +596,37 @@ pub fn encode_new_window(
                 command.push_str(&quote_tmux_arg(arg));
             }
         }
+    } else if !args.is_empty() {
+        // Match local PTY parity: `program: None` + `args` launches the remote user's login shell with `args`.
+        let mut shell_exec = format!("exec \"${{SHELL:-{DEFAULT_FALLBACK_LOGIN_SHELL}}}\"");
+        for arg in args {
+            validate_no_control_chars(arg)?;
+            shell_exec.push(' ');
+            shell_exec.push_str(&quote_tmux_arg(arg));
+        }
+        command.push_str(" -- ");
+        command.push_str(&quote_tmux_arg(&shell_exec));
     }
 
     command.push('\n');
     Ok(command)
+}
+
+fn encode_tmux_working_directory(path: &str) -> String {
+    if path == "~" {
+        return "~".to_string();
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        let trimmed_rest = rest.trim_start_matches('/');
+        if trimmed_rest.is_empty() {
+            return "~".to_string();
+        }
+        // Double `#` so `tmux new-window -c` does not expand format sequences like `#S` or `#(...)`.
+        let escaped_rest = trimmed_rest.replace('#', "##");
+        return format!("~/{}", quote_tmux_arg(&escaped_rest));
+    }
+    let escaped = path.replace('#', "##");
+    quote_tmux_arg(&escaped)
 }
 
 /// Encodes `set-option -p -t %<pane> remain-on-exit on|off` so dead panes expose `pane_dead_status`.
@@ -792,6 +814,18 @@ fn validate_no_control_chars(value: &str) -> Result<(), TmuxProtocolError> {
         return Err(TmuxProtocolError::InvalidCommandArgument {
             argument: value.to_string(),
             reason: "contains NUL or newline control character".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Rejects NUL, CR/LF, and TAB characters for fields echoed back inside tab-delimited `TMUX_PANE_FORMAT_STRING` rows.
+fn validate_no_control_or_tab_chars(value: &str) -> Result<(), TmuxProtocolError> {
+    validate_no_control_chars(value)?;
+    if value.as_bytes().contains(&b'\t') {
+        return Err(TmuxProtocolError::InvalidCommandArgument {
+            argument: value.to_string(),
+            reason: "contains tab character forbidden in tmux pane metadata".into(),
         });
     }
     Ok(())

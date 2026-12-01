@@ -129,6 +129,7 @@ fn local_pty_session_backend_spawns_shell_rejects_duplicate_exchanges_io_and_clo
     let spawn_config = SessionSpawnConfig {
         session_id,
         host_id: HostId::new("mbp"),
+        title: Some("sh-test".into()),
         program: Some("/bin/sh".into()),
         args: Vec::new(),
         working_directory: Some("/tmp".into()),
@@ -191,6 +192,7 @@ fn local_pty_session_backend_reports_foreground_process_liveness_via_tcgetpgrp()
     backend.spawn_session(SessionSpawnConfig {
         session_id,
         host_id: HostId::new("mbp"),
+        title: None,
         program: Some("/bin/zsh".into()),
         args: vec!["-f".into(), "-i".into()],
         working_directory: Some("/tmp".into()),
@@ -261,6 +263,7 @@ fn local_pty_session_backend_reports_foreground_process_liveness_via_tcgetpgrp()
     backend.spawn_session(SessionSpawnConfig {
         session_id: command_session_id,
         host_id: HostId::new("mbp"),
+        title: None,
         program: Some("/bin/sh".into()),
         args: vec!["-c".into(), "/bin/sleep 0.5".into()],
         working_directory: Some("/tmp".into()),
@@ -527,6 +530,124 @@ fn ghostty_terminal_backend_tracks_soft_wrapped_rows_and_extracts_clean_selectio
     Ok(())
 }
 
+fn wait_for_foreground_active(
+    backend: &mut LocalPtySessionBackend,
+    session_id: SessionId,
+    expected: bool,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let _ = backend.poll_events();
+        if backend
+            .session_liveness(session_id)
+            .is_some_and(|liveness| liveness.foreground_job_active == expected)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn local_pty_liveness_handles_interactive_lic_exec_zsh_and_tail_exec_commands()
+-> Result<(), CoreError> {
+    let mut backend = LocalPtySessionBackend::new();
+    let initial_size = TerminalSize::new(80, 24, 8, 16)?;
+
+    let wrapper_id = SessionId::new(101);
+    backend.spawn_session(SessionSpawnConfig {
+        session_id: wrapper_id,
+        host_id: HostId::new("mini"),
+        title: Some("agy-wrapper".into()),
+        program: Some("/bin/zsh".into()),
+        args: vec!["-fic".into(), "/bin/sleep 0.5; exec /bin/zsh -f -i".into()],
+        working_directory: Some("/tmp".into()),
+        initial_size,
+    })?;
+
+    assert!(
+        wait_for_foreground_active(&mut backend, wrapper_id, true),
+        "expected `-fic \"/bin/sleep 0.5; exec zsh\"` to report foreground_job_active == true during sleep"
+    );
+    assert!(
+        wait_for_foreground_active(&mut backend, wrapper_id, false),
+        "expected `-fic \"...; exec zsh\"` to report foreground_job_active == false once interactive shell takes over"
+    );
+
+    backend.write_input(wrapper_id, b"/bin/sleep 0.5\n")?;
+    assert!(
+        wait_for_foreground_active(&mut backend, wrapper_id, true),
+        "expected follow-up job after `exec zsh` to report foreground_job_active == true"
+    );
+    assert!(
+        wait_for_foreground_active(&mut backend, wrapper_id, false),
+        "expected follow-up job completion to return foreground_job_active == false"
+    );
+    backend.close_session(wrapper_id)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let tail_exec_id = SessionId::new(102);
+        backend.spawn_session(SessionSpawnConfig {
+            session_id: tail_exec_id,
+            host_id: HostId::new("mini"),
+            title: None,
+            program: Some("/bin/zsh".into()),
+            args: vec!["-fic".into(), "/bin/sleep 0.5".into()],
+            working_directory: Some("/tmp".into()),
+            initial_size,
+        })?;
+        assert!(
+            wait_for_foreground_active(&mut backend, tail_exec_id, true),
+            "expected tail-exec'd `zsh -fic \"/bin/sleep 0.5\"` to report foreground_job_active == true"
+        );
+        backend.close_session(tail_exec_id)?;
+    }
+
+    Ok(())
+}
+
+fn capture_pty_pwd(
+    backend: &mut LocalPtySessionBackend,
+    session_id: SessionId,
+    working_directory: Option<String>,
+) -> Result<String, CoreError> {
+    let initial_size = TerminalSize::new(80, 24, 8, 16)?;
+    backend.spawn_session(SessionSpawnConfig {
+        session_id,
+        host_id: HostId::new("mini"),
+        title: Some("tilde-check".into()),
+        program: Some("/bin/sh".into()),
+        args: vec!["-c".into(), "printf 'CB_PWD=%s\\n' \"$(pwd -P)\"".into()],
+        working_directory,
+        initial_size,
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut captured = Vec::new();
+    let mut saw_exit = false;
+    while Instant::now() < deadline {
+        for event in backend.poll_events() {
+            match event {
+                SessionOutputEvent::Output {
+                    session_id: id,
+                    bytes,
+                } if id == session_id => captured.extend_from_slice(&bytes),
+                SessionOutputEvent::Exited { session_id: id, .. } if id == session_id => {
+                    saw_exit = true;
+                }
+                _ => {}
+            }
+        }
+        if saw_exit {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    backend.close_session(session_id)?;
+    Ok(String::from_utf8_lossy(&captured).into_owned())
+}
+
 #[test]
 fn ghostty_terminal_backend_surfaces_write_only_osc52_and_enforces_size_cap()
 -> Result<(), CoreError> {
@@ -587,6 +708,62 @@ fn ghostty_terminal_backend_surfaces_write_only_osc52_and_enforces_size_cap()
             TerminalEvent::ClipboardWrite(_) | TerminalEvent::PtyWrite(_)
         )),
         "OSC 52 read query must remain disabled; got {read_events:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn local_pty_expands_tilde_working_directory_and_validates_explicit_program()
+-> Result<(), CoreError> {
+    let mut backend = LocalPtySessionBackend::new();
+    let initial_size = TerminalSize::new(80, 24, 8, 16)?;
+
+    let empty_err = backend.spawn_session(SessionSpawnConfig {
+        session_id: SessionId::new(201),
+        host_id: HostId::new("mini"),
+        title: None,
+        program: Some("   ".into()),
+        args: Vec::new(),
+        working_directory: None,
+        initial_size,
+    });
+    assert_eq!(
+        empty_err,
+        Err(CoreError::backend(
+            "spawn local pty",
+            "program cannot be empty"
+        ))
+    );
+
+    let home = std::env::var("HOME")
+        .map_err(|err| CoreError::backend("read HOME in test", err.to_string()))?;
+    let expected_home = std::fs::canonicalize(&home)
+        .map_err(|err| CoreError::backend("canonicalize HOME", err.to_string()))?
+        .to_string_lossy()
+        .into_owned();
+
+    let blank_output = capture_pty_pwd(&mut backend, SessionId::new(202), Some("   ".into()))?;
+    let expected_home_marker = format!("CB_PWD={expected_home}");
+    assert!(
+        blank_output.contains(&expected_home_marker),
+        "expected blank cwd to fall back to {expected_home_marker:?}, got {blank_output:?}"
+    );
+
+    let library_path = std::path::Path::new(&home).join("Library");
+    let (tilde_arg, expected_path) = if library_path.is_dir() {
+        let canonical = std::fs::canonicalize(&library_path)
+            .map_err(|err| CoreError::backend("canonicalize ~/Library", err.to_string()))?
+            .to_string_lossy()
+            .into_owned();
+        ("~/Library".to_string(), canonical)
+    } else {
+        ("~/".to_string(), expected_home)
+    };
+    let tilde_output = capture_pty_pwd(&mut backend, SessionId::new(203), Some(tilde_arg))?;
+    let expected_marker = format!("CB_PWD={expected_path}");
+    assert!(
+        tilde_output.contains(&expected_marker),
+        "expected tilde-expanded cwd marker {expected_marker:?}, got {tilde_output:?}"
     );
     Ok(())
 }

@@ -11,8 +11,8 @@ use code_buddy_app::{
     RemoteConnectionStatus, RemoteTmuxSessionBackend, TmuxTransport, TmuxTransportConnection,
 };
 use code_buddy_core::{
-    CockpitRuntime, CoreError, Host, HostId, RemoteHostConfig, SessionBackend, SessionId,
-    SessionOutputEvent, SessionStatus, TerminalSize,
+    CockpitRuntime, CoreError, Host, HostId, RemoteHostConfig, SILENCE_DEBOUNCE_MS, SessionBackend,
+    SessionId, SessionOutputEvent, SessionStatus, TerminalSize,
 };
 
 /// Channel-backed `Read` adapter simulating remote `tmux -C` stdout bytes; an empty chunk signals EOF.
@@ -750,5 +750,299 @@ fn remote_tmux_propagates_pane_current_path_updates_through_multi_host_into_runt
             .session_working_directory(remote_session_id),
         None
     );
+    Ok(())
+}
+
+#[test]
+fn remote_tmux_spawn_forwards_title_tilde_cwd_and_default_shell_args() -> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+
+    let host_config = make_test_host_config()?;
+    let remote_backend = RemoteTmuxSessionBackend::with_transport(
+        host_config.clone(),
+        transport,
+        Duration::from_millis(25),
+        Duration::from_secs(30),
+    )?;
+
+    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let mut multi =
+        MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
+    multi.add_remote_host(host_config.id.clone(), remote_backend);
+
+    conn.send_wire("%begin 10 1 0\n%end 10 1 0\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 10 2 1\n%end 10 2 1\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 10 3 1\n%end 10 3 1\n");
+
+    let size = TerminalSize::new(80, 24, 8, 16)?;
+    let mut runtime = CockpitRuntime::new(local_host, multi, size, GhosttyTerminalBackend::new);
+    runtime.register_host(host_config.to_host())?;
+
+    let (spawn_tx, spawn_rx) = mpsc::channel();
+    let responder = thread::spawn(move || -> Result<String, CoreError> {
+        let cmd = conn.recv_command(Duration::from_secs(3))?;
+        conn.send_wire(concat!(
+            "%begin 11 4 1\n",
+            "$0\tcode-buddy\t@2\tagy-mini\t%5\t/Users/constdecimalserrno/Office\t0\t\t\t999\tzsh\n",
+            "%end 11 4 1\n",
+        ));
+        let _ = conn.recv_command(Duration::from_secs(2));
+        conn.send_wire("%begin 11 5 1\n%end 11 5 1\n");
+        let _ = conn.recv_command(Duration::from_secs(2));
+        conn.send_wire("%begin 11 6 1\n%end 11 6 1\n");
+        let _ = spawn_tx.send(cmd.clone());
+        Ok(cmd)
+    });
+
+    let session_id = runtime.spawn_session(
+        &host_config.id,
+        "agy-mini".into(),
+        None,
+        vec!["-lic".into(), "agy; exec zsh -l".into()],
+        Some("~/Office".into()),
+    )?;
+    let sent_cmd = spawn_rx
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|err| CoreError::backend("receive scripted new-window cmd", err.to_string()))?;
+    let _ = responder
+        .join()
+        .map_err(|_| CoreError::backend("responder thread", "panicked"))??;
+
+    assert!(
+        sent_cmd.contains(" -n 'agy-mini'"),
+        "expected remote new-window to pass -n title, got: {sent_cmd:?}"
+    );
+    assert!(
+        sent_cmd.contains(" -c ~/'Office'"),
+        "expected remote new-window to encode ~/ cwd for remote expansion, got: {sent_cmd:?}"
+    );
+    assert!(
+        sent_cmd.ends_with(
+            " -- 'exec \"${SHELL:-/bin/zsh}\" '\\''-lic'\\'' '\\''agy; exec zsh -l'\\'''\n"
+        ),
+        "expected program: None + args to launch remote login shell, got: {sent_cmd:?}"
+    );
+
+    runtime.close_session(session_id)?;
+    Ok(())
+}
+
+#[test]
+fn multi_host_backend_forwards_local_session_liveness_into_runtime_layer2() -> Result<(), CoreError>
+{
+    let local_host = Host::local(HostId::new("mini"), "Mac Mini");
+    let multi = MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
+    let initial_size = TerminalSize::new(80, 24, 8, 16)?;
+    let mut runtime =
+        CockpitRuntime::new(local_host, multi, initial_size, GhosttyTerminalBackend::new);
+
+    let session_id = runtime.spawn_session(
+        &HostId::new("mini"),
+        "lic-local".into(),
+        Some("/bin/zsh".into()),
+        vec!["-fic".into(), "/bin/sleep 0.4; exec /bin/zsh -f -i".into()],
+        Some("/tmp".into()),
+    )?;
+    runtime.set_window_focused(false)?;
+
+    let busy_deadline = Instant::now() + Duration::from_secs(5);
+    let mut now_ms = 0_u64;
+    let mut saw_busy = false;
+    while Instant::now() < busy_deadline {
+        now_ms = now_ms.saturating_add(500);
+        let _ = runtime.pump_events_at(now_ms)?;
+        if runtime
+            .session_backend()
+            .session_liveness(session_id)
+            .is_some_and(|liveness| liveness.foreground_job_active)
+        {
+            saw_busy = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        saw_busy,
+        "expected MultiHostSessionBackend to forward active local liveness during sleep"
+    );
+    assert_eq!(
+        runtime.controller().session(session_id).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+
+    let idle_deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_idle = false;
+    while Instant::now() < idle_deadline {
+        now_ms = now_ms.saturating_add(500);
+        let _ = runtime.pump_events_at(now_ms)?;
+        if runtime
+            .session_backend()
+            .session_liveness(session_id)
+            .is_some_and(|liveness| !liveness.foreground_job_active)
+        {
+            saw_idle = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        saw_idle,
+        "expected MultiHostSessionBackend to forward idle local liveness after exec zsh"
+    );
+
+    now_ms = now_ms.saturating_add(SILENCE_DEBOUNCE_MS + 1_000);
+    let _ = runtime.pump_events_at(now_ms)?;
+    assert_eq!(
+        runtime.controller().session(session_id).map(|s| s.status),
+        Some(SessionStatus::NeedsAttention),
+        "expected unfocused `-lic \"...; exec zsh\"` session to transition to NeedsAttention after command exit"
+    );
+
+    runtime.close_session(session_id)?;
+    Ok(())
+}
+
+#[test]
+fn real_tmux_integration_sets_window_title_expands_tilde_cwd_and_runs_default_shell_args()
+-> Result<(), CoreError> {
+    let Some(tmux_bin) = find_tmux_binary() else {
+        return Ok(());
+    };
+    let Ok(home_raw) = std::env::var("HOME") else {
+        return Ok(());
+    };
+    // Target a real subdirectory under `$HOME` (`~/Library` on macOS) so a broken `-c`
+    // that silently falls back to `$HOME` cannot produce a false pass.
+    let library_dir = std::path::Path::new(&home_raw).join("Library");
+    let (tilde_cwd, expected_cwd) = if library_dir.is_dir() {
+        let canonical = std::fs::canonicalize(&library_dir)
+            .map_err(|err| CoreError::backend("canonicalize ~/Library", err.to_string()))?
+            .to_string_lossy()
+            .into_owned();
+        ("~/Library".to_string(), canonical)
+    } else {
+        let canonical = std::fs::canonicalize(&home_raw)
+            .map_err(|err| CoreError::backend("canonicalize HOME", err.to_string()))?
+            .to_string_lossy()
+            .into_owned();
+        ("~/.".to_string(), canonical)
+    };
+
+    let socket_name = format!("cb-int-parity-{}", std::process::id());
+    let _ = Command::new(&tmux_bin)
+        .args(["-L", &socket_name, "kill-server"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let _cleanup_guard = TempTmuxServer {
+        tmux_bin: tmux_bin.clone(),
+        socket_name: socket_name.clone(),
+    };
+
+    let create_status = Command::new(&tmux_bin)
+        .args([
+            "-L",
+            &socket_name,
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "parity-base",
+            "-c",
+            "/tmp",
+            "/bin/sh",
+        ])
+        .status()
+        .map_err(|err| CoreError::backend("pre-create parity tmux session", err.to_string()))?;
+    assert!(create_status.success());
+
+    let host_config = make_test_host_config()?;
+    let transport = LocalTmuxAdoptTransport {
+        tmux_bin: tmux_bin.clone(),
+        socket_name: socket_name.clone(),
+    };
+    let remote_backend = RemoteTmuxSessionBackend::with_transport(
+        host_config.clone(),
+        transport,
+        Duration::from_millis(50),
+        Duration::from_millis(200),
+    )?;
+
+    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let mut multi =
+        MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
+    multi.add_remote_host(host_config.id.clone(), remote_backend);
+
+    let initial_size = TerminalSize::new(80, 24, 8, 16)?;
+    let mut runtime =
+        CockpitRuntime::new(local_host, multi, initial_size, GhosttyTerminalBackend::new);
+    runtime.register_host(host_config.to_host())?;
+
+    let handshake_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < handshake_deadline {
+        if !runtime
+            .session_backend_mut()
+            .drain_discovered_panes()
+            .is_empty()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let spawned_id = runtime.spawn_session(
+        &host_config.id,
+        "agy-parity".into(),
+        None,
+        vec![
+            "-c".into(),
+            "printf 'CB_TMUX_PWD=%s\\n' \"$(pwd -P)\"; sleep 2".into(),
+        ],
+        Some(tilde_cwd),
+    )?;
+
+    let output_deadline = Instant::now() + Duration::from_secs(5);
+    let expected_marker = format!("CB_TMUX_PWD={expected_cwd}");
+    let mut saw_marker = false;
+    while Instant::now() < output_deadline {
+        runtime.pump_events()?;
+        if let Some(text) = runtime.active_visible_text()?
+            && text.contains(&expected_marker)
+        {
+            saw_marker = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        saw_marker,
+        "expected remote tmux default-shell args + ~/ cwd to output {expected_marker:?}, got {:?}",
+        runtime.active_visible_text()?
+    );
+
+    let windows_output = Command::new(&tmux_bin)
+        .args([
+            "-L",
+            &socket_name,
+            "list-windows",
+            "-t",
+            "parity-base",
+            "-F",
+            "#{window_name}",
+        ])
+        .output()
+        .map_err(|err| CoreError::backend("list-windows", err.to_string()))?;
+    let window_names = String::from_utf8_lossy(&windows_output.stdout);
+    assert!(
+        window_names.lines().any(|name| name == "agy-parity"),
+        "expected tmux window named `agy-parity`, found: {window_names:?}"
+    );
+
+    runtime.close_session(spawned_id)?;
     Ok(())
 }

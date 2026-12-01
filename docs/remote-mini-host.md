@@ -28,6 +28,14 @@ default_working_directory = "/Volumes/Tabletop/Office"
 
 If `~/.config/code-buddy/config.toml` is absent, Code Buddy starts with the local `mbp` Host only. If the file exists with invalid syntax or unknown keys, Code Buddy surfaces the config error immediately without opening SSH connections.
 
+When running Code Buddy natively on `mini`, add a `[local]` table so `host_id = "mini"` targets the local PTY and `[hosts.mini]` is skipped without self-SSH:
+
+```toml
+[local]
+id = "mini"
+label = "Mac Mini"
+```
+
 ## 2. Enable Remote Login Full Disk Access (TCC) on `mini`
 
 On the Mac Mini, macOS attributes SSH commands to `/usr/libexec/sshd-keygen-wrapper`. Without Full Disk Access, commands under `~/Documents` or `/Volumes/Tabletop` fail with `EPERM`:
