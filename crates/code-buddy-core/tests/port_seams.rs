@@ -27,7 +27,6 @@ fn sim_terminal_backend_parses_text_bell_osc_title_clear_and_resize() -> Result<
     let initial_size = TerminalSize::new(20, 4, 8, 16)?;
     let mut terminal = SimTerminalBackend::new(initial_size);
 
-    // Unterminated OSC must not emit a bogus TitleChanged event.
     terminal.feed_bytes(b"\x1b]0;partial")?;
     assert!(terminal.drain_events().is_empty());
 

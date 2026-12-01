@@ -128,7 +128,6 @@ fn rejects_missing_fields_duplicates_unknown_keys_and_malformed_toml_values() {
         })
     );
 
-    // Duplicate keys in the same table must fail loudly (PROG-075).
     let duplicate_key = r#"
         [hosts.mini]
         ssh_alias = "mini"
@@ -139,7 +138,6 @@ fn rejects_missing_fields_duplicates_unknown_keys_and_malformed_toml_values() {
         Err(HostConfigError::Parse { .. })
     ));
 
-    // Overriding table header ID inside [hosts.mini] must fail loudly.
     let id_override = r#"
         [hosts.mini]
         id = "other"
@@ -150,7 +148,6 @@ fn rejects_missing_fields_duplicates_unknown_keys_and_malformed_toml_values() {
         Err(HostConfigError::Parse { .. })
     ));
 
-    // Unescaped internal quotes and empty array slots must fail loudly.
     let bad_quotes = r#"
         [hosts.mini]
         label = "Mac" "Mini"
@@ -171,7 +168,6 @@ fn rejects_missing_fields_duplicates_unknown_keys_and_malformed_toml_values() {
         Err(HostConfigError::Parse { .. })
     ));
 
-    // Zero keepalive interval must fail validation.
     let zero_keepalive = r#"
         [hosts.mini]
         ssh_alias = "mini"
@@ -211,7 +207,6 @@ fn builds_openssh_control_persist_args_prevents_socket_collisions_and_rejects_ba
     let isolated_cmd = build_remote_tmux_command(&isolated)?;
     assert!(isolated_cmd.contains("exec tmux -L 'code-buddy' -C new-session -A -s 'code-buddy'"));
 
-    // Distinct host IDs (`mini.1` vs `mini1`) or edited aliases must never collide on ControlPath.
     let dot_host = RemoteHostConfig::new(HostId::new("mini.1"), "Mini Dot", "mini")?;
     let flat_host = RemoteHostConfig::new(HostId::new("mini1"), "Mini Flat", "mini")?;
     let edited_alias = RemoteHostConfig::new(HostId::new("mini1"), "Mini Flat", "mini-alt")?;
@@ -246,11 +241,9 @@ fn builds_openssh_control_persist_args_prevents_socket_collisions_and_rejects_ba
             .any(|w| w == ["-o", "ServerAliveCountMax=3"])
     );
     assert!(args.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
-    // Must NOT pass ExitOnForwardFailure=yes alongside ControlPersist (breaks reconnects while master holds port).
     assert!(!args.iter().any(|arg| arg.contains("ExitOnForwardFailure")));
     assert!(args.windows(2).any(|w| w == ["-L", "1455:localhost:1455"]));
 
-    // Reject oversized ControlPath exceeding macOS sun_path margin.
     let too_long_path = format!("/tmp/{}.sock", "a".repeat(MAX_CONTROL_PATH_BYTES));
     assert!(matches!(
         build_ssh_control_args(&host, &too_long_path, &remote_cmd),
@@ -260,7 +253,6 @@ fn builds_openssh_control_persist_args_prevents_socket_collisions_and_rejects_ba
         })
     ));
 
-    // Reject option injection via leading dash in ssh_alias.
     let bad = RemoteHostConfig::new(HostId::new("evil"), "Evil", "-oProxyCommand=evil");
     assert!(matches!(
         bad,
@@ -301,7 +293,6 @@ fn parses_local_section_resolves_defaults_and_filters_self_remote_host()
     assert_eq!(local_host.kind, HostKind::Local);
     assert!(!local_host.is_lid_safe);
 
-    // Raw config preserves all parsed remotes, while effective_remote_hosts skips self-SSH cleanly.
     assert_eq!(cfg.hosts.len(), 2);
     let effective: Vec<&HostId> = cfg
         .effective_remote_hosts()
@@ -310,7 +301,6 @@ fn parses_local_section_resolves_defaults_and_filters_self_remote_host()
         .collect();
     assert_eq!(effective, vec![&HostId::new("mbp")]);
 
-    // Omitting [local] falls back to DEFAULT_LOCAL_HOST_ID / DEFAULT_LOCAL_HOST_LABEL.
     let omitted = CodeBuddyConfig::parse_toml(
         r#"
         [hosts.mbp]
@@ -330,7 +320,6 @@ fn parses_local_section_resolves_defaults_and_filters_self_remote_host()
         .collect();
     assert_eq!(effective_default, vec![&HostId::new("mini")]);
 
-    // Partial [local] tables derive missing fields sensibly.
     let id_only = CodeBuddyConfig::parse_toml("[local]\nid = \"studio\"\n")?;
     assert_eq!(
         id_only.local,

@@ -134,7 +134,6 @@ fn parser_handles_dcs_cc_framing_crlf_trailing_tokens_and_arbitrary_chunk_splits
     let fixture = b"\x1bP1000p%output %3 hello\\134world\\015\\012\r\n%window-add @2 extra\r\n%begin 10 2 1\r\nerr line\r\n%error 10 2 1\r\n%exit server exited\r\n\x1b\\";
     let mut parser = TmuxControlParser::new();
     let mut events = Vec::new();
-    // Feed 3 bytes at a time to stress line framing and DCS boundary splits.
     for chunk in fixture.chunks(3) {
         events.extend(parser.feed(chunk)?);
     }
@@ -240,7 +239,6 @@ fn stateful_passthrough_unwrapper_handles_split_chunks_and_raw_osc_7501() {
         b"before\x1b]7501;blocked\x1b\\after".to_vec()
     );
 
-    // Split across arbitrary 4-byte boundaries to prove OSC 7501 survives chunking intact.
     let mut unwrapper = TmuxPassthroughUnwrapper::new();
     let mut reassembled = Vec::new();
     for chunk in wrapped.chunks(4) {
@@ -319,11 +317,9 @@ fn encoders_produce_valid_tmux_control_commands_and_reject_unsafe_ids()
     assert!(new_win.contains("-c '/Volumes/Tabletop/Office'"));
     assert!(new_win.ends_with(" -- '/bin/zsh' '-l'\n"));
 
-    // Single-program form wraps with `exec` so paths with spaces don't word-split under sh -c.
     let single_prog = encode_new_window(None, None, Some("/my path/agent"), &[])?;
     assert!(single_prog.contains(" -- 'exec '\\''/my path/agent'\\'''\n"));
 
-    // Leading `~` and `~/` working directories expand on the remote host while safely quoting subpaths.
     let home_bare = encode_new_window(None, Some("~"), None, &[])?;
     assert!(home_bare.ends_with(" -c ~\n"));
     let home_slash = encode_new_window(None, Some("~/"), None, &[])?;
@@ -332,16 +328,13 @@ fn encoders_produce_valid_tmux_control_commands_and_reject_unsafe_ids()
     assert!(home_sub.ends_with(" -c ~/'Office/my repo'\n"));
     let home_special = encode_new_window(None, Some("~/a'b $c"), None, &[])?;
     assert!(home_special.ends_with(" -c ~/'a'\\''b $c'\n"));
-    // Named-user tilde paths stay quoted rather than being rewritten to `$HOME`.
     let other_user = encode_new_window(None, Some("~alice/work"), None, &[])?;
     assert!(other_user.ends_with(" -c '~alice/work'\n"));
-    // Literal `#` in working_directory is doubled so `tmux new-window -c` does not expand formats.
     let hash_dir = encode_new_window(None, Some("~/repo-#S/dir"), None, &[])?;
     assert!(hash_dir.ends_with(" -c ~/'repo-##S/dir'\n"));
     let abs_hash_dir = encode_new_window(None, Some("/tmp/#(id)"), None, &[])?;
     assert!(abs_hash_dir.ends_with(" -c '/tmp/##(id)'\n"));
 
-    // Omitting `program` with non-empty `args` invokes the remote user's default login shell with safely quoted args.
     let default_shell_args = encode_new_window(
         Some("agy"),
         Some("~/Office"),
@@ -354,7 +347,6 @@ fn encoders_produce_valid_tmux_control_commands_and_reject_unsafe_ids()
         " -- 'exec \"${SHELL:-/bin/zsh}\" '\\''-lic'\\'' '\\''agy --flag; exec zsh -l'\\'''\n"
     ));
 
-    // Control characters (including tabs in pane-metadata fields) and empty explicit programs fail loudly.
     assert!(matches!(
         encode_new_window(Some("bad\ttitle"), None, None, &[]),
         Err(TmuxProtocolError::InvalidCommandArgument { .. })
@@ -458,7 +450,6 @@ fn flow_controller_recovers_paused_pane_with_typed_commands_idempotently()
         })
     );
 
-    // Duplicate %pause while recovery is already in flight must not flood commands.
     assert_eq!(flow.on_pause("%2")?, None);
 
     flow.on_continue("%2");
