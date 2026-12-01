@@ -15,7 +15,7 @@ fn build_sim_runtime() -> Result<CockpitRuntime<SimSessionBackend, SimTerminalBa
         local_host,
         SimSessionBackend::new(),
         size,
-        |sz| Ok(SimTerminalBackend::new(sz)),
+        |terminal_size| Ok(SimTerminalBackend::new(terminal_size)),
     ))
 }
 
@@ -35,8 +35,9 @@ fn terminal_answers_osc_7501_query_and_parses_chunked_status_updates() -> Result
         )]
     );
 
-    // BEL-terminated query also receives the capability response.
-    terminal.feed_bytes(b"\x1b]7501;?\x07")?;
+    // BEL-terminated query split across chunks also replies without emitting a spurious Bell.
+    terminal.feed_bytes(b"\x1b]7501;?")?;
+    terminal.feed_bytes(b"\x07")?;
     assert_eq!(
         terminal.drain_events(),
         vec![TerminalEvent::PtyWrite(
@@ -44,9 +45,9 @@ fn terminal_answers_osc_7501_query_and_parses_chunked_status_updates() -> Result
         )]
     );
 
-    // Structured OSC 7501 state updates including base64 message and progress.
+    // Structured OSC 7501 updates: working, blocked (base64 msg), idle, and short plain-text msg ("Go").
     terminal.feed_bytes(
-        b"\x1b]7501;state=working:progress=42\x1b\\\x1b]7501;state=blocked:kind=permission:msg=QWxsb3cgY2FyZ28gdGVzdD8=\x07",
+        b"\x1b]7501;state=working:progress=42\x1b\\\x1b]7501;state=blocked:kind=permission:msg=QWxsb3cgY2FyZ28gdGVzdD8=\x07\x1b]7501;state=idle\x07\x1b]7501;state=blocked:msg=Go\x07",
     )?;
     assert_eq!(
         terminal.drain_events(),
@@ -63,6 +64,18 @@ fn terminal_answers_osc_7501_query_and_parses_chunked_status_updates() -> Result
                 progress: None,
                 message: Some("Allow cargo test?".into()),
             }),
+            TerminalEvent::ProgramStatus(ProgramStatusEvent {
+                state: ProgramStatusState::Idle,
+                kind: None,
+                progress: None,
+                message: None,
+            }),
+            TerminalEvent::ProgramStatus(ProgramStatusEvent {
+                state: ProgramStatusState::Blocked,
+                kind: None,
+                progress: None,
+                message: Some("Go".into()),
+            }),
         ]
     );
     Ok(())
@@ -73,10 +86,10 @@ fn terminal_unwraps_tmux_dcs_passthrough_and_survives_oversized_osc() -> Result<
     let size = TerminalSize::new(80, 24, 8, 16)?;
     let mut terminal = SimTerminalBackend::new(size);
 
-    // Oversized unterminated OSC must be discarded safely without breaking later sequences.
+    // Oversized OSC ending with doubled ESC before ST must still terminate cleanly.
     let mut oversized = b"\x1b]7501;state=".to_vec();
     oversized.extend(std::iter::repeat_n(b'a', 12_000));
-    oversized.push(0x07);
+    oversized.extend_from_slice(b"\x1b\x1b\\");
     oversized.extend_from_slice(b"\x1bPtmux;\x1b\x1b]7501;state=blocked:kind=auth\x07\x1b\\");
     terminal.feed_bytes(&oversized)?;
 
@@ -93,7 +106,8 @@ fn terminal_unwraps_tmux_dcs_passthrough_and_survives_oversized_osc() -> Result<
 }
 
 #[test]
-fn terminal_parses_osc_9_9_4_777_133_and_decset_1004_modes() -> Result<(), CoreError> {
+fn terminal_parses_osc_9_9_4_777_133_and_decset_1004_modes_in_stream_order() -> Result<(), CoreError>
+{
     let size = TerminalSize::new(80, 24, 8, 16)?;
     let mut terminal = SimTerminalBackend::new(size);
 
@@ -105,15 +119,17 @@ fn terminal_parses_osc_9_9_4_777_133_and_decset_1004_modes() -> Result<(), CoreE
 
     // OSC 9;9;<pwd> is a CWD update, NOT a desktop notification.
     terminal.feed_bytes(
-        b"\x1b]9;9;/Users/dev\x07\x1b]9;Codex finished\x07\x1b]9;4;4;60\x07\x1b]777;notify;Codex;Approval needed\x1b\\\x1b]133;C\x07\x1b]133;D;2\x1b\\",
+        b"\x1b]9;9;/Users/dev\x07\x1b]133;C\x07\x1b]9;Codex finished\x07\x07\x1b]9;4;4;60\x07\x1b]777;notify;Codex;Approval needed\x1b\\\x1b]133;D;2\x1b\\",
     )?;
     assert_eq!(
         terminal.drain_events(),
         vec![
+            TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandExecuted),
             TerminalEvent::DesktopNotification {
                 title: String::new(),
                 body: "Codex finished".into(),
             },
+            TerminalEvent::Bell,
             TerminalEvent::ProgressReport {
                 state: TerminalProgressState::Pause,
                 progress: Some(60),
@@ -122,7 +138,6 @@ fn terminal_parses_osc_9_9_4_777_133_and_decset_1004_modes() -> Result<(), CoreE
                 title: "Codex".into(),
                 body: "Approval needed".into(),
             },
-            TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandExecuted),
             TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandFinished {
                 exit_code: Some(2),
             }),
@@ -132,7 +147,7 @@ fn terminal_parses_osc_9_9_4_777_133_and_decset_1004_modes() -> Result<(), CoreE
 }
 
 #[test]
-fn detector_maps_osc_7501_lifecycle_and_unfocused_unread_completion() {
+fn detector_maps_osc_7501_lifecycle_done_to_idle_and_fallback_bel_precedence() {
     let mut detector = SessionStateDetector::new(false);
 
     // Working holds Running even past silence debounce.
@@ -150,22 +165,44 @@ fn detector_maps_osc_7501_lifecycle_and_unfocused_unread_completion() {
     );
     assert_eq!(detector.on_tick(100_000), SessionStatus::Running);
 
-    // Blocked switches to NeedsAttention with detail.
+    // Stray BEL while OSC 7501 is actively Working must not falsely flip to NeedsAttention.
+    assert_eq!(
+        detector.on_terminal_event(&TerminalEvent::Bell, 100_500),
+        SessionStatus::Running
+    );
+
+    // Unfocused done -> idle + fallback BEL preserves unread completion until focused -> Stopped.
     assert_eq!(
         detector.on_terminal_event(
             &TerminalEvent::ProgramStatus(ProgramStatusEvent {
-                state: ProgramStatusState::Blocked,
-                kind: Some("permission".into()),
+                state: ProgramStatusState::Done,
+                kind: None,
                 progress: None,
-                message: Some("Run rm?".into()),
+                message: None,
             }),
             101_000,
         ),
         SessionStatus::NeedsAttention
     );
-    assert_eq!(detector.attention_detail(), Some("permission: Run rm?"));
+    assert_eq!(
+        detector.on_terminal_event(
+            &TerminalEvent::ProgramStatus(ProgramStatusEvent {
+                state: ProgramStatusState::Idle,
+                kind: None,
+                progress: None,
+                message: None,
+            }),
+            101_100,
+        ),
+        SessionStatus::NeedsAttention
+    );
+    assert_eq!(
+        detector.on_terminal_event(&TerminalEvent::Bell, 101_200),
+        SessionStatus::NeedsAttention
+    );
+    assert_eq!(detector.on_focus_changed(true), SessionStatus::Stopped);
 
-    // Unfocused done becomes NeedsAttention (unread completion) until focused -> Stopped.
+    // Focused working -> idle goes straight to Stopped; blocked -> NeedsAttention; error -> Error.
     assert_eq!(
         detector.on_terminal_event(
             &TerminalEvent::ProgramStatus(ProgramStatusEvent {
@@ -181,41 +218,26 @@ fn detector_maps_osc_7501_lifecycle_and_unfocused_unread_completion() {
     assert_eq!(
         detector.on_terminal_event(
             &TerminalEvent::ProgramStatus(ProgramStatusEvent {
-                state: ProgramStatusState::Done,
+                state: ProgramStatusState::Idle,
                 kind: None,
                 progress: None,
                 message: None,
             }),
             103_000,
         ),
-        SessionStatus::NeedsAttention
+        SessionStatus::Stopped
     );
-    assert_eq!(detector.on_focus_changed(true), SessionStatus::Stopped);
-
-    // Focused done goes directly to Stopped; error goes to Error.
     assert_eq!(
         detector.on_terminal_event(
             &TerminalEvent::ProgramStatus(ProgramStatusEvent {
-                state: ProgramStatusState::Working,
-                kind: None,
+                state: ProgramStatusState::Blocked,
+                kind: Some("permission".into()),
                 progress: None,
-                message: None,
+                message: Some("Run rm?".into()),
             }),
             104_000,
         ),
-        SessionStatus::Running
-    );
-    assert_eq!(
-        detector.on_terminal_event(
-            &TerminalEvent::ProgramStatus(ProgramStatusEvent {
-                state: ProgramStatusState::Done,
-                kind: None,
-                progress: None,
-                message: None,
-            }),
-            105_000,
-        ),
-        SessionStatus::Stopped
+        SessionStatus::NeedsAttention
     );
     assert_eq!(
         detector.on_terminal_event(
@@ -225,7 +247,7 @@ fn detector_maps_osc_7501_lifecycle_and_unfocused_unread_completion() {
                 progress: None,
                 message: Some("API timeout".into()),
             }),
-            106_000,
+            105_000,
         ),
         SessionStatus::Error
     );
@@ -239,7 +261,7 @@ fn detector_maps_osc_7501_lifecycle_and_unfocused_unread_completion() {
                 progress: None,
                 message: None,
             }),
-            107_000,
+            106_000,
         ),
         SessionStatus::Running
     );
@@ -276,7 +298,7 @@ fn detector_handles_osc_9_4_notifications_133_and_bel_focus_rules() {
         SessionStatus::NeedsAttention
     );
 
-    // OSC 9;4 progress states map cleanly.
+    // OSC 9;4 progress states map cleanly, and Remove clears Pause/Error too.
     assert_eq!(
         focused.on_terminal_event(
             &TerminalEvent::ProgressReport {
@@ -300,6 +322,16 @@ fn detector_handles_osc_9_4_notifications_133_and_bel_focus_rules() {
     assert_eq!(
         focused.on_terminal_event(
             &TerminalEvent::ProgressReport {
+                state: TerminalProgressState::Remove,
+                progress: None,
+            },
+            2_150,
+        ),
+        SessionStatus::Stopped
+    );
+    assert_eq!(
+        focused.on_terminal_event(
+            &TerminalEvent::ProgressReport {
                 state: TerminalProgressState::Error,
                 progress: None,
             },
@@ -310,29 +342,37 @@ fn detector_handles_osc_9_4_notifications_133_and_bel_focus_rules() {
     assert_eq!(
         focused.on_terminal_event(
             &TerminalEvent::ProgressReport {
-                state: TerminalProgressState::Set,
-                progress: Some(80),
-            },
-            2_300,
-        ),
-        SessionStatus::Running
-    );
-    assert_eq!(
-        focused.on_terminal_event(
-            &TerminalEvent::ProgressReport {
                 state: TerminalProgressState::Remove,
                 progress: None,
             },
-            2_400,
+            2_250,
         ),
         SessionStatus::Stopped
+    );
+
+    // User input after OSC 9;4 Pause clears progress_active so silence debounce can still fire.
+    assert_eq!(
+        focused.on_terminal_event(
+            &TerminalEvent::ProgressReport {
+                state: TerminalProgressState::Pause,
+                progress: Some(40),
+            },
+            2_300,
+        ),
+        SessionStatus::NeedsAttention
+    );
+    assert_eq!(focused.on_user_input(b"y", 2_400), SessionStatus::Running);
+    assert_eq!(focused.on_output_bytes(32, 2_500), SessionStatus::Running);
+    assert_eq!(
+        focused.on_tick(2_500 + SILENCE_DEBOUNCE_MS),
+        SessionStatus::NeedsAttention
     );
 
     // OSC 133 C -> Running, D;0 -> Stopped (focused) / NeedsAttention (background), D;1 -> Error.
     assert_eq!(
         focused.on_terminal_event(
             &TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandExecuted),
-            3_000,
+            10_000,
         ),
         SessionStatus::Running
     );
@@ -341,14 +381,14 @@ fn detector_handles_osc_9_4_notifications_133_and_bel_focus_rules() {
             &TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandFinished {
                 exit_code: Some(1),
             }),
-            3_100,
+            10_100,
         ),
         SessionStatus::Error
     );
     assert_eq!(
         background.on_terminal_event(
             &TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandExecuted),
-            3_000,
+            10_000,
         ),
         SessionStatus::Running
     );
@@ -357,7 +397,7 @@ fn detector_handles_osc_9_4_notifications_133_and_bel_focus_rules() {
             &TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandFinished {
                 exit_code: Some(0),
             }),
-            3_100,
+            10_100,
         ),
         SessionStatus::NeedsAttention
     );
@@ -365,15 +405,30 @@ fn detector_handles_osc_9_4_notifications_133_and_bel_focus_rules() {
 }
 
 #[test]
-fn detector_silence_debounce_post_enter_grace_and_liveness_boundaries() {
-    let mut detector = SessionStateDetector::new(true);
+fn detector_silence_debounce_recovery_post_enter_grace_and_idle_shell_guards() {
+    // Brand-new unfocused idle shell printing a prompt must NOT trigger a false NeedsAttention alert.
+    let mut idle_shell = SessionStateDetector::new(false);
+    assert_eq!(
+        idle_shell.on_process_liveness(
+            SessionProcessLiveness {
+                foreground_job_active: false,
+            },
+            500,
+        ),
+        SessionStatus::Running
+    );
+    assert_eq!(idle_shell.on_output_bytes(48, 600), SessionStatus::Running);
+    assert_eq!(
+        idle_shell.on_tick(600 + SILENCE_DEBOUNCE_MS + 5_000),
+        SessionStatus::Running
+    );
 
-    // Layer 2: foreground agent starts running.
+    // Active foreground agent silence boundaries + recovery on renewed output burst.
+    let mut detector = SessionStateDetector::new(true);
     assert_eq!(
         detector.on_process_liveness(
             SessionProcessLiveness {
                 foreground_job_active: true,
-                has_active_child_process: false,
             },
             1_000,
         ),
@@ -391,6 +446,9 @@ fn detector_silence_debounce_post_enter_grace_and_liveness_boundaries() {
         SessionStatus::NeedsAttention
     );
 
+    // Renewed output burst clears Layer 3 silence NeedsAttention back to Running (no sticky amber).
+    assert_eq!(detector.on_output_bytes(64, 6_000), SessionStatus::Running);
+
     // Pressing Enter starts POST_ENTER_GRACE_MS so silent LLM thinking stays Running.
     let enter_at = 10_000;
     assert_eq!(
@@ -406,42 +464,66 @@ fn detector_silence_debounce_post_enter_grace_and_liveness_boundaries() {
         SessionStatus::NeedsAttention
     );
 
-    // Active child subprocess (e.g. silent cargo build) suppresses silence debounce.
-    assert_eq!(
-        detector.on_user_input(b"\r", 40_000),
-        SessionStatus::Running
-    );
-    assert_eq!(
-        detector.on_process_liveness(
-            SessionProcessLiveness {
-                foreground_job_active: true,
-                has_active_child_process: true,
-            },
-            41_000,
-        ),
-        SessionStatus::Running
-    );
-    assert_eq!(detector.on_tick(100_000), SessionStatus::Running);
-
     // Foreground job exiting back to login shell transitions to Stopped.
     assert_eq!(
         detector.on_process_liveness(
             SessionProcessLiveness {
                 foreground_job_active: false,
-                has_active_child_process: false,
             },
-            101_000,
+            40_000,
         ),
         SessionStatus::Stopped
     );
 }
 
 #[test]
-fn runtime_end_to_end_osc_7501_decset_1004_and_attention_cycling() -> Result<(), CoreError> {
+fn runtime_preserves_stopped_on_same_chunk_prompt_and_resizes_live_stopped_sessions()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let session_id = runtime.spawn_local_session("zsh".into(), None)?;
+
+    // Single PTY read containing OSC 133;D;0 + prompt markers + prompt text (>16 bytes) must stay Stopped.
+    runtime.session_backend_mut().push_output(
+        session_id,
+        b"\x1b]133;C\x07compiling...\r\n\x1b]133;D;0\x07\x1b]133;A\x07dev@mbp ~/code % \x1b]133;B\x07".to_vec(),
+    )?;
+    runtime.pump_events_at(1_000)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|session| session.status),
+        Some(SessionStatus::Stopped)
+    );
+
+    // A live Stopped session must still receive PTY resize_session updates.
+    let resized = TerminalSize::new(120, 40, 8, 16)?;
+    runtime.resize_viewport(resized)?;
+    assert_eq!(
+        runtime.session_backend().recorded_size(session_id),
+        Some(resized)
+    );
+
+    // Once the PTY actually exits, further resizes skip resize_session.
+    runtime
+        .session_backend_mut()
+        .push_exit(session_id, Some(0))?;
+    runtime.pump_events_at(2_000)?;
+    let resized_after_exit = TerminalSize::new(140, 44, 8, 16)?;
+    runtime.resize_viewport(resized_after_exit)?;
+    assert_eq!(
+        runtime.session_backend().recorded_size(session_id),
+        Some(resized)
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_isolates_focus_write_failures_and_tracks_window_blur_unread_count()
+-> Result<(), CoreError> {
     let mut runtime = build_sim_runtime()?;
     let claude = runtime.spawn_local_session("claude".into(), None)?;
     let codex = runtime.spawn_local_session("codex".into(), None)?;
-    // Active session is `codex`; `claude` is in the background.
     assert_eq!(runtime.controller().active_session_id(), Some(codex));
 
     // Claude sends OSC 7501 startup probe + enables DECSET 1004 while in background.
@@ -464,7 +546,7 @@ fn runtime_end_to_end_osc_7501_decset_1004_and_attention_cycling() -> Result<(),
         Some(FOCUS_IN_SEQUENCE)
     );
 
-    // Window blurs -> active Codex receives Focus Out (\x1b[O]), so Codex's OSC 9 flags attention.
+    // Window blurs -> active Codex receives Focus Out (\x1b[O]), and BOTH attention sessions count as unread.
     runtime.set_window_focused(false)?;
     let expected_codex_blurred = [FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE].concat();
     assert_eq!(
@@ -482,20 +564,29 @@ fn runtime_end_to_end_osc_7501_decset_1004_and_attention_cycling() -> Result<(),
     runtime.pump_events_at(2_000)?;
 
     assert_eq!(
-        runtime.controller().session(claude).map(|s| s.status),
+        runtime
+            .controller()
+            .session(claude)
+            .map(|session| session.status),
         Some(SessionStatus::NeedsAttention)
     );
     assert_eq!(
-        runtime.controller().session(codex).map(|s| s.status),
+        runtime
+            .controller()
+            .session(codex)
+            .map(|session| session.status),
         Some(SessionStatus::NeedsAttention)
     );
+    assert_eq!(runtime.controller().unread_attention_count(), 2);
+
+    // Window regains focus -> active Codex clears its unread flag; Claude remains unread.
+    runtime.set_window_focused(true)?;
     assert_eq!(runtime.controller().unread_attention_count(), 1);
 
-    // Window regains focus, then Cmd+Shift+U cycles cleanly across attention sessions
-    // and emits DECSET 1004 Focus Out / Focus In on switch.
-    runtime.set_window_focused(true)?;
+    // Cmd+Shift+U jumps to Claude; unresolved Codex moves to background and becomes unread.
     assert_eq!(runtime.focus_next_attention_session(), Some(claude));
     assert_eq!(runtime.controller().active_session_id(), Some(claude));
+    assert_eq!(runtime.controller().unread_attention_count(), 1);
     assert!(
         runtime
             .session_backend()
@@ -516,8 +607,23 @@ fn runtime_end_to_end_osc_7501_decset_1004_and_attention_cycling() -> Result<(),
         modifiers: KeyModifiers::default(),
     })?;
     assert_eq!(
-        runtime.controller().session(claude).map(|s| s.status),
+        runtime
+            .controller()
+            .session(claude)
+            .map(|session| session.status),
         Some(SessionStatus::Running)
+    );
+
+    // Injecting a focus-write failure on `claude` must NOT break spawning a new Session,
+    // and the deferred error surfaces cleanly on the next pump_events_at.
+    runtime
+        .session_backend_mut()
+        .fail_next_write(claude, "broken pipe");
+    let third = runtime.spawn_local_session("agy".into(), None)?;
+    assert_eq!(runtime.controller().active_session_id(), Some(third));
+    assert_eq!(
+        runtime.pump_events_at(3_000),
+        Err(CoreError::backend("sim write", "broken pipe"))
     );
 
     // Next Cmd+Shift+U jumps straight to Codex.

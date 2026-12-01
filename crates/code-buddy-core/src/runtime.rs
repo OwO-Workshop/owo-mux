@@ -5,7 +5,9 @@ use crate::domain::{Host, HostId, PanelSlot, SessionId, SessionStatus};
 use crate::error::CoreError;
 use crate::input::{TerminalKeyInput, encode_key_input, encode_paste_bytes};
 use crate::session_backend::{SessionBackend, SessionOutputEvent, SessionSpawnConfig};
-use crate::state_detector::{FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, SessionStateDetector};
+use crate::state_detector::{
+    FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, SessionStateDetector, status_for_exit_code,
+};
 use crate::terminal::{
     TerminalBackend, TerminalEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
 };
@@ -32,6 +34,7 @@ where
     terminals: HashMap<SessionId, T>,
     detectors: HashMap<SessionId, SessionStateDetector>,
     reported_focus: HashMap<SessionId, bool>,
+    deferred_errors: Vec<CoreError>,
     terminal_factory: TerminalFactory<T>,
     viewport_size: TerminalSize,
     window_focused: bool,
@@ -59,6 +62,7 @@ where
             terminals: HashMap::new(),
             detectors: HashMap::new(),
             reported_focus: HashMap::new(),
+            deferred_errors: Vec::new(),
             terminal_factory,
             viewport_size,
             window_focused: true,
@@ -80,13 +84,6 @@ where
     /// Returns a mutable reference to the `SessionBackend`.
     pub fn session_backend_mut(&mut self) -> &mut S {
         &mut self.session_backend
-    }
-
-    /// Returns optional human-readable attention/error detail decoded from Layer 1 signals.
-    pub fn session_attention_detail(&self, session_id: SessionId) -> Option<&str> {
-        self.detectors
-            .get(&session_id)
-            .and_then(SessionStateDetector::attention_detail)
     }
 
     /// Spawns a Session on `host_id` with an optional explicit executable and arguments.
@@ -130,7 +127,8 @@ where
         self.terminals.insert(session_id, terminal);
         self.detectors
             .insert(session_id, SessionStateDetector::new(self.window_focused));
-        let _ = self.reconcile_all_focus()?;
+        // Isolate background focus-write failures so an unrelated dying PTY never aborts spawn.
+        self.reconcile_all_focus_deferred();
         Ok(session_id)
     }
 
@@ -154,14 +152,14 @@ where
             Ok(()) | Err(CoreError::UnknownSession(_)) => Ok(()),
             Err(err) => Err(err),
         };
-        let focus_result = self.reconcile_all_focus().map(|_| ());
-        close_result.and(focus_result)
+        self.reconcile_all_focus_deferred();
+        close_result
     }
 
     /// Focuses the given Session and emits DECSET 1004 focus transitions where enabled.
     pub fn focus_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
         self.controller.focus_session(session_id)?;
-        let _ = self.reconcile_all_focus()?;
+        self.reconcile_all_focus_deferred();
         Ok(())
     }
 
@@ -171,34 +169,28 @@ where
         one_based_index: usize,
     ) -> Result<SessionId, CoreError> {
         let target_id = self.controller.focus_session_by_number(one_based_index)?;
-        let _ = self.reconcile_all_focus()?;
+        self.reconcile_all_focus_deferred();
         Ok(target_id)
     }
 
     /// Advances focus to the next Session (`Cmd+Option+Down`).
     pub fn focus_next_session(&mut self) -> Option<SessionId> {
         let target_id = self.controller.focus_next_session()?;
-        if let Err(err) = self.reconcile_all_focus() {
-            eprintln!("code-buddy focus reporting sync failed on next session: {err}");
-        }
+        self.reconcile_all_focus_deferred();
         Some(target_id)
     }
 
     /// Moves focus to the previous Session (`Cmd+Option+Up`).
     pub fn focus_previous_session(&mut self) -> Option<SessionId> {
         let target_id = self.controller.focus_previous_session()?;
-        if let Err(err) = self.reconcile_all_focus() {
-            eprintln!("code-buddy focus reporting sync failed on previous session: {err}");
-        }
+        self.reconcile_all_focus_deferred();
         Some(target_id)
     }
 
     /// Cycles focus to the next Session needing attention (`Cmd+Shift+U`).
     pub fn focus_next_attention_session(&mut self) -> Option<SessionId> {
         let target_id = self.controller.focus_next_attention_session()?;
-        if let Err(err) = self.reconcile_all_focus() {
-            eprintln!("code-buddy focus reporting sync failed on attention jump: {err}");
-        }
+        self.reconcile_all_focus_deferred();
         Some(target_id)
     }
 
@@ -208,8 +200,7 @@ where
             return Ok(());
         }
         self.window_focused = focused;
-        let _ = self.reconcile_all_focus()?;
-        Ok(())
+        self.reconcile_all_focus().map(|_| ())
     }
 
     /// Toggles visibility of a modular Panel slot.
@@ -261,25 +252,27 @@ where
             return Ok(());
         }
 
-        let sessions: Vec<(SessionId, SessionStatus)> = self
+        let session_ids: Vec<SessionId> = self
             .controller
             .sessions()
             .iter()
-            .map(|session| (session.id, session.status))
+            .map(|session| session.id)
             .collect();
 
         let mut first_error: Option<CoreError> = None;
-        for (session_id, status) in sessions {
+        for session_id in session_ids {
             if let Some(terminal) = self.terminals.get_mut(&session_id)
                 && let Err(err) = terminal.resize(new_size)
                 && first_error.is_none()
             {
                 first_error = Some(err);
             }
-            if matches!(
-                status,
-                SessionStatus::Running | SessionStatus::NeedsAttention
-            ) && let Err(err) = self.session_backend.resize_session(session_id, new_size)
+            let is_exited = self
+                .detectors
+                .get(&session_id)
+                .is_some_and(SessionStateDetector::is_exited);
+            if !is_exited
+                && let Err(err) = self.session_backend.resize_session(session_id, new_size)
                 && !matches!(err, CoreError::UnknownSession(_))
                 && first_error.is_none()
             {
@@ -309,9 +302,9 @@ where
         let now_ms = self.last_timestamp_ms.max(now_ms);
         self.last_timestamp_ms = now_ms;
 
+        let mut first_error: Option<CoreError> = self.deferred_errors.drain(..).next();
         let events = self.session_backend.poll_events();
         let mut changed = !events.is_empty();
-        let mut first_error: Option<CoreError> = None;
 
         for event in events {
             let step_result = match event {
@@ -324,13 +317,10 @@ where
                 } => {
                     let status = match self.detectors.get_mut(&session_id) {
                         Some(detector) => detector.on_process_exit(exit_code),
-                        None => match exit_code {
-                            Some(0) | None => SessionStatus::Stopped,
-                            Some(_) => SessionStatus::Error,
-                        },
+                        None => status_for_exit_code(exit_code),
                     };
                     self.reported_focus.remove(&session_id);
-                    ignore_unknown_session(self.controller.set_session_status(session_id, status))
+                    self.sync_session_status(session_id, status).map(|_| ())
                 }
                 SessionOutputEvent::Error {
                     session_id,
@@ -340,9 +330,7 @@ where
                         Some(detector) => detector.on_backend_error(),
                         None => SessionStatus::Error,
                     };
-                    let _ = ignore_unknown_session(
-                        self.controller.set_session_status(session_id, status),
-                    );
+                    let _ = self.sync_session_status(session_id, status);
                     Err(CoreError::backend(format!("session {session_id}"), message))
                 }
             };
@@ -396,11 +384,20 @@ where
         session_id: SessionId,
         new_status: SessionStatus,
     ) -> Result<bool, CoreError> {
-        let current = self.controller.session(session_id).map(|s| s.status);
-        if current == Some(new_status) {
+        let effective_focus = self.is_session_effectively_focused(session_id);
+        let expected_unread = new_status == SessionStatus::NeedsAttention && !effective_focus;
+        let current = self
+            .controller
+            .session(session_id)
+            .map(|session| (session.status, session.unread_attention));
+        if current == Some((new_status, expected_unread)) {
             return Ok(false);
         }
-        ignore_unknown_session(self.controller.set_session_status(session_id, new_status))?;
+        ignore_unknown_session(self.controller.set_session_status_with_focus(
+            session_id,
+            new_status,
+            effective_focus,
+        ))?;
         Ok(current.is_some())
     }
 
@@ -468,7 +465,18 @@ where
         }
     }
 
+    fn reconcile_all_focus_deferred(&mut self) {
+        if let Err(err) = self.reconcile_all_focus() {
+            self.deferred_errors.push(err);
+        }
+    }
+
     fn poll_liveness_and_timers(&mut self, now_ms: u64) -> Result<bool, CoreError> {
+        if self.controller.sessions().is_empty() {
+            return Ok(false);
+        }
+
+        // Clamp elapsed interval at zero if callers pass a non-advancing timestamp.
         let should_poll_liveness = self
             .last_liveness_poll_ms
             .is_none_or(|last| now_ms.saturating_sub(last) >= LIVENESS_POLL_INTERVAL_MS);
@@ -484,23 +492,34 @@ where
             .collect();
 
         let mut changed = false;
+        let mut first_error: Option<CoreError> = None;
         for session_id in session_ids {
-            let mut next_status: Option<SessionStatus> = None;
-            if should_poll_liveness
-                && let Some(liveness) = self.session_backend.session_liveness(session_id)
-                && let Some(detector) = self.detectors.get_mut(&session_id)
-            {
-                next_status = Some(detector.on_process_liveness(liveness, now_ms));
-            }
-            if let Some(detector) = self.detectors.get_mut(&session_id) {
-                next_status = Some(detector.on_tick(now_ms));
-            }
-            if let Some(status) = next_status {
-                changed |= self.sync_session_status(session_id, status)?;
+            let next_status = {
+                let Some(detector) = self.detectors.get_mut(&session_id) else {
+                    continue;
+                };
+                if detector.is_exited() {
+                    continue;
+                }
+                if should_poll_liveness
+                    && let Some(liveness) = self.session_backend.session_liveness(session_id)
+                {
+                    let _ = detector.on_process_liveness(liveness, now_ms);
+                }
+                detector.on_tick(now_ms)
+            };
+
+            match self.sync_session_status(session_id, next_status) {
+                Ok(updated) => changed |= updated,
+                Err(err) if first_error.is_none() => first_error = Some(err),
+                Err(_) => {}
             }
         }
 
-        Ok(changed)
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(changed),
+        }
     }
 
     fn write_user_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
@@ -529,6 +548,16 @@ where
         terminal.feed_bytes(bytes)?;
         let terminal_events = terminal.drain_events();
         let mut first_error: Option<CoreError> = None;
+
+        // Record Layer 3 byte activity before Layer 1 terminal events so completion markers win the chunk.
+        if let Some(detector) = self.detectors.get_mut(&session_id) {
+            let status = detector.on_output_bytes(bytes.len(), now_ms);
+            if let Err(err) = self.sync_session_status(session_id, status)
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
+        }
 
         for term_event in terminal_events {
             if let Some(detector) = self.detectors.get_mut(&session_id) {
@@ -562,15 +591,6 @@ where
                 | TerminalEvent::ShellIntegration(_) => Ok(()),
             };
             if let Err(err) = result
-                && first_error.is_none()
-            {
-                first_error = Some(err);
-            }
-        }
-
-        if let Some(detector) = self.detectors.get_mut(&session_id) {
-            let status = detector.on_output_bytes(bytes.len(), now_ms);
-            if let Err(err) = self.sync_session_status(session_id, status)
                 && first_error.is_none()
             {
                 first_error = Some(err);

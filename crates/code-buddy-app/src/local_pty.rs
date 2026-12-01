@@ -101,7 +101,7 @@ impl SessionBackend for LocalPtySessionBackend {
 
         let (program, args, is_interactive_shell) = match config.program {
             Some(explicit_program) => {
-                let interactive = is_shell_executable(&explicit_program);
+                let interactive = is_interactive_shell_invocation(&explicit_program, &config.args);
                 (explicit_program, config.args, interactive)
             }
             None => {
@@ -111,7 +111,8 @@ impl SessionBackend for LocalPtySessionBackend {
                     // Start as a login shell so PATH and CLI OAuth credentials match iTerm2.
                     shell_args.push("-l".to_string());
                 }
-                (shell, shell_args, true)
+                let interactive = is_interactive_shell_invocation(&shell, &shell_args);
+                (shell, shell_args, interactive)
             }
         };
 
@@ -300,18 +301,19 @@ impl SessionBackend for LocalPtySessionBackend {
     #[cfg(unix)]
     fn session_liveness(&self, session_id: SessionId) -> Option<SessionProcessLiveness> {
         let session = self.sessions.get(&session_id)?;
-        let fg_pgid = session
+        let foreground_pgid = session
             .master
             .process_group_leader()
+            .filter(|&pid| pid > 0)
             .and_then(|pid| u32::try_from(pid).ok());
         let foreground_job_active = if session.is_interactive_shell {
-            fg_pgid.is_some_and(|fg| session.shell_pid.is_none_or(|shell_pid| fg != shell_pid))
+            foreground_pgid
+                .is_some_and(|pgid| session.shell_pid.is_none_or(|shell_pid| pgid != shell_pid))
         } else {
-            fg_pgid.is_some()
+            foreground_pgid.is_some()
         };
         Some(SessionProcessLiveness {
             foreground_job_active,
-            has_active_child_process: false,
         })
     }
 }
@@ -327,9 +329,15 @@ impl Drop for LocalPtySessionBackend {
     }
 }
 
-fn is_shell_executable(program: &str) -> bool {
+fn is_interactive_shell_invocation(program: &str, args: &[String]) -> bool {
     let basename = program.rsplit('/').next().unwrap_or(program);
-    INTERACTIVE_SHELL_NAMES.contains(&basename)
+    if !INTERACTIVE_SHELL_NAMES.contains(&basename) {
+        return false;
+    }
+    // Non-interactive `sh -c ...` / `zsh -lc ...` commands run without POSIX job control.
+    !args
+        .iter()
+        .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg.as_bytes().contains(&b'c'))
 }
 
 fn terminate_child(killer: &mut dyn ChildKiller) -> Result<(), CoreError> {

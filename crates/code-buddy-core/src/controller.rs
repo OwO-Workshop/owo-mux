@@ -285,6 +285,16 @@ impl CockpitController {
         status: SessionStatus,
     ) -> Result<(), CoreError> {
         let is_active = self.active_session_id == Some(session_id);
+        self.set_session_status_with_focus(session_id, status, is_active)
+    }
+
+    /// Updates a Session's live status using explicit effective-focus state (including window blur).
+    pub fn set_session_status_with_focus(
+        &mut self,
+        session_id: SessionId,
+        status: SessionStatus,
+        is_effectively_focused: bool,
+    ) -> Result<(), CoreError> {
         let session = self
             .sessions
             .iter_mut()
@@ -292,11 +302,8 @@ impl CockpitController {
             .ok_or(CoreError::UnknownSession(session_id))?;
 
         session.status = status;
-        if status == SessionStatus::NeedsAttention && !is_active {
-            session.unread_attention = true;
-        } else if status != SessionStatus::NeedsAttention {
-            session.unread_attention = false;
-        }
+        session.unread_attention =
+            status == SessionStatus::NeedsAttention && !is_effectively_focused;
         Ok(())
     }
 

@@ -63,51 +63,56 @@ fn ghostty_terminal_backend_renders_ansi_wide_chars_invisible_modes_and_resize()
 }
 
 #[test]
-fn ghostty_terminal_backend_answers_osc_7501_and_emits_progress_and_shell_events()
+fn ghostty_terminal_backend_answers_osc_7501_and_emits_signals_in_stream_order()
 -> Result<(), CoreError> {
     let initial_size = TerminalSize::new(40, 8, 8, 16)?;
     let mut terminal = GhosttyTerminalBackend::new(initial_size)?;
 
+    // Feed OSC 7501 startup query split byte-by-byte across chunks, then remaining signals.
+    for byte in b"\x1b]7501;?\x1b\\" {
+        terminal.feed_bytes(&[*byte])?;
+    }
     terminal.feed_bytes(
-        b"\x1b]7501;?\x1b\\\x1b]7501;state=blocked:kind=permission:msg=QWxsb3c=\x07\x1b]9;4;4;55\x07\x1b]9;Codex ready\x07\x1b]133;C\x07\x1b]133;D;0\x1b\\\x1bPtmux;\x1b\x1b]7501;state=working\x07\x1b\\ok",
+        b"\x1b]7501;state=blocked:kind=permission:msg=QWxsb3c=\x07\x1b]133;C\x07\x1b]9;4;4;55\x07\x1b]9;Codex ready\x07\x1b]777;notify;Codex;Check diff\x1b\\\x1b]133;D;0\x1b\\\x1bPtmux;\x1b\x1b]7501;state=working\x07\x1b\\ok",
     )?;
 
     // None of the status escape sequences may leak visible glyphs into the terminal grid.
     assert_eq!(terminal.visible_text()?, "ok");
 
-    let events = terminal.drain_events();
-    assert!(events.contains(&TerminalEvent::PtyWrite(
-        OSC_7501_CAPABILITY_RESPONSE.to_vec()
-    )));
-    assert!(
-        events.contains(&TerminalEvent::ProgramStatus(ProgramStatusEvent {
-            state: ProgramStatusState::Blocked,
-            kind: Some("permission".into()),
-            progress: None,
-            message: Some("Allow".into()),
-        }))
-    );
-    assert!(events.contains(&TerminalEvent::ProgressReport {
-        state: TerminalProgressState::Pause,
-        progress: Some(55),
-    }));
-    assert!(events.contains(&TerminalEvent::DesktopNotification {
-        title: String::new(),
-        body: "Codex ready".into(),
-    }));
-    assert!(events.contains(&TerminalEvent::ShellIntegration(
-        ShellIntegrationEvent::CommandExecuted
-    )));
-    assert!(events.contains(&TerminalEvent::ShellIntegration(
-        ShellIntegrationEvent::CommandFinished { exit_code: Some(0) }
-    )));
-    assert!(
-        events.contains(&TerminalEvent::ProgramStatus(ProgramStatusEvent {
-            state: ProgramStatusState::Working,
-            kind: None,
-            progress: None,
-            message: None,
-        }))
+    // Signal events must arrive in exact byte-stream order so Layer 1 transitions never invert.
+    assert_eq!(
+        terminal.drain_events(),
+        vec![
+            TerminalEvent::PtyWrite(OSC_7501_CAPABILITY_RESPONSE.to_vec()),
+            TerminalEvent::ProgramStatus(ProgramStatusEvent {
+                state: ProgramStatusState::Blocked,
+                kind: Some("permission".into()),
+                progress: None,
+                message: Some("Allow".into()),
+            }),
+            TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandExecuted),
+            TerminalEvent::ProgressReport {
+                state: TerminalProgressState::Pause,
+                progress: Some(55),
+            },
+            TerminalEvent::DesktopNotification {
+                title: String::new(),
+                body: "Codex ready".into(),
+            },
+            TerminalEvent::DesktopNotification {
+                title: "Codex".into(),
+                body: "Check diff".into(),
+            },
+            TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandFinished {
+                exit_code: Some(0),
+            }),
+            TerminalEvent::ProgramStatus(ProgramStatusEvent {
+                state: ProgramStatusState::Working,
+                kind: None,
+                progress: None,
+                message: None,
+            }),
+        ]
     );
     Ok(())
 }
@@ -202,7 +207,6 @@ fn local_pty_session_backend_reports_foreground_process_liveness_via_tcgetpgrp()
         if backend.session_liveness(session_id)
             == Some(SessionProcessLiveness {
                 foreground_job_active: false,
-                has_active_child_process: false,
             })
         {
             saw_initial_idle = true;
@@ -255,6 +259,35 @@ fn local_pty_session_backend_reports_foreground_process_liveness_via_tcgetpgrp()
 
     backend.close_session(session_id)?;
     assert_eq!(backend.session_liveness(session_id), None);
+
+    // Non-interactive `sh -c` command must report foreground_job_active == true while running.
+    let command_session_id = SessionId::new(43);
+    backend.spawn_session(SessionSpawnConfig {
+        session_id: command_session_id,
+        host_id: HostId::new("mbp"),
+        program: Some("/bin/sh".into()),
+        args: vec!["-c".into(), "/bin/sleep 0.5".into()],
+        working_directory: Some("/tmp".into()),
+        initial_size,
+    })?;
+    let command_deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_command_active = false;
+    while Instant::now() < command_deadline {
+        let _ = backend.poll_events();
+        if backend
+            .session_liveness(command_session_id)
+            .is_some_and(|liveness| liveness.foreground_job_active)
+        {
+            saw_command_active = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        saw_command_active,
+        "expected non-interactive `sh -c` command to report foreground_job_active == true"
+    );
+    backend.close_session(command_session_id)?;
     Ok(())
 }
 

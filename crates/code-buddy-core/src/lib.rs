@@ -25,8 +25,8 @@ pub use session_backend::{
 };
 pub use state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, OSC_7501_CAPABILITY_RESPONSE, OUTPUT_ACTIVITY_WINDOW_MS,
-    OUTPUT_BURST_THRESHOLD_BYTES, OscScannerMode, OscSignalScanner, POST_ENTER_GRACE_MS,
-    SILENCE_DEBOUNCE_MS, SessionStateDetector,
+    OUTPUT_BURST_THRESHOLD_BYTES, OscSignalScanner, POST_ENTER_GRACE_MS, SILENCE_DEBOUNCE_MS,
+    SessionStateDetector,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use terminal::SimTerminalBackend;

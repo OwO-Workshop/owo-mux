@@ -76,10 +76,15 @@ impl CockpitShell {
         );
 
         let initial_title = default_shell_label();
-        let last_error = runtime
+        let mut last_error = runtime
             .spawn_local_session(initial_title, None)
             .err()
             .map(|err| err.to_string());
+        if let Err(err) = runtime.set_window_focused(window.is_window_active())
+            && last_error.is_none()
+        {
+            last_error = Some(err.to_string());
+        }
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);

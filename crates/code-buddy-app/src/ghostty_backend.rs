@@ -1,16 +1,12 @@
 use code_buddy_core::{
-    CoreError, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, OscScannerMode,
-    OscSignalScanner, TerminalBackend, TerminalCell, TerminalCellStyle, TerminalCursor,
-    TerminalEvent, TerminalPalette, TerminalProgressState, TerminalRgb, TerminalRow,
-    TerminalScroll, TerminalSize, TerminalSnapshot,
+    CoreError, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, OscSignalScanner,
+    TerminalBackend, TerminalCell, TerminalCellStyle, TerminalCursor, TerminalEvent,
+    TerminalPalette, TerminalRgb, TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot,
 };
 use ghostty_vt::render::{CellIterator, RenderState, RowIterator};
 use ghostty_vt::screen::CellWide;
 use ghostty_vt::style::{RgbColor, Underline};
-use ghostty_vt::terminal::{
-    Event as GhosttyEvent, Mode, Options, ProgressState as GhosttyProgressState, ScrollViewport,
-    Terminal,
-};
+use ghostty_vt::terminal::{Event as GhosttyEvent, Mode, Options, ScrollViewport, Terminal};
 
 /// Default scrollback memory cap per Session terminal (~10 MB, matching Ghostty defaults).
 const DEFAULT_MAX_SCROLLBACK_BYTES: usize = 10 * 1024 * 1024;
@@ -68,7 +64,7 @@ impl GhosttyTerminalBackend {
             cell_iter,
             size,
             queued_events: Vec::new(),
-            signal_scanner: OscSignalScanner::new(OscScannerMode::Supplementary),
+            signal_scanner: OscSignalScanner::new(),
         })
     }
 
@@ -78,9 +74,6 @@ impl GhosttyTerminalBackend {
                 GhosttyEvent::TitleChanged(title) => {
                     self.queued_events.push(TerminalEvent::TitleChanged(title));
                 }
-                GhosttyEvent::Bell => {
-                    self.queued_events.push(TerminalEvent::Bell);
-                }
                 GhosttyEvent::PtyWrite(bytes) => {
                     self.queued_events.push(TerminalEvent::PtyWrite(bytes));
                 }
@@ -88,17 +81,13 @@ impl GhosttyTerminalBackend {
                     self.queued_events
                         .push(TerminalEvent::WorkingDirectoryChanged(pwd));
                 }
-                GhosttyEvent::DesktopNotification { title, body } => {
-                    self.queued_events
-                        .push(TerminalEvent::DesktopNotification { title, body });
-                }
-                GhosttyEvent::ProgressReport { state, progress } => {
-                    self.queued_events.push(TerminalEvent::ProgressReport {
-                        state: from_ghostty_progress_state(state),
-                        progress,
-                    });
-                }
-                GhosttyEvent::ClipboardWrite(_) | GhosttyEvent::RenderHold(_) => {}
+                // State signals (BEL, OSC 9 / 9;4 / 777 / 133 / 7501) are emitted in exact
+                // byte-stream order by `self.signal_scanner` so they never invert against OSC 7501/133.
+                GhosttyEvent::Bell
+                | GhosttyEvent::DesktopNotification { .. }
+                | GhosttyEvent::ProgressReport { .. }
+                | GhosttyEvent::ClipboardWrite(_)
+                | GhosttyEvent::RenderHold(_) => {}
             }
         }
     }
@@ -297,16 +286,6 @@ impl TerminalBackend for GhosttyTerminalBackend {
         self.terminal
             .mode(Mode::FOCUS_EVENT)
             .map_err(|err| CoreError::backend("ghostty focus event mode", err.to_string()))
-    }
-}
-
-const fn from_ghostty_progress_state(state: GhosttyProgressState) -> TerminalProgressState {
-    match state {
-        GhosttyProgressState::Remove => TerminalProgressState::Remove,
-        GhosttyProgressState::Set => TerminalProgressState::Set,
-        GhosttyProgressState::Error => TerminalProgressState::Error,
-        GhosttyProgressState::Indeterminate => TerminalProgressState::Indeterminate,
-        GhosttyProgressState::Pause => TerminalProgressState::Pause,
     }
 }
 

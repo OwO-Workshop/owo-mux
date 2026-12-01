@@ -49,6 +49,8 @@ pub const SIDEBAR_STATUS_CORE_PX: f32 = 5.0;
 pub const ATTENTION_PULSE_DURATION_MS: u64 = 1_200;
 /// Lower opacity bound of the pulsing `NeedsAttention` Sidebar status ring.
 pub const ATTENTION_PULSE_MIN_OPACITY: f32 = 0.35;
+/// Upper opacity bound of the pulsing `NeedsAttention` Sidebar status ring.
+pub const ATTENTION_PULSE_MAX_OPACITY: f32 = 1.0;
 /// Dimmed opacity applied to `Stopped` Sidebar status rings so finished Sessions recede visually.
 pub const STOPPED_RING_OPACITY: f32 = 0.55;
 /// Diameter of live status dots inside the Buddies sliver pills.

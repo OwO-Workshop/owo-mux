@@ -10,8 +10,6 @@ use crate::terminal::TerminalSize;
 pub struct SessionProcessLiveness {
     /// True when a foreground job (other than the idle interactive login shell) owns the PTY.
     pub foreground_job_active: bool,
-    /// True when the foreground process has active child build/test subprocesses running.
-    pub has_active_child_process: bool,
 }
 
 /// Configuration passed to a `SessionBackend` when starting a new Session process.
@@ -88,6 +86,7 @@ pub struct SimSessionBackend {
     sessions: HashMap<SessionId, SimSessionRecord>,
     queued_events: Vec<SessionOutputEvent>,
     fail_next_spawn: Option<String>,
+    fail_next_write: Option<(SessionId, String)>,
 }
 
 #[cfg(any(test, feature = "sim"))]
@@ -100,6 +99,11 @@ impl SimSessionBackend {
     /// Injects a failure on the next `spawn_session` call for rollback testing.
     pub fn fail_next_spawn(&mut self, message: impl Into<String>) {
         self.fail_next_spawn = Some(message.into());
+    }
+
+    /// Injects a failure on the next `write_input` call to `session_id` for fault-isolation tests.
+    pub fn fail_next_write(&mut self, session_id: SessionId, message: impl Into<String>) {
+        self.fail_next_write = Some((session_id, message.into()));
     }
 
     /// Returns all bytes written to a simulated Session so tests can assert exact input.
@@ -195,6 +199,12 @@ impl SessionBackend for SimSessionBackend {
     }
 
     fn write_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
+        if let Some((target_id, message)) = self.fail_next_write.take() {
+            if target_id == session_id {
+                return Err(CoreError::backend("sim write", message));
+            }
+            self.fail_next_write = Some((target_id, message));
+        }
         let record = self
             .sessions
             .get_mut(&session_id)

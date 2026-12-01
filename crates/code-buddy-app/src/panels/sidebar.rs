@@ -13,60 +13,46 @@ use crate::theme;
 /// Maximum number of Sessions directly reachable via `Cmd+1..9` shortcuts.
 const MAX_NUMBERED_SESSION_SHORTCUTS: usize = 9;
 
-/// Renders a color-coded Sidebar status ring: solid green (`Running`), pulsing amber
-/// (`NeedsAttention`), dimmed hollow ring (`Stopped`), or solid red (`Error`).
+/// Renders a color-coded Sidebar status ring: emerald (`Running`), pulsing amber
+/// (`NeedsAttention`), dimmed hollow ring (`Stopped`), or red (`Error`).
 fn render_status_ring(session_id: SessionId, status: SessionStatus) -> AnyElement {
     let ring_color = status_color(status);
+    let base_ring = div()
+        .flex_shrink_0()
+        .size(px(theme::SIDEBAR_STATUS_RING_PX))
+        .rounded_full()
+        .border_2()
+        .border_color(rgb(ring_color));
 
-    match status {
-        SessionStatus::Running | SessionStatus::Error => div()
-            .flex_shrink_0()
-            .size(px(theme::SIDEBAR_STATUS_RING_PX))
+    if status == SessionStatus::Stopped {
+        return base_ring
+            .opacity(theme::STOPPED_RING_OPACITY)
+            .into_any_element();
+    }
+
+    let filled_ring = base_ring.flex().items_center().justify_center().child(
+        div()
+            .size(px(theme::SIDEBAR_STATUS_CORE_PX))
             .rounded_full()
-            .border_2()
-            .border_color(rgb(ring_color))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .size(px(theme::SIDEBAR_STATUS_CORE_PX))
-                    .rounded_full()
-                    .bg(rgb(ring_color)),
-            )
-            .into_any_element(),
-        SessionStatus::NeedsAttention => div()
-            .flex_shrink_0()
-            .size(px(theme::SIDEBAR_STATUS_RING_PX))
-            .rounded_full()
-            .border_2()
-            .border_color(rgb(ring_color))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .size(px(theme::SIDEBAR_STATUS_CORE_PX))
-                    .rounded_full()
-                    .bg(rgb(ring_color)),
-            )
+            .bg(rgb(ring_color)),
+    );
+
+    if status == SessionStatus::NeedsAttention {
+        return filled_ring
             .with_animation(
                 SharedString::from(format!("attention-ring-pulse-{}", session_id.raw())),
                 Animation::new(Duration::from_millis(theme::ATTENTION_PULSE_DURATION_MS))
                     .repeat()
-                    .with_easing(pulsating_between(theme::ATTENTION_PULSE_MIN_OPACITY, 1.0)),
+                    .with_easing(pulsating_between(
+                        theme::ATTENTION_PULSE_MIN_OPACITY,
+                        theme::ATTENTION_PULSE_MAX_OPACITY,
+                    )),
                 |ring, opacity| ring.opacity(opacity),
             )
-            .into_any_element(),
-        SessionStatus::Stopped => div()
-            .flex_shrink_0()
-            .size(px(theme::SIDEBAR_STATUS_RING_PX))
-            .rounded_full()
-            .border_2()
-            .border_color(rgb(ring_color))
-            .opacity(theme::STOPPED_RING_OPACITY)
-            .into_any_element(),
+            .into_any_element();
     }
+
+    filled_ring.into_any_element()
 }
 
 /// Renders the Left Sidebar Panel listing Hosts and live Sessions.

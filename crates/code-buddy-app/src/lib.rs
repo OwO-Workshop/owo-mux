@@ -64,9 +64,19 @@ pub fn launch_app() {
             },
         );
 
-        if let Err(err) = open_result {
-            eprintln!("code-buddy failed to open GPUI window: {err}");
-            cx.quit();
+        match open_result {
+            Ok(window_handle) => {
+                // App-level fallback ensures Cmd+Shift+U and the menu item fire even if focus is unset.
+                cx.on_action(move |_: &JumpNextAttention, cx| {
+                    let _ = window_handle.update(cx, |shell, window, cx| {
+                        shell.jump_next_attention_session(window, cx);
+                    });
+                });
+            }
+            Err(err) => {
+                eprintln!("code-buddy failed to open GPUI window: {err}");
+                cx.quit();
+            }
         }
     });
 }
