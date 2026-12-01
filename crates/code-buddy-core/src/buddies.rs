@@ -5,28 +5,26 @@ use crate::controller::CockpitController;
 use crate::domain::{BuddySpecies, Session, SessionId, SessionStatus};
 use crate::power::lid_safe_badge_label;
 
-/// Number of deterministic animation frames cycled per Buddy pose.
-pub const BUDDY_ANIMATION_FRAME_COUNT: usize = 4;
-/// Logical art canvas width and height (16x16 pixels) for built-in pixel-art Buddies.
-pub const BUDDY_SPRITE_GRID_SIZE: usize = 16;
+/// Maximum number of deterministic animation frames cycled per built-in Buddy pose (`pets.png` has 8 frames; `LilCoach` has 7).
+pub const BUDDY_ANIMATION_FRAME_COUNT: usize = 8;
+/// Logical art canvas width and height (32x32 pixels) for built-in Fitness Frenzy pixel-art Buddies.
+pub const BUDDY_SPRITE_GRID_SIZE: usize = 32;
 /// Maximum allowed width or height in pixels for an agent-supplied custom RGBA Buddy sprite.
 pub const MAX_CUSTOM_SPRITE_DIM: u32 = 128;
-/// Frame duration in milliseconds for `BuddyPose::Typing` (~4.5 fps lively typing motion).
-pub const TYPING_FRAME_DURATION_MS: u64 = 220;
-/// Frame duration in milliseconds for `BuddyPose::Waving` (~6.25 fps eye-catching attention wave).
-pub const WAVING_FRAME_DURATION_MS: u64 = 160;
-/// Frame duration in milliseconds for `BuddyPose::Snoozing` (~2.2 fps gentle sleeping drift).
-pub const SNOOZING_FRAME_DURATION_MS: u64 = 450;
-/// Frame duration in milliseconds for `BuddyPose::Alarmed` (~7.1 fps urgent error shake).
-pub const ALARMED_FRAME_DURATION_MS: u64 = 140;
+/// Frame duration in milliseconds for `BuddyPose::Typing` (8 fps, matching Fitness Frenzy `targetFPS = 8`).
+pub const TYPING_FRAME_DURATION_MS: u64 = 125;
+/// Frame duration in milliseconds for `BuddyPose::Waving` (8 fps lively hop with `!` marker).
+pub const WAVING_FRAME_DURATION_MS: u64 = 125;
+/// Frame duration in milliseconds for `BuddyPose::Snoozing` (2 fps slow gentle idle).
+pub const SNOOZING_FRAME_DURATION_MS: u64 = 500;
+/// Frame duration in milliseconds for `BuddyPose::Alarmed` (~9 fps urgent error wiggle with `?` marker).
+pub const ALARMED_FRAME_DURATION_MS: u64 = 110;
 /// Maximum character count for a compact Ticket/project pill underneath a Buddy.
 pub const MAX_PILL_LABEL_CHARS: usize = 16;
 /// Maximum character count for an agent-supplied custom Buddy note (`set_buddy_note`).
 pub const MAX_CUSTOM_NOTE_CHARS: usize = 32;
 /// Maximum character count rendered inline beside a Buddy sprite so cards stay compact inside the 56 px sliver.
 pub const MAX_BUDDY_NOTE_DISPLAY_CHARS: usize = 18;
-/// Phase stagger step in milliseconds between consecutive Sessions so parallel Buddies move organically.
-const SESSION_PHASE_STAGGER_MS: u64 = 55;
 /// Number of RGBA channels per pixel in custom sprite buffers.
 const RGBA_BYTES_PER_PIXEL: usize = 4;
 /// FNV-1a 64-bit offset basis for deterministic frame signature hashing.
@@ -37,13 +35,13 @@ const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 /// Visual animation pose derived from a Session's live status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuddyPose {
-    /// Session is actively running (`SessionStatus::Running`) — Buddy types at a tiny keyboard.
+    /// Session is actively running (`SessionStatus::Running`) — lively 8 FPS sprite animation (`LilCoach` plays `RUN`).
     Typing,
-    /// Session requires user input (`SessionStatus::NeedsAttention`) — Buddy waves with `!`.
+    /// Session requires user input (`SessionStatus::NeedsAttention`) — energetic hop with Fitness Frenzy `!` marker.
     Waving,
-    /// Session is stopped (`SessionStatus::Stopped`) — Buddy snoozes with drifting `zZz`.
+    /// Session is stopped (`SessionStatus::Stopped`) — slow dimmed idle (`LilCoach` plays `IDLE`).
     Snoozing,
-    /// Session encountered an error (`SessionStatus::Error`) — Buddy shakes with alarmed sparks.
+    /// Session encountered an error (`SessionStatus::Error`) — urgent wiggle with alert-red Fitness Frenzy `?` marker.
     Alarmed,
 }
 
@@ -72,7 +70,7 @@ impl BuddyPose {
     }
 }
 
-/// Typed validation errors for Buddy customization seams (`set_buddy_sprite`, `set_buddy_note`).
+/// Typed validation errors for Buddy customization seams (`set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuddyError {
     /// Supplied species string did not match any supported `BuddySpecies`.
@@ -186,7 +184,7 @@ impl CustomSpriteGrid {
 /// Optional sprite override stored per Session for MCP customization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuddySpriteOverride {
-    /// Render a different built-in animal species instead of the default rotation.
+    /// Render a different built-in Fitness Frenzy species instead of the default rotation.
     Species(BuddySpecies),
     /// Render a validated custom RGBA pixel-art grid instead of the built-in species sheet.
     CustomGrid(CustomSpriteGrid),
@@ -364,7 +362,7 @@ impl BuddyStateController {
         now_ms: u64,
     ) -> BuddyViewState {
         let buddy = controller.buddy_for_session(session.id);
-        let assigned_species = buddy.map_or(BuddySpecies::RedPanda, |b| b.species);
+        let assigned_species = buddy.map_or(BuddySpecies::Mumbo, |b| b.species);
         let customization = self.customizations.get(&session.id);
 
         let (species, custom_sprite) = match customization.and_then(|c| c.sprite_override.as_ref())
@@ -383,7 +381,7 @@ impl BuddyStateController {
         };
 
         let pose = pose_for_status(session.status);
-        let frame_index = frame_index_for_session(session.id, pose, now_ms);
+        let frame_index = frame_index_for_session(species, session.id, pose, now_ms);
         let lid_safe_badge = controller
             .hosts()
             .iter()
@@ -416,51 +414,73 @@ pub const fn pose_for_status(status: SessionStatus) -> BuddyPose {
     }
 }
 
-/// Returns the deterministic animation frame index (`0..BUDDY_ANIMATION_FRAME_COUNT`) at `now_ms`.
-pub const fn frame_index_at(pose: BuddyPose, now_ms: u64) -> usize {
+/// Returns the deterministic animation frame index (`0..species.frame_count()`) at `now_ms`.
+pub const fn frame_index_at(species: BuddySpecies, pose: BuddyPose, now_ms: u64) -> usize {
     let duration_ms = pose.frame_duration_ms();
     let step = now_ms / duration_ms;
-    (step % BUDDY_ANIMATION_FRAME_COUNT as u64) as usize
+    (step % species.frame_count() as u64) as usize
 }
 
-/// Returns the deterministic animation frame index for a specific Session with organic phase stagger.
-pub const fn frame_index_for_session(session_id: SessionId, pose: BuddyPose, now_ms: u64) -> usize {
+/// Returns the deterministic animation frame index for a specific Session with whole-frame stagger.
+///
+/// Staggering by whole frames instead of milliseconds keeps parallel Buddies on distinct frames
+/// while advancing all sessions in the same pose on shared tick boundaries (avoiding ~60 FPS repaints).
+pub const fn frame_index_for_session(
+    species: BuddySpecies,
+    session_id: SessionId,
+    pose: BuddyPose,
+    now_ms: u64,
+) -> usize {
+    let frame_count = species.frame_count() as u64;
     // Session 1 has zero offset; clamp raw id 0 to slot 0 so stagger never underflows.
-    let stagger_slot = session_id.raw().saturating_sub(1) % BUDDY_ANIMATION_FRAME_COUNT as u64;
-    let phase_offset_ms = stagger_slot * SESSION_PHASE_STAGGER_MS;
+    let stagger_slot = session_id.raw().saturating_sub(1) % frame_count;
+    let step = now_ms / pose.frame_duration_ms();
     // Wrapping add preserves total monotonicity even near u64::MAX without panicking.
-    let shifted_ms = now_ms.wrapping_add(phase_offset_ms);
-    frame_index_at(pose, shifted_ms)
+    (step.wrapping_add(stagger_slot) % frame_count) as usize
 }
 
 /// Returns the zero-based index of a `BuddySpecies` matching `BuddySpecies::ALL`.
 pub const fn species_index(species: BuddySpecies) -> usize {
     match species {
-        BuddySpecies::RedPanda => 0,
-        BuddySpecies::Cat => 1,
-        BuddySpecies::Frog => 2,
-        BuddySpecies::Fox => 3,
-        BuddySpecies::Capybara => 4,
-        BuddySpecies::Owl => 5,
+        BuddySpecies::Mumbo => 0,
+        BuddySpecies::Crypto => 1,
+        BuddySpecies::LilCoach => 2,
+        BuddySpecies::Jumper => 3,
+        BuddySpecies::Shiney => 4,
+        BuddySpecies::MrMelts => 5,
+        BuddySpecies::Cake => 6,
+        BuddySpecies::Caky3 => 7,
+        BuddySpecies::MiniCoach => 8,
+        BuddySpecies::Bronze => 9,
+        BuddySpecies::Silver => 10,
+        BuddySpecies::Gold => 11,
+        BuddySpecies::Diamond => 12,
     }
 }
 
-/// Parses a case-insensitive species identifier for `set_buddy_sprite` and config.
+/// Parses a case-insensitive Fitness Frenzy pet name, internal sheet alias, or legacy species alias.
 pub fn parse_species_name(raw_name: &str) -> Result<BuddySpecies, BuddyError> {
     let normalized: String = raw_name
         .trim()
         .chars()
-        .filter(|ch| !matches!(ch, '-' | '_' | ' '))
+        .filter(|ch| !matches!(ch, '-' | '_' | ' ' | '.'))
         .map(|ch| ch.to_ascii_lowercase())
         .collect();
 
     match normalized.as_str() {
-        "redpanda" => Ok(BuddySpecies::RedPanda),
-        "cat" => Ok(BuddySpecies::Cat),
-        "frog" => Ok(BuddySpecies::Frog),
-        "fox" => Ok(BuddySpecies::Fox),
-        "capybara" => Ok(BuddySpecies::Capybara),
-        "owl" => Ok(BuddySpecies::Owl),
+        "mumbo" | "penguin" | "redpanda" => Ok(BuddySpecies::Mumbo),
+        "crypto" | "alien" | "ufo" | "cat" => Ok(BuddySpecies::Crypto),
+        "lilcoach" | "robot" | "coach" | "frog" => Ok(BuddySpecies::LilCoach),
+        "jumper" | "game" | "pong" | "fox" => Ok(BuddySpecies::Jumper),
+        "shiney" | "shiny" | "coin" | "capybara" => Ok(BuddySpecies::Shiney),
+        "mrmelts" | "cone" | "icecream" | "owl" => Ok(BuddySpecies::MrMelts),
+        "cake" | "hbd" => Ok(BuddySpecies::Cake),
+        "caky3" | "rs" | "osrs" => Ok(BuddySpecies::Caky3),
+        "minicoach" => Ok(BuddySpecies::MiniCoach),
+        "bronze" | "bronzecup" | "bronzetrophy" => Ok(BuddySpecies::Bronze),
+        "silver" | "silvercup" | "silvertrophy" => Ok(BuddySpecies::Silver),
+        "gold" | "goldcup" | "goldtrophy" => Ok(BuddySpecies::Gold),
+        "diamond" | "diamondcup" | "diamondtrophy" => Ok(BuddySpecies::Diamond),
         _ => Err(BuddyError::UnknownSpeciesName(raw_name.trim().to_string())),
     }
 }

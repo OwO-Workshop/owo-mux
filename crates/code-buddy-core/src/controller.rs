@@ -41,7 +41,7 @@ impl CockpitController {
             Panel {
                 id: PanelId::new("buddies-sliver"),
                 slot: PanelSlot::BuddiesSliver,
-                title: "Animal Buddies".into(),
+                title: "Buddies".into(),
                 visible: true,
             },
             Panel {

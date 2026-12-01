@@ -254,6 +254,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "reload_panel"
         | "set_layout"
         | "set_theme"
+        | "set_buddy_species"
         | "set_buddy_sprite"
         | "set_buddy_note" => Some(CapabilityTier::Customize),
         "create_session" | "dispatch_ticket" | "send_keys" => Some(CapabilityTier::Orchestrate),
@@ -621,7 +622,7 @@ pub enum BuddySpriteCommand {
     Clear,
 }
 
-/// Strongly-typed control command covering all 15 Code Buddy MCP tools.
+/// Strongly-typed control command covering all 16 Code Buddy MCP tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlCommand {
     ListPanels,
@@ -833,6 +834,15 @@ impl ControlCommand {
                 }
                 Ok(Self::SetTheme { preset, overrides })
             }
+            "set_buddy_species" => {
+                reject_unknown_keys(name, args, &["session_id", "species"])?;
+                let session_id = require_session_id(name, args)?;
+                let species = require_buddy_species(name, args)?;
+                Ok(Self::SetBuddySprite {
+                    session_id,
+                    sprite: BuddySpriteCommand::Species(species),
+                })
+            }
             "set_buddy_sprite" => {
                 reject_unknown_keys(
                     name,
@@ -858,14 +868,7 @@ impl ControlCommand {
                 let sprite = if clear {
                     BuddySpriteCommand::Clear
                 } else if has_species {
-                    let raw_species = require_non_empty_string(name, args, "species")?;
-                    let species = parse_species_name(&raw_species).map_err(|err| {
-                        ControlError::InvalidParams {
-                            tool: name.into(),
-                            message: err.to_string(),
-                        }
-                    })?;
-                    BuddySpriteCommand::Species(species)
+                    BuddySpriteCommand::Species(require_buddy_species(name, args)?)
                 } else {
                     let Some(custom_map) = args.get("custom_rgba").and_then(JsonValue::as_object)
                     else {
@@ -2234,7 +2237,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "buddies_sliver",
                         SchemaType::Scalar("boolean"),
-                        "Show/hide the top-middle Animal Buddies sliver",
+                        "Show/hide the top-middle Buddies sliver",
                     ),
                     (
                         "tickets",
@@ -2266,8 +2269,8 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             ),
         ),
         tool_descriptor(
-            "set_buddy_sprite",
-            "Customize a Session's Buddy with a built-in species, a custom RGBA base64 pixel grid, or clear: true.",
+            "set_buddy_species",
+            "Switch a Session's Buddy to a built-in Fitness Frenzy pixel-art character.",
             json_object_schema(
                 &[
                     (
@@ -2278,7 +2281,26 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "species",
                         SchemaType::Scalar("string"),
-                        "Built-in species: red_panda, cat, frog, fox, capybara, owl",
+                        BUILTIN_SPECIES_SCHEMA_HELP,
+                    ),
+                ],
+                &["session_id", "species"],
+            ),
+        ),
+        tool_descriptor(
+            "set_buddy_sprite",
+            "Customize a Session's Buddy with a built-in Fitness Frenzy species, a custom RGBA base64 pixel grid, or clear: true.",
+            json_object_schema(
+                &[
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Target Session numeric id",
+                    ),
+                    (
+                        "species",
+                        SchemaType::Scalar("string"),
+                        BUILTIN_SPECIES_SCHEMA_HELP,
                     ),
                     (
                         "custom_rgba",
@@ -2465,6 +2487,20 @@ enum SchemaType {
     Scalar(&'static str),
     NullableString,
     StringArray,
+}
+
+/// Shared MCP schema description listing all built-in Fitness Frenzy Buddy species slugs.
+const BUILTIN_SPECIES_SCHEMA_HELP: &str = "Built-in Fitness Frenzy species: mumbo, crypto, lil_coach, jumper, shiney, mr_melts, cake, caky3, mini_coach, bronze, silver, gold, diamond";
+
+fn require_buddy_species(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+) -> Result<crate::domain::BuddySpecies, ControlError> {
+    let raw_species = require_non_empty_string(tool, args, "species")?;
+    parse_species_name(&raw_species).map_err(|err| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: err.to_string(),
+    })
 }
 
 fn tool_descriptor(name: &str, description: &str, input_schema: JsonValue) -> JsonValue {

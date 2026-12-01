@@ -13,6 +13,7 @@ path = "src/main.rs"
 code-buddy-core = { path = "../code-buddy-core" }
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
 ghostty-vt = "=0.9.0"
+png = { version = "=0.18.1", default-features = false }
 portable-pty = "=0.9.0"
 wry = { version = "=0.58.2", default-features = false }
 

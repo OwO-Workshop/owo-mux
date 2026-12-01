@@ -1,6 +1,6 @@
 /// Fixed Sidebar Panel width in logical pixels (fits session title + shortcut badge comfortably).
 pub const SIDEBAR_WIDTH_PX: f32 = 248.0;
-/// Fixed Top-Middle Animal Buddies sliver height in logical pixels (compact strip matching macOS toolbar).
+/// Fixed Top-Middle Buddies sliver height in logical pixels (compact strip matching macOS toolbar).
 pub const BUDDIES_SLIVER_HEIGHT_PX: f32 = 56.0;
 /// Fixed collapsible Right Tickets Panel width in logical pixels (fits issue titles without cramping center terminal).
 pub const TICKETS_PANEL_WIDTH_PX: f32 = 296.0;

@@ -393,6 +393,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 &register_wasm_req,
                 r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"set_theme","arguments":{"preset":"gruvbox"}}}"#,
                 r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"set_buddy_note","arguments":{"session_id":1,"note":"MCP live"}}}"#,
+                r#"{"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"set_buddy_species","arguments":{"session_id":1,"species":"lil_coach"}}}"#,
                 r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_tickets","arguments":{}}}"#,
                 r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"send_keys","arguments":{"session_id":1,"text":"blocked","enter":true}}}"#,
                 r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"create_session","arguments":{"title":"blocked"}}}"#,
@@ -403,14 +404,14 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
             ],
         )?;
 
-        assert_eq!(responses.len(), 13);
+        assert_eq!(responses.len(), 14);
         assert_eq!(
             responses[2]
                 .get("result")
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(12)
+            Some(13)
         );
         assert_eq!(
             responses[3]
@@ -426,7 +427,14 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(JsonValue::as_bool),
             Some(false)
         );
-        for idx in [8usize, 9, 10] {
+        assert_eq!(
+            responses[7]
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        for idx in [9usize, 10, 11] {
             assert_eq!(
                 responses[idx]
                     .get("error")
@@ -438,13 +446,13 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
             );
         }
         assert_eq!(
-            responses[11]
+            responses[12]
                 .get("error")
                 .and_then(|e| e.get("code"))
                 .and_then(JsonValue::as_i64),
             Some(JSONRPC_PARSE_ERROR)
         );
-        assert!(responses[12].get("result").is_some());
+        assert!(responses[13].get("result").is_some());
 
         // Defense-in-depth: client passes --allow-orchestrate while server is still default -> still rejected!
         let mismatch = run_mcp_cli_session(
@@ -509,7 +517,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(15)
+            Some(16)
         );
         assert_eq!(
             responses[1]
@@ -550,7 +558,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(15)
+            Some(16)
         );
         assert_eq!(
             responses[1]

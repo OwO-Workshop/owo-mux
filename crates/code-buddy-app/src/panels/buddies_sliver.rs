@@ -44,7 +44,7 @@ const BUDDY_META_FONT_PX: f32 = 9.0;
 /// Line height in logical pixels for compact inline metadata badges.
 const BUDDY_META_LINE_HEIGHT_PX: f32 = 11.0;
 
-/// UI state owned by the Top-Middle Animal Buddies GPUI Metal sliver.
+/// UI state owned by the Top-Middle Buddies GPUI Metal sliver.
 pub(crate) struct BuddiesSliverState {
     pub(crate) controller: BuddyStateController,
     pub(crate) sprites: BuddySpriteAtlas,
@@ -79,7 +79,7 @@ pub(crate) struct KeepAlivePanelProps<'a> {
     pub(crate) popover_open: bool,
 }
 
-/// Renders the Top-Middle Animal Buddies GPUI Metal sliver, remote Lid-safe badges, Keep Alive toggle, and Tickets toggle.
+/// Renders the Top-Middle Buddies GPUI Metal sliver, remote Lid-safe badges, Keep Alive toggle, and Tickets toggle.
 pub(crate) fn render_buddies_sliver_panel(
     controller: &CockpitController,
     buddies_state: &mut BuddiesSliverState,
@@ -120,7 +120,7 @@ pub(crate) fn render_buddies_sliver_panel(
             div()
                 .text_xs()
                 .text_color(rgb(colors.text_muted))
-                .child("Animal Buddies Sliver — spawn a Session to meet your Buddy"),
+                .child("Buddies Sliver — spawn a Session to meet your Buddy"),
         );
     }
 
@@ -259,7 +259,7 @@ fn resolve_buddy_sprite_source(
     sprite_atlas: &mut BuddySpriteAtlas,
     window: &mut Window,
     cx: &mut Context<CockpitShell>,
-) -> ImageSource {
+) -> Option<ImageSource> {
     let target_image = if let Some(custom_grid) = buddy.custom_sprite.as_ref() {
         match sprite_atlas.custom_image(custom_grid) {
             Ok(image) => image,
@@ -268,30 +268,54 @@ fn resolve_buddy_sprite_source(
                     "code-buddy failed to build custom buddy sprite for {}: {err}",
                     buddy.session_id
                 );
-                sprite_atlas.builtin_image(buddy.species, buddy.pose, buddy.frame_index)
+                lookup_builtin_sprite(buddy, sprite_atlas)?
             }
         }
     } else {
-        // Pre-warm all 4 frames for this (species, pose) pair once so animation swaps never flicker.
-        if let Some(frames_to_warm) =
-            sprite_atlas.take_pose_frames_to_warm(buddy.species, buddy.pose)
-        {
-            for frame_image in frames_to_warm {
-                let _ = frame_image.use_render_image(window, cx);
+        // Pre-warm all frames for this (species, pose) pair once so animation swaps never flicker.
+        match sprite_atlas.take_pose_frames_to_warm(buddy.species, buddy.pose) {
+            Ok(Some(frames_to_warm)) => {
+                for frame_image in frames_to_warm {
+                    let _ = frame_image.use_render_image(window, cx);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!(
+                    "code-buddy failed to decode built-in buddy sprite for {}: {err}",
+                    buddy.session_id
+                );
+                return None;
             }
         }
-        sprite_atlas.builtin_image(buddy.species, buddy.pose, buddy.frame_index)
+        lookup_builtin_sprite(buddy, sprite_atlas)?
     };
 
-    match target_image.clone().use_render_image(window, cx) {
+    Some(match target_image.clone().use_render_image(window, cx) {
         Some(render_image) => ImageSource::Render(render_image),
         None => ImageSource::Image(target_image),
+    })
+}
+
+fn lookup_builtin_sprite(
+    buddy: &BuddyViewState,
+    sprite_atlas: &mut BuddySpriteAtlas,
+) -> Option<std::sync::Arc<gpui::Image>> {
+    match sprite_atlas.builtin_image(buddy.species, buddy.pose, buddy.frame_index) {
+        Ok(image) => Some(image),
+        Err(err) => {
+            eprintln!(
+                "code-buddy failed to decode built-in buddy sprite for {}: {err}",
+                buddy.session_id
+            );
+            None
+        }
     }
 }
 
 fn render_buddy_card(
     buddy: &BuddyViewState,
-    sprite_source: ImageSource,
+    sprite_source: Option<ImageSource>,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -313,11 +337,15 @@ fn render_buddy_card(
 
     let has_side_meta = buddy.lid_safe_badge.is_some() || buddy.note.is_some();
 
-    let mut top_row = div().flex().items_center().justify_center().gap_1().child(
-        img(sprite_source)
-            .flex_shrink_0()
-            .size(px(BUDDY_SPRITE_LOGICAL_PX)),
-    );
+    let mut top_row = div().flex().items_center().justify_center().gap_1();
+    top_row = match sprite_source {
+        Some(source) => top_row.child(
+            img(source)
+                .flex_shrink_0()
+                .size(px(BUDDY_SPRITE_LOGICAL_PX)),
+        ),
+        None => top_row.child(div().flex_shrink_0().size(px(BUDDY_SPRITE_LOGICAL_PX))),
+    };
 
     if has_side_meta {
         let mut meta_col = div().flex().flex_col().items_start().gap_0p5();

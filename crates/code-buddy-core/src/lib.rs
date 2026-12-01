@@ -50,8 +50,8 @@ pub use control::{
 pub use controller::CockpitController;
 pub use domain::{
     Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies, Host, HostId, HostKind,
-    KeepAliveState, Panel, PanelId, PanelSlot, Session, SessionId, SessionStatus, Ticket, TicketId,
-    TicketState,
+    KeepAliveState, PETS_SHEET_FRAME_COUNT, Panel, PanelId, PanelSlot, ROBOT_SHEET_FRAME_COUNT,
+    Session, SessionId, SessionStatus, Ticket, TicketId, TicketState,
 };
 pub use error::CoreError;
 pub use host_config::{
