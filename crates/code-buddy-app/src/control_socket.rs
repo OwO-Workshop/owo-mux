@@ -217,12 +217,16 @@ where
     }
 }
 
-/// Scans leading `--help` / `--socket` options until the next positional subcommand token (`RULE-027`).
+/// Result of scanning leading `--help` / `--socket` options before a subcommand token (`RULE-027`).
 enum SubcommandScan {
+    /// Caller passed `-h` or `--help`, so CLI parsing should print usage and exit.
     Help,
+    /// First non-flag positional subcommand token encountered after leading options.
     Token(String),
 }
 
+/// Consumes leading `--help` and `--socket` options from `cursor` and returns the next positional subcommand token,
+/// failing with `CliError::UnknownArgument` on unrecognized flags or `CliError::MissingSubcommand` when exhausted.
 fn consume_subcommand_token(
     command_name: &'static str,
     cursor: &mut std::vec::IntoIter<String>,
@@ -902,9 +906,13 @@ type DispatchFn = Arc<dyn Fn(ControlCommand) -> Result<JsonValue, ControlError> 
 /// allowlist on `"ctl/call"`, answers `"health"` without blocking on the UI thread, and cleanly
 /// unlinks its own socket file on `Drop` only when its `(dev, ino)` still matches.
 pub struct UnixControlListener {
+    /// Filesystem path of the bound Unix domain socket, unlinked on `Drop` if still owned.
     socket_path: PathBuf,
+    /// `(st_dev, st_ino)` captured immediately after `bind()` so `Drop` never unlinks another instance's socket.
     bound_identity: (u64, u64),
+    /// Atomic stop flag observed by the blocking acceptor thread during graceful shutdown.
     shutdown: Arc<AtomicBool>,
+    /// Background thread running the blocking `UnixListener::accept` loop until `Drop`.
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -1393,6 +1401,7 @@ fn handle_client_stream(
 /// Real `ControlServer` adapter proxying validated commands to the running GPUI app over `control.sock`.
 #[derive(Debug, Clone)]
 pub struct UnixControlClient {
+    /// Filesystem path of the target `control.sock` Unix domain socket.
     socket_path: PathBuf,
 }
 
