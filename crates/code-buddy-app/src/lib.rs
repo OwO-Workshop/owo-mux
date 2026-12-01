@@ -18,7 +18,7 @@ pub use ghostty_backend::GhosttyTerminalBackend;
 pub use local_pty::LocalPtySessionBackend;
 pub use remote_tmux::{
     DiscoveredRemotePane, MultiHostSessionBackend, RemoteConnectionStatus,
-    RemoteTmuxSessionBackend, SshTmuxTransport, TmuxTransport, TmuxTransportConnection,
+    RemoteTmuxSessionBackend, TmuxTransport, TmuxTransportConnection,
 };
 
 actions!(code_buddy, [QuitApp]);

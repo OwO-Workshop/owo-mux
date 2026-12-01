@@ -99,7 +99,7 @@ where
         };
 
         if let Some(prev_id) = previous_active {
-            let _ = self.controller.focus_session(prev_id);
+            self.controller.focus_session(prev_id)?;
         }
         self.terminals.insert(session_id, terminal);
         Ok(session_id)

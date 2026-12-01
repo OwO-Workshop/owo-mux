@@ -117,24 +117,28 @@ pub(crate) fn render_sidebar_panel(
                     .items_center()
                     .gap_1p5()
                     .flex_shrink_0()
-                    .child(
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(rgb(if host_is_remote {
-                                theme::BG_SURFACE_ACTIVE
-                            } else {
-                                theme::BG_SURFACE
-                            }))
-                            .text_xs()
-                            .text_color(rgb(if host_is_remote {
-                                theme::BORDER_ACCENT
-                            } else {
-                                theme::TEXT_SECONDARY
-                            }))
-                            .child(host_badge),
-                    )
+                    .when(!remote_hosts.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .max_w(px(64.0))
+                                .truncate()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(if host_is_remote {
+                                    theme::BG_SURFACE_ACTIVE
+                                } else {
+                                    theme::BG_SURFACE
+                                }))
+                                .text_xs()
+                                .text_color(rgb(if host_is_remote {
+                                    theme::BORDER_ACCENT
+                                } else {
+                                    theme::TEXT_SECONDARY
+                                }))
+                                .child(host_badge),
+                        )
+                    })
                     .child(
                         div()
                             .text_xs()

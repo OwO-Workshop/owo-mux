@@ -3,7 +3,9 @@ set -euo pipefail
 
 LABEL="dev.constdecimalserrno.code-buddy.tmux-aqua"
 PLIST_PATH="${HOME}/Library/LaunchAgents/${LABEL}.plist"
+LOG_DIR="${HOME}/Library/Logs"
 TMUX_SESSION="${CODE_BUDDY_TMUX_SESSION:-code-buddy}"
+TMUX_SOCKET="${CODE_BUDDY_TMUX_SOCKET:-}"
 TMUX_BIN="${CODE_BUDDY_TMUX_BIN:-$(command -v tmux || echo /opt/homebrew/bin/tmux)}"
 
 usage() {
@@ -16,13 +18,36 @@ USAGE
     exit 2
 }
 
+xml_escape() {
+    local raw="$1"
+    raw="${raw//&/&amp;}"
+    raw="${raw//</&lt;}"
+    raw="${raw//>/&gt;}"
+    raw="${raw//\"/&quot;}"
+    raw="${raw//\'/&apos;}"
+    printf '%s' "${raw}"
+}
+
 install_agent() {
     if [[ ! -x "${TMUX_BIN}" ]]; then
         echo "tmux binary not found or not executable at: ${TMUX_BIN}" >&2
         exit 1
     fi
 
-    mkdir -p "${HOME}/Library/LaunchAgents"
+    mkdir -p "${HOME}/Library/LaunchAgents" "${LOG_DIR}"
+
+    local escaped_bin escaped_session escaped_log_dir socket_xml=""
+    escaped_bin="$(xml_escape "${TMUX_BIN}")"
+    escaped_session="$(xml_escape "${TMUX_SESSION}")"
+    escaped_log_dir="$(xml_escape "${LOG_DIR}")"
+    if [[ -n "${TMUX_SOCKET}" ]]; then
+        local escaped_socket
+        escaped_socket="$(xml_escape "${TMUX_SOCKET}")"
+        socket_xml="        <string>-L</string>
+        <string>${escaped_socket}</string>
+"
+    fi
+
     cat > "${PLIST_PATH}" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -32,21 +57,23 @@ install_agent() {
     <string>${LABEL}</string>
     <key>LimitLoadToSessionType</key>
     <string>Aqua</string>
+    <key>AbandonProcessGroup</key>
+    <true/>
     <key>ProgramArguments</key>
     <array>
-        <string>${TMUX_BIN}</string>
-        <string>new-session</string>
+        <string>${escaped_bin}</string>
+${socket_xml}        <string>new-session</string>
         <string>-d</string>
         <string>-A</string>
         <string>-s</string>
-        <string>${TMUX_SESSION}</string>
+        <string>${escaped_session}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>/tmp/code-buddy-tmux-aqua.out.log</string>
+    <string>${escaped_log_dir}/code-buddy-tmux-aqua.out.log</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/code-buddy-tmux-aqua.err.log</string>
+    <string>${escaped_log_dir}/code-buddy-tmux-aqua.err.log</string>
 </dict>
 </plist>
 PLIST
@@ -70,10 +97,22 @@ uninstall_agent() {
 run_doctor() {
     local ssh_alias="${1:-mini}"
     local check_dir="${2:-/Volumes/Tabletop}"
-    ssh -T -- "${ssh_alias}" "export PATH=\"/opt/homebrew/bin:/usr/local/bin:\$PATH\"; \
-        echo -n 'tmux: '; tmux -V; \
-        echo -n 'tcc: '; ls -d '${check_dir}' >/dev/null && echo 'ok (${check_dir})'; \
-        echo -n 'keychain: '; security show-keychain-info ~/Library/Keychains/login.keychain-db 2>&1"
+    if [[ "${ssh_alias}" == -* ]]; then
+        echo "invalid ssh alias: ${ssh_alias}" >&2
+        exit 2
+    fi
+    # Pass check_dir as a positional argument to remote sh so paths with quotes or spaces never inject commands.
+    ssh -T -- "${ssh_alias}" 'sh -s --' "${check_dir}" <<'REMOTE'
+set -eu
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+target_dir="$1"
+printf 'tmux: '
+tmux -V
+printf 'tcc: '
+ls -d -- "${target_dir}" >/dev/null && printf 'ok (%s)\n' "${target_dir}"
+printf 'keychain: '
+security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" 2>&1
+REMOTE
 }
 
 case "${1:-}" in

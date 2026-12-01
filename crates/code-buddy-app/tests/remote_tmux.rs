@@ -165,7 +165,7 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
         Duration::from_secs(30),
     )?;
 
-    // Connection 1 startup: startup flags=0 block, then pause-after and list-panes.
+    // Connection 1 startup: startup flags=0 block confirms handshake, then pause-after and list-panes -s.
     conn1.send_wire("%begin 100 1 0\n%end 100 1 0\n");
 
     let cmd1 = conn1.recv_command(Duration::from_secs(2))?;
@@ -173,10 +173,10 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     conn1.send_wire("%begin 100 2 1\n%end 100 2 1\n");
 
     let cmd2 = conn1.recv_command(Duration::from_secs(2))?;
-    assert!(cmd2.starts_with("list-panes -a -F "));
+    assert!(cmd2.starts_with("list-panes -s -F "));
     conn1.send_wire(concat!(
         "%begin 100 3 1\n",
-        "$0\texisting\t@0\tclaude\t%0\t/Volumes/Tabletop\t0\t\t4242\tclaude\n",
+        "$0\texisting\t@0\tclaude\t%0\t/Volumes/Tabletop\t0\t\t\t4242\tclaude\n",
         "%end 100 3 1\n",
     ));
 
@@ -225,20 +225,25 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     assert_eq!(cmd_keys, "send-keys -t %0 -H 68 69 0d\n");
     conn1.send_wire("%begin 103 8 1\n%end 103 8 1\n");
 
-    // Simulate abrupt socket drop (%exit + EOF on conn1) -> automatic reconnect on conn2!
+    // Simulate abrupt socket drop (%exit + EOF on conn1) -> automatic backoff + reconnect on conn2!
+    let disconnect_time = Instant::now();
     conn1.send_wire("%exit\n");
     drop(conn1);
 
     conn2.send_wire("%begin 200 1 0\n%end 200 1 0\n");
     let recon_pause = conn2.recv_command(Duration::from_secs(2))?;
+    assert!(
+        disconnect_time.elapsed() >= Duration::from_millis(20),
+        "expected %exit disconnect to honor reconnect backoff instead of spinning"
+    );
     assert_eq!(recon_pause, "refresh-client -f pause-after=5\n");
     conn2.send_wire("%begin 200 2 1\n%end 200 2 1\n");
 
     let recon_list = conn2.recv_command(Duration::from_secs(2))?;
-    assert!(recon_list.starts_with("list-panes -a -F "));
+    assert!(recon_list.starts_with("list-panes -s -F "));
     conn2.send_wire(concat!(
         "%begin 200 3 1\n",
-        "$0\texisting\t@0\tclaude\t%0\t/Volumes/Tabletop\t0\t\t4242\tclaude\n",
+        "$0\texisting\t@0\tclaude\t%0\t/Volumes/Tabletop\t0\t\t\t4242\tclaude\n",
         "%end 200 3 1\n",
     ));
 
@@ -253,10 +258,10 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     // Trigger pane_dead=1 with exit status 42 via %window-renamed -> list-panes refresh.
     conn2.send_wire("%window-renamed @0 claude[dead]\n");
     let dead_list = conn2.recv_command(Duration::from_secs(2))?;
-    assert!(dead_list.starts_with("list-panes -a -F "));
+    assert!(dead_list.starts_with("list-panes -s -F "));
     conn2.send_wire(concat!(
         "%begin 201 6 1\n",
-        "$0\texisting\t@0\tclaude[dead]\t%0\t/Volumes/Tabletop\t1\t42\t4242\tclaude\n",
+        "$0\texisting\t@0\tclaude[dead]\t%0\t/Volumes/Tabletop\t1\t42\t\t4242\tclaude\n",
         "%end 201 6 1\n",
     ));
 
@@ -286,8 +291,8 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     let combined = String::from_utf8_lossy(&output_bytes);
     assert!(combined.contains("prior history line"));
     assert!(combined.contains("\x1b]7501;needs_attention\x07prompt"));
-    assert!(combined.contains("snapshot after pause"));
-    assert!(combined.contains("resynced after reconnect"));
+    assert!(combined.contains("\x1b[0m\x1b[3J\x1b[2J\x1b[Hsnapshot after pause"));
+    assert!(combined.contains("\x1b[0m\x1b[3J\x1b[2J\x1b[Hresynced after reconnect"));
     assert_eq!(observed_exit, Some(Some(42)));
     assert_eq!(
         backend.connection_status(),
@@ -302,14 +307,108 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     Ok(())
 }
 
-struct LocalTmuxSocketTransport {
-    tmux_bin: String,
-    socket_name: String,
-    session_name: String,
+#[test]
+fn multi_host_backend_routes_local_and_sim_remote_sessions_side_by_side() -> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+
+    let host_config = make_test_host_config()?;
+    let remote_backend = RemoteTmuxSessionBackend::with_transport(
+        host_config.clone(),
+        transport,
+        Duration::from_millis(25),
+        Duration::from_secs(30),
+    )?;
+
+    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let mut multi =
+        MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
+    multi.add_remote_host(host_config.id.clone(), remote_backend);
+
+    conn.send_wire("%begin 10 1 0\n%end 10 1 0\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?; // pause-after
+    conn.send_wire("%begin 10 2 1\n%end 10 2 1\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?; // list-panes
+    conn.send_wire(concat!(
+        "%begin 10 3 1\n",
+        "$0\twork\t@0\tzsh\t%0\t/Volumes/Tabletop\t0\t\t\t101\tzsh\n",
+        "%end 10 3 1\n",
+    ));
+
+    let size = TerminalSize::new(80, 24, 8, 16)?;
+    let mut runtime = CockpitRuntime::new(local_host, multi, size, GhosttyTerminalBackend::new);
+    runtime.register_host(host_config.to_host())?;
+
+    // Discover & adopt remote pane, plus spawn a local PTY Session side-by-side.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut remote_session_id = None;
+    while Instant::now() < deadline {
+        if let Some(pane) = runtime
+            .session_backend_mut()
+            .drain_discovered_panes()
+            .into_iter()
+            .next()
+        {
+            let session_id = runtime.adopt_session(
+                &pane.host_id,
+                pane.display_title(),
+                pane.pane.working_directory.clone(),
+            )?;
+            let viewport = runtime.viewport_size();
+            runtime
+                .session_backend_mut()
+                .adopt_remote_pane(session_id, &pane, viewport)?;
+            remote_session_id = Some(session_id);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let remote_session_id =
+        remote_session_id.ok_or_else(|| CoreError::backend("test", "pane not discovered"))?;
+    let _ = conn.recv_command(Duration::from_secs(2))?; // refresh-client -C
+    conn.send_wire("%begin 11 4 1\n%end 11 4 1\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?; // capture-pane
+    conn.send_wire("%begin 11 5 1\nhello remote\n%end 11 5 1\n");
+
+    let local_session_id = runtime.spawn_session(
+        &HostId::new("mbp"),
+        "local-sh".into(),
+        Some("/bin/sh".into()),
+        Vec::new(),
+        Some("/tmp".into()),
+    )?;
+
+    assert_eq!(runtime.controller().sessions().len(), 2);
+    runtime.close_session(local_session_id)?;
+    // Closing an adopted remote pane detaches locally without sending kill-pane!
+    runtime.close_session(remote_session_id)?;
+    assert!(runtime.controller().sessions().is_empty());
+    Ok(())
 }
 
-impl TmuxTransport for LocalTmuxSocketTransport {
+struct TempTmuxServer {
+    tmux_bin: String,
+    socket_name: String,
+}
+
+impl Drop for TempTmuxServer {
+    fn drop(&mut self) {
+        let _ = Command::new(&self.tmux_bin)
+            .args(["-L", &self.socket_name, "kill-server"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+struct LocalTmuxAdoptTransport {
+    tmux_bin: String,
+    socket_name: String,
+}
+
+impl TmuxTransport for LocalTmuxAdoptTransport {
     fn connect(&mut self) -> Result<TmuxTransportConnection, CoreError> {
+        // Mirrors production `build_remote_tmux_command`: attaches to any pre-existing session on the server!
         let mut child = Command::new(&self.tmux_bin)
             .args([
                 "-L",
@@ -317,10 +416,7 @@ impl TmuxTransport for LocalTmuxSocketTransport {
                 "-f",
                 "/dev/null",
                 "-C",
-                "new-session",
-                "-A",
-                "-s",
-                &self.session_name,
+                "attach-session",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -364,24 +460,27 @@ fn find_tmux_binary() -> Option<String> {
 }
 
 #[test]
-fn real_tmux_integration_adopts_spawns_forwards_osc7501_reports_pane_dead_and_detaches_on_drop()
+fn real_tmux_integration_adopts_different_named_session_streams_live_output_and_preserves_it()
 -> Result<(), CoreError> {
     let Some(tmux_bin) = find_tmux_binary() else {
-        // Real tmux is installed on mini; skip only if run on a host without tmux.
         return Ok(());
     };
 
     let socket_name = format!("cb-int-{}", std::process::id());
-    let session_name = "adopted-work".to_string();
+    let preexisting_session_name = "preexisting-work".to_string();
 
-    // Ensure clean slate for this isolated test socket.
     let _ = Command::new(&tmux_bin)
         .args(["-L", &socket_name, "kill-server"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
 
-    // Pre-create an existing tmux session BEFORE Code Buddy connects (tests real adoption!).
+    let _cleanup_guard = TempTmuxServer {
+        tmux_bin: tmux_bin.clone(),
+        socket_name: socket_name.clone(),
+    };
+
+    // Pre-create a session whose name DIFFERS from default `code-buddy` BEFORE Code Buddy connects.
     let create_status = Command::new(&tmux_bin)
         .args([
             "-L",
@@ -391,22 +490,17 @@ fn real_tmux_integration_adopts_spawns_forwards_osc7501_reports_pane_dead_and_de
             "new-session",
             "-d",
             "-s",
-            &session_name,
+            &preexisting_session_name,
             "/bin/sh",
         ])
         .status()
         .map_err(|err| CoreError::backend("pre-create tmux session", err.to_string()))?;
     assert!(create_status.success());
 
-    let host_config = RemoteHostConfig {
-        tmux_socket: Some(socket_name.clone()),
-        tmux_session: session_name.clone(),
-        ..make_test_host_config()?
-    };
-    let transport = LocalTmuxSocketTransport {
+    let host_config = make_test_host_config()?;
+    let transport = LocalTmuxAdoptTransport {
         tmux_bin: tmux_bin.clone(),
         socket_name: socket_name.clone(),
-        session_name: session_name.clone(),
     };
 
     let remote_backend = RemoteTmuxSessionBackend::with_transport(
@@ -426,13 +520,17 @@ fn real_tmux_integration_adopts_spawns_forwards_osc7501_reports_pane_dead_and_de
         CockpitRuntime::new(local_host, multi, initial_size, GhosttyTerminalBackend::new);
     runtime.register_host(host_config.to_host())?;
 
-    // 1. Discover and adopt the pre-existing remote tmux pane automatically.
+    // 1. Discover and adopt the pre-existing differently named tmux pane and verify LIVE %output arrives!
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut adopted_id = None;
+    let mut adopted_session_id = None;
     while Instant::now() < deadline {
-        let discovered = runtime.session_backend_mut().drain_discovered_panes();
-        if let Some(pane) = discovered.into_iter().next() {
-            let sid = runtime.adopt_session(
+        if let Some(pane) = runtime
+            .session_backend_mut()
+            .drain_discovered_panes()
+            .into_iter()
+            .next()
+        {
+            let session_id = runtime.adopt_session(
                 &pane.host_id,
                 pane.display_title(),
                 pane.pane.working_directory.clone(),
@@ -440,15 +538,38 @@ fn real_tmux_integration_adopts_spawns_forwards_osc7501_reports_pane_dead_and_de
             let viewport_size = runtime.viewport_size();
             runtime
                 .session_backend_mut()
-                .adopt_remote_pane(sid, &pane, viewport_size)?;
-            adopted_id = Some(sid);
+                .adopt_remote_pane(session_id, &pane, viewport_size)?;
+            adopted_session_id = Some(session_id);
             break;
         }
         thread::sleep(Duration::from_millis(25));
     }
+    let adopted_session_id = adopted_session_id.ok_or_else(|| {
+        CoreError::backend("test", "expected pre-existing tmux session to be adopted")
+    })?;
+
+    // Pump initial capture-pane replay, then send live input into the adopted pane.
+    thread::sleep(Duration::from_millis(150));
+    runtime.pump_events()?;
+    runtime
+        .session_backend_mut()
+        .write_input(adopted_session_id, b"printf 'LIVE_%s_OK\\n' ADOPTED\r")?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_adopted_live = false;
+    while Instant::now() < deadline {
+        runtime.pump_events()?;
+        if let Some(text) = runtime.active_visible_text()?
+            && text.contains("LIVE_ADOPTED_OK")
+        {
+            saw_adopted_live = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
     assert!(
-        adopted_id.is_some(),
-        "expected pre-existing tmux session to be discovered and adopted"
+        saw_adopted_live,
+        "expected adopted pre-existing tmux pane to stream live %output"
     );
 
     // 2. Spawn a brand-new remote Session on `mini`, write OSC 7501 + marker, and exit with code 7.
@@ -497,33 +618,22 @@ fn real_tmux_integration_adopts_spawns_forwards_osc7501_reports_pane_dead_and_de
         "expected remote pane exit code 7 to transition Session to SessionStatus::Error"
     );
 
-    // Also verify a local PTY Session runs side-by-side in the same MultiHostSessionBackend.
-    let local_id = runtime.spawn_session(
-        &HostId::new("mbp"),
-        "local-check".into(),
-        Some("/bin/sh".into()),
-        Vec::new(),
-        Some("/tmp".into()),
-    )?;
-    assert_eq!(runtime.controller().sessions().len(), 3);
-    runtime.close_session(local_id)?;
-
-    // 3. Dropping runtime must detach cleanly WITHOUT killing the pre-existing tmux session!
+    // 3. Closing the adopted pre-existing Session detaches locally WITHOUT killing the remote user session!
+    runtime.close_session(adopted_session_id)?;
     drop(runtime);
     let still_alive = Command::new(&tmux_bin)
-        .args(["-L", &socket_name, "has-session", "-t", &session_name])
+        .args([
+            "-L",
+            &socket_name,
+            "has-session",
+            "-t",
+            &preexisting_session_name,
+        ])
         .status()
         .map_err(|err| CoreError::backend("check tmux has-session", err.to_string()))?;
     assert!(
         still_alive.success(),
-        "expected remote tmux session to survive local backend drop"
+        "expected pre-existing tmux session to survive adopted close and local backend drop"
     );
-
-    // Clean up isolated test server.
-    let _ = Command::new(&tmux_bin)
-        .args(["-L", &socket_name, "kill-server"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
     Ok(())
 }

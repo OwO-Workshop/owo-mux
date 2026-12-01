@@ -47,7 +47,7 @@ Run the bundled bootstrap helper directly on `mini` (from a GUI terminal or once
 ./scripts/mini-aqua-tmux-bootstrap.sh install
 ```
 
-This installs and loads `~/Library/LaunchAgents/dev.constdecimalserrno.code-buddy.tmux-aqua.plist` with `LimitLoadToSessionType = Aqua`, starting `tmux new-session -d -A -s code-buddy` inside the GUI session on login.
+This installs and loads `~/Library/LaunchAgents/dev.constdecimalserrno.code-buddy.tmux-aqua.plist` with `LimitLoadToSessionType = Aqua` and `AbandonProcessGroup = true`, starting `tmux new-session -d -A -s code-buddy` inside the GUI session on login (writing logs to `~/Library/Logs/`).
 
 To verify `tmux >= 3.2`, TCC workspace access, and Keychain lock state from `mbp`:
 
@@ -60,4 +60,4 @@ To verify `tmux >= 3.2`, TCC workspace access, and Keychain lock state from `mbp
 - Code Buddy invokes `ssh -T` (non-PTY) with `exec tmux -C new-session -A -s <session>` because `tmux -CC` calls `tcgetattr(STDIN_FILENO)` and fails on non-PTY pipes; `ssh -T` disables remote TTY echo and MOTD banners cleanly.
 - Input bytes are sent via binary-safe `send-keys -t %<pane> -H <hex...>` (chunked to 256 bytes per command).
 - Backpressure uses `refresh-client -f pause-after=<secs>`; when `tmux` emits `%pause %<pane>`, Code Buddy snapshots state via `capture-pane -t %<pane> -p -e -J -S -` and resumes with `refresh-client -A '%<pane>:continue'`.
-- Closing Code Buddy sends `detach-client` and drops only the local SSH client - remote `tmux` sessions keep running independently on `mini`.
+- Closing an adopted pre-existing remote pane detaches it from Code Buddy without killing the remote pane; closing a Code Buddy-spawned remote Session terminates its remote pane (`kill-pane`). Closing Code Buddy sends `detach-client` and drops only the local SSH client - remote `tmux` sessions keep running independently on `mini`.

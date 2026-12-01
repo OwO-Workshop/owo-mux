@@ -2,12 +2,13 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use crate::domain::{Host, HostId};
 use crate::error::CoreError;
 use crate::tmux_control::{DEFAULT_PAUSE_AFTER_SECS, quote_tmux_arg};
 
-/// Default anchor tmux session name attached or created on a remote SSH Host.
+/// Default anchor tmux session name created when no pre-existing session is present on a remote Host.
 pub const DEFAULT_TMUX_SESSION_NAME: &str = "code-buddy";
 /// Default OpenSSH `ControlPersist` lifetime in seconds (10 minutes) keeping multiplexed sockets warm.
 pub const DEFAULT_CONTROL_PERSIST_SECS: u64 = 600;
@@ -15,14 +16,18 @@ pub const DEFAULT_CONTROL_PERSIST_SECS: u64 = 600;
 pub const DEFAULT_SERVER_ALIVE_INTERVAL_SECS: u64 = 15;
 /// Default OpenSSH `ServerAliveCountMax` missed keepalives before dropping a half-open socket (~45s).
 pub const DEFAULT_SERVER_ALIVE_COUNT_MAX: u32 = 3;
-/// Default `launchd` LaunchAgent label for bootstrapping `tmux` inside `mini`'s `Aqua` GUI session.
-pub const DEFAULT_AQUA_LAUNCH_AGENT_LABEL: &str = "dev.constdecimalserrno.code-buddy.tmux-aqua";
-/// Maximum sanitized Host ID characters embedded in control socket filenames to stay under macOS's 104-byte `sun_path` limit.
-const MAX_SOCKET_ID_CHARS: usize = 32;
+/// Default OpenSSH `ConnectTimeout` in seconds so unreachable hosts fail fast instead of stalling ~75s.
+pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 5;
+/// Maximum byte length of an OpenSSH `ControlPath` so `<path>.<16-char-random>\0` fits macOS's 104-byte `sun_path`.
+pub const MAX_CONTROL_PATH_BYTES: usize = 86;
 /// Relative config path under `$XDG_CONFIG_HOME` or `$HOME/.config`.
 const CONFIG_RELATIVE_PATH: &str = "code-buddy/config.toml";
 /// Default PATH prefix added on remote SSH non-interactive commands so Homebrew `tmux` resolves cleanly.
 const REMOTE_HOMEBREW_PATH_PREFIX: &str = "/opt/homebrew/bin:/usr/local/bin";
+/// FNV-1a 64-bit offset basis for deterministic collision-resistant `ControlPath` filenames.
+const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a 64-bit prime multiplier.
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Typed configuration and SSH command-building errors (`PROG-069`, `PROG-075`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,9 +92,9 @@ pub struct RemoteHostConfig {
     pub ssh_alias: String,
     /// Optional `-L <socket>` server name; `None` attaches to the default `tmux` server so pre-existing sessions are adopted.
     pub tmux_socket: Option<String>,
-    /// Anchor `tmux` session name attached or created with `new-session -A -s <name>`.
+    /// Anchor `tmux` session name created when no pre-existing session exists (or explicitly targeted).
     pub tmux_session: String,
-    /// When `true`, pre-existing remote `tmux` panes discovered on connect are adopted into the Sidebar.
+    /// When `true`, pre-existing remote `tmux` panes in the attached session are adopted into the Sidebar.
     pub adopt_existing_sessions: bool,
     /// OpenSSH `Compression` setting (`false` -> `Compression=no`, optimal on fast LAN/Tailscale).
     pub compression: bool,
@@ -137,9 +142,9 @@ impl RemoteHostConfig {
     pub fn validate(&self) -> Result<(), HostConfigError> {
         let host_id = self.id.as_str();
         if host_id.trim().is_empty()
-            || !host_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+            || !host_id.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
+            })
         {
             return Err(HostConfigError::InvalidField {
                 host_id: host_id.to_string(),
@@ -183,7 +188,10 @@ impl RemoteHostConfig {
         }
 
         if let Some(dir) = &self.default_working_directory
-            && (dir.trim().is_empty() || dir.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r'))
+            && (dir.trim().is_empty()
+                || dir
+                    .bytes()
+                    .any(|byte| byte == 0 || byte == b'\n' || byte == b'\r'))
         {
             return Err(HostConfigError::InvalidField {
                 host_id: host_id.to_string(),
@@ -244,10 +252,13 @@ impl CodeBuddyConfig {
         Self::parse_toml(&content)
     }
 
-    /// Parses and validates a `config.toml` document supporting both `[hosts.<id>]` and `[[hosts]]` tables.
+    /// Parses and validates `[hosts.<id>]` and `[[hosts]]` tables from `config.toml`.
+    ///
+    /// Unknown top-level sibling sections (such as `[tickets]` or `[keep_alive]`) are ignored
+    /// so other Code Buddy panels can share `~/.config/code-buddy/config.toml` cleanly.
     pub fn parse_toml(source: &str) -> Result<Self, HostConfigError> {
         let mut drafts: Vec<HostDraft> = Vec::new();
-        let mut current: Option<HostDraft> = None;
+        let mut section = ParserSection::Root;
 
         for (index, raw_line) in source.lines().enumerate() {
             let line_num = index + 1;
@@ -258,59 +269,60 @@ impl CodeBuddyConfig {
 
             if let Some(inner) = stripped
                 .strip_prefix("[[")
-                .and_then(|s| s.strip_suffix("]]"))
+                .and_then(|value| value.strip_suffix("]]"))
             {
                 let header = inner.trim();
-                if header != "hosts" {
-                    return Err(HostConfigError::Parse {
-                        line: line_num,
-                        message: format!("unsupported array table [[{header}]]"),
-                    });
+                if let ParserSection::Host(finished) =
+                    std::mem::replace(&mut section, ParserSection::Ignored)
+                {
+                    drafts.push(*finished);
                 }
-                if let Some(finished) = current.take() {
-                    drafts.push(finished);
+                if header == "hosts" {
+                    section = ParserSection::Host(Box::new(HostDraft::new(None, false)));
                 }
-                current = Some(HostDraft::new(None));
                 continue;
             }
 
-            if let Some(inner) = stripped.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if let Some(inner) = stripped
+                .strip_prefix('[')
+                .and_then(|value| value.strip_suffix(']'))
+            {
                 let header = inner.trim();
-                let Some(host_id) = header.strip_prefix("hosts.") else {
-                    return Err(HostConfigError::Parse {
-                        line: line_num,
-                        message: format!("unsupported table [{header}]"),
-                    });
-                };
-                let parsed_id = unquote_or_bare_key(host_id.trim(), line_num)?;
-                if let Some(finished) = current.take() {
-                    drafts.push(finished);
+                if let ParserSection::Host(finished) =
+                    std::mem::replace(&mut section, ParserSection::Ignored)
+                {
+                    drafts.push(*finished);
                 }
-                current = Some(HostDraft::new(Some(parsed_id)));
+                if let Some(host_id) = header.strip_prefix("hosts.") {
+                    let parsed_id = unquote_or_bare_key(host_id.trim(), line_num)?;
+                    section = ParserSection::Host(Box::new(HostDraft::new(Some(parsed_id), true)));
+                }
                 continue;
             }
 
-            let Some(draft) = current.as_mut() else {
-                return Err(HostConfigError::Parse {
-                    line: line_num,
-                    message: "key-value pair outside any [hosts.<id>] or [[hosts]] section".into(),
-                });
-            };
-
-            let (raw_key, raw_value) =
-                stripped
-                    .split_once('=')
-                    .ok_or_else(|| HostConfigError::Parse {
+            match &mut section {
+                ParserSection::Host(draft) => {
+                    let (raw_key, raw_value) =
+                        stripped
+                            .split_once('=')
+                            .ok_or_else(|| HostConfigError::Parse {
+                                line: line_num,
+                                message: format!("expected 'key = value', got {stripped:?}"),
+                            })?;
+                    draft.apply_field(raw_key.trim(), raw_value.trim(), line_num)?;
+                }
+                ParserSection::Ignored => {}
+                ParserSection::Root => {
+                    return Err(HostConfigError::Parse {
                         line: line_num,
-                        message: format!("expected 'key = value', got {stripped:?}"),
-                    })?;
-            let key = raw_key.trim();
-            let value = raw_value.trim();
-            draft.apply_field(key, value, line_num)?;
+                        message: "key-value pair outside any table section".into(),
+                    });
+                }
+            }
         }
 
-        if let Some(finished) = current {
-            drafts.push(finished);
+        if let ParserSection::Host(finished) = section {
+            drafts.push(*finished);
         }
 
         let mut seen_ids = HashSet::new();
@@ -327,36 +339,45 @@ impl CodeBuddyConfig {
     }
 }
 
-/// Computes a short Unix domain socket path for OpenSSH `ControlPath` under `/tmp`.
-pub fn default_control_socket_path(host_id: &HostId) -> PathBuf {
-    let sanitized: String = host_id
-        .as_str()
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
-        .take(MAX_SOCKET_ID_CHARS)
-        .collect();
-    let suffix = if sanitized.is_empty() {
-        "host".to_string()
-    } else {
-        sanitized
-    };
-    PathBuf::from(format!("/tmp/cb-ssh-{suffix}.sock"))
+/// Computes a short, collision-resistant per-user OpenSSH `ControlPath` under `/tmp/cb-ssh-<user>/`.
+///
+/// Hashes both `host.id` and `host.ssh_alias` so distinct hosts (`mini.1` vs `mini1`) or edited
+/// aliases never multiplex onto the wrong `ControlPersist` socket, while staying well under macOS's
+/// 104-byte `sun_path` ceiling.
+pub fn default_control_socket_path(host: &RemoteHostConfig) -> PathBuf {
+    let user_tag = current_user_socket_tag();
+    let hash = fnv1a_64_pair(host.id.as_str(), &host.ssh_alias);
+    PathBuf::from(format!("/tmp/cb-ssh-{user_tag}/s-{hash:016x}.sock"))
 }
 
 /// Builds the remote shell command launching `tmux -C` over non-PTY `ssh -T` with Homebrew on `PATH`.
 ///
 /// Uses single `-C` (not `-CC`) because `tmux -CC` calls `tcgetattr(STDIN_FILENO)` and fails over
 /// non-PTY pipes; `ssh -T` already disables remote TTY echo and login banners.
+///
+/// When `adopt_existing_sessions` is enabled on the default `tmux` server and default session name,
+/// attaches directly to any pre-existing `tmux` session so its panes stream live `%output`; otherwise
+/// attaches or creates `host.tmux_session`.
 pub fn build_remote_tmux_command(host: &RemoteHostConfig) -> Result<String, HostConfigError> {
     host.validate()?;
-    let mut command = format!("export PATH=\"{REMOTE_HOMEBREW_PATH_PREFIX}:$PATH\"; exec tmux");
-    if let Some(socket) = &host.tmux_socket {
-        command.push_str(" -L ");
-        command.push_str(&quote_tmux_arg(socket));
+    let socket_flag = match &host.tmux_socket {
+        Some(socket) => format!(" -L {}", quote_tmux_arg(socket)),
+        None => String::new(),
+    };
+    let quoted_session = quote_tmux_arg(&host.tmux_session);
+
+    if host.adopt_existing_sessions
+        && host.tmux_socket.is_none()
+        && host.tmux_session == DEFAULT_TMUX_SESSION_NAME
+    {
+        return Ok(format!(
+            "export PATH=\"{REMOTE_HOMEBREW_PATH_PREFIX}:$PATH\"; if tmux has-session 2>/dev/null; then exec tmux -C attach-session; else exec tmux -C new-session -s {quoted_session}; fi"
+        ));
     }
-    command.push_str(" -C new-session -A -s ");
-    command.push_str(&quote_tmux_arg(&host.tmux_session));
-    Ok(command)
+
+    Ok(format!(
+        "export PATH=\"{REMOTE_HOMEBREW_PATH_PREFIX}:$PATH\"; exec tmux{socket_flag} -C new-session -A -s {quoted_session}"
+    ))
 }
 
 /// Builds the exact OpenSSH argument list for `ControlMaster`/`ControlPersist` non-PTY transport.
@@ -367,14 +388,17 @@ pub fn build_ssh_control_args(
 ) -> Result<Vec<String>, HostConfigError> {
     host.validate()?;
     if control_path.trim().is_empty()
+        || control_path.len() > MAX_CONTROL_PATH_BYTES
         || control_path
             .bytes()
-            .any(|b| b == 0 || b == b'\n' || b == b'\r')
+            .any(|byte| byte == 0 || byte == b'\n' || byte == b'\r')
     {
         return Err(HostConfigError::InvalidField {
             host_id: host.id.to_string(),
             field: "control_path",
-            reason: "must be a non-empty path without control characters".into(),
+            reason: format!(
+                "must be non-empty, <= {MAX_CONTROL_PATH_BYTES} bytes, and free of control characters"
+            ),
         });
     }
 
@@ -394,6 +418,8 @@ pub fn build_ssh_control_args(
         "-o".to_string(),
         format!("ControlPersist={persist_value}"),
         "-o".to_string(),
+        format!("ConnectTimeout={DEFAULT_SSH_CONNECT_TIMEOUT_SECS}"),
+        "-o".to_string(),
         format!("ServerAliveInterval={}", host.server_alive_interval_secs),
         "-o".to_string(),
         format!("ServerAliveCountMax={}", host.server_alive_count_max),
@@ -403,13 +429,11 @@ pub fn build_ssh_control_args(
         "BatchMode=yes".to_string(),
     ];
 
-    if !host.local_forwards.is_empty() {
-        args.push("-o".to_string());
-        args.push("ExitOnForwardFailure=yes".to_string());
-        for forward in &host.local_forwards {
-            args.push("-L".to_string());
-            args.push(forward.clone());
-        }
+    // Omit `ExitOnForwardFailure=yes` because an already-live `ControlPersist` master holds the
+    // forwarded port; reconnects reusing the master must not fail on `Address already in use`.
+    for forward in &host.local_forwards {
+        args.push("-L".to_string());
+        args.push(forward.clone());
     }
 
     args.push("--".to_string());
@@ -418,73 +442,17 @@ pub fn build_ssh_control_args(
     Ok(args)
 }
 
-/// Renders a macOS `launchd` LaunchAgent plist that cold-starts `tmux` inside `mini`'s `Aqua` GUI
-/// session so CLI OAuth tools (`claude`, `agy`, `codex`) retain Keychain access over SSH.
-pub fn render_aqua_launch_agent_plist(
-    tmux_binary_path: &str,
-    tmux_session: &str,
-    tmux_socket: Option<&str>,
-) -> String {
-    let mut program_args = vec![escape_xml(tmux_binary_path)];
-    if let Some(socket) = tmux_socket {
-        program_args.push("-L".to_string());
-        program_args.push(escape_xml(socket));
-    }
-    program_args.push("new-session".to_string());
-    program_args.push("-d".to_string());
-    program_args.push("-A".to_string());
-    program_args.push("-s".to_string());
-    program_args.push(escape_xml(tmux_session));
-
-    let rendered_args = program_args
-        .into_iter()
-        .map(|arg| format!("        <string>{arg}</string>"))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>{DEFAULT_AQUA_LAUNCH_AGENT_LABEL}</string>
-    <key>LimitLoadToSessionType</key>
-    <string>Aqua</string>
-    <key>ProgramArguments</key>
-    <array>
-{rendered_args}
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>/tmp/code-buddy-tmux-aqua.out.log</string>
-    <key>StandardErrorPath</key>
-    <string>/tmp/code-buddy-tmux-aqua.err.log</string>
-</dict>
-</plist>
-"#
-    )
-}
-
-/// Builds a read-only SSH doctor command verifying remote `tmux -V`, workspace TCC access, and Keychain lock state.
-pub fn build_host_doctor_command(host: &RemoteHostConfig) -> Result<String, HostConfigError> {
-    host.validate()?;
-    let target_dir = host.default_working_directory.as_deref().unwrap_or("~");
-    let check_dir = if target_dir == "~" {
-        "$HOME".to_string()
-    } else {
-        quote_tmux_arg(target_dir)
-    };
-    Ok(format!(
-        "ssh -T -- {} 'export PATH=\"{REMOTE_HOMEBREW_PATH_PREFIX}:$PATH\"; tmux -V && ls -d {check_dir} >/dev/null && security show-keychain-info ~/Library/Keychains/login.keychain-db'",
-        quote_tmux_arg(&host.ssh_alias)
-    ))
+enum ParserSection {
+    Root,
+    Host(Box<HostDraft>),
+    Ignored,
 }
 
 #[derive(Debug)]
 struct HostDraft {
     id: Option<String>,
+    id_from_table_header: bool,
+    seen_keys: HashSet<String>,
     label: Option<String>,
     ssh_alias: Option<String>,
     tmux_socket: Option<String>,
@@ -500,9 +468,11 @@ struct HostDraft {
 }
 
 impl HostDraft {
-    fn new(id: Option<String>) -> Self {
+    fn new(id: Option<String>, id_from_table_header: bool) -> Self {
         Self {
             id,
+            id_from_table_header,
+            seen_keys: HashSet::new(),
             label: None,
             ssh_alias: None,
             tmux_socket: None,
@@ -523,8 +493,23 @@ impl HostDraft {
     }
 
     fn apply_field(&mut self, key: &str, value: &str, line: usize) -> Result<(), HostConfigError> {
+        if !self.seen_keys.insert(key.to_string()) {
+            return Err(HostConfigError::Parse {
+                line,
+                message: format!("duplicate key {key:?} in host section"),
+            });
+        }
+
         match key {
-            "id" => self.id = Some(parse_toml_string(value, line)?),
+            "id" => {
+                if self.id_from_table_header {
+                    return Err(HostConfigError::Parse {
+                        line,
+                        message: "cannot override table header id inside [hosts.<id>]".into(),
+                    });
+                }
+                self.id = Some(parse_toml_string(value, line)?);
+            }
             "label" => self.label = Some(parse_toml_string(value, line)?),
             "ssh_alias" => self.ssh_alias = Some(parse_toml_string(value, line)?),
             "tmux_socket" => self.tmux_socket = Some(parse_toml_string(value, line)?),
@@ -534,15 +519,15 @@ impl HostDraft {
             }
             "compression" => self.compression = Some(parse_toml_bool(value, line)?),
             "control_persist_secs" => {
-                self.control_persist_secs = Some(parse_toml_u64(value, line)?)
+                self.control_persist_secs = Some(parse_toml_uint(value, line)?)
             }
             "server_alive_interval_secs" => {
-                self.server_alive_interval_secs = Some(parse_toml_u64(value, line)?)
+                self.server_alive_interval_secs = Some(parse_toml_uint(value, line)?)
             }
             "server_alive_count_max" => {
-                self.server_alive_count_max = Some(parse_toml_u32(value, line)?)
+                self.server_alive_count_max = Some(parse_toml_uint(value, line)?)
             }
-            "pause_after_secs" => self.pause_after_secs = Some(parse_toml_u32(value, line)?),
+            "pause_after_secs" => self.pause_after_secs = Some(parse_toml_uint(value, line)?),
             "local_forwards" => self.local_forwards = parse_toml_string_array(value, line)?,
             "default_working_directory" => {
                 self.default_working_directory = Some(parse_toml_string(value, line)?)
@@ -600,6 +585,34 @@ impl HostDraft {
     }
 }
 
+fn current_user_socket_tag() -> String {
+    let raw = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+    let sanitized: String = raw
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .take(16)
+        .collect();
+    if sanitized.is_empty() {
+        "user".to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn fnv1a_64_pair(first: &str, second: &str) -> u64 {
+    let mut hash = FNV1A_64_OFFSET_BASIS;
+    for byte in first
+        .as_bytes()
+        .iter()
+        .chain(std::iter::once(&0_u8))
+        .chain(second.as_bytes().iter())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+    }
+    hash
+}
+
 fn validate_ssh_token(
     host_id: &str,
     field: &'static str,
@@ -622,7 +635,7 @@ fn validate_ssh_token(
     }
     if value
         .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
     {
         return Err(HostConfigError::InvalidField {
             host_id: host_id.to_string(),
@@ -660,7 +673,7 @@ fn unquote_or_bare_key(raw: &str, line: usize) -> Result<String, HostConfigError
     } else if !raw.is_empty()
         && raw
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     {
         Ok(raw.to_string())
     } else {
@@ -672,10 +685,22 @@ fn unquote_or_bare_key(raw: &str, line: usize) -> Result<String, HostConfigError
 }
 
 fn parse_toml_string(raw: &str, line: usize) -> Result<String, HostConfigError> {
-    if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+    if let Some(inner) = raw
+        .strip_prefix('\'')
+        .and_then(|value| value.strip_suffix('\''))
+    {
+        if inner.contains('\'') {
+            return Err(HostConfigError::Parse {
+                line,
+                message: format!("unexpected single quote inside literal string {raw:?}"),
+            });
+        }
         return Ok(inner.to_string());
     }
-    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+    let Some(inner) = raw
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    else {
         return Err(HostConfigError::Parse {
             line,
             message: format!("expected quoted string, got {raw:?}"),
@@ -685,6 +710,12 @@ fn parse_toml_string(raw: &str, line: usize) -> Result<String, HostConfigError> 
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(ch) = chars.next() {
+        if ch == '"' {
+            return Err(HostConfigError::Parse {
+                line,
+                message: format!("unescaped quote inside double-quoted string {raw:?}"),
+            });
+        }
         if ch != '\\' {
             out.push(ch);
             continue;
@@ -717,24 +748,19 @@ fn parse_toml_bool(raw: &str, line: usize) -> Result<bool, HostConfigError> {
     }
 }
 
-fn parse_toml_u64(raw: &str, line: usize) -> Result<u64, HostConfigError> {
+fn parse_toml_uint<T: FromStr>(raw: &str, line: usize) -> Result<T, HostConfigError> {
     let cleaned = raw.replace('_', "");
-    cleaned.parse::<u64>().map_err(|_| HostConfigError::Parse {
+    cleaned.parse::<T>().map_err(|_| HostConfigError::Parse {
         line,
         message: format!("expected unsigned integer, got {raw:?}"),
     })
 }
 
-fn parse_toml_u32(raw: &str, line: usize) -> Result<u32, HostConfigError> {
-    let cleaned = raw.replace('_', "");
-    cleaned.parse::<u32>().map_err(|_| HostConfigError::Parse {
-        line,
-        message: format!("expected unsigned 32-bit integer, got {raw:?}"),
-    })
-}
-
 fn parse_toml_string_array(raw: &str, line: usize) -> Result<Vec<String>, HostConfigError> {
-    let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+    let Some(inner) = raw
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+    else {
         return Err(HostConfigError::Parse {
             line,
             message: format!("expected string array '[...]', got {raw:?}"),
@@ -762,9 +788,13 @@ fn parse_toml_string_array(raw: &str, line: usize) -> Result<Vec<String>, HostCo
             '\'' if !in_double => in_single = !in_single,
             ',' if !in_double && !in_single => {
                 let piece = trimmed[start..idx].trim();
-                if !piece.is_empty() {
-                    items.push(parse_toml_string(piece, line)?);
+                if piece.is_empty() {
+                    return Err(HostConfigError::Parse {
+                        line,
+                        message: "empty array element before ','".into(),
+                    });
                 }
+                items.push(parse_toml_string(piece, line)?);
                 start = idx + 1;
             }
             _ => {}
@@ -775,13 +805,4 @@ fn parse_toml_string_array(raw: &str, line: usize) -> Result<Vec<String>, HostCo
         items.push(parse_toml_string(tail, line)?);
     }
     Ok(items)
-}
-
-fn escape_xml(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
 }

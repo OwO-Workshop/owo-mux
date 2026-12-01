@@ -5,26 +5,36 @@ use crate::error::CoreError;
 use crate::terminal::TerminalSize;
 
 /// In-band Device Control String sequence emitted when entering `tmux -CC` control mode.
-pub const TMUX_DCS_CONTROL_ENTRY: &[u8] = b"\x1bP1000p";
+const TMUX_DCS_CONTROL_ENTRY: &[u8] = b"\x1bP1000p";
 /// In-band Device Control String terminator emitted when leaving `tmux -CC` control mode.
-pub const TMUX_DCS_CONTROL_EXIT: &[u8] = b"\x1b\\";
+const TMUX_DCS_CONTROL_EXIT: &[u8] = b"\x1b\\";
 /// Upper bound on a single control-mode line (1 MiB) so malformed streams cannot exhaust memory.
-pub const MAX_TMUX_CONTROL_LINE_BYTES: usize = 1024 * 1024;
+const MAX_TMUX_CONTROL_LINE_BYTES: usize = 1024 * 1024;
 /// Maximum raw input bytes encoded per `send-keys -H` command so large pastes fit tmux command buffers.
-pub const MAX_SEND_KEYS_HEX_CHUNK_BYTES: usize = 256;
+const MAX_SEND_KEYS_HEX_CHUNK_BYTES: usize = 256;
 /// Default `refresh-client -f pause-after=<secs>` threshold preventing chatty panes from stalling Ctrl-C.
 pub const DEFAULT_PAUSE_AFTER_SECS: u32 = 5;
 /// Bit flag on `%begin`/`%end`/`%error` indicating a command originated from the control client stdin.
 const TMUX_CLIENT_COMMAND_FLAG: u64 = 1;
+/// Byte length of a tmux octal escape (`\` plus 3 octal digits).
+const OCTAL_ESCAPE_BYTE_LEN: usize = 4;
+/// Base byte capacity reserved for the `send-keys -t <pane> -H` command prefix.
+const SEND_KEYS_CMD_PREFIX_CAPACITY: usize = 24;
+/// Formatted width of each hex byte (`" xx"`).
+const HEX_BYTE_FORMAT_LEN: usize = 3;
 /// Prefix used by `tmux` when wrapping raw escape sequences under `allow-passthrough`.
 const TMUX_DCS_PASSTHROUGH_PREFIX: &[u8] = b"\x1bPtmux;";
+/// Maximum bytes buffered while reassembling a split `\x1bPtmux;...\x1b\\` passthrough frame.
+const MAX_PASSTHROUGH_BUFFER_BYTES: usize = 16 * 1024;
 /// Expected number of tab-separated columns returned by `encode_list_panes()`.
-const PANE_LIST_COLUMN_COUNT: usize = 10;
+const PANE_LIST_COLUMN_COUNT: usize = 11;
+/// POSIX shell exit-code offset for signal-terminated processes (`128 + signal`).
+const SIGNAL_EXIT_CODE_OFFSET: i32 = 128;
 /// Format string used for `list-panes` and `new-window -P` so pane discovery and exit parsing stay in sync.
 const TMUX_PANE_FORMAT_STRING: &str = concat!(
     "#{session_id}\t#{session_name}\t#{window_id}\t#{window_name}\t",
     "#{pane_id}\t#{pane_current_path}\t#{pane_dead}\t#{pane_dead_status}\t",
-    "#{pane_pid}\t#{pane_current_command}"
+    "#{pane_dead_signal}\t#{pane_pid}\t#{pane_current_command}"
 );
 
 /// Typed wire-protocol and command-encoding errors for `tmux` Control Mode.
@@ -34,18 +44,16 @@ pub enum TmuxProtocolError {
     InvalidPaneId(String),
     /// A tmux window identifier did not match `@<digits>`.
     InvalidWindowId(String),
-    /// An argument contained a control character such as NUL or newline that cannot be framed safely.
+    /// An argument contained a control character or invalid combination that cannot be framed safely.
     InvalidCommandArgument { argument: String, reason: String },
     /// An octal escape inside `%output` or `%extended-output` was truncated, non-octal, or > 0o377.
     InvalidOctalEscape { escape: String },
     /// A `%...` notification line did not match the documented control-mode syntax.
     MalformedNotification { line: String, reason: String },
-    /// Saw `%end`/`%error` without a matching open `%begin` block, or mismatched block header fields.
+    /// Saw `%end`/`%error` without a matching open `%begin` block.
     UnexpectedBlockDelimiter { line: String },
-    /// A control-mode line exceeded `MAX_TMUX_CONTROL_LINE_BYTES`.
+    /// A control-mode line exceeded the maximum allowed line size.
     LineTooLong { max_bytes: usize },
-    /// Terminal dimensions must be strictly positive in both columns and rows.
-    InvalidTerminalSize { cols: u16, rows: u16 },
     /// A tab-delimited row returned by `list-panes` / `new-window -P` could not be parsed.
     InvalidPaneRow { line: String, reason: String },
 }
@@ -69,9 +77,6 @@ impl fmt::Display for TmuxProtocolError {
             }
             Self::LineTooLong { max_bytes } => {
                 write!(f, "tmux control line exceeded limit of {max_bytes} bytes")
-            }
-            Self::InvalidTerminalSize { cols, rows } => {
-                write!(f, "invalid terminal size {cols}x{rows}")
             }
             Self::InvalidPaneRow { line, reason } => {
                 write!(f, "invalid tmux pane row ({reason}): {line:?}")
@@ -176,8 +181,26 @@ pub struct TmuxPaneInfo {
     pub working_directory: Option<String>,
     pub is_dead: bool,
     pub dead_status: Option<i32>,
+    pub dead_signal: Option<i32>,
     pub pane_pid: Option<u32>,
     pub current_command: Option<String>,
+}
+
+impl TmuxPaneInfo {
+    /// Resolves the effective POSIX exit code for a dead pane, mapping signal termination to `128 + signal`.
+    pub fn effective_exit_code(&self) -> Option<i32> {
+        self.dead_status.or_else(|| {
+            self.dead_signal
+                .and_then(|signal| SIGNAL_EXIT_CODE_OFFSET.checked_add(signal))
+        })
+    }
+}
+
+/// Recovery commands generated when a remote pane triggers `%pause` under `pause-after` flow control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TmuxPauseRecovery {
+    pub capture_command: String,
+    pub continue_command: String,
 }
 
 #[derive(Debug, Clone)]
@@ -266,41 +289,23 @@ impl TmuxControlParser {
         }
 
         if let Some(block) = self.active_block.as_mut() {
-            if let Ok(line_str) = std::str::from_utf8(slice) {
-                if let Some(rest) = line_str.strip_prefix("%end ")
-                    && let Ok((ts, num, flags)) = parse_block_header(line_str, rest)
-                    && ts == block.timestamp
-                    && num == block.command_number
-                    && flags == block.flags
-                {
-                    if let Some(finished) = self.active_block.take() {
-                        events.push(TmuxControlEvent::CommandResponse(TmuxCommandBlock {
-                            timestamp: finished.timestamp,
-                            command_number: finished.command_number,
-                            flags: finished.flags,
-                            lines: finished.lines,
-                            is_error: false,
-                        }));
-                    }
-                    return Ok(());
+            if let Ok(line_str) = std::str::from_utf8(slice)
+                && let Some((is_error, rest)) = strip_block_closer_prefix(line_str)
+                && let Ok((timestamp, command_number, flags)) = parse_block_header(line_str, rest)
+                && timestamp == block.timestamp
+                && command_number == block.command_number
+                && flags == block.flags
+            {
+                if let Some(finished) = self.active_block.take() {
+                    events.push(TmuxControlEvent::CommandResponse(TmuxCommandBlock {
+                        timestamp: finished.timestamp,
+                        command_number: finished.command_number,
+                        flags: finished.flags,
+                        lines: finished.lines,
+                        is_error,
+                    }));
                 }
-                if let Some(rest) = line_str.strip_prefix("%error ")
-                    && let Ok((ts, num, flags)) = parse_block_header(line_str, rest)
-                    && ts == block.timestamp
-                    && num == block.command_number
-                    && flags == block.flags
-                {
-                    if let Some(finished) = self.active_block.take() {
-                        events.push(TmuxControlEvent::CommandResponse(TmuxCommandBlock {
-                            timestamp: finished.timestamp,
-                            command_number: finished.command_number,
-                            flags: finished.flags,
-                            lines: finished.lines,
-                            is_error: true,
-                        }));
-                    }
-                    return Ok(());
-                }
+                return Ok(());
             }
 
             let text = String::from_utf8_lossy(slice).into_owned();
@@ -328,7 +333,7 @@ impl TmuxControlParser {
             });
             return Ok(());
         }
-        if line.starts_with("%end ") || line.starts_with("%error ") {
+        if strip_block_closer_prefix(&line).is_some() {
             return Err(TmuxProtocolError::UnexpectedBlockDelimiter {
                 line: line.into_owned(),
             });
@@ -357,27 +362,29 @@ pub fn decode_tmux_octal_bytes(input: &[u8]) -> Result<Vec<u8>, TmuxProtocolErro
         }
 
         let remaining = &input[index..];
-        if remaining.len() < 4 {
+        if remaining.len() < OCTAL_ESCAPE_BYTE_LEN {
             return Err(TmuxProtocolError::InvalidOctalEscape {
                 escape: String::from_utf8_lossy(remaining).into_owned(),
             });
         }
-        let d0 = octal_digit(remaining[1]);
-        let d1 = octal_digit(remaining[2]);
-        let d2 = octal_digit(remaining[3]);
-        match (d0, d1, d2) {
-            (Some(a), Some(b), Some(c)) => {
-                let value = (u16::from(a) << 6) | (u16::from(b) << 3) | u16::from(c);
+        let first_digit = octal_digit(remaining[1]);
+        let second_digit = octal_digit(remaining[2]);
+        let third_digit = octal_digit(remaining[3]);
+        match (first_digit, second_digit, third_digit) {
+            (Some(high), Some(mid), Some(low)) => {
+                let value = (u16::from(high) << 6) | (u16::from(mid) << 3) | u16::from(low);
                 let decoded =
                     u8::try_from(value).map_err(|_| TmuxProtocolError::InvalidOctalEscape {
-                        escape: String::from_utf8_lossy(&remaining[..4]).into_owned(),
+                        escape: String::from_utf8_lossy(&remaining[..OCTAL_ESCAPE_BYTE_LEN])
+                            .into_owned(),
                     })?;
                 output.push(decoded);
-                index += 4;
+                index += OCTAL_ESCAPE_BYTE_LEN;
             }
             _ => {
                 return Err(TmuxProtocolError::InvalidOctalEscape {
-                    escape: String::from_utf8_lossy(&remaining[..4]).into_owned(),
+                    escape: String::from_utf8_lossy(&remaining[..OCTAL_ESCAPE_BYTE_LEN])
+                        .into_owned(),
                 });
             }
         }
@@ -386,31 +393,86 @@ pub fn decode_tmux_octal_bytes(input: &[u8]) -> Result<Vec<u8>, TmuxProtocolErro
     Ok(output)
 }
 
-/// Unwraps `tmux` `allow-passthrough` DCS wrappers (`\x1bPtmux;...\x1b\\`) so nested OSC 7501
-/// and other terminal sequences reach the local VT engine cleanly.
+/// Stateful per-pane unwrapper for `tmux` `allow-passthrough` DCS frames (`\x1bPtmux;...\x1b\\`).
 ///
-/// Raw sequences not wrapped in `\x1bPtmux;` pass through unchanged.
-pub fn unwrap_tmux_passthrough_sequences(input: &[u8]) -> Vec<u8> {
-    if !contains_subslice(input, TMUX_DCS_PASSTHROUGH_PREFIX) {
-        return input.to_vec();
+/// Buffers incomplete frames across `%output` chunk boundaries so split OSC 7501 sequences
+/// still arrive intact at the local terminal engine.
+#[derive(Debug, Default, Clone)]
+pub struct TmuxPassthroughUnwrapper {
+    pending: Vec<u8>,
+}
+
+impl TmuxPassthroughUnwrapper {
+    /// Creates an empty passthrough unwrapper.
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    let mut output = Vec::with_capacity(input.len());
-    let mut index = 0;
+    /// Clears any partial buffered frame (called on reconnect or terminal resync).
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
 
-    while index < input.len() {
-        if input[index..].starts_with(TMUX_DCS_PASSTHROUGH_PREFIX) {
-            let body_start = index + TMUX_DCS_PASSTHROUGH_PREFIX.len();
-            if let Some((unwrapped, next_index)) = decode_passthrough_body(input, body_start) {
-                output.extend_from_slice(&unwrapped);
-                index = next_index;
-                continue;
-            }
+    /// Processes the next chunk of raw pane bytes, emitting unwrapped bytes and buffering any trailing partial frame.
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+        if self.pending.is_empty() && !contains_byte(chunk, 0x1b) {
+            return chunk.to_vec();
         }
-        output.push(input[index]);
-        index += 1;
+
+        let mut combined = std::mem::take(&mut self.pending);
+        combined.extend_from_slice(chunk);
+
+        let mut output = Vec::with_capacity(combined.len());
+        let mut index = 0;
+
+        while index < combined.len() {
+            let tail = &combined[index..];
+            if tail.starts_with(TMUX_DCS_PASSTHROUGH_PREFIX) {
+                let body_start = index + TMUX_DCS_PASSTHROUGH_PREFIX.len();
+                match decode_passthrough_body(&combined, body_start) {
+                    PassthroughMatch::Complete {
+                        unwrapped,
+                        next_index,
+                    } => {
+                        output.extend_from_slice(&unwrapped);
+                        index = next_index;
+                        continue;
+                    }
+                    PassthroughMatch::Incomplete => {
+                        if tail.len() <= MAX_PASSTHROUGH_BUFFER_BYTES {
+                            self.pending.extend_from_slice(tail);
+                            break;
+                        }
+                        // Bounded overflow guard: flush raw bytes rather than growing unboundedly.
+                        output.extend_from_slice(tail);
+                        break;
+                    }
+                }
+            }
+
+            if is_proper_prefix_of_passthrough(tail) {
+                self.pending.extend_from_slice(tail);
+                break;
+            }
+
+            output.push(combined[index]);
+            index += 1;
+        }
+
+        output
     }
 
+    /// Flushes any trailing incomplete bytes on stream close.
+    pub fn flush(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// Stateless convenience helper unwrapping complete `\x1bPtmux;...\x1b\\` wrappers from a single slice.
+pub fn unwrap_tmux_passthrough_sequences(input: &[u8]) -> Vec<u8> {
+    let mut unwrapper = TmuxPassthroughUnwrapper::new();
+    let mut output = unwrapper.feed(input);
+    output.extend_from_slice(&unwrapper.flush());
     output
 }
 
@@ -421,13 +483,12 @@ pub fn encode_refresh_client_size(
 ) -> Result<String, TmuxProtocolError> {
     let cols = size.cols();
     let rows = size.rows();
-    if cols == 0 || rows == 0 {
-        return Err(TmuxProtocolError::InvalidTerminalSize { cols, rows });
-    }
     match window_id {
-        Some(win_id) => {
-            validate_window_id(win_id)?;
-            Ok(format!("refresh-client -C {win_id}:{cols}x{rows}\n"))
+        Some(target_window_id) => {
+            validate_window_id(target_window_id)?;
+            Ok(format!(
+                "refresh-client -C {target_window_id}:{cols}x{rows}\n"
+            ))
         }
         None => Ok(format!("refresh-client -C {cols}x{rows}\n")),
     }
@@ -453,7 +514,9 @@ pub fn encode_send_keys_hex(pane_id: &str, bytes: &[u8]) -> Result<Vec<String>, 
 
     let mut commands = Vec::new();
     for chunk in bytes.chunks(MAX_SEND_KEYS_HEX_CHUNK_BYTES) {
-        let mut command = String::with_capacity(24 + pane_id.len() + chunk.len() * 3);
+        let mut command = String::with_capacity(
+            SEND_KEYS_CMD_PREFIX_CAPACITY + pane_id.len() + chunk.len() * HEX_BYTE_FORMAT_LEN,
+        );
         command.push_str("send-keys -t ");
         command.push_str(pane_id);
         command.push_str(" -H");
@@ -474,18 +537,28 @@ pub fn encode_capture_pane(pane_id: &str) -> Result<String, TmuxProtocolError> {
     Ok(format!("capture-pane -t {pane_id} -p -e -J -S -\n"))
 }
 
-/// Encodes `list-panes -a -F ...` covering session, window, pane, working directory, and `pane_dead_status`.
+/// Encodes `list-panes -s -F ...` covering every pane in the attached remote `tmux` session.
+///
+/// Scoped to the attached session (`-s`) because `tmux` Control Mode only streams `%output`
+/// and honors `refresh-client -C` for windows linked to the client's attached session.
 pub fn encode_list_panes() -> String {
-    format!("list-panes -a -F \"{TMUX_PANE_FORMAT_STRING}\"\n")
+    format!("list-panes -s -F \"{TMUX_PANE_FORMAT_STRING}\"\n")
 }
 
-/// Encodes `new-window -P -F ...` to spawn a remote window and atomically return its `TmuxPaneInfo` row.
+/// Encodes `new-window -P -F ...` to spawn a remote `tmux` window and atomically return its `TmuxPaneInfo` row.
 pub fn encode_new_window(
     title: Option<&str>,
     working_directory: Option<&str>,
     program: Option<&str>,
     args: &[String],
 ) -> Result<String, TmuxProtocolError> {
+    if program.is_none() && !args.is_empty() {
+        return Err(TmuxProtocolError::InvalidCommandArgument {
+            argument: args.join(" "),
+            reason: "cannot pass command arguments without an executable program".into(),
+        });
+    }
+
     let mut command = format!("new-window -P -F \"{TMUX_PANE_FORMAT_STRING}\"");
 
     if let Some(window_title) = title {
@@ -508,9 +581,19 @@ pub fn encode_new_window(
 
     if let Some(executable) = program {
         let trimmed = executable.trim();
-        if !trimmed.is_empty() {
-            validate_no_control_chars(trimmed)?;
-            command.push(' ');
+        if trimmed.is_empty() {
+            return Err(TmuxProtocolError::InvalidCommandArgument {
+                argument: executable.to_string(),
+                reason: "program cannot be empty".into(),
+            });
+        }
+        validate_no_control_chars(trimmed)?;
+        command.push_str(" -- ");
+        if args.is_empty() {
+            // Single-argument `tmux new-window` runs via `/bin/sh -c`, so wrap with shell-safe `exec`.
+            let shell_exec = format!("exec {}", quote_tmux_arg(trimmed));
+            command.push_str(&quote_tmux_arg(&shell_exec));
+        } else {
             command.push_str(&quote_tmux_arg(trimmed));
             for arg in args {
                 validate_no_control_chars(arg)?;
@@ -536,7 +619,7 @@ pub fn encode_set_remain_on_exit(
     ))
 }
 
-/// Encodes `kill-pane -t %<pane>` for explicitly closing a remote Session.
+/// Encodes `kill-pane -t %<pane>` for explicitly closing a Code Buddy-spawned remote Session.
 pub fn encode_kill_pane(pane_id: &str) -> Result<String, TmuxProtocolError> {
     validate_pane_id(pane_id)?;
     Ok(format!("kill-pane -t {pane_id}\n"))
@@ -545,6 +628,66 @@ pub fn encode_kill_pane(pane_id: &str) -> Result<String, TmuxProtocolError> {
 /// Encodes `detach-client` so the local app disconnects cleanly while remote `tmux` sessions keep running.
 pub fn encode_detach_client() -> String {
     "detach-client\n".to_string()
+}
+
+/// Parses a single tab-delimited pane row returned by `encode_list_panes()` or `encode_new_window()`.
+pub fn parse_pane_row(line: &str) -> Result<TmuxPaneInfo, TmuxProtocolError> {
+    let columns: Vec<&str> = line.split('\t').collect();
+    if columns.len() != PANE_LIST_COLUMN_COUNT {
+        return Err(TmuxProtocolError::InvalidPaneRow {
+            line: line.to_string(),
+            reason: format!(
+                "expected {PANE_LIST_COLUMN_COUNT} tab-separated columns, found {}",
+                columns.len()
+            ),
+        });
+    }
+
+    let window_id = columns[2];
+    validate_window_id(window_id)?;
+    let pane_id = columns[4];
+    validate_pane_id(pane_id)?;
+
+    let is_dead = match columns[6] {
+        "0" | "" => false,
+        "1" => true,
+        other => {
+            return Err(TmuxProtocolError::InvalidPaneRow {
+                line: line.to_string(),
+                reason: format!("invalid pane_dead value: {other:?}"),
+            });
+        }
+    };
+
+    let dead_status = parse_optional_i32(columns[7], line, "pane_dead_status")?;
+    let dead_signal = parse_optional_i32(columns[8], line, "pane_dead_signal")?;
+
+    let pane_pid =
+        if columns[9].trim().is_empty() {
+            None
+        } else {
+            let pid = columns[9].trim().parse::<u32>().map_err(|_| {
+                TmuxProtocolError::InvalidPaneRow {
+                    line: line.to_string(),
+                    reason: format!("invalid pane_pid: {:?}", columns[9]),
+                }
+            })?;
+            Some(pid)
+        };
+
+    Ok(TmuxPaneInfo {
+        session_id: columns[0].to_string(),
+        session_name: columns[1].to_string(),
+        window_id: window_id.to_string(),
+        window_name: columns[3].to_string(),
+        pane_id: pane_id.to_string(),
+        working_directory: non_empty_string(columns[5]),
+        is_dead,
+        dead_status,
+        dead_signal,
+        pane_pid,
+        current_command: non_empty_string(columns[10]),
+    })
 }
 
 /// Parses tab-delimited pane rows returned by `encode_list_panes()` or `encode_new_window()`.
@@ -560,7 +703,7 @@ pub fn parse_pane_list(lines: &[String]) -> Result<Vec<TmuxPaneInfo>, TmuxProtoc
 }
 
 /// Single-quotes an argument safely for tmux command lines and POSIX shells.
-pub fn quote_tmux_arg(value: &str) -> String {
+pub(crate) fn quote_tmux_arg(value: &str) -> String {
     let mut quoted = String::with_capacity(value.len() + 2);
     quoted.push('\'');
     for ch in value.chars() {
@@ -574,25 +717,38 @@ pub fn quote_tmux_arg(value: &str) -> String {
     quoted
 }
 
-/// Tracks paused remote panes under `pause-after` flow control and emits recovery commands.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Validates a tmux pane identifier (`%<digits>`).
+pub fn validate_pane_id(pane_id: &str) -> Result<(), TmuxProtocolError> {
+    let Some(digits) = pane_id.strip_prefix('%') else {
+        return Err(TmuxProtocolError::InvalidPaneId(pane_id.to_string()));
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(TmuxProtocolError::InvalidPaneId(pane_id.to_string()));
+    }
+    Ok(())
+}
+
+/// Validates a tmux window identifier (`@<digits>`).
+pub fn validate_window_id(window_id: &str) -> Result<(), TmuxProtocolError> {
+    let Some(digits) = window_id.strip_prefix('@') else {
+        return Err(TmuxProtocolError::InvalidWindowId(window_id.to_string()));
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(TmuxProtocolError::InvalidWindowId(window_id.to_string()));
+    }
+    Ok(())
+}
+
+/// Tracks paused remote panes under `pause-after` flow control and emits typed recovery commands.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TmuxFlowController {
-    pause_after_secs: u32,
     paused_panes: BTreeSet<String>,
 }
 
 impl TmuxFlowController {
-    /// Creates a new flow-control tracker configured with `pause_after_secs`.
-    pub fn new(pause_after_secs: u32) -> Self {
-        Self {
-            pause_after_secs,
-            paused_panes: BTreeSet::new(),
-        }
-    }
-
-    /// Returns the configured `pause-after` threshold in seconds.
-    pub const fn pause_after_secs(&self) -> u32 {
-        self.pause_after_secs
+    /// Creates an empty flow-control tracker.
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Returns `true` when `pane_id` is currently paused awaiting snapshot recovery.
@@ -600,18 +756,21 @@ impl TmuxFlowController {
         self.paused_panes.contains(pane_id)
     }
 
-    /// Records `%pause %<pane_id>` and returns recovery commands (`capture-pane` + `continue`).
+    /// Records `%pause %<pane_id>` and returns typed recovery commands (`capture-pane` + `continue`).
     ///
-    /// Returns an empty vector if recovery is already in flight for `pane_id`.
-    pub fn on_pause(&mut self, pane_id: &str) -> Result<Vec<String>, TmuxProtocolError> {
+    /// Returns `Ok(None)` if recovery is already in flight for `pane_id`.
+    pub fn on_pause(
+        &mut self,
+        pane_id: &str,
+    ) -> Result<Option<TmuxPauseRecovery>, TmuxProtocolError> {
         validate_pane_id(pane_id)?;
         if !self.paused_panes.insert(pane_id.to_string()) {
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        Ok(vec![
-            encode_capture_pane(pane_id)?,
-            encode_continue_pane(pane_id)?,
-        ])
+        Ok(Some(TmuxPauseRecovery {
+            capture_command: encode_capture_pane(pane_id)?,
+            continue_command: encode_continue_pane(pane_id)?,
+        }))
     }
 
     /// Clears paused state when tmux emits `%continue %<pane_id>`.
@@ -623,26 +782,6 @@ impl TmuxFlowController {
     pub fn clear(&mut self) {
         self.paused_panes.clear();
     }
-}
-
-fn validate_pane_id(pane_id: &str) -> Result<(), TmuxProtocolError> {
-    let Some(digits) = pane_id.strip_prefix('%') else {
-        return Err(TmuxProtocolError::InvalidPaneId(pane_id.to_string()));
-    };
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(TmuxProtocolError::InvalidPaneId(pane_id.to_string()));
-    }
-    Ok(())
-}
-
-fn validate_window_id(window_id: &str) -> Result<(), TmuxProtocolError> {
-    let Some(digits) = window_id.strip_prefix('@') else {
-        return Err(TmuxProtocolError::InvalidWindowId(window_id.to_string()));
-    };
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(TmuxProtocolError::InvalidWindowId(window_id.to_string()));
-    }
-    Ok(())
 }
 
 fn validate_no_control_chars(value: &str) -> Result<(), TmuxProtocolError> {
@@ -666,23 +805,32 @@ fn octal_digit(byte: u8) -> Option<u8> {
     }
 }
 
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+fn contains_byte(haystack: &[u8], target: u8) -> bool {
+    haystack.contains(&target)
 }
 
-fn decode_passthrough_body(input: &[u8], body_start: usize) -> Option<(Vec<u8>, usize)> {
+fn is_proper_prefix_of_passthrough(tail: &[u8]) -> bool {
+    !tail.is_empty()
+        && tail.len() < TMUX_DCS_PASSTHROUGH_PREFIX.len()
+        && TMUX_DCS_PASSTHROUGH_PREFIX.starts_with(tail)
+}
+
+enum PassthroughMatch {
+    Complete {
+        unwrapped: Vec<u8>,
+        next_index: usize,
+    },
+    Incomplete,
+}
+
+fn decode_passthrough_body(input: &[u8], body_start: usize) -> PassthroughMatch {
     let mut unwrapped = Vec::new();
     let mut cursor = body_start;
 
     while cursor < input.len() {
         if input[cursor] == 0x1b {
             if cursor + 1 >= input.len() {
-                return None;
+                return PassthroughMatch::Incomplete;
             }
             match input[cursor + 1] {
                 // Doubled ESC inside tmux DCS passthrough represents a single inner ESC.
@@ -692,7 +840,10 @@ fn decode_passthrough_body(input: &[u8], body_start: usize) -> Option<(Vec<u8>, 
                 }
                 // Single ESC followed by '\' terminates the outer DCS passthrough wrapper.
                 b'\\' => {
-                    return Some((unwrapped, cursor + 2));
+                    return PassthroughMatch::Complete {
+                        unwrapped,
+                        next_index: cursor + 2,
+                    };
                 }
                 other => {
                     unwrapped.push(0x1b);
@@ -706,45 +857,42 @@ fn decode_passthrough_body(input: &[u8], body_start: usize) -> Option<(Vec<u8>, 
         }
     }
 
-    None
+    PassthroughMatch::Incomplete
+}
+
+fn strip_block_closer_prefix(line: &str) -> Option<(bool, &str)> {
+    if let Some(rest) = line.strip_prefix("%end ") {
+        Some((false, rest))
+    } else {
+        line.strip_prefix("%error ").map(|rest| (true, rest))
+    }
 }
 
 fn parse_block_header(line: &str, rest: &str) -> Result<(u64, u64, u64), TmuxProtocolError> {
     let mut parts = rest.split_whitespace();
-    let timestamp = parts
-        .next()
-        .ok_or_else(|| TmuxProtocolError::MalformedNotification {
-            line: line.to_string(),
-            reason: "missing block timestamp".into(),
-        })?
-        .parse::<u64>()
-        .map_err(|_| TmuxProtocolError::MalformedNotification {
-            line: line.to_string(),
-            reason: "invalid block timestamp".into(),
-        })?;
-    let command_number = parts
-        .next()
-        .ok_or_else(|| TmuxProtocolError::MalformedNotification {
-            line: line.to_string(),
-            reason: "missing command number".into(),
-        })?
-        .parse::<u64>()
-        .map_err(|_| TmuxProtocolError::MalformedNotification {
-            line: line.to_string(),
-            reason: "invalid command number".into(),
-        })?;
-    let flags = parts
-        .next()
-        .ok_or_else(|| TmuxProtocolError::MalformedNotification {
-            line: line.to_string(),
-            reason: "missing block flags".into(),
-        })?
-        .parse::<u64>()
-        .map_err(|_| TmuxProtocolError::MalformedNotification {
-            line: line.to_string(),
-            reason: "invalid block flags".into(),
-        })?;
+    let timestamp = next_header_u64(&mut parts, line, "block timestamp")?;
+    let command_number = next_header_u64(&mut parts, line, "command number")?;
+    let flags = next_header_u64(&mut parts, line, "block flags")?;
     Ok((timestamp, command_number, flags))
+}
+
+fn next_header_u64<'a>(
+    parts: &mut impl Iterator<Item = &'a str>,
+    line: &str,
+    label: &str,
+) -> Result<u64, TmuxProtocolError> {
+    let token = parts
+        .next()
+        .ok_or_else(|| TmuxProtocolError::MalformedNotification {
+            line: line.to_string(),
+            reason: format!("missing {label}"),
+        })?;
+    token
+        .parse::<u64>()
+        .map_err(|_| TmuxProtocolError::MalformedNotification {
+            line: line.to_string(),
+            reason: format!("invalid {label}"),
+        })
 }
 
 fn parse_output_notification(rest: &[u8]) -> Result<TmuxControlEvent, TmuxProtocolError> {
@@ -793,17 +941,7 @@ fn parse_extended_output_notification(rest: &[u8]) -> Result<TmuxControlEvent, T
             reason: "missing pane id".into(),
         })?;
     validate_pane_id(pane_id)?;
-    let age_ms = fields
-        .next()
-        .ok_or_else(|| TmuxProtocolError::MalformedNotification {
-            line: format!("%extended-output {header}"),
-            reason: "missing age_ms".into(),
-        })?
-        .parse::<u64>()
-        .map_err(|_| TmuxProtocolError::MalformedNotification {
-            line: format!("%extended-output {header}"),
-            reason: "invalid age_ms".into(),
-        })?;
+    let age_ms = next_header_u64(&mut fields, &format!("%extended-output {header}"), "age_ms")?;
 
     let encoded_payload = &rest[sep_pos + separator.len()..];
     let bytes = decode_tmux_octal_bytes(encoded_payload)?;
@@ -826,15 +964,17 @@ fn parse_text_notification(line: &str) -> Result<Option<TmuxControlEvent>, TmuxP
 
     let event = match kind {
         "%window-add" => {
-            validate_window_id(payload)?;
+            let window_id = first_token(payload, line, "window id")?;
+            validate_window_id(window_id)?;
             TmuxControlEvent::WindowAdd {
-                window_id: payload.to_string(),
+                window_id: window_id.to_string(),
             }
         }
         "%window-close" => {
-            validate_window_id(payload)?;
+            let window_id = first_token(payload, line, "window id")?;
+            validate_window_id(window_id)?;
             TmuxControlEvent::WindowClose {
-                window_id: payload.to_string(),
+                window_id: window_id.to_string(),
             }
         }
         "%window-renamed" => {
@@ -892,15 +1032,17 @@ fn parse_text_notification(line: &str) -> Result<Option<TmuxControlEvent>, TmuxP
             session_name: payload.to_string(),
         },
         "%pause" => {
-            validate_pane_id(payload)?;
+            let pane_id = first_token(payload, line, "pane id")?;
+            validate_pane_id(pane_id)?;
             TmuxControlEvent::Pause {
-                pane_id: payload.to_string(),
+                pane_id: pane_id.to_string(),
             }
         }
         "%continue" => {
-            validate_pane_id(payload)?;
+            let pane_id = first_token(payload, line, "pane id")?;
+            validate_pane_id(pane_id)?;
             TmuxControlEvent::Continue {
-                pane_id: payload.to_string(),
+                pane_id: pane_id.to_string(),
             }
         }
         "%exit" => {
@@ -922,72 +1064,36 @@ fn parse_text_notification(line: &str) -> Result<Option<TmuxControlEvent>, TmuxP
     Ok(Some(event))
 }
 
-fn parse_pane_row(line: &str) -> Result<TmuxPaneInfo, TmuxProtocolError> {
-    let columns: Vec<&str> = line.split('\t').collect();
-    if columns.len() != PANE_LIST_COLUMN_COUNT {
-        return Err(TmuxProtocolError::InvalidPaneRow {
+fn first_token<'a>(
+    payload: &'a str,
+    line: &str,
+    label: &str,
+) -> Result<&'a str, TmuxProtocolError> {
+    payload
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| TmuxProtocolError::MalformedNotification {
             line: line.to_string(),
-            reason: format!(
-                "expected {PANE_LIST_COLUMN_COUNT} tab-separated columns, found {}",
-                columns.len()
-            ),
-        });
+            reason: format!("missing {label}"),
+        })
+}
+
+fn parse_optional_i32(
+    raw: &str,
+    line: &str,
+    field: &str,
+) -> Result<Option<i32>, TmuxProtocolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
     }
-
-    let window_id = columns[2];
-    validate_window_id(window_id)?;
-    let pane_id = columns[4];
-    validate_pane_id(pane_id)?;
-
-    let is_dead = match columns[6] {
-        "0" | "" => false,
-        "1" => true,
-        other => {
-            return Err(TmuxProtocolError::InvalidPaneRow {
-                line: line.to_string(),
-                reason: format!("invalid pane_dead value: {other:?}"),
-            });
-        }
-    };
-
-    let dead_status =
-        if columns[7].trim().is_empty() {
-            None
-        } else {
-            let code = columns[7].trim().parse::<i32>().map_err(|_| {
-                TmuxProtocolError::InvalidPaneRow {
-                    line: line.to_string(),
-                    reason: format!("invalid pane_dead_status: {:?}", columns[7]),
-                }
-            })?;
-            Some(code)
-        };
-
-    let pane_pid =
-        if columns[8].trim().is_empty() {
-            None
-        } else {
-            let pid = columns[8].trim().parse::<u32>().map_err(|_| {
-                TmuxProtocolError::InvalidPaneRow {
-                    line: line.to_string(),
-                    reason: format!("invalid pane_pid: {:?}", columns[8]),
-                }
-            })?;
-            Some(pid)
-        };
-
-    Ok(TmuxPaneInfo {
-        session_id: columns[0].to_string(),
-        session_name: columns[1].to_string(),
-        window_id: window_id.to_string(),
-        window_name: columns[3].to_string(),
-        pane_id: pane_id.to_string(),
-        working_directory: non_empty_string(columns[5]),
-        is_dead,
-        dead_status,
-        pane_pid,
-        current_command: non_empty_string(columns[9]),
-    })
+    trimmed
+        .parse::<i32>()
+        .map(Some)
+        .map_err(|_| TmuxProtocolError::InvalidPaneRow {
+            line: line.to_string(),
+            reason: format!("invalid {field}: {raw:?}"),
+        })
 }
 
 fn non_empty_string(value: &str) -> Option<String> {
