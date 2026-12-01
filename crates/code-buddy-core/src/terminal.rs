@@ -1,4 +1,6 @@
 use crate::error::CoreError;
+#[cfg(any(test, feature = "sim"))]
+use crate::state_detector::OscSignalScanner;
 
 /// Default foreground color for unstyled terminal cells (soft off-white).
 pub const DEFAULT_TERMINAL_FG: TerminalRgb = TerminalRgb {
@@ -24,6 +26,12 @@ pub const DEFAULT_TERMINAL_CURSOR: TerminalRgb = TerminalRgb {
 /// Standard 8-column terminal horizontal tab stop interval.
 #[cfg(any(test, feature = "sim"))]
 const TAB_STOP_COLUMNS: u16 = 8;
+/// ASCII Escape byte (`ESC`) used to parse control sequences in `SimTerminalBackend`.
+#[cfg(any(test, feature = "sim"))]
+const ASCII_ESC: u8 = 0x1B;
+/// ASCII Bell byte (`BEL`), which terminates OSC sequences.
+#[cfg(any(test, feature = "sim"))]
+const ASCII_BEL: u8 = 0x07;
 
 /// 24-bit sRGB color for terminal cell foregrounds, backgrounds, and cursors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +209,45 @@ pub enum TerminalScroll {
     Bottom,
 }
 
+/// ConEmu / Ghostty OSC 9;4 progress bar state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalProgressState {
+    Remove,
+    Set,
+    Error,
+    Indeterminate,
+    Pause,
+}
+
+/// Program lifecycle state reported via OSC 7501 (`ESC ] 7501 ; state=... ST`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramStatusState {
+    Idle,
+    Working,
+    Done,
+    Blocked,
+    Error,
+    Clear,
+}
+
+/// Structured status update emitted by an agent over OSC 7501.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramStatusEvent {
+    pub state: ProgramStatusState,
+    pub kind: Option<String>,
+    pub progress: Option<u8>,
+    pub message: Option<String>,
+}
+
+/// Semantic shell prompt and command boundary event reported via OSC 133.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellIntegrationEvent {
+    PromptStart,
+    CommandStart,
+    CommandExecuted,
+    CommandFinished { exit_code: Option<i32> },
+}
+
 /// Side-effect event emitted by a terminal engine while parsing VT bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalEvent {
@@ -208,8 +255,16 @@ pub enum TerminalEvent {
     Bell,
     PtyWrite(Vec<u8>),
     WorkingDirectoryChanged(String),
-    DesktopNotification { title: String, body: String },
-    ProgressReport { progress: Option<u8> },
+    DesktopNotification {
+        title: String,
+        body: String,
+    },
+    ProgressReport {
+        state: TerminalProgressState,
+        progress: Option<u8>,
+    },
+    ProgramStatus(ProgramStatusEvent),
+    ShellIntegration(ShellIntegrationEvent),
 }
 
 /// Headless virtual terminal emulation seam (`libghostty-vt 1.0`, `alacritty_terminal`, or sim).
@@ -283,6 +338,7 @@ pub struct SimTerminalBackend {
     cursor_col: u16,
     cursor_row: u16,
     events: Vec<TerminalEvent>,
+    signal_scanner: OscSignalScanner,
     bracketed_paste: bool,
     application_cursor_keys: bool,
     focus_reporting: bool,
@@ -299,6 +355,7 @@ impl SimTerminalBackend {
             cursor_col: 0,
             cursor_row: 0,
             events: Vec::new(),
+            signal_scanner: OscSignalScanner::new(),
             bracketed_paste: false,
             application_cursor_keys: false,
             focus_reporting: false,
@@ -353,16 +410,35 @@ impl SimTerminalBackend {
             self.cursor_col = next_col;
         }
     }
+
+    fn apply_dec_private_modes(&mut self, params: &[u8], enabled: bool) {
+        let Some(rest) = params.strip_prefix(b"?") else {
+            return;
+        };
+        let Ok(list) = std::str::from_utf8(rest) else {
+            return;
+        };
+        for mode in list.split(';') {
+            match mode {
+                "1" => self.application_cursor_keys = enabled,
+                "1004" => self.focus_reporting = enabled,
+                "2004" => self.bracketed_paste = enabled,
+                _ => {}
+            }
+        }
+    }
 }
 
 #[cfg(any(test, feature = "sim"))]
 impl TerminalBackend for SimTerminalBackend {
     fn feed_bytes(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
+        // Emit all Layer 1 state signals (including BEL) via the shared chunk-safe scanner.
+        self.signal_scanner.feed(bytes, &mut self.events);
+
         let mut index = 0;
         while index < bytes.len() {
             match bytes[index] {
-                0x07 => {
-                    self.events.push(TerminalEvent::Bell);
+                ASCII_BEL => {
                     index += 1;
                 }
                 b'\r' => {
@@ -384,7 +460,7 @@ impl TerminalBackend for SimTerminalBackend {
                     self.cursor_col = self.cursor_col.saturating_sub(1);
                     index += 1;
                 }
-                0x1B => {
+                ASCII_ESC => {
                     if bytes.get(index + 1) == Some(&b']') {
                         // Parse OSC sequence terminated by BEL (0x07) or ST (ESC \).
                         let payload_start = index + 2;
@@ -393,13 +469,13 @@ impl TerminalBackend for SimTerminalBackend {
                         let mut payload_end = bytes.len();
                         let mut terminated = false;
                         while cursor < bytes.len() {
-                            if bytes[cursor] == 0x07 {
+                            if bytes[cursor] == ASCII_BEL {
                                 payload_end = cursor;
                                 end_index = cursor + 1;
                                 terminated = true;
                                 break;
                             }
-                            if bytes[cursor] == 0x1B && bytes.get(cursor + 1) == Some(&b'\\') {
+                            if bytes[cursor] == ASCII_ESC && bytes.get(cursor + 1) == Some(&b'\\') {
                                 payload_end = cursor;
                                 end_index = cursor + 2;
                                 terminated = true;
@@ -426,6 +502,24 @@ impl TerminalBackend for SimTerminalBackend {
                             }
                         }
                         index = end_index;
+                    } else if bytes.get(index + 1) == Some(&b'P') {
+                        // Consume DCS payload (such as tmux passthrough) through ST (ESC \), skipping doubled ESC.
+                        let mut cursor = index + 2;
+                        let mut end_index = bytes.len();
+                        while cursor < bytes.len() {
+                            if bytes[cursor] == ASCII_ESC {
+                                if bytes.get(cursor + 1) == Some(&b'\\') {
+                                    end_index = cursor + 2;
+                                    break;
+                                }
+                                if bytes.get(cursor + 1) == Some(&ASCII_ESC) {
+                                    cursor += 2;
+                                    continue;
+                                }
+                            }
+                            cursor += 1;
+                        }
+                        index = end_index;
                     } else if bytes.get(index + 1) == Some(&b'[') {
                         // Parse CSI sequence until final byte in 0x40..=0x7E.
                         let param_start = index + 2;
@@ -436,8 +530,11 @@ impl TerminalBackend for SimTerminalBackend {
                         if cursor < bytes.len() {
                             let final_byte = bytes[cursor];
                             let params = &bytes[param_start..cursor];
-                            if final_byte == b'J' && params == b"2" {
-                                self.clear_grid();
+                            match final_byte {
+                                b'J' if params == b"2" => self.clear_grid(),
+                                b'h' => self.apply_dec_private_modes(params, true),
+                                b'l' => self.apply_dec_private_modes(params, false),
+                                _ => {}
                             }
                             index = cursor + 1;
                         } else {

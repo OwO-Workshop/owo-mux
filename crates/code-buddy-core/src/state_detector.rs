@@ -1,0 +1,923 @@
+use crate::domain::SessionStatus;
+use crate::session_backend::SessionProcessLiveness;
+use crate::terminal::{
+    ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent, TerminalEvent,
+    TerminalProgressState,
+};
+
+/// Capability response written back to the PTY when an agent probes OSC 7501 (`ESC ] 7501 ; ? ST`).
+pub const OSC_7501_CAPABILITY_RESPONSE: &[u8] =
+    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
+/// DECSET 1004 sequence sent to a PTY when its Session gains keyboard and window focus.
+pub const FOCUS_IN_SEQUENCE: &[u8] = b"\x1b[I";
+/// DECSET 1004 sequence sent to a PTY when its Session loses focus (pane switch or window blur).
+pub const FOCUS_OUT_SEQUENCE: &[u8] = b"\x1b[O";
+/// Sustained PTY output silence before Layer 3 falls back from `Running` to `NeedsAttention` / `Stopped`.
+pub const SILENCE_DEBOUNCE_MS: u64 = 3_500;
+/// Grace window after pressing Enter so silent LLM thinking stays `Running` before the first token.
+pub const POST_ENTER_GRACE_MS: u64 = 20_000;
+/// Rolling time window used to classify PTY output bursts as active work.
+pub const OUTPUT_ACTIVITY_WINDOW_MS: u64 = 1_000;
+/// Minimum output bytes inside `OUTPUT_ACTIVITY_WINDOW_MS` to mark a Session as actively working.
+pub const OUTPUT_BURST_THRESHOLD_BYTES: usize = 16;
+
+/// Maximum bytes buffered for a single OSC or DCS control sequence before discarding it safely.
+const MAX_CONTROL_SEQUENCE_BYTES: usize = 8_192;
+/// Maximum valid percentage for OSC 7501 and OSC 9;4 progress indicators.
+const MAX_PROGRESS_PERCENT: u8 = 100;
+/// ASCII Escape byte (`ESC`).
+const ASCII_ESC: u8 = 0x1B;
+/// ASCII Bell byte (`BEL`), used both as standalone bell and as an OSC terminator.
+const ASCII_BEL: u8 = 0x07;
+/// ASCII Cancel byte (`CAN`), which aborts an in-progress control sequence per ECMA-48.
+const ASCII_CAN: u8 = 0x18;
+/// ASCII Substitute byte (`SUB`), which aborts an in-progress control sequence per ECMA-48.
+const ASCII_SUB: u8 = 0x1A;
+/// Prefix used by `tmux` DCS passthrough sequences (`ESC P tmux ; ... ESC \`).
+const TMUX_DCS_PREFIX: &[u8] = b"tmux;";
+/// Maximum nesting depth when unwrapping `tmux` DCS passthrough payloads.
+const MAX_DCS_UNWRAP_DEPTH: u8 = 2;
+/// Base64 sextet offset for lowercase ASCII letters (`a`..=`z`).
+const BASE64_LOWERCASE_OFFSET: u8 = 26;
+/// Base64 sextet offset for ASCII digits (`0`..=`9`).
+const BASE64_DIGIT_OFFSET: u8 = 52;
+/// Base64 sextet value for `+` and URL-safe `-`.
+const BASE64_PLUS_VALUE: u8 = 62;
+/// Base64 sextet value for `/` and URL-safe `_`.
+const BASE64_SLASH_VALUE: u8 = 63;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ScannerState {
+    #[default]
+    Ground,
+    Escape,
+    Osc,
+    OscEscape,
+    Dcs,
+    DcsEscape,
+    IgnoredOsc,
+    IgnoredOscEscape,
+    IgnoredDcs,
+    IgnoredDcsEscape,
+}
+
+/// Chunk-safe, stream-ordered parser for BEL, OSC 7501, OSC 133, OSC 9 / 9;4 / 777, and `tmux` DCS passthrough.
+///
+/// Running one shared scanner across both `GhosttyTerminalBackend` and `SimTerminalBackend`
+/// guarantees identical byte-order event delivery in production and sim tests.
+#[derive(Debug, Clone, Default)]
+pub struct OscSignalScanner {
+    state: ScannerState,
+    buffer: Vec<u8>,
+}
+
+impl OscSignalScanner {
+    /// Creates a new streaming signal scanner starting in ground state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds raw PTY output bytes across arbitrary chunk boundaries and appends decoded events in stream order.
+    pub fn feed(&mut self, bytes: &[u8], out_events: &mut Vec<TerminalEvent>) {
+        self.feed_with_depth(bytes, out_events, 0);
+    }
+
+    fn feed_with_depth(&mut self, bytes: &[u8], out_events: &mut Vec<TerminalEvent>, depth: u8) {
+        for &byte in bytes {
+            self.step_byte(byte, out_events, depth);
+        }
+    }
+
+    fn enter_escape_dispatch(&mut self, byte: u8, fallback_state: ScannerState) {
+        match byte {
+            b']' => {
+                self.buffer.clear();
+                self.state = ScannerState::Osc;
+            }
+            b'P' => {
+                self.buffer.clear();
+                self.state = ScannerState::Dcs;
+            }
+            ASCII_ESC => {
+                self.buffer.clear();
+                self.state = ScannerState::Escape;
+            }
+            _ => {
+                self.buffer.clear();
+                self.state = fallback_state;
+            }
+        }
+    }
+
+    fn step_byte(&mut self, byte: u8, out_events: &mut Vec<TerminalEvent>, depth: u8) {
+        match self.state {
+            ScannerState::Ground => match byte {
+                ASCII_ESC => self.state = ScannerState::Escape,
+                ASCII_BEL => out_events.push(TerminalEvent::Bell),
+                _ => {}
+            },
+            ScannerState::Escape => {
+                self.enter_escape_dispatch(byte, ScannerState::Ground);
+            }
+            ScannerState::Osc => match byte {
+                ASCII_BEL => {
+                    self.dispatch_osc(out_events);
+                    self.buffer.clear();
+                    self.state = ScannerState::Ground;
+                }
+                ASCII_ESC => {
+                    self.state = ScannerState::OscEscape;
+                }
+                // Abort malformed or unterminated OSC payloads on ECMA-48 cancel or line breaks.
+                ASCII_CAN | ASCII_SUB | b'\r' | b'\n' => {
+                    self.buffer.clear();
+                    self.state = ScannerState::Ground;
+                }
+                _ => {
+                    if self.buffer.len() < MAX_CONTROL_SEQUENCE_BYTES {
+                        self.buffer.push(byte);
+                    } else {
+                        self.buffer.clear();
+                        self.state = ScannerState::IgnoredOsc;
+                    }
+                }
+            },
+            ScannerState::OscEscape => {
+                if byte == b'\\' {
+                    self.dispatch_osc(out_events);
+                    self.buffer.clear();
+                    self.state = ScannerState::Ground;
+                } else {
+                    self.enter_escape_dispatch(byte, ScannerState::Ground);
+                }
+            }
+            ScannerState::Dcs => match byte {
+                ASCII_ESC => {
+                    self.state = ScannerState::DcsEscape;
+                }
+                ASCII_CAN | ASCII_SUB => {
+                    self.buffer.clear();
+                    self.state = ScannerState::Ground;
+                }
+                _ => {
+                    if self.buffer.len() < MAX_CONTROL_SEQUENCE_BYTES {
+                        self.buffer.push(byte);
+                    } else {
+                        self.buffer.clear();
+                        self.state = ScannerState::IgnoredDcs;
+                    }
+                }
+            },
+            ScannerState::DcsEscape => match byte {
+                b'\\' => {
+                    self.dispatch_dcs(out_events, depth);
+                    self.buffer.clear();
+                    self.state = ScannerState::Ground;
+                }
+                ASCII_ESC => {
+                    // Doubled ESC inside `tmux;` DCS passthrough represents a literal ESC byte.
+                    if self.buffer.len() + 2 <= MAX_CONTROL_SEQUENCE_BYTES {
+                        self.buffer.push(ASCII_ESC);
+                        self.buffer.push(ASCII_ESC);
+                        self.state = ScannerState::Dcs;
+                    } else {
+                        self.buffer.clear();
+                        self.state = ScannerState::IgnoredDcs;
+                    }
+                }
+                _ => {
+                    self.enter_escape_dispatch(byte, ScannerState::Ground);
+                }
+            },
+            ScannerState::IgnoredOsc => match byte {
+                ASCII_BEL | ASCII_CAN | ASCII_SUB | b'\r' | b'\n' => {
+                    self.state = ScannerState::Ground;
+                }
+                ASCII_ESC => {
+                    self.state = ScannerState::IgnoredOscEscape;
+                }
+                _ => {}
+            },
+            ScannerState::IgnoredOscEscape => match byte {
+                b'\\' => self.state = ScannerState::Ground,
+                ASCII_ESC => self.state = ScannerState::IgnoredOscEscape,
+                _ => self.enter_escape_dispatch(byte, ScannerState::IgnoredOsc),
+            },
+            ScannerState::IgnoredDcs => match byte {
+                ASCII_CAN | ASCII_SUB => {
+                    self.state = ScannerState::Ground;
+                }
+                ASCII_ESC => {
+                    self.state = ScannerState::IgnoredDcsEscape;
+                }
+                _ => {}
+            },
+            ScannerState::IgnoredDcsEscape => match byte {
+                b'\\' => self.state = ScannerState::Ground,
+                ASCII_ESC => self.state = ScannerState::IgnoredDcsEscape,
+                _ => self.enter_escape_dispatch(byte, ScannerState::IgnoredDcs),
+            },
+        }
+    }
+
+    fn dispatch_osc(&self, out_events: &mut Vec<TerminalEvent>) {
+        let Ok(body) = std::str::from_utf8(&self.buffer) else {
+            return;
+        };
+        let Some((code, payload)) = body.split_once(';') else {
+            return;
+        };
+
+        match code {
+            "7501" => {
+                if let Some(event) = parse_osc_7501(payload) {
+                    out_events.push(event);
+                }
+            }
+            "133" => {
+                if let Some(event) = parse_osc_133(payload) {
+                    out_events.push(TerminalEvent::ShellIntegration(event));
+                }
+            }
+            "9" => {
+                if let Some(event) = parse_osc_9(payload) {
+                    out_events.push(event);
+                }
+            }
+            "777" => {
+                if let Some(event) = parse_osc_777(payload) {
+                    out_events.push(event);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch_dcs(&self, out_events: &mut Vec<TerminalEvent>, depth: u8) {
+        if depth >= MAX_DCS_UNWRAP_DEPTH {
+            return;
+        }
+        let Some(escaped_inner) = self.buffer.strip_prefix(TMUX_DCS_PREFIX) else {
+            return;
+        };
+
+        let mut unwrapped = Vec::with_capacity(escaped_inner.len());
+        let mut index = 0;
+        while index < escaped_inner.len() {
+            if escaped_inner[index] == ASCII_ESC && escaped_inner.get(index + 1) == Some(&ASCII_ESC)
+            {
+                unwrapped.push(ASCII_ESC);
+                index += 2;
+            } else {
+                unwrapped.push(escaped_inner[index]);
+                index += 1;
+            }
+        }
+
+        let mut inner_scanner = Self::new();
+        inner_scanner.feed_with_depth(&unwrapped, out_events, depth + 1);
+    }
+}
+
+/// Parses an OSC 7501 payload (`?` capability query or `key=value[:key=value]...` state update).
+fn parse_osc_7501(payload: &str) -> Option<TerminalEvent> {
+    let trimmed = payload.trim();
+    if trimmed == "?" {
+        return Some(TerminalEvent::PtyWrite(
+            OSC_7501_CAPABILITY_RESPONSE.to_vec(),
+        ));
+    }
+
+    let mut state: Option<ProgramStatusState> = None;
+    let mut kind: Option<String> = None;
+    let mut progress: Option<u8> = None;
+    let mut message: Option<String> = None;
+
+    for pair in trimmed.split(':') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        match key {
+            "state" => {
+                state = match value {
+                    "idle" => Some(ProgramStatusState::Idle),
+                    "working" => Some(ProgramStatusState::Working),
+                    "done" => Some(ProgramStatusState::Done),
+                    "blocked" => Some(ProgramStatusState::Blocked),
+                    "error" => Some(ProgramStatusState::Error),
+                    "clear" => Some(ProgramStatusState::Clear),
+                    _ => None,
+                };
+            }
+            "kind" if !value.trim().is_empty() => {
+                kind = Some(value.trim().to_string());
+            }
+            "progress" => {
+                if let Ok(parsed) = value.parse::<u8>()
+                    && parsed <= MAX_PROGRESS_PERCENT
+                {
+                    progress = Some(parsed);
+                }
+            }
+            "msg" if !value.is_empty() => {
+                message = decode_osc_7501_message(value);
+            }
+            _ => {}
+        }
+    }
+
+    let state = state?;
+    Some(TerminalEvent::ProgramStatus(ProgramStatusEvent {
+        state,
+        kind,
+        progress,
+        message,
+    }))
+}
+
+/// Decodes an OSC 7501 `msg=<b64>` field, falling back to plain text if decoded bytes contain control chars.
+fn decode_osc_7501_message(raw: &str) -> Option<String> {
+    if let Some(decoded_bytes) = decode_base64(raw)
+        && let Ok(text) = String::from_utf8(decoded_bytes)
+        && !text
+            .chars()
+            .any(|ch| ch.is_control() && !ch.is_whitespace())
+    {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Hand-rolled standard/URL-safe base64 decoder avoiding an extra crate dependency (PROG-027).
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_CONTROL_SEQUENCE_BYTES || bytes.len() % 4 == 1 {
+        return None;
+    }
+
+    let capacity = (bytes.len() / 4).checked_mul(3)?.checked_add(3)?;
+    let mut output = Vec::with_capacity(capacity);
+    let mut quartet = [0u8; 4];
+    let mut count = 0usize;
+    let mut saw_padding = false;
+
+    for &byte in bytes {
+        if byte == b'=' {
+            saw_padding = true;
+            continue;
+        }
+        if saw_padding {
+            return None;
+        }
+        let sextet = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + BASE64_LOWERCASE_OFFSET,
+            b'0'..=b'9' => byte - b'0' + BASE64_DIGIT_OFFSET,
+            b'+' | b'-' => BASE64_PLUS_VALUE,
+            b'/' | b'_' => BASE64_SLASH_VALUE,
+            _ => return None,
+        };
+        quartet[count] = sextet;
+        count += 1;
+        if count == 4 {
+            output.push((quartet[0] << 2) | (quartet[1] >> 4));
+            output.push((quartet[1] << 4) | (quartet[2] >> 2));
+            output.push((quartet[2] << 6) | quartet[3]);
+            count = 0;
+        }
+    }
+
+    match count {
+        0 => Some(output),
+        2 => {
+            output.push((quartet[0] << 2) | (quartet[1] >> 4));
+            Some(output)
+        }
+        3 => {
+            output.push((quartet[0] << 2) | (quartet[1] >> 4));
+            output.push((quartet[1] << 4) | (quartet[2] >> 2));
+            Some(output)
+        }
+        _ => None,
+    }
+}
+
+/// Parses FinalTerm / FreeDesktop semantic shell prompts (`OSC 133 ; A|B|C|D[;exit_code]`).
+fn parse_osc_133(payload: &str) -> Option<ShellIntegrationEvent> {
+    let mut parts = payload.split(';');
+    let marker = parts.next()?.trim();
+    match marker {
+        "A" => Some(ShellIntegrationEvent::PromptStart),
+        "B" => Some(ShellIntegrationEvent::CommandStart),
+        "C" => Some(ShellIntegrationEvent::CommandExecuted),
+        "D" => {
+            let exit_code = parts.next().and_then(|raw| raw.trim().parse::<i32>().ok());
+            Some(ShellIntegrationEvent::CommandFinished { exit_code })
+        }
+        _ => None,
+    }
+}
+
+/// Parses OSC 9 payloads: `9;4;<state>[;<progress>]` (ConEmu progress) or `9;<message>` (notification).
+fn parse_osc_9(payload: &str) -> Option<TerminalEvent> {
+    if let Some(progress_rest) = payload.strip_prefix("4;") {
+        let mut parts = progress_rest.split(';');
+        let state_code = parts.next()?.trim();
+        let state = match state_code {
+            "0" => TerminalProgressState::Remove,
+            "1" => TerminalProgressState::Set,
+            "2" => TerminalProgressState::Error,
+            "3" => TerminalProgressState::Indeterminate,
+            "4" => TerminalProgressState::Pause,
+            _ => return None,
+        };
+        let progress = parts
+            .next()
+            .and_then(|raw| raw.trim().parse::<u8>().ok())
+            .filter(|&value| value <= MAX_PROGRESS_PERCENT);
+        return Some(TerminalEvent::ProgressReport { state, progress });
+    }
+
+    // OSC 9;9;<path> is ConEmu's working-directory notification, not a user alert.
+    if payload.starts_with("9;") {
+        return None;
+    }
+
+    let body = payload.trim();
+    if body.is_empty() {
+        return None;
+    }
+    Some(TerminalEvent::DesktopNotification {
+        title: String::new(),
+        body: body.to_string(),
+    })
+}
+
+/// Parses rxvt-unicode / Ghostty desktop notification sequences (`OSC 777 ; notify ; <title> ; <body>`).
+fn parse_osc_777(payload: &str) -> Option<TerminalEvent> {
+    let rest = payload.strip_prefix("notify;")?;
+    let (title, body) = rest.split_once(';').unwrap_or((rest, ""));
+    let title = title.trim();
+    let body = body.trim();
+    if title.is_empty() && body.is_empty() {
+        return None;
+    }
+    Some(TerminalEvent::DesktopNotification {
+        title: title.to_string(),
+        body: body.to_string(),
+    })
+}
+
+/// Maps a process exit code into the canonical terminal Session status (`0` / `None` -> `Stopped`, non-zero -> `Error`).
+pub const fn status_for_exit_code(exit_code: Option<i32>) -> SessionStatus {
+    match exit_code {
+        Some(0) | None => SessionStatus::Stopped,
+        Some(_) => SessionStatus::Error,
+    }
+}
+
+/// Per-Session 4-layer zero-prompt-injection state machine (`Running`, `NeedsAttention`, `Stopped`, `Error`).
+///
+/// Higher layers override lower layers when active:
+/// - Layer 1: OSC 7501, OSC 9;4, OSC 9 / 777 notifications, OSC 133, and BEL.
+/// - Layer 2: Local `tcgetpgrp` foreground process liveness and PTY exit codes.
+/// - Layer 3: PTY byte-activity bursts, post-Enter LLM grace window, and silence debounce.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionStateDetector {
+    status: SessionStatus,
+    is_focused: bool,
+    exited: bool,
+    osc7501_active: bool,
+    progress_active: bool,
+    shell_at_prompt: bool,
+    unread_completion: bool,
+    attention_from_silence: bool,
+    had_work: bool,
+    last_liveness: Option<SessionProcessLiveness>,
+    last_output_ms: Option<u64>,
+    activity_window_start_ms: u64,
+    activity_window_bytes: usize,
+    enter_grace_until_ms: Option<u64>,
+}
+
+impl SessionStateDetector {
+    /// Creates a new detector starting in `Running` for a freshly spawned Session.
+    pub fn new(is_focused: bool) -> Self {
+        Self {
+            status: SessionStatus::Running,
+            is_focused,
+            exited: false,
+            osc7501_active: false,
+            progress_active: false,
+            shell_at_prompt: false,
+            unread_completion: false,
+            attention_from_silence: false,
+            had_work: false,
+            last_liveness: None,
+            last_output_ms: None,
+            activity_window_start_ms: 0,
+            activity_window_bytes: 0,
+            enter_grace_until_ms: None,
+        }
+    }
+
+    /// Returns the detector's current Session lifecycle status.
+    pub fn status(&self) -> SessionStatus {
+        self.status
+    }
+
+    /// Returns whether the Session's underlying process has already exited.
+    pub fn is_exited(&self) -> bool {
+        self.exited
+    }
+
+    /// Applies a Layer 1 terminal event and returns the resulting Session status.
+    pub fn on_terminal_event(&mut self, event: &TerminalEvent, now_ms: u64) -> SessionStatus {
+        if self.exited {
+            return self.status;
+        }
+
+        match event {
+            TerminalEvent::ProgramStatus(program_status) => {
+                self.apply_program_status(program_status, now_ms);
+            }
+            TerminalEvent::ProgressReport { state, .. } => {
+                if !self.osc7501_active {
+                    self.apply_progress_report(*state, now_ms);
+                }
+            }
+            TerminalEvent::DesktopNotification { .. } | TerminalEvent::Bell => {
+                // Only flag unfocused Sessions when neither OSC 7501 nor an unread completion/error owns state.
+                if !self.is_focused
+                    && !self.osc7501_active
+                    && !self.unread_completion
+                    && self.status != SessionStatus::Error
+                {
+                    self.attention_from_silence = false;
+                    self.status = SessionStatus::NeedsAttention;
+                }
+            }
+            TerminalEvent::ShellIntegration(shell_event) => {
+                self.apply_shell_integration(*shell_event, now_ms);
+            }
+            TerminalEvent::TitleChanged(_)
+            | TerminalEvent::PtyWrite(_)
+            | TerminalEvent::WorkingDirectoryChanged(_) => {}
+        }
+
+        self.status
+    }
+
+    /// Records raw PTY output bytes for Layer 3 burst and silence tracking.
+    pub fn on_output_bytes(&mut self, byte_count: usize, now_ms: u64) -> SessionStatus {
+        if self.exited || byte_count == 0 {
+            return self.status;
+        }
+
+        self.last_output_ms = Some(now_ms);
+        // Clamp elapsed time at zero if callers pass a non-advancing timestamp.
+        if now_ms.saturating_sub(self.activity_window_start_ms) >= OUTPUT_ACTIVITY_WINDOW_MS {
+            self.activity_window_start_ms = now_ms;
+            self.activity_window_bytes = 0;
+        }
+        // Saturate burst counters so prolonged output never overflows usize.
+        self.activity_window_bytes = self.activity_window_bytes.saturating_add(byte_count);
+
+        let idle_shell_prompt = self.shell_at_prompt
+            || self
+                .last_liveness
+                .is_some_and(|liveness| !liveness.foreground_job_active);
+
+        if self.activity_window_bytes >= OUTPUT_BURST_THRESHOLD_BYTES && !idle_shell_prompt {
+            self.had_work = true;
+            if !self.osc7501_active && !self.progress_active {
+                if self.attention_from_silence {
+                    // Renewed output clears a Layer 3 silence alert so slow builds never stick amber.
+                    self.attention_from_silence = false;
+                    self.status = SessionStatus::Running;
+                } else if !matches!(
+                    self.status,
+                    SessionStatus::NeedsAttention | SessionStatus::Error
+                ) {
+                    self.status = SessionStatus::Running;
+                }
+            }
+        }
+
+        self.status
+    }
+
+    /// Records user input sent to the PTY, clearing attention and opening the post-Enter grace window.
+    pub fn on_user_input(&mut self, bytes: &[u8], now_ms: u64) -> SessionStatus {
+        if self.exited || bytes.is_empty() {
+            return self.status;
+        }
+
+        if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
+            // Clamp deadline at u64::MAX so extreme monotonic timestamps never wrap.
+            self.enter_grace_until_ms = Some(now_ms.saturating_add(POST_ENTER_GRACE_MS));
+            self.last_output_ms = Some(now_ms);
+            self.had_work = true;
+            self.shell_at_prompt = false;
+            self.clear_attention_for_work(true);
+            self.status = SessionStatus::Running;
+        } else if self.status == SessionStatus::NeedsAttention && !self.osc7501_active {
+            self.clear_attention_for_work(false);
+            self.status = SessionStatus::Running;
+        }
+
+        self.status
+    }
+
+    /// Applies Layer 2 OS foreground process liveness (`tcgetpgrp`).
+    pub fn on_process_liveness(
+        &mut self,
+        liveness: SessionProcessLiveness,
+        now_ms: u64,
+    ) -> SessionStatus {
+        if self.exited {
+            return self.status;
+        }
+
+        let previous_foreground_active = self
+            .last_liveness
+            .map(|previous| previous.foreground_job_active);
+        self.last_liveness = Some(liveness);
+
+        match (previous_foreground_active, liveness.foreground_job_active) {
+            (Some(false) | None, true) => {
+                self.had_work = true;
+                self.shell_at_prompt = false;
+                self.unread_completion = false;
+                self.attention_from_silence = false;
+                self.last_output_ms = Some(now_ms);
+                if !self.osc7501_active
+                    && !self.progress_active
+                    && self.status != SessionStatus::NeedsAttention
+                {
+                    self.status = SessionStatus::Running;
+                }
+            }
+            (Some(true), false) => {
+                self.osc7501_active = false;
+                self.progress_active = false;
+                self.shell_at_prompt = true;
+                self.enter_grace_until_ms = None;
+                self.attention_from_silence = false;
+                if self.status != SessionStatus::Error {
+                    self.finish_cleanly();
+                }
+            }
+            (None, false) => {
+                // First liveness poll on a freshly spawned idle shell must not trigger a fake alert.
+                self.shell_at_prompt = true;
+                self.had_work = false;
+            }
+            _ => {}
+        }
+
+        self.status
+    }
+
+    /// Applies an authoritative PTY process exit event (`0` / `None` -> `Stopped`, non-zero -> `Error`).
+    pub fn on_process_exit(&mut self, exit_code: Option<i32>) -> SessionStatus {
+        self.exited = true;
+        self.osc7501_active = false;
+        self.progress_active = false;
+        self.shell_at_prompt = false;
+        self.unread_completion = false;
+        self.attention_from_silence = false;
+        self.had_work = false;
+        self.enter_grace_until_ms = None;
+        self.status = status_for_exit_code(exit_code);
+        self.status
+    }
+
+    /// Applies a PTY transport or backend error.
+    pub fn on_backend_error(&mut self) -> SessionStatus {
+        self.osc7501_active = false;
+        self.progress_active = false;
+        self.unread_completion = false;
+        self.attention_from_silence = false;
+        self.status = SessionStatus::Error;
+        self.status
+    }
+
+    /// Updates effective focus state, acknowledging unread completions when the user focuses the Session.
+    pub fn on_focus_changed(&mut self, is_focused: bool) -> SessionStatus {
+        self.is_focused = is_focused;
+        if is_focused && self.unread_completion && self.status == SessionStatus::NeedsAttention {
+            self.unread_completion = false;
+            self.attention_from_silence = false;
+            self.status = SessionStatus::Stopped;
+        }
+        self.status
+    }
+
+    /// Advances Layer 3 silence-debounce fallback timers at monotonic timestamp `now_ms`.
+    pub fn on_tick(&mut self, now_ms: u64) -> SessionStatus {
+        if self.exited || self.osc7501_active || self.progress_active {
+            return self.status;
+        }
+        if self.status != SessionStatus::Running || !self.had_work {
+            return self.status;
+        }
+        if self
+            .enter_grace_until_ms
+            .is_some_and(|grace_until| now_ms < grace_until)
+        {
+            return self.status;
+        }
+
+        let Some(last_output) = self.last_output_ms else {
+            return self.status;
+        };
+        // Clamp elapsed silence at zero if callers pass a non-advancing timestamp.
+        if now_ms.saturating_sub(last_output) < SILENCE_DEBOUNCE_MS {
+            return self.status;
+        }
+
+        if self.shell_at_prompt
+            || self
+                .last_liveness
+                .is_some_and(|liveness| !liveness.foreground_job_active)
+        {
+            self.finish_cleanly();
+        } else {
+            self.unread_completion = false;
+            self.attention_from_silence = true;
+            self.status = SessionStatus::NeedsAttention;
+        }
+        self.status
+    }
+
+    fn clear_attention_for_work(&mut self, clear_osc7501_if_not_running: bool) {
+        self.unread_completion = false;
+        self.attention_from_silence = false;
+        self.progress_active = false;
+        if clear_osc7501_if_not_running
+            && self.osc7501_active
+            && self.status != SessionStatus::Running
+        {
+            self.osc7501_active = false;
+        }
+    }
+
+    fn apply_program_status(&mut self, event: &ProgramStatusEvent, now_ms: u64) {
+        match event.state {
+            ProgramStatusState::Working => {
+                self.osc7501_active = true;
+                self.shell_at_prompt = false;
+                self.unread_completion = false;
+                self.attention_from_silence = false;
+                self.had_work = true;
+                self.last_output_ms = Some(now_ms);
+                self.status = SessionStatus::Running;
+            }
+            ProgramStatusState::Blocked => {
+                self.osc7501_active = true;
+                self.shell_at_prompt = false;
+                self.unread_completion = false;
+                self.attention_from_silence = false;
+                self.had_work = true;
+                self.status = SessionStatus::NeedsAttention;
+            }
+            ProgramStatusState::Done => {
+                self.osc7501_active = true;
+                self.attention_from_silence = false;
+                self.finish_cleanly();
+            }
+            ProgramStatusState::Idle => {
+                self.osc7501_active = true;
+                self.attention_from_silence = false;
+                if !self.is_focused
+                    && (self.status == SessionStatus::Running || self.unread_completion)
+                {
+                    self.unread_completion = true;
+                    self.had_work = false;
+                    self.status = SessionStatus::NeedsAttention;
+                } else {
+                    self.unread_completion = false;
+                    self.had_work = false;
+                    self.status = SessionStatus::Stopped;
+                }
+            }
+            ProgramStatusState::Error => {
+                self.osc7501_active = true;
+                self.unread_completion = false;
+                self.attention_from_silence = false;
+                self.status = SessionStatus::Error;
+            }
+            ProgramStatusState::Clear => {
+                self.osc7501_active = false;
+                self.unread_completion = false;
+                self.attention_from_silence = false;
+                if matches!(
+                    self.status,
+                    SessionStatus::NeedsAttention | SessionStatus::Error
+                ) {
+                    self.status = if self.shell_at_prompt
+                        || self
+                            .last_liveness
+                            .is_some_and(|liveness| !liveness.foreground_job_active)
+                    {
+                        SessionStatus::Stopped
+                    } else {
+                        SessionStatus::Running
+                    };
+                }
+            }
+        }
+    }
+
+    fn apply_progress_report(&mut self, state: TerminalProgressState, now_ms: u64) {
+        match state {
+            TerminalProgressState::Set | TerminalProgressState::Indeterminate => {
+                self.progress_active = true;
+                self.shell_at_prompt = false;
+                self.unread_completion = false;
+                self.attention_from_silence = false;
+                self.had_work = true;
+                self.last_output_ms = Some(now_ms);
+                self.status = SessionStatus::Running;
+            }
+            TerminalProgressState::Pause => {
+                self.progress_active = true;
+                self.shell_at_prompt = false;
+                self.unread_completion = false;
+                self.attention_from_silence = false;
+                self.had_work = true;
+                self.status = SessionStatus::NeedsAttention;
+            }
+            TerminalProgressState::Error => {
+                self.progress_active = true;
+                self.unread_completion = false;
+                self.attention_from_silence = false;
+                self.status = SessionStatus::Error;
+            }
+            TerminalProgressState::Remove => {
+                self.progress_active = false;
+                self.attention_from_silence = false;
+                if matches!(
+                    self.status,
+                    SessionStatus::Running | SessionStatus::NeedsAttention | SessionStatus::Error
+                ) {
+                    self.finish_cleanly();
+                }
+            }
+        }
+    }
+
+    fn apply_shell_integration(&mut self, event: ShellIntegrationEvent, now_ms: u64) {
+        match event {
+            ShellIntegrationEvent::CommandExecuted => {
+                self.osc7501_active = false;
+                self.progress_active = false;
+                self.shell_at_prompt = false;
+                self.unread_completion = false;
+                self.attention_from_silence = false;
+                self.had_work = true;
+                self.last_output_ms = Some(now_ms);
+                self.status = SessionStatus::Running;
+            }
+            ShellIntegrationEvent::CommandFinished { exit_code } => {
+                self.osc7501_active = false;
+                self.progress_active = false;
+                self.shell_at_prompt = true;
+                self.enter_grace_until_ms = None;
+                self.attention_from_silence = false;
+                if exit_code.is_some_and(|code| code != 0) {
+                    self.unread_completion = false;
+                    self.had_work = false;
+                    self.status = SessionStatus::Error;
+                } else {
+                    self.finish_cleanly();
+                }
+            }
+            ShellIntegrationEvent::PromptStart | ShellIntegrationEvent::CommandStart => {
+                self.shell_at_prompt = true;
+            }
+        }
+    }
+
+    fn finish_cleanly(&mut self) {
+        let had_active_work = self.status == SessionStatus::Running || self.had_work;
+        self.had_work = false;
+        self.attention_from_silence = false;
+        if !self.is_focused && had_active_work {
+            self.unread_completion = true;
+            self.status = SessionStatus::NeedsAttention;
+        } else {
+            self.unread_completion = false;
+            self.status = SessionStatus::Stopped;
+        }
+    }
+}
