@@ -1,18 +1,19 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use code_buddy_app::control_socket::{
-    CliCommand, UnixControlClient, UnixControlListener, parse_cli_args,
+    CliCommand, CliError, UnixControlClient, UnixControlListener, parse_cli_args,
 };
 use code_buddy_core::{
-    ControlCommand, ControlError, ControlServer, JSONRPC_CAPABILITY_DENIED, JsonValue, McpPolicy,
-    PanelSlot, RepoSlug, SessionId, SimControlServer, TicketRecord, parse_json,
+    ControlCommand, ControlError, ControlServer, JSONRPC_CAPABILITY_DENIED, JSONRPC_PARSE_ERROR,
+    JsonValue, McpPolicy, PanelSlot, RepoSlug, SessionId, SimControlServer, TicketRecord,
+    parse_json,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -117,9 +118,17 @@ fn run_mcp_cli_session(
 }
 
 #[test]
-fn cli_argument_parser_handles_app_mcp_flags_and_rejects_unknown_options() -> TestResult {
+fn cli_argument_parser_handles_macos_psn_flags_and_typed_errors() -> TestResult {
     assert_eq!(
         parse_cli_args(["code-buddy".into()])?,
+        CliCommand::LaunchApp {
+            allow_orchestrate: false,
+            socket_path: None,
+        }
+    );
+    // macOS LaunchServices passes `-psn_0_<digits>` when launching `.app` bundles from Finder/Dock.
+    assert_eq!(
+        parse_cli_args(["code-buddy".into(), "-psn_0_123456".into()])?,
         CliCommand::LaunchApp {
             allow_orchestrate: false,
             socket_path: None,
@@ -129,8 +138,7 @@ fn cli_argument_parser_handles_app_mcp_flags_and_rejects_unknown_options() -> Te
         parse_cli_args([
             "code-buddy".into(),
             "--allow-orchestrate".into(),
-            "--socket".into(),
-            "/tmp/cb.sock".into(),
+            "--socket=/tmp/cb.sock".into(),
         ])?,
         CliCommand::LaunchApp {
             allow_orchestrate: true,
@@ -157,13 +165,35 @@ fn cli_argument_parser_handles_app_mcp_flags_and_rejects_unknown_options() -> Te
         parse_cli_args(["code-buddy".into(), "--help".into()])?,
         CliCommand::Help
     );
-    assert!(parse_cli_args(["code-buddy".into(), "--bogus".into()]).is_err());
-    assert!(parse_cli_args(["code-buddy".into(), "mcp".into(), "--bogus".into()]).is_err());
+    assert_eq!(
+        parse_cli_args(["code-buddy".into(), "--bogus".into()]),
+        Err(CliError::UnknownArgument {
+            command: "code-buddy",
+            argument: "--bogus".into(),
+        })
+    );
+    assert_eq!(
+        parse_cli_args(["code-buddy".into(), "mcp".into(), "--bogus".into()]),
+        Err(CliError::UnknownArgument {
+            command: "code-buddy mcp",
+            argument: "--bogus".into(),
+        })
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "mcp".into(),
+            "--socket".into(),
+            "--allow-orchestrate".into(),
+        ]),
+        Err(CliError::MissingValue("--socket"))
+    );
     Ok(())
 }
 
 #[test]
-fn unix_socket_enforces_0600_mode_cleans_stale_protects_live_and_unlinks_on_drop() -> TestResult {
+fn unix_socket_enforces_0600_mode_cleans_stale_protects_live_rejects_symlinks_and_unlinks()
+-> TestResult {
     let dir = ShortTempDir::new("perm")?;
     let nested_dir = dir.path().join("app-support");
     let socket_path = nested_dir.join("control.sock");
@@ -181,7 +211,10 @@ fn unix_socket_enforces_0600_mode_cleans_stale_protects_live_and_unlinks_on_drop
             spawn_sim_listener(socket_path.clone(), McpPolicy::default(), Arc::clone(&sim))?;
 
         let dir_mode = fs::metadata(&nested_dir)?.permissions().mode() & 0o777;
-        assert_eq!(dir_mode, 0o700, "parent dir must be user-only 0o700");
+        assert_eq!(
+            dir_mode, 0o700,
+            "dedicated parent dir must be user-only 0o700"
+        );
 
         let sock_mode = fs::metadata(&socket_path)?.permissions().mode() & 0o777;
         assert_eq!(sock_mode, 0o600, "control.sock must be user-only 0o600");
@@ -215,6 +248,19 @@ fn unix_socket_enforces_0600_mode_cleans_stale_protects_live_and_unlinks_on_drop
         Err(ControlError::UnsafeSocketPath { .. })
     ));
     assert_eq!(fs::read(&socket_path)?, b"not a socket");
+    fs::remove_file(&socket_path)?;
+
+    // Symlink at socket_path must be rejected as UnsafeSocketPath (prevents symlink clobber).
+    let decoy = dir.path().join("decoy.txt");
+    fs::write(&decoy, b"keep me")?;
+    symlink(&decoy, &socket_path)?;
+    let symlink_bind =
+        spawn_sim_listener(socket_path.clone(), McpPolicy::default(), Arc::clone(&sim));
+    assert!(matches!(
+        symlink_bind,
+        Err(ControlError::UnsafeSocketPath { .. })
+    ));
+    assert_eq!(fs::read(&decoy)?, b"keep me");
     Ok(())
 }
 
@@ -257,10 +303,11 @@ fn raw_socket_client_cannot_bypass_server_fail_closed_orchestrate_gate() -> Test
 }
 
 #[test]
-fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_over_real_unix_socket() -> TestResult {
+fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> TestResult {
     let dir = ShortTempDir::new("stdio")?;
     let socket_path = dir.path().join("control.sock");
-    let missing_config = dir.path().join("missing-config.toml");
+    let default_config = dir.path().join("default-config.toml");
+    fs::write(&default_config, "")?;
 
     let html_file = dir.path().join("preview.html");
     fs::write(&html_file, "<!doctype html><h1>Artifact</h1>")?;
@@ -273,8 +320,21 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_over_real_unix_socket(
     fs::write(wasm_dir.join("mod.wasm"), SAMPLE_MINIMAL_WASM)?;
 
     let mut sim_inner = SimControlServer::new_with_local_session()?;
-    sim_inner.set_tickets(vec![sample_ticket(18, "MCP server")?]);
+    sim_inner.set_tickets(vec![
+        sample_ticket(18, "MCP server")?,
+        sample_ticket(19, "Follow-up ticket")?,
+    ]);
     let sim = Arc::new(Mutex::new(sim_inner));
+
+    // Missing explicit `--config` must fail fast with nonzero exit code (`PROG-075`).
+    let missing_cfg = dir.path().join("does-not-exist.toml");
+    let bad_cfg_out = Command::new(env!("CARGO_BIN_EXE_code-buddy"))
+        .args(["mcp", "--config", &missing_cfg.to_string_lossy()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    assert!(!bad_cfg_out.status.success());
 
     // 1. Default mode: customize + read succeed, orchestrate fails closed.
     {
@@ -287,6 +347,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_over_real_unix_socket(
                 "target".into(),
                 JsonValue::String(html_file.to_string_lossy().into_owned()),
             );
+            args.insert("title".into(), JsonValue::String("Custom Report".into()));
             let mut params = BTreeMap::new();
             params.insert("name".into(), JsonValue::String("open_artifact".into()));
             params.insert("arguments".into(), JsonValue::Object(args));
@@ -320,7 +381,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_over_real_unix_socket(
         };
 
         let sock_str = socket_path.to_string_lossy().into_owned();
-        let cfg_str = missing_config.to_string_lossy().into_owned();
+        let cfg_str = default_config.to_string_lossy().into_owned();
         let responses = run_mcp_cli_session(
             &["mcp", "--socket", &sock_str, "--config", &cfg_str],
             &[
@@ -336,11 +397,13 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_over_real_unix_socket(
                 r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"send_keys","arguments":{"session_id":1,"text":"blocked","enter":true}}}"#,
                 r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"create_session","arguments":{"title":"blocked"}}}"#,
                 r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"dispatch_ticket","arguments":{"ticket_id":"constdecimalserrno/code-buddy#18"}}}"#,
+                // Malformed JSON line must emit -32700 without killing the stdio loop.
+                "{not valid json",
+                r#"{"jsonrpc":"2.0","id":12,"method":"ping"}"#,
             ],
         )?;
 
-        // 11 responses (notification produces 0 responses).
-        assert_eq!(responses.len(), 11);
+        assert_eq!(responses.len(), 13);
         assert_eq!(
             responses[2]
                 .get("result")
@@ -363,7 +426,6 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_over_real_unix_socket(
                 .and_then(JsonValue::as_bool),
             Some(false)
         );
-        // All three orchestrate tools rejected fail-closed with -32001.
         for idx in [8usize, 9, 10] {
             assert_eq!(
                 responses[idx]
@@ -375,6 +437,14 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_over_real_unix_socket(
                 responses[idx].to_json_string()
             );
         }
+        assert_eq!(
+            responses[11]
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(JSONRPC_PARSE_ERROR)
+        );
+        assert!(responses[12].get("result").is_some());
 
         // Defense-in-depth: client passes --allow-orchestrate while server is still default -> still rejected!
         let mismatch = run_mcp_cli_session(
@@ -399,7 +469,6 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_over_real_unix_socket(
         );
     }
 
-    // Verify customize mutations persisted on server state.
     {
         let guard = sim.lock().map_err(|_| "sim lock poisoned")?;
         assert!(
@@ -411,7 +480,47 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_over_real_unix_socket(
         assert_eq!(guard.runtime().controller().sessions().len(), 1);
     }
 
-    // 2. Explicit opt-in via config.toml (`[mcp] allow_orchestrate = true` + `socket_path`).
+    // 2. Explicit opt-in via `--allow-orchestrate` CLI flag: dispatch_ticket + send_keys succeed.
+    {
+        let _listener = spawn_sim_listener(
+            socket_path.clone(),
+            McpPolicy::with_orchestrate(true),
+            Arc::clone(&sim),
+        )?;
+        let sock_str = socket_path.to_string_lossy().into_owned();
+        let cfg_str = default_config.to_string_lossy().into_owned();
+        let responses = run_mcp_cli_session(
+            &[
+                "mcp",
+                "--allow-orchestrate",
+                "--socket",
+                &sock_str,
+                "--config",
+                &cfg_str,
+            ],
+            &[
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch_ticket","arguments":{"ticket_id":"constdecimalserrno/code-buddy#18","host_id":"mbp","agent":"claude"}}}"#,
+            ],
+        )?;
+        assert_eq!(
+            responses[0]
+                .get("result")
+                .and_then(|r| r.get("tools"))
+                .and_then(JsonValue::as_array)
+                .map(<[_]>::len),
+            Some(15)
+        );
+        assert_eq!(
+            responses[1]
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+    }
+
+    // 3. Explicit opt-in via config.toml (`[mcp] allow_orchestrate = true` + `socket_path`).
     {
         let _listener = spawn_sim_listener(
             socket_path.clone(),
@@ -432,7 +541,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_over_real_unix_socket(
             &[
                 r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
                 r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_session","arguments":{"title":"opted-in-worker"}}}"#,
-                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send_keys","arguments":{"session_id":2,"text":"cargo check","enter":true}}}"#,
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send_keys","arguments":{"session_id":3,"text":"cargo check","enter":true}}}"#,
             ],
         )?;
         assert_eq!(
@@ -460,12 +569,12 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_over_real_unix_socket(
     }
 
     let guard = sim.lock().map_err(|_| "sim lock poisoned")?;
-    assert_eq!(guard.runtime().controller().sessions().len(), 2);
+    assert_eq!(guard.runtime().controller().sessions().len(), 3);
     assert_eq!(
         guard
             .runtime()
             .session_backend()
-            .written_input(SessionId::new(2)),
+            .written_input(SessionId::new(3)),
         Some(&b"cargo check\r"[..])
     );
     Ok(())

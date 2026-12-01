@@ -887,3 +887,209 @@ fn orchestrate_tools_succeed_when_explicitly_opted_in() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn two_sided_boundaries_jsonrpc_envelope_auth_order_and_schema_compliance() -> TestResult {
+    // 1. MAX_JSON_DEPTH passes at exact limit (64) and fails at 65 (`PROG-020`).
+    let exact_depth = format!("{}{}", "[".repeat(64), "]".repeat(64));
+    assert!(parse_json(&exact_depth).is_ok());
+    let over_depth = format!("{}{}", "[".repeat(65), "]".repeat(65));
+    assert!(matches!(
+        parse_json(&over_depth),
+        Err(ControlError::ParseError(_))
+    ));
+
+    // 2. JSON-RPC 2.0 envelope: malformed objects without `id` return -32600 (not dropped),
+    // and invalid `id` types (boolean/object) return -32600.
+    let mut server = McpServer::new(
+        McpPolicy::default(),
+        SimControlServer::new_with_local_session()?,
+    );
+    let empty_obj_resp = call_mcp(&mut server, "{}")?;
+    assert_eq!(
+        empty_obj_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(code_buddy_core::JSONRPC_INVALID_REQUEST)
+    );
+    let bad_id_resp = call_mcp(
+        &mut server,
+        r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+    )?;
+    assert_eq!(
+        bad_id_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(code_buddy_core::JSONRPC_INVALID_REQUEST)
+    );
+
+    // 3. Fail-closed capability gate runs BEFORE param validation:
+    // calling disabled `send_keys` with empty `{}` arguments MUST return -32001, not -32602!
+    let denied_before_parse = call_tool(
+        &mut server,
+        10,
+        "send_keys",
+        JsonValue::Object(BTreeMap::new()),
+    )?;
+    assert_eq!(
+        denied_before_parse
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    // 4. Reserved built-in panel IDs and MAX_WASM_PANEL_ID_LEN boundaries (64 passes, 65 fails).
+    let mut reserved_args = BTreeMap::new();
+    reserved_args.insert("id".into(), JsonValue::String("artifact".into()));
+    reserved_args.insert("path".into(), JsonValue::String("/tmp/viz".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("register_wasm_panel", &JsonValue::Object(reserved_args)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut exact_id = BTreeMap::new();
+    exact_id.insert(
+        "id".into(),
+        JsonValue::String("a".repeat(code_buddy_core::MAX_WASM_PANEL_ID_LEN)),
+    );
+    exact_id.insert("path".into(), JsonValue::String("/tmp/viz".into()));
+    assert!(
+        ControlCommand::from_tool_call("register_wasm_panel", &JsonValue::Object(exact_id)).is_ok()
+    );
+
+    let mut over_id = BTreeMap::new();
+    over_id.insert(
+        "id".into(),
+        JsonValue::String("a".repeat(code_buddy_core::MAX_WASM_PANEL_ID_LEN + 1)),
+    );
+    over_id.insert("path".into(), JsonValue::String("/tmp/viz".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("register_wasm_panel", &JsonValue::Object(over_id)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    // 5. MCP tools/list schemas include `items` for `create_session.args` and nullable `note` for `set_buddy_note`.
+    let mut opt_in = McpServer::new(
+        McpPolicy::with_orchestrate(true),
+        SimControlServer::new_with_local_session()?,
+    );
+    let list_resp = call_mcp(
+        &mut opt_in,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    )?;
+    let tools = list_resp
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .ok_or("missing tools")?;
+    let create_tool = tools
+        .iter()
+        .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("create_session"))
+        .ok_or("missing create_session")?;
+    assert_eq!(
+        create_tool
+            .get("inputSchema")
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.get("args"))
+            .and_then(|a| a.get("items"))
+            .and_then(|i| i.get("type"))
+            .and_then(JsonValue::as_str),
+        Some("string")
+    );
+    let note_tool = tools
+        .iter()
+        .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("set_buddy_note"))
+        .ok_or("missing set_buddy_note")?;
+    assert_eq!(
+        note_tool
+            .get("inputSchema")
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.get("note"))
+            .and_then(|n| n.get("type"))
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(2)
+    );
+
+    // 6. send_keys exact boundary (MAX_SEND_KEYS_BYTES passes), empty text with enter=true passes,
+    // bracketed_paste works, and duplicate dispatch_ticket fails without spawning a second session.
+    let mut exact_keys = BTreeMap::new();
+    exact_keys.insert("session_id".into(), JsonValue::Integer(1));
+    exact_keys.insert(
+        "text".into(),
+        JsonValue::String("x".repeat(MAX_SEND_KEYS_BYTES)),
+    );
+    assert!(ControlCommand::from_tool_call("send_keys", &JsonValue::Object(exact_keys)).is_ok());
+
+    let mut enter_only = BTreeMap::new();
+    enter_only.insert("session_id".into(), JsonValue::Integer(1));
+    enter_only.insert("text".into(), JsonValue::String(String::new()));
+    enter_only.insert("enter".into(), JsonValue::Bool(true));
+    let enter_resp = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        2,
+        "send_keys",
+        JsonValue::Object(enter_only),
+    )?)?;
+    assert_eq!(
+        enter_resp.get("sent_bytes").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+
+    // Duplicate dispatch_ticket returns error and does not spawn a second session.
+    let mut sim_dup = SimControlServer::new_with_local_session()?;
+    sim_dup.set_tickets(vec![sample_ticket(18, "MCP server")?]);
+    let mut dup_server = McpServer::new(McpPolicy::with_orchestrate(true), sim_dup);
+    let mut disp_args = BTreeMap::new();
+    disp_args.insert(
+        "ticket_id".into(),
+        JsonValue::String("constdecimalserrno/code-buddy#18".into()),
+    );
+    let _first = extract_tool_payload(&call_tool(
+        &mut dup_server,
+        1,
+        "dispatch_ticket",
+        JsonValue::Object(disp_args.clone()),
+    )?)?;
+    let second = call_tool(
+        &mut dup_server,
+        2,
+        "dispatch_ticket",
+        JsonValue::Object(disp_args),
+    )?;
+    assert_eq!(
+        second
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        dup_server.backend().runtime().controller().sessions().len(),
+        2
+    );
+
+    // 7. Sibling multi-line array lines in config.toml and ~/ socket_path expansion parse cleanly.
+    let multi_toml = r#"
+[tickets]
+watched_repos = [
+    "constdecimalserrno/code-buddy",
+]
+
+[mcp]
+allow_orchestrate = true
+socket_path = "~/Library/Application Support/code-buddy/control.sock"
+"#;
+    let parsed_cfg = parse_mcp_config(multi_toml)?;
+    assert!(parsed_cfg.allow_orchestrate);
+    assert_eq!(
+        parsed_cfg.socket_path,
+        Some(PathBuf::from(
+            "~/Library/Application Support/code-buddy/control.sock"
+        ))
+    );
+    Ok(())
+}

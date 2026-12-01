@@ -468,7 +468,15 @@ impl CockpitController {
     }
 
     /// Explicitly sets a Panel slot's visibility and returns the applied state.
+    ///
+    /// The center `PanelSlot::Terminal` stays visible so the cockpit always keeps an active terminal surface.
     pub fn set_panel_visible(&mut self, slot: PanelSlot, visible: bool) -> Result<bool, CoreError> {
+        if slot == PanelSlot::Terminal && !visible {
+            return Err(CoreError::backend(
+                "set panel visibility",
+                "center Terminal Panel cannot be hidden",
+            ));
+        }
         let panel = self.find_panel_mut(slot)?;
         panel.visible = visible;
         Ok(panel.visible)

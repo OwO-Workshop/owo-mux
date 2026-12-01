@@ -110,7 +110,6 @@ pub(crate) struct TicketsPanelState {
     pub dispatch_generation: u64,
     pub refresh_task: Option<Task<()>>,
     pub dispatch_task: Option<Task<()>>,
-    pub claim_task: Option<Task<()>>,
 }
 
 impl TicketsPanelState {
@@ -132,7 +131,6 @@ impl TicketsPanelState {
             dispatch_generation: 0,
             refresh_task: None,
             dispatch_task: None,
-            claim_task: None,
         }
     }
 

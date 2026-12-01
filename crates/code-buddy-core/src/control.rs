@@ -5,21 +5,20 @@ use std::path::{Path, PathBuf};
 
 #[cfg(any(test, feature = "sim"))]
 use crate::artifacts::ArtifactResolver;
-use crate::artifacts::{ArtifactError, ArtifactKind, ResolvedArtifact};
+use crate::artifacts::{ArtifactError, ArtifactKind};
 use crate::buddies::{
-    BuddyError, BuddyStateController, BuddyViewState, MAX_CUSTOM_SPRITE_DIM, parse_species_name,
+    BuddyError, BuddyStateController, BuddyViewState, CustomSpriteGrid, MAX_CUSTOM_NOTE_CHARS,
+    parse_species_name,
 };
 use crate::controller::CockpitController;
 #[cfg(any(test, feature = "sim"))]
-use crate::domain::ArtifactTarget;
+use crate::domain::{ArtifactTarget, Host};
 use crate::domain::{
     HostId, Panel, PanelSlot, Session, SessionId, SessionStatus, Ticket, TicketId, TicketState,
 };
 use crate::error::CoreError;
-use crate::tickets::{CONFIG_RELATIVE_PATH, RepoSlug};
-
-#[cfg(any(test, feature = "sim"))]
-use crate::domain::Host;
+use crate::host_config::{CodeBuddyConfig, parse_toml_string, strip_toml_comment};
+use crate::json::{JsonValue, decode_base64, parse_json};
 use crate::runtime::CockpitRuntime;
 use crate::session_backend::SessionBackend;
 #[cfg(any(test, feature = "sim"))]
@@ -27,6 +26,8 @@ use crate::session_backend::SimSessionBackend;
 use crate::terminal::TerminalBackend;
 #[cfg(any(test, feature = "sim"))]
 use crate::terminal::{SimTerminalBackend, TerminalSize};
+use crate::theme::{ThemeColors, ThemeOverrides, ThemePreset};
+use crate::tickets::RepoSlug;
 #[cfg(any(test, feature = "sim"))]
 use crate::tickets::{
     DEFAULT_DISPATCH_AGENT, DEFAULT_DISPATCH_HOST, DispatchRequest, TicketFilter, TicketRecord,
@@ -44,15 +45,10 @@ pub const DEFAULT_CONTROL_SOCKET_RELATIVE_PATH: &str =
 pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 /// Maximum byte length of a single newline-delimited JSON-RPC control or MCP message (1 MiB).
 pub const MAX_CONTROL_MESSAGE_BYTES: usize = 1_048_576;
-/// Maximum JSON nesting depth allowed while parsing untrusted requests so stack overflow is impossible.
-pub const MAX_JSON_DEPTH: usize = 64;
 /// Maximum byte length accepted in a single `send_keys` payload (64 KiB).
 pub const MAX_SEND_KEYS_BYTES: usize = 65_536;
 /// Maximum byte length of a registered custom Rust -> WASM Panel identifier.
 pub const MAX_WASM_PANEL_ID_LEN: usize = 64;
-/// Maximum decoded RGBA byte count for a custom Buddy sprite (`128 * 128 * 4`).
-const MAX_CUSTOM_SPRITE_RGBA_BYTES: usize =
-    (MAX_CUSTOM_SPRITE_DIM as usize) * (MAX_CUSTOM_SPRITE_DIM as usize) * 4;
 /// Standard JSON-RPC 2.0 parse error code.
 pub const JSONRPC_PARSE_ERROR: i64 = -32700;
 /// Standard JSON-RPC 2.0 invalid request error code.
@@ -67,6 +63,15 @@ pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 pub const JSONRPC_CAPABILITY_DENIED: i64 = -32001;
 /// Application JSON-RPC error code returned when a tool fails at execution time (unknown Session, bad path, etc.).
 pub const JSONRPC_EXECUTION_ERROR: i64 = -32002;
+/// Built-in Panel identifiers reserved so custom WASM Panel ids can never shadow `reload_panel` targets.
+const RESERVED_PANEL_IDS: &[&str] = &[
+    "sidebar",
+    "buddies-sliver",
+    "buddies_sliver",
+    "terminal",
+    "tickets",
+    "artifact",
+];
 /// Default terminal columns used by `SimControlServer`.
 #[cfg(any(test, feature = "sim"))]
 const SIM_TERMINAL_COLS: u16 = 80;
@@ -80,528 +85,12 @@ const SIM_CELL_WIDTH_PX: u32 = 8;
 #[cfg(any(test, feature = "sim"))]
 const SIM_CELL_HEIGHT_PX: u32 = 16;
 
-/// Minimal zero-dependency JSON value used for MCP JSON-RPC 2.0 and control socket framing.
-#[derive(Debug, Clone, PartialEq)]
-pub enum JsonValue {
-    Null,
-    Bool(bool),
-    Integer(i64),
-    Float(f64),
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(BTreeMap<String, JsonValue>),
-}
-
-impl JsonValue {
-    /// Looks up a field when this value is a JSON object.
-    pub fn get(&self, key: &str) -> Option<&JsonValue> {
-        match self {
-            Self::Object(map) => map.get(key),
-            _ => None,
-        }
-    }
-
-    /// Returns the object map if this value is `JsonValue::Object`.
-    pub fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
-        match self {
-            Self::Object(map) => Some(map),
-            _ => None,
-        }
-    }
-
-    /// Returns the array slice if this value is `JsonValue::Array`.
-    pub fn as_array(&self) -> Option<&[JsonValue]> {
-        match self {
-            Self::Array(items) => Some(items),
-            _ => None,
-        }
-    }
-
-    /// Returns the string slice if this value is `JsonValue::String`.
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::String(text) => Some(text),
-            _ => None,
-        }
-    }
-
-    /// Returns the boolean if this value is `JsonValue::Bool`.
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(flag) => Some(*flag),
-            _ => None,
-        }
-    }
-
-    /// Returns a signed 64-bit integer when this value is `JsonValue::Integer`.
-    pub fn as_i64(&self) -> Option<i64> {
-        match self {
-            Self::Integer(num) => Some(*num),
-            _ => None,
-        }
-    }
-
-    /// Returns an unsigned 64-bit integer when this value is a non-negative `JsonValue::Integer`.
-    pub fn as_u64(&self) -> Option<u64> {
-        match self {
-            Self::Integer(num) if *num >= 0 => u64::try_from(*num).ok(),
-            _ => None,
-        }
-    }
-
-    /// Serializes this value into compact, single-line RFC 8259 JSON safe for newline-delimited framing.
-    pub fn to_json_string(&self) -> String {
-        let mut out = String::new();
-        self.write_json(&mut out);
-        out
-    }
-
-    fn write_json(&self, out: &mut String) {
-        match self {
-            Self::Null => out.push_str("null"),
-            Self::Bool(true) => out.push_str("true"),
-            Self::Bool(false) => out.push_str("false"),
-            Self::Integer(num) => out.push_str(&num.to_string()),
-            Self::Float(num) => {
-                if num.is_finite() {
-                    out.push_str(&num.to_string());
-                } else {
-                    out.push_str("null");
-                }
-            }
-            Self::String(text) => write_escaped_json_string(text, out),
-            Self::Array(items) => {
-                out.push('[');
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    item.write_json(out);
-                }
-                out.push(']');
-            }
-            Self::Object(map) => {
-                out.push('{');
-                for (index, (key, value)) in map.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    write_escaped_json_string(key, out);
-                    out.push(':');
-                    value.write_json(out);
-                }
-                out.push('}');
-            }
-        }
-    }
-}
-
-fn write_escaped_json_string(text: &str, out: &mut String) {
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let code = c as u32;
-                let _ = fmt::Write::write_fmt(out, format_args!("\\u{code:04x}"));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-/// Parses a single RFC 8259 JSON document with bounded recursion depth (`MAX_JSON_DEPTH`).
-pub fn parse_json(input: &str) -> Result<JsonValue, ControlError> {
-    if input.len() > MAX_CONTROL_MESSAGE_BYTES {
-        return Err(ControlError::ParseError(format!(
-            "JSON payload exceeds maximum {MAX_CONTROL_MESSAGE_BYTES} bytes"
-        )));
-    }
-    let mut parser = JsonParser {
-        bytes: input.as_bytes(),
-        pos: 0,
-    };
-    let value = parser.parse_value(0)?;
-    parser.skip_whitespace();
-    if parser.pos != parser.bytes.len() {
-        return Err(ControlError::ParseError(format!(
-            "unexpected trailing content at byte {}",
-            parser.pos
-        )));
-    }
-    Ok(value)
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn error(&self, message: impl Into<String>) -> ControlError {
-        ControlError::ParseError(format!("{} (byte {})", message.into(), self.pos))
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn skip_whitespace(&mut self) {
-        while let Some(byte) = self.peek() {
-            if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, ControlError> {
-        if depth >= MAX_JSON_DEPTH {
-            return Err(self.error("maximum JSON nesting depth exceeded"));
-        }
-        self.skip_whitespace();
-        let Some(byte) = self.peek() else {
-            return Err(self.error("unexpected end of JSON input"));
-        };
-        match byte {
-            b'{' => self.parse_object(depth + 1),
-            b'[' => self.parse_array(depth + 1),
-            b'"' => self.parse_string().map(JsonValue::String),
-            b't' => self.expect_literal(b"true", JsonValue::Bool(true)),
-            b'f' => self.expect_literal(b"false", JsonValue::Bool(false)),
-            b'n' => self.expect_literal(b"null", JsonValue::Null),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            _ => Err(self.error(format!("unexpected token byte 0x{byte:02x}"))),
-        }
-    }
-
-    fn expect_literal(
-        &mut self,
-        expected: &[u8],
-        value: JsonValue,
-    ) -> Result<JsonValue, ControlError> {
-        if self.bytes.get(self.pos..self.pos + expected.len()) == Some(expected) {
-            self.pos += expected.len();
-            Ok(value)
-        } else {
-            Err(self.error("invalid JSON literal"))
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, ControlError> {
-        self.pos += 1;
-        let mut map = BTreeMap::new();
-        self.skip_whitespace();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(map));
-        }
-
-        loop {
-            self.skip_whitespace();
-            if self.peek() != Some(b'"') {
-                return Err(self.error("expected string object key"));
-            }
-            let key = self.parse_string()?;
-            self.skip_whitespace();
-            if self.peek() != Some(b':') {
-                return Err(self.error("expected ':' after object key"));
-            }
-            self.pos += 1;
-            let value = self.parse_value(depth)?;
-            map.insert(key, value);
-            self.skip_whitespace();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(map));
-                }
-                _ => return Err(self.error("expected ',' or '}' in object")),
-            }
-        }
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, ControlError> {
-        self.pos += 1;
-        let mut items = Vec::new();
-        self.skip_whitespace();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
-        }
-
-        loop {
-            items.push(self.parse_value(depth)?);
-            self.skip_whitespace();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => return Err(self.error("expected ',' or ']' in array")),
-            }
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, ControlError> {
-        self.pos += 1;
-        let mut output = String::new();
-        while let Some(byte) = self.peek() {
-            match byte {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(output);
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    let Some(escaped) = self.peek() else {
-                        return Err(self.error("unterminated string escape"));
-                    };
-                    self.pos += 1;
-                    match escaped {
-                        b'"' => output.push('"'),
-                        b'\\' => output.push('\\'),
-                        b'/' => output.push('/'),
-                        b'b' => output.push('\u{08}'),
-                        b'f' => output.push('\u{0C}'),
-                        b'n' => output.push('\n'),
-                        b'r' => output.push('\r'),
-                        b't' => output.push('\t'),
-                        b'u' => {
-                            let code_unit = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code_unit) {
-                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                    return Err(
-                                        self.error("expected low surrogate after high surrogate")
-                                    );
-                                }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(self.error("invalid UTF-16 low surrogate"));
-                                }
-                                let scalar = 0x10000
-                                    + (((u32::from(code_unit) - 0xD800) << 10)
-                                        | (u32::from(low) - 0xDC00));
-                                let ch = char::from_u32(scalar)
-                                    .ok_or_else(|| self.error("invalid Unicode scalar"))?;
-                                output.push(ch);
-                            } else if (0xDC00..=0xDFFF).contains(&code_unit) {
-                                return Err(self.error("unexpected lone low surrogate"));
-                            } else {
-                                let ch = char::from_u32(u32::from(code_unit))
-                                    .ok_or_else(|| self.error("invalid Unicode escape"))?;
-                                output.push(ch);
-                            }
-                        }
-                        _ => return Err(self.error("invalid string escape character")),
-                    }
-                }
-                0x00..=0x1F => return Err(self.error("unescaped control character in string")),
-                _ => {
-                    let start = self.pos;
-                    while let Some(&next_byte) = self.bytes.get(self.pos) {
-                        if next_byte == b'"' || next_byte == b'\\' || next_byte < 0x20 {
-                            break;
-                        }
-                        self.pos += 1;
-                    }
-                    let slice = std::str::from_utf8(&self.bytes[start..self.pos])
-                        .map_err(|_| self.error("invalid UTF-8 inside JSON string"))?;
-                    output.push_str(slice);
-                }
-            }
-        }
-        Err(self.error("unterminated JSON string"))
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, ControlError> {
-        let Some(hex_bytes) = self.bytes.get(self.pos..self.pos + 4) else {
-            return Err(self.error("truncated \\uXXXX escape"));
-        };
-        if !hex_bytes.iter().all(u8::is_ascii_hexdigit) {
-            return Err(self.error("invalid hex digits in \\uXXXX escape"));
-        }
-        let hex_str =
-            std::str::from_utf8(hex_bytes).map_err(|_| self.error("non-UTF-8 hex escape"))?;
-        let value = u16::from_str_radix(hex_str, 16)
-            .map_err(|_| self.error("invalid hex digits in \\uXXXX escape"))?;
-        self.pos += 4;
-        Ok(value)
-    }
-
-    fn parse_number(&mut self) -> Result<JsonValue, ControlError> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        let digits_start = self.pos;
-        if self.peek() == Some(b'0') {
-            self.pos += 1;
-            if self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
-                return Err(self.error("leading zeros are not allowed in JSON numbers"));
-            }
-        } else {
-            while let Some(byte) = self.peek() {
-                if byte.is_ascii_digit() {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        if self.pos == digits_start {
-            return Err(self.error("expected digit in JSON number"));
-        }
-        let mut is_integer = true;
-        if self.peek() == Some(b'.') {
-            is_integer = false;
-            self.pos += 1;
-            let frac_start = self.pos;
-            while let Some(byte) = self.peek() {
-                if byte.is_ascii_digit() {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
-            if self.pos == frac_start {
-                return Err(self.error("expected fractional digit in JSON number"));
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            is_integer = false;
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            let exp_start = self.pos;
-            while let Some(byte) = self.peek() {
-                if byte.is_ascii_digit() {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
-            if self.pos == exp_start {
-                return Err(self.error("expected exponent digit in JSON number"));
-            }
-        }
-
-        let number_str = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| self.error("invalid UTF-8 in number"))?;
-        if is_integer && let Ok(int_val) = number_str.parse::<i64>() {
-            return Ok(JsonValue::Integer(int_val));
-        }
-        let float_val = number_str
-            .parse::<f64>()
-            .map_err(|_| self.error("invalid JSON number"))?;
-        if !float_val.is_finite() {
-            return Err(self.error("non-finite JSON number"));
-        }
-        Ok(JsonValue::Float(float_val))
-    }
-}
-
-/// Decodes a standard RFC 4648 base64 string (ignoring ASCII whitespace) with bounded output size.
-pub fn decode_base64(input: &str) -> Result<Vec<u8>, ControlError> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .collect();
-    if clean.is_empty() {
-        return Ok(Vec::new());
-    }
-    if !clean.len().is_multiple_of(4) {
-        return Err(ControlError::InvalidParams {
-            tool: "set_buddy_sprite".into(),
-            message: "base64 string length must be a multiple of 4".into(),
-        });
-    }
-    let estimated_len = (clean.len() / 4) * 3;
-    if estimated_len > MAX_CUSTOM_SPRITE_RGBA_BYTES + 2 {
-        return Err(ControlError::InvalidParams {
-            tool: "set_buddy_sprite".into(),
-            message: format!(
-                "base64 sprite payload exceeds maximum {MAX_CUSTOM_SPRITE_RGBA_BYTES} bytes"
-            ),
-        });
-    }
-
-    let mut out = Vec::with_capacity(estimated_len);
-    let chunk_count = clean.len() / 4;
-    for (chunk_idx, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
-        let is_last = chunk_idx + 1 == chunk_count;
-        let a = decode_base64_sextet(chunk[0])?;
-        let b = decode_base64_sextet(chunk[1])?;
-        let pad_c = chunk[2] == b'=';
-        let pad_d = chunk[3] == b'=';
-
-        if (pad_c || pad_d) && !is_last {
-            return Err(ControlError::InvalidParams {
-                tool: "set_buddy_sprite".into(),
-                message: "unexpected '=' padding before final base64 quartet".into(),
-            });
-        }
-        if pad_c && !pad_d {
-            return Err(ControlError::InvalidParams {
-                tool: "set_buddy_sprite".into(),
-                message: "invalid base64 padding sequence".into(),
-            });
-        }
-
-        let c = if pad_c {
-            0
-        } else {
-            decode_base64_sextet(chunk[2])?
-        };
-        let d = if pad_d {
-            0
-        } else {
-            decode_base64_sextet(chunk[3])?
-        };
-
-        out.push((a << 2) | (b >> 4));
-        if !pad_c {
-            out.push((b << 4) | (c >> 2));
-        }
-        if !pad_d {
-            out.push((c << 6) | d);
-        }
-    }
-    Ok(out)
-}
-
-fn decode_base64_sextet(byte: u8) -> Result<u8, ControlError> {
-    match byte {
-        b'A'..=b'Z' => Ok(byte - b'A'),
-        b'a'..=b'z' => Ok(byte - b'a' + 26),
-        b'0'..=b'9' => Ok(byte - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err(ControlError::InvalidParams {
-            tool: "set_buddy_sprite".into(),
-            message: format!("invalid base64 character 0x{byte:02x}"),
-        }),
-    }
-}
-
 /// Typed domain errors returned across MCP protocol parsing, capability checks, and Unix control socket seams (`PROG-069`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlError {
     /// Input JSON failed RFC 8259 parsing or exceeded message size/depth limits.
     ParseError(String),
-    /// JSON-RPC 2.0 envelope was malformed (missing `jsonrpc: "2.0"` or `method`).
+    /// JSON-RPC 2.0 envelope was malformed (missing `jsonrpc: "2.0"`, `method`, or invalid `id` type).
     InvalidRequest(String),
     /// Requested JSON-RPC method is not supported by the MCP server.
     MethodNotFound(String),
@@ -738,7 +227,7 @@ impl From<BuddyError> for ControlError {
 pub enum CapabilityTier {
     /// Read-only inspection and non-mutating focus navigation (enabled by default).
     Read,
-    /// Visual customization: Panels, Artifacts, Rust -> WASM views, themes, and Buddies (enabled by default).
+    /// Visual customization: Panels, Artifacts, Rust -> WASM Panels, themes, and Buddies (enabled by default).
     Customize,
     /// High-privilege cross-session orchestration: `create_session`, `dispatch_ticket`, `send_keys` (fail-closed by default).
     Orchestrate,
@@ -752,6 +241,23 @@ impl CapabilityTier {
             Self::Customize => "customize",
             Self::Orchestrate => "orchestrate",
         }
+    }
+}
+
+/// Returns the capability tier for a known MCP tool name before parameter parsing (`PROG-064`).
+pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
+    match tool_name {
+        "list_panels" | "list_sessions" | "get_session_status" | "focus_session"
+        | "list_tickets" => Some(CapabilityTier::Read),
+        "open_artifact"
+        | "register_wasm_panel"
+        | "reload_panel"
+        | "set_layout"
+        | "set_theme"
+        | "set_buddy_sprite"
+        | "set_buddy_note" => Some(CapabilityTier::Customize),
+        "create_session" | "dispatch_ticket" | "send_keys" => Some(CapabilityTier::Orchestrate),
+        _ => None,
     }
 }
 
@@ -777,14 +283,16 @@ impl McpPolicy {
         }
     }
 
-    /// Checks `command.tier()` against this policy and returns `ControlError::CapabilityDenied` fail-closed.
-    pub fn authorize(&self, command: &ControlCommand) -> Result<(), ControlError> {
-        let tier = command.tier();
+    /// Authorizes a known tool name fail-closed before argument parsing runs (`PROG-064`).
+    pub fn authorize_tool_name(&self, tool_name: &str) -> Result<(), ControlError> {
+        let Some(tier) = tool_tier_by_name(tool_name) else {
+            return Err(ControlError::UnknownTool(tool_name.to_string()));
+        };
         if self.allows(tier) {
             return Ok(());
         }
         Err(ControlError::CapabilityDenied {
-            tool: command.tool_name().to_string(),
+            tool: tool_name.to_string(),
             tier,
             reason: "orchestrate tier is disabled by default; opt in via `--allow-orchestrate` or `[mcp] allow_orchestrate = true` in `~/.config/code-buddy/config.toml`".into(),
         })
@@ -801,18 +309,9 @@ pub struct McpConfig {
 }
 
 impl McpConfig {
-    /// Resolves the canonical config path (`$XDG_CONFIG_HOME/code-buddy/config.toml` or `~/.config/code-buddy/config.toml`).
+    /// Resolves the canonical config path via `CodeBuddyConfig::default_path()` (`RULE-027`).
     pub fn default_config_path() -> Option<PathBuf> {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-            && !xdg.trim().is_empty()
-        {
-            return Some(PathBuf::from(xdg).join("code-buddy/config.toml"));
-        }
-        let home = std::env::var("HOME").ok()?;
-        if home.trim().is_empty() {
-            return None;
-        }
-        Some(PathBuf::from(home).join(CONFIG_RELATIVE_PATH))
+        CodeBuddyConfig::default_path()
     }
 
     /// Loads `[mcp]` config from the default path, returning fail-closed defaults when missing (`PROG-074`).
@@ -823,7 +322,7 @@ impl McpConfig {
         }
     }
 
-    /// Loads and strictly validates `[mcp]` config from `path`, treating missing files as fail-closed defaults (`PROG-074`).
+    /// Loads and validates `[mcp]` config from `path`, treating missing files as fail-closed defaults (`PROG-074`).
     pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
         let content = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -838,31 +337,58 @@ impl McpConfig {
         parse_mcp_config(&content)
     }
 
+    /// Loads and validates an explicitly requested `--config <path>` file, failing loudly if missing (`PROG-075`).
+    pub fn load_required_from_path(path: &Path) -> Result<Self, CoreError> {
+        let content = std::fs::read_to_string(path).map_err(|err| CoreError::InvalidConfig {
+            key: path.display().to_string(),
+            message: format!("failed to read explicit config file: {err}"),
+        })?;
+        parse_mcp_config(&content)
+    }
+
     /// Resolves and validates the Unix control socket path using CLI override > config.toml > macOS default.
     pub fn resolve_socket_path(
         &self,
         cli_override: Option<&Path>,
     ) -> Result<PathBuf, ControlError> {
         let path = if let Some(override_path) = cli_override {
-            override_path.to_path_buf()
+            expand_tilde_path(override_path)?
         } else if let Some(configured) = &self.socket_path {
-            configured.clone()
+            expand_tilde_path(configured)?
         } else {
-            let home = std::env::var("HOME").map_err(|_| ControlError::UnsafeSocketPath {
-                path: PathBuf::from(DEFAULT_CONTROL_SOCKET_RELATIVE_PATH),
-                reason: "HOME environment variable is not set".into(),
-            })?;
-            if home.trim().is_empty() {
-                return Err(ControlError::UnsafeSocketPath {
-                    path: PathBuf::from(DEFAULT_CONTROL_SOCKET_RELATIVE_PATH),
-                    reason: "HOME environment variable is empty".into(),
-                });
-            }
+            let home = read_home_dir()?;
             default_app_control_socket_path(Path::new(&home))
         };
         validate_unix_socket_path(&path)?;
         Ok(path)
     }
+}
+
+fn read_home_dir() -> Result<String, ControlError> {
+    let home = std::env::var("HOME").map_err(|_| ControlError::UnsafeSocketPath {
+        path: PathBuf::from(DEFAULT_CONTROL_SOCKET_RELATIVE_PATH),
+        reason: "HOME environment variable is not set".into(),
+    })?;
+    if home.trim().is_empty() {
+        return Err(ControlError::UnsafeSocketPath {
+            path: PathBuf::from(DEFAULT_CONTROL_SOCKET_RELATIVE_PATH),
+            reason: "HOME environment variable is empty".into(),
+        });
+    }
+    Ok(home)
+}
+
+fn expand_tilde_path(path: &Path) -> Result<PathBuf, ControlError> {
+    let Some(raw) = path.to_str() else {
+        return Ok(path.to_path_buf());
+    };
+    if raw == "~" {
+        return Ok(PathBuf::from(read_home_dir()?));
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return Ok(PathBuf::from(read_home_dir()?).join(rest));
+    }
+    Ok(path.to_path_buf())
 }
 
 /// Computes the canonical macOS Application Support control socket path under `home_dir`.
@@ -906,34 +432,8 @@ pub fn parse_mcp_config(toml_source: &str) -> Result<McpConfig, CoreError> {
             continue;
         }
 
-        if let Some(after_open) = stripped.strip_prefix('[') {
-            if let Some(inner) = after_open
-                .strip_prefix('[')
-                .and_then(|rest| rest.strip_suffix("]]"))
-            {
-                if inner.trim().is_empty() {
-                    return Err(CoreError::InvalidConfig {
-                        key: format!("line {line_number}"),
-                        message: "empty array-of-tables header".into(),
-                    });
-                }
-                in_mcp_section = false;
-                continue;
-            }
-            let Some(header) = after_open.strip_suffix(']') else {
-                return Err(CoreError::InvalidConfig {
-                    key: format!("line {line_number}"),
-                    message: "unclosed table header".into(),
-                });
-            };
-            let trimmed_header = header.trim();
-            if trimmed_header.is_empty() {
-                return Err(CoreError::InvalidConfig {
-                    key: format!("line {line_number}"),
-                    message: "empty table header".into(),
-                });
-            }
-            in_mcp_section = trimmed_header == "mcp";
+        if let Some(section_name) = parse_toml_table_header(stripped) {
+            in_mcp_section = section_name == "mcp";
             continue;
         }
 
@@ -980,7 +480,12 @@ pub fn parse_mcp_config(toml_source: &str) -> Result<McpConfig, CoreError> {
                     });
                 }
                 seen_socket_path = true;
-                let parsed = parse_toml_quoted_string(value, "mcp.socket_path", line_number)?;
+                let parsed = parse_toml_string(value, line_number).map_err(|err| {
+                    CoreError::InvalidConfig {
+                        key: "mcp.socket_path".into(),
+                        message: err.to_string(),
+                    }
+                })?;
                 let trimmed = parsed.trim();
                 if trimmed.is_empty() || trimmed.contains('\0') {
                     return Err(CoreError::InvalidConfig {
@@ -989,6 +494,22 @@ pub fn parse_mcp_config(toml_source: &str) -> Result<McpConfig, CoreError> {
                             "socket_path cannot be empty or contain NUL on line {line_number}"
                         ),
                     });
+                }
+                if !trimmed.starts_with('/') && !trimmed.starts_with("~/") {
+                    return Err(CoreError::InvalidConfig {
+                        key: "mcp.socket_path".into(),
+                        message: format!(
+                            "socket_path must be an absolute or ~/... path on line {line_number}"
+                        ),
+                    });
+                }
+                if trimmed.starts_with('/') {
+                    validate_unix_socket_path(Path::new(trimmed)).map_err(|err| {
+                        CoreError::InvalidConfig {
+                            key: "mcp.socket_path".into(),
+                            message: err.to_string(),
+                        }
+                    })?;
                 }
                 config.socket_path = Some(PathBuf::from(trimmed));
             }
@@ -1004,479 +525,36 @@ pub fn parse_mcp_config(toml_source: &str) -> Result<McpConfig, CoreError> {
     Ok(config)
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '#' if !in_double && !in_single => return &line[..idx],
-            _ => {}
-        }
-    }
-    line
-}
-
-fn parse_toml_quoted_string(raw: &str, key: &str, line_number: usize) -> Result<String, CoreError> {
-    if let Some(inner) = raw
-        .strip_prefix('\'')
-        .and_then(|value| value.strip_suffix('\''))
+/// Recognizes valid TOML `[table]` or `[[array-table]]` headers without misparsing sibling array literals.
+fn parse_toml_table_header(stripped: &str) -> Option<&str> {
+    if let Some(inner) = stripped
+        .strip_prefix("[[")
+        .and_then(|rest| rest.strip_suffix("]]"))
     {
-        if inner.contains('\'') {
-            return Err(CoreError::InvalidConfig {
-                key: key.into(),
-                message: format!("unexpected single quote on line {line_number}"),
-            });
+        let trimmed = inner.trim();
+        if is_valid_table_name(trimmed) {
+            return Some(trimmed);
         }
-        return Ok(inner.to_string());
+        return None;
     }
-    let Some(inner) = raw
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-    else {
-        return Err(CoreError::InvalidConfig {
-            key: key.into(),
-            message: format!("expected quoted string on line {line_number}, got {raw:?}"),
-        });
-    };
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '"' {
-            return Err(CoreError::InvalidConfig {
-                key: key.into(),
-                message: format!("unescaped quote on line {line_number}"),
-            });
-        }
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('"') => out.push('"'),
-            Some('\\') => out.push('\\'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            other => {
-                return Err(CoreError::InvalidConfig {
-                    key: key.into(),
-                    message: format!("unsupported escape \\{other:?} on line {line_number}"),
-                });
-            }
+    if let Some(inner) = stripped
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        let trimmed = inner.trim();
+        if is_valid_table_name(trimmed) {
+            return Some(trimmed);
         }
     }
-    Ok(out)
+    None
 }
 
-/// Curated color presets selectable via `set_theme`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ThemePreset {
-    #[default]
-    Midnight,
-    Nord,
-    Gruvbox,
-    Catppuccin,
-    SlateLight,
-}
-
-impl ThemePreset {
-    /// Parses a case-insensitive preset identifier.
-    pub fn parse(raw: &str) -> Result<Self, ControlError> {
-        let normalized = raw.trim().to_ascii_lowercase().replace(['_', ' '], "-");
-        match normalized.as_str() {
-            "midnight" | "default" => Ok(Self::Midnight),
-            "nord" => Ok(Self::Nord),
-            "gruvbox" => Ok(Self::Gruvbox),
-            "catppuccin" | "catppuccin-mocha" => Ok(Self::Catppuccin),
-            "slate-light" | "light" => Ok(Self::SlateLight),
-            _ => Err(ControlError::InvalidParams {
-                tool: "set_theme".into(),
-                message: format!(
-                    "unknown theme preset `{raw}` (expected midnight, nord, gruvbox, catppuccin, or slate-light)"
-                ),
-            }),
-        }
-    }
-
-    /// Canonical lowercase wire name for this preset.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Midnight => "midnight",
-            Self::Nord => "nord",
-            Self::Gruvbox => "gruvbox",
-            Self::Catppuccin => "catppuccin",
-            Self::SlateLight => "slate-light",
-        }
-    }
-}
-
-/// Complete live RGB color palette applied across every Code Buddy GPUI Panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ThemeColors {
-    pub bg_window: u32,
-    pub bg_panel: u32,
-    pub bg_surface: u32,
-    pub bg_surface_active: u32,
-    pub bg_surface_hover: u32,
-    pub border_subtle: u32,
-    pub border_accent: u32,
-    pub text_primary: u32,
-    pub text_secondary: u32,
-    pub text_muted: u32,
-    pub status_running: u32,
-    pub status_attention: u32,
-    pub status_stopped: u32,
-    pub status_error: u32,
-    pub accent_primary: u32,
-    pub accent_primary_hover: u32,
-}
-
-impl Default for ThemeColors {
-    fn default() -> Self {
-        Self::from_preset(ThemePreset::Midnight)
-    }
-}
-
-impl ThemeColors {
-    /// Returns the curated `ThemeColors` for `preset`.
-    pub const fn from_preset(preset: ThemePreset) -> Self {
-        match preset {
-            ThemePreset::Midnight => Self {
-                bg_window: 0x0B0E14,
-                bg_panel: 0x11151F,
-                bg_surface: 0x181E2C,
-                bg_surface_active: 0x222C42,
-                bg_surface_hover: 0x1D2537,
-                border_subtle: 0x242D40,
-                border_accent: 0x4C8DFF,
-                text_primary: 0xE6EBF5,
-                text_secondary: 0x94A3B8,
-                text_muted: 0x64748B,
-                status_running: 0x34D399,
-                status_attention: 0xFBBF24,
-                status_stopped: 0x64748B,
-                status_error: 0xF87171,
-                accent_primary: 0x3B82F6,
-                accent_primary_hover: 0x2563EB,
-            },
-            ThemePreset::Nord => Self {
-                bg_window: 0x242933,
-                bg_panel: 0x2E3440,
-                bg_surface: 0x3B4252,
-                bg_surface_active: 0x434C5E,
-                bg_surface_hover: 0x4C566A,
-                border_subtle: 0x434C5E,
-                border_accent: 0x88C0D0,
-                text_primary: 0xECEFF4,
-                text_secondary: 0xD8DEE9,
-                text_muted: 0x8F9BB3,
-                status_running: 0xA3BE8C,
-                status_attention: 0xEBCB8B,
-                status_stopped: 0x8F9BB3,
-                status_error: 0xBF616A,
-                accent_primary: 0x5E81AC,
-                accent_primary_hover: 0x81A1C1,
-            },
-            ThemePreset::Gruvbox => Self {
-                bg_window: 0x1D2021,
-                bg_panel: 0x282828,
-                bg_surface: 0x32302F,
-                bg_surface_active: 0x3C3836,
-                bg_surface_hover: 0x504945,
-                border_subtle: 0x504945,
-                border_accent: 0xFABD2F,
-                text_primary: 0xEBDBB2,
-                text_secondary: 0xD5C4A1,
-                text_muted: 0x928374,
-                status_running: 0xB8BB26,
-                status_attention: 0xFABD2F,
-                status_stopped: 0x928374,
-                status_error: 0xFB4934,
-                accent_primary: 0xFE8019,
-                accent_primary_hover: 0xD65D0E,
-            },
-            ThemePreset::Catppuccin => Self {
-                bg_window: 0x11111B,
-                bg_panel: 0x181825,
-                bg_surface: 0x1E1E2E,
-                bg_surface_active: 0x313244,
-                bg_surface_hover: 0x45475A,
-                border_subtle: 0x313244,
-                border_accent: 0x89B4FA,
-                text_primary: 0xCDD6F4,
-                text_secondary: 0xBAC2DE,
-                text_muted: 0x7F849C,
-                status_running: 0xA6E3A1,
-                status_attention: 0xF9E2AF,
-                status_stopped: 0x7F849C,
-                status_error: 0xF38BA8,
-                accent_primary: 0x89B4FA,
-                accent_primary_hover: 0x74C7EC,
-            },
-            ThemePreset::SlateLight => Self {
-                bg_window: 0xF8FAFC,
-                bg_panel: 0xF1F5F9,
-                bg_surface: 0xFFFFFF,
-                bg_surface_active: 0xE2E8F0,
-                bg_surface_hover: 0xE2E8F0,
-                border_subtle: 0xCBD5E1,
-                border_accent: 0x2563EB,
-                text_primary: 0x0F172A,
-                text_secondary: 0x334155,
-                text_muted: 0x64748B,
-                status_running: 0x059669,
-                status_attention: 0xD97706,
-                status_stopped: 0x64748B,
-                status_error: 0xDC2626,
-                accent_primary: 0x2563EB,
-                accent_primary_hover: 0x1D4ED8,
-            },
-        }
-    }
-
-    /// Returns a copy of this palette with every present field in `overrides` applied.
-    pub fn with_overrides(mut self, overrides: &ThemeOverrides) -> Self {
-        if let Some(c) = overrides.bg_window {
-            self.bg_window = c;
-        }
-        if let Some(c) = overrides.bg_panel {
-            self.bg_panel = c;
-        }
-        if let Some(c) = overrides.bg_surface {
-            self.bg_surface = c;
-        }
-        if let Some(c) = overrides.bg_surface_active {
-            self.bg_surface_active = c;
-        }
-        if let Some(c) = overrides.bg_surface_hover {
-            self.bg_surface_hover = c;
-        }
-        if let Some(c) = overrides.border_subtle {
-            self.border_subtle = c;
-        }
-        if let Some(c) = overrides.border_accent {
-            self.border_accent = c;
-        }
-        if let Some(c) = overrides.text_primary {
-            self.text_primary = c;
-        }
-        if let Some(c) = overrides.text_secondary {
-            self.text_secondary = c;
-        }
-        if let Some(c) = overrides.text_muted {
-            self.text_muted = c;
-        }
-        if let Some(c) = overrides.status_running {
-            self.status_running = c;
-        }
-        if let Some(c) = overrides.status_attention {
-            self.status_attention = c;
-        }
-        if let Some(c) = overrides.status_stopped {
-            self.status_stopped = c;
-        }
-        if let Some(c) = overrides.status_error {
-            self.status_error = c;
-        }
-        if let Some(c) = overrides.accent_primary {
-            self.accent_primary = c;
-        }
-        if let Some(c) = overrides.accent_primary_hover {
-            self.accent_primary_hover = c;
-        }
-        self
-    }
-
-    /// Serializes the active palette tokens to `#RRGGBB` strings for MCP tool responses.
-    pub fn to_json(&self) -> JsonValue {
-        let mut map = BTreeMap::new();
-        map.insert(
-            "bg_window".into(),
-            JsonValue::String(format_hex_rgb(self.bg_window)),
-        );
-        map.insert(
-            "bg_panel".into(),
-            JsonValue::String(format_hex_rgb(self.bg_panel)),
-        );
-        map.insert(
-            "bg_surface".into(),
-            JsonValue::String(format_hex_rgb(self.bg_surface)),
-        );
-        map.insert(
-            "bg_surface_active".into(),
-            JsonValue::String(format_hex_rgb(self.bg_surface_active)),
-        );
-        map.insert(
-            "bg_surface_hover".into(),
-            JsonValue::String(format_hex_rgb(self.bg_surface_hover)),
-        );
-        map.insert(
-            "border_subtle".into(),
-            JsonValue::String(format_hex_rgb(self.border_subtle)),
-        );
-        map.insert(
-            "border_accent".into(),
-            JsonValue::String(format_hex_rgb(self.border_accent)),
-        );
-        map.insert(
-            "text_primary".into(),
-            JsonValue::String(format_hex_rgb(self.text_primary)),
-        );
-        map.insert(
-            "text_secondary".into(),
-            JsonValue::String(format_hex_rgb(self.text_secondary)),
-        );
-        map.insert(
-            "text_muted".into(),
-            JsonValue::String(format_hex_rgb(self.text_muted)),
-        );
-        map.insert(
-            "status_running".into(),
-            JsonValue::String(format_hex_rgb(self.status_running)),
-        );
-        map.insert(
-            "status_attention".into(),
-            JsonValue::String(format_hex_rgb(self.status_attention)),
-        );
-        map.insert(
-            "status_stopped".into(),
-            JsonValue::String(format_hex_rgb(self.status_stopped)),
-        );
-        map.insert(
-            "status_error".into(),
-            JsonValue::String(format_hex_rgb(self.status_error)),
-        );
-        map.insert(
-            "accent_primary".into(),
-            JsonValue::String(format_hex_rgb(self.accent_primary)),
-        );
-        map.insert(
-            "accent_primary_hover".into(),
-            JsonValue::String(format_hex_rgb(self.accent_primary_hover)),
-        );
-        JsonValue::Object(map)
-    }
-}
-
-/// Optional per-token `#RRGGBB` color overrides supplied to `set_theme`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ThemeOverrides {
-    pub bg_window: Option<u32>,
-    pub bg_panel: Option<u32>,
-    pub bg_surface: Option<u32>,
-    pub bg_surface_active: Option<u32>,
-    pub bg_surface_hover: Option<u32>,
-    pub border_subtle: Option<u32>,
-    pub border_accent: Option<u32>,
-    pub text_primary: Option<u32>,
-    pub text_secondary: Option<u32>,
-    pub text_muted: Option<u32>,
-    pub status_running: Option<u32>,
-    pub status_attention: Option<u32>,
-    pub status_stopped: Option<u32>,
-    pub status_error: Option<u32>,
-    pub accent_primary: Option<u32>,
-    pub accent_primary_hover: Option<u32>,
-}
-
-impl ThemeOverrides {
-    /// Returns `true` when no color overrides are specified.
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-
-    fn from_json_object(map: &BTreeMap<String, JsonValue>) -> Result<Self, ControlError> {
-        let mut overrides = Self::default();
-        for (key, value) in map {
-            let Some(hex_str) = value.as_str() else {
-                return Err(ControlError::InvalidParams {
-                    tool: "set_theme".into(),
-                    message: format!("override `{key}` must be a #RRGGBB hex string"),
-                });
-            };
-            let color = parse_hex_rgb(hex_str)?;
-            match key.as_str() {
-                "bg_window" => overrides.bg_window = Some(color),
-                "bg_panel" => overrides.bg_panel = Some(color),
-                "bg_surface" => overrides.bg_surface = Some(color),
-                "bg_surface_active" => overrides.bg_surface_active = Some(color),
-                "bg_surface_hover" => overrides.bg_surface_hover = Some(color),
-                "border_subtle" => overrides.border_subtle = Some(color),
-                "border_accent" => overrides.border_accent = Some(color),
-                "text_primary" => overrides.text_primary = Some(color),
-                "text_secondary" => overrides.text_secondary = Some(color),
-                "text_muted" => overrides.text_muted = Some(color),
-                "status_running" => overrides.status_running = Some(color),
-                "status_attention" => overrides.status_attention = Some(color),
-                "status_stopped" => overrides.status_stopped = Some(color),
-                "status_error" => overrides.status_error = Some(color),
-                "accent_primary" => overrides.accent_primary = Some(color),
-                "accent_primary_hover" => overrides.accent_primary_hover = Some(color),
-                other => {
-                    return Err(ControlError::InvalidParams {
-                        tool: "set_theme".into(),
-                        message: format!("unknown theme color token `{other}`"),
-                    });
-                }
-            }
-        }
-        Ok(overrides)
-    }
-
-    fn to_json_object(&self) -> BTreeMap<String, JsonValue> {
-        let mut map = BTreeMap::new();
-        let pairs: [(&str, Option<u32>); 16] = [
-            ("bg_window", self.bg_window),
-            ("bg_panel", self.bg_panel),
-            ("bg_surface", self.bg_surface),
-            ("bg_surface_active", self.bg_surface_active),
-            ("bg_surface_hover", self.bg_surface_hover),
-            ("border_subtle", self.border_subtle),
-            ("border_accent", self.border_accent),
-            ("text_primary", self.text_primary),
-            ("text_secondary", self.text_secondary),
-            ("text_muted", self.text_muted),
-            ("status_running", self.status_running),
-            ("status_attention", self.status_attention),
-            ("status_stopped", self.status_stopped),
-            ("status_error", self.status_error),
-            ("accent_primary", self.accent_primary),
-            ("accent_primary_hover", self.accent_primary_hover),
-        ];
-        for (name, maybe_color) in pairs {
-            if let Some(color) = maybe_color {
-                map.insert(name.into(), JsonValue::String(format_hex_rgb(color)));
-            }
-        }
-        map
-    }
-}
-
-fn parse_hex_rgb(raw: &str) -> Result<u32, ControlError> {
-    let trimmed = raw.trim();
-    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
-    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ControlError::InvalidParams {
-            tool: "set_theme".into(),
-            message: format!("invalid RGB hex color `{raw}` (expected #RRGGBB)"),
-        });
-    }
-    u32::from_str_radix(hex, 16).map_err(|_| ControlError::InvalidParams {
-        tool: "set_theme".into(),
-        message: format!("invalid RGB hex color `{raw}`"),
-    })
-}
-
-fn format_hex_rgb(rgb: u32) -> String {
-    format!("#{:06X}", rgb & 0x00FF_FFFF)
+fn is_valid_table_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'"' | b'\'' | b' ')
+        })
+        && !name.contains(',')
 }
 
 /// Named Panel layout presets applied by `set_layout`.
@@ -1528,7 +606,6 @@ pub struct RegisteredWasmPanel {
     pub id: String,
     pub title: String,
     pub path: String,
-    pub resolved: ResolvedArtifact,
 }
 
 /// Sprite customization payload validated for `set_buddy_sprite`.
@@ -1782,7 +859,12 @@ impl ControlCommand {
                     BuddySpriteCommand::Clear
                 } else if has_species {
                     let raw_species = require_non_empty_string(name, args, "species")?;
-                    let species = parse_species_name(&raw_species)?;
+                    let species = parse_species_name(&raw_species).map_err(|err| {
+                        ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: err.to_string(),
+                        }
+                    })?;
                     BuddySpriteCommand::Species(species)
                 } else {
                     let Some(custom_map) = args.get("custom_rgba").and_then(JsonValue::as_object)
@@ -1799,11 +881,18 @@ impl ControlCommand {
                     let height = require_u32(name, custom_map, "height")?;
                     let rgba_base64 = require_non_empty_string(name, custom_map, "rgba_base64")?;
                     let rgba = decode_base64(&rgba_base64)?;
+                    // Validate dimensions and exact RGBA byte count before execution (`PROG-064`).
+                    let grid = CustomSpriteGrid::new(width, height, rgba).map_err(|err| {
+                        ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: err.to_string(),
+                        }
+                    })?;
                     BuddySpriteCommand::CustomRgba {
-                        width,
-                        height,
+                        width: grid.width(),
+                        height: grid.height(),
                         rgba_base64,
-                        rgba,
+                        rgba: grid.rgba().to_vec(),
                     }
                 };
                 Ok(Self::SetBuddySprite { session_id, sprite })
@@ -1813,7 +902,27 @@ impl ControlCommand {
                 let session_id = require_session_id(name, args)?;
                 let note = match args.get("note") {
                     None | Some(JsonValue::Null) => None,
-                    Some(JsonValue::String(text)) => Some(text.clone()),
+                    Some(JsonValue::String(text)) => {
+                        let trimmed = text.trim();
+                        if trimmed.is_empty() {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message:
+                                    "`note` cannot be empty or whitespace-only (pass null to clear)"
+                                        .into(),
+                            });
+                        }
+                        let char_count = trimmed.chars().count();
+                        if char_count > MAX_CUSTOM_NOTE_CHARS {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: format!(
+                                    "`note` length {char_count} exceeds maximum {MAX_CUSTOM_NOTE_CHARS} characters"
+                                ),
+                            });
+                        }
+                        Some(trimmed.to_string())
+                    }
                     Some(_) => {
                         return Err(ControlError::InvalidParams {
                             tool: name.into(),
@@ -1899,10 +1008,11 @@ impl ControlCommand {
                         message: "missing required string field `text`".into(),
                     });
                 };
-                if text.is_empty() {
+                let enter = optional_bool(name, args, "enter")?.unwrap_or(false);
+                if text.is_empty() && !enter {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
-                        message: "`text` cannot be empty".into(),
+                        message: "`text` cannot be empty unless `enter` is true".into(),
                     });
                 }
                 if text.len() > MAX_SEND_KEYS_BYTES {
@@ -1914,7 +1024,6 @@ impl ControlCommand {
                         ),
                     });
                 }
-                let enter = optional_bool(name, args, "enter")?.unwrap_or(false);
                 let bracketed_paste =
                     optional_bool(name, args, "bracketed_paste")?.unwrap_or(false);
                 Ok(Self::SendKeys {
@@ -2099,6 +1208,13 @@ impl ControlCommand {
 }
 
 fn validate_wasm_panel_id(id: &str) -> Result<(), ControlError> {
+    let lower = id.to_ascii_lowercase();
+    if RESERVED_PANEL_IDS.contains(&lower.as_str()) {
+        return Err(ControlError::InvalidParams {
+            tool: "register_wasm_panel".into(),
+            message: format!("`id` `{id}` is reserved for a built-in Panel"),
+        });
+    }
     if id.len() > MAX_WASM_PANEL_ID_LEN
         || !id
             .bytes()
@@ -2320,11 +1436,12 @@ pub fn apply_layout_to_runtime<S: SessionBackend, T: TerminalBackend>(
     artifact: Option<bool>,
 ) -> Result<JsonValue, ControlError> {
     if let Some(layout_preset) = preset {
-        let (p_sidebar, p_buddies, p_tickets, p_artifact) = layout_preset.panel_visibility();
-        runtime.set_panel_visible(PanelSlot::Sidebar, p_sidebar)?;
-        runtime.set_panel_visible(PanelSlot::BuddiesSliver, p_buddies)?;
-        runtime.set_panel_visible(PanelSlot::Tickets, p_tickets)?;
-        runtime.set_panel_visible(PanelSlot::Artifact, p_artifact)?;
+        let (preset_sidebar, preset_buddies, preset_tickets, preset_artifact) =
+            layout_preset.panel_visibility();
+        runtime.set_panel_visible(PanelSlot::Sidebar, preset_sidebar)?;
+        runtime.set_panel_visible(PanelSlot::BuddiesSliver, preset_buddies)?;
+        runtime.set_panel_visible(PanelSlot::Tickets, preset_tickets)?;
+        runtime.set_panel_visible(PanelSlot::Artifact, preset_artifact)?;
     }
     if let Some(visible) = sidebar {
         runtime.set_panel_visible(PanelSlot::Sidebar, visible)?;
@@ -2360,6 +1477,120 @@ pub fn apply_layout_to_runtime<S: SessionBackend, T: TerminalBackend>(
     out.insert(
         "artifact".into(),
         JsonValue::Bool(controller.is_panel_visible(PanelSlot::Artifact)),
+    );
+    Ok(JsonValue::Object(out))
+}
+
+/// Shared `set_theme` executor used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
+pub fn execute_set_theme(
+    current_preset: &mut ThemePreset,
+    current_colors: &mut ThemeColors,
+    preset: Option<ThemePreset>,
+    overrides: &ThemeOverrides,
+) -> JsonValue {
+    if let Some(next_preset) = preset {
+        *current_preset = next_preset;
+        *current_colors = ThemeColors::from_preset(next_preset);
+    }
+    *current_colors = current_colors.with_overrides(overrides);
+    let mut out = BTreeMap::new();
+    out.insert(
+        "preset".into(),
+        JsonValue::String(current_preset.as_str().into()),
+    );
+    out.insert("colors".into(), current_colors.to_json());
+    JsonValue::Object(out)
+}
+
+/// Shared `list_sessions` executor used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
+pub fn execute_list_sessions(
+    controller: &CockpitController,
+    buddies: &BuddyStateController,
+    now_ms: u64,
+    host_filter: Option<&HostId>,
+    status_filter: Option<SessionStatus>,
+) -> JsonValue {
+    let active_id = controller.active_session_id();
+    let projected = buddies.project_buddies(controller, now_ms);
+    let sessions: Vec<JsonValue> = controller
+        .sessions()
+        .iter()
+        .filter(|session| host_filter.is_none_or(|filter_host| &session.host_id == filter_host))
+        .filter(|session| status_filter.is_none_or(|filter_status| session.status == filter_status))
+        .map(|session| {
+            let buddy_view = projected
+                .iter()
+                .find(|buddy| buddy.session_id == session.id);
+            serialize_session_payload(session, active_id, buddy_view)
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    out.insert("sessions".into(), JsonValue::Array(sessions));
+    out.insert(
+        "active_session_id".into(),
+        match active_id {
+            Some(id) => session_id_to_json(id),
+            None => JsonValue::Null,
+        },
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared `get_session_status` executor used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
+pub fn execute_get_session_status(
+    controller: &CockpitController,
+    buddies: &BuddyStateController,
+    now_ms: u64,
+    session_id: SessionId,
+) -> Result<JsonValue, ControlError> {
+    let session = controller
+        .session(session_id)
+        .ok_or(CoreError::UnknownSession(session_id))?;
+    let projected = buddies.project_buddies(controller, now_ms);
+    let buddy_view = projected
+        .iter()
+        .find(|buddy| buddy.session_id == session_id);
+    Ok(serialize_session_payload(
+        session,
+        controller.active_session_id(),
+        buddy_view,
+    ))
+}
+
+/// Shared `send_keys` executor used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
+pub fn execute_send_keys<S: SessionBackend, T: TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>,
+    session_id: SessionId,
+    text: String,
+    enter: bool,
+    bracketed_paste: bool,
+) -> Result<JsonValue, ControlError> {
+    let sent_bytes = if bracketed_paste {
+        let mut count = if text.is_empty() {
+            0
+        } else {
+            runtime.send_paste_to_session(session_id, &text)?
+        };
+        if enter {
+            runtime.send_raw_input(session_id, b"\r")?;
+            // Clamp byte count telemetry at usize::MAX on pathological inputs (`PROG-072`).
+            count = count.saturating_add(1);
+        }
+        count
+    } else {
+        let mut payload = text.into_bytes();
+        if enter {
+            payload.push(b'\r');
+        }
+        let count = payload.len();
+        runtime.send_raw_input(session_id, &payload)?;
+        count
+    };
+    let mut out = BTreeMap::new();
+    out.insert("session_id".into(), session_id_to_json(session_id));
+    out.insert(
+        "sent_bytes".into(),
+        JsonValue::Integer(i64::try_from(sent_bytes).unwrap_or(i64::MAX)),
     );
     Ok(JsonValue::Object(out))
 }
@@ -2509,7 +1740,7 @@ pub fn serialize_tickets_payload(
     JsonValue::Object(root)
 }
 
-/// Shared Buddy override execution helper used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
+/// Shared Buddy sprite override execution helper (`RULE-027`).
 pub fn apply_buddy_sprite_command(
     controller: &CockpitController,
     buddies: &mut BuddyStateController,
@@ -2546,7 +1777,7 @@ pub fn apply_buddy_sprite_command(
     Ok(JsonValue::Object(out))
 }
 
-/// Shared Buddy note execution helper used by both `CockpitShell` and `SimControlServer` (`RULE-027`).
+/// Shared Buddy note execution helper (`RULE-027`).
 pub fn apply_buddy_note_command(
     controller: &CockpitController,
     buddies: &mut BuddyStateController,
@@ -2576,6 +1807,86 @@ pub trait ControlServer: Send {
     fn execute(&mut self, command: ControlCommand) -> Result<JsonValue, ControlError>;
 }
 
+struct JsonRpcEnvelope {
+    id: Option<JsonValue>,
+    method: String,
+    params: JsonValue,
+}
+
+fn parse_jsonrpc_envelope(line: &str) -> Result<JsonRpcEnvelope, (JsonValue, ControlError)> {
+    let parsed = parse_json(line.trim()).map_err(|err| (JsonValue::Null, err))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err((
+            JsonValue::Null,
+            ControlError::InvalidRequest("JSON-RPC request must be a JSON object".into()),
+        ));
+    };
+
+    let id = match obj.get("id") {
+        None => None,
+        Some(value @ (JsonValue::Null | JsonValue::Integer(_) | JsonValue::String(_))) => {
+            Some(value.clone())
+        }
+        Some(_) => {
+            return Err((
+                JsonValue::Null,
+                ControlError::InvalidRequest(
+                    "JSON-RPC `id` must be a string, integer, or null".into(),
+                ),
+            ));
+        }
+    };
+    let error_id = id.clone().unwrap_or(JsonValue::Null);
+
+    if obj.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
+        return Err((
+            error_id,
+            ControlError::InvalidRequest(
+                "missing or invalid `jsonrpc` version (expected \"2.0\")".into(),
+            ),
+        ));
+    }
+    let Some(method) = obj.get("method").and_then(JsonValue::as_str) else {
+        return Err((
+            error_id,
+            ControlError::InvalidRequest("missing string field `method`".into()),
+        ));
+    };
+
+    let params = obj.get("params").cloned().unwrap_or(JsonValue::Null);
+    Ok(JsonRpcEnvelope {
+        id,
+        method: method.to_string(),
+        params,
+    })
+}
+
+fn parse_and_authorize_tool_call(
+    params: &JsonValue,
+    policy: McpPolicy,
+) -> Result<ControlCommand, ControlError> {
+    let Some(params_obj) = params.as_object() else {
+        return Err(ControlError::InvalidParams {
+            tool: "tools/call".into(),
+            message: "tools/call params must be a JSON object".into(),
+        });
+    };
+    let Some(tool_name) = params_obj.get("name").and_then(JsonValue::as_str) else {
+        return Err(ControlError::InvalidParams {
+            tool: "tools/call".into(),
+            message: "tools/call requires string field `name`".into(),
+        });
+    };
+    // Enforce fail-closed capability gate BEFORE validating arguments (`PROG-064`).
+    policy.authorize_tool_name(tool_name)?;
+
+    let arguments = params_obj
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| JsonValue::Object(BTreeMap::new()));
+    ControlCommand::from_tool_call(tool_name, &arguments)
+}
+
 /// Pure-Rust MCP JSON-RPC 2.0 protocol handler enforcing the two-tier capability boundary.
 pub struct McpServer<S: ControlServer> {
     policy: McpPolicy,
@@ -2593,71 +1904,29 @@ impl<S: ControlServer> McpServer<S> {
         &self.backend
     }
 
-    /// Returns a mutable reference to the underlying `ControlServer`.
-    pub fn backend_mut(&mut self) -> &mut S {
-        &mut self.backend
-    }
-
-    /// Returns the active capability policy.
-    pub const fn policy(&self) -> McpPolicy {
-        self.policy
-    }
-
-    /// Processes one newline-delimited JSON-RPC 2.0 request line, returning `None` for notifications.
+    /// Processes one newline-delimited JSON-RPC 2.0 request line, returning `None` for valid notifications.
     pub fn handle_json_line(&mut self, line: &str) -> Option<String> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return None;
         }
-        let parsed = match parse_json(trimmed) {
-            Ok(value) => value,
-            Err(err) => {
+        let envelope = match parse_jsonrpc_envelope(trimmed) {
+            Ok(envelope) => envelope,
+            Err((error_id, err)) => {
                 return Some(jsonrpc_error_line(
-                    JsonValue::Null,
+                    error_id,
                     err.jsonrpc_code(),
                     &err.to_string(),
                 ));
             }
         };
-        let Some(obj) = parsed.as_object() else {
-            return Some(jsonrpc_error_line(
-                JsonValue::Null,
-                JSONRPC_INVALID_REQUEST,
-                "JSON-RPC request must be a JSON object",
-            ));
-        };
-        let id = obj.get("id").cloned();
-        let is_notification = id.is_none();
 
-        if obj.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
-            if is_notification {
-                return None;
-            }
-            return Some(jsonrpc_error_line(
-                id.unwrap_or(JsonValue::Null),
-                JSONRPC_INVALID_REQUEST,
-                "missing or invalid `jsonrpc` version (expected \"2.0\")",
-            ));
-        }
-        let Some(method) = obj.get("method").and_then(JsonValue::as_str) else {
-            if is_notification {
-                return None;
-            }
-            return Some(jsonrpc_error_line(
-                id.unwrap_or(JsonValue::Null),
-                JSONRPC_INVALID_REQUEST,
-                "missing string field `method`",
-            ));
-        };
-
-        if is_notification {
-            // Standard MCP notifications (`notifications/initialized`, `notifications/cancelled`, etc.) never emit a reply.
+        let Some(response_id) = envelope.id else {
+            // Valid JSON-RPC 2.0 notification (such as `notifications/initialized`) emits no reply.
             return None;
-        }
-        let response_id = id.unwrap_or(JsonValue::Null);
-        let params = obj.get("params").cloned().unwrap_or(JsonValue::Null);
+        };
 
-        match method {
+        match envelope.method.as_str() {
             "initialize" => Some(jsonrpc_result_line(response_id, build_initialize_result())),
             "ping" => Some(jsonrpc_result_line(
                 response_id,
@@ -2667,7 +1936,33 @@ impl<S: ControlServer> McpServer<S> {
                 response_id,
                 build_tools_list_result(self.policy),
             )),
-            "tools/call" => Some(self.handle_tools_call(response_id, &params)),
+            "tools/call" => {
+                let command = match parse_and_authorize_tool_call(&envelope.params, self.policy) {
+                    Ok(cmd) => cmd,
+                    Err(err) => {
+                        return Some(jsonrpc_error_line(
+                            response_id,
+                            err.jsonrpc_code(),
+                            &err.to_string(),
+                        ));
+                    }
+                };
+                match self.backend.execute(command) {
+                    Ok(payload) => Some(jsonrpc_result_line(
+                        response_id,
+                        wrap_mcp_tool_success(payload),
+                    )),
+                    Err(err @ ControlError::CapabilityDenied { .. }) => Some(jsonrpc_error_line(
+                        response_id,
+                        err.jsonrpc_code(),
+                        &err.to_string(),
+                    )),
+                    Err(err) => Some(jsonrpc_result_line(
+                        response_id,
+                        wrap_mcp_tool_error(&err.to_string()),
+                    )),
+                }
+            }
             other => Some(jsonrpc_error_line(
                 response_id,
                 JSONRPC_METHOD_NOT_FOUND,
@@ -2675,117 +1970,40 @@ impl<S: ControlServer> McpServer<S> {
             )),
         }
     }
-
-    fn handle_tools_call(&mut self, response_id: JsonValue, params: &JsonValue) -> String {
-        let Some(params_obj) = params.as_object() else {
-            return jsonrpc_error_line(
-                response_id,
-                JSONRPC_INVALID_PARAMS,
-                "tools/call params must be a JSON object",
-            );
-        };
-        let Some(tool_name) = params_obj.get("name").and_then(JsonValue::as_str) else {
-            return jsonrpc_error_line(
-                response_id,
-                JSONRPC_INVALID_PARAMS,
-                "tools/call requires string field `name`",
-            );
-        };
-        let arguments = params_obj
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| JsonValue::Object(BTreeMap::new()));
-
-        let command = match ControlCommand::from_tool_call(tool_name, &arguments) {
-            Ok(cmd) => cmd,
-            Err(err) => {
-                return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
-            }
-        };
-
-        if let Err(err) = self.policy.authorize(&command) {
-            return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
-        }
-
-        match self.backend.execute(command) {
-            Ok(payload) => jsonrpc_result_line(response_id, wrap_mcp_tool_success(payload)),
-            Err(err @ ControlError::CapabilityDenied { .. }) => {
-                jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string())
-            }
-            Err(err) => jsonrpc_result_line(response_id, wrap_mcp_tool_error(&err.to_string())),
-        }
-    }
 }
 
 /// Handles one JSON-RPC 2.0 `tools/call` request arriving directly on the `0o600` Unix control socket.
 ///
-/// Reuses the exact same `ControlCommand` validation and fail-closed `McpPolicy` check as `McpServer`
-/// (`RULE-027`) so raw socket clients can never bypass the `orchestrate` boundary.
+/// Shares `parse_jsonrpc_envelope` and `parse_and_authorize_tool_call` with `McpServer` (`RULE-027`)
+/// so raw socket clients can never bypass the server's fail-closed `orchestrate` gate.
 pub fn handle_control_socket_line<F>(line: &str, policy: McpPolicy, mut dispatch: F) -> String
 where
     F: FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
 {
-    let parsed = match parse_json(line.trim()) {
-        Ok(value) => value,
-        Err(err) => {
-            return jsonrpc_error_line(JsonValue::Null, err.jsonrpc_code(), &err.to_string());
+    let envelope = match parse_jsonrpc_envelope(line) {
+        Ok(envelope) => envelope,
+        Err((error_id, err)) => {
+            return jsonrpc_error_line(error_id, err.jsonrpc_code(), &err.to_string());
         }
     };
-    let Some(obj) = parsed.as_object() else {
-        return jsonrpc_error_line(
-            JsonValue::Null,
-            JSONRPC_INVALID_REQUEST,
-            "control socket request must be a JSON object",
-        );
-    };
-    let id = obj.get("id").cloned().unwrap_or(JsonValue::Null);
-    if obj.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
-        return jsonrpc_error_line(
-            id,
-            JSONRPC_INVALID_REQUEST,
-            "missing or invalid `jsonrpc` version (expected \"2.0\")",
-        );
-    }
-    let Some(method) = obj.get("method").and_then(JsonValue::as_str) else {
-        return jsonrpc_error_line(id, JSONRPC_INVALID_REQUEST, "missing `method` field");
-    };
+    let response_id = envelope.id.unwrap_or(JsonValue::Null);
 
-    match method {
-        "ping" => jsonrpc_result_line(id, JsonValue::Object(BTreeMap::new())),
+    match envelope.method.as_str() {
+        "ping" => jsonrpc_result_line(response_id, JsonValue::Object(BTreeMap::new())),
         "tools/call" => {
-            let Some(params_obj) = obj.get("params").and_then(JsonValue::as_object) else {
-                return jsonrpc_error_line(
-                    id,
-                    JSONRPC_INVALID_PARAMS,
-                    "tools/call requires params object",
-                );
-            };
-            let Some(tool_name) = params_obj.get("name").and_then(JsonValue::as_str) else {
-                return jsonrpc_error_line(
-                    id,
-                    JSONRPC_INVALID_PARAMS,
-                    "tools/call requires string field `name`",
-                );
-            };
-            let arguments = params_obj
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| JsonValue::Object(BTreeMap::new()));
-
-            let command = match ControlCommand::from_tool_call(tool_name, &arguments) {
+            let command = match parse_and_authorize_tool_call(&envelope.params, policy) {
                 Ok(cmd) => cmd,
-                Err(err) => return jsonrpc_error_line(id, err.jsonrpc_code(), &err.to_string()),
+                Err(err) => {
+                    return jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string());
+                }
             };
-            if let Err(err) = policy.authorize(&command) {
-                return jsonrpc_error_line(id, err.jsonrpc_code(), &err.to_string());
-            }
             match dispatch(command) {
-                Ok(payload) => jsonrpc_result_line(id, payload),
-                Err(err) => jsonrpc_error_line(id, err.jsonrpc_code(), &err.to_string()),
+                Ok(payload) => jsonrpc_result_line(response_id, payload),
+                Err(err) => jsonrpc_error_line(response_id, err.jsonrpc_code(), &err.to_string()),
             }
         }
         other => jsonrpc_error_line(
-            id,
+            response_id,
             JSONRPC_METHOD_NOT_FOUND,
             &format!("unsupported control socket method `{other}`"),
         ),
@@ -2806,8 +2024,9 @@ pub fn encode_control_socket_request(id: i64, command: &ControlCommand) -> Strin
     JsonValue::Object(req).to_json_string()
 }
 
-/// Parses a JSON-RPC 2.0 response line returned by `UnixControlListener`.
+/// Parses and validates a JSON-RPC 2.0 response line returned by `UnixControlListener`.
 pub fn decode_control_socket_response(
+    expected_id: i64,
     tool_name: &str,
     tier: CapabilityTier,
     line: &str,
@@ -2818,6 +2037,11 @@ pub fn decode_control_socket_response(
             "control socket response must be a JSON object".into(),
         ));
     };
+    if obj.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
+        return Err(ControlError::ParseError(
+            "control socket response missing `jsonrpc: \"2.0\"`".into(),
+        ));
+    }
     if let Some(error_obj) = obj.get("error").and_then(JsonValue::as_object) {
         let code = error_obj
             .get("code")
@@ -2841,20 +2065,18 @@ pub fn decode_control_socket_response(
             _ => ControlError::ExecutionFailed(message),
         });
     }
+    if obj.get("id").and_then(JsonValue::as_i64) != Some(expected_id) {
+        return Err(ControlError::ParseError(format!(
+            "control socket response id did not match expected request id {expected_id}"
+        )));
+    }
     obj.get("result")
         .cloned()
         .ok_or_else(|| ControlError::ParseError("control socket response missing `result`".into()))
 }
 
-fn jsonrpc_result_line(id: JsonValue, result: JsonValue) -> String {
-    let mut obj = BTreeMap::new();
-    obj.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
-    obj.insert("id".into(), id);
-    obj.insert("result".into(), result);
-    JsonValue::Object(obj).to_json_string()
-}
-
-fn jsonrpc_error_line(id: JsonValue, code: i64, message: &str) -> String {
+/// Formats a compact, RFC 8259-escaped JSON-RPC 2.0 error response line.
+pub fn jsonrpc_error_line(id: JsonValue, code: i64, message: &str) -> String {
     let mut err = BTreeMap::new();
     err.insert("code".into(), JsonValue::Integer(code));
     err.insert("message".into(), JsonValue::String(message.into()));
@@ -2863,6 +2085,14 @@ fn jsonrpc_error_line(id: JsonValue, code: i64, message: &str) -> String {
     obj.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
     obj.insert("id".into(), id);
     obj.insert("error".into(), JsonValue::Object(err));
+    JsonValue::Object(obj).to_json_string()
+}
+
+fn jsonrpc_result_line(id: JsonValue, result: JsonValue) -> String {
+    let mut obj = BTreeMap::new();
+    obj.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+    obj.insert("id".into(), id);
+    obj.insert("result".into(), result);
     JsonValue::Object(obj).to_json_string()
 }
 
@@ -2877,7 +2107,6 @@ fn wrap_mcp_tool_success(payload: JsonValue) -> JsonValue {
         "content".into(),
         JsonValue::Array(vec![JsonValue::Object(item)]),
     );
-    result.insert("structuredContent".into(), payload);
     result.insert("isError".into(), JsonValue::Bool(false));
     JsonValue::Object(result)
 }
@@ -2924,7 +2153,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
     let mut tools = vec![
         tool_descriptor(
             "list_panels",
-            "List Code Buddy Panels, their visibility, and any registered Rust -> WASM visualization panels.",
+            "List Code Buddy Panels, their visibility, and any registered Rust -> WASM visualization Panels.",
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(
@@ -2932,8 +2161,16 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "Open a live http(s) URL, local HTML file, local HTML folder, or WASM directory in the docked Artifact Panel.",
             json_object_schema(
                 &[
-                    ("target", "string", "http(s) URL or local HTML/WASM path"),
-                    ("title", "string", "Optional Artifact display title"),
+                    (
+                        "target",
+                        SchemaType::Scalar("string"),
+                        "http(s) URL or local HTML/WASM path",
+                    ),
+                    (
+                        "title",
+                        SchemaType::Scalar("string"),
+                        "Optional Artifact display title",
+                    ),
                 ],
                 &["target"],
             ),
@@ -2943,16 +2180,24 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "Register a validated Rust -> WASM visualization directory (index.html + .wasm) as a reloadable Panel.",
             json_object_schema(
                 &[
-                    ("id", "string", "Unique ASCII slug for the WASM Panel"),
+                    (
+                        "id",
+                        SchemaType::Scalar("string"),
+                        "Unique ASCII slug for the WASM Panel",
+                    ),
                     (
                         "path",
-                        "string",
+                        SchemaType::Scalar("string"),
                         "Local directory containing index.html and a .wasm module",
                     ),
-                    ("title", "string", "Optional display title"),
+                    (
+                        "title",
+                        SchemaType::Scalar("string"),
+                        "Optional display title",
+                    ),
                     (
                         "open",
-                        "boolean",
+                        SchemaType::Scalar("boolean"),
                         "Whether to open the Panel immediately (default true)",
                     ),
                 ],
@@ -2965,7 +2210,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             json_object_schema(
                 &[(
                     "panel_id",
-                    "string",
+                    SchemaType::Scalar("string"),
                     "Optional panel id ('artifact', 'tickets', or a registered WASM panel id)",
                 )],
                 &[],
@@ -2978,17 +2223,29 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                 &[
                     (
                         "preset",
-                        "string",
+                        SchemaType::Scalar("string"),
                         "Optional preset: default, focus, or review",
                     ),
-                    ("sidebar", "boolean", "Show/hide the left Sidebar Panel"),
+                    (
+                        "sidebar",
+                        SchemaType::Scalar("boolean"),
+                        "Show/hide the left Sidebar Panel",
+                    ),
                     (
                         "buddies_sliver",
-                        "boolean",
+                        SchemaType::Scalar("boolean"),
                         "Show/hide the top-middle Animal Buddies sliver",
                     ),
-                    ("tickets", "boolean", "Show/hide the right Tickets Panel"),
-                    ("artifact", "boolean", "Show/hide the docked Artifact Panel"),
+                    (
+                        "tickets",
+                        SchemaType::Scalar("boolean"),
+                        "Show/hide the right Tickets Panel",
+                    ),
+                    (
+                        "artifact",
+                        SchemaType::Scalar("boolean"),
+                        "Show/hide the docked Artifact Panel",
+                    ),
                 ],
                 &[],
             ),
@@ -2998,10 +2255,10 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "Switch the live Code Buddy theme preset (midnight, nord, gruvbox, catppuccin, slate-light) and/or #RRGGBB color overrides.",
             json_object_schema(
                 &[
-                    ("preset", "string", "Theme preset name"),
+                    ("preset", SchemaType::Scalar("string"), "Theme preset name"),
                     (
                         "overrides",
-                        "object",
+                        SchemaType::Scalar("object"),
                         "Optional map of theme color token names to #RRGGBB hex values",
                     ),
                 ],
@@ -3013,20 +2270,24 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "Customize a Session's Buddy with a built-in species, a custom RGBA base64 pixel grid, or clear: true.",
             json_object_schema(
                 &[
-                    ("session_id", "integer", "Target Session numeric id"),
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Target Session numeric id",
+                    ),
                     (
                         "species",
-                        "string",
+                        SchemaType::Scalar("string"),
                         "Built-in species: red_panda, cat, frog, fox, capybara, owl",
                     ),
                     (
                         "custom_rgba",
-                        "object",
+                        SchemaType::Scalar("object"),
                         "Custom RGBA sprite {width, height, rgba_base64}",
                     ),
                     (
                         "clear",
-                        "boolean",
+                        SchemaType::Scalar("boolean"),
                         "Clear sprite override back to default rotation",
                     ),
                 ],
@@ -3038,10 +2299,14 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "Set or clear (pass null) the compact inline note beside a Session's Buddy.",
             json_object_schema(
                 &[
-                    ("session_id", "integer", "Target Session numeric id"),
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Target Session numeric id",
+                    ),
                     (
                         "note",
-                        "string",
+                        SchemaType::NullableString,
                         "Short note text (up to 32 chars) or null to clear",
                     ),
                 ],
@@ -3055,12 +2320,12 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                 &[
                     (
                         "host_id",
-                        "string",
+                        SchemaType::Scalar("string"),
                         "Optional Host id filter (e.g. mbp, mini)",
                     ),
                     (
                         "status",
-                        "string",
+                        SchemaType::Scalar("string"),
                         "Optional status filter: running, needs_attention, stopped, error",
                     ),
                 ],
@@ -3071,7 +2336,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "get_session_status",
             "Inspect live status, working directory, linked Ticket, and Buddy metadata for a single Session.",
             json_object_schema(
-                &[("session_id", "integer", "Target Session numeric id")],
+                &[(
+                    "session_id",
+                    SchemaType::Scalar("integer"),
+                    "Target Session numeric id",
+                )],
                 &["session_id"],
             ),
         ),
@@ -3079,7 +2348,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "focus_session",
             "Switch active cockpit focus to the given Session and clear its unread attention badge.",
             json_object_schema(
-                &[("session_id", "integer", "Target Session numeric id")],
+                &[(
+                    "session_id",
+                    SchemaType::Scalar("integer"),
+                    "Target Session numeric id",
+                )],
                 &["session_id"],
             ),
         ),
@@ -3090,10 +2363,14 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                 &[
                     (
                         "state",
-                        "string",
+                        SchemaType::Scalar("string"),
                         "Optional state filter: frontier, active, blocked, closed",
                     ),
-                    ("repository", "string", "Optional owner/repo filter"),
+                    (
+                        "repository",
+                        SchemaType::Scalar("string"),
+                        "Optional owner/repo filter",
+                    ),
                 ],
                 &[],
             ),
@@ -3108,17 +2385,29 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                 &[
                     (
                         "host_id",
-                        "string",
+                        SchemaType::Scalar("string"),
                         "Target Host id (defaults to local mbp)",
                     ),
-                    ("title", "string", "Optional Session title"),
+                    (
+                        "title",
+                        SchemaType::Scalar("string"),
+                        "Optional Session title",
+                    ),
                     (
                         "working_directory",
-                        "string",
+                        SchemaType::Scalar("string"),
                         "Optional initial working directory",
                     ),
-                    ("program", "string", "Optional executable to launch"),
-                    ("args", "array", "Optional argument list for program"),
+                    (
+                        "program",
+                        SchemaType::Scalar("string"),
+                        "Optional executable to launch",
+                    ),
+                    (
+                        "args",
+                        SchemaType::StringArray,
+                        "Optional argument list for program",
+                    ),
                 ],
                 &[],
             ),
@@ -3128,9 +2417,9 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "[orchestrate] Prepare a fresh git worktree and launch a linked agent Session for an open Ticket.",
             json_object_schema(
                 &[
-                    ("ticket_id", "string", "Canonical Ticket id (e.g. owner/repo#18)"),
-                    ("host_id", "string", "Optional target Host id"),
-                    ("agent", "string", "Optional agent CLI command (e.g. agy, claude, codex)"),
+                    ("ticket_id", SchemaType::Scalar("string"), "Canonical Ticket id (e.g. owner/repo#18)"),
+                    ("host_id", SchemaType::Scalar("string"), "Optional target Host id"),
+                    ("agent", SchemaType::Scalar("string"), "Optional agent CLI command (e.g. agy, claude, codex)"),
                 ],
                 &["ticket_id"],
             ),
@@ -3140,16 +2429,24 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             "[orchestrate] Send keystrokes or pasted text to a target Session's terminal PTY.",
             json_object_schema(
                 &[
-                    ("session_id", "integer", "Target Session numeric id"),
-                    ("text", "string", "Text payload to send"),
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Target Session numeric id",
+                    ),
+                    (
+                        "text",
+                        SchemaType::Scalar("string"),
+                        "Text payload to send (may be empty if enter is true)",
+                    ),
                     (
                         "enter",
-                        "boolean",
+                        SchemaType::Scalar("boolean"),
                         "Append carriage return (Enter) after text",
                     ),
                     (
                         "bracketed_paste",
-                        "boolean",
+                        SchemaType::Scalar("boolean"),
                         "Encode text using bracketed paste when supported",
                     ),
                 ],
@@ -3163,6 +2460,13 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
     JsonValue::Object(result)
 }
 
+#[derive(Clone, Copy)]
+enum SchemaType {
+    Scalar(&'static str),
+    NullableString,
+    StringArray,
+}
+
 fn tool_descriptor(name: &str, description: &str, input_schema: JsonValue) -> JsonValue {
     let mut tool = BTreeMap::new();
     tool.insert("name".into(), JsonValue::String(name.into()));
@@ -3171,11 +2475,30 @@ fn tool_descriptor(name: &str, description: &str, input_schema: JsonValue) -> Js
     JsonValue::Object(tool)
 }
 
-fn json_object_schema(properties: &[(&str, &str, &str)], required: &[&str]) -> JsonValue {
+fn json_object_schema(properties: &[(&str, SchemaType, &str)], required: &[&str]) -> JsonValue {
     let mut props_map = BTreeMap::new();
     for (prop_name, prop_type, description) in properties {
         let mut prop = BTreeMap::new();
-        prop.insert("type".into(), JsonValue::String((*prop_type).into()));
+        match prop_type {
+            SchemaType::Scalar(scalar_type) => {
+                prop.insert("type".into(), JsonValue::String((*scalar_type).into()));
+            }
+            SchemaType::NullableString => {
+                prop.insert(
+                    "type".into(),
+                    JsonValue::Array(vec![
+                        JsonValue::String("string".into()),
+                        JsonValue::String("null".into()),
+                    ]),
+                );
+            }
+            SchemaType::StringArray => {
+                prop.insert("type".into(), JsonValue::String("array".into()));
+                let mut item_schema = BTreeMap::new();
+                item_schema.insert("type".into(), JsonValue::String("string".into()));
+                prop.insert("items".into(), JsonValue::Object(item_schema));
+            }
+        }
         prop.insert(
             "description".into(),
             JsonValue::String((*description).into()),
@@ -3209,7 +2532,7 @@ pub struct SimControlServer {
     theme_colors: ThemeColors,
     wasm_panels: BTreeMap<String, RegisteredWasmPanel>,
     active_wasm_id: Option<String>,
-    active_artifact: Option<ResolvedArtifact>,
+    has_active_artifact: bool,
     artifact_revision: u64,
     ticket_records: Vec<TicketRecord>,
 }
@@ -3239,7 +2562,7 @@ impl SimControlServer {
             theme_colors: ThemeColors::default(),
             wasm_panels: BTreeMap::new(),
             active_wasm_id: None,
-            active_artifact: None,
+            has_active_artifact: false,
             artifact_revision: 0,
             ticket_records: Vec::new(),
         })
@@ -3303,9 +2626,14 @@ impl ControlServer for SimControlServer {
                 let resolved = ArtifactResolver::resolve_user_input(&target)?;
                 let kind = resolved.kind();
                 let display_title = title.unwrap_or_else(|| resolved.display_label());
+                let resolved_url = match &resolved {
+                    crate::artifacts::ResolvedArtifact::Url { url } => url.clone(),
+                    _ => format!("http://127.0.0.1:0/{}", resolved.display_label()),
+                };
                 self.runtime.set_panel_visible(PanelSlot::Artifact, true)?;
-                self.active_artifact = Some(resolved);
+                self.has_active_artifact = true;
                 self.active_wasm_id = None;
+                // Clamp sim revision counter at u64::MAX (`PROG-072`).
                 self.artifact_revision = self.artifact_revision.saturating_add(1);
                 let mut out = BTreeMap::new();
                 out.insert("opened".into(), JsonValue::Bool(true));
@@ -3315,6 +2643,7 @@ impl ControlServer for SimControlServer {
                 );
                 out.insert("target".into(), JsonValue::String(target));
                 out.insert("title".into(), JsonValue::String(display_title));
+                out.insert("url".into(), JsonValue::String(resolved_url));
                 out.insert(
                     "revision".into(),
                     JsonValue::Integer(i64::try_from(self.artifact_revision).unwrap_or(i64::MAX)),
@@ -3332,19 +2661,21 @@ impl ControlServer for SimControlServer {
                 )?;
                 let display_title = title.unwrap_or_else(|| id.clone());
                 let kind = resolved.kind();
-                let entry = RegisteredWasmPanel {
-                    id: id.clone(),
-                    title: display_title.clone(),
-                    path: path.clone(),
-                    resolved: resolved.clone(),
-                };
-                self.wasm_panels.insert(id.clone(), entry);
                 if open {
                     self.runtime.set_panel_visible(PanelSlot::Artifact, true)?;
-                    self.active_artifact = Some(resolved);
+                    self.has_active_artifact = true;
                     self.active_wasm_id = Some(id.clone());
+                    // Clamp sim revision counter at u64::MAX (`PROG-072`).
                     self.artifact_revision = self.artifact_revision.saturating_add(1);
                 }
+                self.wasm_panels.insert(
+                    id.clone(),
+                    RegisteredWasmPanel {
+                        id: id.clone(),
+                        title: display_title.clone(),
+                        path: path.clone(),
+                    },
+                );
                 let mut out = BTreeMap::new();
                 out.insert("id".into(), JsonValue::String(id));
                 out.insert("title".into(), JsonValue::String(display_title));
@@ -3360,15 +2691,27 @@ impl ControlServer for SimControlServer {
                 let target_id = panel_id.unwrap_or_else(|| "artifact".into());
                 if target_id == "tickets" {
                     self.sync_tickets();
-                } else if let Some(registered) = self.wasm_panels.get(&target_id).cloned() {
-                    let re_resolved = ArtifactResolver::resolve_target(
-                        &ArtifactTarget::WasmModuleDirectory(registered.path.clone()),
+                    let mut out = BTreeMap::new();
+                    out.insert("reloaded".into(), JsonValue::Bool(true));
+                    out.insert("panel_id".into(), JsonValue::String(target_id));
+                    return Ok(JsonValue::Object(out));
+                }
+                if let Some(registered) = self.wasm_panels.get(&target_id).cloned() {
+                    let _re_resolved = ArtifactResolver::resolve_target(
+                        &ArtifactTarget::WasmModuleDirectory(registered.path),
                     )?;
                     self.runtime.set_panel_visible(PanelSlot::Artifact, true)?;
-                    self.active_artifact = Some(re_resolved);
+                    self.has_active_artifact = true;
                     self.active_wasm_id = Some(target_id.clone());
+                    // Clamp sim revision counter at u64::MAX (`PROG-072`).
                     self.artifact_revision = self.artifact_revision.saturating_add(1);
                 } else if target_id == "artifact" {
+                    if !self.has_active_artifact {
+                        return Err(ControlError::ExecutionFailed(
+                            "no active artifact to reload".into(),
+                        ));
+                    }
+                    // Clamp sim revision counter at u64::MAX (`PROG-072`).
                     self.artifact_revision = self.artifact_revision.saturating_add(1);
                 } else {
                     return Err(ControlError::ExecutionFailed(format!(
@@ -3390,28 +2733,31 @@ impl ControlServer for SimControlServer {
                 buddies_sliver,
                 tickets,
                 artifact,
-            } => apply_layout_to_runtime(
-                &mut self.runtime,
-                preset,
-                sidebar,
-                buddies_sliver,
-                tickets,
-                artifact,
-            ),
-            ControlCommand::SetTheme { preset, overrides } => {
-                if let Some(next_preset) = preset {
-                    self.theme_preset = next_preset;
-                    self.theme_colors = ThemeColors::from_preset(next_preset);
+            } => {
+                let result = apply_layout_to_runtime(
+                    &mut self.runtime,
+                    preset,
+                    sidebar,
+                    buddies_sliver,
+                    tickets,
+                    artifact,
+                )?;
+                if !self
+                    .runtime
+                    .controller()
+                    .is_panel_visible(PanelSlot::Artifact)
+                {
+                    self.has_active_artifact = false;
+                    self.active_wasm_id = None;
                 }
-                self.theme_colors = self.theme_colors.with_overrides(&overrides);
-                let mut out = BTreeMap::new();
-                out.insert(
-                    "preset".into(),
-                    JsonValue::String(self.theme_preset.as_str().into()),
-                );
-                out.insert("colors".into(), self.theme_colors.to_json());
-                Ok(JsonValue::Object(out))
+                Ok(result)
             }
+            ControlCommand::SetTheme { preset, overrides } => Ok(execute_set_theme(
+                &mut self.theme_preset,
+                &mut self.theme_colors,
+                preset,
+                &overrides,
+            )),
             ControlCommand::SetBuddySprite { session_id, sprite } => apply_buddy_sprite_command(
                 self.runtime.controller(),
                 &mut self.buddies,
@@ -3424,43 +2770,15 @@ impl ControlServer for SimControlServer {
                 session_id,
                 note,
             ),
-            ControlCommand::ListSessions { host_id, status } => {
-                let controller = self.runtime.controller();
-                let active_id = controller.active_session_id();
-                let projected = self.buddies.project_buddies(controller, 0);
-                let sessions: Vec<JsonValue> = controller
-                    .sessions()
-                    .iter()
-                    .filter(|s| host_id.as_ref().is_none_or(|h| &s.host_id == h))
-                    .filter(|s| status.is_none_or(|st| s.status == st))
-                    .map(|session| {
-                        let view = projected.iter().find(|b| b.session_id == session.id);
-                        serialize_session_payload(session, active_id, view)
-                    })
-                    .collect();
-                let mut out = BTreeMap::new();
-                out.insert("sessions".into(), JsonValue::Array(sessions));
-                out.insert(
-                    "active_session_id".into(),
-                    match active_id {
-                        Some(id) => session_id_to_json(id),
-                        None => JsonValue::Null,
-                    },
-                );
-                Ok(JsonValue::Object(out))
-            }
+            ControlCommand::ListSessions { host_id, status } => Ok(execute_list_sessions(
+                self.runtime.controller(),
+                &self.buddies,
+                0,
+                host_id.as_ref(),
+                status,
+            )),
             ControlCommand::GetSessionStatus { session_id } => {
-                let controller = self.runtime.controller();
-                let session = controller
-                    .session(session_id)
-                    .ok_or(CoreError::UnknownSession(session_id))?;
-                let projected = self.buddies.project_buddies(controller, 0);
-                let view = projected.iter().find(|b| b.session_id == session_id);
-                Ok(serialize_session_payload(
-                    session,
-                    controller.active_session_id(),
-                    view,
-                ))
+                execute_get_session_status(self.runtime.controller(), &self.buddies, 0, session_id)
             }
             ControlCommand::FocusSession { session_id } => {
                 self.runtime.focus_session(session_id)?;
@@ -3508,13 +2826,44 @@ impl ControlServer for SimControlServer {
                 host_id,
                 agent,
             } => {
+                // Reject duplicate dispatch BEFORE spawning any Session (`PROG-064`).
+                if let Some(&existing_session) = self
+                    .runtime
+                    .controller()
+                    .linked_sessions_by_ticket()
+                    .get(&ticket_id)
+                {
+                    return Err(ControlError::ExecutionFailed(format!(
+                        "ticket {ticket_id} is already linked to active {existing_session}"
+                    )));
+                }
                 let record = self
                     .ticket_records
                     .iter()
                     .find(|candidate| candidate.id == ticket_id)
                     .cloned()
                     .ok_or_else(|| CoreError::UnknownTicket(ticket_id.clone()))?;
-                let target_host = host_id.unwrap_or_else(|| HostId::new(DEFAULT_DISPATCH_HOST));
+                let target_host = match host_id {
+                    Some(explicit) => explicit,
+                    None => {
+                        let preferred = HostId::new(DEFAULT_DISPATCH_HOST);
+                        if self
+                            .runtime
+                            .controller()
+                            .hosts()
+                            .iter()
+                            .any(|host| host.id == preferred)
+                        {
+                            preferred
+                        } else {
+                            self.runtime
+                                .controller()
+                                .hosts()
+                                .first()
+                                .map_or(preferred, |host| host.id.clone())
+                        }
+                    }
+                };
                 let target_agent = agent.unwrap_or_else(|| DEFAULT_DISPATCH_AGENT.to_string());
                 let plan = plan_worktree_dispatch(&DispatchRequest {
                     ticket: record,
@@ -3529,11 +2878,14 @@ impl ControlServer for SimControlServer {
                     Vec::new(),
                     Some(plan.worktree_path.clone()),
                 )?;
-                self.runtime.link_session_to_ticket(
+                if let Err(err) = self.runtime.link_session_to_ticket(
                     session_id,
                     plan.ticket_id.clone(),
                     Some(plan.buddy_note.clone()),
-                )?;
+                ) {
+                    let _ = self.runtime.close_session(session_id);
+                    return Err(ControlError::Core(err));
+                }
                 self.sync_tickets();
                 let mut out = BTreeMap::new();
                 out.insert("session_id".into(), session_id_to_json(session_id));
@@ -3554,31 +2906,7 @@ impl ControlServer for SimControlServer {
                 text,
                 enter,
                 bracketed_paste,
-            } => {
-                let sent_bytes = if bracketed_paste {
-                    let mut count = self.runtime.send_paste_to_session(session_id, &text)?;
-                    if enter {
-                        self.runtime.send_raw_input(session_id, b"\r")?;
-                        count = count.saturating_add(1);
-                    }
-                    count
-                } else {
-                    let mut payload = text.into_bytes();
-                    if enter {
-                        payload.push(b'\r');
-                    }
-                    let count = payload.len();
-                    self.runtime.send_raw_input(session_id, &payload)?;
-                    count
-                };
-                let mut out = BTreeMap::new();
-                out.insert("session_id".into(), session_id_to_json(session_id));
-                out.insert(
-                    "sent_bytes".into(),
-                    JsonValue::Integer(i64::try_from(sent_bytes).unwrap_or(i64::MAX)),
-                );
-                Ok(JsonValue::Object(out))
-            }
+            } => execute_send_keys(&mut self.runtime, session_id, text, enter, bracketed_paste),
         }
     }
 }

@@ -39,7 +39,7 @@ pub use worktree_dispatch::{
     prepare_worktree_for_host, shell_single_quote,
 };
 
-actions!(code_buddy, [QuitApp, JumpNextAttention]);
+actions!(code_buddy, [QuitApp, JumpNextAttention, ResetLayout]);
 
 /// Runtime launch options controlling the desktop app's `0o600` Unix control socket.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -61,12 +61,14 @@ pub fn launch_app_with_options(options: LaunchOptions) {
         cx.bind_keys([
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("cmd-shift-u", JumpNextAttention, None),
+            KeyBinding::new("cmd-shift-0", ResetLayout, None),
         ]);
         cx.on_action(|_: &QuitApp, cx| cx.quit());
         cx.set_menus(vec![Menu {
             name: "Code Buddy".into(),
             items: vec![
                 MenuItem::action("Next Attention Session", JumpNextAttention),
+                MenuItem::action("Reset Panel Layout", ResetLayout),
                 MenuItem::action("Quit Code Buddy", QuitApp),
             ],
         }]);
@@ -103,12 +105,25 @@ pub fn launch_app_with_options(options: LaunchOptions) {
 
         match open_result {
             Ok(window_handle) => {
-                // App-level fallback ensures Cmd+Shift+U and the menu item fire even if focus is unset.
+                // App-level fallback ensures Cmd+Shift+U and Reset Layout fire even if focus is unset.
                 cx.on_action(move |_: &JumpNextAttention, cx| {
                     let _ = window_handle.update(cx, |shell, window, cx| {
                         shell.jump_next_attention_session(window, cx);
                     });
                 });
+                cx.on_action(move |_: &ResetLayout, cx| {
+                    let _ = window_handle.update(cx, |shell, window, cx| {
+                        shell.reset_panel_layout(window, cx);
+                    });
+                });
+                // Explicitly unlink the 0o600 control socket on Cmd+Q before `[NSApp terminate:]` exits.
+                cx.on_app_quit(move |cx| {
+                    let _ = window_handle.update(cx, |shell, _window, _cx| {
+                        shell.shutdown_control_socket();
+                    });
+                    async {}
+                })
+                .detach();
             }
             Err(err) => {
                 eprintln!("code-buddy failed to open GPUI window: {err}");

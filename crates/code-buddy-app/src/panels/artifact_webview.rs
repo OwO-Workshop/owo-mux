@@ -30,6 +30,7 @@ pub struct ArtifactPanelHost {
     webview: Option<WebView>,
     server: Option<ArtifactServer>,
     active_artifact: Option<ResolvedArtifact>,
+    custom_title: Option<String>,
     active_url: Option<String>,
     synced_bounds: Option<WebViewBounds>,
     failed_mount_url: Option<String>,
@@ -45,6 +46,7 @@ impl ArtifactPanelHost {
             webview: None,
             server: None,
             active_artifact: None,
+            custom_title: None,
             active_url: None,
             synced_bounds: None,
             failed_mount_url: None,
@@ -68,6 +70,16 @@ impl ArtifactPanelHost {
     /// Returns the active validated Artifact, if any.
     pub fn active_artifact(&self) -> Option<&ResolvedArtifact> {
         self.active_artifact.as_ref()
+    }
+
+    /// Sets an optional display title override (for example from MCP `open_artifact` / `register_wasm_panel`).
+    pub fn set_custom_title(&mut self, title: Option<String>) {
+        self.custom_title = title;
+    }
+
+    /// Returns the active display title override, if any.
+    pub fn custom_title(&self) -> Option<&str> {
+        self.custom_title.as_deref()
     }
 
     /// Returns the active resolved URL (remote `http(s)://` or loopback `http://127.0.0.1:...`).
@@ -160,6 +172,7 @@ impl ArtifactPanelHost {
         }
 
         self.active_artifact = Some(artifact);
+        self.custom_title = None;
         self.active_url = Some(target_url);
         self.failed_mount_url = None;
         self.revision = next_revision;
@@ -167,8 +180,14 @@ impl ArtifactPanelHost {
         Ok(())
     }
 
-    /// Reloads the mounted `WKWebView` and clears any previous mount failure latch.
+    /// Reloads the active Artifact (and mounted `WKWebView`) and clears any previous mount failure latch.
     pub fn reload(&mut self) -> Result<(), CoreError> {
+        if self.active_artifact.is_none() {
+            return Err(CoreError::backend(
+                "reload artifact",
+                "no active artifact to reload",
+            ));
+        }
         self.failed_mount_url = None;
         let Some(webview) = &self.webview else {
             return Ok(());
@@ -201,6 +220,7 @@ impl ArtifactPanelHost {
         self.webview = None;
         self.server = None;
         self.active_artifact = None;
+        self.custom_title = None;
         self.active_url = None;
         self.synced_bounds = None;
         self.failed_mount_url = None;
@@ -312,10 +332,15 @@ pub(crate) fn render_artifact_panel(
 ) -> impl IntoElement {
     let active_artifact = host.active_artifact();
     let badge_text = active_artifact.map_or("Idle", |artifact| artifact.kind().badge_label());
-    let title_text = active_artifact.map_or_else(
-        || "Artifact & WASM Panel".to_string(),
-        ResolvedArtifact::display_label,
-    );
+    let title_text = host
+        .custom_title()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            active_artifact.map_or_else(
+                || "Artifact & WASM Panel".to_string(),
+                ResolvedArtifact::display_label,
+            )
+        });
     let revision_text = host.revision().map(|revision| format!("rev {revision}"));
     let has_active_artifact = active_artifact.is_some();
     let error_banner = host.error_message().map(ToOwned::to_owned);

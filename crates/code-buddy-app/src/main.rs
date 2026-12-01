@@ -3,6 +3,9 @@ use std::process::ExitCode;
 use code_buddy_app::control_socket::{CliCommand, cli_usage_text, parse_cli_args, run_mcp_stdio};
 use code_buddy_app::{LaunchOptions, launch_app_with_options};
 
+/// Standard POSIX CLI usage exit code returned on invalid flags or arguments.
+const EXIT_CODE_USAGE: u8 = 2;
+
 fn main() -> ExitCode {
     match parse_cli_args(std::env::args()) {
         Ok(CliCommand::LaunchApp {
@@ -31,13 +34,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!(
-                "error: {err}
-
-{}",
-                cli_usage_text()
-            );
-            ExitCode::from(2)
+            eprintln!("error: {err}\n\n{}", cli_usage_text());
+            ExitCode::from(EXIT_CODE_USAGE)
         }
     }
 }
