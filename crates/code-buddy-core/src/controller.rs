@@ -79,6 +79,18 @@ impl CockpitController {
         &self.hosts
     }
 
+    /// Registers an additional Host (such as a configured remote SSH Host like `mini`).
+    pub fn register_host(&mut self, host: Host) -> Result<(), CoreError> {
+        if self.hosts.iter().any(|existing| existing.id == host.id) {
+            return Err(CoreError::backend(
+                "register host",
+                format!("host already registered: {}", host.id),
+            ));
+        }
+        self.hosts.push(host);
+        Ok(())
+    }
+
     /// Returns all tracked Sessions in display order.
     pub fn sessions(&self) -> &[Session] {
         &self.sessions

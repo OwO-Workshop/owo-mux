@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use code_buddy_core::{
-    CockpitRuntime, CoreError, Host, HostId, KeepAliveController, KeyModifiers, PanelSlot,
-    SessionId, TerminalKeyInput, TerminalScroll, TerminalSize, TerminalSnapshot,
+    CockpitRuntime, CodeBuddyConfig, CoreError, Host, HostId, KeepAliveController, KeyModifiers,
+    PanelSlot, SessionId, TerminalKeyInput, TerminalScroll, TerminalSize, TerminalSnapshot,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, ScrollDelta,
@@ -17,6 +17,7 @@ use crate::panels::{
     render_buddies_sliver_panel, render_keep_alive_popover, render_sidebar_panel,
     render_tickets_panel,
 };
+use crate::remote_tmux::{MultiHostSessionBackend, RemoteTmuxSessionBackend};
 use crate::terminal_canvas::{
     TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, compute_terminal_size_from_pixels,
     measure_cell_width, paint_terminal_snapshot,
@@ -42,7 +43,7 @@ const MAX_SCROLL_LINES_PER_EVENT: isize = 200;
 /// Starting counter for numbered Session labels spawned after the initial Session.
 const INITIAL_SESSION_LABEL_NUMBER: u64 = 2;
 
-type LiveRuntime = CockpitRuntime<LocalPtySessionBackend, GhosttyTerminalBackend>;
+type LiveRuntime = CockpitRuntime<MultiHostSessionBackend, GhosttyTerminalBackend>;
 
 /// Top-level GPUI 4-panel desktop shell for Code Buddy.
 ///
@@ -78,18 +79,64 @@ impl CockpitShell {
             INITIAL_CELL_HEIGHT_PX,
         );
         let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+        let multi_backend =
+            MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
         let mut runtime = CockpitRuntime::new(
             local_host,
-            LocalPtySessionBackend::new(),
+            multi_backend,
             initial_size,
             GhosttyTerminalBackend::new,
         );
 
+        let mut last_error: Option<String> = None;
+        match CodeBuddyConfig::load_default() {
+            Ok(config) => {
+                for remote_host_config in config.hosts {
+                    let host = remote_host_config.to_host();
+                    let host_id = host.id.clone();
+                    if runtime
+                        .controller()
+                        .hosts()
+                        .iter()
+                        .any(|existing| existing.id == host_id)
+                    {
+                        if last_error.is_none() {
+                            last_error = Some(format!("host already registered: {host_id}"));
+                        }
+                        continue;
+                    }
+                    // Construct remote backend BEFORE registering Host in controller (PROG-064).
+                    let remote_backend = match RemoteTmuxSessionBackend::new(remote_host_config) {
+                        Ok(backend) => backend,
+                        Err(err) => {
+                            if last_error.is_none() {
+                                last_error = Some(err.to_string());
+                            }
+                            continue;
+                        }
+                    };
+                    if let Err(err) = runtime.register_host(host) {
+                        if last_error.is_none() {
+                            last_error = Some(err.to_string());
+                        }
+                        continue;
+                    }
+                    runtime
+                        .session_backend_mut()
+                        .add_remote_host(host_id, remote_backend);
+                }
+            }
+            Err(err) => {
+                last_error = Some(err.to_string());
+            }
+        }
+
         let initial_title = default_shell_label();
-        let mut last_error = runtime
-            .spawn_local_session(initial_title, None)
-            .err()
-            .map(|err| err.to_string());
+        if let Err(err) = runtime.spawn_local_session(initial_title, None)
+            && last_error.is_none()
+        {
+            last_error = Some(err.to_string());
+        }
         if let Err(err) = runtime.set_window_focused(window.is_window_active())
             && last_error.is_none()
         {
@@ -115,7 +162,7 @@ impl CockpitShell {
                 let keep_running = this.update(cx, |shell, cx| {
                     let mut should_notify = false;
                     let now_ms = shell.elapsed_ms();
-                    match shell.runtime.pump_events_at(now_ms) {
+                    match shell.poll_and_adopt_remote_events(now_ms) {
                         Ok(true) => {
                             shell.snapshot_dirty = true;
                             should_notify = true;
@@ -170,6 +217,63 @@ impl CockpitShell {
         }
     }
 
+    fn poll_and_adopt_remote_events(&mut self, now_ms: u64) -> Result<bool, CoreError> {
+        let mut changed = false;
+        let mut first_error: Option<CoreError> = None;
+
+        let discovered = self.runtime.session_backend_mut().drain_discovered_panes();
+        for pane in discovered {
+            let title = pane.display_title();
+            match self.runtime.adopt_session(
+                &pane.host_id,
+                title,
+                pane.pane.working_directory.clone(),
+            ) {
+                Ok(session_id) => {
+                    let viewport = self.runtime.viewport_size();
+                    if let Err(err) = self
+                        .runtime
+                        .session_backend_mut()
+                        .adopt_remote_pane(session_id, &pane, viewport)
+                    {
+                        if let Err(close_err) = self.runtime.close_session(session_id) {
+                            eprintln!(
+                                "code-buddy failed to roll back adopted session {session_id}: {close_err}"
+                            );
+                        }
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    } else {
+                        changed = true;
+                    }
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+
+        match self.runtime.pump_events_at(now_ms) {
+            Ok(pumped) => {
+                changed |= pumped;
+            }
+            Err(err) => {
+                changed = true;
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(changed),
+        }
+    }
+
     fn elapsed_ms(&self) -> u64 {
         // Clamp monotonic uptime to u64::MAX (~584 million years) so elapsed timestamps never fail.
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
@@ -178,7 +282,31 @@ impl CockpitShell {
     pub(crate) fn spawn_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let label_number = self.next_session_label_number;
         let title = format!("{} #{label_number}", default_shell_label());
-        match self.runtime.spawn_local_session(title, None) {
+        let result = self.runtime.spawn_local_session(title, None);
+        self.finish_session_spawn(result, window, cx);
+    }
+
+    pub(crate) fn spawn_new_session_on_host(
+        &mut self,
+        host_id: HostId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let label_number = self.next_session_label_number;
+        let title = format!("{host_id} #{label_number}");
+        let result = self
+            .runtime
+            .spawn_session(&host_id, title, None, Vec::new(), None);
+        self.finish_session_spawn(result, window, cx);
+    }
+
+    fn finish_session_spawn(
+        &mut self,
+        result: Result<SessionId, CoreError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
             Ok(_) => {
                 if let Some(next_number) = self.next_session_label_number.checked_add(1) {
                     self.next_session_label_number = next_number;

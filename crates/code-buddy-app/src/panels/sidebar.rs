@@ -63,13 +63,23 @@ pub(crate) fn render_sidebar_panel(
     let active_id = controller.active_session_id();
     let sessions = controller.sessions();
     let unread_count = controller.unread_attention_count();
-    let host_summary = controller.hosts().first().map_or_else(
-        || "Host: local".to_string(),
-        |host| match host.kind {
-            HostKind::Local => format!("Host: {} (local)", host.id),
-            HostKind::RemoteSsh { .. } => format!("Host: {} (ssh)", host.id),
-        },
-    );
+    let hosts = controller.hosts();
+    let remote_hosts: Vec<_> = hosts
+        .iter()
+        .filter(|host| matches!(host.kind, HostKind::RemoteSsh { .. }))
+        .collect();
+    let host_summary = if hosts.len() <= 1 {
+        hosts.first().map_or_else(
+            || "Host: local".to_string(),
+            |host| match host.kind {
+                HostKind::Local => format!("Host: {} (local)", host.id),
+                HostKind::RemoteSsh { .. } => format!("Host: {} (ssh)", host.id),
+            },
+        )
+    } else {
+        let labels: Vec<&str> = hosts.iter().map(|host| host.id.as_str()).collect();
+        format!("Hosts: {}", labels.join(" • "))
+    };
 
     let mut session_list = div()
         .id("sidebar-session-list")
@@ -89,6 +99,11 @@ pub(crate) fn render_sidebar_panel(
         } else {
             String::new()
         };
+        let host_is_remote = hosts
+            .iter()
+            .find(|host| host.id == session.host_id)
+            .is_some_and(|host| matches!(host.kind, HostKind::RemoteSsh { .. }));
+        let host_badge = session.host_id.to_string();
 
         let row_border_color = if is_active {
             theme::BORDER_ACCENT
@@ -153,8 +168,30 @@ pub(crate) fn render_sidebar_panel(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .flex_shrink_0()
+                    .when(!remote_hosts.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .max_w(px(64.0))
+                                .truncate()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(if host_is_remote {
+                                    theme::BG_SURFACE_ACTIVE
+                                } else {
+                                    theme::BG_SURFACE
+                                }))
+                                .text_xs()
+                                .text_color(rgb(if host_is_remote {
+                                    theme::BORDER_ACCENT
+                                } else {
+                                    theme::TEXT_SECONDARY
+                                }))
+                                .child(host_badge),
+                        )
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -260,6 +297,47 @@ pub(crate) fn render_sidebar_panel(
                         .child("+ New"),
                 ),
         )
+        .when(!remote_hosts.is_empty(), |el| {
+            let mut remote_bar = div()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .px_3()
+                .py_1p5()
+                .border_b_1()
+                .border_color(rgb(theme::BORDER_SUBTLE));
+            for remote_host in &remote_hosts {
+                let host_id = remote_host.id.clone();
+                let button_label = format!("+ {}", remote_host.id);
+                remote_bar = remote_bar.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "new-remote-session-{}",
+                            remote_host.id
+                        )))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(rgb(theme::BG_SURFACE))
+                        .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_SUBTLE))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |shell, _, window, cx| {
+                                shell.spawn_new_session_on_host(host_id.clone(), window, cx);
+                            }),
+                        )
+                        .child(button_label),
+                );
+            }
+            el.child(remote_bar)
+        })
         .child(
             div()
                 .flex_shrink_0()

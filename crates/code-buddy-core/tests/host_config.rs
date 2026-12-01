@@ -1,0 +1,273 @@
+use std::path::Path;
+
+use code_buddy_core::{
+    CodeBuddyConfig, DEFAULT_CONTROL_PERSIST_SECS, DEFAULT_PAUSE_AFTER_SECS,
+    DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
+    DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_TMUX_SESSION_NAME, HostConfigError, HostId, HostKind,
+    MAX_CONTROL_PATH_BYTES, RemoteHostConfig, build_remote_tmux_command, build_ssh_control_args,
+    default_control_socket_path,
+};
+
+#[test]
+fn parses_named_host_table_with_sensible_defaults_and_ignores_sibling_sections()
+-> Result<(), HostConfigError> {
+    let toml = r#"
+        [tickets]
+        repository = "constdecimalserrno/code-buddy"
+
+        # Primary Mac Mini build workstation
+        [hosts.mini]
+        label = "Mac Mini"
+        ssh_alias = "mini"
+        local_forwards = ["1455:localhost:1455",]
+        default_working_directory = "/Volumes/Tabletop/Office"
+    "#;
+
+    let cfg = CodeBuddyConfig::parse_toml(toml)?;
+    assert_eq!(cfg.hosts.len(), 1);
+    let mini = &cfg.hosts[0];
+    assert_eq!(mini.id, HostId::new("mini"));
+    assert_eq!(mini.label, "Mac Mini");
+    assert_eq!(mini.ssh_alias, "mini");
+    assert_eq!(mini.tmux_socket, None);
+    assert_eq!(mini.tmux_session, DEFAULT_TMUX_SESSION_NAME);
+    assert!(mini.adopt_existing_sessions);
+    assert!(!mini.compression);
+    assert_eq!(mini.control_persist_secs, DEFAULT_CONTROL_PERSIST_SECS);
+    assert_eq!(
+        mini.server_alive_interval_secs,
+        DEFAULT_SERVER_ALIVE_INTERVAL_SECS
+    );
+    assert_eq!(mini.server_alive_count_max, DEFAULT_SERVER_ALIVE_COUNT_MAX);
+    assert_eq!(mini.pause_after_secs, DEFAULT_PAUSE_AFTER_SECS);
+    assert_eq!(mini.local_forwards, vec!["1455:localhost:1455"]);
+    assert_eq!(
+        mini.default_working_directory.as_deref(),
+        Some("/Volumes/Tabletop/Office")
+    );
+
+    let host = mini.to_host();
+    assert_eq!(host.id, HostId::new("mini"));
+    assert_eq!(host.label, "Mac Mini");
+    assert_eq!(
+        host.kind,
+        HostKind::RemoteSsh {
+            alias: "mini".into()
+        }
+    );
+    assert!(host.is_lid_safe);
+    Ok(())
+}
+
+#[test]
+fn parses_array_of_hosts_tables_and_explicit_overrides() -> Result<(), HostConfigError> {
+    let toml = r#"
+        [[hosts]]
+        id = "mini"
+        ssh_alias = "mini"
+        tmux_socket = "code-buddy"
+        tmux_session = "work"
+        adopt_existing_sessions = false
+        compression = true
+        control_persist_secs = 900
+        server_alive_interval_secs = 20
+        server_alive_count_max = 4
+        pause_after_secs = 10
+    "#;
+
+    let cfg = CodeBuddyConfig::parse_toml(toml)?;
+    assert_eq!(cfg.hosts.len(), 1);
+    let mini = &cfg.hosts[0];
+    assert_eq!(mini.label, "mini");
+    assert_eq!(mini.tmux_socket.as_deref(), Some("code-buddy"));
+    assert_eq!(mini.tmux_session, "work");
+    assert!(!mini.adopt_existing_sessions);
+    assert!(mini.compression);
+    assert_eq!(mini.control_persist_secs, 900);
+    assert_eq!(mini.server_alive_interval_secs, 20);
+    assert_eq!(mini.server_alive_count_max, 4);
+    assert_eq!(mini.pause_after_secs, 10);
+    Ok(())
+}
+
+#[test]
+fn rejects_missing_fields_duplicates_unknown_keys_and_malformed_toml_values() {
+    let missing_alias = r#"
+        [hosts.mini]
+        label = "Mac Mini"
+    "#;
+    assert_eq!(
+        CodeBuddyConfig::parse_toml(missing_alias),
+        Err(HostConfigError::MissingRequiredField {
+            host_id: "mini".into(),
+            field: "ssh_alias",
+        })
+    );
+
+    let duplicate_ids = r#"
+        [hosts.mini]
+        ssh_alias = "mini"
+        [hosts.mini]
+        ssh_alias = "mini2"
+    "#;
+    assert_eq!(
+        CodeBuddyConfig::parse_toml(duplicate_ids),
+        Err(HostConfigError::DuplicateHostId("mini".into()))
+    );
+
+    let unknown_field = r#"
+        [hosts.mini]
+        ssh_alias = "mini"
+        typo_key = true
+    "#;
+    assert_eq!(
+        CodeBuddyConfig::parse_toml(unknown_field),
+        Err(HostConfigError::UnknownField {
+            host_id: "mini".into(),
+            field: "typo_key".into(),
+        })
+    );
+
+    // Duplicate keys in the same table must fail loudly (PROG-075).
+    let duplicate_key = r#"
+        [hosts.mini]
+        ssh_alias = "mini"
+        ssh_alias = "other"
+    "#;
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(duplicate_key),
+        Err(HostConfigError::Parse { .. })
+    ));
+
+    // Overriding table header ID inside [hosts.mini] must fail loudly.
+    let id_override = r#"
+        [hosts.mini]
+        id = "other"
+        ssh_alias = "mini"
+    "#;
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(id_override),
+        Err(HostConfigError::Parse { .. })
+    ));
+
+    // Unescaped internal quotes and empty array slots must fail loudly.
+    let bad_quotes = r#"
+        [hosts.mini]
+        label = "Mac" "Mini"
+        ssh_alias = "mini"
+    "#;
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(bad_quotes),
+        Err(HostConfigError::Parse { .. })
+    ));
+
+    let bad_array = r#"
+        [hosts.mini]
+        ssh_alias = "mini"
+        local_forwards = ["1455:localhost:1455", , "8080:localhost:8080"]
+    "#;
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(bad_array),
+        Err(HostConfigError::Parse { .. })
+    ));
+
+    // Zero keepalive interval must fail validation.
+    let zero_keepalive = r#"
+        [hosts.mini]
+        ssh_alias = "mini"
+        server_alive_interval_secs = 0
+    "#;
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(zero_keepalive),
+        Err(HostConfigError::InvalidField {
+            field: "server_alive_interval_secs",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn missing_config_file_returns_empty_config_not_error() -> Result<(), HostConfigError> {
+    let nonexistent = Path::new("/tmp/code-buddy-nonexistent-config-file-14.toml");
+    let cfg = CodeBuddyConfig::load_from_path(nonexistent)?;
+    assert!(cfg.hosts.is_empty());
+    Ok(())
+}
+
+#[test]
+fn builds_openssh_control_persist_args_prevents_socket_collisions_and_rejects_bad_paths()
+-> Result<(), HostConfigError> {
+    let mut host = RemoteHostConfig::new(HostId::new("mini"), "Mac Mini", "mini")?;
+    host.local_forwards.push("1455:localhost:1455".into());
+
+    let remote_cmd = build_remote_tmux_command(&host)?;
+    assert!(remote_cmd.contains("/opt/homebrew/bin"));
+    assert!(
+        remote_cmd.contains("if tmux has-session 2>/dev/null; then exec tmux -C attach-session;")
+    );
+
+    let mut isolated = host.clone();
+    isolated.tmux_socket = Some("code-buddy".into());
+    let isolated_cmd = build_remote_tmux_command(&isolated)?;
+    assert!(isolated_cmd.contains("exec tmux -L 'code-buddy' -C new-session -A -s 'code-buddy'"));
+
+    // Distinct host IDs (`mini.1` vs `mini1`) or edited aliases must never collide on ControlPath.
+    let dot_host = RemoteHostConfig::new(HostId::new("mini.1"), "Mini Dot", "mini")?;
+    let flat_host = RemoteHostConfig::new(HostId::new("mini1"), "Mini Flat", "mini")?;
+    let edited_alias = RemoteHostConfig::new(HostId::new("mini1"), "Mini Flat", "mini-alt")?;
+    let dot_sock = default_control_socket_path(&dot_host);
+    let flat_sock = default_control_socket_path(&flat_host);
+    let edited_sock = default_control_socket_path(&edited_alias);
+    assert_ne!(dot_sock, flat_sock);
+    assert_ne!(flat_sock, edited_sock);
+    assert!(dot_sock.to_string_lossy().len() <= MAX_CONTROL_PATH_BYTES);
+
+    let args = build_ssh_control_args(&host, "/tmp/cb-mini.sock", &remote_cmd)?;
+    assert_eq!(args[0], "-T");
+    assert!(args.windows(2).any(|w| w == ["-o", "ControlMaster=auto"]));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["-o", "ControlPath=/tmp/cb-mini.sock"])
+    );
+    assert!(args.windows(2).any(|w| w == ["-o", "ControlPersist=600"]));
+    assert!(args.windows(2).any(|w| {
+        w == [
+            "-o",
+            &format!("ConnectTimeout={DEFAULT_SSH_CONNECT_TIMEOUT_SECS}"),
+        ]
+    }));
+    assert!(args.windows(2).any(|w| w == ["-o", "Compression=no"]));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["-o", "ServerAliveInterval=15"])
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["-o", "ServerAliveCountMax=3"])
+    );
+    assert!(args.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
+    // Must NOT pass ExitOnForwardFailure=yes alongside ControlPersist (breaks reconnects while master holds port).
+    assert!(!args.iter().any(|arg| arg.contains("ExitOnForwardFailure")));
+    assert!(args.windows(2).any(|w| w == ["-L", "1455:localhost:1455"]));
+
+    // Reject oversized ControlPath exceeding macOS sun_path margin.
+    let too_long_path = format!("/tmp/{}.sock", "a".repeat(MAX_CONTROL_PATH_BYTES));
+    assert!(matches!(
+        build_ssh_control_args(&host, &too_long_path, &remote_cmd),
+        Err(HostConfigError::InvalidField {
+            field: "control_path",
+            ..
+        })
+    ));
+
+    // Reject option injection via leading dash in ssh_alias.
+    let bad = RemoteHostConfig::new(HostId::new("evil"), "Evil", "-oProxyCommand=evil");
+    assert!(matches!(
+        bad,
+        Err(HostConfigError::InvalidField {
+            field: "ssh_alias",
+            ..
+        })
+    ));
+    Ok(())
+}

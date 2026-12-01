@@ -5,6 +5,7 @@ mod ghostty_backend;
 mod local_pty;
 mod macos_power;
 mod panels;
+mod remote_tmux;
 mod terminal_canvas;
 mod theme;
 
@@ -17,6 +18,10 @@ pub use cockpit_shell::CockpitShell;
 pub use ghostty_backend::GhosttyTerminalBackend;
 pub use local_pty::LocalPtySessionBackend;
 pub use macos_power::MacOsPowerAssertion;
+pub use remote_tmux::{
+    DiscoveredRemotePane, MultiHostSessionBackend, RemoteConnectionStatus,
+    RemoteTmuxSessionBackend, TmuxTransport, TmuxTransportConnection,
+};
 
 actions!(code_buddy, [QuitApp, JumpNextAttention]);
 
