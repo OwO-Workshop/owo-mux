@@ -73,8 +73,24 @@ args = ["mcp"]
 
 ### Capability Tiers (Fail-Closed by Default)
 
-- **`customize` + `read` (default):** `list_panels`, `open_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `activate`, `list_tickets`.
-- **`orchestrate` (disabled fail-closed by default):** `create_session`, `dispatch_ticket`, `send_keys`.
+- **`customize` + `read` (default, 16 tools):** `list_panels`, `open_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`.
+- **`orchestrate` (disabled fail-closed by default, 6 tools):** `create_session`, `close_session`, `dispatch_ticket`, `send_keys`, `read_terminal`, `quit`.
+
+### Native Control CLI (`code-buddy ctl`)
+
+```bash
+code-buddy ctl [--socket <path>] activate | quit
+code-buddy ctl sessions list [--host <id>] [--status <status>]
+code-buddy ctl sessions focus (<id> | --index <1..N>) [--no-activate]
+code-buddy ctl sessions cycle (next | prev) [--no-activate]
+code-buddy ctl sessions next-attention [--no-activate]
+code-buddy ctl sessions create [--host <id>] [--title <t>] [--cwd <dir>] [--program <p>] [--arg <a>]... [--no-activate]
+code-buddy ctl sessions close [<id>]
+code-buddy ctl send [--session <id>] [--text <str>] [--paste] [--enter] [--key <name>]...
+code-buddy ctl read [--session <id>]
+```
+
+Outputs a single JSON object on stdout and returns nonzero exit + typed error JSON (`{"error":{"code":"...","message":"..."}}`) on failure. Uses the dedicated `ctl/call` channel over the user-only `0o600` socket (restricted to the 10-command CLI allowlist) so `3-key Claude` and local shell automation work without weakening `code-buddy mcp`'s fail-closed `McpPolicy`.
 
 ### Health Probe CLI
 

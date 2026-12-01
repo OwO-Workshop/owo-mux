@@ -9,7 +9,7 @@ Native macOS Apple Silicon GPUI desktop shell (full-height Terminal, Left Sideba
 - `LocalPtySessionBackend` - implements `SessionBackend` over `portable-pty` launching the user's real login shell (`$SHELL -l`) with zero prompt injection, scrubbed nested-terminal env vars (`CLAUDECODE`, `TMUX`, `TMUX_PANE`, `ITERM_SESSION_ID`), and `LANG=en_US.UTF-8` fallback.
 - `GhTicketSource` - implements `TicketSource` via the locally authenticated `gh` CLI (resolved from `$PATH`, `~/.local/bin/gh`, or Homebrew), paired with `worktree_dispatch` (`../<repo>-wt/issue-<n>`, branch `cb/<n>-<slug>`, optional `.code-buddy/setup.sh`).
 - `MacOsPowerAssertion` - implements `PowerAssertion` directly via macOS `IOKit` (`IOPMAssertionCreateWithDescription` with `kIOPMAssertPreventUserIdleSystemSleep`, `IOPSCopyPowerSourcesInfo`, `IOPSGetProvidingPowerSourceType`) and `CoreGraphics` (`CGGetOnlineDisplayList`, `CGDisplayIsBuiltin`) with RAII `Drop` cleanup and zero extra crates.
-- `UnixControlListener` / `UnixControlClient` (`control_socket`) - user-only `0o600` Unix domain socket server (`~/Library/Application Support/code-buddy/control.sock`, parent dir `0o700`, stale-socket cleanup with live-instance protection, server-side fail-closed `orchestrate` gate, non-blocking UI-loop heartbeat `"health"` RPC with dedicated overflow pool), `code-buddy mcp [--allow-orchestrate]` stdio MCP bridge, and `code-buddy health [--socket <path>]` JSON health CLI.
+- `UnixControlListener` / `UnixControlClient` (`control_socket`) - user-only `0o600` Unix domain socket server (`~/Library/Application Support/code-buddy/control.sock`, parent dir `0o700`, stale-socket cleanup with live-instance protection, server-side fail-closed `orchestrate` gate on `tools/call`, local 10-command `ctl/call` allowlist, non-blocking UI-loop heartbeat `"health"` RPC with dedicated overflow pool), `code-buddy mcp [--allow-orchestrate]` stdio MCP bridge, `code-buddy ctl` native JSON CLI, and `code-buddy health [--socket <path>]` JSON health CLI.
 - `BuddySpriteAtlas` (`buddy_sprites`) - embedded Fitness Frenzy pixel-art PNG sprite sheets (`pets.png`, `robot_spritesheet_full.png` with purple backdrop keying, `misc_sprite_sheet.png` `!`/`?` markers) composited onto a 32x32 logical canvas across 13 Buddy species (8 default rotation + `MiniCoach` + 4 trophy cups) x 4 poses x 7/8 frames, integer 2x nearest-neighbor upscaled to 64x64 Retina PNGs rendered directly on GPUI Metal with zero WebKit processes.
 
 ## Build Notes
@@ -36,4 +36,5 @@ Native macOS Apple Silicon GPUI desktop shell (full-height Terminal, Left Sideba
 cargo run -p code-buddy-app
 cargo run -p code-buddy-app -- mcp
 cargo run -p code-buddy-app -- health
+cargo run -p code-buddy-app -- ctl sessions list
 ```
