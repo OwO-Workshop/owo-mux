@@ -8,14 +8,15 @@ use code_buddy_core::{
     ActiveRepoResolution, ArtifactResolver, ArtifactTarget, CockpitRuntime, CodeBuddyConfig,
     ControlCommand, ControlError, CoreError, DispatchPlan, DispatchRequest, Host, HostId, HostKind,
     JsonValue, KeepAliveController, KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot,
-    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, SessionId, TerminalKeyInput, TerminalScroll,
-    TerminalSize, TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
-    TicketsConfig, UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command,
-    apply_layout_to_runtime, artifact_kind_wire_name, decode_working_directory_path,
-    execute_get_session_status, execute_list_sessions, execute_send_keys, execute_set_theme,
-    group_tickets, match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
-    plan_worktree_dispatch, resolve_active_session_repo, serialize_panels_payload,
-    serialize_tickets_payload, session_id_to_json,
+    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, SessionBackend, SessionId, TerminalBackend,
+    TerminalKeyInput, TerminalScroll, TerminalSize, TerminalSnapshot, ThemeColors, ThemePreset,
+    TicketFilter, TicketId, TicketRecord, TicketsConfig, UiHeartbeat, apply_buddy_note_command,
+    apply_buddy_sprite_command, apply_layout_to_runtime, artifact_kind_wire_name,
+    decode_working_directory_path, execute_get_session_status, execute_list_sessions,
+    execute_send_keys, execute_set_theme, group_tickets, match_configured_repo_for_dir,
+    merge_repo_ticket_records, merge_watched_repos, plan_worktree_dispatch,
+    resolve_active_session_repo, serialize_panels_payload, serialize_tickets_payload,
+    session_id_to_json,
 };
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton,
@@ -2454,6 +2455,23 @@ impl CockpitShell {
         }
     }
 
+    /// Switches focus to the previous or next Session and synchronizes snapshot, repo, and focus state.
+    fn switch_session_by_direction(
+        &mut self,
+        direction: SessionSwitchDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if apply_session_switch_direction(&mut self.runtime, direction).is_some() {
+            self.last_error = None;
+            self.snapshot_dirty = true;
+            self.scroll_pixel_remainder = 0.0;
+            self.sync_active_session_repo(cx);
+            self.focus_handle.focus(window);
+            cx.notify();
+        }
+    }
+
     /// Executes cockpit `Cmd+<key>` shortcuts, leaving `Cmd+Ctrl+<key>` untouched for macOS/window-manager bindings; returns `true` if handled.
     fn handle_command_shortcut(
         &mut self,
@@ -2468,30 +2486,17 @@ impl CockpitShell {
             return false;
         }
 
-        if alt && !shift {
-            match key {
-                "up" => {
-                    if self.runtime.focus_previous_session().is_some() {
-                        self.snapshot_dirty = true;
-                        self.scroll_pixel_remainder = 0.0;
-                        self.sync_active_session_repo(cx);
-                        self.focus_handle.focus(window);
-                        cx.notify();
-                    }
-                    return true;
-                }
-                "down" => {
-                    if self.runtime.focus_next_session().is_some() {
-                        self.snapshot_dirty = true;
-                        self.scroll_pixel_remainder = 0.0;
-                        self.sync_active_session_repo(cx);
-                        self.focus_handle.focus(window);
-                        cx.notify();
-                    }
-                    return true;
-                }
-                _ => {}
-            }
+        if let Some(direction) = resolve_session_switch_shortcut(
+            key,
+            KeyModifiers {
+                control,
+                alt,
+                shift,
+                platform: true,
+            },
+        ) {
+            self.switch_session_by_direction(direction, window, cx);
+            return true;
         }
 
         if shift && !alt {
@@ -3144,5 +3149,212 @@ fn start_control_socket_listener(
             (None, None, None)
         }
         Err(err) => (None, None, Some(err.to_string())),
+    }
+}
+
+/// Direction for stepping focus across Sessions via keyboard shortcuts (`Cmd+Up`/`Cmd+Down` or `Cmd+Option+Up`/`Cmd+Option+Down`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionSwitchDirection {
+    /// Focus the previous Session in Sidebar order, wrapping from the first Session to the last.
+    Previous,
+    /// Focus the next Session in Sidebar order, wrapping from the last Session to the first.
+    Next,
+}
+
+/// Resolves a keyboard shortcut to a `SessionSwitchDirection`, accepting `Cmd+Up`/`Cmd+Down`
+/// and `Cmd+Option+Up`/`Cmd+Option+Down` while rejecting unrelated modifiers and keys.
+fn resolve_session_switch_shortcut(
+    key: &str,
+    modifiers: KeyModifiers,
+) -> Option<SessionSwitchDirection> {
+    if !modifiers.platform || modifiers.control || modifiers.shift {
+        return None;
+    }
+    match key {
+        "up" => Some(SessionSwitchDirection::Previous),
+        "down" => Some(SessionSwitchDirection::Next),
+        _ => None,
+    }
+}
+
+/// Applies `direction` to `runtime`, focusing the previous or next Session with wraparound.
+fn apply_session_switch_direction<S: SessionBackend, T: TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>,
+    direction: SessionSwitchDirection,
+) -> Option<SessionId> {
+    match direction {
+        SessionSwitchDirection::Previous => runtime.focus_previous_session(),
+        SessionSwitchDirection::Next => runtime.focus_next_session(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use code_buddy_core::{SimSessionBackend, SimTerminalBackend};
+
+    use super::*;
+
+    type SimRuntime = CockpitRuntime<SimSessionBackend, SimTerminalBackend>;
+
+    /// Builds an in-memory `CockpitRuntime` backed by simulated Session and Terminal ports.
+    fn build_sim_runtime() -> Result<SimRuntime, CoreError> {
+        let initial_size = TerminalSize::new(80, 24, 8, 16)?;
+        Ok(CockpitRuntime::new(
+            Host::local(HostId::new("mbp"), "MacBook Pro"),
+            SimSessionBackend::new(),
+            initial_size,
+            |size| Ok(SimTerminalBackend::new(size)),
+        ))
+    }
+
+    /// Constructs `KeyModifiers` with explicit flags for table-driven shortcut tests.
+    const fn key_modifiers(platform: bool, control: bool, alt: bool, shift: bool) -> KeyModifiers {
+        KeyModifiers {
+            control,
+            alt,
+            shift,
+            platform,
+        }
+    }
+
+    /// Verifies `Cmd+Up` and `Cmd+Down` resolve to `Previous` and `Next` Session switching.
+    #[test]
+    fn cmd_up_and_down_resolve_to_previous_and_next() {
+        let cmd_only = key_modifiers(true, false, false, false);
+        assert_eq!(
+            resolve_session_switch_shortcut("up", cmd_only),
+            Some(SessionSwitchDirection::Previous)
+        );
+        assert_eq!(
+            resolve_session_switch_shortcut("down", cmd_only),
+            Some(SessionSwitchDirection::Next)
+        );
+    }
+
+    /// Verifies legacy `Cmd+Option+Up` and `Cmd+Option+Down` shortcuts continue to resolve.
+    #[test]
+    fn cmd_option_up_and_down_resolve_to_previous_and_next() {
+        let cmd_option = key_modifiers(true, false, true, false);
+        assert_eq!(
+            resolve_session_switch_shortcut("up", cmd_option),
+            Some(SessionSwitchDirection::Previous)
+        );
+        assert_eq!(
+            resolve_session_switch_shortcut("down", cmd_option),
+            Some(SessionSwitchDirection::Next)
+        );
+    }
+
+    /// Verifies plain arrows, non-Cmd modifiers, `Cmd+Ctrl`, `Cmd+Shift`, and unrelated keys do not switch Sessions.
+    #[test]
+    fn non_session_switch_shortcuts_resolve_to_none() {
+        let rejected_cases = [
+            ("up", key_modifiers(false, false, false, false)),
+            ("down", key_modifiers(false, false, false, false)),
+            ("up", key_modifiers(false, false, true, false)),
+            ("down", key_modifiers(false, false, true, false)),
+            ("up", key_modifiers(false, true, false, false)),
+            ("down", key_modifiers(false, true, false, false)),
+            ("up", key_modifiers(false, false, false, true)),
+            ("down", key_modifiers(false, false, false, true)),
+            ("up", key_modifiers(true, true, false, false)),
+            ("down", key_modifiers(true, true, false, false)),
+            ("up", key_modifiers(true, false, false, true)),
+            ("down", key_modifiers(true, false, false, true)),
+            ("up", key_modifiers(true, true, true, false)),
+            ("down", key_modifiers(true, false, true, true)),
+            ("left", key_modifiers(true, false, false, false)),
+            ("right", key_modifiers(true, false, false, false)),
+            ("n", key_modifiers(true, false, false, false)),
+            ("left", key_modifiers(true, false, true, false)),
+            ("n", key_modifiers(true, false, true, false)),
+        ];
+
+        for (key, modifiers) in rejected_cases {
+            assert_eq!(
+                resolve_session_switch_shortcut(key, modifiers),
+                None,
+                "expected ({key:?}, {modifiers:?}) to resolve to None"
+            );
+        }
+    }
+
+    /// Verifies end-to-end `Cmd+Up`/`Cmd+Down` and `Cmd+Option+Up`/`Cmd+Option+Down` Session wraparound,
+    /// empty and single-session safety, and plain arrow forwarding to the active PTY without changing active focus.
+    #[test]
+    fn session_switch_shortcuts_wrap_and_plain_arrows_forward_to_active_pty()
+    -> Result<(), CoreError> {
+        let mut runtime = build_sim_runtime()?;
+
+        assert_eq!(
+            apply_session_switch_direction(&mut runtime, SessionSwitchDirection::Previous),
+            None
+        );
+        assert_eq!(
+            apply_session_switch_direction(&mut runtime, SessionSwitchDirection::Next),
+            None
+        );
+
+        let s1 = runtime.spawn_local_session("one".into(), None)?;
+        assert_eq!(
+            apply_session_switch_direction(&mut runtime, SessionSwitchDirection::Previous),
+            Some(s1)
+        );
+        assert_eq!(
+            apply_session_switch_direction(&mut runtime, SessionSwitchDirection::Next),
+            Some(s1)
+        );
+        assert_eq!(runtime.controller().active_session_id(), Some(s1));
+
+        let s2 = runtime.spawn_local_session("two".into(), None)?;
+        let s3 = runtime.spawn_local_session("three".into(), None)?;
+        runtime.focus_session(s1)?;
+        assert_eq!(runtime.controller().active_session_id(), Some(s1));
+
+        let cmd_only = key_modifiers(true, false, false, false);
+        let cmd_option = key_modifiers(true, false, true, false);
+        let plain = key_modifiers(false, false, false, false);
+
+        for (key, modifiers, expected_id) in [
+            ("up", cmd_only, s3),
+            ("up", cmd_only, s2),
+            ("up", cmd_only, s1),
+            ("down", cmd_only, s2),
+            ("down", cmd_only, s3),
+            ("down", cmd_only, s1),
+            ("up", cmd_option, s3),
+            ("down", cmd_option, s1),
+        ] {
+            let direction = resolve_session_switch_shortcut(key, modifiers)
+                .ok_or_else(|| CoreError::backend("test", "shortcut did not resolve"))?;
+            assert_eq!(
+                apply_session_switch_direction(&mut runtime, direction),
+                Some(expected_id)
+            );
+            assert_eq!(runtime.controller().active_session_id(), Some(expected_id));
+        }
+
+        assert_eq!(resolve_session_switch_shortcut("up", plain), None);
+        assert_eq!(resolve_session_switch_shortcut("down", plain), None);
+
+        let sent_up = runtime.send_key_to_active(&TerminalKeyInput {
+            key: "up".into(),
+            key_char: None,
+            modifiers: plain,
+        })?;
+        let sent_down = runtime.send_key_to_active(&TerminalKeyInput {
+            key: "down".into(),
+            key_char: None,
+            modifiers: plain,
+        })?;
+        assert!(sent_up);
+        assert!(sent_down);
+        assert_eq!(runtime.controller().active_session_id(), Some(s1));
+        assert_eq!(
+            runtime.session_backend().written_input(s1),
+            Some(&b"\x1b[A\x1b[B"[..])
+        );
+
+        Ok(())
     }
 }
