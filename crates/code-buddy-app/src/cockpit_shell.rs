@@ -1360,13 +1360,11 @@ impl CockpitShell {
                     }
                     let watched_repos = merge_watched_repos(&pinned_repos, &all_discovered);
 
-                    let mut succeeded_repos: HashSet<RepoSlug> = HashSet::new();
                     let mut fetched_by_repo: HashMap<RepoSlug, Vec<TicketRecord>> = HashMap::new();
                     let mut errors = Vec::new();
                     for repo in &watched_repos {
                         match source.list_open(repo).await {
                             Ok(open_tickets) => {
-                                succeeded_repos.insert(repo.clone());
                                 fetched_by_repo.insert(repo.clone(), open_tickets);
                             }
                             Err(err) => {
@@ -1383,7 +1381,6 @@ impl CockpitShell {
                         newly_discovered_local_paths,
                         newly_discovered_repos,
                         dir_cache_updates,
-                        succeeded_repos,
                         fetched_by_repo,
                         combined_error,
                     )
@@ -1395,7 +1392,6 @@ impl CockpitShell {
                     newly_discovered_local_paths,
                     newly_discovered_repos,
                     dir_cache_updates,
-                    succeeded_repos,
                     fetched_by_repo,
                     combined_error,
                 ) = fetch_result;
@@ -1423,7 +1419,6 @@ impl CockpitShell {
                         merge_repo_ticket_records(&mut shell.tickets.records, &repo, open_tickets);
                     }
                 }
-                let _ = succeeded_repos;
 
                 shell.tickets.refresh_in_flight = false;
                 shell.tickets.refreshing_repos.clear();
