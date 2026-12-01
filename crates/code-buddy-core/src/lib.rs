@@ -54,7 +54,7 @@ pub use controller::CockpitController;
 pub use domain::{
     Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies, Host, HostId, HostKind,
     KeepAliveState, PETS_SHEET_FRAME_COUNT, Panel, PanelId, PanelSlot, ROBOT_SHEET_FRAME_COUNT,
-    Session, SessionId, SessionStatus, Ticket, TicketId, TicketState,
+    RightDrawerTab, Session, SessionId, SessionStatus, Ticket, TicketId, TicketState,
 };
 pub use error::CoreError;
 pub use host_config::{

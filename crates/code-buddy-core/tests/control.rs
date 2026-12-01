@@ -1469,3 +1469,199 @@ fn ui_heartbeat_watchdog_boundaries_and_health_socket_protocol() -> TestResult {
     ));
     Ok(())
 }
+
+#[test]
+fn mcp_open_artifact_and_set_layout_switch_right_drawer_tabs_and_preserve_artifact() -> TestResult {
+    let temp = TempFixtureDir::new("right-drawer-mcp")?;
+    let wasm_dir = temp.path().join("drawer-wasm");
+    fs::create_dir_all(&wasm_dir)?;
+    fs::write(
+        wasm_dir.join("index.html"),
+        "<!doctype html><body>WASM</body>",
+    )?;
+    fs::write(wasm_dir.join("module.wasm"), SAMPLE_MINIMAL_WASM)?;
+
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Tickets)
+    );
+    assert!(
+        !server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Artifact)
+    );
+
+    let mut open_args = BTreeMap::new();
+    open_args.insert(
+        "target".into(),
+        JsonValue::String("https://example.com/preview".into()),
+    );
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        1,
+        "open_artifact",
+        JsonValue::Object(open_args),
+    )?)?;
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Artifact)
+    );
+    assert!(
+        !server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Tickets)
+    );
+
+    let mut tickets_args = BTreeMap::new();
+    tickets_args.insert("tickets".into(), JsonValue::Bool(true));
+    let tickets_layout = extract_tool_payload(&call_tool(
+        &mut server,
+        2,
+        "set_layout",
+        JsonValue::Object(tickets_args),
+    )?)?;
+    assert_eq!(
+        tickets_layout.get("tickets").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        tickets_layout.get("artifact").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut reload_args = BTreeMap::new();
+    reload_args.insert("panel_id".into(), JsonValue::String("artifact".into()));
+    let reloaded = extract_tool_payload(&call_tool(
+        &mut server,
+        3,
+        "reload_panel",
+        JsonValue::Object(reload_args),
+    )?)?;
+    assert_eq!(
+        reloaded.get("reloaded").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut review_args = BTreeMap::new();
+    review_args.insert("preset".into(), JsonValue::String("review".into()));
+    let review = extract_tool_payload(&call_tool(
+        &mut server,
+        4,
+        "set_layout",
+        JsonValue::Object(review_args),
+    )?)?;
+    assert_eq!(
+        review.get("sidebar").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        review.get("tickets").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        review.get("artifact").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut focus_args = BTreeMap::new();
+    focus_args.insert("preset".into(), JsonValue::String("focus".into()));
+    let focus = extract_tool_payload(&call_tool(
+        &mut server,
+        5,
+        "set_layout",
+        JsonValue::Object(focus_args),
+    )?)?;
+    assert_eq!(
+        focus.get("sidebar").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        focus.get("tickets").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        focus.get("artifact").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut default_args = BTreeMap::new();
+    default_args.insert("preset".into(), JsonValue::String("default".into()));
+    let default_layout = extract_tool_payload(&call_tool(
+        &mut server,
+        6,
+        "set_layout",
+        JsonValue::Object(default_args),
+    )?)?;
+    assert_eq!(
+        default_layout.get("sidebar").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        default_layout.get("tickets").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        default_layout.get("artifact").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut both_args = BTreeMap::new();
+    both_args.insert("tickets".into(), JsonValue::Bool(true));
+    both_args.insert("artifact".into(), JsonValue::Bool(true));
+    let both = extract_tool_payload(&call_tool(
+        &mut server,
+        7,
+        "set_layout",
+        JsonValue::Object(both_args),
+    )?)?;
+    assert_eq!(
+        both.get("tickets").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        both.get("artifact").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut wasm_args = BTreeMap::new();
+    wasm_args.insert("id".into(), JsonValue::String("drawer-viz".into()));
+    wasm_args.insert(
+        "path".into(),
+        JsonValue::String(wasm_dir.to_string_lossy().into_owned()),
+    );
+    wasm_args.insert("open".into(), JsonValue::Bool(true));
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        8,
+        "register_wasm_panel",
+        JsonValue::Object(wasm_args),
+    )?)?;
+    assert!(
+        server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Artifact)
+    );
+    assert!(
+        !server
+            .backend()
+            .runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Tickets)
+    );
+    Ok(())
+}

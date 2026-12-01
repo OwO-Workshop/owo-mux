@@ -1,11 +1,15 @@
-use code_buddy_core::{TerminalRgb, ThemeColors};
+use code_buddy_core::{RightDrawerTab, TerminalRgb, ThemeColors};
 
 /// Fixed Sidebar Panel width in logical pixels (264 px fits 32 px inline Buddy sprite, title, host badge, shortcut, and close button without cramping).
 pub const SIDEBAR_WIDTH_PX: f32 = 264.0;
-/// Fixed Panel header height in logical pixels shared by Sidebar and Tickets Panel headers (56 px matches macOS toolbar height).
+/// Fixed Panel header height in logical pixels shared by Sidebar and Right Drawer headers (56 px matches macOS toolbar height).
 pub const PANEL_HEADER_HEIGHT_PX: f32 = 56.0;
-/// Fixed collapsible Right Tickets Panel width in logical pixels (fits issue titles without cramping center terminal).
+/// Fixed collapsible Right Drawer width in logical pixels when showing Tickets (fits issue titles without cramping center terminal).
 pub const TICKETS_PANEL_WIDTH_PX: f32 = 296.0;
+/// Preferred collapsible Right Drawer width in logical pixels when showing Artifacts (456 px gives HTML/WASM artifacts comfortable reading width).
+pub const ARTIFACT_PANEL_WIDTH_PX: f32 = 456.0;
+/// Minimum logical width reserved for the center Terminal Panel when clamping the Right Drawer on narrow windows.
+pub const MIN_TERMINAL_WIDTH_PX: f32 = 200.0;
 /// Default desktop window width in logical pixels (sized for 14-inch MacBook Pro displays).
 pub const DEFAULT_WINDOW_WIDTH_PX: f32 = 1360.0;
 /// Default desktop window height in logical pixels (sized for 14-inch MacBook Pro displays).
@@ -56,6 +60,33 @@ const BT601_BLUE_WEIGHT: u32 = 114;
 /// Denominator scaling BT.601 channel weights back into the `0..=255` luma range.
 const BT601_WEIGHT_DENOMINATOR: u32 = 1_000;
 
+/// Computes the ergonomic logical width for the unified right drawer based on the active tab,
+/// clamping cleanly on narrow viewports so the center Terminal Panel stays usable.
+pub fn right_drawer_width_px(
+    tab: RightDrawerTab,
+    viewport_width_px: f32,
+    sidebar_visible: bool,
+) -> f32 {
+    let preferred = match tab {
+        RightDrawerTab::Tickets => TICKETS_PANEL_WIDTH_PX,
+        RightDrawerTab::Artifact => ARTIFACT_PANEL_WIDTH_PX,
+    };
+    if !viewport_width_px.is_finite() || viewport_width_px <= 0.0 {
+        return preferred;
+    }
+    let sidebar_span = if sidebar_visible {
+        SIDEBAR_WIDTH_PX
+    } else {
+        0.0
+    };
+    let max_drawer = (viewport_width_px - sidebar_span - MIN_TERMINAL_WIDTH_PX).max(0.0);
+    if max_drawer > 0.0 {
+        preferred.min(max_drawer)
+    } else {
+        preferred.min(viewport_width_px)
+    }
+}
+
 /// High-contrast background and foreground RGB pair used to paint selected terminal cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalSelectionColors {
@@ -92,7 +123,7 @@ const fn rgb_from_u32(packed: u32) -> TerminalRgb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use code_buddy_core::ThemePreset;
+    use code_buddy_core::{RightDrawerTab, ThemePreset};
 
     fn relative_luminance(rgb: TerminalRgb) -> f64 {
         fn linear(channel: u8) -> f64 {
@@ -131,5 +162,31 @@ mod tests {
                 "expected high-contrast selection colors for {preset:?}, got ratio {ratio:.2} (colors={selection:?})"
             );
         }
+    }
+
+    #[test]
+    fn right_drawer_width_sizes_per_tab_and_clamps_on_narrow_windows() {
+        assert_eq!(
+            right_drawer_width_px(RightDrawerTab::Tickets, DEFAULT_WINDOW_WIDTH_PX, true),
+            TICKETS_PANEL_WIDTH_PX
+        );
+        assert_eq!(
+            right_drawer_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, true),
+            ARTIFACT_PANEL_WIDTH_PX
+        );
+        const { assert!(ARTIFACT_PANEL_WIDTH_PX >= 440.0 && ARTIFACT_PANEL_WIDTH_PX <= 460.0) };
+
+        let narrow_viewport = 640.0;
+        let clamped_artifact =
+            right_drawer_width_px(RightDrawerTab::Artifact, narrow_viewport, true);
+        assert_eq!(
+            clamped_artifact,
+            narrow_viewport - SIDEBAR_WIDTH_PX - MIN_TERMINAL_WIDTH_PX
+        );
+
+        assert_eq!(
+            right_drawer_width_px(RightDrawerTab::Artifact, 0.0, true),
+            ARTIFACT_PANEL_WIDTH_PX
+        );
     }
 }

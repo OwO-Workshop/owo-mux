@@ -3272,25 +3272,14 @@ impl ControlServer for SimControlServer {
                 buddies_sliver,
                 tickets,
                 artifact,
-            } => {
-                let result = apply_layout_to_runtime(
-                    &mut self.runtime,
-                    preset,
-                    sidebar,
-                    buddies_sliver,
-                    tickets,
-                    artifact,
-                )?;
-                if !self
-                    .runtime
-                    .controller()
-                    .is_panel_visible(PanelSlot::Artifact)
-                {
-                    self.has_active_artifact = false;
-                    self.active_wasm_id = None;
-                }
-                Ok(result)
-            }
+            } => apply_layout_to_runtime(
+                &mut self.runtime,
+                preset,
+                sidebar,
+                buddies_sliver,
+                tickets,
+                artifact,
+            ),
             ControlCommand::SetTheme { preset, overrides } => Ok(execute_set_theme(
                 &mut self.theme_preset,
                 &mut self.theme_colors,

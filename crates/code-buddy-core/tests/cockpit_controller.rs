@@ -1,6 +1,7 @@
 use code_buddy_core::{
     Artifact, ArtifactId, ArtifactTarget, BuddySpecies, CockpitController, CoreError, Host, HostId,
-    HostKind, KeepAliveState, PanelSlot, SessionStatus, Ticket, TicketId, TicketState,
+    HostKind, KeepAliveState, PanelSlot, RightDrawerTab, SessionStatus, Ticket, TicketId,
+    TicketState,
 };
 
 fn local_host() -> Host {
@@ -173,5 +174,68 @@ fn right_tickets_panel_toggles_visibility_and_glossary_types_construct_cleanly()
     };
     assert_eq!(ticket.number, 11);
     assert_eq!(artifact.title, "Architecture diagram");
+    Ok(())
+}
+
+#[test]
+fn right_drawer_tabs_are_mutually_exclusive_and_toggle_remembers_last_active_tab()
+-> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    assert_eq!(
+        controller.active_right_drawer_tab(),
+        Some(RightDrawerTab::Tickets)
+    );
+    assert_eq!(controller.last_right_drawer_tab(), RightDrawerTab::Tickets);
+
+    assert!(controller.set_panel_visible(PanelSlot::Artifact, true)?);
+    assert!(controller.is_panel_visible(PanelSlot::Artifact));
+    assert!(!controller.is_panel_visible(PanelSlot::Tickets));
+    assert_eq!(
+        controller.active_right_drawer_tab(),
+        Some(RightDrawerTab::Artifact)
+    );
+    assert_eq!(controller.last_right_drawer_tab(), RightDrawerTab::Artifact);
+
+    assert_eq!(controller.toggle_right_drawer()?, None);
+    assert!(!controller.is_panel_visible(PanelSlot::Artifact));
+    assert!(!controller.is_panel_visible(PanelSlot::Tickets));
+    assert_eq!(controller.active_right_drawer_tab(), None);
+    assert_eq!(controller.last_right_drawer_tab(), RightDrawerTab::Artifact);
+
+    assert_eq!(
+        controller.toggle_right_drawer()?,
+        Some(RightDrawerTab::Artifact)
+    );
+    assert!(controller.is_panel_visible(PanelSlot::Artifact));
+    assert!(!controller.is_panel_visible(PanelSlot::Tickets));
+
+    controller.select_right_drawer_tab(RightDrawerTab::Tickets)?;
+    assert!(controller.is_panel_visible(PanelSlot::Tickets));
+    assert!(!controller.is_panel_visible(PanelSlot::Artifact));
+    assert_eq!(
+        controller.active_right_drawer_tab(),
+        Some(RightDrawerTab::Tickets)
+    );
+    assert_eq!(controller.last_right_drawer_tab(), RightDrawerTab::Tickets);
+
+    assert_eq!(controller.toggle_right_drawer()?, None);
+    assert_eq!(
+        controller.toggle_right_drawer()?,
+        Some(RightDrawerTab::Tickets)
+    );
+
+    assert!(controller.toggle_panel(PanelSlot::Artifact)?);
+    assert!(controller.is_panel_visible(PanelSlot::Artifact));
+    assert!(!controller.is_panel_visible(PanelSlot::Tickets));
+
+    assert!(!controller.toggle_panel(PanelSlot::Artifact)?);
+    assert!(!controller.is_panel_visible(PanelSlot::Artifact));
+    assert!(!controller.is_panel_visible(PanelSlot::Tickets));
+    assert_eq!(controller.last_right_drawer_tab(), RightDrawerTab::Artifact);
+
+    assert!(controller.toggle_panel(PanelSlot::Tickets)?);
+    assert!(controller.is_panel_visible(PanelSlot::Tickets));
+    assert!(!controller.is_panel_visible(PanelSlot::Artifact));
+    assert_eq!(controller.last_right_drawer_tab(), RightDrawerTab::Tickets);
     Ok(())
 }
