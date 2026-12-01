@@ -18,7 +18,7 @@ pub(crate) use buddies_sliver::{
 pub(crate) use sidebar::render_sidebar_panel;
 pub(crate) use tickets::{TicketsPanelState, render_tickets_tab_content};
 
-/// Diameter in logical pixels of the live active-artifact indicator dot on the Artifacts tab pill.
+/// Diameter in logical pixels of the live active-artifact indicator dot on the Artifacts tab pill (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
 const ARTIFACT_ACTIVE_DOT_PX: f32 = 6.0;
 
 /// Maps a `SessionStatus` to its corresponding RGB hex color from `ThemeColors`.

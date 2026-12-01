@@ -11,13 +11,12 @@ use code_buddy_core::{
     RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
     TerminalBackend, TerminalKeyInput, TerminalScroll, TerminalSize, TerminalSnapshot, ThemeColors,
     ThemePreset, TicketFilter, TicketId, TicketRecord, TicketsConfig, UiHeartbeat,
-    apply_buddy_note_command,
-    apply_buddy_sprite_command, apply_layout_to_runtime, artifact_kind_wire_name,
-    decode_working_directory_path, execute_get_session_status, execute_list_sessions,
-    execute_send_keys, execute_set_theme, group_tickets, match_configured_repo_for_dir,
-    merge_repo_ticket_records, merge_watched_repos, plan_worktree_dispatch,
-    resolve_active_session_repo, serialize_panels_payload, serialize_tickets_payload,
-    session_id_to_json,
+    apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
+    artifact_kind_wire_name, decode_working_directory_path, execute_get_session_status,
+    execute_list_sessions, execute_send_keys, execute_set_theme, group_tickets,
+    match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
+    plan_worktree_dispatch, resolve_active_session_repo, serialize_panels_payload,
+    serialize_tickets_payload, session_id_to_json,
 };
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton,
@@ -1255,6 +1254,7 @@ impl CockpitShell {
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
+            self.artifact_input.blur();
             self.sync_active_session_repo(cx);
             self.sync_tickets_to_controller();
         }
@@ -2072,6 +2072,7 @@ impl CockpitShell {
     pub(crate) fn toggle_keep_alive_popover(&mut self, cx: &mut Context<Self>) {
         self.keep_alive_popover_open = !self.keep_alive_popover_open;
         if self.keep_alive_popover_open {
+            self.artifact_input.blur();
             self.terminal_selection.dismiss_context_menu();
         }
         self.power_poll_ticks = 0;
@@ -2149,10 +2150,12 @@ impl CockpitShell {
             cx.notify();
             return false;
         }
-        self.active_wasm_panel_id = None;
-        self.artifact_input.set_value(raw_input.trim());
         match self.artifact_panel.open_user_input(raw_input) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.active_wasm_panel_id = None;
+                self.artifact_input.set_value(raw_input.trim());
+                true
+            }
             Err(err) => {
                 self.artifact_panel.set_error(err.to_string());
                 false
@@ -2181,7 +2184,9 @@ impl CockpitShell {
                     Ok(Ok(Some(paths))) => {
                         if let Some(selected_path) = paths.into_iter().next() {
                             let path_str = selected_path.to_string_lossy().into_owned();
-                            shell.open_artifact_from_input(&path_str, cx);
+                            if shell.open_artifact_from_input(&path_str, cx) {
+                                shell.artifact_input.blur();
+                            }
                         }
                     }
                     Ok(Ok(None)) | Err(_) => {}
@@ -2197,44 +2202,43 @@ impl CockpitShell {
         .detach();
     }
 
-    /// Opens the built-in sample Rust -> WASM Artifact inside the Artifacts tab.
-    pub(crate) fn open_sample_wasm_artifact(&mut self, cx: &mut Context<Self>) {
+    /// Opens a built-in sample Artifact via `loader`, clearing WASM panel state only on success (`PROG-064`).
+    fn open_sample_artifact(
+        &mut self,
+        loader: fn(&mut ArtifactPanelHost) -> Result<(), CoreError>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.ensure_artifact_panel_open() {
             cx.notify();
             return;
         }
-        self.active_wasm_panel_id = None;
         self.artifact_input.blur();
-        if let Err(err) = self.artifact_panel.open_sample_wasm() {
-            self.artifact_panel.set_error(err.to_string());
-        } else if let Some(root) = self
-            .artifact_panel
-            .active_artifact()
-            .and_then(|artifact| artifact.root_dir())
-        {
-            self.artifact_input.set_value(root.to_string_lossy());
+        match loader(&mut self.artifact_panel) {
+            Ok(()) => {
+                self.active_wasm_panel_id = None;
+                if let Some(root) = self
+                    .artifact_panel
+                    .active_artifact()
+                    .and_then(|artifact| artifact.root_dir())
+                {
+                    self.artifact_input.set_value(root.to_string_lossy());
+                }
+            }
+            Err(err) => {
+                self.artifact_panel.set_error(err.to_string());
+            }
         }
         cx.notify();
     }
 
+    /// Opens the built-in sample Rust -> WASM Artifact inside the Artifacts tab.
+    pub(crate) fn open_sample_wasm_artifact(&mut self, cx: &mut Context<Self>) {
+        self.open_sample_artifact(ArtifactPanelHost::open_sample_wasm, cx);
+    }
+
     /// Opens the built-in sample HTML Artifact inside the Artifacts tab.
     pub(crate) fn open_sample_html_artifact(&mut self, cx: &mut Context<Self>) {
-        if !self.ensure_artifact_panel_open() {
-            cx.notify();
-            return;
-        }
-        self.active_wasm_panel_id = None;
-        self.artifact_input.blur();
-        if let Err(err) = self.artifact_panel.open_sample_html() {
-            self.artifact_panel.set_error(err.to_string());
-        } else if let Some(root) = self
-            .artifact_panel
-            .active_artifact()
-            .and_then(|artifact| artifact.root_dir())
-        {
-            self.artifact_input.set_value(root.to_string_lossy());
-        }
-        cx.notify();
+        self.open_sample_artifact(ArtifactPanelHost::open_sample_html, cx);
     }
 
     /// Resolves and opens an `http(s)` URL or local HTML/WASM path from the macOS clipboard in the Artifacts tab.
@@ -2514,7 +2518,91 @@ impl CockpitShell {
         self.terminal_selection.end_drag();
     }
 
-    /// Dispatches keyboard events to `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
+    /// Routes editing and clipboard keys for the focused Artifacts URL input; returns `true` if handled
+    /// or `false` to let global `Cmd` navigation shortcuts run.
+    fn handle_artifact_input_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+
+        if modifiers.platform {
+            if !modifiers.control && !modifiers.alt && !modifiers.shift {
+                match keystroke.key.as_str() {
+                    "v" => {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            self.artifact_input.paste(&text);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                        return true;
+                    }
+                    "c" => {
+                        if !self.artifact_input.value().is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                self.artifact_input.value().to_string(),
+                            ));
+                        }
+                        cx.stop_propagation();
+                        return true;
+                    }
+                    "x" => {
+                        if !self.artifact_input.value().is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                self.artifact_input.value().to_string(),
+                            ));
+                            self.artifact_input.clear();
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                        return true;
+                    }
+                    _ => {
+                        if self.artifact_input.handle_key(
+                            keystroke.key.as_str(),
+                            keystroke.key_char.as_deref(),
+                            modifiers.control,
+                            modifiers.alt,
+                            modifiers.platform,
+                        ) == ArtifactInputAction::Changed
+                        {
+                            cx.stop_propagation();
+                            cx.notify();
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        match self.artifact_input.handle_key(
+            keystroke.key.as_str(),
+            keystroke.key_char.as_deref(),
+            modifiers.control,
+            modifiers.alt,
+            modifiers.platform,
+        ) {
+            ArtifactInputAction::Submit => {
+                self.submit_artifact_input(window, cx);
+            }
+            ArtifactInputAction::Cancel => {
+                self.focus_handle.focus(window);
+                cx.notify();
+            }
+            ArtifactInputAction::Changed => {
+                cx.notify();
+            }
+            ArtifactInputAction::Consumed => {}
+        }
+        cx.stop_propagation();
+        true
+    }
+
+    /// Dispatches keyboard events to the focused Artifacts URL input, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -2540,87 +2628,9 @@ impl CockpitShell {
             return;
         }
 
-        if self.is_artifact_input_focused() {
-            if modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift {
-                match keystroke.key.as_str() {
-                    "v" => {
-                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                            self.artifact_input.paste(&text);
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                    "c" => {
-                        if !self.artifact_input.value().is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                self.artifact_input.value().to_string(),
-                            ));
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                    "x" => {
-                        if !self.artifact_input.value().is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                self.artifact_input.value().to_string(),
-                            ));
-                            self.artifact_input.clear();
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                    "a" | "backspace" => {
-                        let _ = self.artifact_input.handle_key(
-                            keystroke.key.as_str(),
-                            keystroke.key_char.as_deref(),
-                            modifiers.control,
-                            modifiers.alt,
-                            modifiers.platform,
-                        );
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-
-            if modifiers.platform {
-                if self.handle_command_shortcut(
-                    keystroke.key.as_str(),
-                    modifiers.control,
-                    modifiers.alt,
-                    modifiers.shift,
-                    window,
-                    cx,
-                ) {
-                    cx.stop_propagation();
-                }
-                return;
-            }
-
-            match self.artifact_input.handle_key(
-                keystroke.key.as_str(),
-                keystroke.key_char.as_deref(),
-                modifiers.control,
-                modifiers.alt,
-                modifiers.platform,
-            ) {
-                ArtifactInputAction::Submit(_) => {
-                    self.submit_artifact_input(window, cx);
-                }
-                ArtifactInputAction::Cancel => {
-                    self.focus_handle.focus(window);
-                    cx.notify();
-                }
-                ArtifactInputAction::Changed => {
-                    cx.notify();
-                }
-                ArtifactInputAction::Consumed => {}
-            }
-            cx.stop_propagation();
+        if self.is_artifact_input_focused()
+            && self.handle_artifact_input_key_down(event, window, cx)
+        {
             return;
         }
 
@@ -2706,6 +2716,7 @@ impl CockpitShell {
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
+            self.artifact_input.blur();
             self.sync_active_session_repo(cx);
             self.focus_handle.focus(window);
             cx.notify();
@@ -2757,6 +2768,7 @@ impl CockpitShell {
                         self.last_error = None;
                         self.snapshot_dirty = true;
                         self.scroll_pixel_remainder = 0.0;
+                        self.artifact_input.blur();
                         self.sync_active_session_repo(cx);
                         self.focus_handle.focus(window);
                         cx.notify();
@@ -3053,6 +3065,7 @@ impl Render for CockpitShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pending_terminal_focus {
             self.pending_terminal_focus = false;
+            self.artifact_input.blur();
             self.focus_handle.focus(window);
         }
         let colors = self.theme_colors;
@@ -3061,8 +3074,8 @@ impl Render for CockpitShell {
             .runtime
             .controller()
             .is_panel_visible(PanelSlot::Artifact);
-        if !artifact_visible && self.artifact_panel.is_visible() {
-            self.artifact_panel.set_visible(false);
+        if self.artifact_panel.is_visible() != artifact_visible {
+            self.artifact_panel.set_visible(artifact_visible);
         }
         let controller = self.runtime.controller();
         let sidebar_visible = controller.is_panel_visible(PanelSlot::Sidebar);

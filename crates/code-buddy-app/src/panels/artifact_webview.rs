@@ -14,9 +14,9 @@ use crate::artifact_server::{
 };
 use crate::cockpit_shell::CockpitShell;
 
-/// Width in logical pixels of the focused text caret inside the inline Artifact URL/path input.
+/// Width in logical pixels of the focused text caret inside the inline Artifact URL/path input (1.5 px matches macOS hairline insertion bars at 2x Retina).
 const ARTIFACT_INPUT_CARET_WIDTH_PX: f32 = 1.5;
-/// Height in logical pixels of the focused text caret inside the inline Artifact URL/path input.
+/// Height in logical pixels of the focused text caret inside the inline Artifact URL/path input (13 px aligns with `text_xs` 12 px line height).
 const ARTIFACT_INPUT_CARET_HEIGHT_PX: f32 = 13.0;
 /// Folder name under `std::env::temp_dir()` for the editable sample Rust → WASM visualization module.
 const SAMPLE_WASM_DIRECTORY_NAME: &str = "code-buddy-sample-wasm";
@@ -24,10 +24,10 @@ const SAMPLE_WASM_DIRECTORY_NAME: &str = "code-buddy-sample-wasm";
 const SAMPLE_HTML_DIRECTORY_NAME: &str = "code-buddy-sample-html";
 
 /// Outcome produced by routing a keystroke to the inline Artifact URL / local path input.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArtifactInputAction {
     /// User pressed `Enter` to open the current URL or filesystem path.
-    Submit(String),
+    Submit,
     /// User pressed `Esc` to unfocus the input and return typing to the terminal.
     Cancel,
     /// Input text or selection state changed and requires a UI repaint.
@@ -99,6 +99,27 @@ impl ArtifactInputState {
         self.value.push_str(&cleaned);
     }
 
+    /// Deletes the trailing path segment or word, stripping trailing spaces and `/` delimiters first.
+    fn delete_last_word(&mut self) {
+        if self.selected_all {
+            self.clear();
+            return;
+        }
+        while let Some(ch) = self.value.chars().next_back() {
+            if ch.is_whitespace() || ch == '/' {
+                self.value.pop();
+            } else {
+                break;
+            }
+        }
+        while let Some(ch) = self.value.chars().next_back() {
+            if ch.is_whitespace() || ch == '/' {
+                break;
+            }
+            self.value.pop();
+        }
+    }
+
     /// Handles one keystroke while the input is focused, guaranteeing nothing leaks to the PTY.
     pub(crate) fn handle_key(
         &mut self,
@@ -126,25 +147,22 @@ impl ArtifactInputState {
                 return ArtifactInputAction::Changed;
             }
             if key.eq_ignore_ascii_case("w") {
-                self.selected_all = false;
-                let trimmed_len = self.value.trim_end().len();
-                self.value.truncate(trimmed_len);
-                while let Some(ch) = self.value.chars().next_back() {
-                    if ch.is_whitespace() || ch == '/' {
-                        break;
-                    }
-                    self.value.pop();
-                }
+                self.delete_last_word();
                 return ArtifactInputAction::Changed;
             }
             return ArtifactInputAction::Consumed;
+        }
+
+        if alt && !control && !platform && key == "backspace" {
+            self.delete_last_word();
+            return ArtifactInputAction::Changed;
         }
 
         if !control && !alt && !platform {
             match key {
                 "enter" => {
                     self.selected_all = false;
-                    return ArtifactInputAction::Submit(self.value.clone());
+                    return ArtifactInputAction::Submit;
                 }
                 "escape" => {
                     self.blur();
@@ -172,19 +190,21 @@ impl ArtifactInputState {
                     self.value.push(' ');
                     return ArtifactInputAction::Changed;
                 }
-                _ => {
-                    if let Some(ch) = key_char
-                        && !ch.is_empty()
-                        && ch.chars().all(|c| !c.is_control())
-                    {
-                        if self.selected_all {
-                            self.clear();
-                        }
-                        self.value.push_str(ch);
-                        return ArtifactInputAction::Changed;
-                    }
-                }
+                _ => {}
             }
+        }
+
+        if !control
+            && !platform
+            && let Some(ch) = key_char
+            && !ch.is_empty()
+            && ch.chars().all(|c| !c.is_control())
+        {
+            if self.selected_all {
+                self.clear();
+            }
+            self.value.push_str(ch);
+            return ArtifactInputAction::Changed;
         }
 
         ArtifactInputAction::Consumed
@@ -239,29 +259,29 @@ impl ArtifactPanelHost {
 
     /// Shows or hides the mounted native `WKWebView` without destroying the active Artifact or server.
     ///
-    /// Invalidates cached bounds when unhiding so the next GPUI layout pass re-syncs the `WKWebView`
-    /// frame cleanly even if the window resized while hidden.
+    /// Hiding immediately calls `webview.set_visible(false)` so the native `NSView` never bleeds
+    /// over `Tickets`. Showing invalidates cached bounds so `sync_bounds` updates the frame first
+    /// and then calls `webview.set_visible(true)` without a stale-bounds flash.
     pub fn set_visible(&mut self, visible: bool) {
         self.desired_visible = visible;
         if visible {
             self.synced_bounds = None;
-            if let Some(webview) = &self.webview
-                && self.webview_hidden
-            {
-                match webview.set_visible(true) {
-                    Ok(()) => self.webview_hidden = false,
-                    Err(err) => {
-                        self.error_message = Some(format!("failed to show WebView: {err}"));
-                    }
-                }
-            }
-        } else if let Some(webview) = &self.webview
-            && !self.webview_hidden
+        } else {
+            self.set_mounted_webview_visible(false);
+        }
+    }
+
+    /// Applies `webview.set_visible(visible)` on the mounted `WKWebView` when its hidden state differs.
+    fn set_mounted_webview_visible(&mut self, visible: bool) {
+        let should_be_hidden = !visible;
+        if let Some(webview) = &self.webview
+            && self.webview_hidden != should_be_hidden
         {
-            match webview.set_visible(false) {
-                Ok(()) => self.webview_hidden = true,
+            match webview.set_visible(visible) {
+                Ok(()) => self.webview_hidden = should_be_hidden,
                 Err(err) => {
-                    self.error_message = Some(format!("failed to hide WebView: {err}"));
+                    let action = if visible { "show" } else { "hide" };
+                    self.error_message = Some(format!("failed to {action} WebView: {err}"));
                 }
             }
         }
@@ -448,16 +468,7 @@ impl ArtifactPanelHost {
     pub fn sync_bounds(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> bool {
         if !self.desired_visible {
             let previous_error = self.error_message.clone();
-            if let Some(webview) = &self.webview
-                && !self.webview_hidden
-            {
-                match webview.set_visible(false) {
-                    Ok(()) => self.webview_hidden = true,
-                    Err(err) => {
-                        self.error_message = Some(format!("failed to hide WebView: {err}"));
-                    }
-                }
-            }
+            self.set_mounted_webview_visible(false);
             return self.error_message != previous_error;
         }
 
@@ -474,16 +485,7 @@ impl ArtifactPanelHost {
             f32::from(bounds.size.width),
             f32::from(bounds.size.height),
         ) else {
-            if let Some(webview) = &self.webview
-                && !self.webview_hidden
-            {
-                match webview.set_visible(false) {
-                    Ok(()) => self.webview_hidden = true,
-                    Err(err) => {
-                        self.error_message = Some(format!("failed to hide WebView: {err}"));
-                    }
-                }
-            }
+            self.set_mounted_webview_visible(false);
             return self.error_message != previous_error;
         };
 
@@ -517,26 +519,19 @@ impl ArtifactPanelHost {
             }
         }
 
-        if let Some(webview) = &self.webview {
-            if self.synced_bounds != Some(logical_bounds) {
-                match webview.set_bounds(wry_rect) {
-                    Ok(()) => {
-                        self.synced_bounds = Some(logical_bounds);
-                    }
-                    Err(err) => {
-                        self.error_message = Some(format!("failed to sync WebView bounds: {err}"));
-                    }
+        if let Some(webview) = &self.webview
+            && self.synced_bounds != Some(logical_bounds)
+        {
+            match webview.set_bounds(wry_rect) {
+                Ok(()) => {
+                    self.synced_bounds = Some(logical_bounds);
                 }
-            }
-            if self.webview_hidden {
-                match webview.set_visible(true) {
-                    Ok(()) => self.webview_hidden = false,
-                    Err(err) => {
-                        self.error_message = Some(format!("failed to show WebView: {err}"));
-                    }
+                Err(err) => {
+                    self.error_message = Some(format!("failed to sync WebView bounds: {err}"));
                 }
             }
         }
+        self.set_mounted_webview_visible(true);
 
         self.error_message != previous_error
     }
@@ -721,6 +716,16 @@ pub(crate) fn render_artifact_tab_content(
                                         .flex()
                                         .items_center()
                                         .overflow_hidden()
+                                        .when(input_focused && input_is_empty, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .mr_0p5()
+                                                    .w(px(ARTIFACT_INPUT_CARET_WIDTH_PX))
+                                                    .h(px(ARTIFACT_INPUT_CARET_HEIGHT_PX))
+                                                    .bg(rgb(colors.border_accent)),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .min_w_0()
@@ -742,16 +747,19 @@ pub(crate) fn render_artifact_tab_content(
                                                     input_value
                                                 }),
                                         )
-                                        .when(input_focused && !input_selected_all, |el| {
-                                            el.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .ml_0p5()
-                                                    .w(px(ARTIFACT_INPUT_CARET_WIDTH_PX))
-                                                    .h(px(ARTIFACT_INPUT_CARET_HEIGHT_PX))
-                                                    .bg(rgb(colors.border_accent)),
-                                            )
-                                        }),
+                                        .when(
+                                            input_focused && !input_is_empty && !input_selected_all,
+                                            |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .ml_0p5()
+                                                        .w(px(ARTIFACT_INPUT_CARET_WIDTH_PX))
+                                                        .h(px(ARTIFACT_INPUT_CARET_HEIGHT_PX))
+                                                        .bg(rgb(colors.border_accent)),
+                                                )
+                                            },
+                                        ),
                                 ),
                         )
                         .child(artifact_toolbar_button(
@@ -1103,7 +1111,7 @@ mod tests {
         );
         assert_eq!(
             input.handle_key("enter", None, false, false, false),
-            ArtifactInputAction::Submit("https://example.com/demo".into())
+            ArtifactInputAction::Submit
         );
 
         assert_eq!(
@@ -1112,7 +1120,24 @@ mod tests {
         );
         assert_eq!(input.value(), "");
 
-        input.paste("/tmp/index.html");
+        assert_eq!(
+            input.handle_key("n", Some("~"), false, true, false),
+            ArtifactInputAction::Changed
+        );
+        assert_eq!(input.value(), "~");
+
+        input.paste("/demo/site/index.html");
+        assert_eq!(
+            input.handle_key("w", Some("w"), true, false, false),
+            ArtifactInputAction::Changed
+        );
+        assert_eq!(input.value(), "~/demo/site/");
+        assert_eq!(
+            input.handle_key("backspace", None, false, true, false),
+            ArtifactInputAction::Changed
+        );
+        assert_eq!(input.value(), "~/demo/");
+
         assert_eq!(
             input.handle_key("backspace", None, false, false, true),
             ArtifactInputAction::Changed

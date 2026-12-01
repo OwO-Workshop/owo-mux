@@ -6,9 +6,9 @@ pub const SIDEBAR_WIDTH_PX: f32 = 264.0;
 pub const PANEL_HEADER_HEIGHT_PX: f32 = 56.0;
 /// Fixed collapsible Right Drawer width in logical pixels when showing Tickets (fits issue titles without cramping center terminal).
 pub const TICKETS_PANEL_WIDTH_PX: f32 = 296.0;
-/// Preferred collapsible Right Drawer width in logical pixels when showing Artifacts (456 px gives HTML/WASM artifacts comfortable reading width).
+/// Preferred collapsible Right Drawer width in logical pixels when showing Artifacts (456 px sits inside the 440–460 px reading band for HTML/WASM artifacts).
 pub const ARTIFACT_PANEL_WIDTH_PX: f32 = 456.0;
-/// Minimum logical width reserved for the center Terminal Panel when clamping the Right Drawer on narrow windows.
+/// Minimum logical width reserved for the center Terminal Panel when clamping the Right Drawer on narrow windows (200 px preserves ~22 monospace columns at 8 px/cell plus padding).
 pub const MIN_TERMINAL_WIDTH_PX: f32 = 200.0;
 /// Default desktop window width in logical pixels (sized for 14-inch MacBook Pro displays).
 pub const DEFAULT_WINDOW_WIDTH_PX: f32 = 1360.0;
@@ -80,11 +80,7 @@ pub fn right_drawer_width_px(
         0.0
     };
     let max_drawer = (viewport_width_px - sidebar_span - MIN_TERMINAL_WIDTH_PX).max(0.0);
-    if max_drawer > 0.0 {
-        preferred.min(max_drawer)
-    } else {
-        preferred.min(viewport_width_px)
-    }
+    preferred.min(max_drawer)
 }
 
 /// High-contrast background and foreground RGB pair used to paint selected terminal cells.
@@ -182,6 +178,30 @@ mod tests {
         assert_eq!(
             clamped_artifact,
             narrow_viewport - SIDEBAR_WIDTH_PX - MIN_TERMINAL_WIDTH_PX
+        );
+
+        let clamp_zero_boundary = SIDEBAR_WIDTH_PX + MIN_TERMINAL_WIDTH_PX;
+        assert_eq!(
+            right_drawer_width_px(RightDrawerTab::Artifact, clamp_zero_boundary, true),
+            0.0
+        );
+        assert_eq!(
+            right_drawer_width_px(RightDrawerTab::Artifact, clamp_zero_boundary + 1.0, true),
+            1.0
+        );
+        assert_eq!(
+            right_drawer_width_px(RightDrawerTab::Artifact, clamp_zero_boundary - 50.0, true),
+            0.0
+        );
+
+        let no_sidebar_exact = ARTIFACT_PANEL_WIDTH_PX + MIN_TERMINAL_WIDTH_PX;
+        assert_eq!(
+            right_drawer_width_px(RightDrawerTab::Artifact, no_sidebar_exact, false),
+            ARTIFACT_PANEL_WIDTH_PX
+        );
+        assert_eq!(
+            right_drawer_width_px(RightDrawerTab::Artifact, no_sidebar_exact - 1.0, false),
+            ARTIFACT_PANEL_WIDTH_PX - 1.0
         );
 
         assert_eq!(

@@ -498,28 +498,20 @@ impl CockpitController {
         let panel = self.find_panel_mut(slot)?;
         panel.visible = visible;
         if visible {
-            match slot {
-                PanelSlot::Tickets => {
-                    if let Some(artifact) = self
-                        .panels
-                        .iter_mut()
-                        .find(|candidate| candidate.slot == PanelSlot::Artifact)
-                    {
-                        artifact.visible = false;
-                    }
-                    self.last_right_drawer_tab = RightDrawerTab::Tickets;
+            let right_drawer_switch = match slot {
+                PanelSlot::Tickets => Some((PanelSlot::Artifact, RightDrawerTab::Tickets)),
+                PanelSlot::Artifact => Some((PanelSlot::Tickets, RightDrawerTab::Artifact)),
+                PanelSlot::Sidebar | PanelSlot::BuddiesSliver | PanelSlot::Terminal => None,
+            };
+            if let Some((sibling_slot, active_tab)) = right_drawer_switch {
+                if let Some(sibling) = self
+                    .panels
+                    .iter_mut()
+                    .find(|candidate| candidate.slot == sibling_slot)
+                {
+                    sibling.visible = false;
                 }
-                PanelSlot::Artifact => {
-                    if let Some(tickets) = self
-                        .panels
-                        .iter_mut()
-                        .find(|candidate| candidate.slot == PanelSlot::Tickets)
-                    {
-                        tickets.visible = false;
-                    }
-                    self.last_right_drawer_tab = RightDrawerTab::Artifact;
-                }
-                PanelSlot::Sidebar | PanelSlot::BuddiesSliver | PanelSlot::Terminal => {}
+                self.last_right_drawer_tab = active_tab;
             }
         }
         Ok(visible)

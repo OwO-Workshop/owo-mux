@@ -471,7 +471,7 @@ fn render_error_banner(message: &str, colors: ThemeColors) -> impl IntoElement {
         .child(message.to_string())
 }
 
-/// Renders a clickable filter pill (`Current Repo` or `All Repos`) that switches `CockpitShell`'s ticket scope.
+/// Renders a clickable filter pill (`Current Repo` or `All (N)`) that switches `CockpitShell`'s ticket scope.
 fn render_filter_pill(
     colors: ThemeColors,
     id: &'static str,

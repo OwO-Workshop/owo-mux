@@ -2713,12 +2713,12 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "tickets",
                         SchemaType::Scalar("boolean"),
-                        "Show/hide the right Tickets Panel",
+                        "Show/hide the Tickets tab in the right drawer (mutually exclusive with artifact)",
                     ),
                     (
                         "artifact",
                         SchemaType::Scalar("boolean"),
-                        "Show/hide the docked Artifact Panel",
+                        "Show/hide the Artifacts tab in the right drawer (mutually exclusive with tickets; takes precedence if both true)",
                     ),
                 ],
                 &[],
