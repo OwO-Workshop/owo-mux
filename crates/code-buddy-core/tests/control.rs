@@ -147,7 +147,6 @@ fn json_round_trip_escapes_surrogates_and_rejects_malformed_input() -> TestResul
         Err(ControlError::ParseError(_))
     ));
 
-    // Nesting depth boundary: 65 nested arrays must fail cleanly without stack overflow.
     let too_deep = format!("{}{}", "[".repeat(65), "]".repeat(65));
     assert!(matches!(
         parse_json(&too_deep),
@@ -255,7 +254,6 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         Some(MCP_SERVER_NAME)
     );
 
-    // Notifications produce NO JSON-RPC reply.
     assert_eq!(
         default_server
             .handle_json_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
@@ -310,7 +308,6 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         );
     }
 
-    // Opted-in server exposes all 17 tools.
     let sim_opt_in = SimControlServer::new_with_local_session()?;
     let mut opt_in_server = McpServer::new(McpPolicy::with_orchestrate(true), sim_opt_in);
     let listed_opt_in = call_mcp(
@@ -330,7 +327,6 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         assert!(opt_in_names.contains(&orchestrate_tool));
     }
 
-    // Invalid JSON / unknown method return standard JSON-RPC errors.
     let parse_err = call_mcp(&mut default_server, "{not json")?;
     assert_eq!(
         parse_err
@@ -375,7 +371,6 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
 
     let mut server = McpServer::new(McpPolicy::default(), sim);
 
-    // 1. list_panels
     let panels_resp = extract_tool_payload(&call_tool(
         &mut server,
         1,
@@ -390,7 +385,6 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         Some(5)
     );
 
-    // 2. open_artifact (URL + local HTML file)
     let mut url_args = BTreeMap::new();
     url_args.insert(
         "target".into(),
@@ -430,7 +424,6 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         Some("local_html_file")
     );
 
-    // 3. register_wasm_panel
     let mut wasm_args = BTreeMap::new();
     wasm_args.insert("id".into(), JsonValue::String("metrics-viz".into()));
     wasm_args.insert(
@@ -453,7 +446,6 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         Some("wasm_module_directory")
     );
 
-    // 4. reload_panel
     let mut reload_args = BTreeMap::new();
     reload_args.insert("panel_id".into(), JsonValue::String("metrics-viz".into()));
     let reloaded = extract_tool_payload(&call_tool(
@@ -471,7 +463,6 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         Some("metrics-viz")
     );
 
-    // 5. set_layout
     let mut layout_args = BTreeMap::new();
     layout_args.insert("preset".into(), JsonValue::String("focus".into()));
     layout_args.insert("tickets".into(), JsonValue::Bool(true));
@@ -504,7 +495,6 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
             .is_panel_visible(PanelSlot::Tickets)
     );
 
-    // 6. set_theme (preset + hex override)
     let mut overrides = BTreeMap::new();
     overrides.insert("border_accent".into(), JsonValue::String("#FF5500".into()));
     let mut theme_args = BTreeMap::new();
@@ -526,7 +516,6 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         ThemeColors::from_preset(ThemePreset::Nord).bg_window
     );
 
-    // 7a. set_buddy_species (Fitness Frenzy species name + trophy)
     let mut species_args = BTreeMap::new();
     species_args.insert("session_id".into(), JsonValue::Integer(1));
     species_args.insert("species".into(), JsonValue::String("lil_coach".into()));
@@ -561,7 +550,6 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         .project_buddies(server.backend().runtime().controller(), 0);
     assert_eq!(buddies_trophy[0].species, BuddySpecies::Diamond);
 
-    // Failure paths for set_buddy_species must reject invalid input and leave species unchanged (PROG-019).
     let mut bad_species_args = BTreeMap::new();
     bad_species_args.insert("session_id".into(), JsonValue::Integer(1));
     bad_species_args.insert("species".into(), JsonValue::String("dragon".into()));
@@ -620,7 +608,6 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         .project_buddies(server.backend().runtime().controller(), 0);
     assert_eq!(buddies_unchanged[0].species, BuddySpecies::Diamond);
 
-    // 7b. set_buddy_sprite (legacy alias, custom RGBA base64, and clear)
     let mut sprite_args = BTreeMap::new();
     sprite_args.insert("session_id".into(), JsonValue::Integer(1));
     sprite_args.insert("species".into(), JsonValue::String("capybara".into()));
@@ -655,7 +642,6 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         .project_buddies(server.backend().runtime().controller(), 0);
     assert!(buddies_custom[0].custom_sprite.is_some());
 
-    // 8. set_buddy_note (set + clear)
     let mut note_args = BTreeMap::new();
     note_args.insert("session_id".into(), JsonValue::Integer(1));
     note_args.insert("note".into(), JsonValue::String("running tests".into()));
@@ -686,7 +672,6 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         .project_buddies(server.backend().runtime().controller(), 0);
     assert_eq!(buddies_cleared[0].note, None);
 
-    // 9. list_sessions
     let sessions_resp = extract_tool_payload(&call_tool(
         &mut server,
         12,
@@ -711,7 +696,6 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         Some("crypto")
     );
 
-    // 10. get_session_status
     let mut status_args = BTreeMap::new();
     status_args.insert(
         "session_id".into(),
@@ -732,7 +716,6 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         Some("running")
     );
 
-    // 11. focus_session
     let mut focus_args = BTreeMap::new();
     focus_args.insert("session_id".into(), JsonValue::Integer(1));
     let focus_resp = extract_tool_payload(&call_tool(
@@ -752,7 +735,6 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         Some(SessionId::new(1))
     );
 
-    // 12. list_tickets
     let tickets_resp = extract_tool_payload(&call_tool(
         &mut server,
         15,
@@ -784,7 +766,6 @@ fn orchestrate_tools_fail_closed_by_default_and_leave_state_unchanged() -> TestR
     let initial_session_count = server.backend().runtime().controller().sessions().len();
     assert_eq!(initial_session_count, 1);
 
-    // create_session rejected fail-closed
     let mut create_args = BTreeMap::new();
     create_args.insert("title".into(), JsonValue::String("sneaky".into()));
     let create_resp = call_tool(
@@ -805,7 +786,6 @@ fn orchestrate_tools_fail_closed_by_default_and_leave_state_unchanged() -> TestR
         initial_session_count
     );
 
-    // dispatch_ticket rejected fail-closed
     let mut dispatch_args = BTreeMap::new();
     dispatch_args.insert(
         "ticket_id".into(),
@@ -833,7 +813,6 @@ fn orchestrate_tools_fail_closed_by_default_and_leave_state_unchanged() -> TestR
             .is_empty()
     );
 
-    // send_keys rejected fail-closed and writes zero bytes to PTY
     let mut keys_args = BTreeMap::new();
     keys_args.insert("session_id".into(), JsonValue::Integer(1));
     keys_args.insert("text".into(), JsonValue::String("rm -rf /".into()));
@@ -863,7 +842,6 @@ fn orchestrate_tools_succeed_when_explicitly_opted_in() -> TestResult {
     sim.set_tickets(vec![sample_ticket(18, "Build MCP server")?]);
     let mut server = McpServer::new(McpPolicy::with_orchestrate(true), sim);
 
-    // 1. create_session
     let mut create_args = BTreeMap::new();
     create_args.insert("title".into(), JsonValue::String("worker".into()));
     create_args.insert(
@@ -882,7 +860,6 @@ fn orchestrate_tools_succeed_when_explicitly_opted_in() -> TestResult {
         .ok_or("missing created session_id")?;
     assert_eq!(created_id, 2);
 
-    // 2. send_keys with enter=true
     let mut keys_args = BTreeMap::new();
     keys_args.insert("session_id".into(), JsonValue::Integer(2));
     keys_args.insert("text".into(), JsonValue::String("cargo test".into()));
@@ -903,7 +880,6 @@ fn orchestrate_tools_succeed_when_explicitly_opted_in() -> TestResult {
         Some(&b"cargo test\r"[..])
     );
 
-    // 3. dispatch_ticket
     let mut dispatch_args = BTreeMap::new();
     dispatch_args.insert(
         "ticket_id".into(),
@@ -936,7 +912,6 @@ fn orchestrate_tools_succeed_when_explicitly_opted_in() -> TestResult {
         TicketState::Active
     );
 
-    // Boundary check: oversized send_keys rejected cleanly before writing.
     let mut oversized_args = BTreeMap::new();
     oversized_args.insert("session_id".into(), JsonValue::Integer(2));
     oversized_args.insert(
@@ -957,7 +932,6 @@ fn orchestrate_tools_succeed_when_explicitly_opted_in() -> TestResult {
         Some(JSONRPC_INVALID_PARAMS)
     );
 
-    // Wire round-trip check for ControlCommand -> to_wire_params -> from_tool_call.
     let round_trip_cmd = ControlCommand::SendKeys {
         session_id: SessionId::new(2),
         text: "echo ok".into(),
@@ -971,7 +945,6 @@ fn orchestrate_tools_succeed_when_explicitly_opted_in() -> TestResult {
     )?;
     assert_eq!(re_parsed, round_trip_cmd);
 
-    // Also verify HostId and SessionStatus filters parse cleanly.
     let mut list_args = BTreeMap::new();
     list_args.insert(
         "host_id".into(),
@@ -999,7 +972,6 @@ fn orchestrate_tools_succeed_when_explicitly_opted_in() -> TestResult {
 
 #[test]
 fn two_sided_boundaries_jsonrpc_envelope_auth_order_and_schema_compliance() -> TestResult {
-    // 1. MAX_JSON_DEPTH passes at exact limit (64) and fails at 65 (`PROG-020`).
     let exact_depth = format!("{}{}", "[".repeat(64), "]".repeat(64));
     assert!(parse_json(&exact_depth).is_ok());
     let over_depth = format!("{}{}", "[".repeat(65), "]".repeat(65));
@@ -1008,8 +980,6 @@ fn two_sided_boundaries_jsonrpc_envelope_auth_order_and_schema_compliance() -> T
         Err(ControlError::ParseError(_))
     ));
 
-    // 2. JSON-RPC 2.0 envelope: malformed objects without `id` return -32600 (not dropped),
-    // and invalid `id` types (boolean/object) return -32600.
     let mut server = McpServer::new(
         McpPolicy::default(),
         SimControlServer::new_with_local_session()?,
@@ -1034,8 +1004,6 @@ fn two_sided_boundaries_jsonrpc_envelope_auth_order_and_schema_compliance() -> T
         Some(code_buddy_core::JSONRPC_INVALID_REQUEST)
     );
 
-    // 3. Fail-closed capability gate runs BEFORE param validation:
-    // calling disabled `send_keys` with empty `{}` arguments MUST return -32001, not -32602!
     let denied_before_parse = call_tool(
         &mut server,
         10,
@@ -1050,7 +1018,6 @@ fn two_sided_boundaries_jsonrpc_envelope_auth_order_and_schema_compliance() -> T
         Some(JSONRPC_CAPABILITY_DENIED)
     );
 
-    // 4. Reserved built-in panel IDs and MAX_WASM_PANEL_ID_LEN boundaries (64 passes, 65 fails).
     let mut reserved_args = BTreeMap::new();
     reserved_args.insert("id".into(), JsonValue::String("artifact".into()));
     reserved_args.insert("path".into(), JsonValue::String("/tmp/viz".into()));
@@ -1080,7 +1047,6 @@ fn two_sided_boundaries_jsonrpc_envelope_auth_order_and_schema_compliance() -> T
         Err(ControlError::InvalidParams { .. })
     ));
 
-    // 5. MCP tools/list schemas include `items` for `create_session.args` and nullable `note` for `set_buddy_note`.
     let mut opt_in = McpServer::new(
         McpPolicy::with_orchestrate(true),
         SimControlServer::new_with_local_session()?,
@@ -1123,8 +1089,6 @@ fn two_sided_boundaries_jsonrpc_envelope_auth_order_and_schema_compliance() -> T
         Some(2)
     );
 
-    // 6. send_keys exact boundary (MAX_SEND_KEYS_BYTES passes), empty text with enter=true passes,
-    // bracketed_paste works, and duplicate dispatch_ticket fails without spawning a second session.
     let mut exact_keys = BTreeMap::new();
     exact_keys.insert("session_id".into(), JsonValue::Integer(1));
     exact_keys.insert(
@@ -1148,7 +1112,6 @@ fn two_sided_boundaries_jsonrpc_envelope_auth_order_and_schema_compliance() -> T
         Some(1)
     );
 
-    // Duplicate dispatch_ticket returns error and does not spawn a second session.
     let mut sim_dup = SimControlServer::new_with_local_session()?;
     sim_dup.set_tickets(vec![sample_ticket(18, "MCP server")?]);
     let mut dup_server = McpServer::new(McpPolicy::with_orchestrate(true), sim_dup);
@@ -1181,7 +1144,6 @@ fn two_sided_boundaries_jsonrpc_envelope_auth_order_and_schema_compliance() -> T
         2
     );
 
-    // 7. Sibling multi-line array lines in config.toml and ~/ socket_path expansion parse cleanly.
     let multi_toml = r#"
 [tickets]
 watched_repos = [
@@ -1205,7 +1167,6 @@ socket_path = "~/Library/Application Support/code-buddy/control.sock"
 
 #[test]
 fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() -> TestResult {
-    // `activate` lives in CapabilityTier::Read so default-tier callers can raise the window.
     let activate_cmd =
         ControlCommand::from_tool_call("activate", &JsonValue::Object(BTreeMap::new()))?;
     assert_eq!(activate_cmd, ControlCommand::Activate);
@@ -1216,7 +1177,6 @@ fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() 
         ControlCommand::Activate
     );
 
-    // Unknown parameter on `activate` is rejected loudly.
     let mut bad_activate_args = BTreeMap::new();
     bad_activate_args.insert("force".into(), JsonValue::Bool(true));
     assert!(matches!(
@@ -1224,7 +1184,6 @@ fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() 
         Err(ControlError::InvalidParams { .. })
     ));
 
-    // `focus_session` defaults `activate` to true (omitted or null) and respects explicit false/true.
     let mut focus_default = BTreeMap::new();
     focus_default.insert("session_id".into(), JsonValue::Integer(1));
     let focus_default_cmd =
@@ -1236,7 +1195,6 @@ fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() 
             activate: true,
         }
     );
-    // Rolling-upgrade safety: default `activate: true` is omitted on the wire.
     assert_eq!(focus_default_cmd.to_wire_params().get("activate"), None);
     let mut focus_null_activate = BTreeMap::new();
     focus_null_activate.insert("session_id".into(), JsonValue::Integer(1));
@@ -1266,7 +1224,6 @@ fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() 
         focus_cmd
     );
 
-    // Non-boolean `activate` on `focus_session` fails with InvalidParams.
     let mut focus_bad_activate = BTreeMap::new();
     focus_bad_activate.insert("session_id".into(), JsonValue::Integer(1));
     focus_bad_activate.insert("activate".into(), JsonValue::String("yes".into()));
@@ -1275,7 +1232,6 @@ fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() 
         Err(ControlError::InvalidParams { .. })
     ));
 
-    // `create_session` defaults `activate` to true (omitted or null) and preserves explicit false across wire round-trip.
     let create_default =
         ControlCommand::from_tool_call("create_session", &JsonValue::Object(BTreeMap::new()))?;
     assert!(matches!(
@@ -1306,7 +1262,6 @@ fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() 
         create_silent
     );
 
-    // End-to-end MCP execution on SimControlServer tracks window activations accurately.
     let mut sim = SimControlServer::new_with_local_session()?;
     let second = sim
         .runtime_mut()
@@ -1314,7 +1269,6 @@ fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() 
     let mut server = McpServer::new(McpPolicy::with_orchestrate(true), sim);
     assert_eq!(server.backend().window_activation_count(), 0);
 
-    // Explicit `activate` increments activation count.
     let act_payload = extract_tool_payload(&call_tool(
         &mut server,
         1,
@@ -1333,7 +1287,6 @@ fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() 
     );
     assert_eq!(server.backend().window_activation_count(), 1);
 
-    // `focus_session` with default `activate` (true) activates.
     let mut focus_args = BTreeMap::new();
     focus_args.insert("session_id".into(), JsonValue::Integer(1));
     let focused = extract_tool_payload(&call_tool(
@@ -1348,7 +1301,6 @@ fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() 
     );
     assert_eq!(server.backend().window_activation_count(), 2);
 
-    // `focus_session` with `activate: false` focuses session without raising window.
     let mut focus_bg = BTreeMap::new();
     focus_bg.insert(
         "session_id".into(),
@@ -1371,7 +1323,6 @@ fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() 
     );
     assert_eq!(server.backend().window_activation_count(), 2);
 
-    // `create_session` defaults to `activate: true`, and honors `activate: false`.
     let created_fg = extract_tool_payload(&call_tool(
         &mut server,
         4,
@@ -1404,7 +1355,6 @@ fn activate_tool_and_optional_activate_flags_round_trip_and_track_activations() 
 fn ui_heartbeat_watchdog_boundaries_and_health_socket_protocol() -> TestResult {
     let threshold = DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS;
 
-    // Two-sided boundary (`PROG-020`): exact threshold is ok; threshold + 1 is ui_stalled.
     assert_eq!(
         evaluate_ui_heartbeat(Some(10_000), 10_000 + threshold, threshold),
         (HealthStatus::Ok, Some(threshold))
@@ -1413,18 +1363,15 @@ fn ui_heartbeat_watchdog_boundaries_and_health_socket_protocol() -> TestResult {
         evaluate_ui_heartbeat(Some(10_000), 10_000 + threshold + 1, threshold),
         (HealthStatus::UiStalled, Some(threshold + 1))
     );
-    // Uninitialized heartbeat is ui_stalled with no age.
     assert_eq!(
         evaluate_ui_heartbeat(None, 20_000, threshold),
         (HealthStatus::UiStalled, None)
     );
-    // Wall clock moving backwards clamps age to 0 without underflow.
     assert_eq!(
         evaluate_ui_heartbeat(Some(50_000), 49_500, threshold),
         (HealthStatus::Ok, Some(0))
     );
 
-    // Atomic UiHeartbeat tracks ticks and builds typed HealthReport snapshots.
     let heartbeat = UiHeartbeat::new(Some(100_000), threshold);
     let ok_report = heartbeat.snapshot_at(100_000 + 250, 4242, Path::new("/tmp/cb.sock"), true);
     assert_eq!(ok_report.status, HealthStatus::Ok);
@@ -1445,7 +1392,6 @@ fn ui_heartbeat_watchdog_boundaries_and_health_socket_protocol() -> TestResult {
     assert!(!stalled_report.status.is_healthy());
     assert_eq!(stalled_report.heartbeat_age_ms, Some(threshold + 1));
 
-    // Recording a fresh beat restores ok immediately.
     heartbeat.record_beat(100_000 + threshold + 1);
     let recovered = heartbeat.snapshot_at(
         100_000 + threshold + 50,
@@ -1456,7 +1402,6 @@ fn ui_heartbeat_watchdog_boundaries_and_health_socket_protocol() -> TestResult {
     assert_eq!(recovered.status, HealthStatus::Ok);
     assert_eq!(recovered.heartbeat_age_ms, Some(49));
 
-    // Control socket `"health"` RPC runs directly via health callback without touching dispatch.
     let req_line = encode_control_health_request(7);
     let mut dispatch_called = false;
     let resp_line = handle_control_socket_line_with_health(
@@ -1472,7 +1417,6 @@ fn ui_heartbeat_watchdog_boundaries_and_health_socket_protocol() -> TestResult {
     let decoded: HealthReport = decode_control_health_response(7, &resp_line)?;
     assert_eq!(decoded, ok_report);
 
-    // Explicit `None` vs `Some(0)` stay distinct (no 0-sentinel leak, `PROG-055`).
     let empty_hb = UiHeartbeat::new(None, threshold);
     assert_eq!(empty_hb.last_beat_epoch_ms(), None);
     let zero_hb = UiHeartbeat::new(Some(0), threshold);
@@ -1492,7 +1436,6 @@ fn ui_heartbeat_watchdog_boundaries_and_health_socket_protocol() -> TestResult {
     empty_hb.record_beat(0);
     assert_eq!(empty_hb.last_beat_epoch_ms(), Some(0));
 
-    // Server rejecting `"health"` with -32601 maps cleanly to ControlError::MethodNotFound.
     let unsupported_resp =
         code_buddy_core::handle_control_socket_line(&req_line, McpPolicy::default(), |_cmd| {
             Err(ControlError::ExecutionFailed("should not run".into()))
@@ -1502,7 +1445,6 @@ fn ui_heartbeat_watchdog_boundaries_and_health_socket_protocol() -> TestResult {
         Err(ControlError::MethodNotFound(_))
     ));
 
-    // Malformed health payloads and mismatched response IDs return typed ParseError.
     assert!(matches!(
         decode_control_health_response(99, &resp_line),
         Err(ControlError::ParseError(_))

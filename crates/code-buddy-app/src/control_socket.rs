@@ -189,6 +189,7 @@ where
     }
 }
 
+/// Rejects empty or flag-like values passed to path-taking CLI options, returning `CliError::MissingValue`.
 fn validate_flag_value(flag: &'static str, raw: &str) -> Result<PathBuf, CliError> {
     if raw.is_empty() || raw.starts_with('-') {
         return Err(CliError::MissingValue(flag));
@@ -339,6 +340,7 @@ impl Drop for UnixControlListener {
     }
 }
 
+/// Verifies that any pre-existing filesystem entry at `socket_path` is a direct Unix domain socket (never a symlink or regular file).
 fn ensure_existing_path_not_unsafe(socket_path: &Path) -> Result<(), ControlError> {
     let meta = match fs::symlink_metadata(socket_path) {
         Ok(meta) => meta,
@@ -360,6 +362,7 @@ fn ensure_existing_path_not_unsafe(socket_path: &Path) -> Result<(), ControlErro
     Ok(())
 }
 
+/// Creates or validates the parent directory of `socket_path` as a non-symlink directory, tightening dedicated directories to `0o700`.
 fn prepare_socket_directory(socket_path: &Path) -> Result<(), ControlError> {
     let Some(parent) = socket_path.parent() else {
         return Err(ControlError::UnsafeSocketPath {
@@ -419,6 +422,7 @@ fn prepare_socket_directory(socket_path: &Path) -> Result<(), ControlError> {
     Ok(())
 }
 
+/// Binds `socket_path`, removing a dead stale socket after probing while returning `ControlError::AlreadyListening` if a live listener responds.
 fn bind_with_stale_cleanup(socket_path: &Path) -> Result<UnixListener, ControlError> {
     match UnixListener::bind(socket_path) {
         Ok(listener) => Ok(listener),
@@ -468,7 +472,9 @@ fn bind_with_stale_cleanup(socket_path: &Path) -> Result<UnixListener, ControlEr
     }
 }
 
+/// RAII guard that decrements a concurrent client slot counter on drop.
 struct ActiveClientGuard {
+    /// Shared active-client slot counter decremented when the handler thread exits.
     counter: Arc<AtomicUsize>,
 }
 
@@ -478,6 +484,7 @@ impl Drop for ActiveClientGuard {
     }
 }
 
+/// Atomically claims one client slot up to `limit`, returning `None` when the pool is saturated.
 fn try_acquire_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Option<ActiveClientGuard> {
     let mut current = counter.load(Ordering::SeqCst);
     while current < limit {
@@ -493,6 +500,7 @@ fn try_acquire_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Option<ActiveCl
     None
 }
 
+/// Accepts incoming Unix socket clients until `shutdown` is signaled, routing requests across general and health-overflow pools.
 #[allow(clippy::too_many_arguments)]
 fn accept_loop(
     listener: UnixListener,
@@ -577,6 +585,7 @@ fn accept_loop(
     }
 }
 
+/// Serves a single bounded `"health"` or `"ping"` request on the overflow pool while rejecting tool dispatches as busy.
 fn handle_health_overflow_stream(
     stream: UnixStream,
     policy: McpPolicy,
@@ -623,6 +632,7 @@ fn handle_health_overflow_stream(
     }
 }
 
+/// Serves line-delimited JSON-RPC control and health requests on a general-pool client socket until EOF, error, or I/O timeout.
 fn handle_client_stream(
     stream: UnixStream,
     policy: McpPolicy,
@@ -679,10 +689,7 @@ fn handle_client_stream(
                     break;
                 }
             }
-            Err(_) => {
-                // Idle timeout, broken pipe, or peer disconnect ends this connection cleanly.
-                break;
-            }
+            Err(_) => break,
         }
     }
 }
@@ -700,6 +707,7 @@ impl UnixControlClient {
     }
 }
 
+/// Validates that `meta` describes a direct, non-symlink Unix socket with no group/other permission bits set.
 fn validate_socket_metadata(socket_path: &Path, meta: &fs::Metadata) -> Result<(), ControlError> {
     let file_type = meta.file_type();
     if file_type.is_symlink() || !file_type.is_socket() {
@@ -721,6 +729,7 @@ fn validate_socket_metadata(socket_path: &Path, meta: &fs::Metadata) -> Result<(
     Ok(())
 }
 
+/// Stats `socket_path` without following symlinks and verifies user-only socket permissions before a client connects.
 fn verify_client_socket_safety(socket_path: &Path) -> Result<(), ControlError> {
     let meta =
         fs::symlink_metadata(socket_path).map_err(|err| ControlError::ServerUnavailable {
@@ -1029,6 +1038,7 @@ where
     }
 }
 
+/// Writes a single newline-delimited JSON-RPC frame and flushes `writer`.
 fn write_jsonrpc_line<W: Write>(writer: &mut W, line: &str) -> Result<(), ControlError> {
     writeln!(writer, "{line}").map_err(|err| ControlError::Io {
         context: "write MCP stdout response".into(),
@@ -1040,8 +1050,11 @@ fn write_jsonrpc_line<W: Write>(writer: &mut W, line: &str) -> Result<(), Contro
     })
 }
 
+/// Internal error classification distinguishing transport I/O errors from framing/UTF-8 parse errors.
 enum ReadLineError {
+    /// Underlying buffered reader I/O failure or timeout.
     Io(io::Error),
+    /// Line exceeded `max_bytes` or contained invalid UTF-8.
     Parse(String),
 }
 
@@ -1062,6 +1075,7 @@ fn read_bounded_line<R: BufRead>(
     })
 }
 
+/// Reads one UTF-8 line up to `max_bytes` payload bytes, optionally draining the remainder of an oversized line.
 fn read_bounded_line_raw<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
@@ -1102,6 +1116,7 @@ fn read_bounded_line_raw<R: BufRead>(
         .map_err(|_| ReadLineError::Parse("message line was not valid UTF-8".into()))
 }
 
+/// Discards buffered bytes until the next `\n` or EOF so framing recovers after an oversized line.
 fn drain_until_newline<R: BufRead>(reader: &mut R) -> Result<(), io::Error> {
     loop {
         let available = reader.fill_buf()?;
