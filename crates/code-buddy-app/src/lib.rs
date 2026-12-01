@@ -50,12 +50,12 @@ pub struct LaunchOptions {
     pub socket_path: Option<PathBuf>,
 }
 
-/// Launches the native macOS GPUI 4-panel Code Buddy desktop window with default options.
+/// Launches the native macOS GPUI Code Buddy desktop window with default options.
 pub fn launch_app() {
     launch_app_with_options(LaunchOptions::default());
 }
 
-/// Launches the native macOS GPUI 4-panel Code Buddy desktop window with explicit `LaunchOptions`.
+/// Launches the native macOS GPUI Code Buddy desktop window with explicit `LaunchOptions`.
 pub fn launch_app_with_options(options: LaunchOptions) {
     Application::new().run(move |cx: &mut App| {
         cx.bind_keys([

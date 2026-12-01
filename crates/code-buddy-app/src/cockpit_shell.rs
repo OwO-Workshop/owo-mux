@@ -111,12 +111,12 @@ pub struct CockpitShell {
 }
 
 impl CockpitShell {
-    /// Initializes the 4-panel shell with default launch options.
+    /// Initializes the desktop shell with default launch options.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new_with_options(LaunchOptions::default(), window, cx)
     }
 
-    /// Initializes the 4-panel shell, spawns the first local PTY Session, starts the `0o600`
+    /// Initializes the desktop shell, spawns the first local PTY Session, starts the `0o600`
     /// control Unix domain socket listener, and starts PTY polling.
     pub fn new_with_options(
         options: LaunchOptions,
@@ -413,7 +413,7 @@ impl CockpitShell {
         self._control_listener = None;
     }
 
-    /// Restores the default 4-panel visibility layout (`Cmd+Shift+0`) so hidden Sidebar/Buddies can always return.
+    /// Restores the default Panel visibility layout (`Cmd+Shift+0`) so hidden Sidebar/Buddies can always return.
     pub(crate) fn reset_panel_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = apply_layout_to_runtime(
             &mut self.runtime,
