@@ -2,10 +2,12 @@ use std::time::{Duration, Instant};
 
 use code_buddy_app::{GhosttyTerminalBackend, LocalPtySessionBackend};
 use code_buddy_core::{
-    CockpitRuntime, CoreError, Host, HostId, KeyModifiers, OSC_7501_CAPABILITY_RESPONSE,
-    ProgramStatusEvent, ProgramStatusState, SessionBackend, SessionId, SessionOutputEvent,
-    SessionProcessLiveness, SessionSpawnConfig, ShellIntegrationEvent, TerminalBackend,
-    TerminalEvent, TerminalKeyInput, TerminalProgressState, TerminalRgb, TerminalSize,
+    CockpitRuntime, CoreError, Host, HostId, KeyModifiers, MAX_OSC52_CLIPBOARD_BYTES,
+    OSC_7501_CAPABILITY_RESPONSE, ProgramStatusEvent, ProgramStatusState, SessionBackend,
+    SessionId, SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig,
+    ShellIntegrationEvent, TerminalBackend, TerminalCellPoint, TerminalEvent, TerminalKeyInput,
+    TerminalProgressState, TerminalRgb, TerminalSelection, TerminalSelectionMode, TerminalSize,
+    extract_selected_text,
 };
 
 #[test]
@@ -462,5 +464,122 @@ fn local_pty_session_backend_tracks_live_working_directory_without_osc7() -> Res
     );
 
     let _ = std::fs::remove_dir_all(&sandbox_root);
+    Ok(())
+}
+
+fn encode_base64_for_osc52_test(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(char::from(TABLE[usize::from(b0 >> 2)]));
+        out.push(char::from(
+            TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))],
+        ));
+        if chunk.len() > 1 {
+            out.push(char::from(
+                TABLE[usize::from(((b1 & 0x0F) << 2) | (b2 >> 6))],
+            ));
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(TABLE[usize::from(b2 & 0x3F)]));
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[test]
+fn ghostty_terminal_backend_tracks_soft_wrapped_rows_and_extracts_clean_selection()
+-> Result<(), CoreError> {
+    let size = TerminalSize::new(10, 6, 8, 16)?;
+    let mut terminal = GhosttyTerminalBackend::new(size)?;
+
+    // 14 chars on a 10-col viewport soft-wraps row 0 into row 1; row 2 is hard-terminated.
+    terminal.feed_bytes(b"0123456789abcd\r\nhard line\r\n")?;
+    let snapshot = terminal.snapshot()?;
+    assert!(snapshot.rows_data[0].wrapped);
+    assert!(!snapshot.rows_data[1].wrapped);
+    assert!(!snapshot.rows_data[2].wrapped);
+
+    // Triple-click on row 1 selects rows 0..=1 and joins them without inserting a newline.
+    let line_sel = TerminalSelection::new(
+        TerminalCellPoint { col: 1, row: 1 },
+        TerminalCellPoint { col: 1, row: 1 },
+        TerminalSelectionMode::Line,
+    );
+    assert_eq!(
+        extract_selected_text(&snapshot, &line_sel),
+        "0123456789abcd"
+    );
+
+    // Full-screen selection joins row 0+1 and keeps the hard break before row 2.
+    let all = TerminalSelection::select_all(&snapshot);
+    assert!(all.is_some());
+    if let Some(sel) = all {
+        assert_eq!(
+            extract_selected_text(&snapshot, &sel),
+            "0123456789abcd\nhard line"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ghostty_terminal_backend_surfaces_write_only_osc52_and_enforces_size_cap()
+-> Result<(), CoreError> {
+    let size = TerminalSize::new(40, 8, 8, 16)?;
+    let mut terminal = GhosttyTerminalBackend::new(size)?;
+
+    // Standard OSC 52 clipboard write (BEL and ST terminators).
+    let hello_seq = format!(
+        "\x1b]52;c;{}\x07",
+        encode_base64_for_osc52_test(b"hello tmux")
+    );
+    terminal.feed_bytes(hello_seq.as_bytes())?;
+    let events = terminal.drain_events();
+    assert!(events.contains(&TerminalEvent::ClipboardWrite("hello tmux".into())));
+
+    // Exact 256 KiB payload is accepted.
+    let exact_limit_text = "a".repeat(MAX_OSC52_CLIPBOARD_BYTES);
+    let exact_seq = format!(
+        "\x1b]52;c;{}\x1b\\",
+        encode_base64_for_osc52_test(exact_limit_text.as_bytes())
+    );
+    terminal.feed_bytes(exact_seq.as_bytes())?;
+    assert_eq!(
+        terminal.drain_events(),
+        vec![TerminalEvent::ClipboardWrite(exact_limit_text)]
+    );
+
+    // 256 KiB + 1 byte is rejected cleanly.
+    let over_limit_text = "b".repeat(MAX_OSC52_CLIPBOARD_BYTES + 1);
+    let over_seq = format!(
+        "\x1b]52;c;{}\x1b\\",
+        encode_base64_for_osc52_test(over_limit_text.as_bytes())
+    );
+    terminal.feed_bytes(over_seq.as_bytes())?;
+    assert!(
+        !terminal
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, TerminalEvent::ClipboardWrite(_)))
+    );
+
+    // OSC 52 read query (`?`) must NEVER reply via PtyWrite or emit ClipboardWrite.
+    terminal.feed_bytes(b"\x1b]52;c;?\x07\x1b]52;;?\x1b\\")?;
+    let read_events = terminal.drain_events();
+    assert!(
+        !read_events.iter().any(|event| matches!(
+            event,
+            TerminalEvent::ClipboardWrite(_) | TerminalEvent::PtyWrite(_)
+        )),
+        "OSC 52 read query must remain disabled; got {read_events:?}"
+    );
     Ok(())
 }

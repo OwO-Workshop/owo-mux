@@ -23,6 +23,9 @@ pub const DEFAULT_TERMINAL_CURSOR: TerminalRgb = TerminalRgb {
     b: 0xFF,
 };
 
+/// Maximum decoded UTF-8 byte length accepted from a write-only OSC 52 clipboard sequence (256 KiB).
+pub const MAX_OSC52_CLIPBOARD_BYTES: usize = 256 * 1024;
+
 /// Standard 8-column terminal horizontal tab stop interval.
 #[cfg(any(test, feature = "sim"))]
 const TAB_STOP_COLUMNS: u16 = 8;
@@ -163,6 +166,8 @@ impl TerminalCell {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalRow {
     pub cells: Vec<TerminalCell>,
+    /// `true` when this row soft-wraps into the immediately following row without a hard newline.
+    pub wrapped: bool,
 }
 
 /// Viewport-relative cursor position and visibility.
@@ -265,6 +270,8 @@ pub enum TerminalEvent {
     },
     ProgramStatus(ProgramStatusEvent),
     ShellIntegration(ShellIntegrationEvent),
+    /// Write-only clipboard payload emitted via OSC 52 (bounded by `MAX_OSC52_CLIPBOARD_BYTES`).
+    ClipboardWrite(String),
 }
 
 /// Headless virtual terminal emulation seam (`libghostty-vt 1.0`, `alacritty_terminal`, or sim).
@@ -334,9 +341,10 @@ pub trait TerminalBackend {
 #[derive(Debug, Clone)]
 pub struct SimTerminalBackend {
     size: TerminalSize,
-    grid: Vec<Vec<TerminalCell>>,
+    grid: Vec<TerminalRow>,
     cursor_col: u16,
     cursor_row: u16,
+    pending_wrap: bool,
     events: Vec<TerminalEvent>,
     signal_scanner: OscSignalScanner,
     bracketed_paste: bool,
@@ -354,6 +362,7 @@ impl SimTerminalBackend {
             grid,
             cursor_col: 0,
             cursor_row: 0,
+            pending_wrap: false,
             events: Vec::new(),
             signal_scanner: OscSignalScanner::new(),
             bracketed_paste: false,
@@ -362,16 +371,22 @@ impl SimTerminalBackend {
         }
     }
 
-    fn blank_grid(cols: u16, rows: u16) -> Vec<Vec<TerminalCell>> {
-        (0..rows)
-            .map(|_| (0..cols).map(|_| TerminalCell::blank()).collect())
-            .collect()
+    fn blank_row(cols: u16) -> TerminalRow {
+        TerminalRow {
+            cells: (0..cols).map(|_| TerminalCell::blank()).collect(),
+            wrapped: false,
+        }
+    }
+
+    fn blank_grid(cols: u16, rows: u16) -> Vec<TerminalRow> {
+        (0..rows).map(|_| Self::blank_row(cols)).collect()
     }
 
     fn clear_grid(&mut self) {
         self.grid = Self::blank_grid(self.size.cols(), self.size.rows());
         self.cursor_col = 0;
         self.cursor_row = 0;
+        self.pending_wrap = false;
     }
 
     fn newline(&mut self) {
@@ -381,19 +396,24 @@ impl SimTerminalBackend {
             self.cursor_row += 1;
         } else if !self.grid.is_empty() {
             self.grid.remove(0);
-            self.grid.push(
-                (0..self.size.cols())
-                    .map(|_| TerminalCell::blank())
-                    .collect(),
-            );
+            self.grid.push(Self::blank_row(self.size.cols()));
         }
     }
 
     fn write_char(&mut self, ch: char) {
+        if self.pending_wrap {
+            if let Some(row) = self.grid.get_mut(usize::from(self.cursor_row)) {
+                row.wrapped = true;
+            }
+            self.cursor_col = 0;
+            self.newline();
+            self.pending_wrap = false;
+        }
+
         let row_index = usize::from(self.cursor_row);
         let col_index = usize::from(self.cursor_col);
         if let Some(row) = self.grid.get_mut(row_index)
-            && let Some(cell) = row.get_mut(col_index)
+            && let Some(cell) = row.cells.get_mut(col_index)
         {
             cell.text = if ch == ' ' {
                 String::new()
@@ -401,11 +421,10 @@ impl SimTerminalBackend {
                 ch.to_string()
             };
         }
-        // Saturate at u16::MAX before wrapping against self.size.cols().
+        // Saturate at u16::MAX before comparing against self.size.cols().
         let next_col = self.cursor_col.saturating_add(1);
         if next_col >= self.size.cols() {
-            self.cursor_col = 0;
-            self.newline();
+            self.pending_wrap = true;
         } else {
             self.cursor_col = next_col;
         }
@@ -443,19 +462,23 @@ impl TerminalBackend for SimTerminalBackend {
                 }
                 b'\r' => {
                     self.cursor_col = 0;
+                    self.pending_wrap = false;
                     index += 1;
                 }
                 b'\n' => {
+                    self.pending_wrap = false;
                     self.newline();
                     index += 1;
                 }
                 b'\t' => {
+                    self.pending_wrap = false;
                     let next_stop = ((self.cursor_col / TAB_STOP_COLUMNS) + 1) * TAB_STOP_COLUMNS;
                     // Clamp tab advancement to the final column of the current row.
                     self.cursor_col = next_stop.min(self.size.cols().saturating_sub(1));
                     index += 1;
                 }
                 0x08 => {
+                    self.pending_wrap = false;
                     // Backspace clamps at column 0.
                     self.cursor_col = self.cursor_col.saturating_sub(1);
                     index += 1;
@@ -497,6 +520,12 @@ impl TerminalBackend for SimTerminalBackend {
                                     self.events.push(TerminalEvent::WorkingDirectoryChanged(
                                         value.to_string(),
                                     ));
+                                }
+                                "52" => {
+                                    if let Some(clipboard_text) = parse_osc52_write_payload(value) {
+                                        self.events
+                                            .push(TerminalEvent::ClipboardWrite(clipboard_text));
+                                    }
                                 }
                                 _ => {}
                             }
@@ -588,17 +617,20 @@ impl TerminalBackend for SimTerminalBackend {
 
     fn resize(&mut self, size: TerminalSize) -> Result<(), CoreError> {
         let mut new_grid = Self::blank_grid(size.cols(), size.rows());
+        let same_width = self.size.cols() == size.cols();
         for (row_idx, new_row) in new_grid.iter_mut().enumerate() {
             if let Some(old_row) = self.grid.get(row_idx) {
-                for (col_idx, new_cell) in new_row.iter_mut().enumerate() {
-                    if let Some(old_cell) = old_row.get(col_idx) {
+                for (col_idx, new_cell) in new_row.cells.iter_mut().enumerate() {
+                    if let Some(old_cell) = old_row.cells.get(col_idx) {
                         *new_cell = old_cell.clone();
                     }
                 }
+                new_row.wrapped = same_width && old_row.wrapped;
             }
         }
         self.size = size;
         self.grid = new_grid;
+        self.pending_wrap = false;
         // Clamp cursor into the resized viewport bounds.
         self.cursor_col = self.cursor_col.min(size.cols().saturating_sub(1));
         self.cursor_row = self.cursor_row.min(size.rows().saturating_sub(1));
@@ -610,16 +642,10 @@ impl TerminalBackend for SimTerminalBackend {
     }
 
     fn snapshot(&mut self) -> Result<TerminalSnapshot, CoreError> {
-        let rows_data = self
-            .grid
-            .iter()
-            .cloned()
-            .map(|cells| TerminalRow { cells })
-            .collect();
         Ok(TerminalSnapshot {
             cols: self.size.cols(),
             rows: self.size.rows(),
-            rows_data,
+            rows_data: self.grid.clone(),
             cursor: TerminalCursor {
                 col: self.cursor_col,
                 row: self.cursor_row,
@@ -647,5 +673,85 @@ impl TerminalBackend for SimTerminalBackend {
 
     fn focus_reporting_enabled(&self) -> Result<bool, CoreError> {
         Ok(self.focus_reporting)
+    }
+}
+
+#[cfg(any(test, feature = "sim"))]
+fn parse_osc52_write_payload(value: &str) -> Option<String> {
+    let (target, encoded) = value.split_once(';')?;
+    // Only honor standard system clipboard writes (`c` or omitted target); never reply to `?` reads.
+    if (!target.is_empty() && !target.contains('c')) || encoded.is_empty() || encoded == "?" {
+        return None;
+    }
+    let decoded = decode_osc52_base64(encoded, MAX_OSC52_CLIPBOARD_BYTES)?;
+    if decoded.is_empty() || decoded.len() > MAX_OSC52_CLIPBOARD_BYTES {
+        return None;
+    }
+    String::from_utf8(decoded).ok()
+}
+
+#[cfg(any(test, feature = "sim"))]
+fn decode_osc52_base64(input: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    // Upper bound on base64 characters needed to encode `max_bytes` plus padding.
+    let max_encoded_chars = max_bytes.div_ceil(3).saturating_mul(4);
+    let mut clean: Vec<u8> = Vec::new();
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if clean.len() >= max_encoded_chars {
+            return None;
+        }
+        clean.push(byte);
+    }
+    if clean.is_empty() || clean.len() % 4 == 1 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity((clean.len() / 4).saturating_mul(3) + 2);
+    let mut index = 0;
+    while index < clean.len() {
+        let remaining = clean.len() - index;
+        let b0 = decode_osc52_sextet(clean[index])?;
+        let b1 = decode_osc52_sextet(*clean.get(index + 1)?)?;
+        let c2 = clean.get(index + 2).copied();
+        let c3 = clean.get(index + 3).copied();
+
+        let pad2 = matches!(c2, None | Some(b'='));
+        let pad3 = matches!(c3, None | Some(b'='));
+        if (pad2 || pad3) && remaining > 4 {
+            return None;
+        }
+        if pad2 && !pad3 {
+            return None;
+        }
+
+        let b2 = if pad2 { 0 } else { decode_osc52_sextet(c2?)? };
+        let b3 = if pad3 { 0 } else { decode_osc52_sextet(c3?)? };
+
+        out.push((b0 << 2) | (b1 >> 4));
+        if !pad2 {
+            out.push((b1 << 4) | (b2 >> 2));
+        }
+        if !pad3 {
+            out.push((b2 << 6) | b3);
+        }
+        if out.len() > max_bytes {
+            return None;
+        }
+        index += 4;
+    }
+    Some(out)
+}
+
+#[cfg(any(test, feature = "sim"))]
+fn decode_osc52_sextet(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
     }
 }

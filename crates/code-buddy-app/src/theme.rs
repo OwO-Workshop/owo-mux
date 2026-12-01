@@ -1,3 +1,5 @@
+use code_buddy_core::{TerminalRgb, ThemeColors};
+
 /// Fixed Sidebar Panel width in logical pixels (264 px fits 32 px inline Buddy sprite, title, host badge, shortcut, and close button without cramping).
 pub const SIDEBAR_WIDTH_PX: f32 = 264.0;
 /// Fixed Panel header height in logical pixels shared by Sidebar and Tickets Panel headers (56 px matches macOS toolbar height).
@@ -24,3 +26,90 @@ pub const ATTENTION_PULSE_MAX_OPACITY: f32 = 1.0;
 pub const STOPPED_RING_OPACITY: f32 = 0.55;
 /// Diameter of live status dots inside Keep Alive footer controls (7 px balances `text_xs` 12 px button labels).
 pub const KEEP_ALIVE_STATUS_DOT_PX: f32 = 7.0;
+/// Width of the right-click terminal Copy/Paste context menu in logical pixels.
+pub const TERMINAL_CONTEXT_MENU_WIDTH_PX: f32 = 160.0;
+/// Approximate height of the two-item terminal Copy/Paste context menu used for viewport edge clamping.
+pub const TERMINAL_CONTEXT_MENU_HEIGHT_PX: f32 = 72.0;
+/// Minimum margin from window edges when clamping floating terminal context menus.
+pub const TERMINAL_CONTEXT_MENU_MARGIN_PX: f32 = 8.0;
+
+/// High-contrast dark ink foreground used over bright terminal selection highlights (matches SlateLight `text_primary`).
+const SELECTION_DARK_FG: TerminalRgb = TerminalRgb {
+    r: 0x0F,
+    g: 0x17,
+    b: 0x2A,
+};
+/// High-contrast light ink foreground used over dark/saturated terminal selection highlights.
+const SELECTION_LIGHT_FG: TerminalRgb = TerminalRgb {
+    r: 0xFF,
+    g: 0xFF,
+    b: 0xFF,
+};
+/// Perceived luma midpoint (`0..=255`) separating light selection backgrounds from dark ones (ITU-R BT.601).
+const SELECTION_BRIGHT_LUMA_THRESHOLD: u32 = 148;
+
+/// Computes high-contrast `(background, foreground)` RGB colors for terminal text selection from `colors`.
+pub const fn terminal_selection_colors(colors: ThemeColors) -> (TerminalRgb, TerminalRgb) {
+    let bg = rgb_from_u32(colors.accent_primary);
+    // ITU-R BT.601 integer luma approximation: (299*R + 587*G + 114*B) / 1000.
+    let luma = (299 * (bg.r as u32) + 587 * (bg.g as u32) + 114 * (bg.b as u32)) / 1000;
+    let fg = if luma >= SELECTION_BRIGHT_LUMA_THRESHOLD {
+        SELECTION_DARK_FG
+    } else {
+        SELECTION_LIGHT_FG
+    };
+    (bg, fg)
+}
+
+const fn rgb_from_u32(packed: u32) -> TerminalRgb {
+    TerminalRgb {
+        r: ((packed >> 16) & 0xFF) as u8,
+        g: ((packed >> 8) & 0xFF) as u8,
+        b: (packed & 0xFF) as u8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use code_buddy_core::ThemePreset;
+
+    fn relative_luminance(rgb: TerminalRgb) -> f64 {
+        fn linear(channel: u8) -> f64 {
+            let s = f64::from(channel) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+    }
+
+    fn wcag_contrast_ratio(a: TerminalRgb, b: TerminalRgb) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (lighter, darker) = if la >= lb { (la, lb) } else { (lb, la) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn terminal_selection_colors_keep_legible_contrast_for_every_preset() {
+        let presets = [
+            ThemePreset::Midnight,
+            ThemePreset::Nord,
+            ThemePreset::Gruvbox,
+            ThemePreset::Catppuccin,
+            ThemePreset::SlateLight,
+        ];
+        for preset in presets {
+            let colors = ThemeColors::from_preset(preset);
+            let (bg, fg) = terminal_selection_colors(colors);
+            let ratio = wcag_contrast_ratio(bg, fg);
+            assert!(
+                ratio >= 3.5,
+                "expected high-contrast selection colors for {preset:?}, got ratio {ratio:.2} (bg={bg:?}, fg={fg:?})"
+            );
+        }
+    }
+}

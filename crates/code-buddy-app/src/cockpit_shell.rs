@@ -8,19 +8,21 @@ use code_buddy_core::{
     ActiveRepoResolution, ArtifactResolver, ArtifactTarget, CockpitRuntime, CodeBuddyConfig,
     ControlCommand, ControlError, CoreError, DispatchPlan, DispatchRequest, Host, HostId, HostKind,
     JsonValue, KeepAliveController, KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot,
-    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, SessionId, TerminalKeyInput, TerminalScroll,
-    TerminalSize, TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
+    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, SessionId, TerminalCellPoint,
+    TerminalKeyInput, TerminalScroll, TerminalSelection, TerminalSelectionMode, TerminalSize,
+    TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
     TicketsConfig, UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command,
     apply_layout_to_runtime, artifact_kind_wire_name, decode_working_directory_path,
     execute_get_session_status, execute_list_sessions, execute_send_keys, execute_set_theme,
-    group_tickets, match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
-    plan_worktree_dispatch, resolve_active_session_repo, serialize_panels_payload,
-    serialize_tickets_payload, session_id_to_json,
+    extract_selected_text, group_tickets, hit_test_terminal_cell, match_configured_repo_for_dir,
+    merge_repo_ticket_records, merge_watched_repos, plan_worktree_dispatch,
+    resolve_active_session_repo, serialize_panels_payload, serialize_tickets_payload,
+    session_id_to_json,
 };
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton,
-    Pixels, ScrollDelta, ScrollWheelEvent, Subscription, Task, Window, canvas, div, prelude::*, px,
-    rgb,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent,
+    Size, Subscription, Task, Window, canvas, div, prelude::*, px, rgb,
 };
 
 use crate::control_socket::UnixControlListener;
@@ -36,6 +38,10 @@ use crate::remote_tmux::{MultiHostSessionBackend, RemoteTmuxSessionBackend};
 use crate::terminal_canvas::{
     TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, compute_terminal_size_from_pixels,
     measure_cell_width, paint_terminal_snapshot,
+};
+use crate::theme::{
+    TERMINAL_CONTEXT_MENU_HEIGHT_PX, TERMINAL_CONTEXT_MENU_MARGIN_PX,
+    TERMINAL_CONTEXT_MENU_WIDTH_PX, terminal_selection_colors,
 };
 use crate::worktree_dispatch::{
     build_dispatch_spawn_command, discover_git_repo_from_dir, discover_remote_git_repo_from_dir,
@@ -109,6 +115,12 @@ pub struct CockpitShell {
     cached_snapshot: Option<TerminalSnapshot>,
     /// Marks `cached_snapshot` stale after PTY output, resize, input, scroll, or Session switches.
     snapshot_dirty: bool,
+    terminal_canvas_bounds: Option<Bounds<Pixels>>,
+    terminal_cell_width_px: f32,
+    terminal_selection: Option<TerminalSelection>,
+    selection_drag_anchor: Option<TerminalCellPoint>,
+    selection_drag_mode: TerminalSelectionMode,
+    terminal_context_menu: Option<Point<Pixels>>,
     /// Sub-line vertical scroll remainder carried across high-resolution macOS trackpad wheel events.
     scroll_pixel_remainder: f32,
     /// Monotonic counter appended to default labels of newly spawned Sessions (`#2`, `#3`, ...).
@@ -283,6 +295,10 @@ impl CockpitShell {
                         }
                     }
 
+                    if let Some(clipboard_text) = shell.runtime.take_pending_clipboard_write() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(clipboard_text));
+                    }
+
                     if shell.sync_active_session_repo_if_cwd_changed(cx) {
                         should_notify = true;
                     }
@@ -376,6 +392,12 @@ impl CockpitShell {
             focus_handle,
             cached_snapshot: None,
             snapshot_dirty: true,
+            terminal_canvas_bounds: None,
+            terminal_cell_width_px: INITIAL_CELL_WIDTH_PX as f32,
+            terminal_selection: None,
+            selection_drag_anchor: None,
+            selection_drag_mode: TerminalSelectionMode::Character,
+            terminal_context_menu: None,
             scroll_pixel_remainder: 0.0,
             next_session_label_number: INITIAL_SESSION_LABEL_NUMBER,
             artifact_panel: ArtifactPanelHost::new(),
@@ -1217,6 +1239,7 @@ impl CockpitShell {
                 self.last_error = None;
                 self.snapshot_dirty = true;
                 self.scroll_pixel_remainder = 0.0;
+                self.clear_terminal_selection();
                 self.sync_active_session_repo(cx);
                 self.focus_handle.focus(window);
             }
@@ -1239,6 +1262,7 @@ impl CockpitShell {
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
+            self.clear_terminal_selection();
             self.sync_active_session_repo(cx);
             self.sync_tickets_to_controller();
         }
@@ -1258,6 +1282,7 @@ impl CockpitShell {
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
+            self.clear_terminal_selection();
             self.sync_active_session_repo(cx);
             self.focus_handle.focus(window);
         }
@@ -1274,6 +1299,7 @@ impl CockpitShell {
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
+            self.clear_terminal_selection();
             self.sync_active_session_repo(cx);
             self.focus_handle.focus(window);
             cx.notify();
@@ -2149,6 +2175,8 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) -> Option<TerminalSnapshot> {
         let previous_error = self.last_error.clone();
+        self.terminal_canvas_bounds = Some(bounds);
+        self.terminal_cell_width_px = cell_width_px;
         let width_px = f32::from(bounds.size.width);
         let height_px = f32::from(bounds.size.height);
 
@@ -2164,10 +2192,15 @@ impl CockpitShell {
             if self.runtime.controller().sessions().is_empty() {
                 self.cached_snapshot = None;
                 self.snapshot_dirty = false;
+                self.clear_terminal_selection();
                 return None;
             }
+            let previous_size = self.runtime.viewport_size();
             match self.runtime.resize_viewport(target_size) {
                 Ok(()) => {
+                    if target_size != previous_size {
+                        self.clear_terminal_selection();
+                    }
                     if self.cached_snapshot.as_ref().is_none_or(|snap| {
                         snap.cols != target_size.cols() || snap.rows != target_size.rows()
                     }) {
@@ -2199,6 +2232,203 @@ impl CockpitShell {
         self.cached_snapshot.clone()
     }
 
+    fn clear_terminal_selection(&mut self) {
+        self.terminal_selection = None;
+        self.selection_drag_anchor = None;
+        self.terminal_context_menu = None;
+    }
+
+    fn hit_test_terminal_position(&self, position: Point<Pixels>) -> Option<TerminalCellPoint> {
+        let bounds = self.terminal_canvas_bounds?;
+        let snapshot = self.cached_snapshot.as_ref()?;
+        hit_test_terminal_cell(
+            f32::from(position.x),
+            f32::from(position.y),
+            f32::from(bounds.origin.x),
+            f32::from(bounds.origin.y),
+            TERMINAL_PADDING_PX,
+            self.terminal_cell_width_px,
+            TERMINAL_LINE_HEIGHT_PX,
+            snapshot.cols,
+            snapshot.rows,
+        )
+    }
+
+    fn selected_terminal_text(&self) -> Option<String> {
+        resolve_selected_copy_text(self.cached_snapshot.as_ref(), self.terminal_selection)
+    }
+
+    fn copy_selected_terminal_text(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.selected_terminal_text() else {
+            return false;
+        };
+        self.last_error = None;
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    fn paste_clipboard_to_active(&mut self, cx: &mut Context<Self>) {
+        self.terminal_context_menu = None;
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            match self.runtime.send_paste_to_active(&text) {
+                Ok(_) => {
+                    self.last_error = None;
+                    self.snapshot_dirty = true;
+                    self.clear_terminal_selection();
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn select_all_terminal_text(&mut self, cx: &mut Context<Self>) {
+        self.terminal_context_menu = None;
+        self.selection_drag_anchor = None;
+        if self.snapshot_dirty || self.cached_snapshot.is_none() {
+            match self.runtime.active_snapshot() {
+                Ok(snapshot) => {
+                    self.cached_snapshot = snapshot;
+                    self.snapshot_dirty = false;
+                }
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.terminal_selection = self
+            .cached_snapshot
+            .as_ref()
+            .and_then(TerminalSelection::select_all);
+        cx.notify();
+    }
+
+    fn handle_terminal_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window);
+        self.terminal_context_menu = None;
+        if self.keep_alive_popover_open {
+            self.keep_alive_popover_open = false;
+        }
+
+        let Some(cell) = self.hit_test_terminal_position(event.position) else {
+            self.clear_terminal_selection();
+            cx.notify();
+            return;
+        };
+
+        if event.modifiers.shift
+            && let Some(existing) = self.terminal_selection
+        {
+            self.terminal_selection = Some(existing.extend_to(cell));
+            self.selection_drag_anchor = Some(existing.anchor);
+            self.selection_drag_mode = existing.mode;
+            cx.notify();
+            return;
+        }
+
+        match event.click_count {
+            0 | 1 => {
+                self.terminal_selection = None;
+                self.selection_drag_anchor = Some(cell);
+                self.selection_drag_mode = TerminalSelectionMode::Character;
+            }
+            2 => {
+                self.selection_drag_anchor = Some(cell);
+                self.selection_drag_mode = TerminalSelectionMode::Word;
+                self.terminal_selection = Some(TerminalSelection::new(
+                    cell,
+                    cell,
+                    TerminalSelectionMode::Word,
+                ));
+            }
+            _ => {
+                self.selection_drag_anchor = Some(cell);
+                self.selection_drag_mode = TerminalSelectionMode::Line;
+                self.terminal_selection = Some(TerminalSelection::new(
+                    cell,
+                    cell,
+                    TerminalSelectionMode::Line,
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_terminal_right_click(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window);
+        if self.keep_alive_popover_open {
+            self.keep_alive_popover_open = false;
+        }
+        self.selection_drag_anchor = None;
+        self.terminal_context_menu = Some(event.position);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn handle_terminal_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(anchor) = self.selection_drag_anchor else {
+            return;
+        };
+        if !event.dragging() {
+            self.selection_drag_anchor = None;
+            return;
+        }
+        let Some(cell) = self.hit_test_terminal_position(event.position) else {
+            return;
+        };
+
+        let next_selection = match self.selection_drag_mode {
+            TerminalSelectionMode::Character => {
+                if cell != anchor || self.terminal_selection.is_some() {
+                    Some(TerminalSelection::new(
+                        anchor,
+                        cell,
+                        TerminalSelectionMode::Character,
+                    ))
+                } else {
+                    None
+                }
+            }
+            mode => Some(TerminalSelection::new(anchor, cell, mode)),
+        };
+
+        if next_selection != self.terminal_selection {
+            self.terminal_selection = next_selection;
+            cx.notify();
+        }
+    }
+
+    fn handle_terminal_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.selection_drag_anchor = None;
+    }
+
     /// Dispatches keyboard events to `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
     fn handle_key_down(
         &mut self,
@@ -2208,6 +2438,19 @@ impl CockpitShell {
     ) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+
+        if self.terminal_context_menu.is_some()
+            && !modifiers.platform
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.shift
+            && keystroke.key.as_str() == "escape"
+        {
+            self.terminal_context_menu = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
 
         if modifiers.platform {
             if self.handle_command_shortcut(
@@ -2266,7 +2509,9 @@ impl CockpitShell {
             Ok(true) => {
                 self.last_error = None;
                 self.snapshot_dirty = true;
+                self.clear_terminal_selection();
                 cx.stop_propagation();
+                cx.notify();
             }
             Ok(false) => {}
             Err(err) => {
@@ -2296,6 +2541,7 @@ impl CockpitShell {
                     if self.runtime.focus_previous_session().is_some() {
                         self.snapshot_dirty = true;
                         self.scroll_pixel_remainder = 0.0;
+                        self.clear_terminal_selection();
                         self.sync_active_session_repo(cx);
                         self.focus_handle.focus(window);
                         cx.notify();
@@ -2306,6 +2552,7 @@ impl CockpitShell {
                     if self.runtime.focus_next_session().is_some() {
                         self.snapshot_dirty = true;
                         self.scroll_pixel_remainder = 0.0;
+                        self.clear_terminal_selection();
                         self.sync_active_session_repo(cx);
                         self.focus_handle.focus(window);
                         cx.notify();
@@ -2334,6 +2581,7 @@ impl CockpitShell {
                         self.last_error = None;
                         self.snapshot_dirty = true;
                         self.scroll_pixel_remainder = 0.0;
+                        self.clear_terminal_selection();
                         self.sync_active_session_repo(cx);
                         self.focus_handle.focus(window);
                         cx.notify();
@@ -2362,36 +2610,18 @@ impl CockpitShell {
                     self.toggle_tickets_panel(cx);
                     return true;
                 }
+                "a" => {
+                    self.select_all_terminal_text(cx);
+                    return true;
+                }
                 "c" => {
-                    match self.runtime.active_visible_text() {
-                        Ok(Some(text)) if !text.is_empty() => {
-                            self.last_error = None;
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            self.last_error = Some(err.to_string());
-                            cx.notify();
-                        }
-                    }
+                    self.terminal_context_menu = None;
+                    let _ = self.copy_selected_terminal_text(cx);
+                    cx.notify();
                     return true;
                 }
                 "v" => {
-                    if let Some(item) = cx.read_from_clipboard()
-                        && let Some(text) = item.text()
-                    {
-                        match self.runtime.send_paste_to_active(&text) {
-                            Ok(_) => {
-                                self.last_error = None;
-                                self.snapshot_dirty = true;
-                                cx.notify();
-                            }
-                            Err(err) => {
-                                self.last_error = Some(err.to_string());
-                                cx.notify();
-                            }
-                        }
-                    }
+                    self.paste_clipboard_to_active(cx);
                     return true;
                 }
                 _ => {}
@@ -2448,6 +2678,7 @@ impl CockpitShell {
             Ok(()) => {
                 self.last_error = None;
                 self.snapshot_dirty = true;
+                self.clear_terminal_selection();
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2459,6 +2690,8 @@ impl CockpitShell {
     /// Renders the center full-height raw Terminal canvas (plus top error banner or empty-state prompt).
     fn render_terminal_panel(&self, is_focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.theme_colors;
+        let selection_colors = terminal_selection_colors(colors);
+        let active_selection = self.terminal_selection;
         let shell_entity = cx.entity().clone();
         let has_active_session = self.runtime.controller().active_session_id().is_some();
 
@@ -2472,7 +2705,16 @@ impl CockpitShell {
             },
             move |bounds, (cell_width, snapshot), window, cx| {
                 if let Some(snapshot) = snapshot {
-                    paint_terminal_snapshot(bounds, &snapshot, cell_width, is_focused, window, cx);
+                    paint_terminal_snapshot(
+                        bounds,
+                        &snapshot,
+                        cell_width,
+                        is_focused,
+                        active_selection.as_ref(),
+                        selection_colors,
+                        window,
+                        cx,
+                    );
                 }
             },
         )
@@ -2488,13 +2730,6 @@ impl CockpitShell {
             .flex_col()
             .bg(rgb(colors.bg_window))
             .overflow_hidden()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|shell, _, window, cx| {
-                    shell.focus_handle.focus(window);
-                    cx.notify();
-                }),
-            )
             .on_scroll_wheel(cx.listener(|shell, event, _window, cx| {
                 shell.handle_scroll_wheel(event, cx);
             }))
@@ -2511,9 +2746,24 @@ impl CockpitShell {
                 )
             })
             .child(if has_active_session {
-                div().flex_1().w_full().min_h_0().child(terminal_surface)
+                div()
+                    .id("terminal-surface-wrapper")
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(Self::handle_terminal_mouse_down),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(Self::handle_terminal_right_click),
+                    )
+                    .child(terminal_surface)
             } else {
                 div()
+                    .id("terminal-empty-placeholder")
                     .flex_1()
                     .w_full()
                     .min_h_0()
@@ -2522,8 +2772,104 @@ impl CockpitShell {
                     .justify_center()
                     .text_sm()
                     .text_color(rgb(colors.text_secondary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, _, window, cx| {
+                            shell.focus_handle.focus(window);
+                            shell.terminal_context_menu = None;
+                            cx.notify();
+                        }),
+                    )
                     .child("Press ⌘N to start a local interactive Terminal Session.")
             })
+    }
+    fn render_terminal_context_menu(
+        &self,
+        click_position: Point<Pixels>,
+        viewport_size: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = self.theme_colors;
+        let has_selection = self.selected_terminal_text().is_some();
+        let (menu_x, menu_y) = clamp_context_menu_origin(
+            f32::from(click_position.x),
+            f32::from(click_position.y),
+            f32::from(viewport_size.width),
+            f32::from(viewport_size.height),
+        );
+
+        div()
+            .id("terminal-context-menu")
+            .absolute()
+            .left(px(menu_x))
+            .top(px(menu_y))
+            .w(px(TERMINAL_CONTEXT_MENU_WIDTH_PX))
+            .py_1()
+            .rounded_md()
+            .bg(rgb(colors.bg_panel))
+            .border_1()
+            .border_color(rgb(colors.border_subtle))
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .id("terminal-context-copy")
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(if has_selection {
+                        rgb(colors.text_primary)
+                    } else {
+                        rgb(colors.text_muted)
+                    })
+                    .when(has_selection, |el| {
+                        el.cursor_pointer()
+                            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|shell, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    let _ = shell.copy_selected_terminal_text(cx);
+                                    shell.terminal_context_menu = None;
+                                    cx.notify();
+                                }),
+                            )
+                    })
+                    .child("Copy")
+                    .child(div().text_color(rgb(colors.text_muted)).child("⌘C")),
+            )
+            .child(
+                div()
+                    .id("terminal-context-paste")
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(rgb(colors.text_primary))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, _, _window, cx| {
+                            cx.stop_propagation();
+                            shell.paste_clipboard_to_active(cx);
+                        }),
+                    )
+                    .child("Paste")
+                    .child(div().text_color(rgb(colors.text_muted)).child("⌘V")),
+            )
     }
     /// Renders the compact bottom status strip showing WKWebView mount state and Artifact Panel launcher buttons.
     fn render_artifact_launcher_bar(
@@ -2640,8 +2986,10 @@ impl Render for CockpitShell {
             .keep_alive
             .summary(controller.hosts(), controller.sessions());
         let popover_open = sidebar_visible && self.keep_alive_popover_open;
-        let viewport_width_px = f32::from(window.viewport_size().width);
+        let viewport_size = window.viewport_size();
+        let viewport_width_px = f32::from(viewport_size.width);
         let keep_alive_error = self.keep_alive_error.clone();
+        let terminal_context_menu = self.terminal_context_menu;
         let now_ms = self.elapsed_ms();
         let sidebar_panel = sidebar_visible.then(|| {
             render_sidebar_panel(
@@ -2668,11 +3016,24 @@ impl Render for CockpitShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, _window, cx| {
+                    let mut changed = false;
                     if shell.keep_alive_popover_open {
                         shell.keep_alive_popover_open = false;
+                        changed = true;
+                    }
+                    if shell.terminal_context_menu.is_some() {
+                        shell.terminal_context_menu = None;
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
+            )
+            .on_mouse_move(cx.listener(Self::handle_terminal_mouse_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(Self::handle_terminal_mouse_up),
             )
             .size_full()
             .flex()
@@ -2714,6 +3075,9 @@ impl Render for CockpitShell {
                     colors,
                     cx,
                 ))
+            })
+            .when_some(terminal_context_menu, |el, click_pos| {
+                el.child(self.render_terminal_context_menu(click_pos, viewport_size, cx))
             })
     }
 }
@@ -2841,5 +3205,133 @@ fn start_control_socket_listener(
             (None, None, None)
         }
         Err(err) => (None, None, Some(err.to_string())),
+    }
+}
+
+/// Extracts non-empty copyable text for `Cmd+C` / right-click Copy from the active selection only.
+///
+/// Returns `None` when nothing is selected or the selected cells contain only whitespace,
+/// matching standard macOS terminal behavior.
+fn resolve_selected_copy_text(
+    snapshot: Option<&TerminalSnapshot>,
+    selection: Option<TerminalSelection>,
+) -> Option<String> {
+    let snapshot = snapshot?;
+    let selection = selection?;
+    let text = extract_selected_text(snapshot, &selection);
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// Clamps the right-click terminal context menu origin inside the active window viewport.
+fn clamp_context_menu_origin(
+    click_x: f32,
+    click_y: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> (f32, f32) {
+    let max_x = (viewport_width - TERMINAL_CONTEXT_MENU_WIDTH_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX)
+        .max(TERMINAL_CONTEXT_MENU_MARGIN_PX);
+    let max_y =
+        (viewport_height - TERMINAL_CONTEXT_MENU_HEIGHT_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX)
+            .max(TERMINAL_CONTEXT_MENU_MARGIN_PX);
+    let clamped_x = if click_x.is_finite() {
+        click_x.clamp(TERMINAL_CONTEXT_MENU_MARGIN_PX, max_x)
+    } else {
+        TERMINAL_CONTEXT_MENU_MARGIN_PX
+    };
+    let clamped_y = if click_y.is_finite() {
+        click_y.clamp(TERMINAL_CONTEXT_MENU_MARGIN_PX, max_y)
+    } else {
+        TERMINAL_CONTEXT_MENU_MARGIN_PX
+    };
+    (clamped_x, clamped_y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use code_buddy_core::{
+        TerminalCell, TerminalCellStyle, TerminalCursor, TerminalPalette, TerminalRow,
+    };
+
+    fn sample_snapshot() -> TerminalSnapshot {
+        let make_row = |text: &str, wrapped: bool| {
+            let mut cells: Vec<TerminalCell> = text
+                .chars()
+                .map(|ch| {
+                    if ch == ' ' {
+                        TerminalCell::blank()
+                    } else {
+                        TerminalCell {
+                            text: ch.to_string(),
+                            style: TerminalCellStyle::default(),
+                            display_width: 1,
+                        }
+                    }
+                })
+                .collect();
+            while cells.len() < 12 {
+                cells.push(TerminalCell::blank());
+            }
+            TerminalRow { cells, wrapped }
+        };
+        TerminalSnapshot {
+            cols: 12,
+            rows: 3,
+            rows_data: vec![
+                make_row("hello world", false),
+                make_row("second line", false),
+                make_row("", false),
+            ],
+            cursor: TerminalCursor {
+                col: 0,
+                row: 0,
+                visible: true,
+            },
+            palette: TerminalPalette::default(),
+        }
+    }
+
+    #[test]
+    fn cmd_c_copies_only_active_selection_and_cmd_a_selects_full_viewport() {
+        let snapshot = sample_snapshot();
+
+        // With no active selection, Cmd+C does nothing (returns None).
+        assert_eq!(resolve_selected_copy_text(Some(&snapshot), None), None);
+
+        // Selecting a blank row returns None so Cmd+C does not overwrite the clipboard with empty text.
+        let blank_sel = TerminalSelection::new(
+            TerminalCellPoint { col: 0, row: 2 },
+            TerminalCellPoint { col: 5, row: 2 },
+            TerminalSelectionMode::Character,
+        );
+        assert_eq!(
+            resolve_selected_copy_text(Some(&snapshot), Some(blank_sel)),
+            None
+        );
+
+        // Cmd+A -> Cmd+C copies all non-empty viewport rows cleanly.
+        let select_all = TerminalSelection::select_all(&snapshot);
+        assert_eq!(
+            resolve_selected_copy_text(Some(&snapshot), select_all).as_deref(),
+            Some("hello world\nsecond line")
+        );
+    }
+
+    #[test]
+    fn clamp_context_menu_origin_keeps_menu_inside_window_bounds() {
+        let (x, y) = clamp_context_menu_origin(1300.0, 840.0, 1360.0, 860.0);
+        assert_eq!(
+            x,
+            1360.0 - TERMINAL_CONTEXT_MENU_WIDTH_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX
+        );
+        assert_eq!(
+            y,
+            860.0 - TERMINAL_CONTEXT_MENU_HEIGHT_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX
+        );
+
+        let (nan_x, nan_y) = clamp_context_menu_origin(f32::NAN, -20.0, 800.0, 600.0);
+        assert_eq!(nan_x, TERMINAL_CONTEXT_MENU_MARGIN_PX);
+        assert_eq!(nan_y, TERMINAL_CONTEXT_MENU_MARGIN_PX);
     }
 }

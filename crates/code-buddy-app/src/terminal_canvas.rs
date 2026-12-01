@@ -1,4 +1,6 @@
-use code_buddy_core::{TerminalRgb, TerminalRow, TerminalSize, TerminalSnapshot};
+use code_buddy_core::{
+    TerminalRgb, TerminalRow, TerminalSelection, TerminalSize, TerminalSnapshot,
+};
 use gpui::{
     App, Bounds, ContentMask, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point,
     SharedString, Size, TextRun, UnderlineStyle, Window, fill, outline, px, rgb,
@@ -121,11 +123,14 @@ pub fn measure_cell_width(window: &mut Window) -> Pixels {
 }
 
 /// Paints a `TerminalSnapshot` directly onto the GPUI Metal scene graph inside a strict clip mask.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_terminal_snapshot(
     bounds: Bounds<Pixels>,
     snapshot: &TerminalSnapshot,
     cell_width: Pixels,
     is_focused: bool,
+    selection: Option<&TerminalSelection>,
+    selection_colors: (TerminalRgb, TerminalRgb),
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -133,6 +138,7 @@ pub fn paint_terminal_snapshot(
         let default_bg = to_hsla(snapshot.palette.default_bg);
         let default_fg = to_hsla(snapshot.palette.default_fg);
         let cursor_color = snapshot.palette.cursor.map_or(default_fg, to_hsla);
+        let (selection_bg, selection_fg) = selection_colors;
 
         window.paint_quad(fill(bounds, default_bg));
 
@@ -149,8 +155,26 @@ pub fn paint_terminal_snapshot(
             if row_y >= bounds.origin.y + bounds.size.height {
                 break;
             }
-            paint_row_backgrounds(row, row_y, metrics, snapshot, window);
-            paint_row_text(row, row_y, metrics, snapshot, window, cx);
+            let selected_cols = selection.and_then(|sel| sel.row_col_range(snapshot, row_index));
+            paint_row_backgrounds(
+                row,
+                row_y,
+                metrics,
+                snapshot,
+                selected_cols,
+                selection_bg,
+                window,
+            );
+            paint_row_text(
+                row,
+                row_y,
+                metrics,
+                snapshot,
+                selected_cols,
+                selection_fg,
+                window,
+                cx,
+            );
         }
 
         if snapshot.cursor.visible
@@ -185,13 +209,19 @@ fn paint_row_backgrounds(
     row_y: Pixels,
     metrics: GridRenderMetrics,
     snapshot: &TerminalSnapshot,
+    selected_cols: Option<(usize, usize)>,
+    selection_bg: TerminalRgb,
     window: &mut Window,
 ) {
     let mut run_start_col: Option<usize> = None;
     let mut run_bg: Option<TerminalRgb> = None;
 
     for (col_index, cell) in row.cells.iter().enumerate() {
-        let resolved_bg = if cell.style.inverse {
+        let is_selected =
+            selected_cols.is_some_and(|(start, end)| col_index >= start && col_index <= end);
+        let resolved_bg = if is_selected {
+            Some(selection_bg)
+        } else if cell.style.inverse {
             Some(cell.style.fg.unwrap_or(snapshot.palette.default_fg))
         } else {
             cell.style.bg
@@ -234,11 +264,14 @@ fn paint_bg_span(
     window.paint_quad(fill(quad_bounds, to_hsla(bg_rgb)));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_row_text(
     row: &TerminalRow,
     row_y: Pixels,
     metrics: GridRenderMetrics,
     snapshot: &TerminalSnapshot,
+    selected_cols: Option<(usize, usize)>,
+    selection_fg: TerminalRgb,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -253,7 +286,11 @@ fn paint_row_text(
             continue;
         }
 
-        let fg = if cell.style.inverse {
+        let is_selected =
+            selected_cols.is_some_and(|(start, end)| col_index >= start && col_index <= end);
+        let fg = if is_selected {
+            selection_fg
+        } else if cell.style.inverse {
             cell.style.bg.unwrap_or(snapshot.palette.default_bg)
         } else {
             cell.style.fg.unwrap_or(snapshot.palette.default_fg)

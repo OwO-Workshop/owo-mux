@@ -9,7 +9,8 @@ use crate::state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, SessionStateDetector, status_for_exit_code,
 };
 use crate::terminal::{
-    TerminalBackend, TerminalEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
+    MAX_OSC52_CLIPBOARD_BYTES, TerminalBackend, TerminalEvent, TerminalScroll, TerminalSize,
+    TerminalSnapshot,
 };
 use crate::tickets::decode_working_directory_path;
 
@@ -38,6 +39,7 @@ where
     detectors: HashMap<SessionId, SessionStateDetector>,
     reported_focus: HashMap<SessionId, bool>,
     last_backend_working_directories: HashMap<SessionId, String>,
+    pending_clipboard_write: Option<String>,
     deferred_errors: Vec<CoreError>,
     terminal_factory: TerminalFactory<T>,
     viewport_size: TerminalSize,
@@ -68,6 +70,7 @@ where
             detectors: HashMap::new(),
             reported_focus: HashMap::new(),
             last_backend_working_directories: HashMap::new(),
+            pending_clipboard_write: None,
             deferred_errors: Vec::new(),
             terminal_factory,
             viewport_size,
@@ -487,6 +490,11 @@ where
         }
     }
 
+    /// Takes the latest pending write-only OSC 52 clipboard payload emitted by the active Session.
+    pub fn take_pending_clipboard_write(&mut self) -> Option<String> {
+        self.pending_clipboard_write.take()
+    }
+
     /// Returns a mutable reference to the active Session's terminal backend, if any Session is focused.
     fn active_terminal_mut(&mut self) -> Option<&mut T> {
         let active_id = self.controller.active_session_id()?;
@@ -785,6 +793,15 @@ where
                     } else {
                         Ok(())
                     }
+                }
+                TerminalEvent::ClipboardWrite(text) => {
+                    if self.controller.active_session_id() == Some(session_id)
+                        && !text.is_empty()
+                        && text.len() <= MAX_OSC52_CLIPBOARD_BYTES
+                    {
+                        self.pending_clipboard_write = Some(text);
+                    }
+                    Ok(())
                 }
                 TerminalEvent::Bell
                 | TerminalEvent::DesktopNotification { .. }

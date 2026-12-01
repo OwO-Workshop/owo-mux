@@ -1,12 +1,16 @@
 use code_buddy_core::{
-    CoreError, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, OscSignalScanner,
-    TerminalBackend, TerminalCell, TerminalCellStyle, TerminalCursor, TerminalEvent,
-    TerminalPalette, TerminalRgb, TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot,
+    CoreError, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG,
+    MAX_OSC52_CLIPBOARD_BYTES, OscSignalScanner, TerminalBackend, TerminalCell, TerminalCellStyle,
+    TerminalCursor, TerminalEvent, TerminalPalette, TerminalRgb, TerminalRow, TerminalScroll,
+    TerminalSize, TerminalSnapshot,
 };
 use ghostty_vt::render::{CellIterator, RenderState, RowIterator};
 use ghostty_vt::screen::CellWide;
 use ghostty_vt::style::{RgbColor, Underline};
-use ghostty_vt::terminal::{Event as GhosttyEvent, Mode, Options, ScrollViewport, Terminal};
+use ghostty_vt::terminal::{
+    ClipboardLocation, ClipboardWrite, Event as GhosttyEvent, Mode, Options, ScrollViewport,
+    Terminal,
+};
 
 /// Default scrollback memory cap per Session terminal (~10 MB, matching Ghostty defaults).
 const DEFAULT_MAX_SCROLLBACK_BYTES: usize = 10 * 1024 * 1024;
@@ -81,12 +85,16 @@ impl GhosttyTerminalBackend {
                     self.queued_events
                         .push(TerminalEvent::WorkingDirectoryChanged(pwd));
                 }
+                GhosttyEvent::ClipboardWrite(write) => {
+                    if let Some(text) = extract_osc52_clipboard_text(&write) {
+                        self.queued_events.push(TerminalEvent::ClipboardWrite(text));
+                    }
+                }
                 // State signals (BEL, OSC 9 / 9;4 / 777 / 133 / 7501) are emitted in exact
                 // byte-stream order by `self.signal_scanner` so they never invert against OSC 7501/133.
                 GhosttyEvent::Bell
                 | GhosttyEvent::DesktopNotification { .. }
                 | GhosttyEvent::ProgressReport { .. }
-                | GhosttyEvent::ClipboardWrite(_)
                 | GhosttyEvent::RenderHold(_) => {}
             }
         }
@@ -164,6 +172,11 @@ impl TerminalBackend for GhosttyTerminalBackend {
 
         let mut grapheme_buf = String::new();
         while let Some(row) = row_iteration.next() {
+            let wrapped = row
+                .raw_row()
+                .map_err(|err| CoreError::backend("ghostty raw row", err.to_string()))?
+                .is_wrapped()
+                .map_err(|err| CoreError::backend("ghostty row wrapped", err.to_string()))?;
             let mut cells = Vec::with_capacity(usize::from(cols));
             let mut cell_iteration = self
                 .cell_iter
@@ -239,7 +252,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
                 });
             }
 
-            rows_data.push(TerminalRow { cells });
+            rows_data.push(TerminalRow { cells, wrapped });
         }
 
         snapshot
@@ -303,4 +316,23 @@ const fn from_ghostty_rgb(color: RgbColor) -> TerminalRgb {
         g: color.g,
         b: color.b,
     }
+}
+
+/// Extracts a bounded UTF-8 text payload from a write-only OSC 52 clipboard event.
+///
+/// Only standard system clipboard writes with `text/plain` (or untyped) content within
+/// `MAX_OSC52_CLIPBOARD_BYTES` are accepted; clipboard read queries remain unsupported.
+fn extract_osc52_clipboard_text(write: &ClipboardWrite) -> Option<String> {
+    if write.location != ClipboardLocation::Standard {
+        return None;
+    }
+    let content = write.contents.iter().find(|entry| {
+        entry.mime.is_empty()
+            || entry.mime.eq_ignore_ascii_case("text/plain")
+            || entry.mime.to_ascii_lowercase().starts_with("text/plain;")
+    })?;
+    if content.data.is_empty() || content.data.len() > MAX_OSC52_CLIPBOARD_BYTES {
+        return None;
+    }
+    std::str::from_utf8(&content.data).ok().map(str::to_string)
 }
