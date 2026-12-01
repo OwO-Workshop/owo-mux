@@ -4,6 +4,7 @@ mod controller;
 mod domain;
 mod error;
 mod input;
+mod power;
 mod runtime;
 mod session_backend;
 mod terminal;
@@ -16,6 +17,13 @@ pub use domain::{
 };
 pub use error::CoreError;
 pub use input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
+#[cfg(any(test, feature = "sim"))]
+pub use power::SimPowerAssertion;
+pub use power::{
+    ClamshellBehavior, DEFAULT_KEEP_ALIVE_REASON, KeepAliveController, KeepAliveSummary,
+    PowerAssertion, PowerAssertionHandle, PowerEnvironment, PowerSource,
+    classify_clamshell_behavior, lid_safe_badge_label,
+};
 pub use runtime::{CockpitRuntime, TerminalFactory};
 #[cfg(any(test, feature = "sim"))]
 pub use session_backend::SimSessionBackend;

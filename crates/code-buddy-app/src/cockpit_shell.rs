@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use code_buddy_core::{
-    CockpitRuntime, CoreError, Host, HostId, KeyModifiers, PanelSlot, SessionId, TerminalKeyInput,
-    TerminalScroll, TerminalSize, TerminalSnapshot,
+    CockpitRuntime, CoreError, Host, HostId, KeepAliveController, KeyModifiers, PanelSlot,
+    SessionId, TerminalKeyInput, TerminalScroll, TerminalSize, TerminalSnapshot,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, ScrollDelta,
@@ -11,7 +11,11 @@ use gpui::{
 
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
-use crate::panels::{render_buddies_sliver_panel, render_sidebar_panel, render_tickets_panel};
+use crate::macos_power::MacOsPowerAssertion;
+use crate::panels::{
+    render_buddies_sliver_panel, render_keep_alive_popover, render_sidebar_panel,
+    render_tickets_panel,
+};
 use crate::terminal_canvas::{
     TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, compute_terminal_size_from_pixels,
     measure_cell_width, paint_terminal_snapshot,
@@ -20,6 +24,8 @@ use crate::theme;
 
 /// Poll interval for draining live PTY output into the GPUI Metal surface (~60 Hz).
 const PTY_POLL_INTERVAL: Duration = Duration::from_millis(16);
+/// Number of 16 ms PTY poll ticks between live AC/battery and external-display probes (~2 seconds).
+const POWER_ENV_POLL_INTERVAL_TICKS: u32 = 125;
 /// Initial terminal grid columns before the first GPUI layout measurement arrives.
 const INITIAL_TERMINAL_COLS: u16 = 100;
 /// Initial terminal grid rows before the first GPUI layout measurement arrives.
@@ -46,6 +52,10 @@ type LiveRuntime = CockpitRuntime<LocalPtySessionBackend, GhosttyTerminalBackend
 /// 4. Collapsible Right Tickets placeholder Panel
 pub struct CockpitShell {
     runtime: LiveRuntime,
+    keep_alive: KeepAliveController<MacOsPowerAssertion>,
+    keep_alive_popover_open: bool,
+    keep_alive_error: Option<String>,
+    power_poll_ticks: u32,
     focus_handle: FocusHandle,
     cached_snapshot: Option<TerminalSnapshot>,
     snapshot_dirty: bool,
@@ -78,21 +88,44 @@ impl CockpitShell {
             .err()
             .map(|err| err.to_string());
 
+        let keep_alive = KeepAliveController::new(MacOsPowerAssertion::new());
+
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
 
         let poll_task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(PTY_POLL_INTERVAL).await;
-                let keep_running = this.update(cx, |shell, cx| match shell.runtime.pump_events() {
-                    Ok(true) => {
-                        shell.snapshot_dirty = true;
-                        cx.notify();
+                let keep_running = this.update(cx, |shell, cx| {
+                    let mut should_notify = false;
+                    match shell.runtime.pump_events() {
+                        Ok(true) => {
+                            shell.snapshot_dirty = true;
+                            should_notify = true;
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            shell.snapshot_dirty = true;
+                            shell.last_error = Some(err.to_string());
+                            should_notify = true;
+                        }
                     }
-                    Ok(false) => {}
-                    Err(err) => {
-                        shell.snapshot_dirty = true;
-                        shell.last_error = Some(err.to_string());
+
+                    // Poll power/display state every ~2s only while Keep Alive is active or the popover is visible.
+                    if shell.keep_alive.is_enabled() || shell.keep_alive_popover_open {
+                        // Clamp tick counter at u32::MAX so the >= threshold check still fires without overflowing.
+                        shell.power_poll_ticks = shell.power_poll_ticks.saturating_add(1);
+                        if shell.power_poll_ticks >= POWER_ENV_POLL_INTERVAL_TICKS {
+                            shell.power_poll_ticks = 0;
+                            if shell.poll_keep_alive_environment() {
+                                should_notify = true;
+                            }
+                        }
+                    } else {
+                        shell.power_poll_ticks = 0;
+                    }
+
+                    if should_notify {
                         cx.notify();
                     }
                 });
@@ -104,6 +137,10 @@ impl CockpitShell {
 
         Self {
             runtime,
+            keep_alive,
+            keep_alive_popover_open: false,
+            keep_alive_error: None,
+            power_poll_ticks: 0,
             focus_handle,
             cached_snapshot: None,
             snapshot_dirty: true,
@@ -169,6 +206,50 @@ impl CockpitShell {
             self.last_error = None;
         }
         cx.notify();
+    }
+
+    pub(crate) fn toggle_keep_alive(&mut self, cx: &mut Context<Self>) {
+        match self.keep_alive.toggle() {
+            Ok(state) => {
+                self.last_error = None;
+                self.power_poll_ticks = 0;
+                if state.enabled || self.keep_alive_popover_open {
+                    self.poll_keep_alive_environment();
+                } else {
+                    self.keep_alive_error = None;
+                }
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_keep_alive_popover(&mut self, cx: &mut Context<Self>) {
+        self.keep_alive_popover_open = !self.keep_alive_popover_open;
+        self.power_poll_ticks = 0;
+        if self.keep_alive_popover_open {
+            self.poll_keep_alive_environment();
+        }
+        cx.notify();
+    }
+
+    fn poll_keep_alive_environment(&mut self) -> bool {
+        let previous_env = self.keep_alive.environment();
+        let previous_error = self.keep_alive_error.clone();
+        match self.keep_alive.refresh_environment() {
+            Ok(env) => {
+                self.keep_alive_error = None;
+                env != previous_env || previous_error.is_some()
+            }
+            Err(err) => {
+                let next_error = Some(err.to_string());
+                let changed = next_error != previous_error;
+                self.keep_alive_error = next_error;
+                changed
+            }
+        }
     }
 
     fn resize_and_snapshot(
@@ -531,11 +612,25 @@ impl Render for CockpitShell {
         let is_focused = self.focus_handle.is_focused(window);
         let controller = self.runtime.controller();
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
+        let keep_alive_summary = self
+            .keep_alive
+            .summary(controller.hosts(), controller.sessions());
+        let popover_open = self.keep_alive_popover_open;
+        let keep_alive_error = self.keep_alive_error.clone();
 
         div()
             .id("code-buddy-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, _, _window, cx| {
+                    if shell.keep_alive_popover_open {
+                        shell.keep_alive_popover_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .size_full()
             .flex()
             .flex_row()
@@ -544,14 +639,27 @@ impl Render for CockpitShell {
             .child(render_sidebar_panel(controller, cx))
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .h_full()
                     .min_w_0()
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(render_buddies_sliver_panel(controller, cx))
-                    .child(self.render_terminal_panel(is_focused, cx)),
+                    .child(render_buddies_sliver_panel(
+                        controller,
+                        &keep_alive_summary,
+                        popover_open,
+                        cx,
+                    ))
+                    .child(self.render_terminal_panel(is_focused, cx))
+                    .when(popover_open, |el| {
+                        el.child(render_keep_alive_popover(
+                            &keep_alive_summary,
+                            keep_alive_error.as_deref(),
+                            cx,
+                        ))
+                    }),
             )
             .when(tickets_visible, |el| el.child(render_tickets_panel()))
     }
