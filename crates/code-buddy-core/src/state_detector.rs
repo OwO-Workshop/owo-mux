@@ -46,6 +46,7 @@ const BASE64_PLUS_VALUE: u8 = 62;
 /// Base64 sextet value for `/` and URL-safe `_`.
 const BASE64_SLASH_VALUE: u8 = 63;
 
+/// Byte-level state machine for `OscSignalScanner` across chunk boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ScannerState {
     #[default]
@@ -82,12 +83,14 @@ impl OscSignalScanner {
         self.feed_with_depth(bytes, out_events, 0);
     }
 
+    /// Feeds bytes while capping nested `tmux` DCS passthrough recursion at `depth`.
     fn feed_with_depth(&mut self, bytes: &[u8], out_events: &mut Vec<TerminalEvent>, depth: u8) {
         for &byte in bytes {
             self.step_byte(byte, out_events, depth);
         }
     }
 
+    /// Transitions from an `ESC` byte into OSC, DCS, another `ESC`, or `fallback_state`.
     fn enter_escape_dispatch(&mut self, byte: u8, fallback_state: ScannerState) {
         match byte {
             b']' => {
@@ -109,6 +112,7 @@ impl OscSignalScanner {
         }
     }
 
+    /// Advances the OSC/DCS scanner by one byte and pushes completed `TerminalEvent`s to `out_events`.
     fn step_byte(&mut self, byte: u8, out_events: &mut Vec<TerminalEvent>, depth: u8) {
         match self.state {
             ScannerState::Ground => match byte {
@@ -220,6 +224,7 @@ impl OscSignalScanner {
         }
     }
 
+    /// Parses the buffered OSC payload and appends matching `TerminalEvent`s to `out_events`.
     fn dispatch_osc(&self, out_events: &mut Vec<TerminalEvent>) {
         let Ok(body) = std::str::from_utf8(&self.buffer) else {
             return;
@@ -253,6 +258,7 @@ impl OscSignalScanner {
         }
     }
 
+    /// Unwraps `tmux;` DCS passthrough payloads and recursively scans inner bytes up to `MAX_DCS_UNWRAP_DEPTH`.
     fn dispatch_dcs(&self, out_events: &mut Vec<TerminalEvent>, depth: u8) {
         if depth >= MAX_DCS_UNWRAP_DEPTH {
             return;
@@ -760,6 +766,7 @@ impl SessionStateDetector {
         self.status
     }
 
+    /// Clears stale attention/progress flags when active work resumes, optionally releasing non-running OSC 7501 ownership.
     fn clear_attention_for_work(&mut self, clear_osc7501_if_not_running: bool) {
         self.unread_completion = false;
         self.attention_from_silence = false;
@@ -772,6 +779,7 @@ impl SessionStateDetector {
         }
     }
 
+    /// Applies an authoritative OSC 7501 program-status update to detector state.
     fn apply_program_status(&mut self, event: &ProgramStatusEvent, now_ms: u64) {
         match event.state {
             ProgramStatusState::Working => {
@@ -839,6 +847,7 @@ impl SessionStateDetector {
         }
     }
 
+    /// Applies an OSC 9;4 progress-bar transition to detector state.
     fn apply_progress_report(&mut self, state: TerminalProgressState, now_ms: u64) {
         match state {
             TerminalProgressState::Set | TerminalProgressState::Indeterminate => {
@@ -877,6 +886,7 @@ impl SessionStateDetector {
         }
     }
 
+    /// Applies an OSC 133 shell-integration prompt/command lifecycle marker.
     fn apply_shell_integration(&mut self, event: ShellIntegrationEvent, now_ms: u64) {
         match event {
             ShellIntegrationEvent::CommandExecuted => {
@@ -909,6 +919,7 @@ impl SessionStateDetector {
         }
     }
 
+    /// Transitions completed active work to `NeedsAttention` when unfocused, or `Stopped` when focused.
     fn finish_cleanly(&mut self) {
         let had_active_work = self.status == SessionStatus::Running || self.had_work;
         self.had_work = false;

@@ -372,6 +372,7 @@ impl SimTerminalBackend {
         }
     }
 
+    /// Allocates a single blank, non-wrapped `TerminalRow` with `cols` cells.
     fn blank_row(cols: u16) -> TerminalRow {
         TerminalRow {
             cells: (0..cols).map(|_| TerminalCell::blank()).collect(),
@@ -379,10 +380,12 @@ impl SimTerminalBackend {
         }
     }
 
+    /// Allocates `rows` blank `TerminalRow`s of width `cols`.
     fn blank_grid(cols: u16, rows: u16) -> Vec<TerminalRow> {
         (0..rows).map(|_| Self::blank_row(cols)).collect()
     }
 
+    /// Resets the viewport grid to blank rows and homes the cursor to `(0, 0)`.
     fn clear_grid(&mut self) {
         self.grid = Self::blank_grid(self.size.cols(), self.size.rows());
         self.cursor_col = 0;
@@ -390,6 +393,7 @@ impl SimTerminalBackend {
         self.pending_wrap = false;
     }
 
+    /// Advances the cursor down one row, scrolling the top row off if already on the last row.
     fn newline(&mut self) {
         // Clamp against 0 so even a 1-row grid stays valid.
         let last_row = self.size.rows().saturating_sub(1);
@@ -401,6 +405,7 @@ impl SimTerminalBackend {
         }
     }
 
+    /// Writes `ch` at the cursor, soft-wrapping the current row when `pending_wrap` is armed.
     fn write_char(&mut self, ch: char) {
         if self.pending_wrap {
             if let Some(row) = self.grid.get_mut(usize::from(self.cursor_row)) {
@@ -431,6 +436,7 @@ impl SimTerminalBackend {
         }
     }
 
+    /// Updates tracked DEC private modes (`?1`, `?1004`, `?2004`) from a CSI parameter slice.
     fn apply_dec_private_modes(&mut self, params: &[u8], enabled: bool) {
         let Some(rest) = params.strip_prefix(b"?") else {
             return;
@@ -452,7 +458,6 @@ impl SimTerminalBackend {
 #[cfg(any(test, feature = "sim"))]
 impl TerminalBackend for SimTerminalBackend {
     fn feed_bytes(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
-        // Emit all Layer 1 state signals (including BEL) via the shared chunk-safe scanner.
         self.signal_scanner.feed(bytes, &mut self.events);
 
         let mut index = 0;
@@ -486,7 +491,6 @@ impl TerminalBackend for SimTerminalBackend {
                 }
                 ASCII_ESC => {
                     if bytes.get(index + 1) == Some(&b']') {
-                        // Parse OSC sequence terminated by BEL (0x07) or ST (ESC \).
                         let payload_start = index + 2;
                         let mut cursor = payload_start;
                         let mut end_index = bytes.len();
@@ -551,7 +555,6 @@ impl TerminalBackend for SimTerminalBackend {
                         }
                         index = end_index;
                     } else if bytes.get(index + 1) == Some(&b'[') {
-                        // Parse CSI sequence until final byte in 0x40..=0x7E.
                         let param_start = index + 2;
                         let mut cursor = param_start;
                         while cursor < bytes.len() && !(0x40..=0x7E).contains(&bytes[cursor]) {
@@ -683,6 +686,7 @@ impl TerminalBackend for SimTerminalBackend {
     }
 }
 
+/// Parses a write-only OSC 52 payload (`<target>;<base64>`) into UTF-8 text capped at `MAX_OSC52_CLIPBOARD_BYTES`.
 #[cfg(any(test, feature = "sim"))]
 fn parse_osc52_write_payload(value: &str) -> Option<String> {
     let (target, encoded) = value.split_once(';')?;
