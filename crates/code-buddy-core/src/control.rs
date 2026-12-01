@@ -254,6 +254,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "reload_panel"
         | "set_layout"
         | "set_theme"
+        | "set_buddy_species"
         | "set_buddy_sprite"
         | "set_buddy_note" => Some(CapabilityTier::Customize),
         "create_session" | "dispatch_ticket" | "send_keys" => Some(CapabilityTier::Orchestrate),
@@ -832,6 +833,21 @@ impl ControlCommand {
                     });
                 }
                 Ok(Self::SetTheme { preset, overrides })
+            }
+            "set_buddy_species" => {
+                reject_unknown_keys(name, args, &["session_id", "species"])?;
+                let session_id = require_session_id(name, args)?;
+                let raw_species = require_non_empty_string(name, args, "species")?;
+                let species = parse_species_name(&raw_species).map_err(|err| {
+                    ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: err.to_string(),
+                    }
+                })?;
+                Ok(Self::SetBuddySprite {
+                    session_id,
+                    sprite: BuddySpriteCommand::Species(species),
+                })
             }
             "set_buddy_sprite" => {
                 reject_unknown_keys(
@@ -2266,8 +2282,8 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             ),
         ),
         tool_descriptor(
-            "set_buddy_sprite",
-            "Customize a Session's Buddy with a built-in species, a custom RGBA base64 pixel grid, or clear: true.",
+            "set_buddy_species",
+            "Switch a Session's Buddy to a built-in Fitness Frenzy sprite pet (mumbo, crypto, lil_coach, jumper, shiney, mr_melts, cake, caky3, mini_coach, bronze, silver, gold, diamond).",
             json_object_schema(
                 &[
                     (
@@ -2278,7 +2294,26 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "species",
                         SchemaType::Scalar("string"),
-                        "Built-in species: red_panda, cat, frog, fox, capybara, owl",
+                        "Built-in Fitness Frenzy pet: mumbo, crypto, lil_coach, jumper, shiney, mr_melts, cake, caky3, mini_coach, bronze, silver, gold, diamond",
+                    ),
+                ],
+                &["session_id", "species"],
+            ),
+        ),
+        tool_descriptor(
+            "set_buddy_sprite",
+            "Customize a Session's Buddy with a built-in Fitness Frenzy pet, a custom RGBA base64 pixel grid, or clear: true.",
+            json_object_schema(
+                &[
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Target Session numeric id",
+                    ),
+                    (
+                        "species",
+                        SchemaType::Scalar("string"),
+                        "Built-in Fitness Frenzy pet: mumbo, crypto, lil_coach, jumper, shiney, mr_melts, cake, caky3, mini_coach, bronze, silver, gold, diamond",
                     ),
                     (
                         "custom_rgba",

@@ -410,7 +410,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(12)
+            Some(13)
         );
         assert_eq!(
             responses[3]
@@ -509,7 +509,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(15)
+            Some(16)
         );
         assert_eq!(
             responses[1]
@@ -550,7 +550,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(15)
+            Some(16)
         );
         assert_eq!(
             responses[1]

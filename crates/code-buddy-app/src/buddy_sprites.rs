@@ -1,23 +1,27 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::Arc;
+use std::io::Cursor;
+use std::sync::{Arc, OnceLock};
 
 use code_buddy_core::{
     BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyPose, BuddySpecies, CustomSpriteGrid,
-    species_index,
+    PETS_SHEET_FRAME_COUNT, ROBOT_SHEET_FRAME_COUNT, species_index,
 };
 use gpui::{Image, ImageFormat};
 
 /// Logical display width and height of a Buddy pixel-art sprite in GPUI logical pixels.
 pub const BUDDY_SPRITE_LOGICAL_PX: f32 = 32.0;
-/// Integer nearest-neighbor pre-upscale factor turning 16x16 art into 64x64 Retina device pixels (1:1 at 2x scale).
-pub const BUDDY_SPRITE_UPSCALE_FACTOR: u32 = 4;
-/// Target Retina physical pixel dimension (`16 * 4 = 64` px) for nearest-neighbor sprite buffers.
+/// Integer nearest-neighbor pre-upscale factor turning 32x32 logical art into 64x64 Retina device pixels (1:1 at 2x scale).
+pub const BUDDY_SPRITE_UPSCALE_FACTOR: u32 = 2;
+/// Target Retina physical pixel dimension (`32 * 2 = 64` px) for nearest-neighbor sprite buffers.
 const TARGET_RETINA_SPRITE_PX: u32 = BUDDY_SPRITE_GRID_SIZE as u32 * BUDDY_SPRITE_UPSCALE_FACTOR;
 /// Maximum allowed output width or height after upscaling to bound memory usage.
 pub const MAX_UPSCALED_SPRITE_DIM: u32 = 512;
 /// Maximum number of cached custom sprite textures retained in `BuddySpriteAtlas`.
 pub const MAX_CACHED_CUSTOM_SPRITES: usize = 64;
+/// Solid purple backdrop color in `robot_spritesheet_full.png` keyed out to full transparency.
+pub const ROBOT_BACKGROUND_KEY_RGBA: [u8; 4] = [118, 66, 138, 255];
+
 /// Number of bytes per RGBA pixel.
 const RGBA_BYTES_PER_PIXEL: usize = 4;
 /// Maximum raw bytes carried by a single uncompressed DEFLATE stored block (RFC 1951).
@@ -50,7 +54,61 @@ const ADLER32_MODULO: u32 = 65_521;
 const BUILTIN_SLOT_COUNT: usize =
     BuddySpecies::ALL.len() * BuddyPose::ALL.len() * BUDDY_ANIMATION_FRAME_COUNT;
 
-/// Raw RGBA pixel buffer produced by pixel-art synthesis or nearest-neighbor upscaling.
+/// Embedded Fitness Frenzy `pets.png` sprite sheet (`64x144`, 8x8 tiles, 8 animation frames per row).
+const PETS_SHEET_PNG: &[u8] = include_bytes!("../assets/fitness-frenzy/pets.png");
+/// Embedded Fitness Frenzy `robot_spritesheet_full.png` (`180x64`, 7 `IDLE` + 7 `RUN` frames on purple backdrop).
+const ROBOT_SHEET_PNG: &[u8] =
+    include_bytes!("../assets/fitness-frenzy/robot_spritesheet_full.png");
+/// Embedded Fitness Frenzy `misc_sprite_sheet.png` (`16x80`, 16x16 tiles for `mark__!` and `mark__?`).
+const MISC_SHEET_PNG: &[u8] = include_bytes!("../assets/fitness-frenzy/misc_sprite_sheet.png");
+
+/// Source tile edge size in pixels for `pets.png`.
+const PETS_TILE_SIZE: usize = 8;
+/// Integer scale factor blitting 8x8 `pets.png` tiles cleanly to 24x24 inside the 32x32 logical canvas.
+const PETS_BLIT_SCALE: usize = 3;
+/// Horizontal origin centering 24x24 `pets.png` sprites inside the 32x32 logical canvas.
+const PETS_BASE_X: i32 = 4;
+/// Vertical origin bottom-aligning 24x24 `pets.png` sprites with 2 px foot clearance inside the 32x32 canvas.
+const PETS_BASE_Y: i32 = 6;
+/// Highest non-empty row index read from `pets.png` (`Diamond` trophy on row 12).
+const PETS_MAX_ROW_INDEX: usize = 12;
+
+/// Horizontal pixel start of frame 0 in `robot_spritesheet_full.png`.
+const ROBOT_FIRST_FRAME_X: usize = 17;
+/// Horizontal stride in pixels between consecutive frames in `robot_spritesheet_full.png`.
+const ROBOT_FRAME_STRIDE_X: usize = 16;
+/// Exact non-backdrop pixel width of each `LilCoach` frame.
+const ROBOT_FRAME_WIDTH: usize = 12;
+/// Exact non-backdrop pixel height spanning all `LilCoach` frames per animation row.
+const ROBOT_FRAME_HEIGHT: usize = 19;
+/// Top y-coordinate of the 7-frame `IDLE` row in `robot_spritesheet_full.png` (`y = 11..30`).
+const ROBOT_IDLE_START_Y: usize = 11;
+/// Top y-coordinate of the 7-frame `RUN` row in `robot_spritesheet_full.png` (`y = 35..54`).
+const ROBOT_RUN_START_Y: usize = 35;
+/// Horizontal origin centering 12x19 `LilCoach` sprites inside the 32x32 logical canvas.
+const ROBOT_BASE_X: i32 = 10;
+/// Vertical origin bottom-aligning 12x19 `LilCoach` sprites with 2 px foot clearance inside the 32x32 canvas.
+const ROBOT_BASE_Y: i32 = 11;
+
+/// Cropped bounding rectangle (`x, y, w, h`) for yellow `mark__!` in `misc_sprite_sheet.png` tile `(0, 0)`.
+const MARK_EXCLAMATION_RECT: (usize, usize, usize, usize) = (6, 2, 5, 13);
+/// Cropped bounding rectangle (`x, y, w, h`) for white `mark__?` in `misc_sprite_sheet.png` tile `(0, 1)`.
+const MARK_QUESTION_RECT: (usize, usize, usize, usize) = (3, 19, 11, 11);
+/// Top-right canvas x-origin for `mark__!` during `BuddyPose::Waving`.
+const MARK_EXCLAMATION_DST_X: i32 = 26;
+/// Top-right canvas x-origin for red-tinted `mark__?` during `BuddyPose::Alarmed`.
+const MARK_QUESTION_DST_X: i32 = 20;
+
+/// RGB multiplier (`166 / 255 ≈ 65%`) dimming `BuddyPose::Snoozing` sprites so active Buddies stand out.
+const SNOOZING_DIM_RGB: [u8; 3] = [166, 166, 166];
+/// Alert-red RGB tint applied to white `mark__?` pixels while preserving its black pixel outline.
+const ALARM_QUESTION_TINT_RGB: [u8; 3] = [248, 86, 86];
+/// Rounding half-step for integer `/ 255` channel tint multiplication.
+const CHANNEL_ROUND_BIAS: u16 = 127;
+/// Maximum 8-bit channel value used as the divisor for channel tinting.
+const CHANNEL_MAX: u16 = 255;
+
+/// Raw RGBA pixel buffer produced by decoding, sprite compositing, or nearest-neighbor upscaling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbaSpriteBuffer {
     pub width: u32,
@@ -58,7 +116,7 @@ pub struct RgbaSpriteBuffer {
     pub rgba: Vec<u8>,
 }
 
-/// Typed errors returned by sprite upscaling and PNG encoding helpers.
+/// Typed errors returned by PNG decoding, sprite compositing, upscaling, and PNG encoding helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpriteError {
     /// Width or height was zero or exceeded `MAX_UPSCALED_SPRITE_DIM`.
@@ -69,6 +127,8 @@ pub enum SpriteError {
     BufferLengthMismatch { expected: usize, actual: usize },
     /// Checked byte-size or pixel-count arithmetic overflowed.
     ArithmeticOverflow,
+    /// Embedded or supplied PNG bytes could not be decoded as 8-bit RGBA.
+    PngDecode(String),
 }
 
 impl fmt::Display for SpriteError {
@@ -86,13 +146,118 @@ impl fmt::Display for SpriteError {
                 "sprite RGBA buffer length {actual} does not match expected {expected}"
             ),
             Self::ArithmeticOverflow => write!(f, "sprite buffer size arithmetic overflow"),
+            Self::PngDecode(reason) => write!(f, "failed to decode RGBA PNG: {reason}"),
         }
     }
 }
 
 impl std::error::Error for SpriteError {}
 
-/// Lazy, pre-upscaled GPUI image cache for built-in Buddy species/poses/frames plus custom sprites.
+struct FitnessFrenzySheets {
+    pets: RgbaSpriteBuffer,
+    robot: RgbaSpriteBuffer,
+    misc: RgbaSpriteBuffer,
+}
+
+static FITNESS_FRENZY_SHEETS: OnceLock<Result<FitnessFrenzySheets, SpriteError>> = OnceLock::new();
+
+fn load_fitness_frenzy_sheets() -> Result<&'static FitnessFrenzySheets, SpriteError> {
+    FITNESS_FRENZY_SHEETS
+        .get_or_init(|| {
+            let pets = decode_rgba_png(PETS_SHEET_PNG)?;
+            let mut robot = decode_rgba_png(ROBOT_SHEET_PNG)?;
+            let misc = decode_rgba_png(MISC_SHEET_PNG)?;
+
+            validate_sheet_bounds(
+                "pets.png",
+                &pets,
+                PETS_SHEET_FRAME_COUNT * PETS_TILE_SIZE,
+                (PETS_MAX_ROW_INDEX + 1) * PETS_TILE_SIZE,
+            )?;
+            validate_sheet_bounds(
+                "robot_spritesheet_full.png",
+                &robot,
+                ROBOT_FIRST_FRAME_X
+                    + (ROBOT_SHEET_FRAME_COUNT - 1) * ROBOT_FRAME_STRIDE_X
+                    + ROBOT_FRAME_WIDTH,
+                ROBOT_RUN_START_Y + ROBOT_FRAME_HEIGHT,
+            )?;
+            validate_sheet_bounds(
+                "misc_sprite_sheet.png",
+                &misc,
+                (MARK_EXCLAMATION_RECT.0 + MARK_EXCLAMATION_RECT.2)
+                    .max(MARK_QUESTION_RECT.0 + MARK_QUESTION_RECT.2),
+                (MARK_EXCLAMATION_RECT.1 + MARK_EXCLAMATION_RECT.3)
+                    .max(MARK_QUESTION_RECT.1 + MARK_QUESTION_RECT.3),
+            )?;
+
+            // Key out the solid purple backdrop in robot_spritesheet_full.png once on load.
+            for pixel in robot.rgba.as_chunks_mut::<RGBA_BYTES_PER_PIXEL>().0 {
+                if *pixel == ROBOT_BACKGROUND_KEY_RGBA {
+                    *pixel = [0, 0, 0, 0];
+                }
+            }
+
+            Ok(FitnessFrenzySheets { pets, robot, misc })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn validate_sheet_bounds(
+    name: &str,
+    sheet: &RgbaSpriteBuffer,
+    min_width: usize,
+    min_height: usize,
+) -> Result<(), SpriteError> {
+    if (sheet.width as usize) < min_width || (sheet.height as usize) < min_height {
+        return Err(SpriteError::PngDecode(format!(
+            "{name} dimensions {}x{} are smaller than required {}x{}",
+            sheet.width, sheet.height, min_width, min_height
+        )));
+    }
+    Ok(())
+}
+
+/// Decodes a standard 8-bit RGBA PNG byte slice into a raw `RgbaSpriteBuffer`.
+pub fn decode_rgba_png(png_bytes: &[u8]) -> Result<RgbaSpriteBuffer, SpriteError> {
+    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| SpriteError::PngDecode(err.to_string()))?;
+    let output_len = reader
+        .output_buffer_size()
+        .ok_or(SpriteError::ArithmeticOverflow)?;
+    let mut rgba = vec![0u8; output_len];
+    let info = reader
+        .next_frame(&mut rgba)
+        .map_err(|err| SpriteError::PngDecode(err.to_string()))?;
+
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return Err(SpriteError::PngDecode(format!(
+            "expected 8-bit RGBA PNG, got {:?}/{:?}",
+            info.color_type, info.bit_depth
+        )));
+    }
+    rgba.truncate(info.buffer_size());
+
+    let expected_len = checked_rgba_byte_len(info.width, info.height)?;
+    if rgba.len() != expected_len {
+        return Err(SpriteError::BufferLengthMismatch {
+            expected: expected_len,
+            actual: rgba.len(),
+        });
+    }
+
+    Ok(RgbaSpriteBuffer {
+        width: info.width,
+        height: info.height,
+        rgba,
+    })
+}
+
+/// Lazy, pre-upscaled GPUI image cache for built-in Fitness Frenzy Buddy sprites plus custom sprites.
 pub struct BuddySpriteAtlas {
     builtin_frames: Vec<Option<Arc<Image>>>,
     warmed_poses: [[bool; BuddyPose::ALL.len()]; BuddySpecies::ALL.len()],
@@ -108,7 +273,7 @@ impl Default for BuddySpriteAtlas {
 }
 
 impl BuddySpriteAtlas {
-    /// Creates an empty sprite atlas that synthesizes and caches built-in frames lazily on demand.
+    /// Creates an empty sprite atlas that decodes and caches built-in frames lazily on demand.
     pub fn new() -> Self {
         Self {
             builtin_frames: vec![None; BUILTIN_SLOT_COUNT],
@@ -125,21 +290,21 @@ impl BuddySpriteAtlas {
         species: BuddySpecies,
         pose: BuddyPose,
         frame_index: usize,
-    ) -> Arc<Image> {
-        let wrapped_frame = frame_index % BUDDY_ANIMATION_FRAME_COUNT;
+    ) -> Result<Arc<Image>, SpriteError> {
+        let wrapped_frame = frame_index % species.frame_count();
         let slot = (species_index(species) * BuddyPose::ALL.len() + pose.index())
             * BUDDY_ANIMATION_FRAME_COUNT
             + wrapped_frame;
 
         if let Some(cached) = self.builtin_frames.get(slot).and_then(Option::as_ref) {
-            return Arc::clone(cached);
+            return Ok(Arc::clone(cached));
         }
 
-        let built = build_builtin_gpui_image(species, pose, wrapped_frame);
+        let built = build_builtin_gpui_image(species, pose, wrapped_frame)?;
         if let Some(entry) = self.builtin_frames.get_mut(slot) {
             *entry = Some(Arc::clone(&built));
         }
-        built
+        Ok(built)
     }
 
     /// Returns all animation frames for `(species, pose)` on the first call for that pair so callers
@@ -148,19 +313,20 @@ impl BuddySpriteAtlas {
         &mut self,
         species: BuddySpecies,
         pose: BuddyPose,
-    ) -> Option<[Arc<Image>; BUDDY_ANIMATION_FRAME_COUNT]> {
+    ) -> Result<Option<Vec<Arc<Image>>>, SpriteError> {
         let s_idx = species_index(species);
         let p_idx = pose.index();
         if self.warmed_poses[s_idx][p_idx] {
-            return None;
+            return Ok(None);
+        }
+
+        let frame_count = species.frame_count();
+        let mut frames = Vec::with_capacity(frame_count);
+        for frame_index in 0..frame_count {
+            frames.push(self.builtin_image(species, pose, frame_index)?);
         }
         self.warmed_poses[s_idx][p_idx] = true;
-        Some([
-            self.builtin_image(species, pose, 0),
-            self.builtin_image(species, pose, 1),
-            self.builtin_image(species, pose, 2),
-            self.builtin_image(species, pose, 3),
-        ])
+        Ok(Some(frames))
     }
 
     /// Returns a cached integer-upscaled GPUI image for a validated custom RGBA sprite grid.
@@ -198,13 +364,13 @@ impl BuddySpriteAtlas {
     }
 }
 
-/// Structurally infallible pipeline for built-in 16x16 -> 64x64 Buddy sprites.
+/// Composes a built-in 32x32 Fitness Frenzy sprite and upscales it 2x nearest-neighbor to 64x64 Retina PNG.
 fn build_builtin_gpui_image(
     species: BuddySpecies,
     pose: BuddyPose,
     frame_index: usize,
-) -> Arc<Image> {
-    let base = render_buddy_base_sprite(species, pose, frame_index);
+) -> Result<Arc<Image>, SpriteError> {
+    let base = render_buddy_base_sprite(species, pose, frame_index)?;
     let upscaled = upscale_nearest_rgba_unchecked(
         &base.rgba,
         BUDDY_SPRITE_GRID_SIZE,
@@ -213,7 +379,7 @@ fn build_builtin_gpui_image(
     );
     let png_bytes =
         encode_rgba_png_unchecked(&upscaled, TARGET_RETINA_SPRITE_PX, TARGET_RETINA_SPRITE_PX);
-    Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes))
+    Ok(Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes)))
 }
 
 fn build_gpui_image_from_rgba(
@@ -433,86 +599,8 @@ fn crc32_png(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// 16x16 Pixel-Art Animal Buddy Synthesis (6 species x 4 poses x 4 frames)
+// Fitness Frenzy Sprite Sheet Compositor (32x32 logical canvas -> 64x64 Retina)
 // ---------------------------------------------------------------------------
-
-type Rgba = [u8; 4];
-
-/// Pure opaque white used for frog/owl eye sclera and alarmed eye rings.
-const WHITE: Rgba = [255, 255, 255, 255];
-/// Deep charcoal pupil color for readable eyes against bright facial markings.
-const EYE_BLACK: Rgba = [24, 28, 38, 255];
-/// Dark slate base color for the tiny Typing-pose keyboard deck.
-const KEYBOARD_DECK: Rgba = [38, 46, 66, 255];
-/// Top bezel highlight for the Typing-pose keyboard deck.
-const KEYBOARD_BORDER: Rgba = [64, 78, 108, 255];
-/// Emerald key glow accent alternating during `BuddyPose::Typing`.
-const KEY_GLOW_A: Rgba = [52, 211, 153, 255];
-/// Sky-cyan key glow accent alternating during `BuddyPose::Typing`.
-const KEY_GLOW_B: Rgba = [56, 189, 248, 255];
-/// Amber alert color for the waving `!` indicator (`BuddyPose::Waving`).
-const ALERT_AMBER: Rgba = [251, 191, 36, 255];
-/// Warm cream flash highlight alternating on the waving `!` glyph.
-const ALERT_CREAM: Rgba = [255, 247, 214, 255];
-/// Soft icy blue for drifting `zZz` glyphs (`BuddyPose::Snoozing`).
-const SLEEP_BLUE: Rgba = [147, 197, 253, 255];
-/// Muted silver-blue trailing highlight for `BuddyPose::Snoozing`.
-const SLEEP_PALE: Rgba = [203, 213, 225, 255];
-/// Crimson alert color for error sparks and `!` (`BuddyPose::Alarmed`).
-const ALARM_RED: Rgba = [248, 113, 113, 255];
-/// Bright coral flash highlight alternating on alarmed sparks.
-const ALARM_BRIGHT: Rgba = [254, 202, 202, 255];
-/// Leaf green stem pixel perched atop the Capybara's yuzu fruit.
-const YUZU_LEAF: Rgba = [102, 187, 106, 255];
-
-#[derive(Clone, Copy)]
-struct SpeciesPalette {
-    primary: Rgba,
-    secondary: Rgba,
-    dark: Rgba,
-    accent: Rgba,
-}
-
-fn palette_for_species(species: BuddySpecies) -> SpeciesPalette {
-    match species {
-        BuddySpecies::RedPanda => SpeciesPalette {
-            primary: [217, 93, 57, 255],
-            secondary: [255, 243, 226, 255],
-            dark: [59, 35, 24, 255],
-            accent: [244, 143, 177, 255],
-        },
-        BuddySpecies::Cat => SpeciesPalette {
-            primary: [242, 166, 90, 255],
-            secondary: [255, 245, 228, 255],
-            dark: [74, 52, 46, 255],
-            accent: [244, 143, 177, 255],
-        },
-        BuddySpecies::Frog => SpeciesPalette {
-            primary: [76, 175, 80, 255],
-            secondary: [185, 246, 202, 255],
-            dark: [27, 67, 50, 255],
-            accent: [255, 138, 128, 255],
-        },
-        BuddySpecies::Fox => SpeciesPalette {
-            primary: [239, 108, 0, 255],
-            secondary: [250, 248, 245, 255],
-            dark: [46, 31, 27, 255],
-            accent: [255, 213, 79, 255],
-        },
-        BuddySpecies::Capybara => SpeciesPalette {
-            primary: [141, 110, 99, 255],
-            secondary: [188, 170, 164, 255],
-            dark: [78, 52, 46, 255],
-            accent: [255, 167, 38, 255],
-        },
-        BuddySpecies::Owl => SpeciesPalette {
-            primary: [126, 140, 224, 255],
-            secondary: [237, 231, 246, 255],
-            dark: [49, 46, 129, 255],
-            accent: [255, 179, 0, 255],
-        },
-    }
-}
 
 struct PixelCanvas {
     rgba: Vec<u8>,
@@ -525,11 +613,12 @@ impl PixelCanvas {
         }
     }
 
-    fn set(&mut self, x: i32, y: i32, color: Rgba) {
+    fn set(&mut self, x: i32, y: i32, color: [u8; 4]) {
         if x < 0
             || y < 0
             || x >= BUDDY_SPRITE_GRID_SIZE as i32
             || y >= BUDDY_SPRITE_GRID_SIZE as i32
+            || color[3] == 0
         {
             return;
         }
@@ -537,10 +626,47 @@ impl PixelCanvas {
         self.rgba[offset..offset + RGBA_BYTES_PER_PIXEL].copy_from_slice(&color);
     }
 
-    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Rgba) {
-        for py in y..(y + h) {
-            for px in x..(x + w) {
-                self.set(px, py, color);
+    #[allow(clippy::too_many_arguments)]
+    fn blit_region(
+        &mut self,
+        sheet: &RgbaSpriteBuffer,
+        src_x: usize,
+        src_y: usize,
+        src_w: usize,
+        src_h: usize,
+        dst_x: i32,
+        dst_y: i32,
+        scale: usize,
+        rgb_tint: Option<[u8; 3]>,
+    ) {
+        let sheet_w = sheet.width as usize;
+        for sy in 0..src_h {
+            let row_base = (src_y + sy) * sheet_w;
+            for sx in 0..src_w {
+                let px_off = (row_base + src_x + sx) * RGBA_BYTES_PER_PIXEL;
+                let Some(src_px) = sheet.rgba.get(px_off..px_off + RGBA_BYTES_PER_PIXEL) else {
+                    continue;
+                };
+                if src_px[3] == 0 {
+                    continue;
+                }
+                let color = match rgb_tint {
+                    Some(tint) => [
+                        mul_channel(src_px[0], tint[0]),
+                        mul_channel(src_px[1], tint[1]),
+                        mul_channel(src_px[2], tint[2]),
+                        src_px[3],
+                    ],
+                    None => [src_px[0], src_px[1], src_px[2], src_px[3]],
+                };
+
+                let block_x = dst_x + (sx * scale) as i32;
+                let block_y = dst_y + (sy * scale) as i32;
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        self.set(block_x + dx as i32, block_y + dy as i32, color);
+                    }
+                }
             }
         }
     }
@@ -554,306 +680,130 @@ impl PixelCanvas {
     }
 }
 
-/// Synthesizes a 16x16 pixel-art RGBA sprite for the given species, pose, and animation frame.
+const fn mul_channel(channel: u8, factor: u8) -> u8 {
+    ((channel as u16 * factor as u16 + CHANNEL_ROUND_BIAS) / CHANNEL_MAX) as u8
+}
+
+/// Maps a `pets.png` species to its 1-based row index (matching Fitness Frenzy `avatar.dart`).
+const fn pets_sheet_row(species: BuddySpecies) -> Option<usize> {
+    match species {
+        BuddySpecies::Crypto => Some(1),
+        BuddySpecies::MrMelts => Some(2),
+        BuddySpecies::Mumbo => Some(3),
+        BuddySpecies::Jumper => Some(4),
+        BuddySpecies::Shiney => Some(5),
+        BuddySpecies::Cake => Some(6),
+        BuddySpecies::MiniCoach => Some(7),
+        BuddySpecies::Caky3 => Some(8),
+        BuddySpecies::Bronze => Some(9),
+        BuddySpecies::Silver => Some(10),
+        BuddySpecies::Gold => Some(11),
+        BuddySpecies::Diamond => Some(12),
+        BuddySpecies::LilCoach => None,
+    }
+}
+
+/// Renders a 32x32 RGBA Buddy frame directly from Christian's embedded Fitness Frenzy sprite sheets.
 pub fn render_buddy_base_sprite(
     species: BuddySpecies,
     pose: BuddyPose,
     frame_index: usize,
-) -> RgbaSpriteBuffer {
-    let frame = frame_index % BUDDY_ANIMATION_FRAME_COUNT;
-    let palette = palette_for_species(species);
+) -> Result<RgbaSpriteBuffer, SpriteError> {
+    let sheets = load_fitness_frenzy_sheets()?;
+    let frame = frame_index % species.frame_count();
     let mut canvas = PixelCanvas::new();
 
     let (dx, dy) = match pose {
-        BuddyPose::Typing => (0, if frame % 2 == 1 { 1 } else { 0 }),
-        BuddyPose::Waving => (0, if frame == 1 || frame == 3 { -1 } else { 0 }),
-        BuddyPose::Snoozing => (0, if frame >= 2 { 1 } else { 0 }),
-        BuddyPose::Alarmed => match frame {
-            0 => (-1, 0),
-            1 => (1, -1),
-            2 => (-1, 0),
-            _ => (1, 0),
-        },
+        BuddyPose::Typing | BuddyPose::Snoozing => (0, 0),
+        BuddyPose::Waving => (
+            0,
+            match frame % 4 {
+                1 => -3,
+                2 => -2,
+                3 => -1,
+                _ => 0,
+            },
+        ),
+        BuddyPose::Alarmed => (
+            if frame.is_multiple_of(2) { -2 } else { 2 },
+            if frame % 4 == 1 { -1 } else { 0 },
+        ),
     };
 
-    draw_species_body(&mut canvas, species, palette, dx, dy, frame);
-    draw_species_eyes_and_mouth(&mut canvas, species, palette, pose, dx, dy, frame);
-    draw_pose_overlay(&mut canvas, palette, pose, dx, dy, frame);
-
-    canvas.into_buffer()
-}
-
-fn draw_species_body(
-    canvas: &mut PixelCanvas,
-    species: BuddySpecies,
-    palette: SpeciesPalette,
-    dx: i32,
-    dy: i32,
-    frame: usize,
-) {
-    match species {
-        BuddySpecies::RedPanda => {
-            // Striped bushy tail wagging subtly on the left.
-            let tail_shift = if frame.is_multiple_of(2) { 0 } else { -1 };
-            canvas.rect(dx + 1, dy + 8 + tail_shift, 2, 5, palette.primary);
-            canvas.set(dx + 1, dy + 9 + tail_shift, palette.dark);
-            canvas.set(dx + 2, dy + 11 + tail_shift, palette.dark);
-            // Rounded ears with cream rims.
-            canvas.rect(dx + 3, dy + 2, 3, 2, palette.dark);
-            canvas.set(dx + 3, dy + 2, palette.secondary);
-            canvas.rect(dx + 9, dy + 2, 3, 2, palette.dark);
-            canvas.set(dx + 11, dy + 2, palette.secondary);
-            // Head + cream cheek patches + eyebrow spots.
-            canvas.rect(dx + 3, dy + 4, 9, 5, palette.primary);
-            canvas.rect(dx + 3, dy + 7, 2, 2, palette.secondary);
-            canvas.rect(dx + 10, dy + 7, 2, 2, palette.secondary);
-            canvas.set(dx + 5, dy + 5, palette.secondary);
-            canvas.set(dx + 9, dy + 5, palette.secondary);
-            canvas.rect(dx + 6, dy + 7, 3, 2, palette.secondary);
-            canvas.set(dx + 7, dy + 7, palette.dark);
-            // Body with dark cocoa belly.
-            canvas.rect(dx + 4, dy + 9, 7, 4, palette.primary);
-            canvas.rect(dx + 5, dy + 10, 5, 3, palette.dark);
-        }
-        BuddySpecies::Cat => {
-            // Curling tail on left.
-            let tail_y = if frame.is_multiple_of(2) { 6 } else { 7 };
-            canvas.rect(dx + 1, dy + tail_y, 2, 6, palette.primary);
-            canvas.set(dx + 1, dy + tail_y, palette.secondary);
-            // Pointed triangular ears with pink insides.
-            canvas.set(dx + 3, dy + 1, palette.primary);
-            canvas.rect(dx + 3, dy + 2, 2, 2, palette.primary);
-            canvas.set(dx + 4, dy + 3, palette.accent);
-            canvas.set(dx + 11, dy + 1, palette.primary);
-            canvas.rect(dx + 10, dy + 2, 2, 2, palette.primary);
-            canvas.set(dx + 10, dy + 3, palette.accent);
-            // Head + forehead tabby stripes + whiskers.
-            canvas.rect(dx + 3, dy + 4, 9, 5, palette.primary);
-            canvas.set(dx + 6, dy + 4, palette.dark);
-            canvas.set(dx + 8, dy + 4, palette.dark);
-            canvas.rect(dx + 5, dy + 7, 5, 2, palette.secondary);
-            canvas.set(dx + 7, dy + 7, palette.accent);
-            canvas.set(dx + 2, dy + 7, palette.secondary);
-            canvas.set(dx + 12, dy + 7, palette.secondary);
-            // Body with cream chest.
-            canvas.rect(dx + 4, dy + 9, 7, 4, palette.primary);
-            canvas.rect(dx + 6, dy + 9, 3, 4, palette.secondary);
-        }
-        BuddySpecies::Frog => {
-            // Top-mounted frog eye domes.
-            canvas.rect(dx + 3, dy + 2, 3, 3, palette.primary);
-            canvas.rect(dx + 9, dy + 2, 3, 3, palette.primary);
-            // Wide frog head + rosy cheeks.
-            canvas.rect(dx + 2, dy + 5, 11, 4, palette.primary);
-            canvas.set(dx + 3, dy + 7, palette.accent);
-            canvas.set(dx + 11, dy + 7, palette.accent);
-            // Plump body + lime belly.
-            canvas.rect(dx + 3, dy + 9, 9, 4, palette.primary);
-            canvas.rect(dx + 5, dy + 9, 5, 4, palette.secondary);
-        }
-        BuddySpecies::Fox => {
-            // Fluffy white-tipped tail on left.
-            let tail_shift = if frame.is_multiple_of(2) { 0 } else { 1 };
-            canvas.rect(dx + 1, dy + 7 + tail_shift, 2, 5, palette.primary);
-            canvas.rect(dx + 1, dy + 7 + tail_shift, 2, 2, palette.secondary);
-            // Tall dark-tipped fox ears.
-            canvas.set(dx + 3, dy + 1, palette.dark);
-            canvas.rect(dx + 3, dy + 2, 2, 2, palette.primary);
-            canvas.set(dx + 11, dy + 1, palette.dark);
-            canvas.rect(dx + 10, dy + 2, 2, 2, palette.primary);
-            // Head with fluffy white cheek flares & pointed dark nose.
-            canvas.rect(dx + 3, dy + 4, 9, 5, palette.primary);
-            canvas.rect(dx + 2, dy + 7, 3, 2, palette.secondary);
-            canvas.rect(dx + 10, dy + 7, 3, 2, palette.secondary);
-            canvas.rect(dx + 6, dy + 7, 3, 2, palette.secondary);
-            canvas.set(dx + 7, dy + 8, palette.dark);
-            // Body with snow-white chest.
-            canvas.rect(dx + 4, dy + 9, 7, 4, palette.primary);
-            canvas.rect(dx + 6, dy + 9, 3, 4, palette.secondary);
-        }
-        BuddySpecies::Capybara => {
-            // Iconic little yuzu citrus perched on the head.
-            canvas.set(dx + 7, dy + 1, YUZU_LEAF);
-            canvas.rect(dx + 6, dy + 2, 3, 2, palette.accent);
-            // Boxy chill capybara head + prominent snout.
-            canvas.rect(dx + 3, dy + 4, 9, 5, palette.primary);
-            canvas.rect(dx + 5, dy + 7, 5, 2, palette.dark);
-            // Small rounded ears perched atop head corners (drawn after head so they remain visible).
-            canvas.set(dx + 3, dy + 3, palette.dark);
-            canvas.set(dx + 11, dy + 3, palette.dark);
-            // Cozy round body + soft tan belly.
-            canvas.rect(dx + 3, dy + 9, 9, 4, palette.primary);
-            canvas.rect(dx + 5, dy + 10, 5, 3, palette.secondary);
-        }
-        BuddySpecies::Owl => {
-            // Feathery ear tufts.
-            canvas.set(dx + 3, dy + 2, palette.dark);
-            canvas.set(dx + 4, dy + 3, palette.primary);
-            canvas.set(dx + 11, dy + 2, palette.dark);
-            canvas.set(dx + 10, dy + 3, palette.primary);
-            // Round owl head + cream facial disc + golden beak.
-            canvas.rect(dx + 3, dy + 3, 9, 6, palette.primary);
-            canvas.rect(dx + 4, dy + 4, 7, 4, palette.secondary);
-            canvas.set(dx + 7, dy + 7, palette.accent);
-            canvas.set(dx + 7, dy + 8, palette.accent);
-            // Winged body + speckled cream belly.
-            canvas.rect(dx + 3, dy + 9, 9, 4, palette.primary);
-            canvas.rect(dx + 3, dy + 9, 1, 4, palette.dark);
-            canvas.rect(dx + 11, dy + 9, 1, 4, palette.dark);
-            canvas.rect(dx + 5, dy + 9, 5, 4, palette.secondary);
-            canvas.set(dx + 6, dy + 10, palette.primary);
-            canvas.set(dx + 8, dy + 11, palette.primary);
-        }
-    }
-}
-
-fn draw_species_eyes_and_mouth(
-    canvas: &mut PixelCanvas,
-    species: BuddySpecies,
-    palette: SpeciesPalette,
-    pose: BuddyPose,
-    dx: i32,
-    dy: i32,
-    frame: usize,
-) {
-    let (left_eye_x, right_eye_x, eye_y) = match species {
-        BuddySpecies::Frog => (dx + 4, dx + 10, dy + 3),
-        BuddySpecies::Owl => (dx + 5, dx + 9, dy + 5),
-        _ => (dx + 5, dx + 9, dy + 6),
+    let pet_tint = if pose == BuddyPose::Snoozing {
+        Some(SNOOZING_DIM_RGB)
+    } else {
+        None
     };
 
-    match pose {
-        BuddyPose::Snoozing => {
-            // Peaceful closed eyelids.
-            canvas.set(left_eye_x, eye_y, palette.dark);
-            canvas.set(left_eye_x + 1, eye_y, palette.dark);
-            canvas.set(right_eye_x - 1, eye_y, palette.dark);
-            canvas.set(right_eye_x, eye_y, palette.dark);
+    match pets_sheet_row(species) {
+        Some(row_index) => {
+            canvas.blit_region(
+                &sheets.pets,
+                frame * PETS_TILE_SIZE,
+                row_index * PETS_TILE_SIZE,
+                PETS_TILE_SIZE,
+                PETS_TILE_SIZE,
+                PETS_BASE_X + dx,
+                PETS_BASE_Y + dy,
+                PETS_BLIT_SCALE,
+                pet_tint,
+            );
         }
-        BuddyPose::Alarmed => {
-            // Wide startled eyes + surprised mouth.
-            canvas.rect(left_eye_x - 1, eye_y - 1, 2, 2, WHITE);
-            canvas.set(left_eye_x, eye_y, EYE_BLACK);
-            canvas.rect(right_eye_x, eye_y - 1, 2, 2, WHITE);
-            canvas.set(right_eye_x, eye_y, EYE_BLACK);
-            if species != BuddySpecies::Owl {
-                canvas.set(dx + 7, dy + 8, ALARM_RED);
-            }
-        }
-        BuddyPose::Typing | BuddyPose::Waving => {
-            // Bright expressive eyes with subtle blink on frame 3 of Waving.
-            let blink = pose == BuddyPose::Waving && frame == 3;
-            if blink {
-                canvas.set(left_eye_x, eye_y, EYE_BLACK);
-                canvas.set(right_eye_x, eye_y, EYE_BLACK);
+        None => {
+            let row_start_y = if pose == BuddyPose::Snoozing {
+                ROBOT_IDLE_START_Y
             } else {
-                if matches!(species, BuddySpecies::Frog | BuddySpecies::Owl) {
-                    canvas.set(left_eye_x - 1, eye_y, WHITE);
-                    canvas.set(right_eye_x + 1, eye_y, WHITE);
-                }
-                canvas.set(left_eye_x, eye_y, EYE_BLACK);
-                canvas.set(right_eye_x, eye_y, EYE_BLACK);
-            }
+                ROBOT_RUN_START_Y
+            };
+            let src_x = ROBOT_FIRST_FRAME_X + frame * ROBOT_FRAME_STRIDE_X;
+            canvas.blit_region(
+                &sheets.robot,
+                src_x,
+                row_start_y,
+                ROBOT_FRAME_WIDTH,
+                ROBOT_FRAME_HEIGHT,
+                ROBOT_BASE_X + dx,
+                ROBOT_BASE_Y + dy,
+                1,
+                pet_tint,
+            );
         }
     }
-}
 
-fn draw_pose_overlay(
-    canvas: &mut PixelCanvas,
-    palette: SpeciesPalette,
-    pose: BuddyPose,
-    dx: i32,
-    dy: i32,
-    frame: usize,
-) {
     match pose {
-        BuddyPose::Typing => {
-            // Compact dark laptop/keyboard deck at the bottom.
-            canvas.rect(2, 13, 12, 3, KEYBOARD_DECK);
-            canvas.rect(2, 13, 12, 1, KEYBOARD_BORDER);
-            // Animated glowing code keys alternating left/right.
-            let left_glow = if frame.is_multiple_of(2) {
-                KEY_GLOW_A
-            } else {
-                KEY_GLOW_B
-            };
-            let right_glow = if frame.is_multiple_of(2) {
-                KEY_GLOW_B
-            } else {
-                KEY_GLOW_A
-            };
-            canvas.rect(4, 14, 2, 1, left_glow);
-            canvas.rect(10, 14, 2, 1, right_glow);
-            // Alternating typing paws tapping the keys.
-            let left_paw_y = if frame == 0 || frame == 3 { 13 } else { 12 };
-            let right_paw_y = if frame == 2 || frame == 3 { 13 } else { 12 };
-            canvas.rect(dx + 4, left_paw_y, 2, 2, palette.dark);
-            canvas.rect(dx + 9, right_paw_y, 2, 2, palette.dark);
-        }
         BuddyPose::Waving => {
-            // Planted feet.
-            canvas.rect(dx + 4, 13, 2, 2, palette.dark);
-            canvas.rect(dx + 9, 13, 2, 2, palette.dark);
-            // Raised waving paw sweeping left/right across frames.
-            let paw_x = match frame {
-                0 => 12,
-                1 => 13,
-                2 => 12,
-                _ => 11,
-            };
-            canvas.rect(paw_x, dy + 8, 2, 3, palette.primary);
-            canvas.set(paw_x, dy + 8, palette.secondary);
-            // Bobbing bright amber `!` attention glyph in the upper-right corner.
-            let bang_y = if frame.is_multiple_of(2) { 0 } else { 1 };
-            let bang_color = if frame.is_multiple_of(2) {
-                ALERT_AMBER
-            } else {
-                ALERT_CREAM
-            };
-            canvas.rect(14, bang_y, 2, 3, bang_color);
-            canvas.rect(14, bang_y + 4, 2, 1, ALERT_AMBER);
-        }
-        BuddyPose::Snoozing => {
-            // Tucked paws resting peacefully.
-            canvas.rect(dx + 4, 13, 3, 2, palette.dark);
-            canvas.rect(dx + 8, 13, 3, 2, palette.dark);
-            // Drifting `zZz` glyphs rising gently across frames 0..3.
-            let z_offset = frame as i32;
-            let z_top_y = (4 - z_offset).max(0);
-            let z_color = if frame.is_multiple_of(2) {
-                SLEEP_BLUE
-            } else {
-                SLEEP_PALE
-            };
-            // Upper floating `z` (3x3 pixel glyph).
-            canvas.rect(12, z_top_y, 3, 1, z_color);
-            canvas.set(13, z_top_y + 1, z_color);
-            canvas.rect(12, z_top_y + 2, 3, 1, z_color);
-            // Secondary smaller trailing `z` dot when higher up.
-            if frame >= 1 {
-                canvas.set(11, (z_top_y + 3).min(7), SLEEP_PALE);
-                canvas.set(12, (z_top_y + 4).min(8), SLEEP_BLUE);
-            }
+            let (mx, my, mw, mh) = MARK_EXCLAMATION_RECT;
+            let bob_y = if frame.is_multiple_of(2) { 1 } else { 0 };
+            canvas.blit_region(
+                &sheets.misc,
+                mx,
+                my,
+                mw,
+                mh,
+                MARK_EXCLAMATION_DST_X,
+                bob_y,
+                1,
+                None,
+            );
         }
         BuddyPose::Alarmed => {
-            // Shaking braced paws.
-            canvas.rect(dx + 4, 13, 2, 2, palette.dark);
-            canvas.rect(dx + 9, 13, 2, 2, palette.dark);
-            // Flashing crimson `!` and alert sparks at top corners.
-            let spark_color = if frame.is_multiple_of(2) {
-                ALARM_RED
-            } else {
-                ALARM_BRIGHT
-            };
-            canvas.rect(14, 0, 2, 3, ALARM_RED);
-            canvas.rect(14, 4, 2, 1, spark_color);
-            if frame.is_multiple_of(2) {
-                canvas.set(0, 1, spark_color);
-                canvas.set(1, 2, ALARM_RED);
-            } else {
-                canvas.set(1, 0, spark_color);
-                canvas.set(0, 3, ALARM_RED);
-            }
+            let (mx, my, mw, mh) = MARK_QUESTION_RECT;
+            let shake_y = if frame.is_multiple_of(2) { 1 } else { 0 };
+            canvas.blit_region(
+                &sheets.misc,
+                mx,
+                my,
+                mw,
+                mh,
+                MARK_QUESTION_DST_X,
+                shake_y,
+                1,
+                Some(ALARM_QUESTION_TINT_RGB),
+            );
         }
+        BuddyPose::Typing | BuddyPose::Snoozing => {}
     }
+
+    Ok(canvas.into_buffer())
 }

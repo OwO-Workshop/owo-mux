@@ -48,12 +48,12 @@ fn create_session_assigns_buddy_focuses_it_and_rejects_unknown_host() -> Result<
     );
     assert_eq!(controller.buddies().len(), 1);
     assert_eq!(controller.buddies()[0].session_id, first_id);
-    assert_eq!(controller.buddies()[0].species, BuddySpecies::RedPanda);
+    assert_eq!(controller.buddies()[0].species, BuddySpecies::Mumbo);
 
     let second_id = controller.create_session(&HostId::new("mbp"), "claude".into(), None)?;
     assert_eq!(controller.active_session_id(), Some(second_id));
     assert_eq!(controller.buddies().len(), 2);
-    assert_eq!(controller.buddies()[1].species, BuddySpecies::Cat);
+    assert_eq!(controller.buddies()[1].species, BuddySpecies::Crypto);
     Ok(())
 }
 

@@ -29,7 +29,8 @@ pub use buddies::{
     MAX_BUDDY_NOTE_DISPLAY_CHARS, MAX_CUSTOM_NOTE_CHARS, MAX_CUSTOM_SPRITE_DIM,
     MAX_PILL_LABEL_CHARS, SNOOZING_FRAME_DURATION_MS, TYPING_FRAME_DURATION_MS,
     WAVING_FRAME_DURATION_MS, compact_pill_label, frame_index_at, frame_index_for_session,
-    parse_species_name, pose_for_status, species_index,
+    frame_index_for_species, frame_index_for_species_session, parse_species_name, pose_for_status,
+    species_index,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use control::SimControlServer;
@@ -50,8 +51,8 @@ pub use control::{
 pub use controller::CockpitController;
 pub use domain::{
     Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies, Host, HostId, HostKind,
-    KeepAliveState, Panel, PanelId, PanelSlot, Session, SessionId, SessionStatus, Ticket, TicketId,
-    TicketState,
+    KeepAliveState, PETS_SHEET_FRAME_COUNT, Panel, PanelId, PanelSlot, ROBOT_SHEET_FRAME_COUNT,
+    Session, SessionId, SessionStatus, Ticket, TicketId, TicketState,
 };
 pub use error::CoreError;
 pub use host_config::{

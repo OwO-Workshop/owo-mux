@@ -278,7 +278,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 12);
+    assert_eq!(tool_names.len(), 13);
     for expected in [
         "list_panels",
         "open_artifact",
@@ -286,6 +286,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "reload_panel",
         "set_layout",
         "set_theme",
+        "set_buddy_species",
         "set_buddy_sprite",
         "set_buddy_note",
         "list_sessions",
@@ -320,7 +321,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 15);
+    assert_eq!(opt_in_names.len(), 16);
     for orchestrate_tool in ["create_session", "dispatch_ticket", "send_keys"] {
         assert!(opt_in_names.contains(&orchestrate_tool));
     }
@@ -521,7 +522,42 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         ThemeColors::from_preset(ThemePreset::Nord).bg_window
     );
 
-    // 7. set_buddy_sprite (species, custom RGBA base64, and clear)
+    // 7a. set_buddy_species (Fitness Frenzy species name + trophy)
+    let mut species_args = BTreeMap::new();
+    species_args.insert("session_id".into(), JsonValue::Integer(1));
+    species_args.insert("species".into(), JsonValue::String("lil_coach".into()));
+    let species_resp = extract_tool_payload(&call_tool(
+        &mut server,
+        80,
+        "set_buddy_species",
+        JsonValue::Object(species_args),
+    )?)?;
+    assert_eq!(
+        species_resp.get("species").and_then(JsonValue::as_str),
+        Some("lil_coach")
+    );
+    let buddies_species = server
+        .backend()
+        .buddies()
+        .project_buddies(server.backend().runtime().controller(), 0);
+    assert_eq!(buddies_species[0].species, BuddySpecies::LilCoach);
+
+    let mut trophy_args = BTreeMap::new();
+    trophy_args.insert("session_id".into(), JsonValue::Integer(1));
+    trophy_args.insert("species".into(), JsonValue::String("diamond".into()));
+    let _ = extract_tool_payload(&call_tool(
+        &mut server,
+        81,
+        "set_buddy_species",
+        JsonValue::Object(trophy_args),
+    )?)?;
+    let buddies_trophy = server
+        .backend()
+        .buddies()
+        .project_buddies(server.backend().runtime().controller(), 0);
+    assert_eq!(buddies_trophy[0].species, BuddySpecies::Diamond);
+
+    // 7b. set_buddy_sprite (legacy alias, custom RGBA base64, and clear)
     let mut sprite_args = BTreeMap::new();
     sprite_args.insert("session_id".into(), JsonValue::Integer(1));
     sprite_args.insert("species".into(), JsonValue::String("capybara".into()));
@@ -535,7 +571,7 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         .backend()
         .buddies()
         .project_buddies(server.backend().runtime().controller(), 0);
-    assert_eq!(buddies[0].species, BuddySpecies::Capybara);
+    assert_eq!(buddies[0].species, BuddySpecies::Shiney);
 
     let mut custom = BTreeMap::new();
     custom.insert("width".into(), JsonValue::Integer(1));
@@ -594,12 +630,22 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         "list_sessions",
         JsonValue::Object(BTreeMap::new()),
     )?)?;
+    let sessions_arr = sessions_resp
+        .get("sessions")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing sessions array")?;
+    assert_eq!(sessions_arr.len(), 2);
     assert_eq!(
-        sessions_resp
-            .get("sessions")
-            .and_then(JsonValue::as_array)
-            .map(<[_]>::len),
-        Some(2)
+        sessions_arr[0]
+            .get("buddy_species")
+            .and_then(JsonValue::as_str),
+        Some("mumbo")
+    );
+    assert_eq!(
+        sessions_arr[1]
+            .get("buddy_species")
+            .and_then(JsonValue::as_str),
+        Some("crypto")
     );
 
     // 10. get_session_status

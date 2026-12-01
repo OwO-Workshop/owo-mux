@@ -13,11 +13,11 @@ A single persistent terminal process running on a Host—typically hosting an in
 _Avoid_: Chat, thread, tab, conversation
 
 **Panel**:
-A modular, dockable UI region inside the Code Buddy window (such as the Sidebar, Terminal, Animal Buddies sliver, Tickets panel, Artifact viewer, or custom visualization).
+A modular, dockable UI region inside the Code Buddy window (such as the Sidebar, Terminal, Buddies sliver, Tickets panel, Artifact viewer, or custom visualization).
 _Avoid_: Widget, view, window, plugin
 
 **Buddy**:
-The animated pixel-art animal representing a single Session inside the top-middle Animal Buddies sliver, visually reflecting that Session's live state and linked Ticket.
+The animated Fitness Frenzy pixel-art sprite pet (`Mumbo`, `Crypto`, `LilCoach`, `Jumper`, `Shiney`, `MrMelts`, `Cake`, `Caky3`, `MiniCoach`, plus trophy cups `Bronze`/`Silver`/`Gold`/`Diamond`) representing a single Session inside the top-middle Buddies sliver, visually reflecting that Session's live state and linked Ticket.
 _Avoid_: Avatar, mascot, sprite, pet
 
 **Ticket**:
