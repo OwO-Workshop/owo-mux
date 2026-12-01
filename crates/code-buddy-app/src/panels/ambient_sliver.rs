@@ -142,6 +142,10 @@ impl AmbientSliverHost {
     }
 
     /// Switches the active preset at runtime without reloading `WKWebView`.
+    ///
+    /// Writes `window.__codeBuddyAmbientPending` before calling `window.__codeBuddyAmbient` because
+    /// `wry` flushes queued `evaluate_script` calls on `didCommitNavigation` before deferred ES
+    /// module scripts execute.
     pub fn set_preset(&mut self, preset: AmbientPreset) {
         self.state.set_preset(preset);
         self.refresh_active_url();
@@ -215,7 +219,9 @@ impl AmbientSliverHost {
 
     /// Lazily mounts or resizes the child `wry::WebView` to match GPUI's non-overlapping sliver leaf rect.
     ///
-    /// Returns `true` when visible UI state (mount status or error message) changed and needs `cx.notify()`.
+    /// Builds with `.with_focused(false)` so mounting a persisted visible sliver never steals macOS
+    /// foreground activation. Returns `true` when visible UI state (mount status or error message)
+    /// changed and needs `cx.notify()`.
     pub fn sync_bounds(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> bool {
         if !self.state.is_visible() {
             let had_runtime = self.webview.is_some() || self.server.is_some();

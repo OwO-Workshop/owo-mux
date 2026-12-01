@@ -15,3 +15,4 @@ Pure-Rust domain model, state machine (`CockpitController`), runtime coordinator
 
 - `tmux_control` - pure-Rust streaming `tmux -C` / `-CC` wire-protocol parser, command encoders (`refresh-client -C`, `send-keys -H`, `capture-pane`, `pause-after`), and flow-control state machine.
 - `host_config` - strict `~/.config/code-buddy/config.toml` parser and OpenSSH `ControlMaster`/`ControlPersist` argument builder.
+- `ambient` - pure-Rust ambient visualization preset/state model, atomic `0o600` `ambient.json` persistence, and native 4-preset pixel shader (`Aurora Drift`, `Liquid Plasma`, `Breathing Moiré`, `Lava Flow`).

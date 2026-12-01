@@ -11,6 +11,7 @@ Native macOS Apple Silicon GPUI desktop shell (full-height Terminal, Left Sideba
 - `MacOsPowerAssertion` - implements `PowerAssertion` directly via macOS `IOKit` (`IOPMAssertionCreateWithDescription` with `kIOPMAssertPreventUserIdleSystemSleep`, `IOPSCopyPowerSourcesInfo`, `IOPSGetProvidingPowerSourceType`) and `CoreGraphics` (`CGGetOnlineDisplayList`, `CGDisplayIsBuiltin`) with RAII `Drop` cleanup and zero extra crates.
 - `UnixControlListener` / `UnixControlClient` (`control_socket`) - user-only `0o600` Unix domain socket server (`~/Library/Application Support/code-buddy/control.sock`, parent dir `0o700`, stale-socket cleanup with live-instance protection, server-side fail-closed `orchestrate` gate on `tools/call`, local 10-command `ctl/call` allowlist, non-blocking UI-loop heartbeat `"health"` RPC with dedicated overflow pool), `code-buddy mcp [--allow-orchestrate]` stdio MCP bridge, `code-buddy ctl` native JSON CLI, and `code-buddy health [--socket <path>]` JSON health CLI.
 - `BuddySpriteAtlas` (`buddy_sprites`) - embedded Fitness Frenzy pixel-art PNG sprite sheets (`pets.png`, `robot_spritesheet_full.png` with purple backdrop keying, `misc_sprite_sheet.png` `!`/`?` markers) composited onto a 32x32 logical canvas across 13 Buddy species (8 default rotation + `MiniCoach` + 4 trophy cups) x 4 poses x 7/8 frames, integer 2x nearest-neighbor upscaled to 64x64 Retina PNGs rendered directly on GPUI Metal with zero WebKit processes.
+- `AmbientSliverHost` (`panels/ambient_sliver`) - optional lazily-mounted `44 px` top-middle `wry` `WKWebView` sliver backed by an embedded Rust → WASM 4-preset engine (`Aurora Drift`, `Liquid Plasma`, `Breathing Moiré`, `Lava Flow`) served over `ArtifactServer`, auto-pausing on window blur/hidden and tearing down WebKit completely when toggled off.
 
 ## Build Notes
 
@@ -25,6 +26,7 @@ Native macOS Apple Silicon GPUI desktop shell (full-height Terminal, Left Sideba
 - `Cmd+Up` / `Cmd+Down` (or `Cmd+Option+Up` / `Cmd+Option+Down`) — focus previous / next Session
 - `Cmd+Shift+U` — focus next `NeedsAttention` Session
 - `Cmd+B` / `Cmd+Shift+T` — toggle collapsible Right Tickets Panel
+- `Cmd+Shift+V` — toggle optional top-middle ambient Rust → WASM visualization sliver
 - `Cmd+Shift+0` — reset Panel layout back to defaults
 - `Cmd+A` — select all visible terminal rows
 - `Cmd+C` / `Cmd+V` — copy active terminal selection / paste (with bracketed paste)
