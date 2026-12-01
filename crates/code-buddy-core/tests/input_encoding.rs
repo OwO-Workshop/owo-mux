@@ -155,6 +155,18 @@ fn format_dropped_paths_quotes_metacharacters_preserves_safe_paths_and_rejects_n
         format_dropped_paths(&[nul_path]),
         Err(DropPathError::ContainsNulByte)
     );
+    for bad_ctrl in [
+        "/tmp/bad\nname",
+        "/tmp/Icon\r",
+        "/tmp/ctrl\x03c",
+        "/tmp/esc\x1b[201~",
+        "/tmp/del\x7f",
+    ] {
+        assert_eq!(
+            format_shell_path(bad_ctrl),
+            Err(DropPathError::ContainsControlChar)
+        );
+    }
     assert_eq!(
         format_dropped_paths(&[PathBuf::from("")]),
         Err(DropPathError::EmptyPath)

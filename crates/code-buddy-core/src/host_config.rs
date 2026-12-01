@@ -231,11 +231,7 @@ impl RemoteHostConfig {
         }
 
         if let Some(dir) = &self.drop_staging_dir
-            && (dir.trim().is_empty()
-                || !dir.starts_with('/')
-                || dir
-                    .bytes()
-                    .any(|byte| byte == 0 || byte == b'\n' || byte == b'\r'))
+            && !is_valid_absolute_remote_dir(dir)
         {
             return Err(HostConfigError::InvalidField {
                 host_id: host_id.to_string(),
@@ -513,6 +509,63 @@ pub fn build_ssh_control_args(
     args.push(host.ssh_alias.clone());
     args.push(remote_command.to_string());
     Ok(args)
+}
+
+/// Returns `true` when `dir` is an absolute POSIX path starting with `'/'` and free of ASCII control characters (`RULE-027`).
+pub fn is_valid_absolute_remote_dir(dir: &str) -> bool {
+    dir.starts_with('/') && !dir.bytes().any(|byte| byte.is_ascii_control())
+}
+
+/// Builds non-interactive OpenSSH arguments for running a single remote command over a warm `ControlPersist` socket (`RULE-027`).
+///
+/// Uses `ControlMaster=no` with the Host's `ControlPath` when `remote_host_config` is present so
+/// auxiliary commands reuse an existing master without usurping mastership or colliding on `-L` forwards.
+pub fn build_ssh_multiplexed_command_args(
+    ssh_alias: &str,
+    remote_host_config: Option<&RemoteHostConfig>,
+    remote_command: &str,
+) -> Vec<String> {
+    let (alive_interval, alive_count) = match remote_host_config {
+        Some(config) => (
+            config.server_alive_interval_secs,
+            config.server_alive_count_max,
+        ),
+        None => (
+            DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
+            DEFAULT_SERVER_ALIVE_COUNT_MAX,
+        ),
+    };
+    let mut args = vec![
+        "-T".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        format!("ConnectTimeout={DEFAULT_SSH_CONNECT_TIMEOUT_SECS}"),
+        "-o".to_string(),
+        format!("ServerAliveInterval={alive_interval}"),
+        "-o".to_string(),
+        format!("ServerAliveCountMax={alive_count}"),
+    ];
+
+    if let Some(config) = remote_host_config {
+        let control_path = default_control_socket_path(config)
+            .to_string_lossy()
+            .into_owned();
+        let compression_value = if config.compression { "yes" } else { "no" };
+        args.extend([
+            "-o".to_string(),
+            "ControlMaster=no".to_string(),
+            "-o".to_string(),
+            format!("ControlPath={control_path}"),
+            "-o".to_string(),
+            format!("Compression={compression_value}"),
+        ]);
+    }
+
+    args.push("--".to_string());
+    args.push(ssh_alias.to_string());
+    args.push(remote_command.to_string());
+    args
 }
 
 /// Active TOML table state tracked while parsing `config.toml` for remote `[[hosts]]` / `[hosts.<id>]` entries.

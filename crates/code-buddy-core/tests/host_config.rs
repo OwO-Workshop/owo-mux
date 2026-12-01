@@ -209,6 +209,16 @@ fn rejects_missing_fields_duplicates_unknown_keys_and_malformed_toml_values() {
             ..
         })
     ));
+
+    let tab_staging_dir =
+        "[hosts.mini]\nssh_alias = \"mini\"\ndrop_staging_dir = \"/tmp/bad\\tdrop\"\n";
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(tab_staging_dir),
+        Err(HostConfigError::InvalidField {
+            field: "drop_staging_dir",
+            ..
+        })
+    ));
 }
 
 #[test]

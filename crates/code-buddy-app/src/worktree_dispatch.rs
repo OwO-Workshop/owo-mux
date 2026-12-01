@@ -5,9 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use code_buddy_core::{
-    CoreError, DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
-    DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DispatchPlan, Host, HostKind, REMOTE_HOMEBREW_PATH_PREFIX,
-    RemoteHostConfig, RepoSlug, WORKTREE_SETUP_HOOK_RELATIVE_PATH, default_control_socket_path,
+    CoreError, DispatchPlan, Host, HostKind, REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig,
+    RepoSlug, WORKTREE_SETUP_HOOK_RELATIVE_PATH, build_ssh_multiplexed_command_args,
     parse_github_remote_url,
 };
 
@@ -360,47 +359,7 @@ pub fn build_remote_git_probe_ssh_args(
     dir: &str,
 ) -> Vec<String> {
     let remote_cmd = build_remote_git_probe_command(dir);
-    let (alive_interval, alive_count) = match remote_host_config {
-        Some(config) => (
-            config.server_alive_interval_secs,
-            config.server_alive_count_max,
-        ),
-        None => (
-            DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
-            DEFAULT_SERVER_ALIVE_COUNT_MAX,
-        ),
-    };
-    let mut args = vec![
-        "-T".to_string(),
-        "-o".to_string(),
-        "BatchMode=yes".to_string(),
-        "-o".to_string(),
-        format!("ConnectTimeout={DEFAULT_SSH_CONNECT_TIMEOUT_SECS}"),
-        "-o".to_string(),
-        format!("ServerAliveInterval={alive_interval}"),
-        "-o".to_string(),
-        format!("ServerAliveCountMax={alive_count}"),
-    ];
-
-    if let Some(config) = remote_host_config {
-        let control_path = default_control_socket_path(config)
-            .to_string_lossy()
-            .into_owned();
-        let compression_value = if config.compression { "yes" } else { "no" };
-        args.extend([
-            "-o".to_string(),
-            "ControlMaster=no".to_string(),
-            "-o".to_string(),
-            format!("ControlPath={control_path}"),
-            "-o".to_string(),
-            format!("Compression={compression_value}"),
-        ]);
-    }
-
-    args.push("--".to_string());
-    args.push(ssh_alias.to_string());
-    args.push(remote_cmd);
-    args
+    build_ssh_multiplexed_command_args(ssh_alias, remote_host_config, &remote_cmd)
 }
 
 /// Classifies the exit status and output of a remote `ssh ... git remote get-url origin` probe.

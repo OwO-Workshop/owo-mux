@@ -462,7 +462,7 @@ fn runtime_sends_keys_and_reads_visible_text_for_specific_sessions() -> Result<(
 }
 
 #[test]
-fn dropped_path_paste_targets_captured_session_across_tab_switches_and_handles_closed_session()
+fn dropped_path_paste_targets_captured_session_across_session_switches_and_handles_closed_session()
 -> Result<(), CoreError> {
     let initial_size = TerminalSize::new(40, 10, 8, 16)?;
     let mut runtime = CockpitRuntime::new(

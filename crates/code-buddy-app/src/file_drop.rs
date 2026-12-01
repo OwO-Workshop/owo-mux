@@ -8,9 +8,8 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use code_buddy_core::{
-    CoreError, DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
-    DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DropPathError, RemoteHostConfig, default_control_socket_path,
-    format_shell_path, shell_single_quote,
+    DropPathError, RemoteHostConfig, build_ssh_multiplexed_command_args, format_shell_path,
+    is_valid_absolute_remote_dir, shell_single_quote,
 };
 
 /// Default remote temporary root preferred on Tabletop-mounted macOS workstations.
@@ -19,10 +18,10 @@ pub const DEFAULT_TABLETOP_TMP_DIR: &str = "/Volumes/Tabletop/.tmp";
 pub const DROP_STAGING_SUBDIR: &str = "code-buddy-drops";
 /// Stdout marker emitted by the remote staging script with the resolved absolute drop directory.
 const REMOTE_DROP_DIR_MARKER: &str = "CB_DROP_DIR:";
-/// Environment variable instructing macOS `bsdtar` to omit AppleDouble (`._*`) resource sidecars.
-const COPYFILE_DISABLE_ENV_KEY: &str = "COPYFILE_DISABLE";
-/// Value enabling `COPYFILE_DISABLE` for macOS `bsdtar`.
-const COPYFILE_DISABLE_ENV_VALUE: &str = "1";
+/// First numeric subdirectory name used when a drop contains colliding basenames (`2/`, `3/`, ...).
+const FIRST_COLLISION_SLOT_INDEX: u64 = 2;
+/// Maximum stderr bytes captured from local `tar` for diagnostics to keep memory usage bounded.
+const MAX_TRANSFER_STDERR_BYTES: u64 = 16 * 1024;
 
 /// Typed errors returned while validating or staging dropped files and folders (`PROG-069`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,9 +30,9 @@ pub enum FileDropError {
     EmptyDrop,
     /// A local or configured staging path failed validation before any transfer ran.
     InvalidPath { path: String, reason: String },
-    /// A dropped local file or directory was missing or unreadable before transfer started.
+    /// A dropped local file or directory was missing, special (FIFO/device), or unreadable before transfer started.
     LocalSourceUnavailable { path: String, message: String },
-    /// The generated or supplied unique drop identifier contained unsafe characters.
+    /// The generated or supplied unique drop identifier contained unsafe characters or overflowed.
     InvalidDropId(String),
     /// Local `tar` streaming or remote `ssh` extraction failed.
     TransferFailed { host: String, message: String },
@@ -68,16 +67,10 @@ impl From<DropPathError> for FileDropError {
     }
 }
 
-impl From<FileDropError> for CoreError {
-    fn from(value: FileDropError) -> Self {
-        CoreError::backend("terminal file drop", value.to_string())
-    }
-}
-
 /// Planned remote staging slot for one dropped local file or directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedDropEntry {
-    /// Local parent directory passed to `tar -C`.
+    /// Absolute local parent directory passed to `tar -C`.
     pub local_parent: PathBuf,
     /// Preserved original filename or directory basename.
     pub basename: String,
@@ -105,16 +98,26 @@ pub fn next_drop_id(sequence: u64) -> String {
     format!("drop-{epoch_ms}-{}-{sequence}", std::process::id())
 }
 
-/// Formats the non-blocking terminal status banner displayed while remote drop transfers are in flight.
-pub fn format_staging_status_banner(host_label: &str, active_count: usize) -> String {
-    if active_count <= 1 {
-        format!("Staging dropped file(s) to {host_label}...")
+/// Formats the non-blocking terminal status pill displayed while remote drop transfers are in flight.
+pub fn format_staging_status_banner(active_hosts: &[&str]) -> Option<String> {
+    let first = *active_hosts.first()?;
+    let active_count = active_hosts.len();
+    if active_count == 1 {
+        return Some(format!("Staging dropped file(s) to {first}..."));
+    }
+    if active_hosts.iter().all(|host| *host == first) {
+        Some(format!(
+            "Staging dropped file(s) to {first} ({active_count} active)..."
+        ))
     } else {
-        format!("Staging dropped file(s) to {host_label} ({active_count} active)...")
+        Some(format!(
+            "Staging dropped file(s) ({active_count} active)..."
+        ))
     }
 }
 
-/// Plans collision-free remote staging slots for `paths`, preserving every original basename.
+/// Plans collision-free remote staging slots for absolute local `paths`, preserving every original basename
+/// and isolating case-only basename collisions cleanly for case-insensitive APFS Hosts.
 pub fn plan_drop_entries(paths: &[PathBuf]) -> Result<Vec<StagedDropEntry>, FileDropError> {
     if paths.is_empty() {
         return Err(FileDropError::EmptyDrop);
@@ -132,10 +135,16 @@ pub fn plan_drop_entries(paths: &[PathBuf]) -> Result<Vec<StagedDropEntry>, File
                 reason: "path cannot be empty".into(),
             });
         }
-        if raw.as_bytes().contains(&0) {
+        if !path.is_absolute() {
             return Err(FileDropError::InvalidPath {
                 path: raw.to_string(),
-                reason: "path contains a NUL byte".into(),
+                reason: "path must be absolute".into(),
+            });
+        }
+        if raw.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err(FileDropError::InvalidPath {
+                path: raw.to_string(),
+                reason: "path contains an unsafe ASCII control character".into(),
             });
         }
         let basename = path
@@ -145,37 +154,39 @@ pub fn plan_drop_entries(paths: &[PathBuf]) -> Result<Vec<StagedDropEntry>, File
                 path: raw.to_string(),
                 reason: "path must name a file or folder (cannot be filesystem root)".into(),
             })?;
-        if basename.is_empty() || basename == "." || basename == ".." || basename.contains('/') {
-            return Err(FileDropError::InvalidPath {
+        let local_parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or_else(|| FileDropError::InvalidPath {
                 path: raw.to_string(),
-                reason: "path has an invalid basename".into(),
-            });
-        }
-        let local_parent = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
+                reason: "path must have a parent directory".into(),
+            })?
+            .to_path_buf();
         validated.push((local_parent, basename.to_string()));
     }
 
     let mut claimed_top_level: HashSet<String> = HashSet::with_capacity(validated.len());
     let mut is_duplicate = vec![false; validated.len()];
     for (idx, (_, basename)) in validated.iter().enumerate() {
-        if !claimed_top_level.insert(basename.clone()) {
+        if !claimed_top_level.insert(basename.to_lowercase()) {
             is_duplicate[idx] = true;
         }
     }
 
-    let mut next_slot: u64 = 2;
+    let mut next_slot = FIRST_COLLISION_SLOT_INDEX;
     let mut entries = Vec::with_capacity(validated.len());
     for ((local_parent, basename), duplicate) in validated.into_iter().zip(is_duplicate) {
         let slot_subdir = if duplicate {
             let mut candidate = next_slot.to_string();
             while !claimed_top_level.insert(candidate.clone()) {
-                next_slot = next_slot.saturating_add(1);
+                next_slot = next_slot.checked_add(1).ok_or_else(|| {
+                    FileDropError::InvalidDropId("collision slot overflow".into())
+                })?;
                 candidate = next_slot.to_string();
             }
-            next_slot = next_slot.saturating_add(1);
+            next_slot = next_slot
+                .checked_add(1)
+                .ok_or_else(|| FileDropError::InvalidDropId("collision slot overflow".into()))?;
             Some(candidate)
         } else {
             None
@@ -227,8 +238,8 @@ pub fn build_local_tar_args(entries: &[&StagedDropEntry]) -> Vec<OsString> {
     args
 }
 
-/// Builds the remote POSIX shell script that resolves the staging directory, creates `<base>/<drop_id>`,
-/// extracts the incoming `tar` archive from stdin, and prints `CB_DROP_DIR:<dest>`.
+/// Builds the remote POSIX shell script that enforces `umask 077`, resolves the staging directory,
+/// creates `<base>/<drop_id>`, extracts the incoming `tar` archive from stdin, and prints `CB_DROP_DIR:<dest>`.
 pub fn build_remote_staging_script(
     drop_id: &str,
     custom_staging_dir: Option<&str>,
@@ -237,8 +248,8 @@ pub fn build_remote_staging_script(
 
     let base_assignment = match custom_staging_dir {
         Some(custom) => {
-            validate_absolute_remote_dir(custom)?;
-            let quoted_custom = shell_single_quote(custom);
+            let normalized = normalize_remote_dir(custom)?;
+            let quoted_custom = shell_single_quote(normalized);
             format!("base={quoted_custom}")
         }
         None => {
@@ -250,8 +261,9 @@ pub fn build_remote_staging_script(
                    base={quoted_default_base}; \
                  else \
                    tmp_root=\"${{TMPDIR:-/tmp}}\"; \
-                   tmp_root=\"${{tmp_root%/}}\"; \
-                   base=\"${{tmp_root:-/}}/{DROP_STAGING_SUBDIR}\"; \
+                   case \"$tmp_root\" in /*) ;; *) tmp_root=/tmp ;; esac; \
+                   while [ \"$tmp_root\" != \"/\" ] && [ \"${{tmp_root%/}}\" != \"$tmp_root\" ]; do tmp_root=\"${{tmp_root%/}}\"; done; \
+                   if [ \"$tmp_root\" = \"/\" ]; then base=\"/{DROP_STAGING_SUBDIR}\"; else base=\"$tmp_root/{DROP_STAGING_SUBDIR}\"; fi; \
                  fi"
             )
         }
@@ -259,9 +271,9 @@ pub fn build_remote_staging_script(
 
     Ok(format!(
         "set -e; \
+         umask 077; \
          {base_assignment}; \
-         base=\"${{base%/}}\"; \
-         if [ \"$base\" = \"/\" ] || [ -z \"$base\" ]; then dest=\"/{drop_id}\"; else dest=\"$base/{drop_id}\"; fi; \
+         if [ \"$base\" = \"/\" ]; then dest=\"/{drop_id}\"; else dest=\"$base/{drop_id}\"; fi; \
          mkdir -p \"$dest\"; \
          tar -xf - -C \"$dest\"; \
          printf '{REMOTE_DROP_DIR_MARKER}%s\\n' \"$dest\""
@@ -284,7 +296,7 @@ pub fn build_remote_subdir_extract_script(
     };
     let quoted_target = shell_single_quote(&target_dir);
     Ok(format!(
-        "set -e; mkdir -p {quoted_target}; tar -xf - -C {quoted_target}"
+        "set -e; umask 077; mkdir -p {quoted_target}; tar -xf - -C {quoted_target}"
     ))
 }
 
@@ -294,47 +306,7 @@ pub fn build_remote_staging_ssh_args(
     remote_host_config: Option<&RemoteHostConfig>,
     remote_command: &str,
 ) -> Vec<String> {
-    let (alive_interval, alive_count) = match remote_host_config {
-        Some(config) => (
-            config.server_alive_interval_secs,
-            config.server_alive_count_max,
-        ),
-        None => (
-            DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
-            DEFAULT_SERVER_ALIVE_COUNT_MAX,
-        ),
-    };
-    let mut args = vec![
-        "-T".to_string(),
-        "-o".to_string(),
-        "BatchMode=yes".to_string(),
-        "-o".to_string(),
-        format!("ConnectTimeout={DEFAULT_SSH_CONNECT_TIMEOUT_SECS}"),
-        "-o".to_string(),
-        format!("ServerAliveInterval={alive_interval}"),
-        "-o".to_string(),
-        format!("ServerAliveCountMax={alive_count}"),
-    ];
-
-    if let Some(config) = remote_host_config {
-        let control_path = default_control_socket_path(config)
-            .to_string_lossy()
-            .into_owned();
-        let compression_value = if config.compression { "yes" } else { "no" };
-        args.extend([
-            "-o".to_string(),
-            "ControlMaster=no".to_string(),
-            "-o".to_string(),
-            format!("ControlPath={control_path}"),
-            "-o".to_string(),
-            format!("Compression={compression_value}"),
-        ]);
-    }
-
-    args.push("--".to_string());
-    args.push(ssh_alias.to_string());
-    args.push(remote_command.to_string());
-    args
+    build_ssh_multiplexed_command_args(ssh_alias, remote_host_config, remote_command)
 }
 
 /// Parses the resolved absolute remote drop directory from the `CB_DROP_DIR:<path>` marker line.
@@ -344,7 +316,7 @@ pub fn parse_remote_staging_dir(stdout: &str) -> Option<String> {
         .rev()
         .find_map(|line| line.strip_prefix(REMOTE_DROP_DIR_MARKER))
         .map(|raw| raw.trim_end_matches('\r'))
-        .filter(|path| !path.is_empty() && path.starts_with('/') && !path.as_bytes().contains(&0))
+        .filter(|path| is_valid_absolute_remote_dir(path))
         .map(ToString::to_string)
 }
 
@@ -402,7 +374,7 @@ where
             message: "remote host did not report staging directory path".into(),
         })?;
 
-    for entry in entries.iter().filter(|entry| entry.slot_subdir.is_some()) {
+    for entry in &entries {
         if let Some(slot_subdir) = entry.slot_subdir.as_deref() {
             let sub_script = build_remote_subdir_extract_script(&remote_drop_dir, slot_subdir)?;
             let _ = stream_tar_batch(&[entry], host_display_label, build_receiver(&sub_script))?;
@@ -422,7 +394,7 @@ where
     })
 }
 
-/// Checks that every dropped local file or folder exists and is readable before starting remote transfer (`PROG-064`).
+/// Checks that every dropped local path is an existing, readable regular file or directory before starting transfer (`PROG-064`).
 fn validate_local_sources(paths: &[PathBuf]) -> Result<(), FileDropError> {
     for path in paths {
         let meta = fs::metadata(path).map_err(|err| FileDropError::LocalSourceUnavailable {
@@ -434,17 +406,22 @@ fn validate_local_sources(paths: &[PathBuf]) -> Result<(), FileDropError> {
                 path: path.display().to_string(),
                 message: err.to_string(),
             })?;
-        } else {
+        } else if meta.is_file() {
             fs::File::open(path).map_err(|err| FileDropError::LocalSourceUnavailable {
                 path: path.display().to_string(),
                 message: err.to_string(),
             })?;
+        } else {
+            return Err(FileDropError::LocalSourceUnavailable {
+                path: path.display().to_string(),
+                message: "only regular files and directories can be staged".into(),
+            });
         }
     }
     Ok(())
 }
 
-/// Pipes `tar -H -cf -` for `batch` directly into `receiver`'s stdin without deadlocking on stderr, checking both exit statuses.
+/// Pipes `tar -H -cf -` for `batch` directly into `receiver`'s stdin without deadlocking on pipe FDs or stderr.
 fn stream_tar_batch(
     batch: &[&StagedDropEntry],
     host_display_label: &str,
@@ -452,7 +429,7 @@ fn stream_tar_batch(
 ) -> Result<String, FileDropError> {
     let tar_args = build_local_tar_args(batch);
     let mut tar_child = Command::new("tar")
-        .env(COPYFILE_DISABLE_ENV_KEY, COPYFILE_DISABLE_ENV_VALUE)
+        .env("COPYFILE_DISABLE", "1")
         .args(&tar_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -481,6 +458,7 @@ fn stream_tar_batch(
     {
         Ok(child) => child,
         Err(err) => {
+            drop(receiver);
             let _ = tar_child.kill();
             let _ = tar_child.wait();
             return Err(FileDropError::TransferFailed {
@@ -489,17 +467,26 @@ fn stream_tar_batch(
             });
         }
     };
+    drop(receiver);
 
     let (receiver_result, tar_status_result, tar_stderr_bytes) = std::thread::scope(|scope| {
         let stderr_reader = scope.spawn(move || -> Vec<u8> {
             let mut buffer = Vec::new();
-            if let Some(mut reader) = tar_stderr {
-                let _ = reader.read_to_end(&mut buffer);
+            if let Some(reader) = tar_stderr {
+                let _ = reader
+                    .take(MAX_TRANSFER_STDERR_BYTES)
+                    .read_to_end(&mut buffer);
             }
             buffer
         });
 
         let receiver_out = receiver_child.wait_with_output();
+        let receiver_failed = receiver_out
+            .as_ref()
+            .map_or(true, |output| !output.status.success());
+        if receiver_failed {
+            let _ = tar_child.kill();
+        }
         let tar_status = tar_child.wait();
         let stderr_bytes = stderr_reader.join().unwrap_or_default();
         (receiver_out, tar_status, stderr_bytes)
@@ -511,8 +498,12 @@ fn stream_tar_batch(
     })?;
 
     if !receiver_output.status.success() {
-        let detail = extract_output_detail(&receiver_output.stderr, &receiver_output.stdout)
+        let remote_detail = extract_output_detail(&receiver_output.stderr, &receiver_output.stdout)
             .unwrap_or_else(|| format!("remote transfer exited with {}", receiver_output.status));
+        let detail = match extract_output_detail(&tar_stderr_bytes, &[]) {
+            Some(local_detail) => format!("{remote_detail} (local tar: {local_detail})"),
+            None => remote_detail,
+        };
         return Err(FileDropError::TransferFailed {
             host: host_display_label.to_string(),
             message: detail,
@@ -547,26 +538,15 @@ fn validate_drop_id(drop_id: &str) -> Result<(), FileDropError> {
     Ok(())
 }
 
-/// Validates an absolute remote staging root path before interpolating it into a shell command.
-fn validate_absolute_remote_dir(dir: &str) -> Result<(), FileDropError> {
-    if dir.trim().is_empty()
-        || !dir.starts_with('/')
-        || dir
-            .bytes()
-            .any(|byte| byte == 0 || byte == b'\n' || byte == b'\r')
-    {
+/// Validates and strips trailing slashes (preserving `"/"`) from an absolute remote staging path.
+fn normalize_remote_dir(dir: &str) -> Result<&str, FileDropError> {
+    if !is_valid_absolute_remote_dir(dir) {
         return Err(FileDropError::InvalidPath {
             path: dir.to_string(),
             reason: "remote staging directory must be an absolute path without control characters"
                 .into(),
         });
     }
-    Ok(())
-}
-
-/// Validates and strips trailing slashes (preserving `"/"`) from a resolved remote drop directory path.
-fn normalize_remote_dir(dir: &str) -> Result<&str, FileDropError> {
-    validate_absolute_remote_dir(dir)?;
     let trimmed = dir.trim_end_matches('/');
     if trimmed.is_empty() {
         Ok("/")

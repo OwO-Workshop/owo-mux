@@ -78,6 +78,8 @@ const SCROLL_LINES_MULTIPLIER: f32 = 3.0;
 const MAX_SCROLL_LINES_PER_EVENT: isize = 200;
 /// Starting counter for numbered Session labels spawned after the initial Session.
 const INITIAL_SESSION_LABEL_NUMBER: u64 = 2;
+/// Starting monotonic sequence counter used to generate collision-free remote file-drop directory IDs.
+const INITIAL_FILE_DROP_SEQUENCE: u64 = 1;
 /// Background polling interval for checking local HTML / Rust → WASM hot-reload changes off the UI thread.
 const ARTIFACT_HOT_RELOAD_INTERVAL: Duration = Duration::from_millis(350);
 /// Maximum wait for the GPUI main thread to execute a queued control command before returning a timeout error.
@@ -457,7 +459,7 @@ impl CockpitShell {
             registered_wasm_panels: BTreeMap::new(),
             active_wasm_panel_id: None,
             in_flight_dispatches: HashSet::new(),
-            next_file_drop_sequence: 1,
+            next_file_drop_sequence: INITIAL_FILE_DROP_SEQUENCE,
             in_flight_remote_drops: BTreeMap::new(),
             pending_terminal_focus: false,
             window_handle,
@@ -3156,11 +3158,8 @@ impl CockpitShell {
 
         match host_snapshot.kind {
             HostKind::Local => match format_dropped_paths(&dropped_paths) {
-                Ok(formatted) if !formatted.is_empty() => {
-                    self.deliver_dropped_paste_to_session(target_session_id, &formatted);
-                    cx.notify();
-                }
-                Ok(_) => {
+                Ok(formatted) => {
+                    self.deliver_dropped_paste_to_session(target_session_id, &formatted, true);
                     cx.notify();
                 }
                 Err(err) => {
@@ -3170,12 +3169,16 @@ impl CockpitShell {
             },
             HostKind::RemoteSsh { alias } => {
                 let drop_seq = self.next_file_drop_sequence;
-                self.next_file_drop_sequence = self.next_file_drop_sequence.saturating_add(1);
+                let Some(next_seq) = self.next_file_drop_sequence.checked_add(1) else {
+                    self.last_error = Some(CoreError::ArithmeticOverflow.to_string());
+                    cx.notify();
+                    return;
+                };
+                self.next_file_drop_sequence = next_seq;
                 let drop_id = next_drop_id(drop_seq);
                 let host_label = host_snapshot.id.as_str().to_string();
                 let remote_config = self.remote_host_configs.get(&host_snapshot.id).cloned();
 
-                self.last_error = None;
                 self.in_flight_remote_drops
                     .insert(drop_seq, host_label.clone());
                 cx.notify();
@@ -3201,6 +3204,7 @@ impl CockpitShell {
                                 shell.deliver_dropped_paste_to_session(
                                     target_session_id,
                                     &staged.formatted_paste,
+                                    false,
                                 );
                             }
                             Err(err) => {
@@ -3215,27 +3219,22 @@ impl CockpitShell {
         }
     }
 
-    /// Pastes formatted dropped paths into `target_session_id`, ignoring closed sessions safely and
-    /// preserving text selections in other tabs.
+    /// Pastes formatted dropped paths into `target_session_id`, ignoring closed Sessions safely and
+    /// preserving text selections in other Sessions.
     fn deliver_dropped_paste_to_session(
         &mut self,
         target_session_id: SessionId,
         formatted_paths: &str,
+        clear_error_on_success: bool,
     ) {
-        if self
-            .runtime
-            .controller()
-            .session(target_session_id)
-            .is_none()
-        {
-            return;
-        }
         match self
             .runtime
             .send_paste_to_session(target_session_id, formatted_paths)
         {
             Ok(_) => {
-                self.last_error = None;
+                if clear_error_on_success {
+                    self.last_error = None;
+                }
                 if self.runtime.controller().active_session_id() == Some(target_session_id) {
                     self.snapshot_dirty = true;
                     self.terminal_selection.clear();
@@ -3600,13 +3599,12 @@ impl CockpitShell {
         let selection_colors = terminal_selection_colors(colors);
         let shell_entity = cx.entity().clone();
         let has_active_session = self.runtime.controller().active_session_id().is_some();
-        let drop_status_banner =
-            self.in_flight_remote_drops
-                .values()
-                .next_back()
-                .map(|host_label| {
-                    format_staging_status_banner(host_label, self.in_flight_remote_drops.len())
-                });
+        let active_drop_hosts: Vec<&str> = self
+            .in_flight_remote_drops
+            .values()
+            .map(String::as_str)
+            .collect();
+        let drop_status_banner = format_staging_status_banner(&active_drop_hosts);
 
         let terminal_surface = canvas(
             move |bounds, window, cx| {
@@ -3634,6 +3632,7 @@ impl CockpitShell {
 
         div()
             .id("center-terminal-panel")
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -3680,21 +3679,6 @@ impl CockpitShell {
                         .child(error_msg),
                 )
             })
-            .when_some(drop_status_banner, |el, status_msg| {
-                el.child(
-                    div()
-                        .id("terminal-file-drop-status")
-                        .flex_shrink_0()
-                        .px_3()
-                        .py_1()
-                        .bg(rgb(colors.bg_surface_active))
-                        .border_b_1()
-                        .border_color(rgb(colors.border_accent))
-                        .text_xs()
-                        .text_color(rgb(colors.text_primary))
-                        .child(status_msg),
-                )
-            })
             .child(if has_active_session {
                 div()
                     .id("terminal-surface-wrapper")
@@ -3723,6 +3707,25 @@ impl CockpitShell {
                     .text_sm()
                     .text_color(rgb(colors.text_secondary))
                     .child("Press ⌘N to start a local interactive Terminal Session.")
+            })
+            .when_some(drop_status_banner, |el, status_msg| {
+                el.child(
+                    div()
+                        .id("terminal-file-drop-status")
+                        .absolute()
+                        .top_2()
+                        .right_3()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(colors.bg_surface_active))
+                        .border_1()
+                        .border_color(rgb(colors.border_accent))
+                        .shadow_md()
+                        .text_xs()
+                        .text_color(rgb(colors.text_primary))
+                        .child(status_msg),
+                )
             })
     }
     fn render_terminal_context_menu(

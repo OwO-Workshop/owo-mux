@@ -67,7 +67,8 @@ pub use host_config::{
     DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
     DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_TMUX_SESSION_NAME, HostConfigError, LocalHostConfig,
     MAX_CONTROL_PATH_BYTES, REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig,
-    build_remote_tmux_command, build_ssh_control_args, default_control_socket_path,
+    build_remote_tmux_command, build_ssh_control_args, build_ssh_multiplexed_command_args,
+    default_control_socket_path, is_valid_absolute_remote_dir,
 };
 pub use input::{
     DropPathError, KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes,

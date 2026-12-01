@@ -1,8 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::error::CoreError;
-
 /// ASCII Escape byte (`ESC`, 0x1B) used for CSI, SS3, and Meta prefixes.
 const ASCII_ESC: u8 = 0x1B;
 /// ASCII Delete byte (`DEL`, 0x7F) sent by macOS Backspace in terminals.
@@ -209,6 +207,8 @@ pub enum DropPathError {
     EmptyPath,
     /// A dropped path contained a NUL (`\0`) byte that cannot appear in POSIX paths.
     ContainsNulByte,
+    /// A dropped path contained an ASCII control character (such as `\r`, `\n`, `\x03`, or `\x1b`) that could inject terminal control input.
+    ContainsControlChar,
     /// A dropped path contained non-UTF-8 bytes that cannot be represented losslessly as terminal text.
     NonUtf8Path,
 }
@@ -218,18 +218,15 @@ impl fmt::Display for DropPathError {
         match self {
             Self::EmptyPath => write!(f, "dropped path cannot be empty"),
             Self::ContainsNulByte => write!(f, "dropped path contains an invalid NUL byte"),
+            Self::ContainsControlChar => {
+                write!(f, "dropped path contains an unsafe ASCII control character")
+            }
             Self::NonUtf8Path => write!(f, "dropped path contains non-UTF-8 bytes"),
         }
     }
 }
 
 impl std::error::Error for DropPathError {}
-
-impl From<DropPathError> for CoreError {
-    fn from(value: DropPathError) -> Self {
-        CoreError::backend("dropped path formatting", value.to_string())
-    }
-}
 
 /// Wraps `input` in POSIX single quotes (`'...'`), escaping embedded single quotes safely (`RULE-027`).
 pub fn shell_single_quote(input: &str) -> String {
@@ -247,13 +244,16 @@ pub fn shell_single_quote(input: &str) -> String {
 }
 
 /// Formats a single path string for safe POSIX shell pasting: leaves `[A-Za-z0-9_./:@%+=,-]+`
-/// unquoted, POSIX single-quotes anything else, and rejects empty strings or NUL bytes.
+/// unquoted, POSIX single-quotes anything else, and rejects empty strings, NUL bytes, or ASCII control bytes.
 pub fn format_shell_path(raw: &str) -> Result<String, DropPathError> {
     if raw.is_empty() {
         return Err(DropPathError::EmptyPath);
     }
     if raw.as_bytes().contains(&0) {
         return Err(DropPathError::ContainsNulByte);
+    }
+    if raw.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(DropPathError::ContainsControlChar);
     }
     if raw.bytes().all(is_safe_unquoted_shell_path_byte) {
         Ok(raw.to_string())
