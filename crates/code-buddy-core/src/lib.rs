@@ -1,6 +1,7 @@
 //! Pure-Rust domain model, state machine, and port traits for Code Buddy.
 
 mod artifacts;
+mod buddies;
 mod controller;
 mod domain;
 mod error;
@@ -18,6 +19,13 @@ pub use artifacts::{
     ArtifactError, ArtifactKind, ArtifactResolver, DEFAULT_ENTRY_FILENAME, DirectoryFingerprint,
     ResolvedArtifact, ResolvedAsset, WebViewBounds, compute_artifact_fingerprint,
     encode_url_path_segments, is_allowed_navigation_url, mime_type_for_path,
+};
+pub use buddies::{
+    ALARMED_FRAME_DURATION_MS, BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyError,
+    BuddyPose, BuddySpriteOverride, BuddyStateController, BuddyViewState, CustomSpriteGrid,
+    MAX_CUSTOM_NOTE_CHARS, MAX_CUSTOM_SPRITE_DIM, MAX_PILL_LABEL_CHARS, SNOOZING_FRAME_DURATION_MS,
+    TYPING_FRAME_DURATION_MS, WAVING_FRAME_DURATION_MS, compact_pill_label, frame_index_at,
+    frame_index_for_session, parse_species_name, pose_for_status, species_index,
 };
 pub use controller::CockpitController;
 pub use domain::{

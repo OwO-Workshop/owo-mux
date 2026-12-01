@@ -3,10 +3,10 @@ use std::time::{Duration, Instant};
 use std::collections::{BTreeMap, HashSet};
 
 use code_buddy_core::{
-    CockpitRuntime, CodeBuddyConfig, CoreError, Host, HostId, HostKind, KeepAliveController,
-    KeyModifiers, PanelSlot, RepoSlug, SessionId, TerminalKeyInput, TerminalScroll, TerminalSize,
-    TerminalSnapshot, TicketFilter, TicketId, TicketRecord, TicketsConfig, group_tickets,
-    merge_watched_repos,
+    BuddyStateController, CockpitRuntime, CodeBuddyConfig, CoreError, Host, HostId, HostKind,
+    KeepAliveController, KeyModifiers, PanelSlot, RepoSlug, SessionId, TerminalKeyInput,
+    TerminalScroll, TerminalSize, TerminalSnapshot, TicketFilter, TicketId, TicketRecord,
+    TicketsConfig, group_tickets, merge_watched_repos,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, Pixels, ScrollDelta,
@@ -14,6 +14,7 @@ use gpui::{
 };
 
 use crate::JumpNextAttention;
+use crate::buddy_sprites::BuddySpriteAtlas;
 use crate::gh_tickets::load_tickets_config;
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
@@ -63,11 +64,14 @@ type LiveRuntime = CockpitRuntime<MultiHostSessionBackend, GhosttyTerminalBacken
 ///
 /// Hosts the four canonical Panel slots:
 /// 1. Left Sidebar Panel (Hosts & Sessions)
-/// 2. Top-Middle Animal Buddies placeholder sliver
+/// 2. Top-Middle Animal Buddies GPUI Metal sliver
 /// 3. Center interactive raw Terminal Panel
 /// 4. Collapsible Right Tickets Panel
 pub struct CockpitShell {
     runtime: LiveRuntime,
+    buddy_controller: BuddyStateController,
+    buddy_sprites: BuddySpriteAtlas,
+    last_buddy_frame_signature: u64,
     keep_alive: KeepAliveController<MacOsPowerAssertion>,
     keep_alive_popover_open: bool,
     keep_alive_error: Option<String>,
@@ -212,6 +216,14 @@ impl CockpitShell {
                         shell.power_poll_ticks = 0;
                     }
 
+                    let buddy_signature = shell
+                        .buddy_controller
+                        .frame_signature(shell.runtime.controller(), now_ms);
+                    if buddy_signature != shell.last_buddy_frame_signature {
+                        shell.last_buddy_frame_signature = buddy_signature;
+                        should_notify = true;
+                    }
+
                     if should_notify {
                         cx.notify();
                     }
@@ -258,6 +270,9 @@ impl CockpitShell {
 
         let mut shell = Self {
             runtime,
+            buddy_controller: BuddyStateController::new(),
+            buddy_sprites: BuddySpriteAtlas::new(),
+            last_buddy_frame_signature: 0,
             keep_alive,
             keep_alive_popover_open: false,
             keep_alive_error: None,
@@ -389,6 +404,8 @@ impl CockpitShell {
         if let Err(err) = self.runtime.close_session(session_id) {
             self.last_error = Some(err.to_string());
         } else {
+            self.buddy_controller
+                .prune_closed_sessions(self.runtime.controller().sessions());
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
@@ -1515,6 +1532,17 @@ impl Render for CockpitShell {
             .summary(controller.hosts(), controller.sessions());
         let popover_open = self.keep_alive_popover_open;
         let keep_alive_error = self.keep_alive_error.clone();
+        let now_ms = self.elapsed_ms();
+        let buddies_panel = render_buddies_sliver_panel(
+            controller,
+            &self.buddy_controller,
+            &mut self.buddy_sprites,
+            now_ms,
+            &keep_alive_summary,
+            popover_open,
+            window,
+            cx,
+        );
 
         div()
             .id("code-buddy-root")
@@ -1545,12 +1573,7 @@ impl Render for CockpitShell {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(render_buddies_sliver_panel(
-                        controller,
-                        &keep_alive_summary,
-                        popover_open,
-                        cx,
-                    ))
+                    .child(buddies_panel)
                     .child(
                         div()
                             .flex_1()

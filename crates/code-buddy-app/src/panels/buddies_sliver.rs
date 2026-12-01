@@ -1,8 +1,15 @@
-use code_buddy_core::{
-    ClamshellBehavior, CockpitController, KeepAliveSummary, PanelSlot, lid_safe_badge_label,
-};
-use gpui::{Context, FontWeight, MouseButton, SharedString, div, prelude::*, px, rgb};
+use std::sync::Arc;
 
+use code_buddy_core::{
+    BuddyStateController, BuddyViewState, ClamshellBehavior, CockpitController, KeepAliveSummary,
+    PanelSlot, SessionStatus,
+};
+use gpui::{
+    Context, FontWeight, Image, MouseButton, RenderImage, SharedString, Window, div, img,
+    prelude::*, px, rgb,
+};
+
+use crate::buddy_sprites::{BUDDY_SPRITE_LOGICAL_PX, BuddySpriteAtlas};
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::status_color;
 use crate::theme;
@@ -16,17 +23,42 @@ const KEEP_ALIVE_POPOVER_TOP_OFFSET_PX: f32 =
     theme::BUDDIES_SLIVER_HEIGHT_PX + KEEP_ALIVE_POPOVER_VERTICAL_GAP_PX;
 /// Horizontal inset aligning the Keep Alive popover with the top-right chrome padding.
 const KEEP_ALIVE_POPOVER_RIGHT_OFFSET_PX: f32 = 12.0;
+/// Height in logical pixels of the compact Ticket/project pill underneath each Buddy sprite.
+const BUDDY_PILL_HEIGHT_PX: f32 = 14.0;
+/// Font size in logical pixels for the compact Ticket/project pill underneath each Buddy sprite.
+const BUDDY_PILL_FONT_PX: f32 = 10.0;
+/// Line height in logical pixels for the compact Ticket/project pill text.
+const BUDDY_PILL_LINE_HEIGHT_PX: f32 = 12.0;
+/// Diameter in logical pixels of the live status dot inside the compact Ticket/project pill.
+const BUDDY_PILL_DOT_PX: f32 = 5.0;
+/// Vertical gap in logical pixels between the pixel-art Buddy sprite and its compact Ticket/project pill.
+const BUDDY_CARD_VERTICAL_GAP_PX: f32 = 1.0;
+/// Vertical padding in logical pixels inside each Buddy card so sprite + pill fit inside the 56 px sliver.
+const BUDDY_CARD_PAD_Y_PX: f32 = 1.0;
+/// Horizontal padding in logical pixels inside each Buddy card.
+const BUDDY_CARD_PAD_X_PX: f32 = 6.0;
+/// Minimum width in logical pixels of a Buddy card so short labels like `#9` stay easy to click.
+const BUDDY_CARD_MIN_WIDTH_PX: f32 = 58.0;
+/// Font size in logical pixels for compact inline metadata badges (Lid-safe host and custom note).
+const BUDDY_META_FONT_PX: f32 = 9.0;
+/// Line height in logical pixels for compact inline metadata badges.
+const BUDDY_META_LINE_HEIGHT_PX: f32 = 11.0;
 
-/// Renders the Top-Middle Animal Buddies sliver, remote Lid-safe badges, Keep Alive toggle, and Tickets toggle.
+/// Renders the Top-Middle Animal Buddies GPUI Metal sliver, remote Lid-safe badges, Keep Alive toggle, and Tickets toggle.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_buddies_sliver_panel(
     controller: &CockpitController,
+    buddy_controller: &BuddyStateController,
+    sprite_atlas: &mut BuddySpriteAtlas,
+    now_ms: u64,
     keep_alive: &KeepAliveSummary,
     popover_open: bool,
+    window: &mut Window,
     cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
-    let active_id = controller.active_session_id();
+) -> impl IntoElement + use<> {
     let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
     let keep_alive_accent = clamshell_accent_color(keep_alive.clamshell_behavior);
+    let buddies = buddy_controller.project_buddies(controller, now_ms);
 
     let mut buddy_strip = div()
         .id("buddies-strip-scroll")
@@ -37,73 +69,9 @@ pub(crate) fn render_buddies_sliver_panel(
         .min_w_0()
         .overflow_x_scroll();
 
-    for session in controller.sessions() {
-        let session_id = session.id;
-        let is_active = active_id == Some(session_id);
-        let buddy_label = controller
-            .buddy_for_session(session_id)
-            .map_or("Buddy", |buddy| buddy.species.label());
-        let lid_safe_badge = controller
-            .hosts()
-            .iter()
-            .find(|host| host.id == session.host_id)
-            .and_then(lid_safe_badge_label);
-
-        buddy_strip = buddy_strip.child(
-            div()
-                .id(SharedString::from(format!(
-                    "buddy-pill-{}",
-                    session_id.raw()
-                )))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .px_2p5()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .border_1()
-                .border_color(if is_active {
-                    rgb(theme::BORDER_ACCENT)
-                } else {
-                    rgb(theme::BORDER_SUBTLE)
-                })
-                .bg(if is_active {
-                    rgb(theme::BG_SURFACE_ACTIVE)
-                } else {
-                    rgb(theme::BG_SURFACE)
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |shell, _, window, cx| {
-                        shell.focus_session_by_id(session_id, window, cx);
-                    }),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .size(px(theme::BUDDY_STATUS_DOT_PX))
-                        .rounded_full()
-                        .bg(rgb(status_color(session.status))),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme::TEXT_PRIMARY))
-                        .child(buddy_label),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child(session.title.clone()),
-                )
-                .when_some(lid_safe_badge, |el, badge_label| {
-                    el.child(render_lid_safe_badge(badge_label))
-                }),
-        );
+    for buddy in buddies {
+        let sprite_image = resolve_buddy_sprite_image(&buddy, sprite_atlas, window, cx);
+        buddy_strip = buddy_strip.child(render_buddy_card(&buddy, sprite_image, cx));
     }
 
     if controller.sessions().is_empty() {
@@ -243,6 +211,167 @@ pub(crate) fn render_buddies_sliver_panel(
                         }),
                 ),
         )
+}
+
+enum ResolvedBuddyImage {
+    Render(Arc<RenderImage>),
+    Pending(Arc<Image>),
+}
+
+fn resolve_buddy_sprite_image(
+    buddy: &BuddyViewState,
+    sprite_atlas: &mut BuddySpriteAtlas,
+    window: &mut Window,
+    cx: &mut Context<CockpitShell>,
+) -> ResolvedBuddyImage {
+    let target_image = if let Some(custom_grid) = buddy.custom_sprite.as_ref() {
+        sprite_atlas.custom_image(custom_grid).unwrap_or_else(|_| {
+            sprite_atlas.builtin_image(buddy.species, buddy.pose, buddy.frame_index)
+        })
+    } else {
+        // Pre-warm all 4 frames for the active pose into GPUI's Metal atlas so animation never flickers.
+        for frame_image in sprite_atlas.pose_frames(buddy.species, buddy.pose) {
+            let _ = frame_image.use_render_image(window, cx);
+        }
+        sprite_atlas.builtin_image(buddy.species, buddy.pose, buddy.frame_index)
+    };
+
+    match target_image.clone().use_render_image(window, cx) {
+        Some(render_image) => ResolvedBuddyImage::Render(render_image),
+        None => ResolvedBuddyImage::Pending(target_image),
+    }
+}
+
+fn render_buddy_card(
+    buddy: &BuddyViewState,
+    sprite_image: ResolvedBuddyImage,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let session_id = buddy.session_id;
+    let border_hex = if buddy.is_active {
+        theme::BORDER_ACCENT
+    } else if buddy.unread_attention {
+        theme::STATUS_ATTENTION
+    } else if buddy.status == SessionStatus::Error {
+        theme::STATUS_ERROR
+    } else {
+        theme::BORDER_SUBTLE
+    };
+    let bg_hex = if buddy.is_active {
+        theme::BG_SURFACE_ACTIVE
+    } else {
+        theme::BG_SURFACE
+    };
+
+    let sprite_element = match sprite_image {
+        ResolvedBuddyImage::Render(render_image) => img(render_image)
+            .flex_shrink_0()
+            .size(px(BUDDY_SPRITE_LOGICAL_PX)),
+        ResolvedBuddyImage::Pending(pending_image) => img(pending_image)
+            .flex_shrink_0()
+            .size(px(BUDDY_SPRITE_LOGICAL_PX)),
+    };
+
+    let has_side_meta = buddy.lid_safe_badge.is_some() || buddy.note.is_some();
+
+    let mut top_row = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .child(sprite_element);
+
+    if has_side_meta {
+        let mut meta_col = div().flex().flex_col().items_start().gap_0p5();
+        if let Some(badge_label) = buddy.lid_safe_badge.clone() {
+            meta_col = meta_col.child(render_compact_lid_safe_badge(badge_label));
+        }
+        if let Some(note) = buddy.note.clone() {
+            meta_col = meta_col.child(
+                div()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(rgb(theme::BG_WINDOW))
+                    .text_size(px(BUDDY_META_FONT_PX))
+                    .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child(note),
+            );
+        }
+        top_row = top_row.child(meta_col);
+    }
+
+    div()
+        .id(SharedString::from(format!(
+            "buddy-pill-{}",
+            session_id.raw()
+        )))
+        .flex_shrink_0()
+        .min_w(px(BUDDY_CARD_MIN_WIDTH_PX))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(BUDDY_CARD_VERTICAL_GAP_PX))
+        .px(px(BUDDY_CARD_PAD_X_PX))
+        .py(px(BUDDY_CARD_PAD_Y_PX))
+        .rounded_md()
+        .cursor_pointer()
+        .border_1()
+        .border_color(rgb(border_hex))
+        .bg(rgb(bg_hex))
+        .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |shell, _, window, cx| {
+                shell.focus_session_by_id(session_id, window, cx);
+            }),
+        )
+        .child(top_row)
+        .child(
+            div()
+                .h(px(BUDDY_PILL_HEIGHT_PX))
+                .px_1p5()
+                .rounded_sm()
+                .bg(rgb(theme::BG_WINDOW))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(BUDDY_PILL_DOT_PX))
+                        .rounded_full()
+                        .bg(rgb(status_color(buddy.status))),
+                )
+                .child(
+                    div()
+                        .text_size(px(BUDDY_PILL_FONT_PX))
+                        .line_height(px(BUDDY_PILL_LINE_HEIGHT_PX))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if buddy.is_active {
+                            rgb(theme::TEXT_PRIMARY)
+                        } else {
+                            rgb(theme::TEXT_SECONDARY)
+                        })
+                        .child(buddy.pill_label.clone()),
+                ),
+        )
+}
+
+fn render_compact_lid_safe_badge(label: String) -> impl IntoElement {
+    div()
+        .px_1()
+        .rounded_sm()
+        .bg(rgb(theme::BG_PANEL))
+        .border_1()
+        .border_color(rgb(theme::STATUS_RUNNING))
+        .text_size(px(BUDDY_META_FONT_PX))
+        .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(theme::STATUS_RUNNING))
+        .child(label)
 }
 
 /// Renders the anchored top-right Keep Alive popover displaying live AC/battery state,
