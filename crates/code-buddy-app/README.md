@@ -5,6 +5,7 @@ Native macOS Apple Silicon GPUI 4-panel desktop shell and real OS/VT adapters fo
 ## Adapters
 
 - `GhosttyTerminalBackend` - implements `TerminalBackend` over `libghostty-vt 1.0` (`ghostty-vt`), linking the official prebuilt macOS arm64 static library.
+- `RemoteTmuxSessionBackend` / `MultiHostSessionBackend` - implements `SessionBackend` for remote SSH Hosts (such as `mini`) via `tmux -C` over OpenSSH `ControlMaster`/`ControlPersist` (`ssh -T`, `Compression=no`) with automatic session adoption, reconnect + `capture-pane` resync, and `pane_dead_status` + OSC 7501 forwarding (see `docs/remote-mini-host.md`).
 - `LocalPtySessionBackend` - implements `SessionBackend` over `portable-pty` launching the user's real login shell (`$SHELL -l`) with zero prompt injection, scrubbed nested-terminal env vars (`CLAUDECODE`, `TMUX`, `TMUX_PANE`, `ITERM_SESSION_ID`), and `LANG=en_US.UTF-8` fallback.
 
 ## Build Notes

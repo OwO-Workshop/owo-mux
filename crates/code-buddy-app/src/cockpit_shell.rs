@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use code_buddy_core::{
-    CockpitRuntime, CoreError, Host, HostId, KeyModifiers, PanelSlot, SessionId, TerminalKeyInput,
-    TerminalScroll, TerminalSize, TerminalSnapshot,
+    CockpitRuntime, CodeBuddyConfig, CoreError, Host, HostId, KeyModifiers, PanelSlot, SessionId,
+    TerminalKeyInput, TerminalScroll, TerminalSize, TerminalSnapshot,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, ScrollDelta,
@@ -12,6 +12,7 @@ use gpui::{
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
 use crate::panels::{render_buddies_sliver_panel, render_sidebar_panel, render_tickets_panel};
+use crate::remote_tmux::{MultiHostSessionBackend, RemoteTmuxSessionBackend};
 use crate::terminal_canvas::{
     TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, compute_terminal_size_from_pixels,
     measure_cell_width, paint_terminal_snapshot,
@@ -35,7 +36,7 @@ const MAX_SCROLL_LINES_PER_EVENT: isize = 200;
 /// Starting counter for numbered Session labels spawned after the initial Session.
 const INITIAL_SESSION_LABEL_NUMBER: u64 = 2;
 
-type LiveRuntime = CockpitRuntime<LocalPtySessionBackend, GhosttyTerminalBackend>;
+type LiveRuntime = CockpitRuntime<MultiHostSessionBackend, GhosttyTerminalBackend>;
 
 /// Top-level GPUI 4-panel desktop shell for Code Buddy.
 ///
@@ -65,18 +66,52 @@ impl CockpitShell {
             INITIAL_CELL_HEIGHT_PX,
         );
         let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+        let multi_backend =
+            MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
         let mut runtime = CockpitRuntime::new(
             local_host,
-            LocalPtySessionBackend::new(),
+            multi_backend,
             initial_size,
             GhosttyTerminalBackend::new,
         );
 
+        let mut last_error: Option<String> = None;
+        match CodeBuddyConfig::load_default() {
+            Ok(config) => {
+                for remote_cfg in config.hosts {
+                    let host = remote_cfg.to_host();
+                    let host_id = host.id.clone();
+                    if let Err(err) = runtime.register_host(host) {
+                        if last_error.is_none() {
+                            last_error = Some(err.to_string());
+                        }
+                        continue;
+                    }
+                    match RemoteTmuxSessionBackend::new(remote_cfg) {
+                        Ok(remote_backend) => {
+                            runtime
+                                .session_backend_mut()
+                                .add_remote_host(host_id, remote_backend);
+                        }
+                        Err(err) => {
+                            if last_error.is_none() {
+                                last_error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                last_error = Some(err.to_string());
+            }
+        }
+
         let initial_title = default_shell_label();
-        let last_error = runtime
-            .spawn_local_session(initial_title, None)
-            .err()
-            .map(|err| err.to_string());
+        if let Err(err) = runtime.spawn_local_session(initial_title, None)
+            && last_error.is_none()
+        {
+            last_error = Some(err.to_string());
+        }
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
@@ -84,18 +119,19 @@ impl CockpitShell {
         let poll_task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(PTY_POLL_INTERVAL).await;
-                let keep_running = this.update(cx, |shell, cx| match shell.runtime.pump_events() {
-                    Ok(true) => {
-                        shell.snapshot_dirty = true;
-                        cx.notify();
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        shell.snapshot_dirty = true;
-                        shell.last_error = Some(err.to_string());
-                        cx.notify();
-                    }
-                });
+                let keep_running =
+                    this.update(cx, |shell, cx| match shell.poll_and_adopt_remote_events() {
+                        Ok(true) => {
+                            shell.snapshot_dirty = true;
+                            cx.notify();
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            shell.snapshot_dirty = true;
+                            shell.last_error = Some(err.to_string());
+                            cx.notify();
+                        }
+                    });
                 if keep_running.is_err() {
                     break;
                 }
@@ -114,10 +150,91 @@ impl CockpitShell {
         }
     }
 
+    fn poll_and_adopt_remote_events(&mut self) -> Result<bool, CoreError> {
+        let mut changed = false;
+        let mut first_error: Option<CoreError> = None;
+
+        let discovered = self.runtime.session_backend_mut().drain_discovered_panes();
+        for pane in discovered {
+            let title = pane.display_title();
+            match self.runtime.adopt_session(
+                &pane.host_id,
+                title,
+                pane.pane.working_directory.clone(),
+            ) {
+                Ok(session_id) => {
+                    let viewport = self.runtime.viewport_size();
+                    if let Err(err) = self
+                        .runtime
+                        .session_backend_mut()
+                        .adopt_remote_pane(session_id, &pane, viewport)
+                    {
+                        let _ = self.runtime.close_session(session_id);
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    } else {
+                        changed = true;
+                    }
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+
+        match self.runtime.pump_events() {
+            Ok(pumped) => {
+                changed |= pumped;
+            }
+            Err(err) => {
+                changed = true;
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(changed),
+        }
+    }
+
     pub(crate) fn spawn_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let label_number = self.next_session_label_number;
         let title = format!("{} #{label_number}", default_shell_label());
         match self.runtime.spawn_local_session(title, None) {
+            Ok(_) => {
+                if let Some(next_number) = self.next_session_label_number.checked_add(1) {
+                    self.next_session_label_number = next_number;
+                }
+                self.last_error = None;
+                self.snapshot_dirty = true;
+                self.scroll_pixel_remainder = 0.0;
+                self.focus_handle.focus(window);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn spawn_new_session_on_host(
+        &mut self,
+        host_id: HostId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let label_number = self.next_session_label_number;
+        let title = format!("{} #{label_number}", host_id);
+        match self
+            .runtime
+            .spawn_session(&host_id, title, None, Vec::new(), None)
+        {
             Ok(_) => {
                 if let Some(next_number) = self.next_session_label_number.checked_add(1) {
                     self.next_session_label_number = next_number;

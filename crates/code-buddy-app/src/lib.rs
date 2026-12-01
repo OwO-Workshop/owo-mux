@@ -4,6 +4,7 @@ mod cockpit_shell;
 mod ghostty_backend;
 mod local_pty;
 mod panels;
+mod remote_tmux;
 mod terminal_canvas;
 mod theme;
 
@@ -15,6 +16,10 @@ use gpui::{
 pub use cockpit_shell::CockpitShell;
 pub use ghostty_backend::GhosttyTerminalBackend;
 pub use local_pty::LocalPtySessionBackend;
+pub use remote_tmux::{
+    DiscoveredRemotePane, MultiHostSessionBackend, RemoteConnectionStatus,
+    RemoteTmuxSessionBackend, SshTmuxTransport, TmuxTransport, TmuxTransportConnection,
+};
 
 actions!(code_buddy, [QuitApp]);
 

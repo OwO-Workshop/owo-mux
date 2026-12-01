@@ -67,6 +67,44 @@ where
         &mut self.session_backend
     }
 
+    /// Returns the current terminal viewport dimensions shared by active Sessions.
+    pub const fn viewport_size(&self) -> TerminalSize {
+        self.viewport_size
+    }
+
+    /// Registers an additional Host (for example a remote SSH Host loaded from `config.toml`).
+    pub fn register_host(&mut self, host: Host) -> Result<(), CoreError> {
+        self.controller.register_host(host)
+    }
+
+    /// Adopts an already-running remote Session without spawning a new process or stealing active focus.
+    pub fn adopt_session(
+        &mut self,
+        host_id: &HostId,
+        title: String,
+        working_directory: Option<String>,
+    ) -> Result<SessionId, CoreError> {
+        let previous_active = self.controller.active_session_id();
+        let session_id = self
+            .controller
+            .create_session(host_id, title, working_directory)?;
+
+        let terminal = match (self.terminal_factory)(self.viewport_size) {
+            Ok(terminal) => terminal,
+            Err(err) => {
+                self.controller
+                    .rollback_created_session(session_id, previous_active);
+                return Err(err);
+            }
+        };
+
+        if let Some(prev_id) = previous_active {
+            let _ = self.controller.focus_session(prev_id);
+        }
+        self.terminals.insert(session_id, terminal);
+        Ok(session_id)
+    }
+
     /// Spawns a Session on `host_id` with an optional explicit executable and arguments.
     pub fn spawn_session(
         &mut self,
