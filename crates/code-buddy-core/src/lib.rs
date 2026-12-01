@@ -1,5 +1,6 @@
 //! Pure-Rust domain model, state machine, and port traits for Code Buddy.
 
+mod artifacts;
 mod controller;
 mod domain;
 mod error;
@@ -8,6 +9,11 @@ mod runtime;
 mod session_backend;
 mod terminal;
 
+pub use artifacts::{
+    ArtifactError, ArtifactKind, ArtifactResolver, ArtifactWebViewPlan, DEFAULT_ENTRY_FILENAME,
+    DirectoryFingerprint, ResolvedArtifact, ResolvedAsset, WebViewBounds,
+    compute_artifact_fingerprint, mime_type_for_path,
+};
 pub use controller::CockpitController;
 pub use domain::{
     Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies, Host, HostId, HostKind,

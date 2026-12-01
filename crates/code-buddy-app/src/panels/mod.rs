@@ -1,3 +1,4 @@
+mod artifact_webview;
 mod buddies_sliver;
 mod sidebar;
 mod tickets;
@@ -6,6 +7,7 @@ use code_buddy_core::SessionStatus;
 
 use crate::theme;
 
+pub(crate) use artifact_webview::{ArtifactPanelHost, render_artifact_panel};
 pub(crate) use buddies_sliver::render_buddies_sliver_panel;
 pub(crate) use sidebar::render_sidebar_panel;
 pub(crate) use tickets::render_tickets_panel;
