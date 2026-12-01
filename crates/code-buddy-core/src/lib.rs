@@ -13,6 +13,7 @@ mod power;
 mod runtime;
 mod selection;
 mod session_backend;
+mod session_persistence;
 mod state_detector;
 mod terminal;
 mod theme;
@@ -84,6 +85,13 @@ pub use selection::{
 pub use session_backend::SimSessionBackend;
 pub use session_backend::{
     SessionBackend, SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig,
+};
+pub use session_persistence::{
+    DEFAULT_SESSIONS_STATE_RELATIVE_PATH, PersistedSession, PersistedSessionsState,
+    SESSIONS_SCHEMA_VERSION, SessionPersistenceError, apply_restored_session_metadata,
+    capture_persisted_sessions, default_sessions_state_path, load_sessions_state,
+    parse_sessions_state, resolve_restored_working_directory, save_sessions_state_atomic,
+    serialize_sessions_state, take_matching_persisted_remote,
 };
 pub use state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, OSC_7501_CAPABILITY_RESPONSE, OUTPUT_ACTIVITY_WINDOW_MS,

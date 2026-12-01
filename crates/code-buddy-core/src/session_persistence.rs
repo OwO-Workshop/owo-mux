@@ -1,0 +1,504 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::buddies::{BuddyStateController, parse_species_name};
+use crate::controller::CockpitController;
+use crate::domain::{BuddySpecies, HostId, SessionId, TicketId};
+use crate::error::CoreError;
+use crate::json::{JsonValue, parse_json};
+use crate::runtime::CockpitRuntime;
+use crate::session_backend::SessionBackend;
+use crate::terminal::TerminalBackend;
+use crate::tickets::decode_working_directory_path;
+
+/// Relative path under `$HOME` for the persisted open-session state file on macOS.
+pub const DEFAULT_SESSIONS_STATE_RELATIVE_PATH: &str =
+    "Library/Application Support/code-buddy/sessions.json";
+/// Current schema version written to and accepted from `sessions.json`.
+pub const SESSIONS_SCHEMA_VERSION: u32 = 1;
+/// Owner-only file permissions (`0o600`) applied to persisted `sessions.json` on Unix.
+#[cfg(unix)]
+const SESSIONS_FILE_MODE: u32 = 0o600;
+
+/// Monotonic counter keeping atomic temp-file names unique within a process.
+static NEXT_TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Serialized metadata for one open local or remote Session persisted across app restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedSession {
+    pub host_id: HostId,
+    pub title: String,
+    pub working_directory: Option<String>,
+    pub linked_ticket_id: Option<TicketId>,
+    pub buddy_species: Option<BuddySpecies>,
+    pub buddy_note: Option<String>,
+    pub active: bool,
+    pub tmux_pane_id: Option<String>,
+}
+
+/// Ordered collection of persisted open Sessions stored in `sessions.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PersistedSessionsState {
+    pub sessions: Vec<PersistedSession>,
+}
+
+/// Typed errors returned when loading, parsing, or atomically saving `sessions.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionPersistenceError {
+    /// Input JSON was malformed or violated the `sessions.json` schema.
+    Parse(String),
+    /// Schema `version` number is not supported by this build.
+    UnsupportedVersion(u64),
+    /// Filesystem I/O failed while reading or atomically writing `sessions.json`.
+    Io { context: String, message: String },
+}
+
+impl SessionPersistenceError {
+    fn io(context: impl Into<String>, err: &std::io::Error) -> Self {
+        Self::Io {
+            context: context.into(),
+            message: err.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for SessionPersistenceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(message) => write!(f, "invalid sessions.json: {message}"),
+            Self::UnsupportedVersion(version) => {
+                write!(f, "unsupported sessions.json schema version {version}")
+            }
+            Self::Io { context, message } => {
+                write!(f, "sessions.json I/O failed ({context}): {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SessionPersistenceError {}
+
+/// Computes the canonical macOS Application Support path for `sessions.json` under `home_dir`.
+pub fn default_sessions_state_path(home_dir: &Path) -> PathBuf {
+    home_dir.join(DEFAULT_SESSIONS_STATE_RELATIVE_PATH)
+}
+
+/// Serializes `state` into compact RFC 8259 JSON with a trailing newline using `code_buddy_core::json`.
+pub fn serialize_sessions_state(state: &PersistedSessionsState) -> String {
+    let sessions_json = state
+        .sessions
+        .iter()
+        .map(persisted_session_to_json)
+        .collect();
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        "version".into(),
+        JsonValue::Integer(i64::from(SESSIONS_SCHEMA_VERSION)),
+    );
+    root.insert("sessions".into(), JsonValue::Array(sessions_json));
+
+    let mut serialized = JsonValue::Object(root).to_json_string();
+    serialized.push('\n');
+    serialized
+}
+
+/// Parses and validates a `sessions.json` document into a `PersistedSessionsState`.
+pub fn parse_sessions_state(
+    input: &str,
+) -> Result<PersistedSessionsState, SessionPersistenceError> {
+    let parsed =
+        parse_json(input).map_err(|err| SessionPersistenceError::Parse(err.to_string()))?;
+    let Some(root) = parsed.as_object() else {
+        return Err(SessionPersistenceError::Parse(
+            "root value must be a JSON object".into(),
+        ));
+    };
+
+    let version = root
+        .get("version")
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| {
+            SessionPersistenceError::Parse("missing or invalid integer `version` field".into())
+        })?;
+    if version != u64::from(SESSIONS_SCHEMA_VERSION) {
+        return Err(SessionPersistenceError::UnsupportedVersion(version));
+    }
+
+    let raw_sessions = root
+        .get("sessions")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| {
+            SessionPersistenceError::Parse("missing or invalid array `sessions` field".into())
+        })?;
+
+    let mut sessions = Vec::with_capacity(raw_sessions.len());
+    let mut seen_active = false;
+    for (index, item) in raw_sessions.iter().enumerate() {
+        let mut session = parse_persisted_session(item, index)?;
+        if session.active {
+            if seen_active {
+                session.active = false;
+            } else {
+                seen_active = true;
+            }
+        }
+        sessions.push(session);
+    }
+
+    Ok(PersistedSessionsState { sessions })
+}
+
+/// Loads and parses `sessions.json`, returning `Ok(None)` when the file does not exist (`PROG-074`).
+pub fn load_sessions_state(
+    path: &Path,
+) -> Result<Option<PersistedSessionsState>, SessionPersistenceError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(SessionPersistenceError::io(
+                format!("read {}", path.display()),
+                &err,
+            ));
+        }
+    };
+    parse_sessions_state(&raw).map(Some)
+}
+
+/// Writes `state` atomically to `path` via a same-directory temporary file (`0o600`), `sync_all`, and `rename`.
+pub fn save_sessions_state_atomic(
+    path: &Path,
+    state: &PersistedSessionsState,
+) -> Result<(), SessionPersistenceError> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| SessionPersistenceError::Io {
+            context: format!("resolve parent of {}", path.display()),
+            message: "sessions state path has no parent directory".into(),
+        })?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| SessionPersistenceError::Io {
+            context: format!("resolve file name of {}", path.display()),
+            message: "sessions state path has no valid file name".into(),
+        })?;
+    fs::create_dir_all(parent)
+        .map_err(|err| SessionPersistenceError::io(format!("create {}", parent.display()), &err))?;
+
+    let seq = NEXT_TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let payload = serialize_sessions_state(state);
+
+    let mut open_options = OpenOptions::new();
+    open_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        open_options.mode(SESSIONS_FILE_MODE);
+    }
+    let mut file = open_options.open(&tmp_path).map_err(|err| {
+        SessionPersistenceError::io(format!("create temp {}", tmp_path.display()), &err)
+    })?;
+
+    let write_result = (|| -> Result<(), SessionPersistenceError> {
+        file.write_all(payload.as_bytes()).map_err(|err| {
+            SessionPersistenceError::io(format!("write temp {}", tmp_path.display()), &err)
+        })?;
+        file.sync_all().map_err(|err| {
+            SessionPersistenceError::io(format!("sync temp {}", tmp_path.display()), &err)
+        })?;
+        drop(file);
+        fs::rename(&tmp_path, path).map_err(|err| {
+            SessionPersistenceError::io(
+                format!("rename {} -> {}", tmp_path.display(), path.display()),
+                &err,
+            )
+        })
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
+/// Validates a persisted local `working_directory` against `dir_exists`, falling back to `home_dir` if missing.
+pub fn resolve_restored_working_directory<F>(
+    saved_dir: Option<&str>,
+    home_dir: Option<&str>,
+    dir_exists: F,
+) -> Option<String>
+where
+    F: Fn(&Path) -> bool,
+{
+    let raw_saved = saved_dir?;
+    let normalized_home = home_dir.and_then(decode_working_directory_path);
+    if let Some(candidate) = expand_saved_dir(raw_saved, normalized_home.as_deref())
+        && dir_exists(Path::new(&candidate))
+    {
+        return Some(candidate);
+    }
+    normalized_home.filter(|home| dir_exists(Path::new(home)))
+}
+
+/// Snapshots all live Sessions in display order plus still-unadopted remote metadata entries.
+pub fn capture_persisted_sessions<F>(
+    controller: &CockpitController,
+    buddies: &BuddyStateController,
+    pending_remote: &[PersistedSession],
+    tmux_pane_lookup: F,
+) -> PersistedSessionsState
+where
+    F: Fn(SessionId) -> Option<String>,
+{
+    let active_id = controller.active_session_id();
+    let initial_capacity = controller
+        .sessions()
+        .len()
+        .checked_add(pending_remote.len())
+        .unwrap_or(controller.sessions().len());
+    let mut sessions = Vec::with_capacity(initial_capacity);
+    let mut live_remote_panes: HashSet<(HostId, String)> = HashSet::new();
+    let mut has_live_active = false;
+
+    for session in controller.sessions() {
+        let is_active = active_id == Some(session.id);
+        has_live_active |= is_active;
+        let tmux_pane_id = tmux_pane_lookup(session.id);
+        if let Some(pane_id) = tmux_pane_id.as_ref() {
+            live_remote_panes.insert((session.host_id.clone(), pane_id.clone()));
+        }
+        let buddy = controller.buddy_for_session(session.id);
+        let buddy_species = buddies
+            .species_override(session.id)
+            .or_else(|| buddy.map(|entry| entry.species));
+        let buddy_note = buddies
+            .note_override(session.id)
+            .map(ToString::to_string)
+            .or_else(|| buddy.and_then(|entry| entry.note.clone()));
+
+        sessions.push(PersistedSession {
+            host_id: session.host_id.clone(),
+            title: session.title.clone(),
+            working_directory: session.working_directory.clone(),
+            linked_ticket_id: session.linked_ticket_id.clone(),
+            buddy_species,
+            buddy_note,
+            active: is_active,
+            tmux_pane_id,
+        });
+    }
+
+    let mut seen_pending_active = has_live_active;
+    for remote in pending_remote {
+        let Some(pane_id) = remote.tmux_pane_id.as_ref() else {
+            continue;
+        };
+        if !live_remote_panes.insert((remote.host_id.clone(), pane_id.clone())) {
+            continue;
+        }
+        let mut preserved = remote.clone();
+        if preserved.active {
+            if seen_pending_active {
+                preserved.active = false;
+            } else {
+                seen_pending_active = true;
+            }
+        }
+        sessions.push(preserved);
+    }
+
+    PersistedSessionsState { sessions }
+}
+
+/// Removes and returns the persisted remote metadata matching `(host_id, tmux_pane_id)`, if present.
+pub fn take_matching_persisted_remote(
+    pending_remote: &mut Vec<PersistedSession>,
+    host_id: &HostId,
+    tmux_pane_id: &str,
+) -> Option<PersistedSession> {
+    let position = pending_remote.iter().position(|entry| {
+        &entry.host_id == host_id && entry.tmux_pane_id.as_deref() == Some(tmux_pane_id)
+    })?;
+    Some(pending_remote.remove(position))
+}
+
+/// Restores saved Buddy species, linked Ticket, and Buddy note metadata onto a newly spawned or adopted Session.
+pub fn apply_restored_session_metadata<S, T>(
+    runtime: &mut CockpitRuntime<S, T>,
+    buddies: &mut BuddyStateController,
+    session_id: SessionId,
+    persisted: &PersistedSession,
+) -> Result<(), CoreError>
+where
+    S: SessionBackend,
+    T: TerminalBackend,
+{
+    if runtime.controller().session(session_id).is_none() {
+        return Err(CoreError::UnknownSession(session_id));
+    }
+
+    if let Some(species) = persisted.buddy_species {
+        let default_species = runtime
+            .controller()
+            .buddy_for_session(session_id)
+            .map(|buddy| buddy.species);
+        if default_species != Some(species) {
+            buddies.set_species_override(session_id, species);
+        }
+    }
+
+    if let Some(ticket_id) = persisted.linked_ticket_id.clone() {
+        runtime.link_session_to_ticket(session_id, ticket_id, persisted.buddy_note.clone())?;
+    } else if let Some(note) = persisted.buddy_note.clone()
+        && let Err(err) = buddies.set_note(session_id, Some(note))
+    {
+        eprintln!("code-buddy ignoring invalid persisted buddy note for {session_id}: {err}");
+    }
+
+    Ok(())
+}
+
+fn persisted_session_to_json(session: &PersistedSession) -> JsonValue {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "host_id".into(),
+        JsonValue::String(session.host_id.to_string()),
+    );
+    map.insert("title".into(), JsonValue::String(session.title.clone()));
+    map.insert(
+        "working_directory".into(),
+        optional_string_to_json(session.working_directory.as_deref()),
+    );
+    map.insert(
+        "linked_ticket_id".into(),
+        optional_string_to_json(session.linked_ticket_id.as_ref().map(TicketId::as_str)),
+    );
+    map.insert(
+        "buddy_species".into(),
+        optional_string_to_json(session.buddy_species.map(BuddySpecies::slug)),
+    );
+    map.insert(
+        "buddy_note".into(),
+        optional_string_to_json(session.buddy_note.as_deref()),
+    );
+    map.insert("active".into(), JsonValue::Bool(session.active));
+    map.insert(
+        "tmux_pane_id".into(),
+        optional_string_to_json(session.tmux_pane_id.as_deref()),
+    );
+    JsonValue::Object(map)
+}
+
+fn optional_string_to_json(value: Option<&str>) -> JsonValue {
+    match value {
+        Some(text) => JsonValue::String(text.to_string()),
+        None => JsonValue::Null,
+    }
+}
+
+fn parse_persisted_session(
+    value: &JsonValue,
+    index: usize,
+) -> Result<PersistedSession, SessionPersistenceError> {
+    let Some(map) = value.as_object() else {
+        return Err(SessionPersistenceError::Parse(format!(
+            "sessions[{index}] must be a JSON object"
+        )));
+    };
+
+    let host_id = require_non_empty_string(map, "host_id", index)?;
+    let title = require_non_empty_string(map, "title", index)?;
+    let working_directory = parse_optional_string(map, "working_directory", index)?;
+    let linked_ticket_id =
+        parse_optional_string(map, "linked_ticket_id", index)?.map(TicketId::new);
+    let buddy_species = parse_optional_string(map, "buddy_species", index)?
+        .and_then(|raw| parse_species_name(&raw).ok());
+    let buddy_note = parse_optional_string(map, "buddy_note", index)?;
+    let tmux_pane_id = parse_optional_string(map, "tmux_pane_id", index)?;
+    let active = match map.get("active") {
+        None => false,
+        Some(JsonValue::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(SessionPersistenceError::Parse(format!(
+                "sessions[{index}].active must be a boolean"
+            )));
+        }
+    };
+
+    Ok(PersistedSession {
+        host_id: HostId::new(host_id),
+        title,
+        working_directory,
+        linked_ticket_id,
+        buddy_species,
+        buddy_note,
+        active,
+        tmux_pane_id,
+    })
+}
+
+fn require_non_empty_string(
+    map: &BTreeMap<String, JsonValue>,
+    key: &str,
+    index: usize,
+) -> Result<String, SessionPersistenceError> {
+    let Some(raw) = map.get(key).and_then(JsonValue::as_str) else {
+        return Err(SessionPersistenceError::Parse(format!(
+            "sessions[{index}].{key} must be a non-empty string"
+        )));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SessionPersistenceError::Parse(format!(
+            "sessions[{index}].{key} cannot be empty"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_optional_string(
+    map: &BTreeMap<String, JsonValue>,
+    key: &str,
+    index: usize,
+) -> Result<Option<String>, SessionPersistenceError> {
+    match map.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err(SessionPersistenceError::Parse(format!(
+            "sessions[{index}].{key} must be a string or null"
+        ))),
+    }
+}
+
+fn expand_saved_dir(raw_dir: &str, normalized_home: Option<&str>) -> Option<String> {
+    let trimmed = raw_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" {
+        return normalized_home.map(ToString::to_string);
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = normalized_home?;
+        let joined = format!("{home}/{rest}");
+        return decode_working_directory_path(&joined);
+    }
+    decode_working_directory_path(trimmed)
+}

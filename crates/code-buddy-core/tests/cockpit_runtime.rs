@@ -1,8 +1,8 @@
 #![cfg(feature = "sim")]
 
 use code_buddy_core::{
-    CockpitRuntime, CoreError, Host, HostId, KeyModifiers, SessionBackend, SessionStatus,
-    SimSessionBackend, SimTerminalBackend, TerminalKeyInput, TerminalSize,
+    CockpitRuntime, CoreError, Host, HostId, KeyModifiers, SessionBackend, SessionId,
+    SessionStatus, SimSessionBackend, SimTerminalBackend, TerminalKeyInput, TerminalSize,
     WORKING_DIRECTORY_POLL_INTERVAL_MS,
 };
 
@@ -23,7 +23,7 @@ fn build_sim_runtime() -> Result<SimRuntime, CoreError> {
 }
 
 #[test]
-fn runtime_spawns_routes_output_updates_title_and_pwd_forwards_input_and_handles_exit()
+fn runtime_spawns_routes_output_ignores_osc_title_updates_pwd_forwards_input_and_handles_exit()
 -> Result<(), CoreError> {
     let mut runtime = build_sim_runtime()?;
     assert!(!runtime.send_key_to_active(&TerminalKeyInput {
@@ -48,7 +48,8 @@ fn runtime_spawns_routes_output_updates_title_and_pwd_forwards_input_and_handles
 
     runtime.session_backend_mut().push_output(
         session_id,
-        b"\x07\x1b]0;claude-code\x07\x1b]7;file://mbp/Users/dev\x07ready".to_vec(),
+        b"\x07\x1b]0;claude-code\x07\x1b]2;codex\x1b\\\x1b]7;file://mbp/Users/dev\x07ready"
+            .to_vec(),
     )?;
     let changed = runtime.pump_events()?;
     assert!(changed);
@@ -61,7 +62,7 @@ fn runtime_spawns_routes_output_updates_title_and_pwd_forwards_input_and_handles
             .controller()
             .session(session_id)
             .map(|s| s.title.as_str()),
-        Some("claude-code")
+        Some("zsh")
     );
     assert_eq!(
         runtime
@@ -79,6 +80,54 @@ fn runtime_spawns_routes_output_updates_title_and_pwd_forwards_input_and_handles
     assert_eq!(
         runtime.controller().session(session_id).map(|s| s.status),
         Some(SessionStatus::Stopped)
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_rename_session_updates_title_rejects_blank_and_survives_osc_title_sequences()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let session_id = runtime.spawn_local_session("zsh".into(), None)?;
+
+    runtime.rename_session(session_id, "  My Build Agent  ".into())?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("My Build Agent")
+    );
+
+    assert_eq!(
+        runtime.rename_session(session_id, "   \t ".into()),
+        Err(CoreError::EmptySessionTitle)
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("My Build Agent")
+    );
+
+    let missing_id = SessionId::new(999);
+    assert_eq!(
+        runtime.rename_session(missing_id, "Ghost".into()),
+        Err(CoreError::UnknownSession(missing_id))
+    );
+
+    runtime.session_backend_mut().push_output(
+        session_id,
+        b"\x1b]0;agy\x07\x1b]2;claude\x1b\\done".to_vec(),
+    )?;
+    runtime.pump_events()?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("My Build Agent")
     );
     Ok(())
 }

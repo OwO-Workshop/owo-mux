@@ -226,6 +226,15 @@ where
         Ok(())
     }
 
+    /// Renames a Session via an explicit user-initiated action, trimming whitespace and rejecting blank titles.
+    pub fn rename_session(
+        &mut self,
+        session_id: SessionId,
+        title: String,
+    ) -> Result<(), CoreError> {
+        self.controller.set_session_title(session_id, title)
+    }
+
     /// Focuses a Session by 1-based shortcut number (`Cmd+1..9`).
     pub fn focus_session_by_number(
         &mut self,
@@ -795,13 +804,6 @@ where
             }
 
             let result = match term_event {
-                TerminalEvent::TitleChanged(title) => {
-                    if title.trim().is_empty() {
-                        Ok(())
-                    } else {
-                        ignore_unknown_session(self.controller.set_session_title(session_id, title))
-                    }
-                }
                 TerminalEvent::PtyWrite(reply_bytes) => ignore_unknown_session(
                     self.session_backend.write_input(session_id, &reply_bytes),
                 ),
@@ -824,7 +826,8 @@ where
                     }
                     Ok(())
                 }
-                TerminalEvent::Bell
+                TerminalEvent::TitleChanged(_)
+                | TerminalEvent::Bell
                 | TerminalEvent::DesktopNotification { .. }
                 | TerminalEvent::ProgressReport { .. }
                 | TerminalEvent::ProgramStatus(_)
