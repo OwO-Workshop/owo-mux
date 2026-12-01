@@ -2812,6 +2812,9 @@ impl CockpitShell {
         match self.ambient_sliver.toggle_visible() {
             Ok(_visible) => {
                 self.persist_ambient_state_now();
+                self.artifact_input.blur();
+                self.sidebar_rename = None;
+                self.sidebar_context_menu = None;
                 self.last_error = None;
                 self.focus_handle.focus(window);
             }
@@ -2826,6 +2829,9 @@ impl CockpitShell {
     pub(crate) fn next_ambient_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _preset = self.ambient_sliver.next_preset();
         self.persist_ambient_state_now();
+        self.artifact_input.blur();
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -2834,6 +2840,9 @@ impl CockpitShell {
     pub(crate) fn prev_ambient_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _preset = self.ambient_sliver.prev_preset();
         self.persist_ambient_state_now();
+        self.artifact_input.blur();
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
         self.focus_handle.focus(window);
         cx.notify();
     }

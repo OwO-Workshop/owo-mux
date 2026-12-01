@@ -8,19 +8,38 @@
 //! ./scripts/build-ambient-wasm.sh
 //! ```
 
+/// Maximum render width in pixels fitting inside 2 WASM linear memory pages.
 const MAX_AMBIENT_WIDTH: usize = 256;
+/// Maximum render height in pixels fitting inside 2 WASM linear memory pages.
 const MAX_AMBIENT_HEIGHT: usize = 64;
+/// Number of RGBA bytes per rendered pixel.
 const BYTES_PER_PIXEL: usize = 4;
+/// Total static RGBA frame buffer capacity in bytes (`256 * 64 * 4`).
 const FRAME_BUFFER_BYTES: usize = MAX_AMBIENT_WIDTH * MAX_AMBIENT_HEIGHT * BYTES_PER_PIXEL;
+/// Slow phase speed scaling milliseconds into radians (full primary wave cycle takes ~22 seconds).
 const AMBIENT_PHASE_SPEED: f32 = 0.000_28;
+/// Millisecond wrap period (1 hour) keeping single-precision phase precision steady.
+const PHASE_WRAP_MS: u32 = 3_600_000;
+/// Horizontal aspect multiplier mapping normalized `[0, 1]` coordinates into wide bar space.
 const WIDE_BAR_ASPECT: f32 = 4.5;
+/// Single-precision `pi` matching `code-buddy-core::ambient`.
 const PI: f32 = core::f32::consts::PI;
+/// Single-precision `2 * pi`.
 const TAU: f32 = core::f32::consts::TAU;
+/// Reciprocal `1 / (2 * pi)` used for branchless angle wrapping.
 const INV_TAU: f32 = 1.0 / TAU;
+/// Single-precision `pi / 2` for expressing cosine via `fast_sin`.
 const HALF_PI: f32 = core::f32::consts::FRAC_PI_2;
+/// Linear coefficient `4 / pi` of the parabolic sine approximation.
 const SIN_B: f32 = 4.0 / PI;
+/// Quadratic coefficient `-4 / pi^2` of the parabolic sine approximation.
 const SIN_C: f32 = -4.0 / (PI * PI);
+/// Refinement weight smoothing parabolic sine to `< 0.0012` max error.
 const SIN_P: f32 = 0.225;
+/// Maximum RGB channel scalar for float-to-byte quantization.
+const MAX_CHANNEL_F32: f32 = 255.0;
+/// Opaque alpha byte written to every rendered pixel.
+const OPAQUE_ALPHA: u8 = 255;
 
 static mut FRAME_BUFFER: [u8; FRAME_BUFFER_BYTES] = [0; FRAME_BUFFER_BYTES];
 
@@ -41,7 +60,7 @@ fn fast_cos(x: f32) -> f32 {
 #[inline]
 fn channel_to_u8(value: f32) -> u8 {
     let clamped = value.clamp(0.0, 1.0);
-    (clamped * 255.0) as u8
+    (clamped * MAX_CHANNEL_F32) as u8
 }
 
 /// Returns the byte offset of the RGBA frame buffer in exported WASM linear memory.
@@ -65,7 +84,7 @@ pub extern "C" fn render_frame(preset: i32, width: i32, height: i32, phase_ms: i
 
     let w = width as usize;
     let h = height as usize;
-    let t = ((phase_ms as u32) % 3_600_000) as f32 * AMBIENT_PHASE_SPEED;
+    let t = ((phase_ms as u32) % PHASE_WRAP_MS) as f32 * AMBIENT_PHASE_SPEED;
 
     let breath = 1.0 + 0.22 * fast_sin(t * 0.55);
     let cx1 = 1.45 + 0.55 * fast_sin(t * 0.31);
@@ -168,7 +187,7 @@ pub extern "C" fn render_frame(preset: i32, width: i32, height: i32, phase_ms: i
                 *dst.add(offset) = channel_to_u8(r);
                 *dst.add(offset + 1) = channel_to_u8(g);
                 *dst.add(offset + 2) = channel_to_u8(b);
-                *dst.add(offset + 3) = 255;
+                *dst.add(offset + 3) = OPAQUE_ALPHA;
             }
             offset += BYTES_PER_PIXEL;
             x += 1;

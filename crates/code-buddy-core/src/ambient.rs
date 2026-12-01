@@ -1,13 +1,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::json::{JsonValue, parse_json};
+use crate::session_persistence::write_text_file_atomic;
 
 /// Relative path under `$HOME` for the persisted ambient sliver state file on macOS.
 pub const DEFAULT_AMBIENT_STATE_RELATIVE_PATH: &str =
@@ -50,12 +48,10 @@ const OPAQUE_ALPHA: u8 = 255;
 const BYTES_PER_PIXEL: usize = 4;
 /// Maximum RGB channel scalar for float-to-byte quantization.
 const MAX_CHANNEL_F32: f32 = 255.0;
-/// Owner-only file permissions (`0o600`) applied to persisted `ambient.json` on Unix.
-#[cfg(unix)]
-const AMBIENT_FILE_MODE: u32 = 0o600;
-
-/// Monotonic counter keeping atomic temp-file names unique within a process.
-static NEXT_AMBIENT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Millisecond wrap period (1 hour) preventing single-precision phase drift during long sessions.
+const PHASE_WRAP_MS: u64 = 3_600_000;
+/// Fallback deep-indigo pixel returned when `render_ambient_pixel` receives degenerate zero dimensions.
+const FALLBACK_PIXEL_RGBA: [u8; 4] = [9, 13, 26, OPAQUE_ALPHA];
 
 /// Slow, methodical ambient visualization presets rendered in the top-middle Rust → WASM sliver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -332,58 +328,9 @@ pub fn save_ambient_state_atomic(
     path: &Path,
     state: &AmbientSliverState,
 ) -> Result<(), AmbientPersistenceError> {
-    let parent = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .ok_or_else(|| AmbientPersistenceError::Io {
-            context: format!("resolve parent of {}", path.display()),
-            message: "ambient state path has no parent directory".into(),
-        })?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| AmbientPersistenceError::Io {
-            context: format!("resolve file name of {}", path.display()),
-            message: "ambient state path has no valid file name".into(),
-        })?;
-    fs::create_dir_all(parent)
-        .map_err(|err| AmbientPersistenceError::io(format!("create {}", parent.display()), &err))?;
-
-    let seq = NEXT_AMBIENT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
     let payload = serialize_ambient_state(state);
-
-    let mut open_options = OpenOptions::new();
-    open_options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        open_options.mode(AMBIENT_FILE_MODE);
-    }
-    let mut file = open_options.open(&tmp_path).map_err(|err| {
-        AmbientPersistenceError::io(format!("create temp {}", tmp_path.display()), &err)
-    })?;
-
-    let write_result = (|| -> Result<(), AmbientPersistenceError> {
-        file.write_all(payload.as_bytes()).map_err(|err| {
-            AmbientPersistenceError::io(format!("write temp {}", tmp_path.display()), &err)
-        })?;
-        file.sync_all().map_err(|err| {
-            AmbientPersistenceError::io(format!("sync temp {}", tmp_path.display()), &err)
-        })?;
-        drop(file);
-        fs::rename(&tmp_path, path).map_err(|err| {
-            AmbientPersistenceError::io(
-                format!("rename {} -> {}", tmp_path.display(), path.display()),
-                &err,
-            )
-        })
-    })();
-
-    if write_result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_result
+    write_text_file_atomic(path, &payload)
+        .map_err(|(context, err)| AmbientPersistenceError::io(context, &err))
 }
 
 /// Branchless parabolic sine approximation matching the embedded WebAssembly shader bit-for-bit.
@@ -418,12 +365,12 @@ pub fn render_ambient_pixel(
     phase_ms: u64,
 ) -> [u8; 4] {
     if width == 0 || height == 0 {
-        return [9, 13, 26, OPAQUE_ALPHA];
+        return FALLBACK_PIXEL_RGBA;
     }
     let u = (x as f32 + 0.5) / (width as f32);
     let v = (y as f32 + 0.5) / (height as f32);
     let ax = u * WIDE_BAR_ASPECT;
-    let t = ((phase_ms % 3_600_000) as f32) * AMBIENT_PHASE_SPEED;
+    let t = ((phase_ms % PHASE_WRAP_MS) as f32) * AMBIENT_PHASE_SPEED;
 
     let (r, g, b) = match preset {
         AmbientPreset::AuroraDrift => render_aurora_drift(u, v, t),

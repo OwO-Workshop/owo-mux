@@ -13,6 +13,7 @@ if ! rustup target list --installed | grep -qx "wasm32-unknown-unknown"; then
 fi
 
 rustc \
+    --edition 2024 \
     --target wasm32-unknown-unknown \
     --crate-type cdylib \
     -C opt-level=z \

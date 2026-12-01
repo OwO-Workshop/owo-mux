@@ -109,7 +109,6 @@ fn ambient_wasm_bundle_materializes_refreshes_stale_bytes_and_serves_over_loopba
     assert_eq!(artifact.kind(), ArtifactKind::WasmModuleDirectory);
     assert!(dir.path().join("index.html").is_file());
     assert!(dir.path().join("ambient.js").is_file());
-    assert!(dir.path().join("lib.rs").is_file());
     assert!(dir.path().join("module.wasm").is_file());
 
     let server = ArtifactServer::start()?;
@@ -134,6 +133,8 @@ fn ambient_wasm_bundle_materializes_refreshes_stale_bytes_and_serves_over_loopba
     );
     let js_body = std::str::from_utf8(&js.body)?;
     assert!(js_body.contains("__codeBuddyAmbient"));
+    assert!(js_body.contains("__codeBuddyAmbientPending"));
+    assert!(js_body.contains("response.ok"));
     assert!(js_body.contains("visibilitychange"));
 
     let wasm = send_http_request(&server, "GET", "/module.wasm")?;
@@ -153,11 +154,10 @@ fn embedded_ambient_wasm_matches_native_rust_shader_in_webkit_jsc() -> TestResul
     let dir = TempDir::new("jsc-parity")?;
     materialize_ambient_wasm_artifact(dir.path())?;
     let wasm_path = dir.path().join("module.wasm");
-    let wasm_path_str = wasm_path.to_string_lossy();
 
     let script = format!(
         r#"
-const bytes = new Uint8Array(readFile("{wasm_path_str}", "binary"));
+const bytes = new Uint8Array(readFile(arguments[0], "binary"));
 if (!WebAssembly.validate(bytes)) {{ throw new Error("invalid wasm module"); }}
 const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes));
 const {{ memory, frame_buffer_ptr, render_frame }} = inst.exports;
@@ -181,6 +181,8 @@ for (const phase of [0, 4200]) {{
     let output = Command::new(MACOS_JSC_PATH)
         .arg("-e")
         .arg(&script)
+        .arg("--")
+        .arg(&wasm_path)
         .output()?;
     assert!(
         output.status.success(),

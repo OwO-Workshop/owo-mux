@@ -45,8 +45,6 @@ const SAMPLE_WASM_BINARY: &[u8] = &[
 
 /// Embedded WebAssembly 1.0 MVP binary rendering all 4 ambient sliver presets into linear memory.
 const AMBIENT_WASM_BINARY: &[u8] = include_bytes!("../assets/ambient-wasm/module.wasm");
-/// Matching standalone `wasm32-unknown-unknown` Rust source for the ambient sliver WASM engine.
-const AMBIENT_WASM_RUST_SOURCE: &str = include_str!("../assets/ambient-wasm/lib.rs");
 /// Full-bleed HTML host document for the top-middle ambient visualization sliver.
 const AMBIENT_WASM_HTML: &str = include_str!("../assets/ambient-wasm/index.html");
 /// Calm 24 FPS WebAssembly runner script with preset switching and focus/visibility auto-pause.
@@ -482,10 +480,6 @@ pub fn materialize_ambient_wasm_artifact(directory: &Path) -> Result<ResolvedArt
         .map_err(|err| CoreError::backend("create ambient WASM directory", err.to_string()))?;
     write_if_changed(&directory.join("index.html"), AMBIENT_WASM_HTML.as_bytes())?;
     write_if_changed(&directory.join("ambient.js"), AMBIENT_WASM_JS.as_bytes())?;
-    write_if_changed(
-        &directory.join("lib.rs"),
-        AMBIENT_WASM_RUST_SOURCE.as_bytes(),
-    )?;
     write_if_changed(&directory.join("module.wasm"), AMBIENT_WASM_BINARY)?;
 
     ArtifactResolver::resolve_target(&ArtifactTarget::WasmModuleDirectory(
