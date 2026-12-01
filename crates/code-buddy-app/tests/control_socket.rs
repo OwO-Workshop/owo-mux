@@ -154,7 +154,6 @@ fn cli_argument_parser_handles_macos_psn_flags_and_typed_errors() -> TestResult 
             socket_path: None,
         }
     );
-    // macOS LaunchServices passes `-psn_0_<digits>` when launching `.app` bundles from Finder/Dock.
     assert_eq!(
         parse_cli_args(["code-buddy".into(), "-psn_0_123456".into()])?,
         CliCommand::LaunchApp {
@@ -270,7 +269,6 @@ fn unix_socket_enforces_0600_mode_cleans_stale_protects_live_rejects_symlinks_an
     let nested_dir = dir.path().join("app-support");
     let socket_path = nested_dir.join("control.sock");
 
-    // Pre-create a stale dead socket file on disk.
     fs::create_dir_all(&nested_dir)?;
     create_stale_socket(&socket_path)?;
     assert!(socket_path.exists());
@@ -289,12 +287,10 @@ fn unix_socket_enforces_0600_mode_cleans_stale_protects_live_rejects_symlinks_an
         let sock_mode = fs::metadata(&socket_path)?.permissions().mode() & 0o777;
         assert_eq!(sock_mode, 0o600, "control.sock must be user-only 0o600");
 
-        // Second bind against a LIVE listener must fail with AlreadyListening and leave live socket intact.
         let second =
             spawn_sim_listener(socket_path.clone(), McpPolicy::default(), Arc::clone(&sim));
         assert!(matches!(second, Err(ControlError::AlreadyListening { .. })));
 
-        // Live listener still serves requests cleanly.
         let mut client = UnixControlClient::new(socket_path.clone());
         let panels = client.execute(ControlCommand::ListPanels)?;
         assert_eq!(
@@ -306,10 +302,8 @@ fn unix_socket_enforces_0600_mode_cleans_stale_protects_live_rejects_symlinks_an
         );
     }
 
-    // Socket file is cleanly unlinked when listener drops.
     assert!(!socket_path.exists());
 
-    // Non-socket file at socket_path must be rejected as UnsafeSocketPath (never clobbered).
     fs::write(&socket_path, b"not a socket")?;
     let unsafe_bind =
         spawn_sim_listener(socket_path.clone(), McpPolicy::default(), Arc::clone(&sim));
@@ -320,7 +314,6 @@ fn unix_socket_enforces_0600_mode_cleans_stale_protects_live_rejects_symlinks_an
     assert_eq!(fs::read(&socket_path)?, b"not a socket");
     fs::remove_file(&socket_path)?;
 
-    // Symlink at socket_path must be rejected as UnsafeSocketPath (prevents symlink clobber).
     let decoy = dir.path().join("decoy.txt");
     fs::write(&decoy, b"keep me")?;
     symlink(&decoy, &socket_path)?;
@@ -396,7 +389,6 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
     ]);
     let sim = Arc::new(Mutex::new(sim_inner));
 
-    // Missing explicit `--config` must fail fast with nonzero exit code (`PROG-075`).
     let missing_cfg = dir.path().join("does-not-exist.toml");
     let mut bad_cfg_cmd = Command::new(env!("CARGO_BIN_EXE_code-buddy"));
     bad_cfg_cmd
@@ -407,7 +399,6 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
     let bad_cfg_out = spawn_command_guarded(&mut bad_cfg_cmd)?.wait_with_output()?;
     assert!(!bad_cfg_out.status.success());
 
-    // 1. Default mode: customize + read succeed, orchestrate fails closed.
     {
         let _listener =
             spawn_sim_listener(socket_path.clone(), McpPolicy::default(), Arc::clone(&sim))?;
@@ -469,7 +460,6 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"send_keys","arguments":{"session_id":1,"text":"blocked","enter":true}}}"#,
                 r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"create_session","arguments":{"title":"blocked"}}}"#,
                 r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"dispatch_ticket","arguments":{"ticket_id":"constdecimalserrno/code-buddy#18"}}}"#,
-                // Malformed JSON line must emit -32700 without killing the stdio loop.
                 "{not valid json",
                 r#"{"jsonrpc":"2.0","id":12,"method":"ping"}"#,
             ],
@@ -525,7 +515,6 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
         );
         assert!(responses[13].get("result").is_some());
 
-        // Defense-in-depth: client passes --allow-orchestrate while server is still default -> still rejected!
         let mismatch = run_mcp_cli_session(
             &[
                 "mcp",
@@ -559,7 +548,6 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
         assert_eq!(guard.runtime().controller().sessions().len(), 1);
     }
 
-    // 2. Explicit opt-in via `--allow-orchestrate` CLI flag: dispatch_ticket + send_keys succeed.
     {
         let _listener = spawn_sim_listener(
             socket_path.clone(),
@@ -599,7 +587,6 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
         );
     }
 
-    // 3. Explicit opt-in via config.toml (`[mcp] allow_orchestrate = true` + `socket_path`).
     {
         let _listener = spawn_sim_listener(
             socket_path.clone(),
@@ -689,13 +676,11 @@ fn health_endpoint_is_non_blocking_when_dispatcher_is_wedged_and_detects_stalled
     let socket_path = dir.path().join("control.sock");
     let sock_str = socket_path.to_string_lossy().into_owned();
 
-    // Heartbeat starts fresh with a 5 s stall threshold.
     let heartbeat = Arc::new(UiHeartbeat::new(
         Some(current_epoch_ms()),
         DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS,
     ));
 
-    // Dispatcher simulates a wedged GPUI main thread by blocking until released.
     let (entered_tx, entered_rx) = mpsc::channel::<()>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let release_rx = Arc::new(Mutex::new(release_rx));
@@ -716,7 +701,6 @@ fn health_endpoint_is_non_blocking_when_dispatcher_is_wedged_and_detects_stalled
         },
     )?;
 
-    // Wedge a `tools/call` client inside the dispatcher.
     let blocked_sock = socket_path.clone();
     let blocked_client = thread::spawn(move || {
         let mut client = UnixControlClient::new(blocked_sock);
@@ -726,7 +710,6 @@ fn health_endpoint_is_non_blocking_when_dispatcher_is_wedged_and_detects_stalled
         .recv_timeout(Duration::from_secs(2))
         .map_err(|_| "blocked client did not enter dispatcher")?;
 
-    // In-process probe must complete immediately while the dispatcher is still wedged.
     let probe_started = Instant::now();
     let direct_report = probe_control_socket_health(&socket_path);
     assert!(
@@ -740,7 +723,6 @@ fn health_endpoint_is_non_blocking_when_dispatcher_is_wedged_and_detects_stalled
         "dispatcher should still be wedged when health probe returns"
     );
 
-    // Real `code-buddy health` CLI must also succeed while the dispatcher remains wedged.
     let (ok_code, ok_json) = run_health_cli_command(&["health", "--socket", &sock_str], false)?;
     assert!(
         !dispatcher_exited.load(Ordering::SeqCst),
@@ -776,7 +758,6 @@ fn health_endpoint_is_non_blocking_when_dispatcher_is_wedged_and_detects_stalled
         Some(env!("CARGO_PKG_VERSION"))
     );
 
-    // Push the recorded heartbeat back beyond threshold -> `code-buddy health` reports `ui_stalled` and nonzero exit.
     let stale_beat =
         current_epoch_ms().saturating_sub(DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS + 1_500);
     heartbeat.record_beat(stale_beat);
@@ -831,7 +812,6 @@ fn health_probe_succeeds_via_overflow_pool_when_all_general_client_slots_are_sat
         },
     )?;
 
-    // Saturate all 16 general client slots with blocked `tools/call` clients.
     const GENERAL_SLOTS: usize = 16;
     let mut blocked_threads = Vec::with_capacity(GENERAL_SLOTS);
     for _ in 0..GENERAL_SLOTS {
@@ -847,7 +827,6 @@ fn health_probe_succeeds_via_overflow_pool_when_all_general_client_slots_are_sat
             .map_err(|_| "timed out waiting for all 16 clients to enter dispatcher")?;
     }
 
-    // Even with all 16 general slots blocked, health probe still gets the live `ui_stalled` snapshot.
     let report = probe_control_socket_health(&socket_path);
     assert_eq!(report.status, HealthStatus::UiStalled);
     assert_eq!(report.pid, Some(std::process::id()));
@@ -857,7 +836,6 @@ fn health_probe_succeeds_via_overflow_pool_when_all_general_client_slots_are_sat
             .is_some_and(|age| age > DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS)
     );
 
-    // Meanwhile, a 17th `tools/call` on the overflow pool is rejected as busy (never runs dispatcher).
     let mut extra_client = UnixControlClient::new(socket_path.clone());
     assert!(extra_client.execute(ControlCommand::Activate).is_err());
 
@@ -875,7 +853,6 @@ fn health_cli_reports_not_running_disabled_timeout_and_unsafe_socket_without_han
 {
     let dir = ShortTempDir::new("health-states")?;
 
-    // 1. Missing socket -> `not_running`, exit 1.
     let missing_sock = dir.path().join("missing.sock");
     let missing_str = missing_sock.to_string_lossy().into_owned();
     let (missing_code, missing_json) =
@@ -886,7 +863,6 @@ fn health_cli_reports_not_running_disabled_timeout_and_unsafe_socket_without_han
         Some("not_running")
     );
 
-    // 2. Stale dead socket on disk -> `not_running`, exit 1.
     let stale_sock = dir.path().join("stale.sock");
     create_stale_socket(&stale_sock)?;
     let stale_str = stale_sock.to_string_lossy().into_owned();
@@ -898,7 +874,6 @@ fn health_cli_reports_not_running_disabled_timeout_and_unsafe_socket_without_han
         Some("not_running")
     );
 
-    // 3. Unset HOME with no `--socket` -> `disabled`, exit 1.
     let (unconfigured_code, unconfigured_json) = run_health_cli_command(&["health"], true)?;
     assert_eq!(unconfigured_code, Some(1));
     assert_eq!(
@@ -906,7 +881,6 @@ fn health_cli_reports_not_running_disabled_timeout_and_unsafe_socket_without_han
         Some("disabled")
     );
 
-    // 4. Listener without `"health"` handler (returns -32601) -> `disabled`, exit 1.
     let legacy_sock = dir.path().join("legacy.sock");
     let legacy_listener = UnixListener::bind(&legacy_sock)?;
     fs::set_permissions(&legacy_sock, Permissions::from_mode(0o600))?;
@@ -937,7 +911,6 @@ fn health_cli_reports_not_running_disabled_timeout_and_unsafe_socket_without_han
         .join()
         .map_err(|_| "legacy listener thread panicked")?;
 
-    // 5. Silent listener that accepts and never replies -> times out quickly as `ui_stalled` (never hangs).
     let silent_sock = dir.path().join("silent.sock");
     let silent_listener = UnixListener::bind(&silent_sock)?;
     fs::set_permissions(&silent_sock, Permissions::from_mode(0o600))?;
@@ -961,7 +934,6 @@ fn health_cli_reports_not_running_disabled_timeout_and_unsafe_socket_without_han
         .join()
         .map_err(|_| "silent listener thread panicked")?;
 
-    // 6. Unsafe symlink socket -> `error`, exit 1.
     let decoy = dir.path().join("decoy.txt");
     fs::write(&decoy, b"not a socket")?;
     let symlink_sock = dir.path().join("symlink.sock");
