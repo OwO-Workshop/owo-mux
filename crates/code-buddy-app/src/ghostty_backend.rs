@@ -72,6 +72,7 @@ impl GhosttyTerminalBackend {
         })
     }
 
+    /// Drains queued `libghostty-vt` events and translates non-signal events (title, PTY write, pwd, OSC 52) into `TerminalEvent`s.
     fn collect_terminal_events(&mut self) {
         for event in self.terminal.events() {
             match event {
@@ -302,6 +303,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
     }
 }
 
+/// Converts a core `TerminalRgb` color into `ghostty_vt::RgbColor`.
 const fn to_ghostty_rgb(color: TerminalRgb) -> RgbColor {
     RgbColor {
         r: color.r,
@@ -310,6 +312,7 @@ const fn to_ghostty_rgb(color: TerminalRgb) -> RgbColor {
     }
 }
 
+/// Converts a `ghostty_vt::RgbColor` into a core `TerminalRgb`.
 const fn from_ghostty_rgb(color: RgbColor) -> TerminalRgb {
     TerminalRgb {
         r: color.r,

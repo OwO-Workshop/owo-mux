@@ -98,6 +98,7 @@ impl JsonValue {
         out
     }
 
+    /// Appends the compact RFC 8259 JSON representation of `self` to `out`.
     fn write_json(&self, out: &mut String) {
         match self {
             Self::Null => out.push_str("null"),
@@ -138,6 +139,7 @@ impl JsonValue {
     }
 }
 
+/// Appends `text` wrapped in JSON double quotes with RFC 8259 control and quote escapes.
 fn write_escaped_json_string(text: &str, out: &mut String) {
     out.push('"');
     for ch in text.chars() {
@@ -181,20 +183,26 @@ pub fn parse_json(input: &str) -> Result<JsonValue, ControlError> {
     Ok(value)
 }
 
+/// Recursive-descent RFC 8259 byte cursor enforcing `MAX_JSON_DEPTH`.
 struct JsonParser<'a> {
+    /// Raw UTF-8 input buffer being parsed.
     bytes: &'a [u8],
+    /// Current byte offset within `bytes`.
     pos: usize,
 }
 
 impl<'a> JsonParser<'a> {
+    /// Builds a `ControlError::ParseError` annotated with the current byte offset.
     fn error(&self, message: impl Into<String>) -> ControlError {
         ControlError::ParseError(format!("{} (byte {})", message.into(), self.pos))
     }
 
+    /// Returns the byte at `self.pos` without advancing, or `None` at EOF.
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
 
+    /// Advances past RFC 8259 ASCII whitespace bytes (` `, `\t`, `\r`, `\n`).
     fn skip_whitespace(&mut self) {
         while let Some(byte) = self.peek() {
             if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
@@ -205,6 +213,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    /// Parses one JSON value at nesting `depth`, failing if `depth >= MAX_JSON_DEPTH`.
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, ControlError> {
         self.skip_whitespace();
         let Some(byte) = self.peek() else {
@@ -232,6 +241,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    /// Consumes exact literal token `expected` and yields `value`, or fails with `ParseError`.
     fn expect_literal(
         &mut self,
         expected: &[u8],
@@ -245,6 +255,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    /// Parses a `{ ... }` JSON object at nesting `depth`.
     fn parse_object(&mut self, depth: usize) -> Result<JsonValue, ControlError> {
         self.pos += 1;
         let mut map = BTreeMap::new();
@@ -279,6 +290,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    /// Parses a `[ ... ]` JSON array at nesting `depth`.
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue, ControlError> {
         self.pos += 1;
         let mut items = Vec::new();
@@ -302,6 +314,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    /// Parses a quoted JSON string including `\uXXXX` surrogate pairs.
     fn parse_string(&mut self) -> Result<String, ControlError> {
         self.pos += 1;
         let mut output = String::new();
@@ -374,6 +387,7 @@ impl<'a> JsonParser<'a> {
         Err(self.error("unterminated JSON string"))
     }
 
+    /// Parses four ASCII hex digits following `\u` into a UTF-16 code unit.
     fn parse_hex4(&mut self) -> Result<u16, ControlError> {
         let Some(hex_bytes) = self.bytes.get(self.pos..self.pos + 4) else {
             return Err(self.error("truncated \\uXXXX escape"));
@@ -389,6 +403,7 @@ impl<'a> JsonParser<'a> {
         Ok(value)
     }
 
+    /// Parses a JSON number into `JsonValue::Integer` when exact `i64`, otherwise finite `JsonValue::Float`.
     fn parse_number(&mut self) -> Result<JsonValue, ControlError> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
@@ -560,6 +575,7 @@ pub(crate) fn decode_base64_bounded(
     Ok(out)
 }
 
+/// Decodes one standard RFC 4648 base64 character into its 6-bit value.
 fn decode_base64_sextet(byte: u8) -> Result<u8, String> {
     match byte {
         b'A'..=b'Z' => Ok(byte - b'A'),

@@ -38,19 +38,29 @@ const FOCUSED_CURSOR_OPACITY: f32 = 0.65;
 /// Underline stroke thickness in logical pixels.
 const UNDERLINE_THICKNESS_PX: f32 = 1.0;
 
+/// Cached pixel metrics for painting one terminal frame.
 #[derive(Clone, Copy)]
 struct GridRenderMetrics {
+    /// Left pixel origin of column 0 inside the padded canvas.
     origin_x: Pixels,
+    /// Measured monospace cell advance width in pixels.
     cell_width: Pixels,
+    /// Fixed row height in pixels.
     line_height: Pixels,
+    /// Terminal font size in pixels.
     font_size: Pixels,
 }
 
+/// Style key grouping contiguous narrow cells into a single shaped `TextRun`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TextRunStyleKey {
+    /// Resolved foreground color for the run.
     fg: TerminalRgb,
+    /// Whether the run uses bold font weight.
     bold: bool,
+    /// Whether the run uses italic font style.
     italic: bool,
+    /// Whether the run renders a single-line underline.
     underline: bool,
 }
 
@@ -94,6 +104,7 @@ pub fn compute_terminal_size_from_pixels(
     TerminalSize::new_clamped(cols, rows, cell_width_u32, cell_height_u32)
 }
 
+/// Clamps a floating-point grid dimension into `[min, max]`, mapping non-finite values to `min`.
 fn clamp_dimension(raw: f32, min: u16, max: u16) -> u16 {
     if !raw.is_finite() || raw < f32::from(min) {
         return min;
@@ -435,6 +446,7 @@ pub fn paint_terminal_snapshot(
     });
 }
 
+/// Coalesces adjacent cells sharing a resolved background or selection highlight color into minimal GPU quads.
 fn paint_row_backgrounds(
     row: &TerminalRow,
     row_y: Pixels,
@@ -472,6 +484,7 @@ fn paint_row_backgrounds(
     }
 }
 
+/// Paints a solid background quad covering columns `start_col..end_col` on `row_y`.
 fn paint_bg_span(
     start_col: usize,
     end_col: usize,
@@ -495,6 +508,7 @@ fn paint_bg_span(
     window.paint_quad(fill(quad_bounds, to_hsla(bg_rgb)));
 }
 
+/// Shapes and paints a single terminal row's glyphs, isolating wide/complex clusters so monospace columns stay aligned.
 fn paint_row_text(
     row: &TerminalRow,
     row_y: Pixels,
@@ -599,6 +613,7 @@ fn paint_row_text(
     );
 }
 
+/// Shapes and paints the accumulated narrow-cell text buffer at its starting column, then resets scratch buffers.
 #[allow(clippy::too_many_arguments)]
 fn flush_narrow_segment(
     segment_start_col: &mut Option<usize>,
@@ -635,6 +650,7 @@ fn flush_narrow_segment(
     *segment_has_underline = false;
 }
 
+/// Builds a GPUI `TextRun` of `byte_len` bytes from a resolved `TextRunStyleKey`.
 fn make_text_run(byte_len: usize, key: TextRunStyleKey) -> TextRun {
     let color = to_hsla(key.fg);
     let underline = key.underline.then(|| UnderlineStyle {
@@ -652,6 +668,7 @@ fn make_text_run(byte_len: usize, key: TextRunStyleKey) -> TextRun {
     }
 }
 
+/// Constructs the monospace terminal `Font` for the requested bold/italic flags.
 fn terminal_font(bold: bool, italic: bool) -> Font {
     Font {
         family: SharedString::from(TERMINAL_FONT_FAMILY),
@@ -670,6 +687,7 @@ fn terminal_font(bold: bool, italic: bool) -> Font {
     }
 }
 
+/// Converts a core `TerminalRgb` into GPUI `Hsla`.
 fn to_hsla(color: TerminalRgb) -> Hsla {
     rgb(color.to_u32()).into()
 }
@@ -692,7 +710,6 @@ mod tests {
         assert_eq!(huge.cols(), MAX_TERMINAL_COLS);
         assert_eq!(huge.rows(), MAX_TERMINAL_ROWS);
 
-        // Usable width = 820 - 20 = 800 -> 100 cols; usable height = 500 - 20 = 480 -> 30 rows.
         let standard = compute_terminal_size_from_pixels(820.0, 500.0, 8.0, 16.0);
         assert_eq!(standard.cols(), 100);
         assert_eq!(standard.rows(), 30);
@@ -774,7 +791,6 @@ mod tests {
         assert!(state.selection_for(Some(session_a)).is_some());
         assert!(state.context_menu_for(Some(session_a)).is_some());
 
-        // Switching to session B automatically hides session A's selection and context menu.
         assert_eq!(state.selection_for(Some(session_b)), None);
         assert_eq!(state.context_menu_for(Some(session_b)), None);
         assert_eq!(state.selection_for(None), None);

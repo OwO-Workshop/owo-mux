@@ -52,10 +52,14 @@ pub struct TerminalSelection {
     pub mode: TerminalSelectionMode,
 }
 
+/// Character class used by double-click word selection to group contiguous word, whitespace, or delimiter runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CellWordClass {
+    /// Blank, invisible, or whitespace cell.
     Whitespace,
+    /// Alphanumeric or path/URL token character (`_`, `-`, `.`, `/`, `:`, etc.).
     Word,
+    /// Punctuation or symbol boundary separating words.
     Delimiter,
 }
 
@@ -166,6 +170,7 @@ impl TerminalSelection {
     ///
     /// Callers iterating across rows should resolve `normalized_bounds` once and pass them here to avoid
     /// repeating word/line boundary scans on every row.
+    /// Computes the inclusive highlighted column range `(start_col, end_col)` on `row_index` from pre-resolved selection bounds.
     pub fn row_col_range_for_bounds(
         snapshot: &TerminalSnapshot,
         start: TerminalCellPoint,
@@ -309,6 +314,7 @@ pub fn extract_selected_text(snapshot: &TerminalSnapshot, selection: &TerminalSe
     }
 }
 
+/// Snaps a zero-width spacer tail column left onto its preceding 2-column wide lead cell.
 fn snap_spacer_to_lead_col(cells: &[TerminalCell], col_index: usize) -> usize {
     if cells
         .get(col_index)
@@ -324,6 +330,7 @@ fn snap_spacer_to_lead_col(cells: &[TerminalCell], col_index: usize) -> usize {
     }
 }
 
+/// Clamps a floating-point cell index into `0..=max_index`, mapping `NaN`/negative to `0` and `+inf` to `max_index`.
 fn clamp_grid_index(raw: f32, max_index: u16) -> u16 {
     if raw.is_nan() || raw <= 0.0 {
         return 0;
@@ -335,6 +342,7 @@ fn clamp_grid_index(raw: f32, max_index: u16) -> u16 {
     raw as u16
 }
 
+/// Clamps `point` into `snapshot`'s valid row and column bounds, returning `None` for empty snapshots or empty rows.
 fn clamp_point(snapshot: &TerminalSnapshot, point: TerminalCellPoint) -> Option<TerminalCellPoint> {
     let last_row = snapshot.rows_data.len().checked_sub(1)?;
     let row_index = usize::from(point.row).min(last_row);
@@ -351,6 +359,7 @@ fn clamp_point(snapshot: &TerminalSnapshot, point: TerminalCellPoint) -> Option<
     })
 }
 
+/// Returns the inclusive `(top_row, bottom_row)` span of the logical soft-wrapped line containing `row_index`.
 fn logical_line_row_bounds(snapshot: &TerminalSnapshot, row_index: usize) -> (usize, usize) {
     let mut top = row_index;
     while top > 0
@@ -375,6 +384,7 @@ fn logical_line_row_bounds(snapshot: &TerminalSnapshot, row_index: usize) -> (us
     (top, bottom)
 }
 
+/// Expands a double-click anchor `point` to the inclusive `(start, end)` cell bounds of its word/run across soft wraps.
 fn expand_word_bounds(
     snapshot: &TerminalSnapshot,
     point: TerminalCellPoint,
@@ -475,6 +485,7 @@ fn expand_word_bounds(
     Some((start_point, end_point))
 }
 
+/// Classifies a terminal cell into `Whitespace`, `Word`, or `Delimiter` for double-click expansion.
 fn classify_cell(cell: &TerminalCell) -> CellWordClass {
     if cell.text.is_empty() || cell.style.invisible || cell.text.chars().all(char::is_whitespace) {
         return CellWordClass::Whitespace;
@@ -485,6 +496,7 @@ fn classify_cell(cell: &TerminalCell) -> CellWordClass {
     CellWordClass::Delimiter
 }
 
+/// Returns `true` for characters grouped into a single word/path/URL token on double-click.
 fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric()
         || matches!(

@@ -76,7 +76,6 @@ fn encode_base64_for_test(bytes: &[u8]) -> String {
 
 #[test]
 fn hit_test_terminal_cell_maps_pixels_with_origin_padding_and_clamps_edges() {
-    // Origin (100, 50), padding 10 -> grid starts at (110, 60); cell 8x19; 10 cols x 4 rows.
     let geometry = TerminalGridGeometry {
         bounds_origin_x: 100.0,
         bounds_origin_y: 50.0,
@@ -99,7 +98,6 @@ fn hit_test_terminal_cell_maps_pixels_with_origin_padding_and_clamps_edges() {
         Some(TerminalCellPoint { col: 1, row: 1 })
     );
 
-    // Dragging above/left clamps to (0, 0); below/right clamps to (cols - 1, rows - 1).
     assert_eq!(
         hit_test_terminal_cell(0.0, 0.0, geometry),
         Some(TerminalCellPoint { col: 0, row: 0 })
@@ -109,7 +107,6 @@ fn hit_test_terminal_cell_maps_pixels_with_origin_padding_and_clamps_edges() {
         Some(TerminalCellPoint { col: 9, row: 3 })
     );
 
-    // Invalid geometry or non-finite coordinates fail cleanly with None.
     assert_eq!(hit_test_terminal_cell(f32::NAN, 60.0, geometry), None);
     assert_eq!(
         hit_test_terminal_cell(
@@ -195,7 +192,6 @@ fn word_selection_expands_paths_urls_delimiters_and_soft_wrapped_words() {
     let snapshot =
         make_snapshot_from_rows(vec![("see (crates/core/src/lib.rs:42), ok", false)], 36);
 
-    // Double-click inside path stops cleanly at '(' and ')'
     let path_sel = TerminalSelection::new(
         TerminalCellPoint { col: 12, row: 0 },
         TerminalCellPoint { col: 12, row: 0 },
@@ -206,7 +202,6 @@ fn word_selection_expands_paths_urls_delimiters_and_soft_wrapped_words() {
         "crates/core/src/lib.rs:42"
     );
 
-    // Double-click on a delimiter selects only the delimiter cluster
     let delim_sel = TerminalSelection::new(
         TerminalCellPoint { col: 4, row: 0 },
         TerminalCellPoint { col: 4, row: 0 },
@@ -214,7 +209,6 @@ fn word_selection_expands_paths_urls_delimiters_and_soft_wrapped_words() {
     );
     assert_eq!(extract_selected_text(&snapshot, &delim_sel), "(");
 
-    // Double-click on a soft-wrapped URL selects across the wrapped row boundary.
     let wrapped_snapshot = make_snapshot_from_rows(
         vec![("go https://exam", true), ("ple.com/x?a=1 ok", false)],
         15,
@@ -229,7 +223,6 @@ fn word_selection_expands_paths_urls_delimiters_and_soft_wrapped_words() {
         "https://example.com/x?a=1"
     );
 
-    // Double-click + drag across two words selects both words and characters between them.
     let multi_word = TerminalSelection::new(
         TerminalCellPoint { col: 1, row: 0 },
         TerminalCellPoint { col: 10, row: 0 },
@@ -273,7 +266,6 @@ fn line_selection_spans_contiguous_soft_wrapped_rows_and_shift_click_extends_bot
         );
     }
 
-    // Shift+click extends a character selection both forward and backward from its anchor.
     let base = TerminalSelection::new(
         TerminalCellPoint { col: 6, row: 0 },
         TerminalCellPoint { col: 9, row: 0 },
@@ -296,7 +288,6 @@ fn line_selection_spans_contiguous_soft_wrapped_rows_and_shift_click_extends_bot
 
 #[test]
 fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
-    // Row 0: "hi漢a" + invisible 's' + 'z' + blank
     let row0_cells = vec![
         TerminalCell {
             text: "h".into(),
@@ -361,7 +352,6 @@ fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
         palette: TerminalPalette::default(),
     };
 
-    // Starting on the spacer tail (col 3) snaps left to include the wide lead cell (col 2: "漢")
     let from_spacer = TerminalSelection::new(
         TerminalCellPoint { col: 3, row: 0 },
         TerminalCellPoint { col: 4, row: 0 },
@@ -370,7 +360,6 @@ fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
     assert_eq!(from_spacer.row_col_range(&snapshot, 0), Some((2, 4)));
     assert_eq!(extract_selected_text(&snapshot, &from_spacer), "漢a");
 
-    // Ending on the wide lead cell (col 2) snaps right to highlight its spacer cell (col 3) too
     let to_lead = TerminalSelection::new(
         TerminalCellPoint { col: 0, row: 0 },
         TerminalCellPoint { col: 2, row: 0 },
@@ -379,7 +368,6 @@ fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
     assert_eq!(to_lead.row_col_range(&snapshot, 0), Some((0, 3)));
     assert_eq!(extract_selected_text(&snapshot, &to_lead), "hi漢");
 
-    // Cmd+A selects all visible rows visually and extracts clean text with invisible cell masked as ' '
     let all = TerminalSelection::select_all(&snapshot);
     assert!(all.is_some());
     if let Some(sel) = all {
@@ -388,7 +376,6 @@ fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
         assert_eq!(extract_selected_text(&snapshot, &sel), "hi漢a z");
     }
 
-    // SpacerHead at the right margin of a soft-wrapped row advances onto the wrapped wide glyph on row 1.
     let spacer_head_snapshot = TerminalSnapshot {
         cols: 4,
         rows: 2,
@@ -410,7 +397,6 @@ fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
                         style: TerminalCellStyle::default(),
                         display_width: 1,
                     },
-                    // SpacerHead padding cell before wide glyph wraps to next row col 0
                     TerminalCell {
                         text: String::new(),
                         style: TerminalCellStyle::default(),
@@ -461,7 +447,6 @@ fn sim_terminal_backend_tracks_soft_wrap_and_enforces_write_only_osc52_bounds()
     let size = TerminalSize::new(6, 4, 8, 16)?;
     let mut terminal = SimTerminalBackend::new(size);
 
-    // 10 chars on 6-col grid soft-wraps row 0 -> row 1; exact 6 chars + \r\n does NOT soft-wrap row 2.
     terminal.feed_bytes(b"abcdefghij\r\n123456\r\nok")?;
     let snapshot = terminal.snapshot()?;
     assert!(snapshot.rows_data[0].wrapped);
@@ -477,7 +462,6 @@ fn sim_terminal_backend_tracks_soft_wrap_and_enforces_write_only_osc52_bounds()
         );
     }
 
-    // Write-only OSC 52 succeeds at exact 256 KiB boundary and drops 256 KiB + 1 byte.
     let exact_limit_text = "x".repeat(MAX_OSC52_CLIPBOARD_BYTES);
     let exact_limit_seq = format!(
         "\x1b]52;c;{}\x07",
@@ -497,11 +481,9 @@ fn sim_terminal_backend_tracks_soft_wrap_and_enforces_write_only_osc52_bounds()
     terminal.feed_bytes(over_limit_seq.as_bytes())?;
     assert!(terminal.drain_events().is_empty());
 
-    // Malformed 3-character padded base64 ("AA=") and OSC 52 read queries (`?`) are rejected cleanly.
     terminal.feed_bytes(b"\x1b]52;c;AA=\x07\x1b]52;c;?\x07\x1b]52;;?\x1b\\")?;
     assert!(terminal.drain_events().is_empty());
 
-    // Shrinking rows clears dangling `wrapped` on the truncated bottom row.
     terminal.resize(TerminalSize::new(6, 1, 8, 16)?)?;
     assert!(!terminal.snapshot()?.rows_data[0].wrapped);
 
@@ -521,7 +503,6 @@ fn cockpit_runtime_only_accepts_osc52_clipboard_writes_from_effectively_focused_
     let session_b = runtime.spawn_local_session("shell 2".into(), None)?;
     assert_eq!(runtime.controller().active_session_id(), Some(session_b));
 
-    // Background session A emits OSC 52 -> MUST be ignored.
     let bg_osc = format!(
         "\x1b]52;c;{}\x07",
         encode_base64_for_test(b"background-secret")
@@ -532,7 +513,6 @@ fn cockpit_runtime_only_accepts_osc52_clipboard_writes_from_effectively_focused_
     runtime.pump_events_at(100)?;
     assert_eq!(runtime.take_pending_clipboard_write(), None);
 
-    // Unfocused window: even active session B emits OSC 52 -> MUST be ignored so background app cannot hijack clipboard.
     runtime.set_window_focused(false)?;
     let blurred_osc = format!(
         "\x1b]52;c;{}\x07",
@@ -544,7 +524,6 @@ fn cockpit_runtime_only_accepts_osc52_clipboard_writes_from_effectively_focused_
     runtime.pump_events_at(150)?;
     assert_eq!(runtime.take_pending_clipboard_write(), None);
 
-    // Focused window + active session B emits OSC 52 -> MUST be surfaced once and drained on take.
     runtime.set_window_focused(true)?;
     let fg_osc = format!("\x1b]52;c;{}\x1b\\", encode_base64_for_test(b"active-copy"));
     runtime
@@ -557,7 +536,6 @@ fn cockpit_runtime_only_accepts_osc52_clipboard_writes_from_effectively_focused_
     );
     assert_eq!(runtime.take_pending_clipboard_write(), None);
 
-    // Switching sessions clears any undrained pending OSC 52 payload from the previous session.
     let stale_osc = format!("\x1b]52;c;{}\x07", encode_base64_for_test(b"stale-copy"));
     runtime
         .session_backend_mut()
