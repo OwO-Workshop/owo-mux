@@ -11,8 +11,8 @@ use code_buddy_app::{
     RemoteConnectionStatus, RemoteTmuxSessionBackend, TmuxTransport, TmuxTransportConnection,
 };
 use code_buddy_core::{
-    CockpitRuntime, CoreError, Host, HostId, RemoteHostConfig, SessionBackend, SessionId,
-    SessionOutputEvent, SessionStatus, TerminalSize,
+    CockpitRuntime, CoreError, Host, HostId, RemoteHostConfig, SILENCE_DEBOUNCE_MS, SessionBackend,
+    SessionId, SessionOutputEvent, SessionStatus, TerminalSize,
 };
 
 /// Channel-backed `Read` adapter simulating remote `tmux -C` stdout bytes; an empty chunk signals EOF.
@@ -849,11 +849,15 @@ fn multi_host_backend_forwards_local_session_liveness_into_runtime_layer2() -> R
         vec!["-fic".into(), "/bin/sleep 0.4; exec /bin/zsh -f -i".into()],
         Some("/tmp".into()),
     )?;
+    // Blur window so Layer-2 idle transition raises NeedsAttention on the unfocused Session.
+    runtime.set_window_focused(false)?;
 
     let busy_deadline = Instant::now() + Duration::from_secs(5);
+    let mut now_ms = 0_u64;
     let mut saw_busy = false;
     while Instant::now() < busy_deadline {
-        let _ = runtime.pump_events()?;
+        now_ms = now_ms.saturating_add(500);
+        let _ = runtime.pump_events_at(now_ms)?;
         if runtime
             .session_backend()
             .session_liveness(session_id)
@@ -868,11 +872,16 @@ fn multi_host_backend_forwards_local_session_liveness_into_runtime_layer2() -> R
         saw_busy,
         "expected MultiHostSessionBackend to forward active local liveness during sleep"
     );
+    assert_eq!(
+        runtime.controller().session(session_id).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
 
     let idle_deadline = Instant::now() + Duration::from_secs(5);
     let mut saw_idle = false;
     while Instant::now() < idle_deadline {
-        let _ = runtime.pump_events()?;
+        now_ms = now_ms.saturating_add(500);
+        let _ = runtime.pump_events_at(now_ms)?;
         if runtime
             .session_backend()
             .session_liveness(session_id)
@@ -888,6 +897,15 @@ fn multi_host_backend_forwards_local_session_liveness_into_runtime_layer2() -> R
         "expected MultiHostSessionBackend to forward idle local liveness after exec zsh"
     );
 
+    // Advance past SILENCE_DEBOUNCE_MS so Layer 2 + Layer 3 settle to NeedsAttention on unfocused Session.
+    now_ms = now_ms.saturating_add(SILENCE_DEBOUNCE_MS + 1_000);
+    let _ = runtime.pump_events_at(now_ms)?;
+    assert_eq!(
+        runtime.controller().session(session_id).map(|s| s.status),
+        Some(SessionStatus::NeedsAttention),
+        "expected unfocused `-lic \"...; exec zsh\"` session to transition to NeedsAttention after command exit"
+    );
+
     runtime.close_session(session_id)?;
     Ok(())
 }
@@ -901,10 +919,22 @@ fn real_tmux_integration_sets_window_title_expands_tilde_cwd_and_runs_default_sh
     let Ok(home_raw) = std::env::var("HOME") else {
         return Ok(());
     };
-    let expected_home = std::fs::canonicalize(&home_raw)
-        .map_err(|err| CoreError::backend("canonicalize HOME", err.to_string()))?
-        .to_string_lossy()
-        .into_owned();
+    // Target a real subdirectory under `$HOME` (`~/Library` on macOS) so a broken `-c`
+    // that silently falls back to `$HOME` cannot produce a false pass.
+    let library_dir = std::path::Path::new(&home_raw).join("Library");
+    let (tilde_cwd, expected_cwd) = if library_dir.is_dir() {
+        let canonical = std::fs::canonicalize(&library_dir)
+            .map_err(|err| CoreError::backend("canonicalize ~/Library", err.to_string()))?
+            .to_string_lossy()
+            .into_owned();
+        ("~/Library".to_string(), canonical)
+    } else {
+        let canonical = std::fs::canonicalize(&home_raw)
+            .map_err(|err| CoreError::backend("canonicalize HOME", err.to_string()))?
+            .to_string_lossy()
+            .into_owned();
+        ("~/.".to_string(), canonical)
+    };
 
     let socket_name = format!("cb-int-parity-{}", std::process::id());
     let _ = Command::new(&tmux_bin)
@@ -976,15 +1006,14 @@ fn real_tmux_integration_sets_window_title_expands_tilde_cwd_and_runs_default_sh
         "agy-parity".into(),
         None,
         vec![
-            "-f".into(),
             "-c".into(),
             "printf 'CB_TMUX_PWD=%s\\n' \"$(pwd -P)\"; sleep 2".into(),
         ],
-        Some("~/".into()),
+        Some(tilde_cwd),
     )?;
 
     let output_deadline = Instant::now() + Duration::from_secs(5);
-    let expected_marker = format!("CB_TMUX_PWD={expected_home}");
+    let expected_marker = format!("CB_TMUX_PWD={expected_cwd}");
     let mut saw_marker = false;
     while Instant::now() < output_deadline {
         runtime.pump_events()?;

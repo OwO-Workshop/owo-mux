@@ -348,6 +348,12 @@ fn parses_local_section_resolves_defaults_and_filters_self_remote_host()
 
     let empty_local = CodeBuddyConfig::parse_toml("[local]\n")?;
     assert_eq!(empty_local.local, Some(LocalHostConfig::default()));
+
+    let quoted_local = CodeBuddyConfig::parse_toml("[\"local\"]\nid = \"mini\"\n")?;
+    assert_eq!(
+        quoted_local.local,
+        Some(LocalHostConfig::new(HostId::new("mini"), "mini")?)
+    );
     Ok(())
 }
 
@@ -412,6 +418,21 @@ fn rejects_invalid_duplicate_or_unknown_local_section_entries() {
     "#;
     assert!(matches!(
         CodeBuddyConfig::parse_toml(empty_label),
+        Err(HostConfigError::InvalidField { field: "label", .. })
+    ));
+
+    let leading_dash_id = r#"
+        [local]
+        id = "-mini"
+    "#;
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(leading_dash_id),
+        Err(HostConfigError::InvalidField { field: "id", .. })
+    ));
+
+    let control_char_label = "[local]\nid = \"mini\"\nlabel = \"Mac\\nMini\"\n";
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(control_char_label),
         Err(HostConfigError::InvalidField { field: "label", .. })
     ));
 }

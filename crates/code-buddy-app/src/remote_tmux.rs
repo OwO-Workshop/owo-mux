@@ -1544,6 +1544,16 @@ impl MultiHostSessionBackend {
         host_ids
     }
 
+    fn backend_for_host(&self, host_id: &HostId) -> Option<&dyn SessionBackend> {
+        if host_id == &self.local_host_id {
+            Some(&self.local)
+        } else {
+            self.remotes
+                .get(host_id)
+                .map(|remote| remote as &dyn SessionBackend)
+        }
+    }
+
     fn backend_for_host_mut(
         &mut self,
         host_id: &HostId,
@@ -1623,23 +1633,12 @@ impl SessionBackend for MultiHostSessionBackend {
 
     fn session_liveness(&self, session_id: SessionId) -> Option<SessionProcessLiveness> {
         let host_id = self.session_hosts.get(&session_id)?;
-        if host_id == &self.local_host_id {
-            self.local.session_liveness(session_id)
-        } else {
-            self.remotes
-                .get(host_id)
-                .and_then(|remote| remote.session_liveness(session_id))
-        }
+        self.backend_for_host(host_id)?.session_liveness(session_id)
     }
 
     fn session_working_directory(&self, session_id: SessionId) -> Option<String> {
         let host_id = self.session_hosts.get(&session_id)?;
-        if host_id == &self.local_host_id {
-            self.local.session_working_directory(session_id)
-        } else {
-            self.remotes
-                .get(host_id)
-                .and_then(|remote| remote.session_working_directory(session_id))
-        }
+        self.backend_for_host(host_id)?
+            .session_working_directory(session_id)
     }
 }

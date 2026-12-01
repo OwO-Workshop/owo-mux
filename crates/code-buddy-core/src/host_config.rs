@@ -319,11 +319,10 @@ impl CodeBuddyConfig {
                     std::mem::replace(&mut section, ParserSection::Ignored),
                     &mut local_draft,
                     &mut drafts,
-                    line_num,
-                )?;
+                );
                 if header == "hosts" {
                     section = ParserSection::Host(Box::new(HostDraft::new(None, false)));
-                } else if header == "local" {
+                } else if is_local_table_header(header) {
                     return Err(HostConfigError::Parse {
                         line: line_num,
                         message: "[local] must be a single table, not an array table [[local]]"
@@ -342,9 +341,8 @@ impl CodeBuddyConfig {
                     std::mem::replace(&mut section, ParserSection::Ignored),
                     &mut local_draft,
                     &mut drafts,
-                    line_num,
-                )?;
-                if header == "local" {
+                );
+                if is_local_table_header(header) {
                     if local_draft.is_some() {
                         return Err(HostConfigError::Parse {
                             line: line_num,
@@ -361,24 +359,12 @@ impl CodeBuddyConfig {
 
             match &mut section {
                 ParserSection::Local(draft) => {
-                    let (raw_key, raw_value) =
-                        stripped
-                            .split_once('=')
-                            .ok_or_else(|| HostConfigError::Parse {
-                                line: line_num,
-                                message: format!("expected 'key = value', got {stripped:?}"),
-                            })?;
-                    draft.apply_field(raw_key.trim(), raw_value.trim(), line_num)?;
+                    let (key, value) = parse_key_value(stripped, line_num)?;
+                    draft.apply_field(key, value, line_num)?;
                 }
                 ParserSection::Host(draft) => {
-                    let (raw_key, raw_value) =
-                        stripped
-                            .split_once('=')
-                            .ok_or_else(|| HostConfigError::Parse {
-                                line: line_num,
-                                message: format!("expected 'key = value', got {stripped:?}"),
-                            })?;
-                    draft.apply_field(raw_key.trim(), raw_value.trim(), line_num)?;
+                    let (key, value) = parse_key_value(stripped, line_num)?;
+                    draft.apply_field(key, value, line_num)?;
                 }
                 ParserSection::Ignored => {}
                 ParserSection::Root => {
@@ -390,12 +376,7 @@ impl CodeBuddyConfig {
             }
         }
 
-        finish_section(
-            section,
-            &mut local_draft,
-            &mut drafts,
-            source.lines().count(),
-        )?;
+        finish_section(section, &mut local_draft, &mut drafts);
 
         let local = local_draft.map(LocalDraft::finish).transpose()?;
 
@@ -528,26 +509,28 @@ enum ParserSection {
     Ignored,
 }
 
+fn is_local_table_header(header: &str) -> bool {
+    matches!(header, "local" | "\"local\"" | "'local'")
+}
+
+fn parse_key_value(line: &str, line_num: usize) -> Result<(&str, &str), HostConfigError> {
+    let (raw_key, raw_value) = line.split_once('=').ok_or_else(|| HostConfigError::Parse {
+        line: line_num,
+        message: format!("expected 'key = value', got {line:?}"),
+    })?;
+    Ok((raw_key.trim(), raw_value.trim()))
+}
+
 fn finish_section(
     section: ParserSection,
     local_draft: &mut Option<LocalDraft>,
     drafts: &mut Vec<HostDraft>,
-    line: usize,
-) -> Result<(), HostConfigError> {
+) {
     match section {
-        ParserSection::Local(finished) => {
-            if local_draft.is_some() {
-                return Err(HostConfigError::Parse {
-                    line,
-                    message: "duplicate [local] section in config.toml".into(),
-                });
-            }
-            *local_draft = Some(finished);
-        }
+        ParserSection::Local(finished) => *local_draft = Some(finished),
         ParserSection::Host(finished) => drafts.push(*finished),
         ParserSection::Root | ParserSection::Ignored => {}
     }
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -777,6 +760,7 @@ fn fnv1a_64_pair(first: &str, second: &str) -> u64 {
 
 fn validate_host_id(host_id: &str) -> Result<(), HostConfigError> {
     if host_id.trim().is_empty()
+        || host_id.starts_with('-')
         || !host_id.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
         })
@@ -784,18 +768,20 @@ fn validate_host_id(host_id: &str) -> Result<(), HostConfigError> {
         return Err(HostConfigError::InvalidField {
             host_id: host_id.to_string(),
             field: "id",
-            reason: "must contain only ASCII letters, digits, '-', '_', or '.'".into(),
+            reason:
+                "must start with an ASCII letter, digit, '_', or '.' and contain only ASCII letters, digits, '-', '_', or '.'"
+                    .into(),
         });
     }
     Ok(())
 }
 
 fn validate_host_label(host_id: &str, label: &str) -> Result<(), HostConfigError> {
-    if label.trim().is_empty() {
+    if label.trim().is_empty() || label.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(HostConfigError::InvalidField {
             host_id: host_id.to_string(),
             field: "label",
-            reason: "cannot be empty".into(),
+            reason: "must be non-empty and free of control characters".into(),
         });
     }
     Ok(())

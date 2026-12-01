@@ -196,17 +196,6 @@ impl CockpitShell {
         for remote_host_config in loaded_config.effective_remote_hosts() {
             let host = remote_host_config.to_host();
             let host_id = host.id.clone();
-            if runtime
-                .controller()
-                .hosts()
-                .iter()
-                .any(|existing| existing.id == host_id)
-            {
-                if last_error.is_none() {
-                    last_error = Some(format!("host already registered: {host_id}"));
-                }
-                continue;
-            }
             // Construct remote backend BEFORE registering Host in controller (PROG-064).
             let remote_backend = match RemoteTmuxSessionBackend::new(remote_host_config.clone()) {
                 Ok(backend) => backend,

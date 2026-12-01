@@ -112,11 +112,11 @@ pub use tickets::{
     plan_worktree_dispatch, resolve_active_session_repo, slugify_issue_title,
 };
 pub use tmux_control::{
-    DEFAULT_PAUSE_AFTER_SECS, TmuxCommandBlock, TmuxControlEvent, TmuxControlParser,
-    TmuxFlowController, TmuxLayoutChange, TmuxPaneInfo, TmuxPassthroughUnwrapper,
-    TmuxPauseRecovery, TmuxProtocolError, decode_tmux_octal_bytes, encode_capture_pane,
-    encode_continue_pane, encode_detach_client, encode_kill_pane, encode_list_panes,
-    encode_new_window, encode_refresh_client_pause_after, encode_refresh_client_size,
-    encode_send_keys_hex, encode_set_remain_on_exit, parse_pane_list, parse_pane_row,
-    unwrap_tmux_passthrough_sequences, validate_pane_id, validate_window_id,
+    DEFAULT_FALLBACK_LOGIN_SHELL, DEFAULT_PAUSE_AFTER_SECS, TmuxCommandBlock, TmuxControlEvent,
+    TmuxControlParser, TmuxFlowController, TmuxLayoutChange, TmuxPaneInfo,
+    TmuxPassthroughUnwrapper, TmuxPauseRecovery, TmuxProtocolError, decode_tmux_octal_bytes,
+    encode_capture_pane, encode_continue_pane, encode_detach_client, encode_kill_pane,
+    encode_list_panes, encode_new_window, encode_refresh_client_pause_after,
+    encode_refresh_client_size, encode_send_keys_hex, encode_set_remain_on_exit, parse_pane_list,
+    parse_pane_row, unwrap_tmux_passthrough_sequences, validate_pane_id, validate_window_id,
 };

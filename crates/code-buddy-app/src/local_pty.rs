@@ -4,8 +4,8 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread;
 
 use code_buddy_core::{
-    CoreError, SessionBackend, SessionId, SessionOutputEvent, SessionProcessLiveness,
-    SessionSpawnConfig, TerminalSize,
+    CoreError, DEFAULT_FALLBACK_LOGIN_SHELL, SessionBackend, SessionId, SessionOutputEvent,
+    SessionProcessLiveness, SessionSpawnConfig, TerminalSize,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -17,8 +17,6 @@ const MAX_QUEUED_PTY_EVENTS: usize = 512;
 const MAX_EVENTS_PER_POLL: usize = 128;
 /// Bounded per-session write queue so large pastes never block the GPUI main thread.
 const MAX_QUEUED_PTY_WRITES: usize = 256;
-/// Fallback login shell when `$SHELL` is unset or empty on macOS.
-const FALLBACK_LOGIN_SHELL: &str = "/bin/zsh";
 /// POSIX `EIO` (errno 5 on macOS/BSD), returned when reading a PTY master after slave exit.
 const POSIX_EIO_ERRNO: i32 = 5;
 /// POSIX `ESRCH` (errno 3 on macOS/BSD), returned when signaling an already-exited child process.
@@ -78,12 +76,12 @@ impl LocalPtySessionBackend {
         }
     }
 
-    /// Resolves the default user login shell from `$SHELL`, falling back to `/bin/zsh`.
+    /// Resolves the default user login shell from `$SHELL`, falling back to `DEFAULT_FALLBACK_LOGIN_SHELL`.
     pub fn default_login_shell() -> String {
         std::env::var("SHELL")
             .ok()
             .filter(|shell| !shell.trim().is_empty())
-            .unwrap_or_else(|| FALLBACK_LOGIN_SHELL.to_string())
+            .unwrap_or_else(|| DEFAULT_FALLBACK_LOGIN_SHELL.to_string())
     }
 }
 
@@ -118,10 +116,15 @@ impl SessionBackend for LocalPtySessionBackend {
             }
         };
 
-        let resolved_cwd = match config.working_directory {
+        let resolved_cwd = match config
+            .working_directory
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+        {
             Some(raw_dir) => {
                 let home = std::env::var("HOME").ok();
-                Some(expand_tilde_with_home(&raw_dir, home.as_deref())?)
+                Some(expand_tilde_with_home(raw_dir, home.as_deref())?)
             }
             None => std::env::var("HOME")
                 .ok()
@@ -353,7 +356,7 @@ impl SessionBackend for LocalPtySessionBackend {
         let session = self.sessions.get(&session_id)?;
         let foreground_pgid = session.master.process_group_leader().filter(|&pid| pid > 0);
         if let Some(pgid) = foreground_pgid
-            && let Some(dir) = macos_cwd::process_working_directory(pgid)
+            && let Some(dir) = macos_proc::process_working_directory(pgid)
         {
             return Some(dir);
         }
@@ -364,7 +367,7 @@ impl SessionBackend for LocalPtySessionBackend {
         if shell_pid != foreground_pgid
             && let Some(pid) = shell_pid
         {
-            return macos_cwd::process_working_directory(pid);
+            return macos_proc::process_working_directory(pid);
         }
         None
     }
@@ -383,36 +386,30 @@ impl Drop for LocalPtySessionBackend {
 
 fn expand_tilde_with_home(raw: &str, home: Option<&str>) -> Result<String, CoreError> {
     let trimmed = raw.trim();
-    if trimmed == "~" {
-        let resolved_home = home
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                CoreError::backend(
-                    "expand working directory",
-                    "cannot expand '~': HOME is not set",
-                )
-            })?;
-        return Ok(resolved_home.to_string());
-    }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        let resolved_home = home
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                CoreError::backend(
-                    "expand working directory",
-                    "cannot expand '~/': HOME is not set",
-                )
-            })?;
-        let trimmed_rest = rest.trim_start_matches('/');
-        if trimmed_rest.is_empty() {
-            return Ok(resolved_home.to_string());
-        }
+    let suffix = if trimmed == "~" {
+        Some("")
+    } else {
+        trimmed.strip_prefix("~/")
+    };
+    let Some(rest) = suffix else {
+        return Ok(trimmed.to_string());
+    };
+    let resolved_home = home
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            CoreError::backend(
+                "expand working directory",
+                "cannot expand '~': HOME is not set",
+            )
+        })?;
+    let trimmed_rest = rest.trim_start_matches('/');
+    if trimmed_rest.is_empty() {
+        Ok(resolved_home.to_string())
+    } else {
         let joined = std::path::Path::new(resolved_home).join(trimmed_rest);
-        return Ok(joined.to_string_lossy().into_owned());
+        Ok(joined.to_string_lossy().into_owned())
     }
-    Ok(trimmed.to_string())
 }
 
 /// Returns `true` when `program` is a known shell invoked interactively (including `-i -c` wrappers) where POSIX job control applies.
@@ -423,14 +420,21 @@ fn is_interactive_shell_invocation(program: &str, args: &[String]) -> bool {
     }
     let mut has_c_flag = false;
     let mut has_i_flag = false;
+    let mut has_positional_script = false;
     let mut skip_next_option_value = false;
 
-    for arg in args {
+    for (index, arg) in args.iter().enumerate() {
         if skip_next_option_value {
             skip_next_option_value = false;
             continue;
         }
-        if arg == "--" || !arg.starts_with('-') || arg == "-" {
+        if arg == "--" {
+            // Any argument following `--` when `-c` was not given is a script file path.
+            has_positional_script = index + 1 < args.len();
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            has_positional_script = true;
             break;
         }
         if arg == "--interactive" {
@@ -439,28 +443,32 @@ fn is_interactive_shell_invocation(program: &str, args: &[String]) -> bool {
         }
         if arg == "--command" {
             has_c_flag = true;
-            break;
+            skip_next_option_value = true;
+            continue;
         }
         if arg.starts_with("--") {
             continue;
         }
         let flags = &arg.as_bytes()[1..];
-        if flags.contains(&b'i') {
-            has_i_flag = true;
-        }
-        if flags.contains(&b'c') {
-            has_c_flag = true;
-            // The next positional argument is the `-c` command string, not shell flags.
-            break;
-        }
-        if flags.last() == Some(&b'o') {
-            skip_next_option_value = true;
+        for (flag_idx, &flag) in flags.iter().enumerate() {
+            match flag {
+                b'i' => has_i_flag = true,
+                b'c' => has_c_flag = true,
+                b'o' => {
+                    // `-o` takes an option name either attached (`-onoclobber`) or as the next arg.
+                    if flag_idx + 1 == flags.len() {
+                        skip_next_option_value = true;
+                    }
+                    break;
+                }
+                _ => {}
+            }
         }
     }
 
-    // Plain login shells (`zsh -l`) and interactive command wrappers (`zsh -lic "...; exec zsh -l"`)
-    // enable POSIX job control so `tcgetpgrp` distinguishes active child jobs from an idle prompt.
-    !has_c_flag || has_i_flag
+    // Plain login shells (`zsh -l`) and interactive command/script invocations (`zsh -lic "..."`,
+    // `zsh -lc -i "..."`) enable POSIX job control so `tcgetpgrp` tracks foreground jobs accurately.
+    has_i_flag || (!has_c_flag && !has_positional_script)
 }
 
 #[cfg(target_os = "macos")]
@@ -468,7 +476,7 @@ fn foreground_pid_is_non_shell(pgid: u32) -> bool {
     let Ok(pid) = i32::try_from(pgid) else {
         return false;
     };
-    let Some(name) = macos_cwd::process_name(pid) else {
+    let Some(name) = macos_proc::process_name(pid) else {
         return false;
     };
     let normalized = name.strip_prefix('-').unwrap_or(&name);
@@ -508,7 +516,7 @@ fn to_pty_size(size: TerminalSize) -> PtySize {
 }
 
 #[cfg(target_os = "macos")]
-mod macos_cwd {
+mod macos_proc {
     use std::ffi::{c_int, c_void};
     use std::mem::size_of;
 
@@ -681,14 +689,20 @@ mod tests {
             expand_tilde_with_home("/Volumes/Tabletop/Office", None)?,
             "/Volumes/Tabletop/Office"
         );
-        assert!(matches!(
+        assert_eq!(
             expand_tilde_with_home("~", None),
-            Err(CoreError::BackendFailure { .. })
-        ));
-        assert!(matches!(
+            Err(CoreError::backend(
+                "expand working directory",
+                "cannot expand '~': HOME is not set"
+            ))
+        );
+        assert_eq!(
             expand_tilde_with_home("~/Office", Some("   ")),
-            Err(CoreError::BackendFailure { .. })
-        ));
+            Err(CoreError::backend(
+                "expand working directory",
+                "cannot expand '~': HOME is not set"
+            ))
+        );
         Ok(())
     }
 
@@ -704,6 +718,30 @@ mod tests {
             &["-i".into(), "-c".into(), "agy; exec zsh -l".into()]
         ));
         assert!(is_interactive_shell_invocation(
+            "/bin/zsh",
+            &["-lc".into(), "-i".into(), "agy; exec zsh -l".into()]
+        ));
+        assert!(is_interactive_shell_invocation(
+            "/bin/zsh",
+            &["-c".into(), "-i".into(), "agy; exec zsh -l".into()]
+        ));
+        assert!(is_interactive_shell_invocation(
+            "/bin/zsh",
+            &["-onoclobber".into(), "-l".into()]
+        ));
+        assert!(is_interactive_shell_invocation(
+            "/bin/zsh",
+            &["-l".into(), "--".into()]
+        ));
+        assert!(is_interactive_shell_invocation(
+            "/bin/zsh",
+            &["-i".into(), "script.sh".into()]
+        ));
+        assert!(!is_interactive_shell_invocation(
+            "/bin/zsh",
+            &["script.sh".into()]
+        ));
+        assert!(!is_interactive_shell_invocation(
             "/bin/zsh",
             &["-l".into(), "--".into(), "-c".into()]
         ));

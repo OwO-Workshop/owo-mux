@@ -335,6 +335,11 @@ fn encoders_produce_valid_tmux_control_commands_and_reject_unsafe_ids()
     // Named-user tilde paths stay quoted rather than being rewritten to `$HOME`.
     let other_user = encode_new_window(None, Some("~alice/work"), None, &[])?;
     assert!(other_user.ends_with(" -c '~alice/work'\n"));
+    // Literal `#` in working_directory is doubled so `tmux new-window -c` does not expand formats.
+    let hash_dir = encode_new_window(None, Some("~/repo-#S/dir"), None, &[])?;
+    assert!(hash_dir.ends_with(" -c ~/'repo-##S/dir'\n"));
+    let abs_hash_dir = encode_new_window(None, Some("/tmp/#(id)"), None, &[])?;
+    assert!(abs_hash_dir.ends_with(" -c '/tmp/##(id)'\n"));
 
     // Omitting `program` with non-empty `args` invokes the remote user's default login shell with safely quoted args.
     let default_shell_args = encode_new_window(
@@ -349,7 +354,15 @@ fn encoders_produce_valid_tmux_control_commands_and_reject_unsafe_ids()
         " -- 'exec \"${SHELL:-/bin/zsh}\" '\\''-lic'\\'' '\\''agy --flag; exec zsh -l'\\'''\n"
     ));
 
-    // Control characters inside args or empty explicit programs still fail loudly.
+    // Control characters (including tabs in pane-metadata fields) and empty explicit programs fail loudly.
+    assert!(matches!(
+        encode_new_window(Some("bad\ttitle"), None, None, &[]),
+        Err(TmuxProtocolError::InvalidCommandArgument { .. })
+    ));
+    assert!(matches!(
+        encode_new_window(None, Some("/tmp/bad\tdir"), None, &[]),
+        Err(TmuxProtocolError::InvalidCommandArgument { .. })
+    ));
     assert!(matches!(
         encode_new_window(None, None, None, &["bad\narg".into()]),
         Err(TmuxProtocolError::InvalidCommandArgument { .. })

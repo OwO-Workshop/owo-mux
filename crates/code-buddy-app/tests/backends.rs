@@ -530,6 +530,25 @@ fn ghostty_terminal_backend_tracks_soft_wrapped_rows_and_extracts_clean_selectio
     Ok(())
 }
 
+fn wait_for_foreground_active(
+    backend: &mut LocalPtySessionBackend,
+    session_id: SessionId,
+    expected: bool,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let _ = backend.poll_events();
+        if backend
+            .session_liveness(session_id)
+            .is_some_and(|liveness| liveness.foreground_job_active == expected)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
 #[test]
 fn local_pty_liveness_handles_interactive_lic_exec_zsh_and_tail_exec_commands()
 -> Result<(), CoreError> {
@@ -549,77 +568,23 @@ fn local_pty_liveness_handles_interactive_lic_exec_zsh_and_tail_exec_commands()
         initial_size,
     })?;
 
-    let busy_deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_initial_busy = false;
-    while Instant::now() < busy_deadline {
-        let _ = backend.poll_events();
-        if backend
-            .session_liveness(wrapper_id)
-            .is_some_and(|liveness| liveness.foreground_job_active)
-        {
-            saw_initial_busy = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
     assert!(
-        saw_initial_busy,
+        wait_for_foreground_active(&mut backend, wrapper_id, true),
         "expected `-fic \"/bin/sleep 0.5; exec zsh\"` to report foreground_job_active == true during sleep"
     );
-
-    let idle_deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_idle_after_exec = false;
-    while Instant::now() < idle_deadline {
-        let _ = backend.poll_events();
-        if backend
-            .session_liveness(wrapper_id)
-            .is_some_and(|liveness| !liveness.foreground_job_active)
-        {
-            saw_idle_after_exec = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
     assert!(
-        saw_idle_after_exec,
+        wait_for_foreground_active(&mut backend, wrapper_id, false),
         "expected `-fic \"...; exec zsh\"` to report foreground_job_active == false once interactive shell takes over"
     );
 
     // Running another foreground job at the resulting prompt must flip back to active and idle again.
     backend.write_input(wrapper_id, b"/bin/sleep 0.5\n")?;
-    let second_busy_deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_second_busy = false;
-    while Instant::now() < second_busy_deadline {
-        let _ = backend.poll_events();
-        if backend
-            .session_liveness(wrapper_id)
-            .is_some_and(|liveness| liveness.foreground_job_active)
-        {
-            saw_second_busy = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
     assert!(
-        saw_second_busy,
+        wait_for_foreground_active(&mut backend, wrapper_id, true),
         "expected follow-up job after `exec zsh` to report foreground_job_active == true"
     );
-
-    let second_idle_deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_second_idle = false;
-    while Instant::now() < second_idle_deadline {
-        let _ = backend.poll_events();
-        if backend
-            .session_liveness(wrapper_id)
-            .is_some_and(|liveness| !liveness.foreground_job_active)
-        {
-            saw_second_idle = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
     assert!(
-        saw_second_idle,
+        wait_for_foreground_active(&mut backend, wrapper_id, false),
         "expected follow-up job completion to return foreground_job_active == false"
     );
     backend.close_session(wrapper_id)?;
@@ -638,27 +603,54 @@ fn local_pty_liveness_handles_interactive_lic_exec_zsh_and_tail_exec_commands()
             working_directory: Some("/tmp".into()),
             initial_size,
         })?;
-        let tail_deadline = Instant::now() + Duration::from_secs(5);
-        let mut saw_tail_busy = false;
-        while Instant::now() < tail_deadline {
-            let _ = backend.poll_events();
-            if backend
-                .session_liveness(tail_exec_id)
-                .is_some_and(|liveness| liveness.foreground_job_active)
-            {
-                saw_tail_busy = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
         assert!(
-            saw_tail_busy,
+            wait_for_foreground_active(&mut backend, tail_exec_id, true),
             "expected tail-exec'd `zsh -fic \"/bin/sleep 0.5\"` to report foreground_job_active == true"
         );
         backend.close_session(tail_exec_id)?;
     }
 
     Ok(())
+}
+
+fn capture_pty_pwd(
+    backend: &mut LocalPtySessionBackend,
+    session_id: SessionId,
+    working_directory: Option<String>,
+) -> Result<String, CoreError> {
+    let initial_size = TerminalSize::new(80, 24, 8, 16)?;
+    backend.spawn_session(SessionSpawnConfig {
+        session_id,
+        host_id: HostId::new("mini"),
+        title: Some("tilde-check".into()),
+        program: Some("/bin/sh".into()),
+        args: vec!["-c".into(), "printf 'CB_PWD=%s\\n' \"$(pwd -P)\"".into()],
+        working_directory,
+        initial_size,
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut captured = Vec::new();
+    let mut saw_exit = false;
+    while Instant::now() < deadline {
+        for event in backend.poll_events() {
+            match event {
+                SessionOutputEvent::Output {
+                    session_id: id,
+                    bytes,
+                } if id == session_id => captured.extend_from_slice(&bytes),
+                SessionOutputEvent::Exited { session_id: id, .. } if id == session_id => {
+                    saw_exit = true;
+                }
+                _ => {}
+            }
+        }
+        if saw_exit {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    backend.close_session(session_id)?;
+    Ok(String::from_utf8_lossy(&captured).into_owned())
 }
 
 #[test]
@@ -756,45 +748,30 @@ fn local_pty_expands_tilde_working_directory_and_validates_explicit_program()
         .to_string_lossy()
         .into_owned();
 
-    // `working_directory: Some("~/")` expands to `$HOME` on local PTY.
-    let session_id = SessionId::new(202);
-    backend.spawn_session(SessionSpawnConfig {
-        session_id,
-        host_id: HostId::new("mini"),
-        title: Some("tilde-check".into()),
-        program: Some("/bin/sh".into()),
-        args: vec!["-c".into(), "printf 'CB_PWD=%s\\n' \"$(pwd -P)\"".into()],
-        working_directory: Some("~/".into()),
-        initial_size,
-    })?;
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut captured = Vec::new();
-    let mut saw_exit = false;
-    while Instant::now() < deadline {
-        for event in backend.poll_events() {
-            match event {
-                SessionOutputEvent::Output {
-                    session_id: id,
-                    bytes,
-                } if id == session_id => captured.extend_from_slice(&bytes),
-                SessionOutputEvent::Exited { session_id: id, .. } if id == session_id => {
-                    saw_exit = true;
-                }
-                _ => {}
-            }
-        }
-        if saw_exit {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let output_text = String::from_utf8_lossy(&captured);
-    let expected_marker = format!("CB_PWD={expected_home}");
+    // Whitespace-only working_directory falls back to `$HOME` (parity with remote tmux).
+    let blank_output = capture_pty_pwd(&mut backend, SessionId::new(202), Some("   ".into()))?;
+    let expected_home_marker = format!("CB_PWD={expected_home}");
     assert!(
-        output_text.contains(&expected_marker),
-        "expected tilde-expanded cwd marker {expected_marker:?}, got {output_text:?}"
+        blank_output.contains(&expected_home_marker),
+        "expected blank cwd to fall back to {expected_home_marker:?}, got {blank_output:?}"
     );
-    backend.close_session(session_id)?;
+
+    // `~/<subpath>` expands to `$HOME/<subpath>` (not just falling back to `$HOME`).
+    let library_path = std::path::Path::new(&home).join("Library");
+    let (tilde_arg, expected_path) = if library_path.is_dir() {
+        let canonical = std::fs::canonicalize(&library_path)
+            .map_err(|err| CoreError::backend("canonicalize ~/Library", err.to_string()))?
+            .to_string_lossy()
+            .into_owned();
+        ("~/Library".to_string(), canonical)
+    } else {
+        ("~/".to_string(), expected_home)
+    };
+    let tilde_output = capture_pty_pwd(&mut backend, SessionId::new(203), Some(tilde_arg))?;
+    let expected_marker = format!("CB_PWD={expected_path}");
+    assert!(
+        tilde_output.contains(&expected_marker),
+        "expected tilde-expanded cwd marker {expected_marker:?}, got {tilde_output:?}"
+    );
     Ok(())
 }
