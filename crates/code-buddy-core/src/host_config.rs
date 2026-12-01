@@ -91,7 +91,9 @@ impl From<HostConfigError> for CoreError {
 /// Configuration for the local Host running Code Buddy (`[local]` in `config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalHostConfig {
+    /// Stable identifier for the local Host (e.g., `"mbp"` or `"mini"`).
     pub id: HostId,
+    /// Human-readable label shown for the local Host in the Sidebar.
     pub label: String,
 }
 
@@ -131,8 +133,11 @@ impl LocalHostConfig {
 /// Configuration for a single remote SSH Host reached via `tmux` Control Mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteHostConfig {
+    /// Stable identifier for this remote Host (e.g., `"mini"`).
     pub id: HostId,
+    /// Human-readable label shown in the Sidebar and status UI.
     pub label: String,
+    /// OpenSSH host alias from `~/.ssh/config` (or hostname) passed to `ssh`.
     pub ssh_alias: String,
     /// Optional `-L <socket>` server name; `None` attaches to the default `tmux` server so pre-existing sessions are adopted.
     pub tmux_socket: Option<String>,
@@ -142,12 +147,17 @@ pub struct RemoteHostConfig {
     pub adopt_existing_sessions: bool,
     /// OpenSSH `Compression` setting (`false` -> `Compression=no`, optimal on fast LAN/Tailscale).
     pub compression: bool,
+    /// OpenSSH `ControlPersist` idle lifetime in seconds for the shared multiplexed master connection.
     pub control_persist_secs: u64,
+    /// OpenSSH `ServerAliveInterval` probe cadence in seconds to detect dead links.
     pub server_alive_interval_secs: u64,
+    /// OpenSSH `ServerAliveCountMax` missed-probe limit before dropping a dead SSH link.
     pub server_alive_count_max: u32,
+    /// `tmux` `pause-after` backpressure threshold in seconds for Control Mode flow control.
     pub pause_after_secs: u32,
     /// Optional OpenSSH `-L` loopback forwards (for example `1455:localhost:1455` for `codex` OAuth).
     pub local_forwards: Vec<String>,
+    /// Optional default working directory used when spawning new Sessions on this remote Host.
     pub default_working_directory: Option<String>,
     /// Optional absolute remote directory where dropped files/folders are staged before pasting paths.
     pub drop_staging_dir: Option<String>,
@@ -248,7 +258,9 @@ impl RemoteHostConfig {
 /// Top-level Code Buddy user configuration loaded from `~/.config/code-buddy/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CodeBuddyConfig {
+    /// Optional explicit `[local]` Host configuration; falls back to `LocalHostConfig::default()` when `None`.
     pub local: Option<LocalHostConfig>,
+    /// Ordered list of validated remote SSH Hosts configured via `[hosts.<id>]` or `[[hosts]]`.
     pub hosts: Vec<RemoteHostConfig>,
 }
 
@@ -580,10 +592,12 @@ enum ParserSection {
     Ignored,
 }
 
+/// Returns `true` when `header` names the `[local]` TOML table (unquoted or single/double-quoted).
 fn is_local_table_header(header: &str) -> bool {
     matches!(header, "local" | "\"local\"" | "'local'")
 }
 
+/// Splits a trimmed TOML `key = value` line on its first `=`, returning `HostConfigError::Parse` if `=` is absent.
 fn parse_key_value(line: &str, line_num: usize) -> Result<(&str, &str), HostConfigError> {
     let (raw_key, raw_value) = line.split_once('=').ok_or_else(|| HostConfigError::Parse {
         line: line_num,
@@ -592,6 +606,7 @@ fn parse_key_value(line: &str, line_num: usize) -> Result<(&str, &str), HostConf
     Ok((raw_key.trim(), raw_value.trim()))
 }
 
+/// Commits the completed `ParserSection` draft into `local_draft` or `drafts` when entering the next table or EOF.
 fn finish_section(
     section: ParserSection,
     local_draft: &mut Option<LocalDraft>,
@@ -604,14 +619,19 @@ fn finish_section(
     }
 }
 
+/// Mutable builder accumulating fields for `[local]` before constructing a validated `LocalHostConfig`.
 #[derive(Debug)]
 struct LocalDraft {
+    /// Keys already seen in this `[local]` table, used to reject duplicates.
     seen_keys: HashSet<String>,
+    /// Optional parsed `id` string before defaulting.
     id: Option<String>,
+    /// Optional parsed `label` string before defaulting.
     label: Option<String>,
 }
 
 impl LocalDraft {
+    /// Initializes an empty `LocalDraft` with no seen keys or parsed fields.
     fn new() -> Self {
         Self {
             seen_keys: HashSet::new(),
@@ -620,6 +640,7 @@ impl LocalDraft {
         }
     }
 
+    /// Parses and records one `[local]` key-value entry, failing on duplicate keys or unknown fields.
     fn apply_field(&mut self, key: &str, value: &str, line: usize) -> Result<(), HostConfigError> {
         if !self.seen_keys.insert(key.to_string()) {
             return Err(HostConfigError::Parse {
@@ -640,6 +661,7 @@ impl LocalDraft {
         Ok(())
     }
 
+    /// Finalizes `LocalDraft` into a validated `LocalHostConfig`, applying deterministic defaults for omitted fields.
     fn finish(self) -> Result<LocalHostConfig, HostConfigError> {
         let (id, label) = match (self.id, self.label) {
             (Some(id), Some(label)) => (id, label),
@@ -660,21 +682,37 @@ impl LocalDraft {
 /// Mutable builder accumulating fields for one remote SSH Host entry before `RemoteHostConfig::validate`.
 #[derive(Debug)]
 struct HostDraft {
+    /// Parsed Host identifier from `[hosts.<id>]` or an explicit `id = ...` field.
     id: Option<String>,
+    /// Whether `id` came from the `[hosts.<id>]` table header (disallowing a conflicting `id =` key).
     id_from_table_header: bool,
+    /// Keys already seen in this table, used to reject duplicate entries.
     seen_keys: HashSet<String>,
+    /// Optional parsed display label; defaults to `id` if omitted.
     label: Option<String>,
+    /// Optional parsed OpenSSH alias; defaults to `id` if omitted.
     ssh_alias: Option<String>,
+    /// Optional parsed `tmux` socket name (`-L`).
     tmux_socket: Option<String>,
+    /// Optional parsed anchor `tmux` session name.
     tmux_session: Option<String>,
+    /// Optional parsed `adopt_existing_sessions` override.
     adopt_existing_sessions: Option<bool>,
+    /// Optional parsed OpenSSH `Compression` override.
     compression: Option<bool>,
+    /// Optional parsed `ControlPersist` seconds override.
     control_persist_secs: Option<u64>,
+    /// Optional parsed `ServerAliveInterval` seconds override.
     server_alive_interval_secs: Option<u64>,
+    /// Optional parsed `ServerAliveCountMax` override.
     server_alive_count_max: Option<u32>,
+    /// Optional parsed `tmux` `pause-after` seconds override.
     pause_after_secs: Option<u32>,
+    /// Parsed OpenSSH `-L` local port-forwarding specs.
     local_forwards: Vec<String>,
+    /// Optional parsed default remote working directory.
     default_working_directory: Option<String>,
+    /// Optional parsed absolute remote directory override for Finder file drops.
     drop_staging_dir: Option<String>,
 }
 
@@ -833,6 +871,7 @@ fn fnv1a_64_pair(first: &str, second: &str) -> u64 {
     hash
 }
 
+/// Validates that `host_id` is non-empty, does not start with `'-'`, and contains only ASCII `[A-Za-z0-9._-]`.
 fn validate_host_id(host_id: &str) -> Result<(), HostConfigError> {
     if host_id.trim().is_empty()
         || host_id.starts_with('-')
@@ -851,6 +890,7 @@ fn validate_host_id(host_id: &str) -> Result<(), HostConfigError> {
     Ok(())
 }
 
+/// Validates that `label` is non-blank and contains no ASCII control characters.
 fn validate_host_label(host_id: &str, label: &str) -> Result<(), HostConfigError> {
     if label.trim().is_empty() || label.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(HostConfigError::InvalidField {

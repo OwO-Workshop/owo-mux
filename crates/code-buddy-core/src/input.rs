@@ -17,9 +17,13 @@ const BRACKETED_PASTE_END_8BIT: &str = "\u{9b}201~";
 /// Modifier flags held during a keyboard event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeyModifiers {
+    /// Whether the Control (`Ctrl`) modifier was held.
     pub control: bool,
+    /// Whether the Alt / Option (`Meta`) modifier was held.
     pub alt: bool,
+    /// Whether the Shift modifier was held.
     pub shift: bool,
+    /// Whether the macOS Command (`Cmd` / Super) platform modifier was held.
     pub platform: bool,
 }
 
@@ -43,8 +47,11 @@ impl KeyModifiers {
 /// Platform-neutral keyboard press passed to the VT key encoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalKeyInput {
+    /// Normalized lowercase GPUI/CLI key identifier (e.g., `"a"`, `"enter"`, `"up"`, `"f5"`).
     pub key: String,
+    /// Optional composed text emitted by the OS keyboard layout for printable keys.
     pub key_char: Option<String>,
+    /// Active modifier flags held when the key was pressed.
     pub modifiers: KeyModifiers,
 }
 
@@ -281,6 +288,7 @@ fn is_safe_unquoted_shell_path_byte(byte: u8) -> bool {
         )
 }
 
+/// Maps a key name pressed with `Ctrl` to its ASCII C0/DEL control byte, returning `None` for unrecognized combinations.
 fn encode_control_key(key: &str) -> Option<Vec<u8>> {
     match key {
         "space" | "@" | "2" => Some(vec![0x00]),
@@ -302,6 +310,7 @@ fn encode_control_key(key: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// Encodes an xterm CSI/SS3 cursor or F1-F4 key using DECCKM application prefix when unmodified or CSI `1;<mod>` when modified.
 fn encode_cursor_key(code: u8, modifiers: KeyModifiers, application_cursor_keys: bool) -> Vec<u8> {
     if let Some(modifier_param) = modifiers.xterm_parameter() {
         return format!("\x1b[1;{modifier_param}{}", char::from(code)).into_bytes();
@@ -310,6 +319,7 @@ fn encode_cursor_key(code: u8, modifiers: KeyModifiers, application_cursor_keys:
     vec![ASCII_ESC, prefix, code]
 }
 
+/// Encodes a VT tilde-terminated navigation or F5-F12 key (`\x1b[<code>~` or `\x1b[<code>;<mod>~`).
 fn encode_tilde_key(code: u8, modifiers: KeyModifiers) -> Vec<u8> {
     if let Some(modifier_param) = modifiers.xterm_parameter() {
         return format!("\x1b[{code};{modifier_param}~").into_bytes();
