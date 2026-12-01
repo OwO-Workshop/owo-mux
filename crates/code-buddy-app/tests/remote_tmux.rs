@@ -772,17 +772,15 @@ fn remote_tmux_spawn_forwards_title_tilde_cwd_and_default_shell_args() -> Result
     multi.add_remote_host(host_config.id.clone(), remote_backend);
 
     conn.send_wire("%begin 10 1 0\n%end 10 1 0\n");
-    let _ = conn.recv_command(Duration::from_secs(2))?; // pause-after
+    let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 10 2 1\n%end 10 2 1\n");
-    let _ = conn.recv_command(Duration::from_secs(2))?; // list-panes
+    let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 10 3 1\n%end 10 3 1\n");
 
     let size = TerminalSize::new(80, 24, 8, 16)?;
     let mut runtime = CockpitRuntime::new(local_host, multi, size, GhosttyTerminalBackend::new);
     runtime.register_host(host_config.to_host())?;
 
-    // Spawn on remote `mini` with title, `~/` working_directory, and `program: None` + `args` in a helper thread
-    // while our scripted tmux server verifies the exact `new-window` wire command and replies.
     let (spawn_tx, spawn_rx) = mpsc::channel();
     let responder = thread::spawn(move || -> Result<String, CoreError> {
         let cmd = conn.recv_command(Duration::from_secs(3))?;
@@ -791,7 +789,6 @@ fn remote_tmux_spawn_forwards_title_tilde_cwd_and_default_shell_args() -> Result
             "$0\tcode-buddy\t@2\tagy-mini\t%5\t/Users/constdecimalserrno/Office\t0\t\t\t999\tzsh\n",
             "%end 11 4 1\n",
         ));
-        // Accept follow-up remain-on-exit + resize commands cleanly.
         let _ = conn.recv_command(Duration::from_secs(2));
         conn.send_wire("%begin 11 5 1\n%end 11 5 1\n");
         let _ = conn.recv_command(Duration::from_secs(2));
@@ -849,7 +846,6 @@ fn multi_host_backend_forwards_local_session_liveness_into_runtime_layer2() -> R
         vec!["-fic".into(), "/bin/sleep 0.4; exec /bin/zsh -f -i".into()],
         Some("/tmp".into()),
     )?;
-    // Blur window so Layer-2 idle transition raises NeedsAttention on the unfocused Session.
     runtime.set_window_focused(false)?;
 
     let busy_deadline = Instant::now() + Duration::from_secs(5);
@@ -897,7 +893,6 @@ fn multi_host_backend_forwards_local_session_liveness_into_runtime_layer2() -> R
         "expected MultiHostSessionBackend to forward idle local liveness after exec zsh"
     );
 
-    // Advance past SILENCE_DEBOUNCE_MS so Layer 2 + Layer 3 settle to NeedsAttention on unfocused Session.
     now_ms = now_ms.saturating_add(SILENCE_DEBOUNCE_MS + 1_000);
     let _ = runtime.pump_events_at(now_ms)?;
     assert_eq!(
@@ -988,7 +983,6 @@ fn real_tmux_integration_sets_window_title_expands_tilde_cwd_and_runs_default_sh
         CockpitRuntime::new(local_host, multi, initial_size, GhosttyTerminalBackend::new);
     runtime.register_host(host_config.to_host())?;
 
-    // Wait for control-mode handshake to confirm before spawning.
     let handshake_deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < handshake_deadline {
         if !runtime
@@ -1031,7 +1025,6 @@ fn real_tmux_integration_sets_window_title_expands_tilde_cwd_and_runs_default_sh
         runtime.active_visible_text()?
     );
 
-    // Verify tmux actually applied `-n agy-parity` to the spawned window.
     let windows_output = Command::new(&tmux_bin)
         .args([
             "-L",

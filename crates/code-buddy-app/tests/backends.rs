@@ -555,8 +555,6 @@ fn local_pty_liveness_handles_interactive_lic_exec_zsh_and_tail_exec_commands()
     let mut backend = LocalPtySessionBackend::new();
     let initial_size = TerminalSize::new(80, 24, 8, 16)?;
 
-    // Interactive `-fic "...; exec /bin/zsh -f -i"` (matches `-lic "agy ...; exec zsh -l"` without dotfiles):
-    // active while command runs, idle once `exec zsh` owns the prompt, active again on a follow-up job.
     let wrapper_id = SessionId::new(101);
     backend.spawn_session(SessionSpawnConfig {
         session_id: wrapper_id,
@@ -577,7 +575,6 @@ fn local_pty_liveness_handles_interactive_lic_exec_zsh_and_tail_exec_commands()
         "expected `-fic \"...; exec zsh\"` to report foreground_job_active == false once interactive shell takes over"
     );
 
-    // Running another foreground job at the resulting prompt must flip back to active and idle again.
     backend.write_input(wrapper_id, b"/bin/sleep 0.5\n")?;
     assert!(
         wait_for_foreground_active(&mut backend, wrapper_id, true),
@@ -589,8 +586,6 @@ fn local_pty_liveness_handles_interactive_lic_exec_zsh_and_tail_exec_commands()
     );
     backend.close_session(wrapper_id)?;
 
-    // Single-command `/bin/zsh -fic "/bin/sleep 0.5"` triggers zsh's tail-exec optimization into shell_pid;
-    // liveness must still report foreground_job_active == true while `/bin/sleep` owns the PTY.
     #[cfg(target_os = "macos")]
     {
         let tail_exec_id = SessionId::new(102);
@@ -723,7 +718,6 @@ fn local_pty_expands_tilde_working_directory_and_validates_explicit_program()
     let mut backend = LocalPtySessionBackend::new();
     let initial_size = TerminalSize::new(80, 24, 8, 16)?;
 
-    // Empty explicit program must fail before spawning a PTY (parity with remote tmux).
     let empty_err = backend.spawn_session(SessionSpawnConfig {
         session_id: SessionId::new(201),
         host_id: HostId::new("mini"),
@@ -748,7 +742,6 @@ fn local_pty_expands_tilde_working_directory_and_validates_explicit_program()
         .to_string_lossy()
         .into_owned();
 
-    // Whitespace-only working_directory falls back to `$HOME` (parity with remote tmux).
     let blank_output = capture_pty_pwd(&mut backend, SessionId::new(202), Some("   ".into()))?;
     let expected_home_marker = format!("CB_PWD={expected_home}");
     assert!(
@@ -756,7 +749,6 @@ fn local_pty_expands_tilde_working_directory_and_validates_explicit_program()
         "expected blank cwd to fall back to {expected_home_marker:?}, got {blank_output:?}"
     );
 
-    // `~/<subpath>` expands to `$HOME/<subpath>` (not just falling back to `$HOME`).
     let library_path = std::path::Path::new(&home).join("Library");
     let (tilde_arg, expected_path) = if library_path.is_dir() {
         let canonical = std::fs::canonicalize(&library_path)
