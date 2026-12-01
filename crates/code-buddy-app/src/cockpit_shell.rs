@@ -5,8 +5,8 @@ use code_buddy_core::{
     PanelSlot, SessionId, TerminalKeyInput, TerminalScroll, TerminalSize, TerminalSnapshot,
 };
 use gpui::{
-    Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, ScrollDelta,
-    ScrollWheelEvent, Subscription, Task, Window, canvas, div, prelude::*, rgb,
+    Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, Pixels, ScrollDelta,
+    ScrollWheelEvent, Subscription, Task, Window, canvas, div, prelude::*, px, rgb,
 };
 
 use crate::JumpNextAttention;
@@ -14,8 +14,8 @@ use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_power::MacOsPowerAssertion;
 use crate::panels::{
-    render_buddies_sliver_panel, render_keep_alive_popover, render_sidebar_panel,
-    render_tickets_panel,
+    ArtifactPanelHost, render_artifact_panel, render_buddies_sliver_panel,
+    render_keep_alive_popover, render_sidebar_panel, render_tickets_panel,
 };
 use crate::remote_tmux::{MultiHostSessionBackend, RemoteTmuxSessionBackend};
 use crate::terminal_canvas::{
@@ -42,6 +42,10 @@ const SCROLL_LINES_MULTIPLIER: f32 = 3.0;
 const MAX_SCROLL_LINES_PER_EVENT: isize = 200;
 /// Starting counter for numbered Session labels spawned after the initial Session.
 const INITIAL_SESSION_LABEL_NUMBER: u64 = 2;
+/// Height of the compact bottom Artifact Panel launcher strip in logical pixels.
+const ARTIFACT_BAR_HEIGHT_PX: f32 = 28.0;
+/// Background polling interval for checking local HTML / Rust → WASM hot-reload changes off the UI thread.
+const ARTIFACT_HOT_RELOAD_INTERVAL: Duration = Duration::from_millis(350);
 
 type LiveRuntime = CockpitRuntime<MultiHostSessionBackend, GhosttyTerminalBackend>;
 
@@ -63,10 +67,12 @@ pub struct CockpitShell {
     snapshot_dirty: bool,
     scroll_pixel_remainder: f32,
     next_session_label_number: u64,
+    artifact_panel: ArtifactPanelHost,
     last_error: Option<String>,
     started_at: Instant,
     _activation_subscription: Subscription,
     _poll_task: Task<()>,
+    _hot_reload_task: Task<()>,
 }
 
 impl CockpitShell {
@@ -199,6 +205,40 @@ impl CockpitShell {
             }
         });
 
+        let hot_reload_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(ARTIFACT_HOT_RELOAD_INTERVAL)
+                    .await;
+                let handle =
+                    match this.update(cx, |shell, _cx| shell.artifact_panel.hot_reload_handle()) {
+                        Ok(handle) => handle,
+                        Err(_) => break,
+                    };
+                let Some(handle) = handle else {
+                    continue;
+                };
+                let poll_outcome = cx
+                    .background_executor()
+                    .spawn(async move { handle.poll_hot_reload() })
+                    .await;
+                let update_result = match poll_outcome {
+                    Ok(Some(new_revision)) => this.update(cx, |shell, cx| {
+                        shell.artifact_panel.apply_hot_reload(new_revision);
+                        cx.notify();
+                    }),
+                    Ok(None) => Ok(()),
+                    Err(err) => this.update(cx, |shell, cx| {
+                        shell.artifact_panel.set_error(err.to_string());
+                        cx.notify();
+                    }),
+                };
+                if update_result.is_err() {
+                    break;
+                }
+            }
+        });
+
         Self {
             runtime,
             keep_alive,
@@ -210,10 +250,12 @@ impl CockpitShell {
             snapshot_dirty: true,
             scroll_pixel_remainder: 0.0,
             next_session_label_number: INITIAL_SESSION_LABEL_NUMBER,
+            artifact_panel: ArtifactPanelHost::new(),
             last_error,
             started_at: Instant::now(),
             _activation_subscription: activation_subscription,
             _poll_task: poll_task,
+            _hot_reload_task: hot_reload_task,
         }
     }
 
@@ -427,6 +469,107 @@ impl CockpitShell {
         }
     }
 
+    pub(crate) fn toggle_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.runtime.toggle_panel(PanelSlot::Artifact) {
+            Ok(visible) => {
+                if !visible {
+                    self.artifact_panel.close();
+                    self.focus_handle.focus(window);
+                }
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_sample_wasm_artifact(&mut self, cx: &mut Context<Self>) {
+        if !self.ensure_artifact_panel_open() {
+            cx.notify();
+            return;
+        }
+        if let Err(err) = self.artifact_panel.open_sample_wasm() {
+            self.artifact_panel.set_error(err.to_string());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_sample_html_artifact(&mut self, cx: &mut Context<Self>) {
+        if !self.ensure_artifact_panel_open() {
+            cx.notify();
+            return;
+        }
+        if let Err(err) = self.artifact_panel.open_sample_html() {
+            self.artifact_panel.set_error(err.to_string());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_clipboard_artifact(&mut self, cx: &mut Context<Self>) {
+        if !self.ensure_artifact_panel_open() {
+            cx.notify();
+            return;
+        }
+        let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.artifact_panel.set_error(
+                "Clipboard is empty; copy an http(s) URL or local HTML/WASM path first.",
+            );
+            cx.notify();
+            return;
+        };
+        if let Err(err) = self.artifact_panel.open_user_input(&raw) {
+            self.artifact_panel.set_error(err.to_string());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reload_artifact_panel(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.artifact_panel.reload() {
+            self.artifact_panel.set_error(err.to_string());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.artifact_panel.close();
+        if self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::Artifact)
+            && let Err(err) = self.runtime.toggle_panel(PanelSlot::Artifact)
+        {
+            self.last_error = Some(err.to_string());
+        }
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    pub(crate) fn sync_artifact_webview_bounds(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.artifact_panel.sync_bounds(bounds, window) {
+            cx.notify();
+        }
+    }
+
+    fn ensure_artifact_panel_open(&mut self) -> bool {
+        if !self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::Artifact)
+            && let Err(err) = self.runtime.toggle_panel(PanelSlot::Artifact)
+        {
+            self.last_error = Some(err.to_string());
+            return false;
+        }
+        true
+    }
+
     fn resize_and_snapshot(
         &mut self,
         bounds: Bounds<gpui::Pixels>,
@@ -571,9 +714,15 @@ impl CockpitShell {
             }
         }
 
-        if shift && !alt && key.eq_ignore_ascii_case("t") {
-            self.toggle_tickets_panel(cx);
-            return true;
+        if shift && !alt {
+            if key.eq_ignore_ascii_case("t") {
+                self.toggle_tickets_panel(cx);
+                return true;
+            }
+            if key.eq_ignore_ascii_case("a") {
+                self.toggle_artifact_panel(window, cx);
+                return true;
+            }
         }
 
         if !alt && !shift {
@@ -726,7 +875,8 @@ impl CockpitShell {
         div()
             .id("center-terminal-panel")
             .flex_1()
-            .w_full()
+            .min_w_0()
+            .h_full()
             .min_h_0()
             .flex()
             .flex_col()
@@ -769,11 +919,107 @@ impl CockpitShell {
                     .child("Press ⌘N to start a local interactive Terminal Session.")
             })
     }
+    fn render_artifact_launcher_bar(
+        &self,
+        artifact_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let webview_status = if self.artifact_panel.is_webview_mounted() {
+            "WKWebView mounted"
+        } else {
+            "WebKit unmounted"
+        };
+
+        div()
+            .flex_shrink_0()
+            .h(px(ARTIFACT_BAR_HEIGHT_PX))
+            .w_full()
+            .px_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .bg(rgb(theme::BG_PANEL))
+            .border_t_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(webview_status),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("bar-open-sample-wasm")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgb(theme::BG_SURFACE))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SUBTLE))
+                            .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|shell, _, _window, cx| {
+                                    shell.open_sample_wasm_artifact(cx);
+                                }),
+                            )
+                            .child("Sample WASM"),
+                    )
+                    .child(
+                        div()
+                            .id("bar-toggle-artifact-panel")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(if artifact_visible {
+                                rgb(theme::BG_SURFACE_ACTIVE)
+                            } else {
+                                rgb(theme::BG_SURFACE)
+                            })
+                            .border_1()
+                            .border_color(if artifact_visible {
+                                rgb(theme::BORDER_ACCENT)
+                            } else {
+                                rgb(theme::BORDER_SUBTLE)
+                            })
+                            .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|shell, _, window, cx| {
+                                    shell.toggle_artifact_panel(window, cx);
+                                }),
+                            )
+                            .child(if artifact_visible {
+                                "Hide Artifact (⌘⇧A)"
+                            } else {
+                                "Artifact Panel (⌘⇧A)"
+                            }),
+                    ),
+            )
+    }
 }
 
 impl Render for CockpitShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
+        let artifact_visible = self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::Artifact);
+        if !artifact_visible && self.artifact_panel.is_webview_mounted() {
+            self.artifact_panel.close();
+        }
         let controller = self.runtime.controller();
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
         let keep_alive_summary = self
@@ -817,7 +1063,20 @@ impl Render for CockpitShell {
                         popover_open,
                         cx,
                     ))
-                    .child(self.render_terminal_panel(is_focused, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_row()
+                            .child(self.render_terminal_panel(is_focused, cx))
+                            .when(artifact_visible, |el| {
+                                el.child(render_artifact_panel(&self.artifact_panel, cx))
+                            }),
+                    )
+                    .child(self.render_artifact_launcher_bar(artifact_visible, cx))
                     .when(popover_open, |el| {
                         el.child(render_keep_alive_popover(
                             &keep_alive_summary,
