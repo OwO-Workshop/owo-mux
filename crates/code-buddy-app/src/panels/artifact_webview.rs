@@ -1,55 +1,56 @@
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
 
 use code_buddy_core::{
-    ArtifactResolver, ArtifactWebViewPlan, CoreError, ResolvedArtifact, WebViewBounds,
+    ArtifactError, ArtifactResolver, CoreError, ResolvedArtifact, WebViewBounds,
+    is_allowed_navigation_url,
 };
 use gpui::{Bounds, Context, MouseButton, Pixels, Window, canvas, div, prelude::*, px, rgb};
 use wry::dpi::{LogicalPosition, LogicalSize};
-use wry::{Rect, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, Rect, WebView, WebViewBuilder};
 
 use crate::artifact_server::{
-    ArtifactServer, materialize_sample_html_artifact, materialize_sample_wasm_artifact,
+    ArtifactHotReloadHandle, ArtifactServer, materialize_sample_html_artifact,
+    materialize_sample_wasm_artifact,
 };
 use crate::cockpit_shell::CockpitShell;
 use crate::theme;
 
-/// Fixed logical width of the non-overlapping docked Artifact / WASM leaf Panel.
-const ARTIFACT_PANEL_WIDTH_PX: f32 = 460.0;
-/// Poll interval for checking local HTML / Rust → WASM files on disk for hot-reload.
-const HOT_RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(350);
+/// Maximum logical width of the non-overlapping docked Artifact / WASM leaf Panel (fits charts and
+/// diagrams beside the Terminal while shrinking cleanly on narrow windows so it never overlaps Tickets).
+const ARTIFACT_PANEL_MAX_WIDTH_PX: f32 = 460.0;
 /// Folder name under `std::env::temp_dir()` for the editable sample Rust → WASM visualization module.
-const SAMPLE_WASM_DIR_NAME: &str = "code-buddy-sample-wasm";
+const SAMPLE_WASM_DIRECTORY_NAME: &str = "code-buddy-sample-wasm";
 /// Folder name under `std::env::temp_dir()` for the editable sample local HTML/CSS/SVG Artifact.
-const SAMPLE_HTML_DIR_NAME: &str = "code-buddy-sample-html";
+const SAMPLE_HTML_DIRECTORY_NAME: &str = "code-buddy-sample-html";
 
 /// Lazily-mounted docked `wry` (`WKWebView`) host and loopback asset server manager.
 ///
-/// Guarantees zero WebKit helper processes and zero loopback threads while the Artifact Panel
-/// is closed or idle. Calling `close()` drops `wry::WebView` (detaching its child `NSView`)
-/// and shuts down `ArtifactServer`.
+/// Field declaration order is load-bearing: `webview` drops before `server` so `WKWebView`
+/// detaches its child `NSView` before the local loopback listener shuts down.
 pub struct ArtifactPanelHost {
-    plan: ArtifactWebViewPlan,
-    server: Option<ArtifactServer>,
     webview: Option<WebView>,
+    server: Option<ArtifactServer>,
+    active_artifact: Option<ResolvedArtifact>,
     active_url: Option<String>,
+    synced_bounds: Option<WebViewBounds>,
+    failed_mount_url: Option<String>,
     webview_hidden: bool,
-    revision: u64,
-    last_reload_check: Instant,
+    revision: Option<u64>,
     error_message: Option<String>,
 }
 
 impl ArtifactPanelHost {
-    /// Creates an idle Artifact Panel host with zero WebKit processes and no server thread.
+    /// Creates an idle Artifact Panel host with zero WebKit instances and no loopback server thread.
     pub fn new() -> Self {
         Self {
-            plan: ArtifactWebViewPlan::new(),
-            server: None,
             webview: None,
+            server: None,
+            active_artifact: None,
             active_url: None,
+            synced_bounds: None,
+            failed_mount_url: None,
             webview_hidden: false,
-            revision: 0,
-            last_reload_check: Instant::now(),
+            revision: None,
             error_message: None,
         }
     }
@@ -67,7 +68,7 @@ impl ArtifactPanelHost {
 
     /// Returns the active validated Artifact, if any.
     pub fn active_artifact(&self) -> Option<&ResolvedArtifact> {
-        self.plan.active_artifact()
+        self.active_artifact.as_ref()
     }
 
     /// Returns the active resolved URL (remote `http(s)://` or loopback `http://127.0.0.1:...`).
@@ -76,8 +77,8 @@ impl ArtifactPanelHost {
         self.active_url.as_deref()
     }
 
-    /// Returns the current hot-reload revision counter for local/WASM Artifacts.
-    pub const fn revision(&self) -> u64 {
+    /// Returns the current hot-reload revision counter for local/WASM Artifacts, or `None` for URLs.
+    pub const fn revision(&self) -> Option<u64> {
         self.revision
     }
 
@@ -91,67 +92,60 @@ impl ArtifactPanelHost {
         self.error_message = Some(message.into());
     }
 
-    /// Updates panel visibility; hiding immediately tears down WebKit and the loopback server.
-    pub fn set_panel_visible(&mut self, visible: bool) {
-        if visible {
-            self.plan.set_panel_open(true);
-        } else {
-            self.close();
-        }
+    /// Returns a thread-safe hot-reload handle when a local/WASM loopback server is active.
+    pub fn hot_reload_handle(&self) -> Option<ArtifactHotReloadHandle> {
+        self.server.as_ref().map(ArtifactServer::hot_reload_handle)
     }
 
-    /// Parses and opens a user-provided URL or local filesystem path (HTML file, folder, or WASM dir).
-    pub fn open_user_input(&mut self, raw_input: &str) -> Result<(), CoreError> {
-        let target = ArtifactResolver::parse_user_input(raw_input)
-            .map_err(|err| CoreError::backend("parse artifact input", err.to_string()))?;
-        let resolved = ArtifactResolver::resolve_target(&target)
-            .map_err(|err| CoreError::backend("resolve artifact target", err.to_string()))?;
+    /// Parses and opens a user-provided URL or local filesystem path in a single pass.
+    pub fn open_user_input(&mut self, raw_input: &str) -> Result<(), ArtifactError> {
+        let resolved = ArtifactResolver::resolve_user_input(raw_input)?;
         self.open_artifact(resolved)
+            .map_err(|err| ArtifactError::Io {
+                context: "open artifact".into(),
+                message: err.to_string(),
+            })
     }
 
     /// Materializes (if needed) and opens the built-in Rust → WASM visualization module.
     pub fn open_sample_wasm(&mut self) -> Result<(), CoreError> {
-        let dir = sample_artifact_dir(SAMPLE_WASM_DIR_NAME);
-        let resolved = materialize_sample_wasm_artifact(&dir)?;
+        let directory = sample_artifact_directory(SAMPLE_WASM_DIRECTORY_NAME);
+        self.open_sample_wasm_in_directory(&directory)
+    }
+
+    /// Materializes (if needed) and opens the built-in sample WASM bundle inside `directory`.
+    pub fn open_sample_wasm_in_directory(&mut self, directory: &Path) -> Result<(), CoreError> {
+        let resolved = materialize_sample_wasm_artifact(directory)?;
         self.open_artifact(resolved)
     }
 
     /// Materializes (if needed) and opens the built-in local HTML/CSS/SVG Artifact folder.
     pub fn open_sample_html(&mut self) -> Result<(), CoreError> {
-        let dir = sample_artifact_dir(SAMPLE_HTML_DIR_NAME);
-        let resolved = materialize_sample_html_artifact(&dir)?;
+        let directory = sample_artifact_directory(SAMPLE_HTML_DIRECTORY_NAME);
+        let resolved = materialize_sample_html_artifact(&directory)?;
         self.open_artifact(resolved)
     }
 
     /// Activates a validated `ResolvedArtifact` and navigates the mounted `WKWebView` if present.
     pub fn open_artifact(&mut self, artifact: ResolvedArtifact) -> Result<(), CoreError> {
-        let target_url = match &artifact {
-            ResolvedArtifact::Url { url } => {
-                if let Some(server) = &self.server {
-                    server.unmount();
+        let (target_url, next_revision, newly_started_server, drop_existing_server) =
+            match &artifact {
+                ResolvedArtifact::Url { url } => (url.clone(), None, None, true),
+                ResolvedArtifact::LocalFile { .. }
+                | ResolvedArtifact::LocalDirectory { .. }
+                | ResolvedArtifact::WasmModule { .. } => {
+                    if let Some(existing_server) = &self.server {
+                        let mounted_url = existing_server.mount(artifact.clone())?;
+                        let revision = existing_server.revision()?;
+                        (mounted_url, revision, None, false)
+                    } else {
+                        let fresh_server = ArtifactServer::start()?;
+                        let mounted_url = fresh_server.mount(artifact.clone())?;
+                        let revision = fresh_server.revision()?;
+                        (mounted_url, revision, Some(fresh_server), false)
+                    }
                 }
-                self.revision = 0;
-                url.clone()
-            }
-            ResolvedArtifact::LocalFile { .. }
-            | ResolvedArtifact::LocalDirectory { .. }
-            | ResolvedArtifact::WasmModule { .. } => {
-                if self.server.is_none() {
-                    self.server = Some(ArtifactServer::start()?);
-                }
-                let server = self.server.as_ref().ok_or_else(|| {
-                    CoreError::backend("artifact server", "loopback server failed to initialize")
-                })?;
-                let mounted_url = server.mount(artifact.clone())?;
-                self.revision = server.revision();
-                mounted_url
-            }
-        };
-
-        self.plan.open_artifact(artifact);
-        self.active_url = Some(target_url.clone());
-        self.last_reload_check = Instant::now();
-        self.error_message = None;
+            };
 
         if let Some(webview) = &self.webview
             && let Err(err) = webview.load_url(&target_url)
@@ -161,11 +155,23 @@ impl ArtifactPanelHost {
             return Err(CoreError::backend("load artifact URL", message));
         }
 
+        if drop_existing_server {
+            self.server = None;
+        } else if let Some(fresh_server) = newly_started_server {
+            self.server = Some(fresh_server);
+        }
+
+        self.active_artifact = Some(artifact);
+        self.active_url = Some(target_url);
+        self.failed_mount_url = None;
+        self.revision = next_revision;
+        self.error_message = None;
         Ok(())
     }
 
-    /// Reloads the mounted `WKWebView` (no-op if no WebView is mounted yet).
+    /// Reloads the mounted `WKWebView` and clears any previous mount failure latch.
     pub fn reload(&mut self) -> Result<(), CoreError> {
+        self.failed_mount_url = None;
         let Some(webview) = &self.webview else {
             return Ok(());
         };
@@ -178,111 +184,116 @@ impl ArtifactPanelHost {
         Ok(())
     }
 
-    /// Tears down `wry::WebView` and `ArtifactServer` so zero WebKit RAM or threads remain.
+    /// Applies a hot-reload revision discovered on the background executor and reloads `WKWebView`.
+    pub fn apply_hot_reload(&mut self, new_revision: u64) {
+        self.revision = Some(new_revision);
+        if let Some(webview) = &self.webview {
+            if let Err(err) = webview.reload() {
+                self.error_message = Some(format!("hot-reload failed: {err}"));
+            } else {
+                self.error_message = None;
+            }
+        } else {
+            self.error_message = None;
+        }
+    }
+
+    /// Tears down `wry::WebView` and `ArtifactServer` cleanly so zero WebViews or server threads remain.
     pub fn close(&mut self) {
         self.webview = None;
         self.server = None;
+        self.active_artifact = None;
         self.active_url = None;
+        self.synced_bounds = None;
+        self.failed_mount_url = None;
         self.webview_hidden = false;
-        self.revision = 0;
+        self.revision = None;
         self.error_message = None;
-        self.plan.close();
-    }
-
-    /// Polls disk metadata for the active local/WASM Artifact and hot-reloads `WKWebView` on change.
-    ///
-    /// Returns `true` when a hot-reload fired so GPUI can refresh the header revision badge.
-    pub fn poll_hot_reload(&mut self) -> bool {
-        if !self.plan.is_panel_open() || self.server.is_none() {
-            return false;
-        }
-        if self.last_reload_check.elapsed() < HOT_RELOAD_POLL_INTERVAL {
-            return false;
-        }
-        self.last_reload_check = Instant::now();
-
-        let poll_result = match &self.server {
-            Some(server) => server.poll_hot_reload(),
-            None => return false,
-        };
-
-        match poll_result {
-            Ok(Some(new_revision)) => {
-                self.revision = new_revision;
-                if let Some(webview) = &self.webview
-                    && let Err(err) = webview.reload()
-                {
-                    self.error_message = Some(format!("hot-reload failed: {err}"));
-                }
-                true
-            }
-            Ok(None) => false,
-            Err(err) => {
-                self.error_message = Some(err.to_string());
-                true
-            }
-        }
     }
 
     /// Lazily mounts or resizes the child `wry::WebView` to match GPUI's non-overlapping leaf rect.
-    pub fn sync_bounds(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
+    ///
+    /// Returns `true` when visible UI state (mounted status or error banner) changed so the caller
+    /// can schedule a GPUI redraw via `cx.notify()`.
+    pub fn sync_bounds(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> bool {
         let Some(url) = self.active_url.clone() else {
-            self.webview = None;
-            return;
+            let was_mounted = self.webview.take().is_some();
+            self.synced_bounds = None;
+            return was_mounted;
         };
-        if !self.plan.should_mount_webview() {
-            self.webview = None;
-            return;
-        }
 
+        let previous_error = self.error_message.clone();
         let Some(logical_bounds) = WebViewBounds::from_logical(
             f32::from(bounds.origin.x),
             f32::from(bounds.origin.y),
             f32::from(bounds.size.width),
             f32::from(bounds.size.height),
         ) else {
-            if let Some(webview) = &self.webview {
-                let _ = webview.set_visible(false);
-                self.webview_hidden = true;
+            if let Some(webview) = &self.webview
+                && !self.webview_hidden
+            {
+                match webview.set_visible(false) {
+                    Ok(()) => self.webview_hidden = true,
+                    Err(err) => {
+                        self.error_message = Some(format!("failed to hide WebView: {err}"));
+                    }
+                }
             }
-            return;
+            return self.error_message != previous_error;
         };
 
         let wry_rect = to_wry_rect(logical_bounds);
 
         if self.webview.is_none() {
+            if self.failed_mount_url.as_deref() == Some(url.as_str()) {
+                return false;
+            }
             match WebViewBuilder::new()
                 .with_url(&url)
                 .with_bounds(wry_rect)
                 .with_visible(true)
+                .with_navigation_handler(|destination| is_allowed_navigation_url(&destination))
+                .with_new_window_req_handler(|_destination, _features| NewWindowResponse::Deny)
                 .build_as_child(window)
             {
                 Ok(webview) => {
                     self.webview = Some(webview);
                     self.webview_hidden = false;
-                    self.plan.update_bounds(logical_bounds);
+                    self.synced_bounds = Some(logical_bounds);
+                    self.failed_mount_url = None;
                     self.error_message = None;
+                    return true;
                 }
                 Err(err) => {
+                    self.failed_mount_url = Some(url);
                     self.error_message = Some(format!("failed to mount WKWebView: {err}"));
+                    return self.error_message != previous_error;
                 }
             }
-            return;
         }
 
-        let bounds_changed = self.plan.update_bounds(logical_bounds);
         if let Some(webview) = &self.webview {
-            if bounds_changed && let Err(err) = webview.set_bounds(wry_rect) {
-                self.error_message = Some(format!("failed to sync WebView bounds: {err}"));
+            if self.synced_bounds != Some(logical_bounds) {
+                match webview.set_bounds(wry_rect) {
+                    Ok(()) => {
+                        self.synced_bounds = Some(logical_bounds);
+                    }
+                    Err(err) => {
+                        self.error_message = Some(format!("failed to sync WebView bounds: {err}"));
+                    }
+                }
             }
             if self.webview_hidden {
-                if let Err(err) = webview.set_visible(true) {
-                    self.error_message = Some(format!("failed to show WebView: {err}"));
-                } else {
-                    self.webview_hidden = false;
+                match webview.set_visible(true) {
+                    Ok(()) => self.webview_hidden = false,
+                    Err(err) => {
+                        self.error_message = Some(format!("failed to show WebView: {err}"));
+                    }
                 }
             }
         }
+
+        self.error_message != previous_error
     }
 }
 
@@ -306,19 +317,15 @@ pub(crate) fn render_artifact_panel(
         || "Artifact & WASM Panel".to_string(),
         ResolvedArtifact::display_label,
     );
-    let revision_text = if host.revision() > 0 {
-        Some(format!("rev {}", host.revision()))
-    } else {
-        None
-    };
+    let revision_text = host.revision().map(|revision| format!("rev {revision}"));
     let has_active_artifact = active_artifact.is_some();
     let error_banner = host.error_message().map(ToOwned::to_owned);
     let shell_entity = cx.entity().clone();
 
     let webview_slot = canvas(
         move |bounds, window, cx| {
-            shell_entity.update(cx, |shell, _cx| {
-                shell.sync_artifact_webview_bounds(bounds, window);
+            shell_entity.update(cx, |shell, cx| {
+                shell.sync_artifact_webview_bounds(bounds, window, cx);
             });
         },
         |_bounds, (), _window, _cx| {},
@@ -327,8 +334,9 @@ pub(crate) fn render_artifact_panel(
 
     div()
         .id("docked-artifact-panel")
-        .flex_shrink_0()
-        .w(px(ARTIFACT_PANEL_WIDTH_PX))
+        .flex_1()
+        .min_w_0()
+        .max_w(px(ARTIFACT_PANEL_MAX_WIDTH_PX))
         .h_full()
         .min_h_0()
         .flex()
@@ -382,13 +390,13 @@ pub(crate) fn render_artifact_panel(
                                         .text_color(rgb(theme::TEXT_PRIMARY))
                                         .child(title_text),
                                 )
-                                .when_some(revision_text, |el, rev| {
+                                .when_some(revision_text, |el, revision_label| {
                                     el.child(
                                         div()
                                             .flex_shrink_0()
                                             .text_xs()
                                             .text_color(rgb(theme::STATUS_RUNNING))
-                                            .child(rev),
+                                            .child(revision_label),
                                     )
                                 }),
                         )
@@ -398,48 +406,24 @@ pub(crate) fn render_artifact_panel(
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(
-                                    div()
-                                        .id("artifact-reload-button")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .cursor_pointer()
-                                        .bg(rgb(theme::BG_SURFACE))
-                                        .border_1()
-                                        .border_color(rgb(theme::BORDER_SUBTLE))
-                                        .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
-                                        .text_xs()
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|shell, _, _window, cx| {
-                                                shell.reload_artifact_panel(cx);
-                                            }),
-                                        )
-                                        .child("Reload"),
-                                )
-                                .child(
-                                    div()
-                                        .id("artifact-close-button")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .cursor_pointer()
-                                        .bg(rgb(theme::BG_SURFACE))
-                                        .border_1()
-                                        .border_color(rgb(theme::BORDER_SUBTLE))
-                                        .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
-                                        .text_xs()
-                                        .text_color(rgb(theme::TEXT_SECONDARY))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|shell, _, _window, cx| {
-                                                shell.close_artifact_panel(cx);
-                                            }),
-                                        )
-                                        .child("Close"),
-                                ),
+                                .child(artifact_toolbar_button(
+                                    "artifact-reload-button",
+                                    "Reload",
+                                    false,
+                                    theme::TEXT_PRIMARY,
+                                    cx.listener(|shell, _, _window, cx| {
+                                        shell.reload_artifact_panel(cx);
+                                    }),
+                                ))
+                                .child(artifact_toolbar_button(
+                                    "artifact-close-button",
+                                    "Close",
+                                    false,
+                                    theme::TEXT_SECONDARY,
+                                    cx.listener(|shell, _, window, cx| {
+                                        shell.close_artifact_panel(window, cx);
+                                    }),
+                                )),
                         ),
                 )
                 .child(
@@ -447,67 +431,33 @@ pub(crate) fn render_artifact_panel(
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .child(
-                            div()
-                                .id("artifact-open-sample-wasm")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(rgb(theme::ACCENT_PRIMARY))
-                                .hover(|style| style.bg(rgb(theme::ACCENT_PRIMARY_HOVER)))
-                                .text_xs()
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, _window, cx| {
-                                        shell.open_sample_wasm_artifact(cx);
-                                    }),
-                                )
-                                .child("Sample WASM"),
-                        )
-                        .child(
-                            div()
-                                .id("artifact-open-sample-html")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(rgb(theme::BG_SURFACE))
-                                .border_1()
-                                .border_color(rgb(theme::BORDER_SUBTLE))
-                                .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
-                                .text_xs()
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, _window, cx| {
-                                        shell.open_sample_html_artifact(cx);
-                                    }),
-                                )
-                                .child("Sample HTML"),
-                        )
-                        .child(
-                            div()
-                                .id("artifact-open-clipboard")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(rgb(theme::BG_SURFACE))
-                                .border_1()
-                                .border_color(rgb(theme::BORDER_SUBTLE))
-                                .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
-                                .text_xs()
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, _window, cx| {
-                                        shell.open_clipboard_artifact(cx);
-                                    }),
-                                )
-                                .child("Paste URL / Path"),
-                        ),
+                        .child(artifact_toolbar_button(
+                            "artifact-open-sample-wasm",
+                            "Sample WASM",
+                            true,
+                            theme::TEXT_PRIMARY,
+                            cx.listener(|shell, _, _window, cx| {
+                                shell.open_sample_wasm_artifact(cx);
+                            }),
+                        ))
+                        .child(artifact_toolbar_button(
+                            "artifact-open-sample-html",
+                            "Sample HTML",
+                            false,
+                            theme::TEXT_PRIMARY,
+                            cx.listener(|shell, _, _window, cx| {
+                                shell.open_sample_html_artifact(cx);
+                            }),
+                        ))
+                        .child(artifact_toolbar_button(
+                            "artifact-open-clipboard",
+                            "Paste URL / Path",
+                            false,
+                            theme::TEXT_PRIMARY,
+                            cx.listener(|shell, _, _window, cx| {
+                                shell.open_clipboard_artifact(cx);
+                            }),
+                        )),
                 )
                 .when_some(error_banner, |el, message| {
                     el.child(
@@ -546,7 +496,7 @@ pub(crate) fn render_artifact_panel(
                         .text_sm()
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(rgb(theme::TEXT_PRIMARY))
-                        .child("WebKit unmounted (0 MB idle)"),
+                        .child("WebKit unmounted"),
                 )
                 .child(
                     div()
@@ -559,7 +509,42 @@ pub(crate) fn render_artifact_panel(
         })
 }
 
-fn sample_artifact_dir(folder_name: &str) -> PathBuf {
+fn artifact_toolbar_button(
+    id: &'static str,
+    label: &'static str,
+    primary: bool,
+    text_color: u32,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let background = if primary {
+        theme::ACCENT_PRIMARY
+    } else {
+        theme::BG_SURFACE
+    };
+    let hover_background = if primary {
+        theme::ACCENT_PRIMARY_HOVER
+    } else {
+        theme::BG_SURFACE_HOVER
+    };
+
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(rgb(background))
+        .when(!primary, |el| {
+            el.border_1().border_color(rgb(theme::BORDER_SUBTLE))
+        })
+        .hover(move |style| style.bg(rgb(hover_background)))
+        .text_xs()
+        .text_color(rgb(text_color))
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(label)
+}
+
+fn sample_artifact_directory(folder_name: &str) -> PathBuf {
     std::env::temp_dir().join(folder_name)
 }
 
@@ -572,8 +557,35 @@ fn to_wry_rect(bounds: WebViewBounds) -> Rect {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
     use code_buddy_core::ArtifactKind;
+
+    static NEXT_HOST_TEST_DIR_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct TestFixtureDir {
+        path: PathBuf,
+    }
+
+    impl TestFixtureDir {
+        fn new(prefix: &str) -> Result<Self, std::io::Error> {
+            let id = NEXT_HOST_TEST_DIR_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "code-buddy-webview-host-test-{prefix}-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TestFixtureDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn host_starts_lazy_with_zero_webview_or_server() {
@@ -582,12 +594,12 @@ mod tests {
         assert!(!host.is_server_running());
         assert_eq!(host.active_artifact(), None);
         assert_eq!(host.active_url(), None);
-        assert_eq!(host.revision(), 0);
+        assert_eq!(host.revision(), None);
     }
 
     #[test]
     fn opening_url_artifact_does_not_spawn_local_server_and_close_resets_state()
-    -> Result<(), CoreError> {
+    -> Result<(), ArtifactError> {
         let mut host = ArtifactPanelHost::new();
         host.open_user_input("https://localhost:3000/preview")?;
 
@@ -598,19 +610,23 @@ mod tests {
             host.active_artifact().map(ResolvedArtifact::kind),
             Some(ArtifactKind::LiveUrl)
         );
+        assert_eq!(host.revision(), None);
 
         host.close();
         assert!(!host.is_webview_mounted());
         assert!(!host.is_server_running());
         assert_eq!(host.active_url(), None);
         assert_eq!(host.active_artifact(), None);
+        assert_eq!(host.revision(), None);
         Ok(())
     }
 
     #[test]
-    fn opening_sample_wasm_starts_loopback_server_and_close_tears_down() -> Result<(), CoreError> {
+    fn switching_from_sample_wasm_to_url_tears_down_loopback_server()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = TestFixtureDir::new("sample-wasm-switch")?;
         let mut host = ArtifactPanelHost::new();
-        host.open_sample_wasm()?;
+        host.open_sample_wasm_in_directory(&fixture.path)?;
 
         assert!(host.is_server_running());
         assert!(!host.is_webview_mounted());
@@ -621,21 +637,33 @@ mod tests {
             host.active_artifact().map(ResolvedArtifact::kind),
             Some(ArtifactKind::WasmModuleDirectory)
         );
-        assert!(host.revision() >= 1);
+        assert_eq!(host.revision(), Some(1));
+
+        host.open_user_input("https://example.com/live")?;
+        assert!(!host.is_server_running());
+        assert_eq!(host.active_url(), Some("https://example.com/live"));
+        assert_eq!(host.revision(), None);
 
         host.close();
         assert!(!host.is_server_running());
         assert!(!host.is_webview_mounted());
-        assert_eq!(host.revision(), 0);
+        assert_eq!(host.revision(), None);
         Ok(())
     }
 
     #[test]
-    fn invalid_user_input_fails_cleanly_without_spawning_server() {
+    fn invalid_user_input_returns_exact_error_and_leaves_host_unchanged() {
         let mut host = ArtifactPanelHost::new();
         let result = host.open_user_input("javascript:alert(1)");
-        assert!(result.is_err());
+        assert_eq!(
+            result,
+            Err(ArtifactError::UnsupportedUrlScheme {
+                scheme: "javascript".into()
+            })
+        );
         assert!(!host.is_server_running());
         assert!(!host.is_webview_mounted());
+        assert_eq!(host.active_artifact(), None);
+        assert_eq!(host.active_url(), None);
     }
 }

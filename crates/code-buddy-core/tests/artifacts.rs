@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use code_buddy_core::{
-    ArtifactError, ArtifactKind, ArtifactResolver, ArtifactTarget, ArtifactWebViewPlan,
-    ResolvedArtifact, WebViewBounds, compute_artifact_fingerprint, mime_type_for_path,
+    ArtifactError, ArtifactKind, ArtifactResolver, ArtifactTarget, DEFAULT_ENTRY_FILENAME,
+    ResolvedArtifact, WebViewBounds, compute_artifact_fingerprint, encode_url_path_segments,
+    is_allowed_navigation_url, mime_type_for_path,
 };
 
 static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(1);
@@ -17,20 +18,20 @@ struct TempFixtureDir {
 impl TempFixtureDir {
     fn new(prefix: &str) -> Result<Self, std::io::Error> {
         let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        let directory = std::env::temp_dir().join(format!(
             "code-buddy-artifacts-test-{prefix}-{}-{id}",
             std::process::id()
         ));
-        fs::create_dir_all(&dir)?;
-        Ok(Self { path: dir })
+        fs::create_dir_all(&directory)?;
+        Ok(Self { path: directory })
     }
 
     fn path(&self) -> &Path {
         &self.path
     }
 
-    fn write_file(&self, rel: &str, bytes: &[u8]) -> Result<PathBuf, std::io::Error> {
-        let full = self.path.join(rel);
+    fn write_file(&self, relative_path: &str, bytes: &[u8]) -> Result<PathBuf, std::io::Error> {
+        let full = self.path.join(relative_path);
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -60,13 +61,23 @@ fn resolves_valid_http_and_https_url_artifacts() -> Result<(), Box<dyn std::erro
     assert_eq!(http.root_dir(), None);
 
     let https = ArtifactResolver::resolve_target(&ArtifactTarget::Url(
-        "  https://www.figma.com/board/abc123  ".into(),
+        "  'https://www.figma.com/board/abc123'  ".into(),
     ))?;
     assert_eq!(https.kind(), ArtifactKind::LiveUrl);
     assert_eq!(
         https,
         ResolvedArtifact::Url {
             url: "https://www.figma.com/board/abc123".into()
+        }
+    );
+
+    let ipv6 = ArtifactResolver::resolve_target(&ArtifactTarget::Url(
+        "http://[::1]:8080/dashboard".into(),
+    ))?;
+    assert_eq!(
+        ipv6,
+        ResolvedArtifact::Url {
+            url: "http://[::1]:8080/dashboard".into()
         }
     );
     Ok(())
@@ -96,27 +107,58 @@ fn rejects_disallowed_or_malformed_url_artifacts() {
             scheme: "data".into()
         })
     );
-    assert!(matches!(
+    assert_eq!(
         ArtifactResolver::resolve_target(&ArtifactTarget::Url("https://".into())),
-        Err(ArtifactError::InvalidUrl { .. })
-    ));
-    assert!(matches!(
+        Err(ArtifactError::InvalidUrl {
+            reason: "missing URL host".into()
+        })
+    );
+    assert_eq!(
         ArtifactResolver::resolve_target(&ArtifactTarget::Url(
             "https://example.com/has space".into()
         )),
-        Err(ArtifactError::InvalidUrl { .. })
-    ));
-    assert!(matches!(
+        Err(ArtifactError::InvalidUrl {
+            reason: "URL cannot contain whitespace or control characters".into()
+        })
+    );
+    assert_eq!(
         ArtifactResolver::resolve_target(&ArtifactTarget::Url("http:///missing-host".into())),
-        Err(ArtifactError::InvalidUrl { .. })
-    ));
+        Err(ArtifactError::InvalidUrl {
+            reason: "missing URL host".into()
+        })
+    );
+    assert_eq!(
+        ArtifactResolver::resolve_target(&ArtifactTarget::Url("http://[::1".into())),
+        Err(ArtifactError::InvalidUrl {
+            reason: "unclosed IPv6 host bracket".into()
+        })
+    );
+    assert_eq!(
+        ArtifactResolver::resolve_target(&ArtifactTarget::Url("http://example.com:abc".into())),
+        Err(ArtifactError::InvalidUrl {
+            reason: "invalid URL port".into()
+        })
+    );
+    assert_eq!(
+        ArtifactResolver::resolve_target(&ArtifactTarget::Url("http://example.com:99999".into())),
+        Err(ArtifactError::InvalidUrl {
+            reason: "URL port out of range".into()
+        })
+    );
+    assert_eq!(
+        ArtifactResolver::resolve_target(&ArtifactTarget::Url("http://\\@example.com".into())),
+        Err(ArtifactError::InvalidUrl {
+            reason: "URL authority cannot contain backslashes".into()
+        })
+    );
 }
 
 #[test]
-fn resolves_single_local_html_file_and_sibling_assets() -> Result<(), Box<dyn std::error::Error>> {
+fn single_local_html_file_serves_only_itself_and_never_exposes_sibling_files()
+-> Result<(), Box<dyn std::error::Error>> {
     let fixture = TempFixtureDir::new("single-html")?;
     let html_path = fixture.write_file("diagram.html", b"<html><body>hi</body></html>")?;
-    let css_path = fixture.write_file("theme.css", b"body { color: white; }")?;
+    let sibling_secret = fixture.write_file("sibling-secret.txt", b"do not expose")?;
     let note_path = fixture.write_file("notes.txt", b"plain text")?;
 
     let resolved = ArtifactResolver::resolve_target(&ArtifactTarget::LocalHtmlFile(
@@ -129,29 +171,46 @@ fn resolves_single_local_html_file_and_sibling_assets() -> Result<(), Box<dyn st
     assert_eq!(entry_asset.path, fs::canonicalize(&html_path)?);
     assert_eq!(entry_asset.content_type, "text/html; charset=utf-8");
 
-    let css_asset = ArtifactResolver::resolve_asset(&resolved, "/theme.css?v=2#main")?;
-    assert_eq!(css_asset.path, fs::canonicalize(&css_path)?);
-    assert_eq!(css_asset.content_type, "text/css; charset=utf-8");
+    let dot_asset = ArtifactResolver::resolve_asset(&resolved, "/.")?;
+    assert_eq!(dot_asset.path, fs::canonicalize(&html_path)?);
 
-    let non_html_err = ArtifactResolver::resolve_target(&ArtifactTarget::LocalHtmlFile(
-        note_path.to_string_lossy().into_owned(),
-    ));
-    assert!(matches!(
-        non_html_err,
-        Err(ArtifactError::UnsupportedFileType { .. })
-    ));
+    let named_entry = ArtifactResolver::resolve_asset(&resolved, "/diagram.html?v=2#main")?;
+    assert_eq!(named_entry.path, fs::canonicalize(&html_path)?);
 
-    let missing_err = ArtifactResolver::resolve_target(&ArtifactTarget::LocalHtmlFile(
-        fixture
-            .path()
-            .join("missing.html")
-            .to_string_lossy()
-            .into_owned(),
-    ));
-    assert!(matches!(
-        missing_err,
-        Err(ArtifactError::PathNotFound { .. })
-    ));
+    let sibling_err = ArtifactResolver::resolve_asset(&resolved, "/sibling-secret.txt");
+    assert_eq!(
+        sibling_err,
+        Err(ArtifactError::AssetNotFound {
+            requested_path: "/sibling-secret.txt".into()
+        })
+    );
+
+    let before_fingerprint = compute_artifact_fingerprint(&resolved)?;
+    fs::write(&sibling_secret, b"modified unrelated sibling file")?;
+    let after_sibling_change = compute_artifact_fingerprint(&resolved)?;
+    assert_eq!(before_fingerprint, after_sibling_change);
+
+    fs::write(&html_path, b"<html><body>updated</body></html>")?;
+    let after_html_change = compute_artifact_fingerprint(&resolved)?;
+    assert_ne!(before_fingerprint, after_html_change);
+
+    let canonical_note = fs::canonicalize(&note_path)?;
+    assert_eq!(
+        ArtifactResolver::resolve_target(&ArtifactTarget::LocalHtmlFile(
+            note_path.to_string_lossy().into_owned(),
+        )),
+        Err(ArtifactError::UnsupportedFileType {
+            path: canonical_note
+        })
+    );
+
+    let missing_path = fixture.path().join("missing.html");
+    assert_eq!(
+        ArtifactResolver::resolve_target(&ArtifactTarget::LocalHtmlFile(
+            missing_path.to_string_lossy().into_owned(),
+        )),
+        Err(ArtifactError::PathNotFound { path: missing_path })
+    );
     Ok(())
 }
 
@@ -167,7 +226,7 @@ fn resolves_local_html_folder_and_nested_relative_assets() -> Result<(), Box<dyn
         fixture.path().to_string_lossy().into_owned(),
     ))?;
     assert_eq!(resolved.kind(), ArtifactKind::LocalHtmlDirectory);
-    assert_eq!(resolved.entry_relative_path(), Some("index.html"));
+    assert_eq!(resolved.entry_relative_path(), Some(DEFAULT_ENTRY_FILENAME));
 
     let root_asset = ArtifactResolver::resolve_asset(&resolved, "/")?;
     assert_eq!(root_asset.path, fs::canonicalize(&index_path)?);
@@ -181,22 +240,24 @@ fn resolves_local_html_folder_and_nested_relative_assets() -> Result<(), Box<dyn
     assert_eq!(js_asset.path, fs::canonicalize(&js_path)?);
     assert_eq!(js_asset.content_type, "text/javascript; charset=utf-8");
 
-    let missing = ArtifactResolver::resolve_asset(&resolved, "/assets/does-not-exist.png");
     assert_eq!(
-        missing,
+        ArtifactResolver::resolve_asset(&resolved, "/assets/does-not-exist.png"),
         Err(ArtifactError::AssetNotFound {
             requested_path: "/assets/does-not-exist.png".into()
         })
     );
 
     let empty_dir = TempFixtureDir::new("empty-html-dir")?;
-    let no_index = ArtifactResolver::resolve_target(&ArtifactTarget::LocalHtmlDirectory(
-        empty_dir.path().to_string_lossy().into_owned(),
-    ));
-    assert!(matches!(
-        no_index,
-        Err(ArtifactError::MissingEntryPoint { .. })
-    ));
+    let canonical_empty = fs::canonicalize(empty_dir.path())?;
+    assert_eq!(
+        ArtifactResolver::resolve_target(&ArtifactTarget::LocalHtmlDirectory(
+            empty_dir.path().to_string_lossy().into_owned(),
+        )),
+        Err(ArtifactError::MissingEntryPoint {
+            directory: canonical_empty,
+            expected: DEFAULT_ENTRY_FILENAME.into(),
+        })
+    );
     Ok(())
 }
 
@@ -211,11 +272,6 @@ fn resolves_wasm_module_directory_and_requires_index_and_wasm()
         fixture.path().to_string_lossy().into_owned(),
     ))?;
     assert_eq!(resolved.kind(), ArtifactKind::WasmModuleDirectory);
-    if let ResolvedArtifact::WasmModule { wasm_files, .. } = &resolved {
-        assert_eq!(wasm_files, &vec!["pkg/viz.wasm".to_string()]);
-    } else {
-        return Err("expected ResolvedArtifact::WasmModule".into());
-    }
 
     let wasm_asset = ArtifactResolver::resolve_asset(&resolved, "/pkg/viz.wasm")?;
     assert_eq!(wasm_asset.path, fs::canonicalize(&wasm_path)?);
@@ -223,13 +279,15 @@ fn resolves_wasm_module_directory_and_requires_index_and_wasm()
 
     let no_wasm_dir = TempFixtureDir::new("wasm-missing")?;
     no_wasm_dir.write_file("index.html", b"<p>no wasm</p>")?;
-    let missing_wasm = ArtifactResolver::resolve_target(&ArtifactTarget::WasmModuleDirectory(
-        no_wasm_dir.path().to_string_lossy().into_owned(),
-    ));
-    assert!(matches!(
-        missing_wasm,
-        Err(ArtifactError::MissingWasmModule { .. })
-    ));
+    let canonical_no_wasm = fs::canonicalize(no_wasm_dir.path())?;
+    assert_eq!(
+        ArtifactResolver::resolve_target(&ArtifactTarget::WasmModuleDirectory(
+            no_wasm_dir.path().to_string_lossy().into_owned(),
+        )),
+        Err(ArtifactError::MissingWasmModule {
+            directory: canonical_no_wasm
+        })
+    );
     Ok(())
 }
 
@@ -256,35 +314,44 @@ fn blocks_directory_traversal_encoded_dots_and_symlink_escapes()
         "/index.html%00.png",
         "/escaped.txt",
     ] {
-        let result = ArtifactResolver::resolve_asset(&resolved, attack);
-        assert!(
-            matches!(result, Err(ArtifactError::PathTraversal { .. })),
-            "expected PathTraversal for {attack}, got {result:?}"
+        assert_eq!(
+            ArtifactResolver::resolve_asset(&resolved, attack),
+            Err(ArtifactError::PathTraversal {
+                requested_path: attack.into()
+            })
         );
     }
 
     let url_artifact =
         ArtifactResolver::resolve_target(&ArtifactTarget::Url("https://example.com".into()))?;
-    assert!(matches!(
+    assert_eq!(
         ArtifactResolver::resolve_asset(&url_artifact, "/index.html"),
-        Err(ArtifactError::AssetNotFound { .. })
-    ));
+        Err(ArtifactError::AssetNotFound {
+            requested_path: "/index.html".into()
+        })
+    );
     Ok(())
 }
 
 #[test]
-fn parses_user_input_into_correct_artifact_target() -> Result<(), Box<dyn std::error::Error>> {
+fn parses_and_resolves_user_input_including_special_filenames()
+-> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
         ArtifactResolver::parse_user_input("  'https://localhost:5173/app'  ")?,
         ArtifactTarget::Url("https://localhost:5173/app".into())
     );
 
     let html_dir = TempFixtureDir::new("parse-html")?;
-    let html_file = html_dir.write_file("report.html", b"<h1>hi</h1>")?;
+    let html_file = html_dir.write_file("report:v2 #1 (50%).html", b"<h1>hi</h1>")?;
     assert_eq!(
         ArtifactResolver::parse_user_input(&html_file.to_string_lossy())?,
         ArtifactTarget::LocalHtmlFile(html_file.to_string_lossy().into_owned())
     );
+    let resolved_file = ArtifactResolver::resolve_user_input(&html_file.to_string_lossy())?;
+    assert_eq!(resolved_file.kind(), ArtifactKind::LocalHtmlFile);
+
+    let encoded = encode_url_path_segments("my report #1 (50%)/index.html");
+    assert_eq!(encoded, "my%20report%20%231%20%2850%25%29/index.html");
 
     html_dir.write_file("index.html", b"<h1>index</h1>")?;
     assert_eq!(
@@ -321,7 +388,17 @@ fn directory_fingerprint_detects_local_file_changes() -> Result<(), Box<dyn std:
 }
 
 #[test]
-fn mime_types_cover_web_and_wasm_assets() {
+fn navigation_allowlist_and_mime_types_match_spec() {
+    assert!(is_allowed_navigation_url(
+        "http://127.0.0.1:41234/index.html"
+    ));
+    assert!(is_allowed_navigation_url("https://www.figma.com/board/abc"));
+    assert!(is_allowed_navigation_url("about:blank"));
+    assert!(!is_allowed_navigation_url("file:///etc/passwd"));
+    assert!(!is_allowed_navigation_url("javascript:alert(1)"));
+    assert!(!is_allowed_navigation_url("ssh://mini"));
+    assert!(!is_allowed_navigation_url("data:text/html,hi"));
+
     assert_eq!(
         mime_type_for_path(Path::new("a.html")),
         "text/html; charset=utf-8"
@@ -356,20 +433,8 @@ fn mime_types_cover_web_and_wasm_assets() {
 }
 
 #[test]
-fn webview_plan_mounts_lazily_clamps_bounds_and_tears_down_on_close()
+fn webview_bounds_validates_and_clamps_logical_coordinates()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut plan = ArtifactWebViewPlan::new();
-    assert!(!plan.is_panel_open());
-    assert!(!plan.should_mount_webview());
-    assert_eq!(plan.active_artifact(), None);
-    assert_eq!(plan.synced_bounds(), None);
-
-    // Opening the panel with no artifact selected still keeps WebKit unmounted.
-    plan.set_panel_open(true);
-    assert!(plan.is_panel_open());
-    assert!(!plan.should_mount_webview());
-
-    // Zero/negative/NaN bounds are rejected so WKWebView never receives invalid frames.
     assert_eq!(WebViewBounds::from_logical(10.0, 20.0, 0.0, 400.0), None);
     assert_eq!(WebViewBounds::from_logical(10.0, 20.0, 300.0, -5.0), None);
     assert_eq!(
@@ -388,21 +453,5 @@ fn webview_plan_mounts_lazily_clamps_bounds_and_tears_down_on_close()
             height: 701,
         }
     );
-
-    let url_artifact =
-        ArtifactResolver::resolve_target(&ArtifactTarget::Url("https://example.com".into()))?;
-    plan.open_artifact(url_artifact.clone());
-    assert!(plan.is_panel_open());
-    assert!(plan.should_mount_webview());
-    assert_eq!(plan.active_artifact(), Some(&url_artifact));
-    assert!(plan.update_bounds(bounds));
-    assert!(!plan.update_bounds(bounds));
-
-    // Closing tears down WebKit completely.
-    plan.close();
-    assert!(!plan.is_panel_open());
-    assert!(!plan.should_mount_webview());
-    assert_eq!(plan.active_artifact(), None);
-    assert_eq!(plan.synced_bounds(), None);
     Ok(())
 }

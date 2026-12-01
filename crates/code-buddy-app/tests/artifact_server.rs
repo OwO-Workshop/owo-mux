@@ -12,6 +12,11 @@ use code_buddy_app::artifact_server::{
 };
 use code_buddy_core::{ArtifactKind, ArtifactResolver, ArtifactTarget};
 
+/// HTTP test client read/write timeout keeping integration tests deterministic.
+const TEST_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Byte length of the HTTP header terminator (`\r\n\r\n`).
+const HTTP_HEADER_TERMINATOR_LEN: usize = 4;
+
 static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(1);
 
 struct TempDir {
@@ -33,8 +38,8 @@ impl TempDir {
         &self.path
     }
 
-    fn write(&self, rel: &str, bytes: &[u8]) -> Result<PathBuf, std::io::Error> {
-        let full = self.path.join(rel);
+    fn write(&self, relative_path: &str, bytes: &[u8]) -> Result<PathBuf, std::io::Error> {
+        let full = self.path.join(relative_path);
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -64,28 +69,28 @@ impl HttpResponse {
     }
 }
 
-fn send_http_request(
+fn send_http_request_with_host(
     server: &ArtifactServer,
     method: &str,
     path: &str,
+    host: &str,
 ) -> Result<HttpResponse, Box<dyn std::error::Error>> {
-    let mut stream = TcpStream::connect(server.listen_addr())?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let mut stream = TcpStream::connect(server.listen_address())?;
+    stream.set_read_timeout(Some(TEST_HTTP_TIMEOUT))?;
+    stream.set_write_timeout(Some(TEST_HTTP_TIMEOUT))?;
 
-    let request =
-        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    let request = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes())?;
 
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw)?;
 
     let split_index = raw
-        .windows(4)
+        .windows(HTTP_HEADER_TERMINATOR_LEN)
         .position(|window| window == b"\r\n\r\n")
         .ok_or("missing HTTP header terminator")?;
     let header_text = std::str::from_utf8(&raw[..split_index])?;
-    let body = raw[split_index + 4..].to_vec();
+    let body = raw[split_index + HTTP_HEADER_TERMINATOR_LEN..].to_vec();
 
     let mut lines = header_text.split("\r\n");
     let status_line = lines.next().ok_or("missing HTTP status line")?.to_string();
@@ -101,6 +106,15 @@ fn send_http_request(
         headers,
         body,
     })
+}
+
+fn send_http_request(
+    server: &ArtifactServer,
+    method: &str,
+    path: &str,
+) -> Result<HttpResponse, Box<dyn std::error::Error>> {
+    let host = server.listen_address().to_string();
+    send_http_request_with_host(server, method, path, &host)
 }
 
 #[test]
@@ -167,7 +181,7 @@ fn serves_html_css_js_svg_and_wasm_with_exact_mime_types() -> Result<(), Box<dyn
 }
 
 #[test]
-fn rejects_traversal_symlink_escape_and_missing_assets_with_exact_status_codes()
+fn rejects_traversal_dns_rebinding_and_missing_assets_with_exact_status_codes()
 -> Result<(), Box<dyn std::error::Error>> {
     let outer = TempDir::new("outer")?;
     let secret = outer.write("secret.txt", b"do-not-leak")?;
@@ -181,22 +195,49 @@ fn rejects_traversal_symlink_escape_and_missing_assets_with_exact_status_codes()
     ))?;
 
     let server = ArtifactServer::start()?;
+    let unmounted = send_http_request(&server, "GET", "/")?;
+    assert_eq!(unmounted.status_line, "HTTP/1.1 404 Not Found");
+
     server.mount(resolved)?;
 
+    let rebind = send_http_request_with_host(&server, "GET", "/index.html", "evil.example:80")?;
+    assert_eq!(rebind.status_line, "HTTP/1.1 403 Forbidden");
+
     for attack in ["/../secret.txt", "/%2e%2e/secret.txt", "/leak.txt"] {
-        let resp = send_http_request(&server, "GET", attack)?;
+        let response = send_http_request(&server, "GET", attack)?;
         assert_eq!(
-            resp.status_line, "HTTP/1.1 403 Forbidden",
+            response.status_line, "HTTP/1.1 403 Forbidden",
             "expected 403 for {attack}"
         );
     }
 
     let missing = send_http_request(&server, "GET", "/missing.svg")?;
     assert_eq!(missing.status_line, "HTTP/1.1 404 Not Found");
+    Ok(())
+}
 
-    server.unmount();
-    let unmounted = send_http_request(&server, "GET", "/")?;
-    assert_eq!(unmounted.status_line, "HTTP/1.1 404 Not Found");
+#[test]
+fn serves_local_html_file_with_spaces_hash_and_percent_and_concurrent_connections()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = TempDir::new("special-filename")?;
+    let html = fixture.write("My Report #1 (50%).html", b"<h1>encoded ok</h1>")?;
+
+    let resolved = ArtifactResolver::resolve_target(&ArtifactTarget::LocalHtmlFile(
+        html.to_string_lossy().into_owned(),
+    ))?;
+
+    let server = ArtifactServer::start()?;
+    let entry_url = server.mount(resolved)?;
+    let entry_path = entry_url
+        .strip_prefix(&server.base_url())
+        .ok_or("entry URL missing server base prefix")?;
+    assert_eq!(entry_path, "/My%20Report%20%231%20%2850%25%29.html");
+
+    // Hold an idle preconnect socket open while fetching the asset on a second socket.
+    let _idle_preconnect = TcpStream::connect(server.listen_address())?;
+    let response = send_http_request(&server, "GET", entry_path)?;
+    assert_eq!(response.status_line, "HTTP/1.1 200 OK");
+    assert_eq!(response.body, b"<h1>encoded ok</h1>");
     Ok(())
 }
 
@@ -212,26 +253,27 @@ fn hot_reload_detects_disk_change_and_bumps_revision_endpoint()
 
     let server = ArtifactServer::start()?;
     server.mount(resolved)?;
-    let initial_rev = server.revision();
-    assert!(initial_rev >= 1);
+    let initial_revision = server.revision()?.ok_or("expected initial revision")?;
+    assert_eq!(initial_revision, 1);
     assert_eq!(server.poll_hot_reload()?, None);
 
-    let rev_before = send_http_request(&server, "GET", REVISION_ENDPOINT_PATH)?;
-    assert_eq!(rev_before.status_line, "HTTP/1.1 200 OK");
+    let query_path = format!("{REVISION_ENDPOINT_PATH}?t=123");
+    let revision_before = send_http_request(&server, "GET", &query_path)?;
+    assert_eq!(revision_before.status_line, "HTTP/1.1 200 OK");
     assert_eq!(
-        std::str::from_utf8(&rev_before.body)?,
-        initial_rev.to_string()
+        std::str::from_utf8(&revision_before.body)?,
+        initial_revision.to_string()
     );
 
     fixture.write("index.html", b"<h1>v2 updated content</h1>")?;
     let bumped = server.poll_hot_reload()?;
-    assert_eq!(bumped, Some(initial_rev + 1));
+    assert_eq!(bumped, Some(initial_revision + 1));
 
-    let rev_after = send_http_request(&server, "GET", REVISION_ENDPOINT_PATH)?;
-    assert_eq!(rev_after.status_line, "HTTP/1.1 200 OK");
+    let revision_after = send_http_request(&server, "GET", REVISION_ENDPOINT_PATH)?;
+    assert_eq!(revision_after.status_line, "HTTP/1.1 200 OK");
     assert_eq!(
-        std::str::from_utf8(&rev_after.body)?,
-        (initial_rev + 1).to_string()
+        std::str::from_utf8(&revision_after.body)?,
+        (initial_revision + 1).to_string()
     );
     Ok(())
 }
@@ -239,9 +281,10 @@ fn hot_reload_detects_disk_change_and_bumps_revision_endpoint()
 #[test]
 fn sample_wasm_and_html_artifacts_materialize_and_serve_valid_assets()
 -> Result<(), Box<dyn std::error::Error>> {
-    let wasm_dir = TempDir::new("sample-wasm")?;
-    let wasm_artifact = materialize_sample_wasm_artifact(wasm_dir.path())?;
+    let wasm_directory = TempDir::new("sample-wasm")?;
+    let wasm_artifact = materialize_sample_wasm_artifact(wasm_directory.path())?;
     assert_eq!(wasm_artifact.kind(), ArtifactKind::WasmModuleDirectory);
+    assert!(wasm_directory.path().join("lib.rs").is_file());
 
     let server = ArtifactServer::start()?;
     server.mount(wasm_artifact)?;
@@ -258,8 +301,8 @@ fn sample_wasm_and_html_artifacts_materialize_and_serve_valid_assets()
     assert_eq!(wasm_bin.header("content-type"), Some("application/wasm"));
     assert!(wasm_bin.body.starts_with(b"\0asm\x01\x00\x00\x00"));
 
-    let html_dir = TempDir::new("sample-html")?;
-    let html_artifact = materialize_sample_html_artifact(html_dir.path())?;
+    let html_directory = TempDir::new("sample-html")?;
+    let html_artifact = materialize_sample_html_artifact(html_directory.path())?;
     assert_eq!(html_artifact.kind(), ArtifactKind::LocalHtmlDirectory);
 
     server.mount(html_artifact)?;

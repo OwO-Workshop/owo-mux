@@ -10,9 +10,9 @@ mod session_backend;
 mod terminal;
 
 pub use artifacts::{
-    ArtifactError, ArtifactKind, ArtifactResolver, ArtifactWebViewPlan, DEFAULT_ENTRY_FILENAME,
-    DirectoryFingerprint, ResolvedArtifact, ResolvedAsset, WebViewBounds,
-    compute_artifact_fingerprint, mime_type_for_path,
+    ArtifactError, ArtifactKind, ArtifactResolver, DEFAULT_ENTRY_FILENAME, DirectoryFingerprint,
+    ResolvedArtifact, ResolvedAsset, WebViewBounds, compute_artifact_fingerprint,
+    encode_url_path_segments, is_allowed_navigation_url, mime_type_for_path,
 };
 pub use controller::CockpitController;
 pub use domain::{
