@@ -7,6 +7,7 @@ mod input;
 mod power;
 mod runtime;
 mod session_backend;
+mod state_detector;
 mod terminal;
 
 pub use controller::CockpitController;
@@ -27,11 +28,19 @@ pub use power::{
 pub use runtime::{CockpitRuntime, TerminalFactory};
 #[cfg(any(test, feature = "sim"))]
 pub use session_backend::SimSessionBackend;
-pub use session_backend::{SessionBackend, SessionOutputEvent, SessionSpawnConfig};
+pub use session_backend::{
+    SessionBackend, SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig,
+};
+pub use state_detector::{
+    FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, OSC_7501_CAPABILITY_RESPONSE, OUTPUT_ACTIVITY_WINDOW_MS,
+    OUTPUT_BURST_THRESHOLD_BYTES, OscSignalScanner, POST_ENTER_GRACE_MS, SILENCE_DEBOUNCE_MS,
+    SessionStateDetector,
+};
 #[cfg(any(test, feature = "sim"))]
 pub use terminal::SimTerminalBackend;
 pub use terminal::{
-    DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, TerminalBackend,
-    TerminalCell, TerminalCellStyle, TerminalCursor, TerminalEvent, TerminalPalette, TerminalRgb,
+    DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, ProgramStatusEvent,
+    ProgramStatusState, ShellIntegrationEvent, TerminalBackend, TerminalCell, TerminalCellStyle,
+    TerminalCursor, TerminalEvent, TerminalPalette, TerminalProgressState, TerminalRgb,
     TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot,
 };

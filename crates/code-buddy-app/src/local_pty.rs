@@ -4,7 +4,8 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread;
 
 use code_buddy_core::{
-    CoreError, SessionBackend, SessionId, SessionOutputEvent, SessionSpawnConfig, TerminalSize,
+    CoreError, SessionBackend, SessionId, SessionOutputEvent, SessionProcessLiveness,
+    SessionSpawnConfig, TerminalSize,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -22,6 +23,8 @@ const FALLBACK_LOGIN_SHELL: &str = "/bin/zsh";
 const POSIX_EIO_ERRNO: i32 = 5;
 /// POSIX `ESRCH` (errno 3 on macOS/BSD), returned when signaling an already-exited child process.
 const POSIX_ESRCH_ERRNO: i32 = 3;
+/// Interactive shell executable basenames where `tcgetpgrp == shell_pid` means the prompt is idle.
+const INTERACTIVE_SHELL_NAMES: [&str; 4] = ["zsh", "bash", "fish", "sh"];
 /// Parent-terminal env vars stripped so nested CLI agents (`claude`, `tmux`, etc.) launch cleanly.
 const SCRUBBED_PARENT_ENV_VARS: [&str; 5] = [
     "CLAUDECODE",
@@ -35,6 +38,8 @@ struct LiveLocalPtySession {
     master: Box<dyn MasterPty + Send>,
     write_tx: SyncSender<Vec<u8>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+    shell_pid: Option<u32>,
+    is_interactive_shell: bool,
 }
 
 /// Native macOS local PTY `SessionBackend` built on `portable-pty`.
@@ -94,8 +99,11 @@ impl SessionBackend for LocalPtySessionBackend {
             .take_writer()
             .map_err(|err| CoreError::backend("take pty writer", err.to_string()))?;
 
-        let (program, args) = match config.program {
-            Some(explicit_program) => (explicit_program, config.args),
+        let (program, args, is_interactive_shell) = match config.program {
+            Some(explicit_program) => {
+                let interactive = is_interactive_shell_invocation(&explicit_program, &config.args);
+                (explicit_program, config.args, interactive)
+            }
             None => {
                 let shell = Self::default_login_shell();
                 let mut shell_args = config.args;
@@ -103,7 +111,8 @@ impl SessionBackend for LocalPtySessionBackend {
                     // Start as a login shell so PATH and CLI OAuth credentials match iTerm2.
                     shell_args.push("-l".to_string());
                 }
-                (shell, shell_args)
+                let interactive = is_interactive_shell_invocation(&shell, &shell_args);
+                (shell, shell_args, interactive)
             }
         };
 
@@ -130,6 +139,7 @@ impl SessionBackend for LocalPtySessionBackend {
             .slave
             .spawn_command(command)
             .map_err(|err| CoreError::backend("spawn local pty child", err.to_string()))?;
+        let shell_pid = child.process_id();
         let killer = child.clone_killer();
 
         // Drop the slave handle in the parent so EOF fires cleanly when the child exits.
@@ -227,6 +237,8 @@ impl SessionBackend for LocalPtySessionBackend {
                 master: pty_pair.master,
                 write_tx,
                 killer,
+                shell_pid,
+                is_interactive_shell,
             },
         );
 
@@ -285,6 +297,25 @@ impl SessionBackend for LocalPtySessionBackend {
         }
         events
     }
+
+    #[cfg(unix)]
+    fn session_liveness(&self, session_id: SessionId) -> Option<SessionProcessLiveness> {
+        let session = self.sessions.get(&session_id)?;
+        let foreground_pgid = session
+            .master
+            .process_group_leader()
+            .filter(|&pid| pid > 0)
+            .and_then(|pid| u32::try_from(pid).ok());
+        let foreground_job_active = if session.is_interactive_shell {
+            foreground_pgid
+                .is_some_and(|pgid| session.shell_pid.is_none_or(|shell_pid| pgid != shell_pid))
+        } else {
+            foreground_pgid.is_some()
+        };
+        Some(SessionProcessLiveness {
+            foreground_job_active,
+        })
+    }
 }
 
 impl Drop for LocalPtySessionBackend {
@@ -296,6 +327,17 @@ impl Drop for LocalPtySessionBackend {
             }
         }
     }
+}
+
+fn is_interactive_shell_invocation(program: &str, args: &[String]) -> bool {
+    let basename = program.rsplit('/').next().unwrap_or(program);
+    if !INTERACTIVE_SHELL_NAMES.contains(&basename) {
+        return false;
+    }
+    // Non-interactive `sh -c ...` / `zsh -lc ...` commands run without POSIX job control.
+    !args
+        .iter()
+        .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg.as_bytes().contains(&b'c'))
 }
 
 fn terminate_child(killer: &mut dyn ChildKiller) -> Result<(), CoreError> {
