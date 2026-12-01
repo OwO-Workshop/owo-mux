@@ -9,7 +9,7 @@ Pure-Rust domain model, state machine (`CockpitController`), runtime coordinator
 - `TicketSource` (sim: `SimTicketSource`) - pluggable async Ticket tracker port, Frontier/Active/Blocked grouping, `~/.config/code-buddy/config.toml` parser, and worktree Dispatch planner.
 - `PowerAssertion` (sim: `SimPowerAssertion`) - unprivileged idle-sleep assertion lifecycle and local AC/battery + external display probing.
 - `BuddyStateController` (`buddies`, value seam `now_ms: u64`) - deterministic `SessionStatus` -> `BuddyPose` animation state machine, compact Ticket/project pill labels, and validated species/note/custom-RGBA override seams.
-- `ControlServer` (sim: `SimControlServer`) - pure-Rust zero-dependency MCP JSON-RPC 2.0 handler (`McpServer`), two-tier `McpPolicy` capability router (`customize` + `read` default, `orchestrate` fail-closed), `ThemeColors` presets/overrides, and `[mcp]` `config.toml` parser.
+- `ControlServer` (sim: `SimControlServer`) - pure-Rust zero-dependency MCP JSON-RPC 2.0 handler (`McpServer`), two-tier `McpPolicy` capability router (`customize` + `read` default, `orchestrate` fail-closed), `ThemeColors` presets/overrides, `[mcp]` `config.toml` parser, plus zero-dependency `json` (`JsonValue`, `parse_json`, `decode_base64`) and `theme` (`ThemePreset`, `ThemeColors`, `ThemeOverrides`) modules.
 
 ## Protocol & Config
 

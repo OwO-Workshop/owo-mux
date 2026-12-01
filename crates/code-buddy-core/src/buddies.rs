@@ -112,7 +112,7 @@ impl fmt::Display for BuddyError {
 
 impl std::error::Error for BuddyError {}
 
-/// Validated custom RGBA pixel grid supplied for a Buddy (seam ready for `#18` `set_buddy_sprite`).
+/// Validated custom RGBA pixel grid supplied for a Buddy via `set_buddy_sprite`.
 ///
 /// Fields stay private behind read-only getters so dimensions, buffer length, and `content_hash`
 /// remain invariant after construction.
@@ -183,7 +183,7 @@ impl CustomSpriteGrid {
     }
 }
 
-/// Optional sprite override stored per Session for `#18` MCP customization.
+/// Optional sprite override stored per Session for MCP customization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuddySpriteOverride {
     /// Render a different built-in animal species instead of the default rotation.
@@ -217,7 +217,7 @@ pub struct BuddyViewState {
 /// Pure-Rust Buddy animation and customization controller.
 ///
 /// Consumes `CockpitController` snapshots plus a monotonic `now_ms` value seam (`PROG-039`)
-/// and holds optional per-Session sprite/note overrides ready for `#18` MCP customization.
+/// and holds optional per-Session sprite/note overrides for MCP customization.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuddyStateController {
     customizations: BTreeMap<SessionId, BuddyCustomization>,
@@ -445,7 +445,7 @@ pub const fn species_index(species: BuddySpecies) -> usize {
     }
 }
 
-/// Parses a case-insensitive species identifier (for `#18` `set_buddy_sprite` and config).
+/// Parses a case-insensitive species identifier for `set_buddy_sprite` and config.
 pub fn parse_species_name(raw_name: &str) -> Result<BuddySpecies, BuddyError> {
     let normalized: String = raw_name
         .trim()

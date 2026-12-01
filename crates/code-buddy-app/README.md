@@ -25,6 +25,7 @@ Native macOS Apple Silicon GPUI 4-panel desktop shell and real OS/VT adapters fo
 - `Cmd+Option+Up` / `Cmd+Option+Down` — focus previous / next Session
 - `Cmd+Shift+U` — focus next `NeedsAttention` Session
 - `Cmd+B` / `Cmd+Shift+T` — toggle collapsible Right Tickets Panel
+- `Cmd+Shift+0` — reset Panel layout back to defaults
 - `Cmd+C` / `Cmd+V` — copy visible terminal text / paste (with bracketed paste)
 - `Cmd+Q` — quit Code Buddy
 
@@ -32,4 +33,5 @@ Native macOS Apple Silicon GPUI 4-panel desktop shell and real OS/VT adapters fo
 
 ```bash
 cargo run -p code-buddy-app
+cargo run -p code-buddy-app -- mcp
 ```
