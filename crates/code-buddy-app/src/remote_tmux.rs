@@ -92,13 +92,16 @@ impl DiscoveredRemotePane {
     }
 }
 
-/// Active bidirectional byte stream returned by a `TmuxTransport` implementation.
 type ShutdownHook = Box<dyn FnOnce() + Send>;
 type SharedShutdownHook = Arc<Mutex<Option<ShutdownHook>>>;
 
+/// Active bidirectional byte stream returned by a `TmuxTransport` implementation.
 pub struct TmuxTransportConnection {
+    /// Writable control-mode command stream (`tmux -C` stdin).
     pub stdin: Box<dyn Write + Send>,
+    /// Readable control-mode event stream (`tmux -C` stdout).
     pub stdout: Box<dyn Read + Send>,
+    /// Gracefully terminates or unblocks the underlying local transport process/stream.
     pub shutdown: Box<dyn FnOnce() + Send>,
 }
 
@@ -201,6 +204,7 @@ impl TmuxTransport for SshTmuxTransport {
     }
 }
 
+/// Waits up to `SSH_DETACH_GRACE_PERIOD` for the local `ssh -T` client to exit after detach, then kills it.
 fn terminate_ssh_client_gracefully(mut child: Child) {
     let deadline = Instant::now().checked_add(SSH_DETACH_GRACE_PERIOD);
     while deadline.is_some_and(|limit| Instant::now() < limit) {
@@ -215,49 +219,60 @@ fn terminate_ssh_client_gracefully(mut child: Child) {
     let _ = child.wait();
 }
 
+/// External commands forwarded from `RemoteTmuxSessionBackend` into the background `RemoteWorker` loop.
 enum WorkerCommand {
+    /// Spawns a new remote `tmux` window and reports completion over `reply_tx`.
     SpawnSession {
         config: SessionSpawnConfig,
         reply_tx: Sender<Result<(), CoreError>>,
     },
+    /// Binds a local `SessionId` to a discovered pre-existing remote `tmux` pane and replays its buffer.
     AdoptPane {
         session_id: SessionId,
         pane: TmuxPaneInfo,
         size: TerminalSize,
     },
+    /// Sends raw user bytes to the bound remote pane via `send-keys -H`.
     WriteInput {
         session_id: SessionId,
         bytes: Vec<u8>,
     },
+    /// Updates the remote `tmux` window dimensions via `refresh-client -C`.
     ResizeSession {
         session_id: SessionId,
         size: TerminalSize,
     },
-    CloseSession {
-        session_id: SessionId,
-    },
+    /// Detaches an adopted pane or kills a Code Buddy-spawned pane and cleans up local tracking.
+    CloseSession { session_id: SessionId },
+    /// Detaches the control client cleanly and exits the worker loop.
     Shutdown,
 }
 
+/// Unified event channel consumed by `RemoteWorker::run`.
 enum WorkerInput {
+    /// External API command bridged from the bounded `command_rx` channel.
     Command(WorkerCommand),
+    /// Parsed `tmux -C` wire event tagged with its connection `generation`.
     Wire {
         generation: u64,
         event: TmuxControlEvent,
     },
-    Disconnected {
-        generation: u64,
-        reason: String,
-    },
+    /// Reader-thread EOF or protocol error tagged with its connection `generation`.
+    Disconnected { generation: u64, reason: String },
 }
 
+/// In-flight client command awaiting its matching `%begin`/`%end` response block from `tmux -C`.
 enum PendingCommand {
+    /// Fire-and-forget command whose `%end` block is discarded.
     Ignore,
+    /// `list-panes -s` poll whose output reconciles liveness, working directories, and pane discovery.
     ListPanes,
+    /// `capture-pane` replay targeting `session_id` (optionally prefixed with screen clear).
     CapturePane {
         session_id: SessionId,
         clear_first: bool,
     },
+    /// `new-window` response binding the returned pane id to `session_id` and notifying `reply_tx`.
     SpawnWindow {
         session_id: SessionId,
         size: TerminalSize,
@@ -265,6 +280,7 @@ enum PendingCommand {
     },
 }
 
+/// Per-Session remote `tmux` pane state owned by `RemoteWorker`.
 struct BoundPane {
     pane_id: String,
     window_id: String,
@@ -276,6 +292,7 @@ struct BoundPane {
     passthrough: TmuxPassthroughUnwrapper,
 }
 
+/// Active `tmux -C` transport connection and its FIFO queue of pending client commands.
 struct ActiveConnection {
     generation: u64,
     handshake_confirmed: bool,
@@ -285,6 +302,7 @@ struct ActiveConnection {
 }
 
 impl ActiveConnection {
+    /// Writes a raw control-mode command string to stdin and flushes immediately.
     fn write_raw(&mut self, command: &str) -> Result<(), CoreError> {
         let stdin = self
             .stdin
@@ -296,6 +314,7 @@ impl ActiveConnection {
             .map_err(|err| CoreError::backend("write tmux control stdin", err.to_string()))
     }
 
+    /// Writes a control-mode command and pushes its matching `PendingCommand` onto the FIFO response queue.
     fn write_command(&mut self, command: &str, pending: PendingCommand) -> Result<(), CoreError> {
         self.write_raw(command)?;
         self.pending_commands.push_back(pending);
@@ -368,7 +387,6 @@ impl RemoteTmuxSessionBackend {
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let force_shutdown: SharedShutdownHook = Arc::new(Mutex::new(None));
 
-        // Forward bounded external commands into the unified worker event channel.
         let forward_tx = worker_tx.clone();
         let host_id_for_fwd = host_config.id.clone();
         thread::Builder::new()
@@ -609,6 +627,7 @@ impl Drop for RemoteTmuxSessionBackend {
     }
 }
 
+/// Background state machine driving one remote `tmux -C` connection, reconnect backoff, pane discovery, and I/O routing.
 struct RemoteWorker<T: TmuxTransport> {
     host_config: RemoteHostConfig,
     transport: T,
@@ -764,7 +783,6 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         active.write_command(&pause_cmd, PendingCommand::Ignore)?;
         active.write_command(&encode_list_panes(), PendingCommand::ListPanes)?;
 
-        // Re-apply per-window sizes and replay clean scrollback for any previously bound Sessions after reconnect.
         let mut bound_ids: Vec<SessionId> = self
             .sessions_by_id
             .iter()
@@ -1444,6 +1462,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
     }
 }
 
+/// Formats captured `tmux` pane lines into a VT replay byte stream (optionally prefixed with screen clear/reset), trimming trailing blank lines.
 fn format_capture_pane_replay(lines: &[String], clear_first: bool) -> Vec<u8> {
     let mut end = lines.len();
     while end > 0 && lines[end - 1].is_empty() {

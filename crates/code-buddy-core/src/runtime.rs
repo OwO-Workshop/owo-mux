@@ -487,15 +487,18 @@ where
         }
     }
 
+    /// Returns a mutable reference to the active Session's terminal backend, if any Session is focused.
     fn active_terminal_mut(&mut self) -> Option<&mut T> {
         let active_id = self.controller.active_session_id()?;
         self.terminals.get_mut(&active_id)
     }
 
+    /// Returns `true` only when the app window is focused and `session_id` is the active Session.
     fn is_session_effectively_focused(&self, session_id: SessionId) -> bool {
         self.window_focused && self.controller.active_session_id() == Some(session_id)
     }
 
+    /// Updates `session_id`'s status and unread-attention badge in `CockpitController`, returning `true` if either changed.
     fn sync_session_status(
         &mut self,
         session_id: SessionId,
@@ -518,6 +521,7 @@ where
         Ok(current.is_some())
     }
 
+    /// Reconciles focus state for `session_id` in its detector and sends DECSET 1004 focus-in/out sequences when enabled.
     fn reconcile_session_focus(&mut self, session_id: SessionId) -> Result<bool, CoreError> {
         let effective_focus = self.is_session_effectively_focused(session_id);
         let mut status_changed = false;
@@ -558,6 +562,7 @@ where
         Ok(status_changed)
     }
 
+    /// Reconciles focus state and DECSET 1004 reporting across all open Sessions, returning the first error without aborting siblings.
     fn reconcile_all_focus(&mut self) -> Result<bool, CoreError> {
         let session_ids: Vec<SessionId> = self
             .controller
@@ -582,12 +587,14 @@ where
         }
     }
 
+    /// Runs `reconcile_all_focus`, queueing any error in `deferred_errors` so the next `pump_events_at` surfaces it.
     fn reconcile_all_focus_deferred(&mut self) {
         if let Err(err) = self.reconcile_all_focus() {
             self.deferred_errors.push(err);
         }
     }
 
+    /// Polls throttled Layer 2 process liveness, 1 Hz working directories, and silence timers for all non-exited Sessions at `now_ms`.
     fn poll_liveness_and_timers(&mut self, now_ms: u64) -> Result<bool, CoreError> {
         if self.controller.sessions().is_empty() {
             return Ok(false);
@@ -659,6 +666,7 @@ where
         }
     }
 
+    /// Queries `SessionBackend::session_working_directory` for `session_id` and syncs `CockpitController` when changed, missing, or `force` is `true`.
     fn poll_session_working_directory(
         &mut self,
         session_id: SessionId,
@@ -690,6 +698,7 @@ where
         self.sync_session_working_directory(session_id, normalized)
     }
 
+    /// Writes `normalized` working directory into `CockpitController` if it differs from the stored path; returns `true` when updated.
     fn sync_session_working_directory(
         &mut self,
         session_id: SessionId,
@@ -710,9 +719,9 @@ where
         Ok(self.controller.session(session_id).is_some())
     }
 
+    /// Writes raw user bytes to `session_id`, snapping scrollback to the live prompt and clearing `NeedsAttention`.
     fn write_user_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
         self.session_backend.write_input(session_id, bytes)?;
-        // Typing into a Session snaps scrollback back to the live prompt and clears NeedsAttention.
         if let Some(terminal) = self.terminals.get_mut(&session_id) {
             terminal.scroll_viewport(TerminalScroll::Bottom)?;
         }
@@ -723,6 +732,7 @@ where
         Ok(())
     }
 
+    /// Feeds PTY output bytes into `session_id`'s terminal engine and drains resulting OSC/BEL/reply events into controller and detector state.
     fn apply_session_output(
         &mut self,
         session_id: SessionId,

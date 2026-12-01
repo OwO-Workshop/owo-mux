@@ -46,7 +46,6 @@ fn runtime_spawns_routes_output_updates_title_and_pwd_forwards_input_and_handles
         Some(&b"ls\r"[..])
     );
 
-    // BEL on the active Session must NOT stick it in NeedsAttention.
     runtime.session_backend_mut().push_output(
         session_id,
         b"\x07\x1b]0;claude-code\x07\x1b]7;file://mbp/Users/dev\x07ready".to_vec(),
@@ -204,7 +203,6 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
     let remote_host_id = HostId::new("mini");
     runtime.register_host(Host::remote_ssh(remote_host_id.clone(), "Mac Mini", "mini"))?;
 
-    // Initial spawn/adopt paths are normalized immediately (trailing slashes & OSC 7 URIs).
     let local_id = runtime.spawn_local_session("zsh".into(), None)?;
     let adopted_id = runtime.adopt_session(
         &remote_host_id,
@@ -239,7 +237,6 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
         .session_backend_mut()
         .set_working_directory(adopted_id, Some("/Volumes/Tabletop/Office/blog".into()))?;
 
-    // First pump polls immediately (both local and adopted sessions without detectors).
     assert!(runtime.pump_events_at(100)?);
     assert_eq!(
         runtime
@@ -256,7 +253,6 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
         Some("/Volumes/Tabletop/Office/blog")
     );
 
-    // Update cwd on both sessions; before the poll interval boundary, poll is throttled.
     runtime
         .session_backend_mut()
         .set_working_directory(local_id, Some("/Volumes/Tabletop/Office/other-repo".into()))?;
@@ -272,7 +268,6 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
         Some("/Volumes/Tabletop/Office/code-buddy")
     );
 
-    // At the poll interval boundary, both local and adopted sessions refresh.
     assert!(runtime.pump_events_at(100 + WORKING_DIRECTORY_POLL_INTERVAL_MS)?);
     assert_eq!(
         runtime
@@ -289,7 +284,6 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
         Some("/Volumes/Tabletop/Office/health")
     );
 
-    // OSC 7 updates take precedence over unchanged backend polls, while explicit refresh forces resync.
     runtime.focus_session(local_id)?;
     runtime.session_backend_mut().push_output(
         local_id,
@@ -303,7 +297,6 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
             .and_then(|s| s.working_directory.as_deref()),
         Some("/opt/remote-dir")
     );
-    // Unchanged backend poll at next interval does not clobber fresher OSC 7.
     assert!(!runtime.pump_events_at(100 + WORKING_DIRECTORY_POLL_INTERVAL_MS * 3)?);
     assert_eq!(
         runtime
@@ -312,7 +305,6 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
             .and_then(|s| s.working_directory.as_deref()),
         Some("/opt/remote-dir")
     );
-    // Explicit refresh (clicking Current Repo) forces resync back to live backend cwd.
     assert!(runtime.refresh_active_session_working_directory()?);
     assert_eq!(
         runtime
@@ -322,7 +314,6 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
         Some("/Volumes/Tabletop/Office/other-repo")
     );
 
-    // Explicit immediate refresh also picks up a brand-new backend cwd without waiting for the timer.
     runtime.focus_session(adopted_id)?;
     runtime
         .session_backend_mut()

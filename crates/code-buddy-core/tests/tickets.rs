@@ -100,11 +100,9 @@ fn sim_ticket_source_lists_gets_claims_comments_and_injects_errors() -> Result<(
     let found = block_on_ready(source.get(&repo, 15))?;
     assert_eq!(found.as_ref().map(|t| t.number), Some(15));
 
-    // Not found is Ok(None), never Err (PROG-074).
     let missing = block_on_ready(source.get(&repo, 999))?;
     assert_eq!(missing, None);
 
-    // Lazy evaluation: creating the future without polling does not mutate claimed_tickets.
     let pending_claim = source.claim(&repo, 15);
     assert!(source.claimed_tickets()?.is_empty());
     block_on_ready(pending_claim)?;
@@ -141,7 +139,6 @@ fn grouping_classifies_frontier_active_blocked_and_counts_active_blockers() -> R
     t18_native_blocked.open_blocker_count = 4;
 
     let mut t19_fallback_blocked = sample_ticket(&main_repo, 19, "Follow-up task");
-    // #11 is closed, #15 is open, #19 is self-reference -> active_blocker_count must be 1.
     t19_fallback_blocked.blocked_by_numbers = vec![11, 15, 19];
 
     let mut t20_closed_blocker = sample_ticket(&main_repo, 20, "Unblocked after #11 closed");
@@ -181,7 +178,6 @@ fn grouping_classifies_frontier_active_blocked_and_counts_active_blockers() -> R
         Some(SessionId::new(7))
     );
 
-    // Frontier orders ready-for-agent first, then by (repo, number).
     let frontier_ids: Vec<String> = all_grouped
         .frontier
         .iter()
@@ -282,7 +278,6 @@ multiline string in foreign section
         Some("/Volumes/Tabletop/Office/code-buddy")
     );
 
-    // Exact key assertions on invalid configs (PROG-019, PROG-075).
     assert!(matches!(
         parse_tickets_config("[tickets]\nwatched_repos = [\"invalid-slug\"]\n"),
         Err(CoreError::InvalidConfig { key, .. }) if key == "tickets.watched_repos"
@@ -453,11 +448,9 @@ fn controller_links_relinks_and_closes_ticket_session_and_buddy_cleanly() -> Res
     assert_eq!(controller.tickets()[0].linked_session_id, Some(s2));
     assert_eq!(controller.tickets()[0].state, TicketState::Active);
 
-    // Clicking the linked Ticket focuses Session 2 immediately.
     assert_eq!(controller.focus_ticket_session(&ticket_15.id)?, s2);
     assert_eq!(controller.active_session_id(), Some(s2));
 
-    // Re-linking ticket #15 to s1 clears s2's link and Buddy note.
     controller.link_session_to_ticket(s1, ticket_15.id.clone(), Some("#15 moved".into()))?;
     assert_eq!(
         controller
@@ -472,12 +465,10 @@ fn controller_links_relinks_and_closes_ticket_session_and_buddy_cleanly() -> Res
         None
     );
 
-    // Closing s1 unlinks ticket #15 and resets its state from Active to Frontier.
     controller.close_session(s1)?;
     assert_eq!(controller.tickets()[0].linked_session_id, None);
     assert_eq!(controller.tickets()[0].state, TicketState::Frontier);
 
-    // Unlinked ticket returns UnknownTicket.
     let unknown_ticket = TicketId::new("constdecimalserrno/code-buddy#999");
     assert_eq!(
         controller.focus_ticket_session(&unknown_ticket),
@@ -539,7 +530,6 @@ fn match_configured_repo_matches_subdirectories_worktrees_and_longest_prefix()
         "/Volumes/Tabletop/Office/code-buddy-extra".to_string(),
     );
 
-    // Exact match, subdirectory, OSC 7 URI, and sibling `-wt/` worktree (and its subdirectory).
     assert_eq!(
         match_configured_repo_for_dir("/Volumes/Tabletop/Office/code-buddy", &repo_paths),
         Some(code_buddy.clone())
@@ -563,7 +553,6 @@ fn match_configured_repo_matches_subdirectories_worktrees_and_longest_prefix()
         Some(code_buddy.clone())
     );
 
-    // Longest-prefix wins for nested repositories.
     assert_eq!(
         match_configured_repo_for_dir(
             "/Volumes/Tabletop/Office/code-buddy/vendor/nested-inner/src",
@@ -572,7 +561,6 @@ fn match_configured_repo_matches_subdirectories_worktrees_and_longest_prefix()
         Some(nested)
     );
 
-    // Sibling prefix boundary: `code-buddy-extra` and `code-buddy-wt-other` must NOT match `code-buddy`.
     assert_eq!(
         match_configured_repo_for_dir("/Volumes/Tabletop/Office/code-buddy-extra/src", &repo_paths),
         Some(other)
@@ -627,7 +615,6 @@ fn merge_repo_ticket_records_replaces_target_repo_without_clobbering_others()
             .any(|r| r.repository == repo_a && r.number == 1)
     );
 
-    // Replacing with empty open list removes stale issues for that repo while keeping others.
     merge_repo_ticket_records(&mut records, &repo_a, Vec::new());
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].repository, repo_b);
@@ -652,7 +639,6 @@ fn active_repo_resolution_and_current_repo_auto_fetch_work_for_unconfigured_loca
     );
     let mut dir_repo_cache: HashMap<(HostId, String), Option<RepoSlug>> = HashMap::new();
 
-    // Local session inside a `-wt/` worktree resolves immediately via `[repos]` config (even via OSC 7 URI).
     let local_session = controller.create_session(
         &mbp,
         "zsh".into(),
@@ -672,7 +658,6 @@ fn active_repo_resolution_and_current_repo_auto_fetch_work_for_unconfigured_loca
         ActiveRepoResolution::Resolved(Some(configured_repo.clone()))
     );
 
-    // Remote `mini` session in an unconfigured repo requests background lookup keyed by `(mini, normalized_dir)`.
     let remote_session = controller.create_session(
         &mini,
         "mini:0".into(),
@@ -692,7 +677,6 @@ fn active_repo_resolution_and_current_repo_auto_fetch_work_for_unconfigured_loca
         }
     );
 
-    // After background probe caches `(mini, normalized_dir)`, resolution succeeds and auto-fetch populates Current Repo!
     dir_repo_cache.insert(
         (
             mini.clone(),
@@ -741,7 +725,6 @@ fn active_repo_resolution_and_current_repo_auto_fetch_work_for_unconfigured_loca
         );
     }
 
-    // Remote session with `working_directory: None` must NOT fall back to local process cwd!
     let remote_no_cwd = controller.create_session(&mini, "mini:1".into(), None)?;
     assert_eq!(controller.active_session_id(), Some(remote_no_cwd));
     assert_eq!(
@@ -755,7 +738,6 @@ fn active_repo_resolution_and_current_repo_auto_fetch_work_for_unconfigured_loca
         ActiveRepoResolution::Resolved(None)
     );
 
-    // Local session explicitly in a non-git dir cached as `None` must NOT fall back to process cwd!
     controller.focus_session(local_session)?;
     controller.set_session_working_directory(local_session, "/tmp".into())?;
     dir_repo_cache.insert((mbp.clone(), "/tmp".to_string()), None);
