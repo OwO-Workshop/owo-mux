@@ -10,16 +10,17 @@ use code_buddy_core::{
     JsonValue, KeepAliveController, KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot,
     RegisteredWasmPanel, RemoteHostConfig, RepoSlug, SessionId, TerminalKeyInput, TerminalScroll,
     TerminalSize, TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
-    TicketsConfig, apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
-    artifact_kind_wire_name, decode_working_directory_path, execute_get_session_status,
-    execute_list_sessions, execute_send_keys, execute_set_theme, group_tickets,
-    match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
+    TicketsConfig, UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command,
+    apply_layout_to_runtime, artifact_kind_wire_name, decode_working_directory_path,
+    execute_get_session_status, execute_list_sessions, execute_send_keys, execute_set_theme,
+    group_tickets, match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
     plan_worktree_dispatch, resolve_active_session_repo, serialize_panels_payload,
     serialize_tickets_payload, session_id_to_json,
 };
 use gpui::{
-    Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, Pixels, ScrollDelta,
-    ScrollWheelEvent, Subscription, Task, Window, canvas, div, prelude::*, px, rgb,
+    AnyWindowHandle, Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton,
+    Pixels, ScrollDelta, ScrollWheelEvent, Subscription, Task, Window, canvas, div, prelude::*, px,
+    rgb,
 };
 
 use crate::control_socket::UnixControlListener;
@@ -134,6 +135,10 @@ pub struct CockpitShell {
     in_flight_dispatches: HashSet<TicketId>,
     /// Defers `focus_handle.focus(window)` to the next `render` pass when an MCP command focuses a Session without a `Window` handle.
     pending_terminal_focus: bool,
+    /// Handle to the shell's GPUI window used to bring Code Buddy to the macOS foreground on demand.
+    window_handle: AnyWindowHandle,
+    /// Shared lock-free UI loop heartbeat updated every poll tick so `control.sock` health probes never block on GPUI.
+    ui_heartbeat: Arc<UiHeartbeat>,
     /// Receiving end of control commands forwarded from `UnixControlListener`.
     control_rx: Option<mpsc::Receiver<PendingControlRequest>>,
     /// Owned `0o600` Unix control socket listener; dropped on shutdown to stop accepting and unlink `control.sock`.
@@ -246,6 +251,8 @@ impl CockpitShell {
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
+        let window_handle = window.window_handle();
+        let ui_heartbeat = Arc::new(UiHeartbeat::new_now());
 
         let activation_subscription = cx.observe_window_activation(window, |shell, window, cx| {
             let is_active = window.is_window_active();
@@ -260,6 +267,7 @@ impl CockpitShell {
             loop {
                 cx.background_executor().timer(PTY_POLL_INTERVAL).await;
                 let keep_running = this.update(cx, |shell, cx| {
+                    shell.ui_heartbeat.record_now();
                     let mut should_notify = false;
                     let now_ms = shell.elapsed_ms();
                     match shell.poll_and_adopt_remote_events(now_ms) {
@@ -348,7 +356,8 @@ impl CockpitShell {
             }
         });
 
-        let (control_rx, control_listener, control_error) = start_control_socket_listener(&options);
+        let (control_rx, control_listener, control_error) =
+            start_control_socket_listener(&options, Arc::clone(&ui_heartbeat));
         if let Some(err_msg) = control_error {
             eprintln!("code-buddy control socket startup error: {err_msg}");
             if last_error.is_none() {
@@ -380,6 +389,8 @@ impl CockpitShell {
             active_wasm_panel_id: None,
             in_flight_dispatches: HashSet::new(),
             pending_terminal_focus: false,
+            window_handle,
+            ui_heartbeat,
             control_rx,
             _control_listener: control_listener,
             started_at: Instant::now(),
@@ -459,6 +470,23 @@ impl CockpitShell {
     pub(crate) fn shutdown_control_socket(&mut self) {
         self.control_rx = None;
         self._control_listener = None;
+    }
+
+    /// Raises Code Buddy to the macOS foreground, makes the window key, and focuses the active terminal pane.
+    fn activate_foreground_window(&mut self, cx: &mut Context<Self>) -> Result<(), ControlError> {
+        let focus_handle = self.focus_handle.clone();
+        self.window_handle
+            .update(cx, |_root, window, cx| {
+                cx.activate(true);
+                window.activate_window();
+                focus_handle.focus(window);
+                window.refresh();
+            })
+            .map_err(|err| {
+                ControlError::ExecutionFailed(format!(
+                    "failed to activate Code Buddy window: {err}"
+                ))
+            })
     }
 
     /// Restores the default Panel visibility layout (`Cmd+Shift+0`) so hidden Sidebar/Buddies can always return.
@@ -769,7 +797,10 @@ impl CockpitShell {
                 ),
                 false,
             ),
-            ControlCommand::FocusSession { session_id } => {
+            ControlCommand::FocusSession {
+                session_id,
+                activate,
+            } => {
                 if let Err(err) = self.runtime.focus_session(session_id) {
                     return (Err(ControlError::Core(err)), false);
                 }
@@ -778,9 +809,29 @@ impl CockpitShell {
                 self.scroll_pixel_remainder = 0.0;
                 self.pending_terminal_focus = true;
                 self.sync_active_session_repo(cx);
+                if activate && let Err(err) = self.activate_foreground_window(cx) {
+                    return (Err(err), true);
+                }
                 let mut out = BTreeMap::new();
                 out.insert("focused".into(), JsonValue::Bool(true));
                 out.insert("active_session_id".into(), session_id_to_json(session_id));
+                out.insert("activated".into(), JsonValue::Bool(activate));
+                (Ok(JsonValue::Object(out)), true)
+            }
+            ControlCommand::Activate => {
+                if let Err(err) = self.activate_foreground_window(cx) {
+                    return (Err(err), false);
+                }
+                self.pending_terminal_focus = true;
+                let mut out = BTreeMap::new();
+                out.insert("activated".into(), JsonValue::Bool(true));
+                out.insert(
+                    "active_session_id".into(),
+                    match self.runtime.controller().active_session_id() {
+                        Some(id) => session_id_to_json(id),
+                        None => JsonValue::Null,
+                    },
+                );
                 (Ok(JsonValue::Object(out)), true)
             }
             ControlCommand::ListTickets { state, repository } => (
@@ -797,6 +848,7 @@ impl CockpitShell {
                 working_directory,
                 program,
                 args,
+                activate,
             } => {
                 let target_host = host_id.unwrap_or_else(|| HostId::new(LOCAL_HOST_ID));
                 let label_number = self.next_session_label_number;
@@ -818,6 +870,9 @@ impl CockpitShell {
                         self.scroll_pixel_remainder = 0.0;
                         self.pending_terminal_focus = true;
                         self.sync_active_session_repo(cx);
+                        if activate && let Err(err) = self.activate_foreground_window(cx) {
+                            return (Err(err), true);
+                        }
                         let mut out = BTreeMap::new();
                         out.insert("session_id".into(), session_id_to_json(session_id));
                         out.insert("host_id".into(), JsonValue::String(target_host.to_string()));
@@ -829,6 +884,7 @@ impl CockpitShell {
                                 None => JsonValue::Null,
                             },
                         );
+                        out.insert("activated".into(), JsonValue::Bool(activate));
                         (Ok(JsonValue::Object(out)), true)
                     }
                     Err(err) => (Err(ControlError::Core(err)), false),
@@ -2701,6 +2757,7 @@ fn parse_one_based_digit(key: &str) -> Option<usize> {
 /// Returns `(receiver, listener, startup_error)`; if another live instance already owns the socket, returns `(None, None, None)`.
 fn start_control_socket_listener(
     options: &LaunchOptions,
+    ui_heartbeat: Arc<UiHeartbeat>,
 ) -> (
     Option<mpsc::Receiver<PendingControlRequest>>,
     Option<UnixControlListener>,
@@ -2718,27 +2775,32 @@ fn start_control_socket_listener(
     let policy = McpPolicy::with_orchestrate(options.allow_orchestrate || config.allow_orchestrate);
     let (tx, rx) = mpsc::channel::<PendingControlRequest>();
 
-    match UnixControlListener::bind(socket_path, policy, move |command| {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let timed_out = Arc::new(AtomicBool::new(false));
-        tx.send(PendingControlRequest {
-            command,
-            reply: reply_tx,
-            timed_out: Arc::clone(&timed_out),
-        })
-        .map_err(|_| {
-            ControlError::ExecutionFailed("Code Buddy UI loop is no longer running".into())
-        })?;
-        match reply_rx.recv_timeout(CONTROL_COMMAND_REPLY_TIMEOUT) {
-            Ok(result) => result,
-            Err(_) => {
-                timed_out.store(true, Ordering::SeqCst);
-                Err(ControlError::ExecutionFailed(
-                    "timed out waiting for Code Buddy UI to handle control command".into(),
-                ))
+    match UnixControlListener::bind_with_heartbeat(
+        socket_path,
+        policy,
+        ui_heartbeat,
+        move |command| {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            let timed_out = Arc::new(AtomicBool::new(false));
+            tx.send(PendingControlRequest {
+                command,
+                reply: reply_tx,
+                timed_out: Arc::clone(&timed_out),
+            })
+            .map_err(|_| {
+                ControlError::ExecutionFailed("Code Buddy UI loop is no longer running".into())
+            })?;
+            match reply_rx.recv_timeout(CONTROL_COMMAND_REPLY_TIMEOUT) {
+                Ok(result) => result,
+                Err(_) => {
+                    timed_out.store(true, Ordering::SeqCst);
+                    Err(ControlError::ExecutionFailed(
+                        "timed out waiting for Code Buddy UI to handle control command".into(),
+                    ))
+                }
             }
-        }
-    }) {
+        },
+    ) {
         Ok(listener) => (Some(rx), Some(listener), None),
         Err(ControlError::AlreadyListening { path }) => {
             eprintln!(

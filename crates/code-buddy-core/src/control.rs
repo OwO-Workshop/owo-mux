@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(any(test, feature = "sim"))]
 use crate::artifacts::ArtifactResolver;
@@ -49,6 +51,10 @@ pub const MAX_CONTROL_MESSAGE_BYTES: usize = 1_048_576;
 pub const MAX_SEND_KEYS_BYTES: usize = 65_536;
 /// Maximum byte length of a registered custom Rust -> WASM Panel identifier.
 pub const MAX_WASM_PANEL_ID_LEN: usize = 64;
+/// Maximum GPUI main-thread heartbeat age in milliseconds before `health` reports `ui_stalled` (`PROG-013`, `PROG-051`).
+///
+/// Five seconds absorbs transient macOS window occlusion or render spikes while still flagging a wedged UI loop.
+pub const DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS: u64 = 5_000;
 /// Standard JSON-RPC 2.0 parse error code.
 pub const JSONRPC_PARSE_ERROR: i64 = -32700;
 /// Standard JSON-RPC 2.0 invalid request error code.
@@ -225,7 +231,7 @@ impl From<BuddyError> for ControlError {
 /// Capability tier governing each Code Buddy MCP tool per `ADR-0004`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CapabilityTier {
-    /// Read-only inspection and non-mutating focus navigation (enabled by default).
+    /// Read-only inspection and non-mutating focus/window navigation (`focus_session`, `activate`, enabled by default).
     Read,
     /// Visual customization: Panels, Artifacts, Rust -> WASM Panels, themes, and Buddies (enabled by default).
     Customize,
@@ -245,9 +251,12 @@ impl CapabilityTier {
 }
 
 /// Returns the capability tier for a known MCP tool name before parameter parsing (`PROG-064`).
+///
+/// `activate` belongs to `CapabilityTier::Read` alongside `focus_session` because raising the
+/// Code Buddy window and focusing its active terminal pane does not mutate sessions or send input.
 pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
     match tool_name {
-        "list_panels" | "list_sessions" | "get_session_status" | "focus_session"
+        "list_panels" | "list_sessions" | "get_session_status" | "focus_session" | "activate"
         | "list_tickets" => Some(CapabilityTier::Read),
         "open_artifact"
         | "register_wasm_panel"
@@ -628,7 +637,7 @@ pub enum BuddySpriteCommand {
     Clear,
 }
 
-/// Strongly-typed control command covering all 16 Code Buddy MCP tools.
+/// Strongly-typed control command covering all 17 Code Buddy MCP tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlCommand {
     ListPanels,
@@ -673,7 +682,11 @@ pub enum ControlCommand {
     },
     FocusSession {
         session_id: SessionId,
+        /// Whether to bring the macOS Code Buddy window to the foreground (defaults to `true`).
+        activate: bool,
     },
+    /// Raises the macOS Code Buddy window to the foreground and focuses the active terminal pane.
+    Activate,
     ListTickets {
         state: Option<TicketState>,
         repository: Option<RepoSlug>,
@@ -684,6 +697,8 @@ pub enum ControlCommand {
         working_directory: Option<String>,
         program: Option<String>,
         args: Vec<String>,
+        /// Whether to bring the macOS Code Buddy window to the foreground (defaults to `true`).
+        activate: bool,
     },
     DispatchTicket {
         ticket_id: TicketId,
@@ -706,6 +721,7 @@ impl ControlCommand {
             | Self::ListSessions { .. }
             | Self::GetSessionStatus { .. }
             | Self::FocusSession { .. }
+            | Self::Activate
             | Self::ListTickets { .. } => CapabilityTier::Read,
             Self::OpenArtifact { .. }
             | Self::RegisterWasmPanel { .. }
@@ -734,6 +750,7 @@ impl ControlCommand {
             Self::ListSessions { .. } => "list_sessions",
             Self::GetSessionStatus { .. } => "get_session_status",
             Self::FocusSession { .. } => "focus_session",
+            Self::Activate => "activate",
             Self::ListTickets { .. } => "list_tickets",
             Self::CreateSession { .. } => "create_session",
             Self::DispatchTicket { .. } => "dispatch_ticket",
@@ -955,9 +972,17 @@ impl ControlCommand {
                 Ok(Self::GetSessionStatus { session_id })
             }
             "focus_session" => {
-                reject_unknown_keys(name, args, &["session_id"])?;
+                reject_unknown_keys(name, args, &["session_id", "activate"])?;
                 let session_id = require_session_id(name, args)?;
-                Ok(Self::FocusSession { session_id })
+                let activate = optional_bool(name, args, "activate")?.unwrap_or(true);
+                Ok(Self::FocusSession {
+                    session_id,
+                    activate,
+                })
+            }
+            "activate" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::Activate)
             }
             "list_tickets" => {
                 reject_unknown_keys(name, args, &["state", "repository"])?;
@@ -978,19 +1003,28 @@ impl ControlCommand {
                 reject_unknown_keys(
                     name,
                     args,
-                    &["host_id", "title", "working_directory", "program", "args"],
+                    &[
+                        "host_id",
+                        "title",
+                        "working_directory",
+                        "program",
+                        "args",
+                        "activate",
+                    ],
                 )?;
                 let host_id = optional_non_empty_string(name, args, "host_id")?.map(HostId::new);
                 let title = optional_non_empty_string(name, args, "title")?;
                 let working_directory = optional_non_empty_string(name, args, "working_directory")?;
                 let program = optional_non_empty_string(name, args, "program")?;
                 let cmd_args = optional_string_array(name, args, "args")?;
+                let activate = optional_bool(name, args, "activate")?.unwrap_or(true);
                 Ok(Self::CreateSession {
                     host_id,
                     title,
                     working_directory,
                     program,
                     args: cmd_args,
+                    activate,
                 })
             }
             "dispatch_ticket" => {
@@ -1147,9 +1181,17 @@ impl ControlCommand {
                     map.insert("status".into(), JsonValue::String(status.as_str().into()));
                 }
             }
-            Self::GetSessionStatus { session_id } | Self::FocusSession { session_id } => {
+            Self::GetSessionStatus { session_id } => {
                 map.insert("session_id".into(), session_id_to_json(*session_id));
             }
+            Self::FocusSession {
+                session_id,
+                activate,
+            } => {
+                map.insert("session_id".into(), session_id_to_json(*session_id));
+                map.insert("activate".into(), JsonValue::Bool(*activate));
+            }
+            Self::Activate => {}
             Self::ListTickets { state, repository } => {
                 if let Some(state) = state {
                     map.insert("state".into(), JsonValue::String(state.as_str().into()));
@@ -1164,6 +1206,7 @@ impl ControlCommand {
                 working_directory,
                 program,
                 args,
+                activate,
             } => {
                 if let Some(host_id) = host_id {
                     map.insert("host_id".into(), JsonValue::String(host_id.to_string()));
@@ -1183,6 +1226,7 @@ impl ControlCommand {
                         JsonValue::Array(args.iter().cloned().map(JsonValue::String).collect()),
                     );
                 }
+                map.insert("activate".into(), JsonValue::Bool(*activate));
             }
             Self::DispatchTicket {
                 ticket_id,
@@ -1997,14 +2041,396 @@ impl<S: ControlServer> McpServer<S> {
     }
 }
 
-/// Handles one JSON-RPC 2.0 `tools/call` request arriving directly on the `0o600` Unix control socket.
+/// Closed set of health probe states returned by `control.sock` `"health"` and `code-buddy health` (`PROG-013`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HealthStatus {
+    /// Desktop app is running and the GPUI UI heartbeat is within threshold.
+    Ok,
+    /// Desktop app socket is bound, but the GPUI UI heartbeat exceeded the stall threshold or timed out.
+    UiStalled,
+    /// No live Code Buddy desktop instance is listening on the target control socket.
+    NotRunning,
+    /// Control socket health endpoint is not configured or not exposed by the target listener.
+    Disabled,
+    /// Health probe encountered an unsafe socket, invalid config, or protocol/I/O failure.
+    Error,
+}
+
+impl HealthStatus {
+    /// Lowercase machine-readable wire status emitted in JSON health responses (`PROG-012`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::UiStalled => "ui_stalled",
+            Self::NotRunning => "not_running",
+            Self::Disabled => "disabled",
+            Self::Error => "error",
+        }
+    }
+
+    /// Parses a lowercase wire health status string back into a typed `HealthStatus`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "ok" => Some(Self::Ok),
+            "ui_stalled" => Some(Self::UiStalled),
+            "not_running" => Some(Self::NotRunning),
+            "disabled" => Some(Self::Disabled),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` only when the probed instance is healthy (`HealthStatus::Ok`).
+    pub const fn is_healthy(self) -> bool {
+        matches!(self, Self::Ok)
+    }
+}
+
+/// Structured, read-only health snapshot returned over `control.sock` and printed by `code-buddy health` (`PROG-012`, `PROG-013`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthReport {
+    /// Closed health state (`ok`, `ui_stalled`, `not_running`, `disabled`, or `error`).
+    pub status: HealthStatus,
+    /// Running desktop app PID when reported by a live listener.
+    pub pid: Option<u32>,
+    /// Resolved control Unix domain socket path probed.
+    pub socket_path: String,
+    /// Milliseconds elapsed since the last GPUI `poll_task` heartbeat when known.
+    pub heartbeat_age_ms: Option<u64>,
+    /// Whether the live control socket has `orchestrate` tools enabled.
+    pub allow_orchestrate: Option<bool>,
+    /// Code Buddy crate version string.
+    pub version: String,
+    /// Optional human-readable diagnostic detail for non-`ok` states.
+    pub detail: Option<String>,
+}
+
+impl HealthReport {
+    /// Builds a `not_running` report for a missing or refused control socket.
+    pub fn not_running(socket_path: String, detail: String) -> Self {
+        Self {
+            status: HealthStatus::NotRunning,
+            pid: None,
+            socket_path,
+            heartbeat_age_ms: None,
+            allow_orchestrate: None,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            detail: Some(detail),
+        }
+    }
+
+    /// Builds a `disabled` report when the control socket is unconfigured or does not expose `"health"`.
+    pub fn disabled(socket_path: String, detail: String) -> Self {
+        Self {
+            status: HealthStatus::Disabled,
+            pid: None,
+            socket_path,
+            heartbeat_age_ms: None,
+            allow_orchestrate: None,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            detail: Some(detail),
+        }
+    }
+
+    /// Builds a `ui_stalled` report when a live socket failed to reply within the probe timeout.
+    pub fn ui_stalled_probe(socket_path: String, detail: String) -> Self {
+        Self {
+            status: HealthStatus::UiStalled,
+            pid: None,
+            socket_path,
+            heartbeat_age_ms: None,
+            allow_orchestrate: None,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            detail: Some(detail),
+        }
+    }
+
+    /// Builds an `error` report for unsafe socket paths, invalid configuration, or protocol failures.
+    pub fn error(socket_path: String, detail: String) -> Self {
+        Self {
+            status: HealthStatus::Error,
+            pid: None,
+            socket_path,
+            heartbeat_age_ms: None,
+            allow_orchestrate: None,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            detail: Some(detail),
+        }
+    }
+
+    /// Serializes this `HealthReport` to a deterministic JSON object.
+    pub fn to_json(&self) -> JsonValue {
+        let mut obj = BTreeMap::new();
+        obj.insert(
+            "status".into(),
+            JsonValue::String(self.status.as_str().into()),
+        );
+        if let Some(pid) = self.pid {
+            obj.insert("pid".into(), JsonValue::Integer(i64::from(pid)));
+        }
+        obj.insert(
+            "socket_path".into(),
+            JsonValue::String(self.socket_path.clone()),
+        );
+        if let Some(age_ms) = self.heartbeat_age_ms {
+            obj.insert(
+                "heartbeat_age_ms".into(),
+                JsonValue::Integer(i64::try_from(age_ms).unwrap_or(i64::MAX)),
+            );
+        }
+        if let Some(allow_orchestrate) = self.allow_orchestrate {
+            obj.insert(
+                "allow_orchestrate".into(),
+                JsonValue::Bool(allow_orchestrate),
+            );
+        }
+        obj.insert("version".into(), JsonValue::String(self.version.clone()));
+        if let Some(detail) = &self.detail {
+            obj.insert("detail".into(), JsonValue::String(detail.clone()));
+        }
+        JsonValue::Object(obj)
+    }
+
+    /// Parses and validates a `HealthReport` from a JSON object returned by `control.sock`.
+    pub fn from_json(value: &JsonValue) -> Result<Self, ControlError> {
+        let Some(obj) = value.as_object() else {
+            return Err(ControlError::ParseError(
+                "health result must be a JSON object".into(),
+            ));
+        };
+        let raw_status = obj
+            .get("status")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                ControlError::ParseError("health result missing string `status`".into())
+            })?;
+        let status = HealthStatus::parse(raw_status).ok_or_else(|| {
+            ControlError::ParseError(format!("unknown health status `{raw_status}`"))
+        })?;
+        let socket_path = obj
+            .get("socket_path")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                ControlError::ParseError("health result missing string `socket_path`".into())
+            })?
+            .to_string();
+        let version = obj
+            .get("version")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                ControlError::ParseError("health result missing string `version`".into())
+            })?
+            .to_string();
+        let pid = match obj.get("pid") {
+            None | Some(JsonValue::Null) => None,
+            Some(val) => {
+                let raw = val.as_u64().ok_or_else(|| {
+                    ControlError::ParseError(
+                        "health result `pid` must be an unsigned integer".into(),
+                    )
+                })?;
+                let parsed = u32::try_from(raw).map_err(|_| {
+                    ControlError::ParseError("health result `pid` exceeds u32 range".into())
+                })?;
+                Some(parsed)
+            }
+        };
+        let heartbeat_age_ms = match obj.get("heartbeat_age_ms") {
+            None | Some(JsonValue::Null) => None,
+            Some(val) => {
+                let raw = val.as_u64().ok_or_else(|| {
+                    ControlError::ParseError(
+                        "health result `heartbeat_age_ms` must be an unsigned integer".into(),
+                    )
+                })?;
+                Some(raw)
+            }
+        };
+        let allow_orchestrate = match obj.get("allow_orchestrate") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Bool(flag)) => Some(*flag),
+            Some(_) => {
+                return Err(ControlError::ParseError(
+                    "health result `allow_orchestrate` must be a boolean".into(),
+                ));
+            }
+        };
+        let detail = match obj.get("detail") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(text)) => Some(text.clone()),
+            Some(_) => {
+                return Err(ControlError::ParseError(
+                    "health result `detail` must be a string".into(),
+                ));
+            }
+        };
+        Ok(Self {
+            status,
+            pid,
+            socket_path,
+            heartbeat_age_ms,
+            allow_orchestrate,
+            version,
+            detail,
+        })
+    }
+}
+
+/// Returns the current wall-clock Unix epoch timestamp in milliseconds, clamped to `[1, u64::MAX]`.
+///
+/// A minimum of `1` ensures any recorded heartbeat is distinct from the uninitialized `0` sentinel
+/// stored inside `UiHeartbeat`'s `AtomicU64`.
+pub fn current_epoch_ms() -> u64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis());
+    // Clamp epoch milliseconds to u64::MAX (~584 million years) and >= 1 to stay distinct from uninitialized 0.
+    u64::try_from(millis).unwrap_or(u64::MAX).max(1)
+}
+
+/// Pure UI-loop heartbeat watchdog evaluator (`RULE-024`, `PROG-039`, `PROG-013`).
+///
+/// Returns `(HealthStatus::Ok, Some(age_ms))` when `last_heartbeat_epoch_ms` is present and
+/// `age_ms <= stall_threshold_ms`, and `HealthStatus::UiStalled` when missing or strictly older.
+pub fn evaluate_ui_heartbeat(
+    last_heartbeat_epoch_ms: Option<u64>,
+    now_epoch_ms: u64,
+    stall_threshold_ms: u64,
+) -> (HealthStatus, Option<u64>) {
+    let Some(last_beat) = last_heartbeat_epoch_ms else {
+        return (HealthStatus::UiStalled, None);
+    };
+    // saturating_sub - guard against NTP or manual wall-clock steps moving backwards.
+    let age_ms = now_epoch_ms.saturating_sub(last_beat);
+    let status = if age_ms <= stall_threshold_ms {
+        HealthStatus::Ok
+    } else {
+        HealthStatus::UiStalled
+    };
+    (status, Some(age_ms))
+}
+
+/// Lock-free GPUI main-thread heartbeat tracker shared between `CockpitShell::poll_task` and
+/// the `control.sock` client thread (`PROG-013`, `PROG-077`).
+///
+/// Internally stores `0` to denote "no heartbeat recorded yet" and maps it to `None` at the API boundary (`PROG-055`).
+#[derive(Debug)]
+pub struct UiHeartbeat {
+    last_beat_epoch_ms: AtomicU64,
+    stall_threshold_ms: u64,
+}
+
+impl UiHeartbeat {
+    /// Constructs a `UiHeartbeat` with an explicit initial beat and stall threshold in milliseconds.
+    pub const fn new(initial_epoch_ms: Option<u64>, stall_threshold_ms: u64) -> Self {
+        let initial = match initial_epoch_ms {
+            Some(ms) => ms,
+            None => 0,
+        };
+        Self {
+            last_beat_epoch_ms: AtomicU64::new(initial),
+            stall_threshold_ms,
+        }
+    }
+
+    /// Constructs a `UiHeartbeat` initialized to `current_epoch_ms()` with `DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS`.
+    pub fn new_now() -> Self {
+        Self::new(
+            Some(current_epoch_ms()),
+            DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS,
+        )
+    }
+
+    /// Records a UI-loop heartbeat timestamp in epoch milliseconds without taking any lock.
+    pub fn record_beat(&self, epoch_ms: u64) {
+        self.last_beat_epoch_ms
+            .store(epoch_ms.max(1), Ordering::Release);
+    }
+
+    /// Records the current wall-clock epoch millisecond timestamp as the latest UI-loop heartbeat.
+    pub fn record_now(&self) {
+        self.record_beat(current_epoch_ms());
+    }
+
+    /// Reads the latest recorded heartbeat epoch millisecond timestamp, or `None` if never recorded.
+    pub fn last_beat_epoch_ms(&self) -> Option<u64> {
+        let raw = self.last_beat_epoch_ms.load(Ordering::Acquire);
+        if raw == 0 { None } else { Some(raw) }
+    }
+
+    /// Returns the stall threshold in milliseconds configured on this tracker.
+    pub const fn stall_threshold_ms(&self) -> u64 {
+        self.stall_threshold_ms
+    }
+
+    /// Evaluates a read-only `HealthReport` at an explicit `now_epoch_ms` value seam (`PROG-039`).
+    pub fn snapshot_at(
+        &self,
+        now_epoch_ms: u64,
+        pid: u32,
+        socket_path: &Path,
+        allow_orchestrate: bool,
+    ) -> HealthReport {
+        let (status, heartbeat_age_ms) = evaluate_ui_heartbeat(
+            self.last_beat_epoch_ms(),
+            now_epoch_ms,
+            self.stall_threshold_ms,
+        );
+        HealthReport {
+            status,
+            pid: Some(pid),
+            socket_path: socket_path.display().to_string(),
+            heartbeat_age_ms,
+            allow_orchestrate: Some(allow_orchestrate),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            detail: None,
+        }
+    }
+
+    /// Evaluates a read-only `HealthReport` using `current_epoch_ms()`.
+    pub fn snapshot_now(
+        &self,
+        pid: u32,
+        socket_path: &Path,
+        allow_orchestrate: bool,
+    ) -> HealthReport {
+        self.snapshot_at(current_epoch_ms(), pid, socket_path, allow_orchestrate)
+    }
+}
+
+/// Handles one JSON-RPC 2.0 request arriving directly on the `0o600` Unix control socket,
+/// delegating `"health"` to the non-blocking `health` callback without touching `dispatch`.
 ///
 /// Shares `parse_jsonrpc_envelope` and `parse_and_authorize_tool_call` with `McpServer` (`RULE-027`)
 /// so raw socket clients can never bypass the server's fail-closed `orchestrate` gate.
+pub fn handle_control_socket_line_with_health<F, H>(
+    line: &str,
+    policy: McpPolicy,
+    mut health: H,
+    mut dispatch: F,
+) -> String
+where
+    F: FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
+    H: FnMut() -> JsonValue,
+{
+    handle_control_socket_line_inner(line, policy, Some(&mut health), &mut dispatch)
+}
+
+/// Handles one JSON-RPC 2.0 `tools/call` request arriving directly on the `0o600` Unix control socket
+/// without a health provider (replies `-32601` to `"health"`).
 pub fn handle_control_socket_line<F>(line: &str, policy: McpPolicy, mut dispatch: F) -> String
 where
     F: FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
 {
+    handle_control_socket_line_inner(line, policy, None, &mut dispatch)
+}
+
+fn handle_control_socket_line_inner(
+    line: &str,
+    policy: McpPolicy,
+    health: Option<&mut dyn FnMut() -> JsonValue>,
+    dispatch: &mut dyn FnMut(ControlCommand) -> Result<JsonValue, ControlError>,
+) -> String {
     let envelope = match parse_jsonrpc_envelope(line) {
         Ok(envelope) => envelope,
         Err((error_id, err)) => {
@@ -2015,6 +2441,14 @@ where
 
     match envelope.method.as_str() {
         "ping" => jsonrpc_result_line(response_id, JsonValue::Object(BTreeMap::new())),
+        "health" => match health {
+            Some(provider) => jsonrpc_result_line(response_id, provider()),
+            None => jsonrpc_error_line(
+                response_id,
+                JSONRPC_METHOD_NOT_FOUND,
+                "unsupported control socket method `health`",
+            ),
+        },
         "tools/call" => {
             let command = match parse_and_authorize_tool_call(&envelope.params, policy) {
                 Ok(cmd) => cmd,
@@ -2033,6 +2467,57 @@ where
             &format!("unsupported control socket method `{other}`"),
         ),
     }
+}
+
+/// Builds a compact JSON-RPC 2.0 `"health"` request line for `code-buddy health`.
+pub fn encode_control_health_request(id: i64) -> String {
+    let mut req = BTreeMap::new();
+    req.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
+    req.insert("id".into(), JsonValue::Integer(id));
+    req.insert("method".into(), JsonValue::String("health".into()));
+    JsonValue::Object(req).to_json_string()
+}
+
+/// Parses and validates a JSON-RPC 2.0 `"health"` response line returned by `UnixControlListener`.
+pub fn decode_control_health_response(
+    expected_id: i64,
+    line: &str,
+) -> Result<HealthReport, ControlError> {
+    let parsed = parse_json(line.trim())?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(ControlError::ParseError(
+            "control socket health response must be a JSON object".into(),
+        ));
+    };
+    if obj.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
+        return Err(ControlError::ParseError(
+            "control socket health response missing `jsonrpc: \"2.0\"`".into(),
+        ));
+    }
+    if let Some(error_obj) = obj.get("error").and_then(JsonValue::as_object) {
+        let code = error_obj
+            .get("code")
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(JSONRPC_INTERNAL_ERROR);
+        let message = error_obj
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("control socket health error")
+            .to_string();
+        return Err(match code {
+            JSONRPC_METHOD_NOT_FOUND => ControlError::MethodNotFound(message),
+            _ => ControlError::ExecutionFailed(message),
+        });
+    }
+    if obj.get("id").and_then(JsonValue::as_i64) != Some(expected_id) {
+        return Err(ControlError::ParseError(format!(
+            "control socket health response id did not match expected request id {expected_id}"
+        )));
+    }
+    let result = obj.get("result").ok_or_else(|| {
+        ControlError::ParseError("control socket health response missing `result`".into())
+    })?;
+    HealthReport::from_json(result)
 }
 
 /// Builds a compact JSON-RPC 2.0 `tools/call` request line for `UnixControlClient`.
@@ -2395,15 +2880,27 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "focus_session",
-            "Switch active cockpit focus to the given Session and clear its unread attention badge.",
+            "Switch active cockpit focus to the given Session, clear its unread attention badge, and optionally bring the macOS window to the foreground (default true).",
             json_object_schema(
-                &[(
-                    "session_id",
-                    SchemaType::Scalar("integer"),
-                    "Target Session numeric id",
-                )],
+                &[
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Target Session numeric id",
+                    ),
+                    (
+                        "activate",
+                        SchemaType::Scalar("boolean"),
+                        "Bring the Code Buddy window to the foreground and focus the terminal (default true)",
+                    ),
+                ],
                 &["session_id"],
             ),
+        ),
+        tool_descriptor(
+            "activate",
+            "Bring the Code Buddy macOS window to the foreground and focus the active terminal pane.",
+            json_object_schema(&[], &[]),
         ),
         tool_descriptor(
             "list_tickets",
@@ -2456,6 +2953,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "args",
                         SchemaType::StringArray,
                         "Optional argument list for program",
+                    ),
+                    (
+                        "activate",
+                        SchemaType::Scalar("boolean"),
+                        "Bring the Code Buddy window to the foreground and focus the terminal (default true)",
                     ),
                 ],
                 &[],
@@ -2605,6 +3107,7 @@ pub struct SimControlServer {
     has_active_artifact: bool,
     artifact_revision: u64,
     ticket_records: Vec<TicketRecord>,
+    window_activations: u64,
 }
 
 #[cfg(any(test, feature = "sim"))]
@@ -2635,7 +3138,13 @@ impl SimControlServer {
             has_active_artifact: false,
             artifact_revision: 0,
             ticket_records: Vec::new(),
+            window_activations: 0,
         })
+    }
+
+    /// Returns how many times a control command requested foreground window activation.
+    pub const fn window_activation_count(&self) -> u64 {
+        self.window_activations
     }
 
     /// Returns a read-only reference to the simulated `CockpitRuntime`.
@@ -2851,11 +3360,33 @@ impl ControlServer for SimControlServer {
             ControlCommand::GetSessionStatus { session_id } => {
                 execute_get_session_status(self.runtime.controller(), &self.buddies, 0, session_id)
             }
-            ControlCommand::FocusSession { session_id } => {
+            ControlCommand::FocusSession {
+                session_id,
+                activate,
+            } => {
                 self.runtime.focus_session(session_id)?;
+                if activate {
+                    // saturating_add - clamp sim activation telemetry counter at u64::MAX (`PROG-072`).
+                    self.window_activations = self.window_activations.saturating_add(1);
+                }
                 let mut out = BTreeMap::new();
                 out.insert("focused".into(), JsonValue::Bool(true));
                 out.insert("active_session_id".into(), session_id_to_json(session_id));
+                out.insert("activated".into(), JsonValue::Bool(activate));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::Activate => {
+                // saturating_add - clamp sim activation telemetry counter at u64::MAX (`PROG-072`).
+                self.window_activations = self.window_activations.saturating_add(1);
+                let mut out = BTreeMap::new();
+                out.insert("activated".into(), JsonValue::Bool(true));
+                out.insert(
+                    "active_session_id".into(),
+                    match self.runtime.controller().active_session_id() {
+                        Some(id) => session_id_to_json(id),
+                        None => JsonValue::Null,
+                    },
+                );
                 Ok(JsonValue::Object(out))
             }
             ControlCommand::ListTickets { state, repository } => Ok(serialize_tickets_payload(
@@ -2869,6 +3400,7 @@ impl ControlServer for SimControlServer {
                 working_directory,
                 program,
                 args,
+                activate,
             } => {
                 let target_host = host_id.unwrap_or_else(|| HostId::new("mbp"));
                 let session_title = title.unwrap_or_else(|| format!("{target_host} session"));
@@ -2879,6 +3411,10 @@ impl ControlServer for SimControlServer {
                     args,
                     working_directory.clone(),
                 )?;
+                if activate {
+                    // saturating_add - clamp sim activation telemetry counter at u64::MAX (`PROG-072`).
+                    self.window_activations = self.window_activations.saturating_add(1);
+                }
                 let mut out = BTreeMap::new();
                 out.insert("session_id".into(), session_id_to_json(session_id));
                 out.insert("host_id".into(), JsonValue::String(target_host.to_string()));
@@ -2890,6 +3426,7 @@ impl ControlServer for SimControlServer {
                         None => JsonValue::Null,
                     },
                 );
+                out.insert("activated".into(), JsonValue::Bool(activate));
                 Ok(JsonValue::Object(out))
             }
             ControlCommand::DispatchTicket {

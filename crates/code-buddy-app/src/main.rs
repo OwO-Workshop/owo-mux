@@ -1,6 +1,8 @@
 use std::process::ExitCode;
 
-use code_buddy_app::control_socket::{CliCommand, cli_usage_text, parse_cli_args, run_mcp_stdio};
+use code_buddy_app::control_socket::{
+    CliCommand, cli_usage_text, parse_cli_args, run_health_cli, run_mcp_stdio,
+};
 use code_buddy_app::{LaunchOptions, launch_app_with_options};
 
 /// Standard POSIX CLI usage exit code returned on invalid flags or arguments.
@@ -29,6 +31,15 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(CliCommand::Health { socket_path }) => {
+            let report = run_health_cli(socket_path);
+            println!("{}", report.to_json().to_json_string());
+            if report.status.is_healthy() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Ok(CliCommand::Help) => {
             println!("{}", cli_usage_text());
             ExitCode::SUCCESS
