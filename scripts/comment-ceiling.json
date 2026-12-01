@@ -1,5 +1,5 @@
 {
-  "ceiling": 123,
+  "ceiling": 131,
   "files": [
     "crates/code-buddy-app/src/cockpit_shell.rs",
     "crates/code-buddy-app/src/control_socket.rs",
@@ -29,9 +29,13 @@
     "crates/code-buddy-core/src/state_detector.rs",
     "crates/code-buddy-core/src/terminal.rs",
     "crates/code-buddy-core/src/tickets.rs",
+    "crates/code-buddy-core/src/tmux_control.rs",
     "crates/code-buddy-core/tests/cockpit_runtime.rs",
     "crates/code-buddy-core/tests/control.rs",
+    "crates/code-buddy-core/tests/host_config.rs",
+    "crates/code-buddy-core/tests/port_seams.rs",
     "crates/code-buddy-core/tests/terminal_selection.rs",
-    "crates/code-buddy-core/tests/tickets.rs"
+    "crates/code-buddy-core/tests/tickets.rs",
+    "crates/code-buddy-core/tests/tmux_control.rs"
   ]
 }

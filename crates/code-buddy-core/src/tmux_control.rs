@@ -205,11 +205,16 @@ pub struct TmuxPauseRecovery {
     pub continue_command: String,
 }
 
+/// In-progress `%begin ... %end/%error` command response block accumulated by `TmuxControlParser`.
 #[derive(Debug, Clone)]
 struct ActiveBlock {
+    /// Server epoch timestamp parsed from the `%begin` header.
     timestamp: u64,
+    /// Monotonic tmux command number parsed from the `%begin` header.
     command_number: u64,
+    /// Protocol flags parsed from the `%begin` header.
     flags: u64,
+    /// Response body lines collected between `%begin` and `%end`/`%error`.
     lines: Vec<String>,
 }
 
@@ -264,6 +269,7 @@ impl TmuxControlParser {
         Ok(events)
     }
 
+    /// Parses one complete newline-terminated control-mode wire line into block state or `TmuxControlEvent`s.
     fn parse_complete_line(
         &mut self,
         mut raw_line: Vec<u8>,
@@ -612,6 +618,7 @@ pub fn encode_new_window(
     Ok(command)
 }
 
+/// Encodes a `-c` working directory for `tmux new-window`, preserving remote `~`/`~/` expansion and escaping `#` formats.
 fn encode_tmux_working_directory(path: &str) -> String {
     if path == "~" {
         return "~".to_string();
@@ -806,6 +813,7 @@ impl TmuxFlowController {
     }
 }
 
+/// Rejects NUL, CR, and LF control bytes in tmux command arguments.
 fn validate_no_control_chars(value: &str) -> Result<(), TmuxProtocolError> {
     if value
         .bytes()
@@ -831,6 +839,7 @@ fn validate_no_control_or_tab_chars(value: &str) -> Result<(), TmuxProtocolError
     Ok(())
 }
 
+/// Converts an ASCII octal digit `'0'..='7'` to its numeric value `0..=7`.
 fn octal_digit(byte: u8) -> Option<u8> {
     if (b'0'..=b'7').contains(&byte) {
         Some(byte - b'0')
@@ -839,24 +848,32 @@ fn octal_digit(byte: u8) -> Option<u8> {
     }
 }
 
+/// Returns `true` when `haystack` contains `target`.
 fn contains_byte(haystack: &[u8], target: u8) -> bool {
     haystack.contains(&target)
 }
 
+/// Returns `true` when `tail` is a non-empty strict prefix of the `\x1bPtmux;` DCS passthrough opener.
 fn is_proper_prefix_of_passthrough(tail: &[u8]) -> bool {
     !tail.is_empty()
         && tail.len() < TMUX_DCS_PASSTHROUGH_PREFIX.len()
         && TMUX_DCS_PASSTHROUGH_PREFIX.starts_with(tail)
 }
 
+/// Result of attempting to unwrap a `tmux;` DCS passthrough body from a buffered byte slice.
 enum PassthroughMatch {
+    /// Complete passthrough wrapper decoded through its terminating `ESC \`.
     Complete {
+        /// Unwrapped inner terminal bytes with doubled `ESC` unescaped.
         unwrapped: Vec<u8>,
+        /// Byte offset immediately following the closing `ESC \`.
         next_index: usize,
     },
+    /// More input bytes are required before the closing `ESC \` arrives.
     Incomplete,
 }
 
+/// Unescapes a `tmux;` DCS passthrough body starting at `body_start` until its terminating `ESC \`.
 fn decode_passthrough_body(input: &[u8], body_start: usize) -> PassthroughMatch {
     let mut unwrapped = Vec::new();
     let mut cursor = body_start;
@@ -894,6 +911,7 @@ fn decode_passthrough_body(input: &[u8], body_start: usize) -> PassthroughMatch 
     PassthroughMatch::Incomplete
 }
 
+/// Strips `%end ` or `%error ` from `line`, returning `(is_error, remainder)`.
 fn strip_block_closer_prefix(line: &str) -> Option<(bool, &str)> {
     if let Some(rest) = line.strip_prefix("%end ") {
         Some((false, rest))
@@ -902,6 +920,7 @@ fn strip_block_closer_prefix(line: &str) -> Option<(bool, &str)> {
     }
 }
 
+/// Parses the three `u64` header fields (`timestamp`, `command_number`, `flags`) of a block delimiter line.
 fn parse_block_header(line: &str, rest: &str) -> Result<(u64, u64, u64), TmuxProtocolError> {
     let mut parts = rest.split_whitespace();
     let timestamp = next_header_u64(&mut parts, line, "block timestamp")?;
@@ -910,6 +929,7 @@ fn parse_block_header(line: &str, rest: &str) -> Result<(u64, u64, u64), TmuxPro
     Ok((timestamp, command_number, flags))
 }
 
+/// Reads and parses the next whitespace-delimited `u64` field from a notification header.
 fn next_header_u64<'a>(
     parts: &mut impl Iterator<Item = &'a str>,
     line: &str,
@@ -929,6 +949,7 @@ fn next_header_u64<'a>(
         })
 }
 
+/// Parses a `%output <pane_id> <octal_payload>` notification into `TmuxControlEvent::Output`.
 fn parse_output_notification(rest: &[u8]) -> Result<TmuxControlEvent, TmuxProtocolError> {
     let space_pos = rest.iter().position(|&byte| byte == b' ').ok_or_else(|| {
         TmuxProtocolError::MalformedNotification {
@@ -951,6 +972,7 @@ fn parse_output_notification(rest: &[u8]) -> Result<TmuxControlEvent, TmuxProtoc
     })
 }
 
+/// Parses a `%extended-output <pane_id> <age_ms> ... : <octal_payload>` notification into `TmuxControlEvent::ExtendedOutput`.
 fn parse_extended_output_notification(rest: &[u8]) -> Result<TmuxControlEvent, TmuxProtocolError> {
     let separator = b" : ";
     let sep_pos = rest
@@ -986,6 +1008,7 @@ fn parse_extended_output_notification(rest: &[u8]) -> Result<TmuxControlEvent, T
     })
 }
 
+/// Parses a non-output `%...` tmux control notification line, returning `Ok(None)` for non-notification text.
 fn parse_text_notification(line: &str) -> Result<Option<TmuxControlEvent>, TmuxProtocolError> {
     if !line.starts_with('%') {
         return Ok(None);
@@ -1098,6 +1121,7 @@ fn parse_text_notification(line: &str) -> Result<Option<TmuxControlEvent>, TmuxP
     Ok(Some(event))
 }
 
+/// Extracts the first whitespace-delimited token from `payload`, failing with `MalformedNotification` if absent.
 fn first_token<'a>(
     payload: &'a str,
     line: &str,
@@ -1112,6 +1136,7 @@ fn first_token<'a>(
         })
 }
 
+/// Parses an optional trimmed `i32` field from a `list-panes` row, mapping blank strings to `Ok(None)`.
 fn parse_optional_i32(
     raw: &str,
     line: &str,
@@ -1130,6 +1155,7 @@ fn parse_optional_i32(
         })
 }
 
+/// Returns `Some(trimmed)` when `value` contains non-whitespace text, or `None` when blank.
 fn non_empty_string(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
