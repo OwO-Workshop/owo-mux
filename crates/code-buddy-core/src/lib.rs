@@ -1,5 +1,6 @@
 //! Pure-Rust domain model, state machine, and port traits for Code Buddy.
 
+mod artifacts;
 mod controller;
 mod domain;
 mod error;
@@ -13,6 +14,11 @@ mod terminal;
 mod tickets;
 mod tmux_control;
 
+pub use artifacts::{
+    ArtifactError, ArtifactKind, ArtifactResolver, DEFAULT_ENTRY_FILENAME, DirectoryFingerprint,
+    ResolvedArtifact, ResolvedAsset, WebViewBounds, compute_artifact_fingerprint,
+    encode_url_path_segments, is_allowed_navigation_url, mime_type_for_path,
+};
 pub use controller::CockpitController;
 pub use domain::{
     Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies, Host, HostId, HostKind,

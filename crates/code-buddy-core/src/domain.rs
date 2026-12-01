@@ -257,6 +257,7 @@ pub enum ArtifactTarget {
     Url(String),
     LocalHtmlFile(String),
     LocalHtmlDirectory(String),
+    WasmModuleDirectory(String),
 }
 
 /// A reviewable output produced by a coding agent.

@@ -1,5 +1,6 @@
 //! GPUI desktop shell and real macOS adapters for Code Buddy.
 
+pub mod artifact_server;
 mod cockpit_shell;
 mod gh_tickets;
 mod ghostty_backend;
