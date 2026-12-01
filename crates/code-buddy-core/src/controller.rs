@@ -1,6 +1,8 @@
+use std::collections::HashMap;
+
 use crate::domain::{
     Buddy, BuddyId, BuddySpecies, Host, HostId, KeepAliveState, Panel, PanelId, PanelSlot, Session,
-    SessionId, SessionStatus, Ticket,
+    SessionId, SessionStatus, Ticket, TicketId, TicketState,
 };
 use crate::error::CoreError;
 
@@ -133,6 +135,95 @@ impl CockpitController {
         &self.keep_alive
     }
 
+    /// Returns all currently tracked Tickets.
+    pub fn tickets(&self) -> &[Ticket] {
+        &self.tickets
+    }
+
+    /// Replaces tracked Tickets while preserving active Session <-> Ticket bindings.
+    pub fn sync_tickets(&mut self, mut tickets: Vec<Ticket>) {
+        let linked = self.linked_sessions_by_ticket();
+        for ticket in &mut tickets {
+            if let Some(&session_id) = linked.get(&ticket.id) {
+                ticket.linked_session_id = Some(session_id);
+                ticket.state = TicketState::Active;
+            }
+        }
+        self.tickets = tickets;
+    }
+
+    /// Returns a map from linked `TicketId` to its active `SessionId`.
+    pub fn linked_sessions_by_ticket(&self) -> HashMap<TicketId, SessionId> {
+        self.sessions
+            .iter()
+            .filter_map(|session| {
+                session
+                    .linked_ticket_id
+                    .as_ref()
+                    .map(|ticket_id| (ticket_id.clone(), session.id))
+            })
+            .collect()
+    }
+
+    /// Binds a live Session, a Ticket, and the Session's Buddy note atomically.
+    pub fn link_session_to_ticket(
+        &mut self,
+        session_id: SessionId,
+        ticket_id: TicketId,
+        buddy_note: Option<String>,
+    ) -> Result<(), CoreError> {
+        // Validate Session existence before mutating any state (PROG-064).
+        let session_index = self
+            .sessions
+            .iter()
+            .position(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+
+        let mut detached_sessions = Vec::new();
+        for session in &mut self.sessions {
+            if session.linked_ticket_id.as_ref() == Some(&ticket_id) && session.id != session_id {
+                session.linked_ticket_id = None;
+                detached_sessions.push(session.id);
+            }
+        }
+        self.sessions[session_index].linked_ticket_id = Some(ticket_id.clone());
+
+        for buddy in &mut self.buddies {
+            if detached_sessions.contains(&buddy.session_id) {
+                buddy.note = None;
+            } else if buddy.session_id == session_id {
+                buddy.note = buddy_note.clone();
+            }
+        }
+
+        for ticket in &mut self.tickets {
+            if ticket.linked_session_id == Some(session_id) && ticket.id != ticket_id {
+                ticket.linked_session_id = None;
+                if ticket.state == TicketState::Active {
+                    ticket.state = TicketState::Frontier;
+                }
+            }
+            if ticket.id == ticket_id {
+                ticket.linked_session_id = Some(session_id);
+                ticket.state = TicketState::Active;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Focuses the active Session linked to `ticket_id`, or returns `CoreError::UnknownTicket`.
+    pub fn focus_ticket_session(&mut self, ticket_id: &TicketId) -> Result<SessionId, CoreError> {
+        let session_id = self
+            .sessions
+            .iter()
+            .find(|session| session.linked_ticket_id.as_ref() == Some(ticket_id))
+            .map(|session| session.id)
+            .ok_or_else(|| CoreError::UnknownTicket(ticket_id.clone()))?;
+        self.focus_session(session_id)?;
+        Ok(session_id)
+    }
+
     /// Creates a new Session on a registered Host, pairs a Buddy, and focuses the Session.
     pub fn create_session(
         &mut self,
@@ -209,6 +300,9 @@ impl CockpitController {
         for ticket in &mut self.tickets {
             if ticket.linked_session_id == Some(session_id) {
                 ticket.linked_session_id = None;
+                if ticket.state == TicketState::Active {
+                    ticket.state = TicketState::Frontier;
+                }
             }
         }
 

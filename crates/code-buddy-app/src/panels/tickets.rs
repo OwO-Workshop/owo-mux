@@ -1,9 +1,326 @@
-use gpui::{div, prelude::*, px, rgb};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
+use code_buddy_core::{
+    CockpitController, DispatchPlan, DispatchRequest, GroupedTicket, GroupedTickets, HostId,
+    HostKind, RepoSlug, TicketFilter, TicketId, TicketRecord, TicketSource, TicketsConfig,
+    group_tickets, merge_watched_repos, plan_worktree_dispatch,
+};
+use gpui::{Context, MouseButton, SharedString, Task, div, prelude::*, px, rgb};
+
+use crate::cockpit_shell::CockpitShell;
+use crate::gh_tickets::GhTicketSource;
+use crate::panels::status_color;
 use crate::theme;
 
-/// Renders the collapsible Right Tickets placeholder Panel ready for `TicketSource`.
-pub(crate) fn render_tickets_panel() -> impl IntoElement {
+/// Supported preset coding agent CLIs offered in the Enter-to-go Dispatch launcher.
+const DISPATCH_AGENT_PRESETS: [&str; 4] = ["agy", "claude", "codex", "zsh"];
+
+/// Diameter of section accent dots and linked-Session status indicators in the Tickets Panel.
+const TICKET_STATUS_DOT_PX: f32 = 6.0;
+
+/// Active pre-filled state of the Enter-to-go worktree Dispatch launcher.
+#[derive(Debug, Clone)]
+pub(crate) struct DispatchLauncherState {
+    pub ticket: TicketRecord,
+    pub selected_host_id: HostId,
+    pub selected_agent: String,
+    pub repo_root: Option<String>,
+    pub cached_preview: Result<DispatchPlan, String>,
+    pub launching: bool,
+    pub error: Option<String>,
+}
+
+impl DispatchLauncherState {
+    /// Builds a launcher state with a precomputed `DispatchPlan` preview.
+    pub(crate) fn new(
+        ticket: TicketRecord,
+        selected_host_id: HostId,
+        selected_agent: String,
+        repo_root: Option<String>,
+    ) -> Self {
+        let cached_preview = compute_preview(
+            &ticket,
+            &selected_host_id,
+            &selected_agent,
+            repo_root.as_deref(),
+        );
+        Self {
+            ticket,
+            selected_host_id,
+            selected_agent,
+            repo_root,
+            cached_preview,
+            launching: false,
+            error: None,
+        }
+    }
+
+    /// Recomputes the cached `DispatchPlan` preview after changing Host, Agent, or repo root.
+    pub(crate) fn recompute_preview(&mut self) {
+        self.cached_preview = compute_preview(
+            &self.ticket,
+            &self.selected_host_id,
+            &self.selected_agent,
+            self.repo_root.as_deref(),
+        );
+    }
+}
+
+fn compute_preview(
+    ticket: &TicketRecord,
+    host_id: &HostId,
+    agent_command: &str,
+    repo_root: Option<&str>,
+) -> Result<DispatchPlan, String> {
+    let Some(repo_root) = repo_root else {
+        return Err(format!(
+            "No checkout path known for {} on {}. Add it under [repos] in ~/.config/code-buddy/config.toml.",
+            ticket.repository, host_id
+        ));
+    };
+    plan_worktree_dispatch(&DispatchRequest {
+        ticket: ticket.clone(),
+        repo_root: repo_root.to_string(),
+        host_id: host_id.clone(),
+        agent_command: agent_command.to_string(),
+    })
+    .map_err(|err| err.to_string())
+}
+
+/// UI and background-sync state for the collapsible right-hand Tickets Panel.
+pub(crate) struct TicketsPanelState {
+    pub source: Arc<dyn TicketSource>,
+    pub config: TicketsConfig,
+    /// Local filesystem checkout roots discovered from local Sessions, keyed by `RepoSlug`.
+    pub local_discovered_repo_paths: BTreeMap<RepoSlug, String>,
+    /// Cache mapping local working directory strings to discovered `RepoSlug` (or `None`).
+    pub dir_repo_cache: HashMap<String, Option<RepoSlug>>,
+    pub current_repo: Option<RepoSlug>,
+    pub filter: TicketFilter,
+    pub records: Vec<TicketRecord>,
+    /// Cached grouped view rebuilt only when tickets, filter, `current_repo`, or Session links change.
+    pub cached_grouped: GroupedTickets,
+    pub loading: bool,
+    /// Persistent error from parsing `~/.config/code-buddy/config.toml` (never wiped by refresh).
+    pub config_error: Option<String>,
+    /// Transient error from `gh` sync or claim operations.
+    pub status_error: Option<String>,
+    pub dispatch_launcher: Option<DispatchLauncherState>,
+    pub dispatch_generation: u64,
+    pub refresh_task: Option<Task<()>>,
+    pub dispatch_task: Option<Task<()>>,
+    pub claim_task: Option<Task<()>>,
+}
+
+impl TicketsPanelState {
+    /// Initializes panel state from parsed `config.toml` without running synchronous `git` calls on startup.
+    pub(crate) fn new(config: TicketsConfig, config_error: Option<String>) -> Self {
+        Self {
+            source: Arc::new(GhTicketSource::new()),
+            config,
+            local_discovered_repo_paths: BTreeMap::new(),
+            dir_repo_cache: HashMap::new(),
+            current_repo: None,
+            filter: TicketFilter::AllWatchedRepos,
+            records: Vec::new(),
+            cached_grouped: GroupedTickets::default(),
+            loading: false,
+            config_error,
+            status_error: None,
+            dispatch_launcher: None,
+            dispatch_generation: 0,
+            refresh_task: None,
+            dispatch_task: None,
+            claim_task: None,
+        }
+    }
+
+    /// Returns whether the Enter-to-go Dispatch launcher is currently open.
+    pub(crate) fn has_open_dispatch_launcher(&self) -> bool {
+        self.dispatch_launcher.is_some()
+    }
+
+    /// Returns deduplicated watched repos from `config.toml` plus locally discovered Session git remotes.
+    pub(crate) fn watched_repos(&self) -> Vec<RepoSlug> {
+        let discovered: Vec<RepoSlug> = self.local_discovered_repo_paths.keys().cloned().collect();
+        merge_watched_repos(&self.config.watched_repos, &discovered)
+    }
+
+    /// Resolves the checkout root path for `repo` on `host_kind`.
+    ///
+    /// Local Hosts prefer locally discovered checkout paths (falling back to `[repos]` config).
+    /// Remote SSH Hosts strictly require `[repos]` config so local MacBook paths are never sent over SSH.
+    pub(crate) fn resolve_repo_root_for_host(
+        &self,
+        repo: &RepoSlug,
+        host_kind: Option<&HostKind>,
+    ) -> Option<String> {
+        match host_kind {
+            Some(HostKind::Local) => self
+                .local_discovered_repo_paths
+                .get(repo)
+                .or_else(|| self.config.repo_paths.get(repo))
+                .cloned(),
+            Some(HostKind::RemoteSsh { .. }) | None => self.config.repo_paths.get(repo).cloned(),
+        }
+    }
+
+    /// Rebuilds the cached Frontier / Active / Blocked sections so 60 Hz renders stay allocation-free.
+    pub(crate) fn rebuild_grouped(&mut self, controller: &CockpitController) {
+        let linked = controller.linked_sessions_by_ticket();
+        self.cached_grouped = group_tickets(
+            &self.records,
+            &linked,
+            self.filter,
+            self.current_repo.as_ref(),
+        );
+    }
+
+    /// Opens the pre-filled Dispatch launcher for `ticket` using `config.toml` defaults,
+    /// falling back to the first registered Host when `default_host` is not configured under `[hosts]`.
+    pub(crate) fn open_dispatch_launcher(
+        &mut self,
+        ticket: TicketRecord,
+        controller: &CockpitController,
+    ) {
+        let selected_host = controller
+            .hosts()
+            .iter()
+            .find(|host| host.id == self.config.default_host)
+            .or_else(|| controller.hosts().first());
+        let selected_host_id =
+            selected_host.map_or_else(|| self.config.default_host.clone(), |host| host.id.clone());
+        let host_kind = selected_host.map(|host| &host.kind);
+        let repo_root = self.resolve_repo_root_for_host(&ticket.repository, host_kind);
+        self.dispatch_launcher = Some(DispatchLauncherState::new(
+            ticket,
+            selected_host_id,
+            self.config.default_agent.clone(),
+            repo_root,
+        ));
+    }
+
+    /// Advances the dispatch generation counter and drops any in-flight dispatch task.
+    pub(crate) fn cancel_dispatch(&mut self) {
+        self.dispatch_generation = self.dispatch_generation.wrapping_add(1);
+        self.dispatch_launcher = None;
+        self.dispatch_task = None;
+    }
+}
+
+/// Renders the live collapsible right-hand Tickets Panel (Frontier / Active / Blocked + Dispatch).
+pub(crate) fn render_tickets_panel(
+    controller: &CockpitController,
+    state: &TicketsPanelState,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let grouped = &state.cached_grouped;
+    let watched_repos = state.watched_repos();
+    let show_repo_badge = state.filter == TicketFilter::AllWatchedRepos || watched_repos.len() > 1;
+
+    let current_repo_label = state.current_repo.as_ref().map_or_else(
+        || "Current Repo".to_string(),
+        |slug| slug.name().to_string(),
+    );
+
+    let mut content = div()
+        .id("tickets-panel-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_2p5()
+        .flex()
+        .flex_col()
+        .gap_3();
+
+    if let Some(launcher) = &state.dispatch_launcher {
+        content = content.child(render_dispatch_launcher(controller, launcher, cx));
+    }
+
+    if let Some(config_err) = &state.config_error {
+        content = content.child(render_error_banner(config_err));
+    }
+
+    if let Some(status_err) = &state.status_error {
+        content = content.child(render_error_banner(status_err));
+    }
+
+    if watched_repos.is_empty() && !state.loading {
+        content = content.child(
+            div()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(theme::BG_SURFACE))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .child("No watched repositories yet"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .child("Open a GitHub repo Session or add watched_repos to ~/.config/code-buddy/config.toml."),
+                ),
+        );
+    } else if grouped.total_count() == 0 && !state.loading {
+        let empty_hint = if state.filter == TicketFilter::CurrentRepo
+            && state.current_repo.is_none()
+        {
+            "No git repo detected for the active Session. Switch to All Repos to view watched repositories."
+        } else {
+            "Clean slate — no open GitHub Issues match this filter."
+        };
+        content = content.child(
+            div()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(theme::BG_SURFACE))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .text_xs()
+                .text_color(rgb(theme::TEXT_SECONDARY))
+                .child(empty_hint),
+        );
+    } else {
+        content = content
+            .child(render_section(
+                "FRONTIER",
+                theme::STATUS_RUNNING,
+                &grouped.frontier,
+                controller,
+                show_repo_badge,
+                SectionKind::Frontier,
+                cx,
+            ))
+            .child(render_section(
+                "ACTIVE",
+                theme::BORDER_ACCENT,
+                &grouped.active,
+                controller,
+                show_repo_badge,
+                SectionKind::Active,
+                cx,
+            ))
+            .child(render_section(
+                "BLOCKED",
+                theme::STATUS_ATTENTION,
+                &grouped.blocked,
+                controller,
+                show_repo_badge,
+                SectionKind::Blocked,
+                cx,
+            ));
+    }
+
     div()
         .flex_shrink_0()
         .w(px(theme::TICKETS_PANEL_WIDTH_PX))
@@ -25,49 +342,614 @@ pub(crate) fn render_tickets_panel() -> impl IntoElement {
                 .border_color(rgb(theme::BORDER_SUBTLE))
                 .child(
                     div()
-                        .text_sm()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child("Tickets"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(format!("{}", grouped.total_count())),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .id("tickets-refresh-button")
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(rgb(theme::BG_SURFACE))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_SUBTLE))
+                                .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, _window, cx| {
+                                        shell.refresh_tickets(cx);
+                                    }),
+                                )
+                                .child(if state.loading { "Sync…" } else { "↻ Sync" }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("⌘B"),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px_2p5()
+                .py_2()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .border_b_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .child(render_filter_pill(
+                    "tickets-filter-current",
+                    &current_repo_label,
+                    state.filter == TicketFilter::CurrentRepo,
+                    TicketFilter::CurrentRepo,
+                    cx,
+                ))
+                .child(render_filter_pill(
+                    "tickets-filter-all",
+                    &format!("All Repos ({})", watched_repos.len()),
+                    state.filter == TicketFilter::AllWatchedRepos,
+                    TicketFilter::AllWatchedRepos,
+                    cx,
+                )),
+        )
+        .child(content)
+}
+
+fn render_error_banner(message: &str) -> impl IntoElement {
+    div()
+        .p_2()
+        .rounded_md()
+        .bg(rgb(theme::BG_SURFACE))
+        .border_1()
+        .border_color(rgb(theme::STATUS_ERROR))
+        .text_xs()
+        .text_color(rgb(theme::STATUS_ERROR))
+        .child(message.to_string())
+}
+
+fn render_filter_pill(
+    id: &'static str,
+    label: &str,
+    selected: bool,
+    target_filter: TicketFilter,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_1()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .border_1()
+        .border_color(if selected {
+            rgb(theme::BORDER_ACCENT)
+        } else {
+            rgb(theme::BORDER_SUBTLE)
+        })
+        .bg(if selected {
+            rgb(theme::BG_SURFACE_ACTIVE)
+        } else {
+            rgb(theme::BG_SURFACE)
+        })
+        .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+        .text_xs()
+        .text_color(if selected {
+            rgb(theme::TEXT_PRIMARY)
+        } else {
+            rgb(theme::TEXT_SECONDARY)
+        })
+        .truncate()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |shell, _, _window, cx| {
+                shell.set_ticket_filter(target_filter, cx);
+            }),
+        )
+        .child(label.to_string())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SectionKind {
+    Frontier,
+    Active,
+    Blocked,
+}
+
+fn render_section(
+    title: &str,
+    accent_color: u32,
+    tickets: &[GroupedTicket],
+    controller: &CockpitController,
+    show_repo_badge: bool,
+    kind: SectionKind,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let mut section = div().flex().flex_col().gap_1p5().child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_0p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .size(px(TICKET_STATUS_DOT_PX))
+                            .rounded_full()
+                            .bg(rgb(accent_color)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(format!("{title} ({})", tickets.len())),
+                    ),
+            ),
+    );
+
+    if tickets.is_empty() {
+        section = section.child(
+            div()
+                .px_2()
+                .py_1()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child("None"),
+        );
+        return section;
+    }
+
+    for ticket in tickets {
+        section = section.child(render_ticket_row(
+            ticket,
+            controller,
+            show_repo_badge,
+            kind,
+            cx,
+        ));
+    }
+
+    section
+}
+
+fn render_ticket_row(
+    ticket: &GroupedTicket,
+    controller: &CockpitController,
+    show_repo_badge: bool,
+    kind: SectionKind,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let record = &ticket.record;
+    let ticket_id: TicketId = record.id.clone();
+    let linked_session = ticket
+        .linked_session_id
+        .and_then(|session_id| controller.session(session_id));
+
+    let mut meta_row = div().flex().items_center().flex_wrap().gap_1().child(
+        div()
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::TEXT_MUTED))
+            .child(format!("#{}", record.number)),
+    );
+
+    if show_repo_badge {
+        meta_row = meta_row.child(
+            div()
+                .px_1()
+                .rounded_sm()
+                .bg(rgb(theme::BG_PANEL))
+                .text_xs()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(record.repository.name().to_string()),
+        );
+    }
+
+    if record.is_ready_for_agent() && kind == SectionKind::Frontier {
+        meta_row = meta_row.child(
+            div()
+                .px_1()
+                .rounded_sm()
+                .bg(rgb(theme::BG_SURFACE_ACTIVE))
+                .text_xs()
+                .text_color(rgb(theme::STATUS_RUNNING))
+                .child("ready"),
+        );
+    }
+
+    if record.sub_issue_total > 0 {
+        meta_row = meta_row.child(
+            div()
+                .px_1()
+                .rounded_sm()
+                .bg(rgb(theme::BG_PANEL))
+                .text_xs()
+                .text_color(rgb(theme::TEXT_SECONDARY))
+                .child(format!(
+                    "{}/{} sub",
+                    record.sub_issue_completed, record.sub_issue_total
+                )),
+        );
+    }
+
+    if let Some(parent) = record.parent_number {
+        meta_row = meta_row.child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(format!("↳ #{parent}")),
+        );
+    }
+
+    if kind == SectionKind::Blocked {
+        meta_row = meta_row.child(
+            div()
+                .px_1()
+                .rounded_sm()
+                .bg(rgb(theme::BG_PANEL))
+                .text_xs()
+                .text_color(rgb(theme::STATUS_ATTENTION))
+                .child(format!("{} blocked", ticket.active_blocker_count)),
+        );
+    }
+
+    let mut row = div()
+        .id(SharedString::from(format!(
+            "ticket-row-{}",
+            ticket_id.as_str()
+        )))
+        .p_2()
+        .rounded_md()
+        .bg(rgb(theme::BG_SURFACE))
+        .border_1()
+        .border_color(if kind == SectionKind::Active {
+            rgb(theme::BORDER_ACCENT)
+        } else {
+            rgb(theme::BORDER_SUBTLE)
+        })
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(meta_row)
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_PRIMARY))
+                .child(record.title.clone()),
+        );
+
+    if let Some(session) = linked_session {
+        let focus_ticket_id = ticket_id.clone();
+        row = row
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::BG_SURFACE_HOVER)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |shell, _, window, cx| {
+                    shell.focus_ticket_by_id(&focus_ticket_id, window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .pt_0p5()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .size(px(TICKET_STATUS_DOT_PX))
+                            .rounded_full()
+                            .bg(rgb(status_color(session.status))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .truncate()
+                            .child(format!("Focus {}", session.title)),
+                    ),
+            );
+    } else if kind == SectionKind::Frontier {
+        let dispatch_record = record.clone();
+        row = row.child(
+            div().pt_0p5().flex().justify_end().child(
+                div()
+                    .id(SharedString::from(format!(
+                        "dispatch-ticket-{}",
+                        ticket_id.as_str()
+                    )))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(theme::ACCENT_PRIMARY))
+                    .hover(|style| style.bg(rgb(theme::ACCENT_PRIMARY_HOVER)))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, window, cx| {
+                            cx.stop_propagation();
+                            shell.open_dispatch_launcher(dispatch_record.clone(), window, cx);
+                        }),
+                    )
+                    .child("Dispatch"),
+            ),
+        );
+    }
+
+    row
+}
+
+fn render_selector_pill(
+    id: String,
+    label: String,
+    selected: bool,
+    on_click: impl Fn(
+        &mut CockpitShell,
+        &gpui::MouseDownEvent,
+        &mut gpui::Window,
+        &mut Context<CockpitShell>,
+    ) + 'static,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id))
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .cursor_pointer()
+        .border_1()
+        .border_color(if selected {
+            rgb(theme::BORDER_ACCENT)
+        } else {
+            rgb(theme::BORDER_SUBTLE)
+        })
+        .bg(if selected {
+            rgb(theme::BG_SURFACE_ACTIVE)
+        } else {
+            rgb(theme::BG_PANEL)
+        })
+        .text_xs()
+        .text_color(rgb(theme::TEXT_PRIMARY))
+        .on_mouse_down(MouseButton::Left, cx.listener(on_click))
+        .child(label)
+}
+
+fn render_dispatch_launcher(
+    controller: &CockpitController,
+    launcher: &DispatchLauncherState,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let mut host_row = div().flex().items_center().flex_wrap().gap_1();
+    for host in controller.hosts() {
+        let host_id = host.id.clone();
+        let label = host.id.as_str().to_string();
+        let selected = launcher.selected_host_id == host_id;
+        host_row = host_row.child(render_selector_pill(
+            format!("dispatch-host-{label}"),
+            label,
+            selected,
+            move |shell, _, _window, cx| {
+                shell.select_dispatch_host(host_id.clone(), cx);
+            },
+            cx,
+        ));
+    }
+
+    let mut agent_options: Vec<String> = DISPATCH_AGENT_PRESETS
+        .iter()
+        .map(|preset| (*preset).to_string())
+        .collect();
+    if !agent_options
+        .iter()
+        .any(|candidate| candidate == &launcher.selected_agent)
+    {
+        agent_options.push(launcher.selected_agent.clone());
+    }
+
+    let mut agent_row = div().flex().items_center().flex_wrap().gap_1();
+    for agent in agent_options {
+        let selected = launcher.selected_agent == agent;
+        let agent_for_click = agent.clone();
+        agent_row = agent_row.child(render_selector_pill(
+            format!("dispatch-agent-{agent}"),
+            agent,
+            selected,
+            move |shell, _, _window, cx| {
+                shell.select_dispatch_agent(agent_for_click.clone(), cx);
+            },
+            cx,
+        ));
+    }
+
+    let mut panel = div()
+        .id("tickets-dispatch-launcher")
+        .p_2p5()
+        .rounded_md()
+        .bg(rgb(theme::BG_SURFACE_ACTIVE))
+        .border_1()
+        .border_color(rgb(theme::BORDER_ACCENT))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::TEXT_PRIMARY))
-                        .child("Tickets"),
+                        .child(format!("Dispatch #{}", launcher.ticket.number)),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(rgb(theme::TEXT_MUTED))
-                        .child("⌘B / ⌘⇧T"),
+                        .child("↵ Go · Esc"),
                 ),
         )
         .child(
             div()
-                .p_3()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_SECONDARY))
+                .child(launcher.ticket.title.clone()),
+        )
+        .child(
+            div()
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap_1()
                 .child(
                     div()
-                        .p_3()
-                        .rounded_md()
-                        .bg(rgb(theme::BG_SURFACE))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER_SUBTLE))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .child("Tickets Panel Slot Ready"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(theme::TEXT_SECONDARY))
-                                .child(
-                                    "GitHub Issues Frontier / Active / Blocked queue and 1-click worktree Dispatch connect here via TicketSource.",
-                                ),
-                        ),
-                ),
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("Host"),
+                )
+                .child(host_row),
         )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("Agent"),
+                )
+                .child(agent_row),
+        );
+
+    match &launcher.cached_preview {
+        Ok(plan) => {
+            panel = panel.child(
+                div()
+                    .p_1p5()
+                    .rounded_sm()
+                    .bg(rgb(theme::BG_PANEL))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .truncate()
+                            .child(format!("Branch: {}", plan.branch_name)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .truncate()
+                            .child(format!("Worktree: {}", plan.worktree_path)),
+                    ),
+            );
+            if let Some(error) = &launcher.error {
+                panel = panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::STATUS_ERROR))
+                        .child(error.clone()),
+                );
+            }
+        }
+        Err(reason) => {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::STATUS_ERROR))
+                    .child(reason.clone()),
+            );
+        }
+    }
+
+    panel.child(
+        div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_1p5()
+            .child(
+                div()
+                    .id("dispatch-cancel-button")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(theme::BG_PANEL))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, _, _window, cx| {
+                            shell.cancel_ticket_dispatch(cx);
+                        }),
+                    )
+                    .child("Cancel"),
+            )
+            .child(
+                div()
+                    .id("dispatch-confirm-button")
+                    .px_2p5()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(theme::ACCENT_PRIMARY))
+                    .hover(|style| style.bg(rgb(theme::ACCENT_PRIMARY_HOVER)))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, _, window, cx| {
+                            shell.confirm_ticket_dispatch(window, cx);
+                        }),
+                    )
+                    .child(if launcher.launching {
+                        "Launching…"
+                    } else {
+                        "Launch ↵"
+                    }),
+            ),
+    )
 }

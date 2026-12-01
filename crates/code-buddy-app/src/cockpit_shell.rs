@@ -1,8 +1,12 @@
 use std::time::{Duration, Instant};
 
+use std::collections::{BTreeMap, HashSet};
+
 use code_buddy_core::{
-    CockpitRuntime, CodeBuddyConfig, CoreError, Host, HostId, KeepAliveController, KeyModifiers,
-    PanelSlot, SessionId, TerminalKeyInput, TerminalScroll, TerminalSize, TerminalSnapshot,
+    CockpitRuntime, CodeBuddyConfig, CoreError, Host, HostId, HostKind, KeepAliveController,
+    KeyModifiers, PanelSlot, RepoSlug, SessionId, TerminalKeyInput, TerminalScroll, TerminalSize,
+    TerminalSnapshot, TicketFilter, TicketId, TicketRecord, TicketsConfig, group_tickets,
+    merge_watched_repos,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, Pixels, ScrollDelta,
@@ -10,11 +14,12 @@ use gpui::{
 };
 
 use crate::JumpNextAttention;
+use crate::gh_tickets::load_tickets_config;
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_power::MacOsPowerAssertion;
 use crate::panels::{
-    ArtifactPanelHost, render_artifact_panel, render_buddies_sliver_panel,
+    ArtifactPanelHost, TicketsPanelState, render_artifact_panel, render_buddies_sliver_panel,
     render_keep_alive_popover, render_sidebar_panel, render_tickets_panel,
 };
 use crate::remote_tmux::{MultiHostSessionBackend, RemoteTmuxSessionBackend};
@@ -23,6 +28,9 @@ use crate::terminal_canvas::{
     measure_cell_width, paint_terminal_snapshot,
 };
 use crate::theme;
+use crate::worktree_dispatch::{
+    build_dispatch_spawn_command, discover_git_repo_from_dir, prepare_worktree_for_host,
+};
 
 /// Poll interval for draining live PTY output into the GPUI Metal surface (~60 Hz).
 const PTY_POLL_INTERVAL: Duration = Duration::from_millis(16);
@@ -42,6 +50,8 @@ const SCROLL_LINES_MULTIPLIER: f32 = 3.0;
 const MAX_SCROLL_LINES_PER_EVENT: isize = 200;
 /// Starting counter for numbered Session labels spawned after the initial Session.
 const INITIAL_SESSION_LABEL_NUMBER: u64 = 2;
+/// Canonical Host identifier for the local MacBook Pro running GPUI.
+const LOCAL_HOST_ID: &str = "mbp";
 /// Height of the compact bottom Artifact Panel launcher strip in logical pixels.
 const ARTIFACT_BAR_HEIGHT_PX: f32 = 28.0;
 /// Background polling interval for checking local HTML / Rust → WASM hot-reload changes off the UI thread.
@@ -55,7 +65,7 @@ type LiveRuntime = CockpitRuntime<MultiHostSessionBackend, GhosttyTerminalBacken
 /// 1. Left Sidebar Panel (Hosts & Sessions)
 /// 2. Top-Middle Animal Buddies placeholder sliver
 /// 3. Center interactive raw Terminal Panel
-/// 4. Collapsible Right Tickets placeholder Panel
+/// 4. Collapsible Right Tickets Panel
 pub struct CockpitShell {
     runtime: LiveRuntime,
     keep_alive: KeepAliveController<MacOsPowerAssertion>,
@@ -69,6 +79,7 @@ pub struct CockpitShell {
     next_session_label_number: u64,
     artifact_panel: ArtifactPanelHost,
     last_error: Option<String>,
+    tickets: TicketsPanelState,
     started_at: Instant,
     _activation_subscription: Subscription,
     _poll_task: Task<()>,
@@ -84,7 +95,7 @@ impl CockpitShell {
             INITIAL_CELL_WIDTH_PX,
             INITIAL_CELL_HEIGHT_PX,
         );
-        let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+        let local_host = Host::local(HostId::new(LOCAL_HOST_ID), "MacBook Pro");
         let multi_backend =
             MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
         let mut runtime = CockpitRuntime::new(
@@ -136,6 +147,12 @@ impl CockpitShell {
                 last_error = Some(err.to_string());
             }
         }
+
+        let (tickets_config, config_error) = match load_tickets_config() {
+            Ok(config) => (config, None),
+            Err(err) => (TicketsConfig::default(), Some(err.to_string())),
+        };
+        let tickets = TicketsPanelState::new(tickets_config, config_error);
 
         let initial_title = default_shell_label();
         if let Err(err) = runtime.spawn_local_session(initial_title, None)
@@ -239,7 +256,7 @@ impl CockpitShell {
             }
         });
 
-        Self {
+        let mut shell = Self {
             runtime,
             keep_alive,
             keep_alive_popover_open: false,
@@ -252,11 +269,14 @@ impl CockpitShell {
             next_session_label_number: INITIAL_SESSION_LABEL_NUMBER,
             artifact_panel: ArtifactPanelHost::new(),
             last_error,
+            tickets,
             started_at: Instant::now(),
             _activation_subscription: activation_subscription,
             _poll_task: poll_task,
             _hot_reload_task: hot_reload_task,
-        }
+        };
+        shell.refresh_tickets(cx);
+        shell
     }
 
     fn poll_and_adopt_remote_events(&mut self, now_ms: u64) -> Result<bool, CoreError> {
@@ -372,6 +392,8 @@ impl CockpitShell {
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
+            self.update_current_repo_from_active_session();
+            self.sync_tickets_to_controller();
         }
         cx.notify();
     }
@@ -388,6 +410,7 @@ impl CockpitShell {
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
+            self.update_current_repo_from_active_session();
             self.focus_handle.focus(window);
         }
         cx.notify();
@@ -402,6 +425,7 @@ impl CockpitShell {
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
+            self.update_current_repo_from_active_session();
             self.focus_handle.focus(window);
             cx.notify();
         }
@@ -417,12 +441,445 @@ impl CockpitShell {
     }
 
     pub(crate) fn toggle_tickets_panel(&mut self, cx: &mut Context<Self>) {
-        if let Err(err) = self.runtime.toggle_panel(PanelSlot::Tickets) {
-            self.last_error = Some(err.to_string());
-        } else {
-            self.last_error = None;
+        match self.runtime.toggle_panel(PanelSlot::Tickets) {
+            Ok(is_visible) => {
+                self.last_error = None;
+                if !is_visible {
+                    // Close and cancel any open Dispatch launcher so Enter never dispatches invisibly.
+                    self.tickets.cancel_dispatch();
+                }
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
         }
         cx.notify();
+    }
+
+    pub(crate) fn set_ticket_filter(&mut self, filter: TicketFilter, cx: &mut Context<Self>) {
+        self.tickets.filter = filter;
+        self.tickets.rebuild_grouped(self.runtime.controller());
+        cx.notify();
+    }
+
+    pub(crate) fn focus_ticket_by_id(
+        &mut self,
+        ticket_id: &TicketId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = self.runtime.focus_ticket_session(ticket_id) {
+            self.tickets.status_error = Some(err.to_string());
+        } else {
+            self.tickets.status_error = None;
+            self.last_error = None;
+            self.snapshot_dirty = true;
+            self.scroll_pixel_remainder = 0.0;
+            self.update_current_repo_from_active_session();
+            self.focus_handle.focus(window);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_dispatch_launcher(
+        &mut self,
+        ticket: TicketRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .tickets
+            .dispatch_launcher
+            .as_ref()
+            .is_some_and(|launcher| launcher.launching)
+        {
+            return;
+        }
+        // If this Ticket is already linked to a live Session, focus it instead of dispatching twice.
+        if self
+            .runtime
+            .controller()
+            .linked_sessions_by_ticket()
+            .contains_key(&ticket.id)
+        {
+            self.focus_ticket_by_id(&ticket.id, window, cx);
+            return;
+        }
+        self.tickets
+            .open_dispatch_launcher(ticket, self.runtime.controller());
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_ticket_dispatch(&mut self, cx: &mut Context<Self>) {
+        self.tickets.cancel_dispatch();
+        cx.notify();
+    }
+
+    pub(crate) fn select_dispatch_host(&mut self, host_id: HostId, cx: &mut Context<Self>) {
+        let is_launching = self
+            .tickets
+            .dispatch_launcher
+            .as_ref()
+            .is_some_and(|launcher| launcher.launching);
+        if is_launching {
+            return;
+        }
+        let host_kind = self
+            .runtime
+            .controller()
+            .hosts()
+            .iter()
+            .find(|host| host.id == host_id)
+            .map(|host| host.kind.clone());
+        let repo_slug = self
+            .tickets
+            .dispatch_launcher
+            .as_ref()
+            .map(|launcher| launcher.ticket.repository.clone());
+        let resolved_root = repo_slug.as_ref().and_then(|slug| {
+            self.tickets
+                .resolve_repo_root_for_host(slug, host_kind.as_ref())
+        });
+        if let Some(launcher) = &mut self.tickets.dispatch_launcher {
+            launcher.selected_host_id = host_id;
+            launcher.repo_root = resolved_root;
+            launcher.error = None;
+            launcher.recompute_preview();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_dispatch_agent(&mut self, agent: String, cx: &mut Context<Self>) {
+        if let Some(launcher) = &mut self.tickets.dispatch_launcher {
+            if launcher.launching {
+                return;
+            }
+            launcher.selected_agent = agent;
+            launcher.error = None;
+            launcher.recompute_preview();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn refresh_tickets(&mut self, cx: &mut Context<Self>) {
+        let local_dirs = self.collect_local_discovery_dirs();
+        let pinned_repos = self.tickets.config.watched_repos.clone();
+        let cached_discovered: Vec<RepoSlug> = self
+            .tickets
+            .local_discovered_repo_paths
+            .keys()
+            .cloned()
+            .collect();
+        let source = self.tickets.source.clone();
+
+        self.tickets.loading = true;
+        self.tickets.status_error = None;
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let fetch_result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut newly_discovered_paths: BTreeMap<RepoSlug, String> = BTreeMap::new();
+                    let mut dir_cache_updates: Vec<(String, Option<RepoSlug>)> = Vec::new();
+                    for dir in local_dirs {
+                        if let Some((slug, root)) = discover_git_repo_from_dir(&dir) {
+                            newly_discovered_paths.entry(slug.clone()).or_insert(root);
+                            dir_cache_updates.push((dir, Some(slug)));
+                        } else {
+                            dir_cache_updates.push((dir, None));
+                        }
+                    }
+
+                    let mut all_discovered = cached_discovered;
+                    for slug in newly_discovered_paths.keys() {
+                        if !all_discovered.contains(slug) {
+                            all_discovered.push(slug.clone());
+                        }
+                    }
+                    let watched_repos = merge_watched_repos(&pinned_repos, &all_discovered);
+
+                    let mut succeeded_repos: HashSet<RepoSlug> = HashSet::new();
+                    let mut fetched = Vec::new();
+                    let mut errors = Vec::new();
+                    for repo in &watched_repos {
+                        match source.list_open(repo).await {
+                            Ok(mut open_tickets) => {
+                                succeeded_repos.insert(repo.clone());
+                                fetched.append(&mut open_tickets);
+                            }
+                            Err(err) => {
+                                errors.push(err.to_string());
+                            }
+                        }
+                    }
+                    let combined_error = if errors.is_empty() {
+                        None
+                    } else {
+                        Some(errors.join(" | "))
+                    };
+                    (
+                        newly_discovered_paths,
+                        dir_cache_updates,
+                        succeeded_repos,
+                        fetched,
+                        combined_error,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                let (
+                    newly_discovered_paths,
+                    dir_cache_updates,
+                    succeeded_repos,
+                    mut fetched,
+                    combined_error,
+                ) = fetch_result;
+
+                for (slug, root) in newly_discovered_paths {
+                    shell
+                        .tickets
+                        .local_discovered_repo_paths
+                        .entry(slug)
+                        .or_insert(root);
+                }
+                for (dir, slug) in dir_cache_updates {
+                    shell.tickets.dir_repo_cache.insert(dir, slug);
+                }
+
+                // Preserve prior cached records for any repo whose refresh failed (RULE-025).
+                if !succeeded_repos.is_empty() || combined_error.is_none() {
+                    let mut merged: Vec<TicketRecord> = shell
+                        .tickets
+                        .records
+                        .iter()
+                        .filter(|existing| !succeeded_repos.contains(&existing.repository))
+                        .cloned()
+                        .collect();
+                    merged.append(&mut fetched);
+                    shell.tickets.records = merged;
+                }
+
+                shell.tickets.loading = false;
+                shell.tickets.status_error = combined_error;
+                shell.update_current_repo_from_active_session();
+                shell.sync_tickets_to_controller();
+                cx.notify();
+            });
+        });
+
+        self.tickets.refresh_task = Some(task);
+    }
+
+    pub(crate) fn confirm_ticket_dispatch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(launcher) = self.tickets.dispatch_launcher.as_mut() else {
+            return;
+        };
+        if launcher.launching {
+            return;
+        }
+        let plan = match &launcher.cached_preview {
+            Ok(plan) => plan.clone(),
+            Err(_) => return,
+        };
+        if self
+            .runtime
+            .controller()
+            .linked_sessions_by_ticket()
+            .contains_key(&plan.ticket_id)
+        {
+            let ticket_id = plan.ticket_id.clone();
+            self.tickets.cancel_dispatch();
+            self.focus_ticket_by_id(&ticket_id, window, cx);
+            return;
+        }
+        let Some(host) = self
+            .runtime
+            .controller()
+            .hosts()
+            .iter()
+            .find(|candidate| candidate.id == plan.host_id)
+            .cloned()
+        else {
+            launcher.error = Some(format!("Unknown Host `{}`", plan.host_id));
+            cx.notify();
+            return;
+        };
+
+        launcher.launching = true;
+        launcher.error = None;
+        self.tickets.dispatch_generation = self.tickets.dispatch_generation.wrapping_add(1);
+        let dispatch_generation = self.tickets.dispatch_generation;
+        let source = self.tickets.source.clone();
+        self.focus_handle.focus(window);
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let background_plan = plan.clone();
+            let background_host = host.clone();
+            let worktree_result = cx
+                .background_executor()
+                .spawn(async move { prepare_worktree_for_host(&background_plan, &background_host) })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                if shell.tickets.dispatch_generation != dispatch_generation {
+                    return;
+                }
+                match worktree_result {
+                    Ok(_) => {
+                        let login_shell = LocalPtySessionBackend::default_login_shell();
+                        let spawn_command =
+                            build_dispatch_spawn_command(&plan, &host, &login_shell);
+                        match shell.runtime.spawn_session(
+                            &plan.host_id,
+                            plan.session_title.clone(),
+                            spawn_command.program,
+                            spawn_command.args,
+                            spawn_command.working_directory,
+                        ) {
+                            Ok(session_id) => {
+                                if let Err(err) = shell.runtime.link_session_to_ticket(
+                                    session_id,
+                                    plan.ticket_id.clone(),
+                                    Some(plan.buddy_note.clone()),
+                                ) {
+                                    shell.tickets.status_error = Some(err.to_string());
+                                }
+                                shell.tickets.dispatch_launcher = None;
+                                shell.tickets.dispatch_task = None;
+                                shell.update_current_repo_from_active_session();
+                                shell.sync_tickets_to_controller();
+                                shell.last_error = None;
+                                shell.snapshot_dirty = true;
+                                shell.scroll_pixel_remainder = 0.0;
+
+                                // Claim the GitHub Issue asynchronously and surface any failure (RULE-025).
+                                let claim_repo = plan.repository.clone();
+                                let claim_number = plan.issue_number;
+                                let claim_task = cx.spawn(async move |this, cx| {
+                                    let claim_result = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            source.claim(&claim_repo, claim_number).await
+                                        })
+                                        .await;
+                                    if let Err(err) = claim_result {
+                                        let _ = this.update(cx, |shell, cx| {
+                                            shell.tickets.status_error =
+                                                Some(format!("Claim failed: {err}"));
+                                            cx.notify();
+                                        });
+                                    }
+                                });
+                                shell.tickets.claim_task = Some(claim_task);
+                            }
+                            Err(err) => {
+                                if let Some(active_launcher) = &mut shell.tickets.dispatch_launcher
+                                    && active_launcher.ticket.id == plan.ticket_id
+                                {
+                                    active_launcher.launching = false;
+                                    active_launcher.error = Some(err.to_string());
+                                }
+                            }
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        if let Some(active_launcher) = &mut shell.tickets.dispatch_launcher
+                            && active_launcher.ticket.id == plan.ticket_id
+                        {
+                            active_launcher.launching = false;
+                            active_launcher.error = Some(err.to_string());
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        });
+
+        self.tickets.dispatch_task = Some(task);
+    }
+
+    fn collect_local_discovery_dirs(&self) -> Vec<String> {
+        let controller = self.runtime.controller();
+        let mut dirs = Vec::new();
+        if let Ok(cwd) = std::env::current_dir()
+            && let Some(cwd_str) = cwd.to_str()
+        {
+            dirs.push(cwd_str.to_string());
+        }
+        for session in controller.sessions() {
+            let is_local = controller
+                .hosts()
+                .iter()
+                .find(|host| host.id == session.host_id)
+                .is_some_and(|host| host.kind == HostKind::Local);
+            if !is_local {
+                continue;
+            }
+            if let Some(dir) = &session.working_directory
+                && !dirs.contains(dir)
+            {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
+    }
+
+    fn update_current_repo_from_active_session(&mut self) {
+        let controller = self.runtime.controller();
+        let next_repo = controller
+            .active_session_id()
+            .and_then(|active_id| controller.session(active_id))
+            .and_then(|session| {
+                session
+                    .linked_ticket_id
+                    .as_ref()
+                    .and_then(RepoSlug::from_ticket_id)
+                    .or_else(|| {
+                        session
+                            .working_directory
+                            .as_ref()
+                            .and_then(|dir| self.tickets.dir_repo_cache.get(dir))
+                            .and_then(Clone::clone)
+                    })
+            })
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|cwd| cwd.to_str().map(ToString::to_string))
+                    .and_then(|cwd| self.tickets.dir_repo_cache.get(&cwd))
+                    .and_then(Clone::clone)
+            });
+
+        self.tickets.current_repo = next_repo;
+        self.tickets.rebuild_grouped(self.runtime.controller());
+    }
+
+    fn sync_tickets_to_controller(&mut self) {
+        let linked = self.runtime.controller().linked_sessions_by_ticket();
+        let all_grouped = group_tickets(
+            &self.tickets.records,
+            &linked,
+            TicketFilter::AllWatchedRepos,
+            None,
+        );
+        let domain_tickets = all_grouped
+            .frontier
+            .iter()
+            .chain(all_grouped.active.iter())
+            .chain(all_grouped.blocked.iter())
+            .map(|ticket| {
+                ticket
+                    .record
+                    .to_domain_ticket(ticket.state, ticket.linked_session_id)
+            })
+            .collect();
+        self.runtime.sync_tickets(domain_tickets);
+        self.tickets.rebuild_grouped(self.runtime.controller());
     }
 
     pub(crate) fn toggle_keep_alive(&mut self, cx: &mut Context<Self>) {
@@ -651,6 +1108,34 @@ impl CockpitShell {
             return;
         }
 
+        if self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::Tickets)
+            && self.tickets.has_open_dispatch_launcher()
+        {
+            if !modifiers.control && !modifiers.alt && !modifiers.shift {
+                match keystroke.key.as_str() {
+                    "enter" => {
+                        self.confirm_ticket_dispatch(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "escape" => {
+                        self.cancel_ticket_dispatch(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    _ => {
+                        // Prevent stray unmodified keys from typing blindly into the terminal while confirming Dispatch.
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
         let input = TerminalKeyInput {
             key: keystroke.key.clone(),
             key_char: keystroke.key_char.clone(),
@@ -696,6 +1181,7 @@ impl CockpitShell {
                     if self.runtime.focus_previous_session().is_some() {
                         self.snapshot_dirty = true;
                         self.scroll_pixel_remainder = 0.0;
+                        self.update_current_repo_from_active_session();
                         self.focus_handle.focus(window);
                         cx.notify();
                     }
@@ -705,6 +1191,7 @@ impl CockpitShell {
                     if self.runtime.focus_next_session().is_some() {
                         self.snapshot_dirty = true;
                         self.scroll_pixel_remainder = 0.0;
+                        self.update_current_repo_from_active_session();
                         self.focus_handle.focus(window);
                         cx.notify();
                     }
@@ -732,6 +1219,7 @@ impl CockpitShell {
                         self.last_error = None;
                         self.snapshot_dirty = true;
                         self.scroll_pixel_remainder = 0.0;
+                        self.update_current_repo_from_active_session();
                         self.focus_handle.focus(window);
                         cx.notify();
                     }
@@ -1085,7 +1573,9 @@ impl Render for CockpitShell {
                         ))
                     }),
             )
-            .when(tickets_visible, |el| el.child(render_tickets_panel()))
+            .when(tickets_visible, |el| {
+                el.child(render_tickets_panel(controller, &self.tickets, cx))
+            })
     }
 }
 

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::controller::CockpitController;
-use crate::domain::{Host, HostId, PanelSlot, SessionId, SessionStatus};
+use crate::domain::{Host, HostId, PanelSlot, SessionId, SessionStatus, Ticket, TicketId};
 use crate::error::CoreError;
 use crate::input::{TerminalKeyInput, encode_key_input, encode_paste_bytes};
 use crate::session_backend::{SessionBackend, SessionOutputEvent, SessionSpawnConfig};
@@ -244,6 +244,27 @@ where
     /// Toggles visibility of a modular Panel slot.
     pub fn toggle_panel(&mut self, slot: PanelSlot) -> Result<bool, CoreError> {
         self.controller.toggle_panel(slot)
+    }
+
+    /// Synchronizes open Tickets into controller state while preserving Session bindings.
+    pub fn sync_tickets(&mut self, tickets: Vec<Ticket>) {
+        self.controller.sync_tickets(tickets);
+    }
+
+    /// Binds a live Session, a Ticket, and the Session's Buddy note.
+    pub fn link_session_to_ticket(
+        &mut self,
+        session_id: SessionId,
+        ticket_id: TicketId,
+        buddy_note: Option<String>,
+    ) -> Result<(), CoreError> {
+        self.controller
+            .link_session_to_ticket(session_id, ticket_id, buddy_note)
+    }
+
+    /// Focuses the Session linked to `ticket_id`.
+    pub fn focus_ticket_session(&mut self, ticket_id: &TicketId) -> Result<SessionId, CoreError> {
+        self.controller.focus_ticket_session(ticket_id)
     }
 
     /// Encodes a keyboard press for the active Session and writes the VT bytes to its PTY.
