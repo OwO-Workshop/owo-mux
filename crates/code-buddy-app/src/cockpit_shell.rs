@@ -3,10 +3,10 @@ use std::time::{Duration, Instant};
 use std::collections::{BTreeMap, HashSet};
 
 use code_buddy_core::{
-    BuddyStateController, CockpitRuntime, CodeBuddyConfig, CoreError, Host, HostId, HostKind,
-    KeepAliveController, KeyModifiers, PanelSlot, RepoSlug, SessionId, TerminalKeyInput,
-    TerminalScroll, TerminalSize, TerminalSnapshot, TicketFilter, TicketId, TicketRecord,
-    TicketsConfig, group_tickets, merge_watched_repos,
+    CockpitRuntime, CodeBuddyConfig, CoreError, Host, HostId, HostKind, KeepAliveController,
+    KeyModifiers, PanelSlot, RepoSlug, SessionId, TerminalKeyInput, TerminalScroll, TerminalSize,
+    TerminalSnapshot, TicketFilter, TicketId, TicketRecord, TicketsConfig, group_tickets,
+    merge_watched_repos,
 };
 use gpui::{
     Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, Pixels, ScrollDelta,
@@ -14,14 +14,14 @@ use gpui::{
 };
 
 use crate::JumpNextAttention;
-use crate::buddy_sprites::BuddySpriteAtlas;
 use crate::gh_tickets::load_tickets_config;
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_power::MacOsPowerAssertion;
 use crate::panels::{
-    ArtifactPanelHost, TicketsPanelState, render_artifact_panel, render_buddies_sliver_panel,
-    render_keep_alive_popover, render_sidebar_panel, render_tickets_panel,
+    ArtifactPanelHost, BuddiesSliverState, TicketsPanelState, render_artifact_panel,
+    render_buddies_sliver_panel, render_keep_alive_popover, render_sidebar_panel,
+    render_tickets_panel,
 };
 use crate::remote_tmux::{MultiHostSessionBackend, RemoteTmuxSessionBackend};
 use crate::terminal_canvas::{
@@ -69,9 +69,8 @@ type LiveRuntime = CockpitRuntime<MultiHostSessionBackend, GhosttyTerminalBacken
 /// 4. Collapsible Right Tickets Panel
 pub struct CockpitShell {
     runtime: LiveRuntime,
-    buddy_controller: BuddyStateController,
-    buddy_sprites: BuddySpriteAtlas,
-    last_buddy_frame_signature: u64,
+    buddies: BuddiesSliverState,
+    window_is_active: bool,
     keep_alive: KeepAliveController<MacOsPowerAssertion>,
     keep_alive_popover_open: bool,
     keep_alive_error: Option<String>,
@@ -164,7 +163,8 @@ impl CockpitShell {
         {
             last_error = Some(err.to_string());
         }
-        if let Err(err) = runtime.set_window_focused(window.is_window_active())
+        let window_is_active = window.is_window_active();
+        if let Err(err) = runtime.set_window_focused(window_is_active)
             && last_error.is_none()
         {
             last_error = Some(err.to_string());
@@ -177,6 +177,7 @@ impl CockpitShell {
 
         let activation_subscription = cx.observe_window_activation(window, |shell, window, cx| {
             let is_active = window.is_window_active();
+            shell.window_is_active = is_active;
             if let Err(err) = shell.runtime.set_window_focused(is_active) {
                 shell.last_error = Some(err.to_string());
             }
@@ -216,11 +217,11 @@ impl CockpitShell {
                         shell.power_poll_ticks = 0;
                     }
 
-                    let buddy_signature = shell
-                        .buddy_controller
-                        .frame_signature(shell.runtime.controller(), now_ms);
-                    if buddy_signature != shell.last_buddy_frame_signature {
-                        shell.last_buddy_frame_signature = buddy_signature;
+                    if shell.window_is_active
+                        && shell
+                            .buddies
+                            .poll_frame_changed(shell.runtime.controller(), now_ms)
+                    {
                         should_notify = true;
                     }
 
@@ -270,9 +271,8 @@ impl CockpitShell {
 
         let mut shell = Self {
             runtime,
-            buddy_controller: BuddyStateController::new(),
-            buddy_sprites: BuddySpriteAtlas::new(),
-            last_buddy_frame_signature: 0,
+            buddies: BuddiesSliverState::new(),
+            window_is_active,
             keep_alive,
             keep_alive_popover_open: false,
             keep_alive_error: None,
@@ -401,11 +401,13 @@ impl CockpitShell {
     }
 
     pub(crate) fn close_session_by_id(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
-        if let Err(err) = self.runtime.close_session(session_id) {
+        let close_result = self.runtime.close_session(session_id);
+        self.buddies
+            .controller
+            .prune_closed_sessions(self.runtime.controller().sessions());
+        if let Err(err) = close_result {
             self.last_error = Some(err.to_string());
         } else {
-            self.buddy_controller
-                .prune_closed_sessions(self.runtime.controller().sessions());
             self.last_error = None;
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
@@ -1535,8 +1537,7 @@ impl Render for CockpitShell {
         let now_ms = self.elapsed_ms();
         let buddies_panel = render_buddies_sliver_panel(
             controller,
-            &self.buddy_controller,
-            &mut self.buddy_sprites,
+            &mut self.buddies,
             now_ms,
             &keep_alive_summary,
             popover_open,

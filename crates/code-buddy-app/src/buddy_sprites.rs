@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -15,27 +15,40 @@ pub const BUDDY_SPRITE_UPSCALE_FACTOR: u32 = 4;
 /// Target Retina physical pixel dimension (`16 * 4 = 64` px) for nearest-neighbor sprite buffers.
 const TARGET_RETINA_SPRITE_PX: u32 = BUDDY_SPRITE_GRID_SIZE as u32 * BUDDY_SPRITE_UPSCALE_FACTOR;
 /// Maximum allowed output width or height after upscaling to bound memory usage.
-const MAX_UPSCALED_SPRITE_DIM: u32 = 512;
+pub const MAX_UPSCALED_SPRITE_DIM: u32 = 512;
 /// Maximum number of cached custom sprite textures retained in `BuddySpriteAtlas`.
-const MAX_CACHED_CUSTOM_SPRITES: usize = 64;
+pub const MAX_CACHED_CUSTOM_SPRITES: usize = 64;
 /// Number of bytes per RGBA pixel.
 const RGBA_BYTES_PER_PIXEL: usize = 4;
 /// Maximum raw bytes carried by a single uncompressed DEFLATE stored block (RFC 1951).
 const MAX_DEFLATE_STORED_BLOCK_LEN: usize = u16::MAX as usize;
 /// Standard 8-byte PNG file signature (RFC 2083).
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+/// Fixed byte length of a PNG IHDR chunk payload (width, height, bit depth, color type, compression, filter, interlace).
+const PNG_IHDR_PAYLOAD_LEN: usize = 13;
+/// Byte overhead for PNG headers and IHDR/IDAT/IEND framing when pre-sizing output vectors.
+const PNG_FRAMING_OVERHEAD_BYTES: usize = 64;
 /// PNG bit depth (8 bits per RGBA channel).
 const PNG_BIT_DEPTH_8: u8 = 8;
 /// PNG color type 6 (Truecolour with alpha — RGBA).
 const PNG_COLOR_TYPE_RGBA: u8 = 6;
-/// PNG filter method 0 (None) prepended to each scanline.
-const PNG_FILTER_NONE: u8 = 0;
+/// PNG compression method 0 (standard zlib/deflate).
+const PNG_COMPRESSION_DEFLATE: u8 = 0;
+/// PNG filter method 0 (adaptive 5-filter scheme).
+const PNG_FILTER_METHOD_ADAPTIVE: u8 = 0;
+/// PNG interlace method 0 (non-interlaced scanlines).
+const PNG_INTERLACE_NONE: u8 = 0;
+/// PNG scanline filter type 0 (None) prepended to each row.
+const PNG_SCANLINE_FILTER_NONE: u8 = 0;
 /// Zlib header bytes (`CMF=0x78` deflate/32K window, `FLG=0x01` valid FCHECK).
 const ZLIB_HEADER_UNCOMPRESSED: [u8; 2] = [0x78, 0x01];
 /// IEEE 802.3 reflected CRC-32 polynomial used by PNG chunks.
 const CRC32_POLYNOMIAL: u32 = 0xEDB8_8320;
 /// Prime modulus for zlib Adler-32 checksums (RFC 1950).
 const ADLER32_MODULO: u32 = 65_521;
+/// Total number of built-in animation slots across all species, poses, and frames.
+const BUILTIN_SLOT_COUNT: usize =
+    BuddySpecies::ALL.len() * BuddyPose::ALL.len() * BUDDY_ANIMATION_FRAME_COUNT;
 
 /// Raw RGBA pixel buffer produced by pixel-art synthesis or nearest-neighbor upscaling.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,10 +92,13 @@ impl fmt::Display for SpriteError {
 
 impl std::error::Error for SpriteError {}
 
-/// Pre-upscaled GPUI image cache for all built-in Buddy species/poses/frames plus custom sprites.
+/// Lazy, pre-upscaled GPUI image cache for built-in Buddy species/poses/frames plus custom sprites.
 pub struct BuddySpriteAtlas {
-    builtin_frames: Vec<Arc<Image>>,
+    builtin_frames: Vec<Option<Arc<Image>>>,
+    warmed_poses: [[bool; BuddyPose::ALL.len()]; BuddySpecies::ALL.len()],
     custom_cache: HashMap<u64, Arc<Image>>,
+    custom_order: VecDeque<u64>,
+    evicted_custom_images: Vec<Arc<Image>>,
 }
 
 impl Default for BuddySpriteAtlas {
@@ -92,36 +108,20 @@ impl Default for BuddySpriteAtlas {
 }
 
 impl BuddySpriteAtlas {
-    /// Pre-synthesizes and integer-upscales every built-in Buddy animation frame into cached GPUI images.
+    /// Creates an empty sprite atlas that synthesizes and caches built-in frames lazily on demand.
     pub fn new() -> Self {
-        let total = BuddySpecies::ALL.len() * BuddyPose::ALL.len() * BUDDY_ANIMATION_FRAME_COUNT;
-        let mut builtin_frames = Vec::with_capacity(total);
-
-        for species in BuddySpecies::ALL {
-            for pose in BuddyPose::ALL {
-                for frame_index in 0..BUDDY_ANIMATION_FRAME_COUNT {
-                    let base = render_buddy_base_sprite(species, pose, frame_index);
-                    let image = build_gpui_image_from_rgba(
-                        &base.rgba,
-                        base.width,
-                        base.height,
-                        BUDDY_SPRITE_UPSCALE_FACTOR,
-                    )
-                    .unwrap_or_else(|_| Arc::new(Image::empty()));
-                    builtin_frames.push(image);
-                }
-            }
-        }
-
         Self {
-            builtin_frames,
+            builtin_frames: vec![None; BUILTIN_SLOT_COUNT],
+            warmed_poses: [[false; BuddyPose::ALL.len()]; BuddySpecies::ALL.len()],
             custom_cache: HashMap::new(),
+            custom_order: VecDeque::new(),
+            evicted_custom_images: Vec::new(),
         }
     }
 
     /// Returns the cached pre-upscaled GPUI image for a built-in species, pose, and animation frame.
     pub fn builtin_image(
-        &self,
+        &mut self,
         species: BuddySpecies,
         pose: BuddyPose,
         frame_index: usize,
@@ -130,39 +130,90 @@ impl BuddySpriteAtlas {
         let slot = (species_index(species) * BuddyPose::ALL.len() + pose.index())
             * BUDDY_ANIMATION_FRAME_COUNT
             + wrapped_frame;
-        self.builtin_frames
-            .get(slot)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(Image::empty()))
+
+        if let Some(cached) = self.builtin_frames.get(slot).and_then(Option::as_ref) {
+            return Arc::clone(cached);
+        }
+
+        let built = build_builtin_gpui_image(species, pose, wrapped_frame);
+        if let Some(entry) = self.builtin_frames.get_mut(slot) {
+            *entry = Some(Arc::clone(&built));
+        }
+        built
     }
 
-    /// Returns all 4 cached frames for `(species, pose)` so callers can pre-warm the GPU atlas.
-    pub fn pose_frames(&self, species: BuddySpecies, pose: BuddyPose) -> [Arc<Image>; 4] {
-        [
+    /// Returns all animation frames for `(species, pose)` on the first call for that pair so callers
+    /// can pre-warm GPUI's Metal atlas once without redundant per-render asset lookups.
+    pub fn take_pose_frames_to_warm(
+        &mut self,
+        species: BuddySpecies,
+        pose: BuddyPose,
+    ) -> Option<[Arc<Image>; BUDDY_ANIMATION_FRAME_COUNT]> {
+        let s_idx = species_index(species);
+        let p_idx = pose.index();
+        if self.warmed_poses[s_idx][p_idx] {
+            return None;
+        }
+        self.warmed_poses[s_idx][p_idx] = true;
+        Some([
             self.builtin_image(species, pose, 0),
             self.builtin_image(species, pose, 1),
             self.builtin_image(species, pose, 2),
             self.builtin_image(species, pose, 3),
-        ]
+        ])
     }
 
     /// Returns a cached integer-upscaled GPUI image for a validated custom RGBA sprite grid.
+    ///
+    /// Note: power-of-two pixel-art dimensions (4, 8, 16, 32, 64) map to exact 1:1 Retina 64x64 pixels;
+    /// arbitrary non-divisor sizes pick the largest integer factor fitting inside 64 px.
     pub fn custom_image(&mut self, grid: &CustomSpriteGrid) -> Result<Arc<Image>, SpriteError> {
-        if let Some(cached) = self.custom_cache.get(&grid.content_hash) {
+        let content_hash = grid.content_hash();
+        if let Some(cached) = self.custom_cache.get(&content_hash) {
             return Ok(Arc::clone(cached));
         }
 
-        let max_side = grid.width.max(grid.height).max(1);
+        let max_side = grid.width().max(grid.height()).max(1);
         let integer_scale = (TARGET_RETINA_SPRITE_PX / max_side).max(1);
-        let image = build_gpui_image_from_rgba(&grid.rgba, grid.width, grid.height, integer_scale)?;
+        let image =
+            build_gpui_image_from_rgba(grid.rgba(), grid.width(), grid.height(), integer_scale)?;
 
-        if self.custom_cache.len() >= MAX_CACHED_CUSTOM_SPRITES {
-            self.custom_cache.clear();
+        while self.custom_cache.len() >= MAX_CACHED_CUSTOM_SPRITES {
+            if let Some(oldest_hash) = self.custom_order.pop_front() {
+                if let Some(evicted) = self.custom_cache.remove(&oldest_hash) {
+                    self.evicted_custom_images.push(evicted);
+                }
+            } else {
+                break;
+            }
         }
-        self.custom_cache
-            .insert(grid.content_hash, Arc::clone(&image));
+        self.custom_order.push_back(content_hash);
+        self.custom_cache.insert(content_hash, Arc::clone(&image));
         Ok(image)
     }
+
+    /// Drains any evicted custom sprite images so the GPUI view can release them from the asset cache.
+    pub fn drain_evicted_custom_images(&mut self) -> Vec<Arc<Image>> {
+        std::mem::take(&mut self.evicted_custom_images)
+    }
+}
+
+/// Structurally infallible pipeline for built-in 16x16 -> 64x64 Buddy sprites.
+fn build_builtin_gpui_image(
+    species: BuddySpecies,
+    pose: BuddyPose,
+    frame_index: usize,
+) -> Arc<Image> {
+    let base = render_buddy_base_sprite(species, pose, frame_index);
+    let upscaled = upscale_nearest_rgba_unchecked(
+        &base.rgba,
+        BUDDY_SPRITE_GRID_SIZE,
+        BUDDY_SPRITE_GRID_SIZE,
+        BUDDY_SPRITE_UPSCALE_FACTOR as usize,
+    );
+    let png_bytes =
+        encode_rgba_png_unchecked(&upscaled, TARGET_RETINA_SPRITE_PX, TARGET_RETINA_SPRITE_PX);
+    Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes))
 }
 
 fn build_gpui_image_from_rgba(
@@ -217,26 +268,43 @@ pub fn upscale_nearest_rgba(
         });
     }
 
-    let dst_len = checked_rgba_byte_len(dst_width, dst_height)?;
-    let mut dst_rgba = vec![0u8; dst_len];
+    let _dst_len = checked_rgba_byte_len(dst_width, dst_height)?;
+    let dst_rgba = upscale_nearest_rgba_unchecked(
+        src_rgba,
+        src_width as usize,
+        src_height as usize,
+        scale as usize,
+    );
 
-    let src_w = src_width as usize;
-    let src_h = src_height as usize;
-    let dst_w = dst_width as usize;
-    let scale_usize = scale as usize;
+    Ok(RgbaSpriteBuffer {
+        width: dst_width,
+        height: dst_height,
+        rgba: dst_rgba,
+    })
+}
+
+fn upscale_nearest_rgba_unchecked(
+    src_rgba: &[u8],
+    src_w: usize,
+    src_h: usize,
+    scale: usize,
+) -> Vec<u8> {
+    let dst_w = src_w * scale;
+    let dst_h = src_h * scale;
+    let mut dst_rgba = vec![0u8; dst_w * dst_h * RGBA_BYTES_PER_PIXEL];
 
     for sy in 0..src_h {
         let src_row_offset = sy * src_w * RGBA_BYTES_PER_PIXEL;
-        let dst_block_y = sy * scale_usize;
+        let dst_block_y = sy * scale;
 
         for sx in 0..src_w {
             let src_px_offset = src_row_offset + sx * RGBA_BYTES_PER_PIXEL;
             let pixel = &src_rgba[src_px_offset..src_px_offset + RGBA_BYTES_PER_PIXEL];
-            let dst_block_x = sx * scale_usize;
+            let dst_block_x = sx * scale;
 
-            for dy in 0..scale_usize {
+            for dy in 0..scale {
                 let row_start = (dst_block_y + dy) * dst_w * RGBA_BYTES_PER_PIXEL;
-                for dx in 0..scale_usize {
+                for dx in 0..scale {
                     let dst_px_offset = row_start + (dst_block_x + dx) * RGBA_BYTES_PER_PIXEL;
                     dst_rgba[dst_px_offset..dst_px_offset + RGBA_BYTES_PER_PIXEL]
                         .copy_from_slice(pixel);
@@ -245,11 +313,7 @@ pub fn upscale_nearest_rgba(
         }
     }
 
-    Ok(RgbaSpriteBuffer {
-        width: dst_width,
-        height: dst_height,
-        rgba: dst_rgba,
-    })
+    dst_rgba
 }
 
 /// Encodes an RGBA pixel buffer into a standard 8-bit RGBA PNG using uncompressed DEFLATE blocks.
@@ -269,39 +333,36 @@ pub fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, 
         });
     }
 
-    let row_bytes = (width as usize)
-        .checked_mul(RGBA_BYTES_PER_PIXEL)
-        .ok_or(SpriteError::ArithmeticOverflow)?;
-    let raw_scanlines_len = (height as usize)
-        .checked_mul(
-            row_bytes
-                .checked_add(1)
-                .ok_or(SpriteError::ArithmeticOverflow)?,
-        )
-        .ok_or(SpriteError::ArithmeticOverflow)?;
+    Ok(encode_rgba_png_unchecked(rgba, width, height))
+}
+
+fn encode_rgba_png_unchecked(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let row_bytes = width as usize * RGBA_BYTES_PER_PIXEL;
+    let raw_scanlines_len = height as usize * (row_bytes + 1);
     let mut scanlines = Vec::with_capacity(raw_scanlines_len);
     for row in rgba.chunks_exact(row_bytes) {
-        scanlines.push(PNG_FILTER_NONE);
+        scanlines.push(PNG_SCANLINE_FILTER_NONE);
         scanlines.extend_from_slice(row);
     }
 
     let zlib_payload = wrap_zlib_uncompressed(&scanlines);
 
-    let mut ihdr = Vec::with_capacity(13);
+    let mut ihdr = Vec::with_capacity(PNG_IHDR_PAYLOAD_LEN);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
     ihdr.push(PNG_BIT_DEPTH_8);
     ihdr.push(PNG_COLOR_TYPE_RGBA);
-    ihdr.push(0); // Compression method: deflate
-    ihdr.push(0); // Filter method: adaptive
-    ihdr.push(0); // Interlace method: none
+    ihdr.push(PNG_COMPRESSION_DEFLATE);
+    ihdr.push(PNG_FILTER_METHOD_ADAPTIVE);
+    ihdr.push(PNG_INTERLACE_NONE);
 
-    let mut png = Vec::with_capacity(PNG_SIGNATURE.len() + 64 + zlib_payload.len());
+    let mut png =
+        Vec::with_capacity(PNG_SIGNATURE.len() + PNG_FRAMING_OVERHEAD_BYTES + zlib_payload.len());
     png.extend_from_slice(&PNG_SIGNATURE);
-    append_png_chunk(&mut png, *b"IHDR", &ihdr)?;
-    append_png_chunk(&mut png, *b"IDAT", &zlib_payload)?;
-    append_png_chunk(&mut png, *b"IEND", &[])?;
-    Ok(png)
+    append_png_chunk(&mut png, *b"IHDR", &ihdr);
+    append_png_chunk(&mut png, *b"IDAT", &zlib_payload);
+    append_png_chunk(&mut png, *b"IEND", &[]);
+    png
 }
 
 fn checked_rgba_byte_len(width: u32, height: u32) -> Result<usize, SpriteError> {
@@ -325,7 +386,8 @@ fn wrap_zlib_uncompressed(data: &[u8]) -> Vec<u8> {
         let mut chunks = data.chunks(MAX_DEFLATE_STORED_BLOCK_LEN).peekable();
         while let Some(chunk) = chunks.next() {
             let is_final = chunks.peek().is_none();
-            let block_len = chunk.len() as u16;
+            // Chunk length is bounded by MAX_DEFLATE_STORED_BLOCK_LEN == u16::MAX.
+            let block_len = u16::try_from(chunk.len()).unwrap_or(u16::MAX);
             out.push(u8::from(is_final));
             out.extend_from_slice(&block_len.to_le_bytes());
             out.extend_from_slice(&(!block_len).to_le_bytes());
@@ -338,18 +400,14 @@ fn wrap_zlib_uncompressed(data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn append_png_chunk(
-    out: &mut Vec<u8>,
-    chunk_type: [u8; 4],
-    data: &[u8],
-) -> Result<(), SpriteError> {
-    let len = u32::try_from(data.len()).map_err(|_| SpriteError::ArithmeticOverflow)?;
+fn append_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+    // Validated sprite PNG chunks (<= 512x512 RGBA ~ 1 MiB) always fit comfortably inside u32::MAX.
+    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&chunk_type);
     out.extend_from_slice(data);
     let crc = crc32_png(&chunk_type, data);
     out.extend_from_slice(&crc.to_be_bytes());
-    Ok(())
 }
 
 fn adler32(bytes: &[u8]) -> u32 {
@@ -380,18 +438,31 @@ fn crc32_png(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
 
 type Rgba = [u8; 4];
 
+/// Pure opaque white used for frog/owl eye sclera and alarmed eye rings.
 const WHITE: Rgba = [255, 255, 255, 255];
+/// Deep charcoal pupil color for readable eyes against bright facial markings.
 const EYE_BLACK: Rgba = [24, 28, 38, 255];
+/// Dark slate base color for the tiny Typing-pose keyboard deck.
 const KEYBOARD_DECK: Rgba = [38, 46, 66, 255];
+/// Top bezel highlight for the Typing-pose keyboard deck.
 const KEYBOARD_BORDER: Rgba = [64, 78, 108, 255];
+/// Emerald key glow accent alternating during `BuddyPose::Typing`.
 const KEY_GLOW_A: Rgba = [52, 211, 153, 255];
+/// Sky-cyan key glow accent alternating during `BuddyPose::Typing`.
 const KEY_GLOW_B: Rgba = [56, 189, 248, 255];
+/// Amber alert color for the waving `!` indicator (`BuddyPose::Waving`).
 const ALERT_AMBER: Rgba = [251, 191, 36, 255];
+/// Warm cream flash highlight alternating on the waving `!` glyph.
 const ALERT_CREAM: Rgba = [255, 247, 214, 255];
+/// Soft icy blue for drifting `zZz` glyphs (`BuddyPose::Snoozing`).
 const SLEEP_BLUE: Rgba = [147, 197, 253, 255];
+/// Muted silver-blue trailing highlight for `BuddyPose::Snoozing`.
 const SLEEP_PALE: Rgba = [203, 213, 225, 255];
+/// Crimson alert color for error sparks and `!` (`BuddyPose::Alarmed`).
 const ALARM_RED: Rgba = [248, 113, 113, 255];
+/// Bright coral flash highlight alternating on alarmed sparks.
 const ALARM_BRIGHT: Rgba = [254, 202, 202, 255];
+/// Leaf green stem pixel perched atop the Capybara's yuzu fruit.
 const YUZU_LEAF: Rgba = [102, 187, 106, 255];
 
 #[derive(Clone, Copy)]
@@ -515,7 +586,7 @@ pub fn render_buddy_base_sprite(
 fn draw_species_body(
     canvas: &mut PixelCanvas,
     species: BuddySpecies,
-    p: SpeciesPalette,
+    palette: SpeciesPalette,
     dx: i32,
     dy: i32,
     frame: usize,
@@ -524,114 +595,114 @@ fn draw_species_body(
         BuddySpecies::RedPanda => {
             // Striped bushy tail wagging subtly on the left.
             let tail_shift = if frame.is_multiple_of(2) { 0 } else { -1 };
-            canvas.rect(dx + 1, dy + 8 + tail_shift, 2, 5, p.primary);
-            canvas.set(dx + 1, dy + 9 + tail_shift, p.dark);
-            canvas.set(dx + 2, dy + 11 + tail_shift, p.dark);
+            canvas.rect(dx + 1, dy + 8 + tail_shift, 2, 5, palette.primary);
+            canvas.set(dx + 1, dy + 9 + tail_shift, palette.dark);
+            canvas.set(dx + 2, dy + 11 + tail_shift, palette.dark);
             // Rounded ears with cream rims.
-            canvas.rect(dx + 3, dy + 2, 3, 2, p.dark);
-            canvas.set(dx + 3, dy + 2, p.secondary);
-            canvas.rect(dx + 9, dy + 2, 3, 2, p.dark);
-            canvas.set(dx + 11, dy + 2, p.secondary);
+            canvas.rect(dx + 3, dy + 2, 3, 2, palette.dark);
+            canvas.set(dx + 3, dy + 2, palette.secondary);
+            canvas.rect(dx + 9, dy + 2, 3, 2, palette.dark);
+            canvas.set(dx + 11, dy + 2, palette.secondary);
             // Head + cream cheek patches + eyebrow spots.
-            canvas.rect(dx + 3, dy + 4, 9, 5, p.primary);
-            canvas.rect(dx + 3, dy + 7, 2, 2, p.secondary);
-            canvas.rect(dx + 10, dy + 7, 2, 2, p.secondary);
-            canvas.set(dx + 5, dy + 5, p.secondary);
-            canvas.set(dx + 9, dy + 5, p.secondary);
-            canvas.rect(dx + 6, dy + 7, 3, 2, p.secondary);
-            canvas.set(dx + 7, dy + 7, p.dark);
+            canvas.rect(dx + 3, dy + 4, 9, 5, palette.primary);
+            canvas.rect(dx + 3, dy + 7, 2, 2, palette.secondary);
+            canvas.rect(dx + 10, dy + 7, 2, 2, palette.secondary);
+            canvas.set(dx + 5, dy + 5, palette.secondary);
+            canvas.set(dx + 9, dy + 5, palette.secondary);
+            canvas.rect(dx + 6, dy + 7, 3, 2, palette.secondary);
+            canvas.set(dx + 7, dy + 7, palette.dark);
             // Body with dark cocoa belly.
-            canvas.rect(dx + 4, dy + 9, 7, 4, p.primary);
-            canvas.rect(dx + 5, dy + 10, 5, 3, p.dark);
+            canvas.rect(dx + 4, dy + 9, 7, 4, palette.primary);
+            canvas.rect(dx + 5, dy + 10, 5, 3, palette.dark);
         }
         BuddySpecies::Cat => {
             // Curling tail on left.
             let tail_y = if frame.is_multiple_of(2) { 6 } else { 7 };
-            canvas.rect(dx + 1, dy + tail_y, 2, 6, p.primary);
-            canvas.set(dx + 1, dy + tail_y, p.secondary);
+            canvas.rect(dx + 1, dy + tail_y, 2, 6, palette.primary);
+            canvas.set(dx + 1, dy + tail_y, palette.secondary);
             // Pointed triangular ears with pink insides.
-            canvas.set(dx + 3, dy + 1, p.primary);
-            canvas.rect(dx + 3, dy + 2, 2, 2, p.primary);
-            canvas.set(dx + 4, dy + 3, p.accent);
-            canvas.set(dx + 11, dy + 1, p.primary);
-            canvas.rect(dx + 10, dy + 2, 2, 2, p.primary);
-            canvas.set(dx + 10, dy + 3, p.accent);
+            canvas.set(dx + 3, dy + 1, palette.primary);
+            canvas.rect(dx + 3, dy + 2, 2, 2, palette.primary);
+            canvas.set(dx + 4, dy + 3, palette.accent);
+            canvas.set(dx + 11, dy + 1, palette.primary);
+            canvas.rect(dx + 10, dy + 2, 2, 2, palette.primary);
+            canvas.set(dx + 10, dy + 3, palette.accent);
             // Head + forehead tabby stripes + whiskers.
-            canvas.rect(dx + 3, dy + 4, 9, 5, p.primary);
-            canvas.set(dx + 6, dy + 4, p.dark);
-            canvas.set(dx + 8, dy + 4, p.dark);
-            canvas.rect(dx + 5, dy + 7, 5, 2, p.secondary);
-            canvas.set(dx + 7, dy + 7, p.accent);
-            canvas.set(dx + 2, dy + 7, p.secondary);
-            canvas.set(dx + 12, dy + 7, p.secondary);
+            canvas.rect(dx + 3, dy + 4, 9, 5, palette.primary);
+            canvas.set(dx + 6, dy + 4, palette.dark);
+            canvas.set(dx + 8, dy + 4, palette.dark);
+            canvas.rect(dx + 5, dy + 7, 5, 2, palette.secondary);
+            canvas.set(dx + 7, dy + 7, palette.accent);
+            canvas.set(dx + 2, dy + 7, palette.secondary);
+            canvas.set(dx + 12, dy + 7, palette.secondary);
             // Body with cream chest.
-            canvas.rect(dx + 4, dy + 9, 7, 4, p.primary);
-            canvas.rect(dx + 6, dy + 9, 3, 4, p.secondary);
+            canvas.rect(dx + 4, dy + 9, 7, 4, palette.primary);
+            canvas.rect(dx + 6, dy + 9, 3, 4, palette.secondary);
         }
         BuddySpecies::Frog => {
             // Top-mounted frog eye domes.
-            canvas.rect(dx + 3, dy + 2, 3, 3, p.primary);
-            canvas.rect(dx + 9, dy + 2, 3, 3, p.primary);
+            canvas.rect(dx + 3, dy + 2, 3, 3, palette.primary);
+            canvas.rect(dx + 9, dy + 2, 3, 3, palette.primary);
             // Wide frog head + rosy cheeks.
-            canvas.rect(dx + 2, dy + 5, 11, 4, p.primary);
-            canvas.set(dx + 3, dy + 7, p.accent);
-            canvas.set(dx + 11, dy + 7, p.accent);
+            canvas.rect(dx + 2, dy + 5, 11, 4, palette.primary);
+            canvas.set(dx + 3, dy + 7, palette.accent);
+            canvas.set(dx + 11, dy + 7, palette.accent);
             // Plump body + lime belly.
-            canvas.rect(dx + 3, dy + 9, 9, 4, p.primary);
-            canvas.rect(dx + 5, dy + 9, 5, 4, p.secondary);
+            canvas.rect(dx + 3, dy + 9, 9, 4, palette.primary);
+            canvas.rect(dx + 5, dy + 9, 5, 4, palette.secondary);
         }
         BuddySpecies::Fox => {
             // Fluffy white-tipped tail on left.
             let tail_shift = if frame.is_multiple_of(2) { 0 } else { 1 };
-            canvas.rect(dx + 1, dy + 7 + tail_shift, 2, 5, p.primary);
-            canvas.rect(dx + 1, dy + 7 + tail_shift, 2, 2, p.secondary);
+            canvas.rect(dx + 1, dy + 7 + tail_shift, 2, 5, palette.primary);
+            canvas.rect(dx + 1, dy + 7 + tail_shift, 2, 2, palette.secondary);
             // Tall dark-tipped fox ears.
-            canvas.set(dx + 3, dy + 1, p.dark);
-            canvas.rect(dx + 3, dy + 2, 2, 2, p.primary);
-            canvas.set(dx + 11, dy + 1, p.dark);
-            canvas.rect(dx + 10, dy + 2, 2, 2, p.primary);
+            canvas.set(dx + 3, dy + 1, palette.dark);
+            canvas.rect(dx + 3, dy + 2, 2, 2, palette.primary);
+            canvas.set(dx + 11, dy + 1, palette.dark);
+            canvas.rect(dx + 10, dy + 2, 2, 2, palette.primary);
             // Head with fluffy white cheek flares & pointed dark nose.
-            canvas.rect(dx + 3, dy + 4, 9, 5, p.primary);
-            canvas.rect(dx + 2, dy + 7, 3, 2, p.secondary);
-            canvas.rect(dx + 10, dy + 7, 3, 2, p.secondary);
-            canvas.rect(dx + 6, dy + 7, 3, 2, p.secondary);
-            canvas.set(dx + 7, dy + 8, p.dark);
+            canvas.rect(dx + 3, dy + 4, 9, 5, palette.primary);
+            canvas.rect(dx + 2, dy + 7, 3, 2, palette.secondary);
+            canvas.rect(dx + 10, dy + 7, 3, 2, palette.secondary);
+            canvas.rect(dx + 6, dy + 7, 3, 2, palette.secondary);
+            canvas.set(dx + 7, dy + 8, palette.dark);
             // Body with snow-white chest.
-            canvas.rect(dx + 4, dy + 9, 7, 4, p.primary);
-            canvas.rect(dx + 6, dy + 9, 3, 4, p.secondary);
+            canvas.rect(dx + 4, dy + 9, 7, 4, palette.primary);
+            canvas.rect(dx + 6, dy + 9, 3, 4, palette.secondary);
         }
         BuddySpecies::Capybara => {
             // Iconic little yuzu citrus perched on the head.
             canvas.set(dx + 7, dy + 1, YUZU_LEAF);
-            canvas.rect(dx + 6, dy + 2, 3, 2, p.accent);
-            // Small rounded side ears.
-            canvas.set(dx + 3, dy + 4, p.dark);
-            canvas.set(dx + 11, dy + 4, p.dark);
+            canvas.rect(dx + 6, dy + 2, 3, 2, palette.accent);
             // Boxy chill capybara head + prominent snout.
-            canvas.rect(dx + 3, dy + 4, 9, 5, p.primary);
-            canvas.rect(dx + 5, dy + 7, 5, 2, p.dark);
+            canvas.rect(dx + 3, dy + 4, 9, 5, palette.primary);
+            canvas.rect(dx + 5, dy + 7, 5, 2, palette.dark);
+            // Small rounded ears perched atop head corners (drawn after head so they remain visible).
+            canvas.set(dx + 3, dy + 3, palette.dark);
+            canvas.set(dx + 11, dy + 3, palette.dark);
             // Cozy round body + soft tan belly.
-            canvas.rect(dx + 3, dy + 9, 9, 4, p.primary);
-            canvas.rect(dx + 5, dy + 10, 5, 3, p.secondary);
+            canvas.rect(dx + 3, dy + 9, 9, 4, palette.primary);
+            canvas.rect(dx + 5, dy + 10, 5, 3, palette.secondary);
         }
         BuddySpecies::Owl => {
             // Feathery ear tufts.
-            canvas.set(dx + 3, dy + 2, p.dark);
-            canvas.set(dx + 4, dy + 3, p.primary);
-            canvas.set(dx + 11, dy + 2, p.dark);
-            canvas.set(dx + 10, dy + 3, p.primary);
+            canvas.set(dx + 3, dy + 2, palette.dark);
+            canvas.set(dx + 4, dy + 3, palette.primary);
+            canvas.set(dx + 11, dy + 2, palette.dark);
+            canvas.set(dx + 10, dy + 3, palette.primary);
             // Round owl head + cream facial disc + golden beak.
-            canvas.rect(dx + 3, dy + 3, 9, 6, p.primary);
-            canvas.rect(dx + 4, dy + 4, 7, 4, p.secondary);
-            canvas.set(dx + 7, dy + 7, p.accent);
-            canvas.set(dx + 7, dy + 8, p.accent);
+            canvas.rect(dx + 3, dy + 3, 9, 6, palette.primary);
+            canvas.rect(dx + 4, dy + 4, 7, 4, palette.secondary);
+            canvas.set(dx + 7, dy + 7, palette.accent);
+            canvas.set(dx + 7, dy + 8, palette.accent);
             // Winged body + speckled cream belly.
-            canvas.rect(dx + 3, dy + 9, 9, 4, p.primary);
-            canvas.rect(dx + 3, dy + 9, 1, 4, p.dark);
-            canvas.rect(dx + 11, dy + 9, 1, 4, p.dark);
-            canvas.rect(dx + 5, dy + 9, 5, 4, p.secondary);
-            canvas.set(dx + 6, dy + 10, p.primary);
-            canvas.set(dx + 8, dy + 11, p.primary);
+            canvas.rect(dx + 3, dy + 9, 9, 4, palette.primary);
+            canvas.rect(dx + 3, dy + 9, 1, 4, palette.dark);
+            canvas.rect(dx + 11, dy + 9, 1, 4, palette.dark);
+            canvas.rect(dx + 5, dy + 9, 5, 4, palette.secondary);
+            canvas.set(dx + 6, dy + 10, palette.primary);
+            canvas.set(dx + 8, dy + 11, palette.primary);
         }
     }
 }
@@ -639,7 +710,7 @@ fn draw_species_body(
 fn draw_species_eyes_and_mouth(
     canvas: &mut PixelCanvas,
     species: BuddySpecies,
-    p: SpeciesPalette,
+    palette: SpeciesPalette,
     pose: BuddyPose,
     dx: i32,
     dy: i32,
@@ -654,10 +725,10 @@ fn draw_species_eyes_and_mouth(
     match pose {
         BuddyPose::Snoozing => {
             // Peaceful closed eyelids.
-            canvas.set(left_eye_x, eye_y, p.dark);
-            canvas.set(left_eye_x + 1, eye_y, p.dark);
-            canvas.set(right_eye_x - 1, eye_y, p.dark);
-            canvas.set(right_eye_x, eye_y, p.dark);
+            canvas.set(left_eye_x, eye_y, palette.dark);
+            canvas.set(left_eye_x + 1, eye_y, palette.dark);
+            canvas.set(right_eye_x - 1, eye_y, palette.dark);
+            canvas.set(right_eye_x, eye_y, palette.dark);
         }
         BuddyPose::Alarmed => {
             // Wide startled eyes + surprised mouth.
@@ -689,7 +760,7 @@ fn draw_species_eyes_and_mouth(
 
 fn draw_pose_overlay(
     canvas: &mut PixelCanvas,
-    p: SpeciesPalette,
+    palette: SpeciesPalette,
     pose: BuddyPose,
     dx: i32,
     dy: i32,
@@ -716,13 +787,13 @@ fn draw_pose_overlay(
             // Alternating typing paws tapping the keys.
             let left_paw_y = if frame == 0 || frame == 3 { 13 } else { 12 };
             let right_paw_y = if frame == 2 || frame == 3 { 13 } else { 12 };
-            canvas.rect(dx + 4, left_paw_y, 2, 2, p.dark);
-            canvas.rect(dx + 9, right_paw_y, 2, 2, p.dark);
+            canvas.rect(dx + 4, left_paw_y, 2, 2, palette.dark);
+            canvas.rect(dx + 9, right_paw_y, 2, 2, palette.dark);
         }
         BuddyPose::Waving => {
             // Planted feet.
-            canvas.rect(dx + 4, 13, 2, 2, p.dark);
-            canvas.rect(dx + 9, 13, 2, 2, p.dark);
+            canvas.rect(dx + 4, 13, 2, 2, palette.dark);
+            canvas.rect(dx + 9, 13, 2, 2, palette.dark);
             // Raised waving paw sweeping left/right across frames.
             let paw_x = match frame {
                 0 => 12,
@@ -730,8 +801,8 @@ fn draw_pose_overlay(
                 2 => 12,
                 _ => 11,
             };
-            canvas.rect(paw_x, dy + 8, 2, 3, p.primary);
-            canvas.set(paw_x, dy + 8, p.secondary);
+            canvas.rect(paw_x, dy + 8, 2, 3, palette.primary);
+            canvas.set(paw_x, dy + 8, palette.secondary);
             // Bobbing bright amber `!` attention glyph in the upper-right corner.
             let bang_y = if frame.is_multiple_of(2) { 0 } else { 1 };
             let bang_color = if frame.is_multiple_of(2) {
@@ -744,8 +815,8 @@ fn draw_pose_overlay(
         }
         BuddyPose::Snoozing => {
             // Tucked paws resting peacefully.
-            canvas.rect(dx + 4, 13, 3, 2, p.dark);
-            canvas.rect(dx + 8, 13, 3, 2, p.dark);
+            canvas.rect(dx + 4, 13, 3, 2, palette.dark);
+            canvas.rect(dx + 8, 13, 3, 2, palette.dark);
             // Drifting `zZz` glyphs rising gently across frames 0..3.
             let z_offset = frame as i32;
             let z_top_y = (4 - z_offset).max(0);
@@ -766,8 +837,8 @@ fn draw_pose_overlay(
         }
         BuddyPose::Alarmed => {
             // Shaking braced paws.
-            canvas.rect(dx + 4, 13, 2, 2, p.dark);
-            canvas.rect(dx + 9, 13, 2, 2, p.dark);
+            canvas.rect(dx + 4, 13, 2, 2, palette.dark);
+            canvas.rect(dx + 9, 13, 2, 2, palette.dark);
             // Flashing crimson `!` and alert sparks at top corners.
             let spark_color = if frame.is_multiple_of(2) {
                 ALARM_RED

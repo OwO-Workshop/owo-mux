@@ -23,9 +23,10 @@ pub use artifacts::{
 pub use buddies::{
     ALARMED_FRAME_DURATION_MS, BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyError,
     BuddyPose, BuddySpriteOverride, BuddyStateController, BuddyViewState, CustomSpriteGrid,
-    MAX_CUSTOM_NOTE_CHARS, MAX_CUSTOM_SPRITE_DIM, MAX_PILL_LABEL_CHARS, SNOOZING_FRAME_DURATION_MS,
-    TYPING_FRAME_DURATION_MS, WAVING_FRAME_DURATION_MS, compact_pill_label, frame_index_at,
-    frame_index_for_session, parse_species_name, pose_for_status, species_index,
+    MAX_BUDDY_NOTE_DISPLAY_CHARS, MAX_CUSTOM_NOTE_CHARS, MAX_CUSTOM_SPRITE_DIM,
+    MAX_PILL_LABEL_CHARS, SNOOZING_FRAME_DURATION_MS, TYPING_FRAME_DURATION_MS,
+    WAVING_FRAME_DURATION_MS, compact_pill_label, frame_index_at, frame_index_for_session,
+    parse_species_name, pose_for_status, species_index,
 };
 pub use controller::CockpitController;
 pub use domain::{

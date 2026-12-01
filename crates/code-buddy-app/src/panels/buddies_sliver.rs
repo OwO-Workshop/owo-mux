@@ -1,12 +1,10 @@
-use std::sync::Arc;
-
 use code_buddy_core::{
     BuddyStateController, BuddyViewState, ClamshellBehavior, CockpitController, KeepAliveSummary,
     PanelSlot, SessionStatus,
 };
 use gpui::{
-    Context, FontWeight, Image, MouseButton, RenderImage, SharedString, Window, div, img,
-    prelude::*, px, rgb,
+    Context, FontWeight, ImageSource, MouseButton, SharedString, Window, div, img, prelude::*, px,
+    rgb,
 };
 
 use crate::buddy_sprites::{BUDDY_SPRITE_LOGICAL_PX, BuddySpriteAtlas};
@@ -39,17 +37,46 @@ const BUDDY_CARD_PAD_Y_PX: f32 = 1.0;
 const BUDDY_CARD_PAD_X_PX: f32 = 6.0;
 /// Minimum width in logical pixels of a Buddy card so short labels like `#9` stay easy to click.
 const BUDDY_CARD_MIN_WIDTH_PX: f32 = 58.0;
+/// Maximum width in logical pixels of inline Buddy note chips so long Ticket titles never stretch or wrap cards.
+const BUDDY_META_MAX_WIDTH_PX: f32 = 108.0;
 /// Font size in logical pixels for compact inline metadata badges (Lid-safe host and custom note).
 const BUDDY_META_FONT_PX: f32 = 9.0;
 /// Line height in logical pixels for compact inline metadata badges.
 const BUDDY_META_LINE_HEIGHT_PX: f32 = 11.0;
 
+/// UI state owned by the Top-Middle Animal Buddies GPUI Metal sliver.
+pub(crate) struct BuddiesSliverState {
+    pub(crate) controller: BuddyStateController,
+    pub(crate) sprites: BuddySpriteAtlas,
+    pub(crate) last_frame_signature: u64,
+}
+
+impl BuddiesSliverState {
+    /// Initializes an empty lazy sprite atlas and Buddy animation state controller.
+    pub(crate) fn new() -> Self {
+        Self {
+            controller: BuddyStateController::new(),
+            sprites: BuddySpriteAtlas::new(),
+            last_frame_signature: 0,
+        }
+    }
+
+    /// Computes the current visible Buddy signature and returns `true` if a GPUI repaint is needed.
+    pub(crate) fn poll_frame_changed(&mut self, cockpit: &CockpitController, now_ms: u64) -> bool {
+        let signature = self.controller.frame_signature(cockpit, now_ms);
+        if signature != self.last_frame_signature {
+            self.last_frame_signature = signature;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Renders the Top-Middle Animal Buddies GPUI Metal sliver, remote Lid-safe badges, Keep Alive toggle, and Tickets toggle.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_buddies_sliver_panel(
     controller: &CockpitController,
-    buddy_controller: &BuddyStateController,
-    sprite_atlas: &mut BuddySpriteAtlas,
+    buddies_state: &mut BuddiesSliverState,
     now_ms: u64,
     keep_alive: &KeepAliveSummary,
     popover_open: bool,
@@ -58,7 +85,7 @@ pub(crate) fn render_buddies_sliver_panel(
 ) -> impl IntoElement + use<> {
     let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
     let keep_alive_accent = clamshell_accent_color(keep_alive.clamshell_behavior);
-    let buddies = buddy_controller.project_buddies(controller, now_ms);
+    let buddies = buddies_state.controller.project_buddies(controller, now_ms);
 
     let mut buddy_strip = div()
         .id("buddies-strip-scroll")
@@ -70,8 +97,14 @@ pub(crate) fn render_buddies_sliver_panel(
         .overflow_x_scroll();
 
     for buddy in buddies {
-        let sprite_image = resolve_buddy_sprite_image(&buddy, sprite_atlas, window, cx);
-        buddy_strip = buddy_strip.child(render_buddy_card(&buddy, sprite_image, cx));
+        let sprite_source =
+            resolve_buddy_sprite_source(&buddy, &mut buddies_state.sprites, window, cx);
+        buddy_strip = buddy_strip.child(render_buddy_card(&buddy, sprite_source, cx));
+    }
+
+    // Release any FIFO-evicted custom sprite handles from GPUI's global asset cache.
+    for evicted in buddies_state.sprites.drain_evicted_custom_images() {
+        evicted.remove_asset(cx);
     }
 
     if controller.sessions().is_empty() {
@@ -213,38 +246,44 @@ pub(crate) fn render_buddies_sliver_panel(
         )
 }
 
-enum ResolvedBuddyImage {
-    Render(Arc<RenderImage>),
-    Pending(Arc<Image>),
-}
-
-fn resolve_buddy_sprite_image(
+fn resolve_buddy_sprite_source(
     buddy: &BuddyViewState,
     sprite_atlas: &mut BuddySpriteAtlas,
     window: &mut Window,
     cx: &mut Context<CockpitShell>,
-) -> ResolvedBuddyImage {
+) -> ImageSource {
     let target_image = if let Some(custom_grid) = buddy.custom_sprite.as_ref() {
-        sprite_atlas.custom_image(custom_grid).unwrap_or_else(|_| {
-            sprite_atlas.builtin_image(buddy.species, buddy.pose, buddy.frame_index)
-        })
+        match sprite_atlas.custom_image(custom_grid) {
+            Ok(image) => image,
+            Err(err) => {
+                eprintln!(
+                    "code-buddy failed to build custom buddy sprite for {}: {err}",
+                    buddy.session_id
+                );
+                sprite_atlas.builtin_image(buddy.species, buddy.pose, buddy.frame_index)
+            }
+        }
     } else {
-        // Pre-warm all 4 frames for the active pose into GPUI's Metal atlas so animation never flickers.
-        for frame_image in sprite_atlas.pose_frames(buddy.species, buddy.pose) {
-            let _ = frame_image.use_render_image(window, cx);
+        // Pre-warm all 4 frames for this (species, pose) pair once so animation swaps never flicker.
+        if let Some(frames_to_warm) =
+            sprite_atlas.take_pose_frames_to_warm(buddy.species, buddy.pose)
+        {
+            for frame_image in frames_to_warm {
+                let _ = frame_image.use_render_image(window, cx);
+            }
         }
         sprite_atlas.builtin_image(buddy.species, buddy.pose, buddy.frame_index)
     };
 
     match target_image.clone().use_render_image(window, cx) {
-        Some(render_image) => ResolvedBuddyImage::Render(render_image),
-        None => ResolvedBuddyImage::Pending(target_image),
+        Some(render_image) => ImageSource::Render(render_image),
+        None => ImageSource::Image(target_image),
     }
 }
 
 fn render_buddy_card(
     buddy: &BuddyViewState,
-    sprite_image: ResolvedBuddyImage,
+    sprite_source: ImageSource,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let session_id = buddy.session_id;
@@ -263,32 +302,25 @@ fn render_buddy_card(
         theme::BG_SURFACE
     };
 
-    let sprite_element = match sprite_image {
-        ResolvedBuddyImage::Render(render_image) => img(render_image)
-            .flex_shrink_0()
-            .size(px(BUDDY_SPRITE_LOGICAL_PX)),
-        ResolvedBuddyImage::Pending(pending_image) => img(pending_image)
-            .flex_shrink_0()
-            .size(px(BUDDY_SPRITE_LOGICAL_PX)),
-    };
-
     let has_side_meta = buddy.lid_safe_badge.is_some() || buddy.note.is_some();
 
-    let mut top_row = div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap_1()
-        .child(sprite_element);
+    let mut top_row = div().flex().items_center().justify_center().gap_1().child(
+        img(sprite_source)
+            .flex_shrink_0()
+            .size(px(BUDDY_SPRITE_LOGICAL_PX)),
+    );
 
     if has_side_meta {
         let mut meta_col = div().flex().flex_col().items_start().gap_0p5();
         if let Some(badge_label) = buddy.lid_safe_badge.clone() {
-            meta_col = meta_col.child(render_compact_lid_safe_badge(badge_label));
+            meta_col = meta_col.child(render_lid_safe_badge(badge_label, true));
         }
         if let Some(note) = buddy.note.clone() {
             meta_col = meta_col.child(
                 div()
+                    .max_w(px(BUDDY_META_MAX_WIDTH_PX))
+                    .whitespace_nowrap()
+                    .truncate()
                     .px_1()
                     .rounded_sm()
                     .bg(rgb(theme::BG_WINDOW))
@@ -358,20 +390,6 @@ fn render_buddy_card(
                         .child(buddy.pill_label.clone()),
                 ),
         )
-}
-
-fn render_compact_lid_safe_badge(label: String) -> impl IntoElement {
-    div()
-        .px_1()
-        .rounded_sm()
-        .bg(rgb(theme::BG_PANEL))
-        .border_1()
-        .border_color(rgb(theme::STATUS_RUNNING))
-        .text_size(px(BUDDY_META_FONT_PX))
-        .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(theme::STATUS_RUNNING))
-        .child(label)
 }
 
 /// Renders the anchored top-right Keep Alive popover displaying live AC/battery state,
@@ -527,7 +545,7 @@ pub(crate) fn render_keep_alive_popover(
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .child(render_lid_safe_badge(remote_badge))
+                        .child(render_lid_safe_badge(remote_badge, false))
                         .child(
                             div()
                                 .text_xs()
@@ -598,18 +616,25 @@ pub(crate) fn render_keep_alive_popover(
         )
 }
 
-fn render_lid_safe_badge(label: String) -> impl IntoElement {
-    div()
-        .px_1p5()
-        .py_0p5()
+fn render_lid_safe_badge(label: String, compact: bool) -> impl IntoElement {
+    let badge = div()
         .rounded_sm()
         .bg(rgb(theme::BG_PANEL))
         .border_1()
         .border_color(rgb(theme::STATUS_RUNNING))
-        .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme::STATUS_RUNNING))
-        .child(label)
+        .child(label);
+
+    if compact {
+        badge
+            .px_1()
+            .whitespace_nowrap()
+            .text_size(px(BUDDY_META_FONT_PX))
+            .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+    } else {
+        badge.px_1p5().py_0p5().text_xs()
+    }
 }
 
 fn render_status_row(label: &'static str, value: &'static str) -> impl IntoElement {

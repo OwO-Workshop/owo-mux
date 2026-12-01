@@ -1,17 +1,20 @@
 use code_buddy_core::{
     ALARMED_FRAME_DURATION_MS, BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyError,
     BuddyPose, BuddySpecies, BuddyStateController, CockpitController, Host, HostId,
-    MAX_CUSTOM_NOTE_CHARS, MAX_CUSTOM_SPRITE_DIM, MAX_PILL_LABEL_CHARS, SNOOZING_FRAME_DURATION_MS,
-    SessionStatus, TYPING_FRAME_DURATION_MS, TicketId, WAVING_FRAME_DURATION_MS,
-    compact_pill_label, frame_index_at, parse_species_name, pose_for_status,
+    MAX_BUDDY_NOTE_DISPLAY_CHARS, MAX_CUSTOM_NOTE_CHARS, MAX_CUSTOM_SPRITE_DIM,
+    MAX_PILL_LABEL_CHARS, SNOOZING_FRAME_DURATION_MS, SessionId, SessionStatus,
+    TYPING_FRAME_DURATION_MS, Ticket, TicketId, TicketState, WAVING_FRAME_DURATION_MS,
+    compact_pill_label, frame_index_at, frame_index_for_session, parse_species_name,
+    pose_for_status,
 };
 
-fn build_controller_with_local_and_remote_hosts() -> CockpitController {
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn build_controller_with_local_and_remote_hosts()
+-> Result<CockpitController, Box<dyn std::error::Error>> {
     let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
-    let register_result =
-        controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"));
-    assert_eq!(register_result, Ok(()));
-    controller
+    controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"))?;
+    Ok(controller)
 }
 
 #[test]
@@ -50,53 +53,74 @@ fn animation_frame_boundaries_advance_deterministically_and_wrap() {
 }
 
 #[test]
-fn compact_pill_label_prefers_linked_ticket_then_project_folder_then_session_title() {
-    let mut controller = build_controller_with_local_and_remote_hosts();
+fn session_frame_stagger_is_deterministic_and_desynchronizes_parallel_buddies() {
+    let session_1 = SessionId::new(1);
+    let session_2 = SessionId::new(2);
+    let session_3 = SessionId::new(3);
+
+    // Session 1 has zero stagger; at t = 165 ms (Typing = 220 ms), session 1 is frame 0 while session 2 (165+55=220) is frame 1.
+    assert_eq!(frame_index_for_session(session_1, BuddyPose::Typing, 0), 0);
+    assert_eq!(
+        frame_index_for_session(session_1, BuddyPose::Typing, 165),
+        0
+    );
+    assert_eq!(
+        frame_index_for_session(session_2, BuddyPose::Typing, 165),
+        1
+    );
+    assert_eq!(
+        frame_index_for_session(session_3, BuddyPose::Typing, 110),
+        1
+    );
+    // Repeated queries with the same inputs produce identical frame indices.
+    assert_eq!(
+        frame_index_for_session(session_2, BuddyPose::Waving, 9_999),
+        frame_index_for_session(session_2, BuddyPose::Waving, 9_999)
+    );
+    // Boundary: SessionId(0) and u64::MAX never panic.
+    assert!(
+        frame_index_for_session(SessionId::new(0), BuddyPose::Alarmed, u64::MAX)
+            < BUDDY_ANIMATION_FRAME_COUNT
+    );
+}
+
+#[test]
+fn compact_pill_label_prefers_linked_ticket_then_project_folder_then_session_title() -> TestResult {
+    let mut controller = build_controller_with_local_and_remote_hosts()?;
     let local_id = HostId::new("mbp");
 
-    let session_a = controller
-        .create_session(
-            &local_id,
-            "zsh #1".into(),
-            Some("/Volumes/Tabletop/Office/code-buddy".into()),
-        )
-        .ok();
-    assert!(session_a.is_some());
-    let Some(session_a) = session_a else {
-        return;
-    };
+    let session_a = controller.create_session(
+        &local_id,
+        "zsh #1".into(),
+        Some("/Volumes/Tabletop/Office/code-buddy".into()),
+    )?;
 
-    // Working directory basename beats raw shell title when no Ticket is linked.
-    let Some(session_ref) = controller.session(session_a) else {
-        return;
-    };
+    let session_ref = controller
+        .session(session_a)
+        .ok_or("expected newly created session to exist")?;
     assert_eq!(compact_pill_label(session_ref), "code-buddy");
 
-    // Linked Ticket beats working directory basename.
     let mut ticket_session = session_ref.clone();
     ticket_session.linked_ticket_id = Some(TicketId::new("constdecimalserrno/code-buddy#13"));
     assert_eq!(compact_pill_label(&ticket_session), "#13");
 
-    // Non-GitHub Ticket IDs without `#` still render cleanly.
     ticket_session.linked_ticket_id = Some(TicketId::new("WAY-42"));
     assert_eq!(compact_pill_label(&ticket_session), "WAY-42");
 
-    // Trailing slashes on working directory are stripped cleanly.
     let mut slash_session = session_ref.clone();
     slash_session.working_directory = Some("/Users/dev/system-tui///".into());
     assert_eq!(compact_pill_label(&slash_session), "system-tui");
 
-    // Root directory falls back to Session title.
     let mut root_session = session_ref.clone();
     root_session.working_directory = Some("/".into());
     assert_eq!(compact_pill_label(&root_session), "zsh #1");
 
-    // Overlong labels truncate cleanly to MAX_PILL_LABEL_CHARS with ellipsis (UTF-8 safe).
     let mut long_session = session_ref.clone();
     long_session.working_directory = Some("/tmp/super-extra-long-project-name-αβγδε".into());
     let truncated = compact_pill_label(&long_session);
     assert_eq!(truncated.chars().count(), MAX_PILL_LABEL_CHARS);
     assert!(truncated.ends_with('\u{2026}'));
+    Ok(())
 }
 
 #[test]
@@ -116,32 +140,18 @@ fn species_parser_handles_canonical_aliases_and_rejects_unknown_names() {
 }
 
 #[test]
-fn projects_live_status_transitions_active_focus_and_remote_lid_safe_badges() {
-    let mut controller = build_controller_with_local_and_remote_hosts();
+fn projects_live_status_transitions_active_focus_and_remote_lid_safe_badges() -> TestResult {
+    let mut controller = build_controller_with_local_and_remote_hosts()?;
     let local_id = HostId::new("mbp");
     let remote_id = HostId::new("mini");
 
-    let local_session = controller
-        .create_session(&local_id, "local".into(), Some("/work/code-buddy".into()))
-        .ok();
-    let remote_session = controller
-        .create_session(&remote_id, "remote".into(), Some("/work/system-tui".into()))
-        .ok();
-    assert!(local_session.is_some());
-    assert!(remote_session.is_some());
-    let (Some(local_session), Some(remote_session)) = (local_session, remote_session) else {
-        return;
-    };
+    let local_session =
+        controller.create_session(&local_id, "local".into(), Some("/work/code-buddy".into()))?;
+    let remote_session =
+        controller.create_session(&remote_id, "remote".into(), Some("/work/system-tui".into()))?;
 
-    // remote_session is currently active; put local_session into NeedsAttention.
-    assert_eq!(
-        controller.set_session_status(local_session, SessionStatus::NeedsAttention),
-        Ok(())
-    );
-    assert_eq!(
-        controller.set_session_status(remote_session, SessionStatus::Error),
-        Ok(())
-    );
+    controller.set_session_status(local_session, SessionStatus::NeedsAttention)?;
+    controller.set_session_status(remote_session, SessionStatus::Error)?;
 
     let buddy_controller = BuddyStateController::new();
     let views = buddy_controller.project_buddies(&controller, 1_000);
@@ -163,41 +173,62 @@ fn projects_live_status_transitions_active_focus_and_remote_lid_safe_badges() {
     assert_eq!(views[1].pill_label, "system-tui");
     assert_eq!(views[1].lid_safe_badge.as_deref(), Some("Lid-safe (mini)"));
 
-    // Focusing local_session shifts active highlight and clears unread attention.
-    assert_eq!(controller.focus_session(local_session), Ok(()));
-    assert_eq!(
-        controller.set_session_status(remote_session, SessionStatus::Stopped),
-        Ok(())
-    );
+    controller.focus_session(local_session)?;
+    controller.set_session_status(remote_session, SessionStatus::Stopped)?;
     let updated = buddy_controller.project_buddies(&controller, 2_000);
     assert!(updated[0].is_active);
     assert!(!updated[0].unread_attention);
     assert!(!updated[1].is_active);
     assert_eq!(updated[1].pose, BuddyPose::Snoozing);
+    Ok(())
 }
 
 #[test]
-fn buddy_overrides_validate_inputs_preserve_state_on_error_and_prune_closed_sessions() {
-    let mut controller = build_controller_with_local_and_remote_hosts();
+fn dispatched_ticket_buddy_note_strips_redundant_ticket_number_and_truncates() -> TestResult {
+    let mut controller = build_controller_with_local_and_remote_hosts()?;
     let local_id = HostId::new("mbp");
-    let session_a = controller
-        .create_session(&local_id, "agent-a".into(), None)
-        .ok();
-    let session_b = controller
-        .create_session(&local_id, "agent-b".into(), None)
-        .ok();
-    let (Some(session_a), Some(session_b)) = (session_a, session_b) else {
-        return;
-    };
+    let ticket_id = TicketId::new("constdecimalserrno/code-buddy#13");
+    controller.sync_tickets(vec![Ticket {
+        id: ticket_id.clone(),
+        number: 13,
+        repository: "constdecimalserrno/code-buddy".into(),
+        title: "Build: Top-Middle Animal Buddies GPUI Metal sliver".into(),
+        state: TicketState::Active,
+        linked_session_id: None,
+    }]);
+
+    let session_id = controller.create_session(&local_id, "code-buddy".into(), None)?;
+    controller.link_session_to_ticket(
+        session_id,
+        ticket_id,
+        Some("#13 Build: Top-Middle Animal Buddies GPUI Metal sliver".into()),
+    )?;
+
+    let buddy_controller = BuddyStateController::new();
+    let views = buddy_controller.project_buddies(&controller, 0);
+    assert_eq!(views[0].pill_label, "#13");
+    let note = views[0]
+        .note
+        .as_deref()
+        .ok_or("expected truncated note for dispatched ticket")?;
+    assert!(!note.starts_with("#13"));
+    assert_eq!(note.chars().count(), MAX_BUDDY_NOTE_DISPLAY_CHARS);
+    assert!(note.ends_with('\u{2026}'));
+    Ok(())
+}
+
+#[test]
+fn buddy_overrides_validate_inputs_preserve_state_on_error_and_prune_closed_sessions() -> TestResult
+{
+    let mut controller = build_controller_with_local_and_remote_hosts()?;
+    let local_id = HostId::new("mbp");
+    let session_a = controller.create_session(&local_id, "agent-a".into(), None)?;
+    let session_b = controller.create_session(&local_id, "agent-b".into(), None)?;
 
     let mut buddy_controller = BuddyStateController::new();
 
-    // Valid species override and note override.
     buddy_controller.set_species_override(session_a, BuddySpecies::Owl);
-    assert_eq!(
-        buddy_controller.set_note(session_a, Some("  reviewing PR  ".into())),
-        Ok(())
-    );
+    buddy_controller.set_note(session_a, Some("  reviewing PR  ".into()))?;
 
     let views = buddy_controller.project_buddies(&controller, 0);
     assert_eq!(views[0].species, BuddySpecies::Owl);
@@ -219,20 +250,16 @@ fn buddy_overrides_validate_inputs_preserve_state_on_error_and_prune_closed_sess
     let after_failed_note = buddy_controller.project_buddies(&controller, 0);
     assert_eq!(after_failed_note[0].note.as_deref(), Some("reviewing PR"));
 
-    // Boundary: note of exact MAX_CUSTOM_NOTE_CHARS succeeds.
+    // Boundary: note of exact MAX_CUSTOM_NOTE_CHARS succeeds and truncates to compact display width.
     let exact_note = "a".repeat(MAX_CUSTOM_NOTE_CHARS);
-    assert_eq!(
-        buddy_controller.set_note(session_a, Some(exact_note.clone())),
-        Ok(())
-    );
-    assert_eq!(
-        buddy_controller.project_buddies(&controller, 0)[0]
-            .note
-            .as_deref(),
-        Some(exact_note.as_str())
-    );
+    buddy_controller.set_note(session_a, Some(exact_note))?;
+    let displayed_note = buddy_controller.project_buddies(&controller, 0)[0]
+        .note
+        .clone()
+        .ok_or("expected displayed note")?;
+    assert_eq!(displayed_note.chars().count(), MAX_BUDDY_NOTE_DISPLAY_CHARS);
 
-    // Custom RGBA sprite validation: zero dim, oversized dim, and wrong buffer length fail cleanly.
+    // Custom RGBA sprite boundaries: both sides of MAX_CUSTOM_SPRITE_DIM (PROG-020).
     assert_eq!(
         buddy_controller.set_custom_sprite(session_a, 0, 16, Vec::new()),
         Err(BuddyError::InvalidSpriteDimensions {
@@ -259,7 +286,6 @@ fn buddy_overrides_validate_inputs_preserve_state_on_error_and_prune_closed_sess
             actual: 10,
         })
     );
-    // Species override stays intact after failed custom sprite calls.
     assert!(
         buddy_controller.project_buddies(&controller, 0)[0]
             .custom_sprite
@@ -270,48 +296,49 @@ fn buddy_overrides_validate_inputs_preserve_state_on_error_and_prune_closed_sess
         BuddySpecies::Owl
     );
 
-    // Valid custom RGBA grid attaches cleanly.
+    // Passing upper boundary: MAX_CUSTOM_SPRITE_DIM x 1 succeeds.
+    buddy_controller.set_custom_sprite(
+        session_a,
+        MAX_CUSTOM_SPRITE_DIM,
+        1,
+        vec![128u8; MAX_CUSTOM_SPRITE_DIM as usize * 4],
+    )?;
+
     let grid_dim = BUDDY_SPRITE_GRID_SIZE as u32;
     let valid_rgba = vec![255u8; BUDDY_SPRITE_GRID_SIZE * BUDDY_SPRITE_GRID_SIZE * 4];
-    assert_eq!(
-        buddy_controller.set_custom_sprite(session_a, grid_dim, grid_dim, valid_rgba.clone()),
-        Ok(())
-    );
+    buddy_controller.set_custom_sprite(session_a, grid_dim, grid_dim, valid_rgba.clone())?;
     let with_custom = buddy_controller.project_buddies(&controller, 0);
     assert_eq!(
         with_custom[0].custom_sprite.as_ref().map(|grid| (
-            grid.width,
-            grid.height,
-            grid.rgba.len()
+            grid.width(),
+            grid.height(),
+            grid.rgba().len()
         )),
         Some((grid_dim, grid_dim, valid_rgba.len()))
     );
 
-    // Clearing sprite override restores default assigned species (`RedPanda`) and drops custom grid.
     buddy_controller.clear_sprite_override(session_a);
     let cleared = buddy_controller.project_buddies(&controller, 0);
     assert_eq!(cleared[0].species, BuddySpecies::RedPanda);
     assert!(cleared[0].custom_sprite.is_none());
 
-    // Closing session_a and pruning removes its stored customization while keeping session_b.
     buddy_controller.set_species_override(session_a, BuddySpecies::Frog);
     buddy_controller.set_species_override(session_b, BuddySpecies::Fox);
-    assert_eq!(controller.close_session(session_a), Ok(()));
+    controller.close_session(session_a)?;
     buddy_controller.prune_closed_sessions(controller.sessions());
     assert!(!buddy_controller.has_customization(session_a));
     assert!(buddy_controller.has_customization(session_b));
+    Ok(())
 }
 
 #[test]
-fn frame_signature_changes_only_when_visible_buddy_frame_changes() {
-    let mut controller = build_controller_with_local_and_remote_hosts();
+fn frame_signature_tracks_animation_and_rendered_attributes_and_stays_quiet_for_static_custom_sprites()
+-> TestResult {
+    let mut controller = build_controller_with_local_and_remote_hosts()?;
     let local_id = HostId::new("mbp");
-    let session = controller
-        .create_session(&local_id, "agent".into(), None)
-        .ok();
-    assert!(session.is_some());
+    let session = controller.create_session(&local_id, "agent".into(), None)?;
 
-    let buddy_controller = BuddyStateController::new();
+    let mut buddy_controller = BuddyStateController::new();
     let sig_t0 = buddy_controller.frame_signature(&controller, 0);
     let sig_same_frame =
         buddy_controller.frame_signature(&controller, TYPING_FRAME_DURATION_MS - 1);
@@ -319,4 +346,22 @@ fn frame_signature_changes_only_when_visible_buddy_frame_changes() {
 
     assert_eq!(sig_t0, sig_same_frame);
     assert_ne!(sig_t0, sig_next_frame);
+
+    // Changing note or pill label (cwd/title) must change frame_signature immediately even at t=0.
+    buddy_controller.set_note(session, Some("testing".into()))?;
+    let sig_with_note = buddy_controller.frame_signature(&controller, 0);
+    assert_ne!(sig_t0, sig_with_note);
+
+    controller.set_session_working_directory(session, "/work/new-project".into())?;
+    let sig_with_cwd = buddy_controller.frame_signature(&controller, 0);
+    assert_ne!(sig_with_note, sig_with_cwd);
+
+    // Static custom sprites must NOT change frame_signature across animation ticks (prevents idle repaints).
+    buddy_controller.set_custom_sprite(session, 4, 4, vec![200u8; 4 * 4 * 4])?;
+    let sig_custom_t0 = buddy_controller.frame_signature(&controller, 0);
+    let sig_custom_t1 = buddy_controller.frame_signature(&controller, TYPING_FRAME_DURATION_MS);
+    let sig_custom_t2 = buddy_controller.frame_signature(&controller, TYPING_FRAME_DURATION_MS * 2);
+    assert_eq!(sig_custom_t0, sig_custom_t1);
+    assert_eq!(sig_custom_t0, sig_custom_t2);
+    Ok(())
 }
