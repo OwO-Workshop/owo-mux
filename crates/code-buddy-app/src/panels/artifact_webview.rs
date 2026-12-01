@@ -14,13 +14,207 @@ use crate::artifact_server::{
 };
 use crate::cockpit_shell::CockpitShell;
 
-/// Maximum logical width of the non-overlapping docked Artifact / WASM leaf Panel (fits charts and
-/// diagrams beside the Terminal while shrinking cleanly on narrow windows so it never overlaps Tickets).
-const ARTIFACT_PANEL_MAX_WIDTH_PX: f32 = 460.0;
+/// Width in logical pixels of the focused text caret inside the inline Artifact URL/path input (1.5 px matches macOS hairline insertion bars at 2x Retina).
+const ARTIFACT_INPUT_CARET_WIDTH_PX: f32 = 1.5;
+/// Height in logical pixels of the focused text caret inside the inline Artifact URL/path input (13 px aligns with `text_xs` 12 px line height).
+const ARTIFACT_INPUT_CARET_HEIGHT_PX: f32 = 13.0;
 /// Folder name under `std::env::temp_dir()` for the editable sample Rust → WASM visualization module.
 const SAMPLE_WASM_DIRECTORY_NAME: &str = "code-buddy-sample-wasm";
 /// Folder name under `std::env::temp_dir()` for the editable sample local HTML/CSS/SVG Artifact.
 const SAMPLE_HTML_DIRECTORY_NAME: &str = "code-buddy-sample-html";
+
+/// Outcome produced by routing a keystroke to the inline Artifact URL / local path input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArtifactInputAction {
+    /// User pressed `Enter` to open the current URL or filesystem path.
+    Submit,
+    /// User pressed `Esc` to unfocus the input and return typing to the terminal.
+    Cancel,
+    /// Input text or selection state changed and requires a UI repaint.
+    Changed,
+    /// Keystroke was absorbed while focused so it never leaks to the terminal PTY.
+    Consumed,
+}
+
+/// Pure-Rust editing and focus state for the Artifacts tab inline URL / local file path input.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ArtifactInputState {
+    value: String,
+    focused: bool,
+    selected_all: bool,
+}
+
+impl ArtifactInputState {
+    /// Creates an empty, unfocused URL / local path input state.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the current text displayed in the inline input.
+    pub(crate) fn value(&self) -> &str {
+        &self.value
+    }
+
+    /// Returns whether the inline input currently owns keyboard input.
+    pub(crate) const fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    /// Returns whether the full input text is currently highlighted (`Cmd+A`).
+    pub(crate) const fn is_all_selected(&self) -> bool {
+        self.selected_all
+    }
+
+    /// Focuses the inline input so subsequent typing edits it instead of reaching the PTY.
+    pub(crate) fn focus(&mut self) {
+        self.focused = true;
+        self.selected_all = false;
+    }
+
+    /// Unfocuses the inline input and clears any select-all highlight.
+    pub(crate) fn blur(&mut self) {
+        self.focused = false;
+        self.selected_all = false;
+    }
+
+    /// Replaces the inline input value (for example after choosing a file or opening via MCP).
+    pub(crate) fn set_value(&mut self, text: impl Into<String>) {
+        self.value = sanitize_single_line(&text.into());
+        self.selected_all = false;
+    }
+
+    /// Clears the inline input text and selection highlight.
+    pub(crate) fn clear(&mut self) {
+        self.value.clear();
+        self.selected_all = false;
+    }
+
+    /// Pastes sanitized single-line clipboard text into the input, replacing everything if all-selected.
+    pub(crate) fn paste(&mut self, text: &str) {
+        let cleaned = sanitize_single_line(text);
+        if self.selected_all {
+            self.value.clear();
+            self.selected_all = false;
+        }
+        self.value.push_str(&cleaned);
+    }
+
+    /// Deletes the trailing path segment or word, stripping trailing spaces and `/` delimiters first.
+    fn delete_last_word(&mut self) {
+        if self.selected_all {
+            self.clear();
+            return;
+        }
+        while let Some(ch) = self.value.chars().next_back() {
+            if ch.is_whitespace() || ch == '/' {
+                self.value.pop();
+            } else {
+                break;
+            }
+        }
+        while let Some(ch) = self.value.chars().next_back() {
+            if ch.is_whitespace() || ch == '/' {
+                break;
+            }
+            self.value.pop();
+        }
+    }
+
+    /// Handles one keystroke while the input is focused, guaranteeing nothing leaks to the PTY.
+    pub(crate) fn handle_key(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        control: bool,
+        alt: bool,
+        platform: bool,
+    ) -> ArtifactInputAction {
+        if platform && !control && !alt {
+            if key.eq_ignore_ascii_case("a") {
+                self.selected_all = !self.value.is_empty();
+                return ArtifactInputAction::Changed;
+            }
+            if key == "backspace" {
+                self.clear();
+                return ArtifactInputAction::Changed;
+            }
+            return ArtifactInputAction::Consumed;
+        }
+
+        if control && !alt && !platform {
+            if key.eq_ignore_ascii_case("u") {
+                self.clear();
+                return ArtifactInputAction::Changed;
+            }
+            if key.eq_ignore_ascii_case("w") {
+                self.delete_last_word();
+                return ArtifactInputAction::Changed;
+            }
+            return ArtifactInputAction::Consumed;
+        }
+
+        if alt && !control && !platform && key == "backspace" {
+            self.delete_last_word();
+            return ArtifactInputAction::Changed;
+        }
+
+        if !control && !alt && !platform {
+            match key {
+                "enter" => {
+                    self.selected_all = false;
+                    return ArtifactInputAction::Submit;
+                }
+                "escape" => {
+                    self.blur();
+                    return ArtifactInputAction::Cancel;
+                }
+                "backspace" => {
+                    if self.selected_all {
+                        self.clear();
+                    } else {
+                        self.value.pop();
+                    }
+                    return ArtifactInputAction::Changed;
+                }
+                "delete" => {
+                    if self.selected_all {
+                        self.clear();
+                        return ArtifactInputAction::Changed;
+                    }
+                    return ArtifactInputAction::Consumed;
+                }
+                "space" => {
+                    if self.selected_all {
+                        self.clear();
+                    }
+                    self.value.push(' ');
+                    return ArtifactInputAction::Changed;
+                }
+                _ => {}
+            }
+        }
+
+        if !control
+            && !platform
+            && let Some(ch) = key_char
+            && !ch.is_empty()
+            && ch.chars().all(|c| !c.is_control())
+        {
+            if self.selected_all {
+                self.clear();
+            }
+            self.value.push_str(ch);
+            return ArtifactInputAction::Changed;
+        }
+
+        ArtifactInputAction::Consumed
+    }
+}
+
+/// Strips CR, LF, NUL, and other control characters so pasted URLs/paths stay single-line.
+fn sanitize_single_line(raw: &str) -> String {
+    raw.chars().filter(|ch| !ch.is_control()).collect()
+}
 
 /// Lazily-mounted docked `wry` (`WKWebView`) host and loopback asset server manager.
 ///
@@ -34,6 +228,7 @@ pub struct ArtifactPanelHost {
     active_url: Option<String>,
     synced_bounds: Option<WebViewBounds>,
     failed_mount_url: Option<String>,
+    desired_visible: bool,
     webview_hidden: bool,
     revision: Option<u64>,
     error_message: Option<String>,
@@ -50,13 +245,50 @@ impl ArtifactPanelHost {
             active_url: None,
             synced_bounds: None,
             failed_mount_url: None,
+            desired_visible: true,
             webview_hidden: false,
             revision: None,
             error_message: None,
         }
     }
 
+    /// Returns whether the Artifact host is currently visible (shown on the active Artifacts tab).
+    pub const fn is_visible(&self) -> bool {
+        self.desired_visible
+    }
+
+    /// Shows or hides the mounted native `WKWebView` without destroying the active Artifact or server.
+    ///
+    /// Hiding immediately calls `webview.set_visible(false)` so the native `NSView` never bleeds
+    /// over `Tickets`. Showing invalidates cached bounds so `sync_bounds` updates the frame first
+    /// and then calls `webview.set_visible(true)` without a stale-bounds flash.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.desired_visible = visible;
+        if visible {
+            self.synced_bounds = None;
+        } else {
+            self.set_mounted_webview_visible(false);
+        }
+    }
+
+    /// Applies `webview.set_visible(visible)` on the mounted `WKWebView` when its hidden state differs.
+    fn set_mounted_webview_visible(&mut self, visible: bool) {
+        let should_be_hidden = !visible;
+        if let Some(webview) = &self.webview
+            && self.webview_hidden != should_be_hidden
+        {
+            match webview.set_visible(visible) {
+                Ok(()) => self.webview_hidden = should_be_hidden,
+                Err(err) => {
+                    let action = if visible { "show" } else { "hide" };
+                    self.error_message = Some(format!("failed to {action} WebView: {err}"));
+                }
+            }
+        }
+    }
+
     /// Returns whether a native `wry::WebView` (`WKWebView`) is currently mounted.
+    #[cfg(test)]
     pub fn is_webview_mounted(&self) -> bool {
         self.webview.is_some()
     }
@@ -234,6 +466,12 @@ impl ArtifactPanelHost {
     /// Returns `true` when visible UI state (mounted status or error banner) changed so the caller
     /// can schedule a GPUI redraw via `cx.notify()`.
     pub fn sync_bounds(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> bool {
+        if !self.desired_visible {
+            let previous_error = self.error_message.clone();
+            self.set_mounted_webview_visible(false);
+            return self.error_message != previous_error;
+        }
+
         let Some(url) = self.active_url.clone() else {
             let was_mounted = self.webview.take().is_some();
             self.synced_bounds = None;
@@ -247,16 +485,7 @@ impl ArtifactPanelHost {
             f32::from(bounds.size.width),
             f32::from(bounds.size.height),
         ) else {
-            if let Some(webview) = &self.webview
-                && !self.webview_hidden
-            {
-                match webview.set_visible(false) {
-                    Ok(()) => self.webview_hidden = true,
-                    Err(err) => {
-                        self.error_message = Some(format!("failed to hide WebView: {err}"));
-                    }
-                }
-            }
+            self.set_mounted_webview_visible(false);
             return self.error_message != previous_error;
         };
 
@@ -290,26 +519,19 @@ impl ArtifactPanelHost {
             }
         }
 
-        if let Some(webview) = &self.webview {
-            if self.synced_bounds != Some(logical_bounds) {
-                match webview.set_bounds(wry_rect) {
-                    Ok(()) => {
-                        self.synced_bounds = Some(logical_bounds);
-                    }
-                    Err(err) => {
-                        self.error_message = Some(format!("failed to sync WebView bounds: {err}"));
-                    }
+        if let Some(webview) = &self.webview
+            && self.synced_bounds != Some(logical_bounds)
+        {
+            match webview.set_bounds(wry_rect) {
+                Ok(()) => {
+                    self.synced_bounds = Some(logical_bounds);
                 }
-            }
-            if self.webview_hidden {
-                match webview.set_visible(true) {
-                    Ok(()) => self.webview_hidden = false,
-                    Err(err) => {
-                        self.error_message = Some(format!("failed to show WebView: {err}"));
-                    }
+                Err(err) => {
+                    self.error_message = Some(format!("failed to sync WebView bounds: {err}"));
                 }
             }
         }
+        self.set_mounted_webview_visible(true);
 
         self.error_message != previous_error
     }
@@ -321,12 +543,14 @@ impl Default for ArtifactPanelHost {
     }
 }
 
-/// Renders the non-overlapping docked Artifact / Rust → WASM leaf Panel.
+/// Renders the Artifacts tab body inside the unified right-hand drawer.
 ///
-/// The GPUI header controls live strictly above the `WKWebView` leaf canvas so no GPUI chrome
-/// ever overlaps native AppKit `WKWebView` bounds.
-pub(crate) fn render_artifact_panel(
+/// All GPUI header controls (status row, inline URL/path input, file picker, and quick actions)
+/// live strictly above the `WKWebView` leaf canvas so GPUI chrome never overlaps native AppKit
+/// `WKWebView` bounds.
+pub(crate) fn render_artifact_tab_content(
     host: &ArtifactPanelHost,
+    input: &ArtifactInputState,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -337,13 +561,17 @@ pub(crate) fn render_artifact_panel(
         .map(ToString::to_string)
         .unwrap_or_else(|| {
             active_artifact.map_or_else(
-                || "Artifact & WASM Panel".to_string(),
+                || "No Artifact loaded".to_string(),
                 ResolvedArtifact::display_label,
             )
         });
     let revision_text = host.revision().map(|revision| format!("rev {revision}"));
     let has_active_artifact = active_artifact.is_some();
     let error_banner = host.error_message().map(ToOwned::to_owned);
+    let input_focused = input.is_focused();
+    let input_selected_all = input.is_all_selected();
+    let input_value = input.value().to_string();
+    let input_is_empty = input_value.is_empty();
     let shell_entity = cx.entity().clone();
 
     let webview_slot = canvas(
@@ -359,15 +587,11 @@ pub(crate) fn render_artifact_panel(
     div()
         .id("docked-artifact-panel")
         .flex_1()
+        .w_full()
         .min_w_0()
-        .max_w(px(ARTIFACT_PANEL_MAX_WIDTH_PX))
-        .h_full()
         .min_h_0()
         .flex()
         .flex_col()
-        .bg(rgb(colors.bg_panel))
-        .border_l_1()
-        .border_color(rgb(colors.border_subtle))
         .child(
             div()
                 .flex_shrink_0()
@@ -435,8 +659,9 @@ pub(crate) fn render_artifact_panel(
                                     "Reload",
                                     false,
                                     colors.text_primary,
-                    colors,
+                                    colors,
                                     cx.listener(|shell, _, _window, cx| {
+                                        cx.stop_propagation();
                                         shell.reload_artifact_panel(cx);
                                     }),
                                 ))
@@ -445,8 +670,9 @@ pub(crate) fn render_artifact_panel(
                                     "Close",
                                     false,
                                     colors.text_secondary,
-                    colors,
+                                    colors,
                                     cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
                                         shell.close_artifact_panel(window, cx);
                                     }),
                                 )),
@@ -457,14 +683,123 @@ pub(crate) fn render_artifact_panel(
                         .flex()
                         .items_center()
                         .gap_1p5()
+                        .child(
+                            div()
+                                .id("artifact-url-input")
+                                .flex_1()
+                                .min_w_0()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_text()
+                                .bg(rgb(colors.bg_window))
+                                .border_1()
+                                .border_color(if input_focused {
+                                    rgb(colors.border_accent)
+                                } else {
+                                    rgb(colors.border_subtle)
+                                })
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.focus_artifact_input(window, cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .when(input_focused && input_is_empty, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .mr_0p5()
+                                                    .w(px(ARTIFACT_INPUT_CARET_WIDTH_PX))
+                                                    .h(px(ARTIFACT_INPUT_CARET_HEIGHT_PX))
+                                                    .bg(rgb(colors.border_accent)),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .when(input_selected_all, |el| {
+                                                    el.px_0p5()
+                                                        .rounded_sm()
+                                                        .bg(rgb(colors.accent_primary))
+                                                })
+                                                .text_color(if input_is_empty {
+                                                    rgb(colors.text_muted)
+                                                } else {
+                                                    rgb(colors.text_primary)
+                                                })
+                                                .child(if input_is_empty {
+                                                    "https://... or /path/to/index.html".to_string()
+                                                } else {
+                                                    input_value
+                                                }),
+                                        )
+                                        .when(
+                                            input_focused && !input_is_empty && !input_selected_all,
+                                            |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .ml_0p5()
+                                                        .w(px(ARTIFACT_INPUT_CARET_WIDTH_PX))
+                                                        .h(px(ARTIFACT_INPUT_CARET_HEIGHT_PX))
+                                                        .bg(rgb(colors.border_accent)),
+                                                )
+                                            },
+                                        ),
+                                ),
+                        )
                         .child(artifact_toolbar_button(
-                            "artifact-open-sample-wasm",
-                            "Sample WASM",
+                            "artifact-url-submit",
+                            "Open",
                             true,
                             colors.text_primary,
-                    colors,
+                            colors,
+                            cx.listener(|shell, _, window, cx| {
+                                cx.stop_propagation();
+                                shell.submit_artifact_input(window, cx);
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(artifact_toolbar_button(
+                            "artifact-open-file-picker",
+                            "Open File",
+                            false,
+                            colors.text_primary,
+                            colors,
                             cx.listener(|shell, _, _window, cx| {
-                                shell.open_sample_wasm_artifact(cx);
+                                cx.stop_propagation();
+                                shell.prompt_open_artifact_file(cx);
+                            }),
+                        ))
+                        .child(artifact_toolbar_button(
+                            "artifact-open-clipboard",
+                            "Paste",
+                            false,
+                            colors.text_primary,
+                            colors,
+                            cx.listener(|shell, _, _window, cx| {
+                                cx.stop_propagation();
+                                shell.open_clipboard_artifact(cx);
                             }),
                         ))
                         .child(artifact_toolbar_button(
@@ -472,19 +807,21 @@ pub(crate) fn render_artifact_panel(
                             "Sample HTML",
                             false,
                             colors.text_primary,
-                    colors,
+                            colors,
                             cx.listener(|shell, _, _window, cx| {
+                                cx.stop_propagation();
                                 shell.open_sample_html_artifact(cx);
                             }),
                         ))
                         .child(artifact_toolbar_button(
-                            "artifact-open-clipboard",
-                            "Paste URL / Path",
+                            "artifact-open-sample-wasm",
+                            "Sample WASM",
                             false,
                             colors.text_primary,
-                    colors,
+                            colors,
                             cx.listener(|shell, _, _window, cx| {
-                                shell.open_clipboard_artifact(cx);
+                                cx.stop_propagation();
+                                shell.open_sample_wasm_artifact(cx);
                             }),
                         )),
                 )
@@ -532,7 +869,7 @@ pub(crate) fn render_artifact_panel(
                         .text_xs()
                         .text_color(rgb(colors.text_muted))
                         .child(
-                            "Open Sample WASM, Sample HTML, or copy an http(s) URL / local HTML folder path and click Paste URL / Path.",
+                            "Enter an http(s) URL or local path above, pick a file/folder with Open File, or try Sample HTML / Sample WASM.",
                         ),
                 )
         })
@@ -695,5 +1032,122 @@ mod tests {
         assert!(!host.is_webview_mounted());
         assert_eq!(host.active_artifact(), None);
         assert_eq!(host.active_url(), None);
+    }
+
+    #[test]
+    fn set_visible_toggles_visibility_without_destroying_active_artifact_or_server()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = TestFixtureDir::new("visibility-preserve")?;
+        let mut host = ArtifactPanelHost::new();
+        host.open_sample_wasm_in_directory(&fixture.path)?;
+        let expected_url = host.active_url().map(str::to_owned);
+
+        assert!(host.is_visible());
+        assert!(host.is_server_running());
+
+        host.set_visible(false);
+        assert!(!host.is_visible());
+        assert!(host.is_server_running());
+        assert_eq!(host.active_url(), expected_url.as_deref());
+        assert_eq!(
+            host.active_artifact().map(ResolvedArtifact::kind),
+            Some(ArtifactKind::WasmModuleDirectory)
+        );
+        assert_eq!(host.revision(), Some(1));
+
+        host.set_visible(true);
+        assert!(host.is_visible());
+        assert!(host.is_server_running());
+        assert_eq!(host.active_url(), expected_url.as_deref());
+        assert_eq!(host.revision(), Some(1));
+
+        host.close();
+        assert!(!host.is_server_running());
+        assert_eq!(host.active_artifact(), None);
+        assert_eq!(host.active_url(), None);
+        assert_eq!(host.revision(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn artifact_input_state_handles_typing_submit_escape_paste_and_select_all_without_leaking() {
+        let mut input = ArtifactInputState::new();
+        assert!(!input.is_focused());
+        assert_eq!(input.value(), "");
+
+        input.focus();
+        assert!(input.is_focused());
+
+        assert_eq!(
+            input.handle_key("h", Some("h"), false, false, false),
+            ArtifactInputAction::Changed
+        );
+        assert_eq!(
+            input.handle_key("i", Some("i"), false, false, false),
+            ArtifactInputAction::Changed
+        );
+        assert_eq!(
+            input.handle_key("space", Some(" "), false, false, false),
+            ArtifactInputAction::Changed
+        );
+        assert_eq!(
+            input.handle_key("backspace", None, false, false, false),
+            ArtifactInputAction::Changed
+        );
+        assert_eq!(input.value(), "hi");
+
+        assert_eq!(
+            input.handle_key("a", Some("a"), false, false, true),
+            ArtifactInputAction::Changed
+        );
+        assert!(input.is_all_selected());
+        input.paste("https://example.com\r\n/demo");
+        assert_eq!(input.value(), "https://example.com/demo");
+        assert!(!input.is_all_selected());
+
+        assert_eq!(
+            input.handle_key("tab", None, false, false, false),
+            ArtifactInputAction::Consumed
+        );
+        assert_eq!(
+            input.handle_key("enter", None, false, false, false),
+            ArtifactInputAction::Submit
+        );
+
+        assert_eq!(
+            input.handle_key("u", Some("u"), true, false, false),
+            ArtifactInputAction::Changed
+        );
+        assert_eq!(input.value(), "");
+
+        assert_eq!(
+            input.handle_key("n", Some("~"), false, true, false),
+            ArtifactInputAction::Changed
+        );
+        assert_eq!(input.value(), "~");
+
+        input.paste("/demo/site/index.html");
+        assert_eq!(
+            input.handle_key("w", Some("w"), true, false, false),
+            ArtifactInputAction::Changed
+        );
+        assert_eq!(input.value(), "~/demo/site/");
+        assert_eq!(
+            input.handle_key("backspace", None, false, true, false),
+            ArtifactInputAction::Changed
+        );
+        assert_eq!(input.value(), "~/demo/");
+
+        assert_eq!(
+            input.handle_key("backspace", None, false, false, true),
+            ArtifactInputAction::Changed
+        );
+        assert_eq!(input.value(), "");
+
+        assert_eq!(
+            input.handle_key("escape", None, false, false, false),
+            ArtifactInputAction::Cancel
+        );
+        assert!(!input.is_focused());
     }
 }

@@ -159,6 +159,31 @@ impl PanelSlot {
     }
 }
 
+/// Active tab inside the unified collapsible right-hand drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RightDrawerTab {
+    Tickets,
+    Artifact,
+}
+
+impl RightDrawerTab {
+    /// Maps this right-drawer tab to its backward-compatible `PanelSlot`.
+    pub const fn panel_slot(self) -> PanelSlot {
+        match self {
+            Self::Tickets => PanelSlot::Tickets,
+            Self::Artifact => PanelSlot::Artifact,
+        }
+    }
+
+    /// Human-readable tab label rendered in the right-drawer switcher and Sidebar toggle.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tickets => "Tickets",
+            Self::Artifact => "Artifacts",
+        }
+    }
+}
+
 /// A modular, dockable UI region inside the Code Buddy window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Panel {

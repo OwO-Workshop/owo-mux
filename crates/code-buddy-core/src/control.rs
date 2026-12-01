@@ -2713,12 +2713,12 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "tickets",
                         SchemaType::Scalar("boolean"),
-                        "Show/hide the right Tickets Panel",
+                        "Show/hide the Tickets tab in the right drawer (mutually exclusive with artifact)",
                     ),
                     (
                         "artifact",
                         SchemaType::Scalar("boolean"),
-                        "Show/hide the docked Artifact Panel",
+                        "Show/hide the Artifacts tab in the right drawer (mutually exclusive with tickets; takes precedence if both true)",
                     ),
                 ],
                 &[],
@@ -3272,25 +3272,14 @@ impl ControlServer for SimControlServer {
                 buddies_sliver,
                 tickets,
                 artifact,
-            } => {
-                let result = apply_layout_to_runtime(
-                    &mut self.runtime,
-                    preset,
-                    sidebar,
-                    buddies_sliver,
-                    tickets,
-                    artifact,
-                )?;
-                if !self
-                    .runtime
-                    .controller()
-                    .is_panel_visible(PanelSlot::Artifact)
-                {
-                    self.has_active_artifact = false;
-                    self.active_wasm_id = None;
-                }
-                Ok(result)
-            }
+            } => apply_layout_to_runtime(
+                &mut self.runtime,
+                preset,
+                sidebar,
+                buddies_sliver,
+                tickets,
+                artifact,
+            ),
             ControlCommand::SetTheme { preset, overrides } => Ok(execute_set_theme(
                 &mut self.theme_preset,
                 &mut self.theme_colors,

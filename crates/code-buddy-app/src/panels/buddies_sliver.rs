@@ -1,6 +1,6 @@
 use code_buddy_core::{
     BuddyStateController, BuddyViewState, ClamshellBehavior, CockpitController, KeepAliveSummary,
-    PanelSlot, ThemeColors,
+    PanelSlot, RightDrawerTab, ThemeColors,
 };
 use gpui::{Context, FontWeight, ImageSource, MouseButton, Window, div, prelude::*, px, rgb};
 
@@ -175,7 +175,22 @@ fn lookup_builtin_sprite(
     }
 }
 
-/// Renders the compact Left Sidebar footer toolbar holding the Keep Alive toggle + `ⓘ` trigger and Tickets toggle.
+/// Formats the contextual Left Sidebar footer label reflecting the right drawer's open or last-active tab.
+pub(crate) const fn right_drawer_footer_label(
+    active: Option<RightDrawerTab>,
+    last: RightDrawerTab,
+) -> &'static str {
+    match active {
+        Some(RightDrawerTab::Tickets) => "Hide Panel (Tickets)",
+        Some(RightDrawerTab::Artifact) => "Hide Panel (Artifacts)",
+        None => match last {
+            RightDrawerTab::Tickets => "Show Panel (Tickets)",
+            RightDrawerTab::Artifact => "Show Panel (Artifacts)",
+        },
+    }
+}
+
+/// Renders the compact Left Sidebar footer toolbar holding the Keep Alive toggle + `ⓘ` trigger and right-drawer toggle.
 pub(super) fn render_sidebar_footer_controls(
     controller: &CockpitController,
     keep_alive_props: KeepAlivePanelProps<'_>,
@@ -184,7 +199,10 @@ pub(super) fn render_sidebar_footer_controls(
 ) -> impl IntoElement + use<> {
     let keep_alive = keep_alive_props.summary;
     let popover_open = keep_alive_props.popover_open;
-    let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
+    let active_right_tab = controller.active_right_drawer_tab();
+    let last_right_tab = controller.last_right_drawer_tab();
+    let drawer_open = active_right_tab.is_some();
+    let drawer_button_label = right_drawer_footer_label(active_right_tab, last_right_tab);
     let keep_alive_accent = clamshell_accent_color(keep_alive.clamshell_behavior, colors);
 
     div()
@@ -283,7 +301,7 @@ pub(super) fn render_sidebar_footer_controls(
         )
         .child(
             div()
-                .id("toggle-tickets-panel")
+                .id("toggle-right-drawer")
                 .w_full()
                 .px_2()
                 .py_1()
@@ -292,7 +310,7 @@ pub(super) fn render_sidebar_footer_controls(
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(if tickets_visible {
+                .bg(if drawer_open {
                     rgb(colors.bg_surface_active)
                 } else {
                     rgb(colors.bg_surface)
@@ -302,8 +320,9 @@ pub(super) fn render_sidebar_footer_controls(
                 .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|shell, _, _window, cx| {
-                        shell.toggle_tickets_panel(cx);
+                    cx.listener(|shell, _, window, cx| {
+                        cx.stop_propagation();
+                        shell.toggle_right_drawer(window, cx);
                     }),
                 )
                 .child(
@@ -311,11 +330,7 @@ pub(super) fn render_sidebar_footer_controls(
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(colors.text_primary))
-                        .child(if tickets_visible {
-                            "Hide Tickets"
-                        } else {
-                            "Show Tickets"
-                        }),
+                        .child(drawer_button_label),
                 ),
         )
 }
@@ -627,14 +642,14 @@ const fn clamshell_accent_color(behavior: ClamshellBehavior, colors: ThemeColors
 #[cfg(test)]
 mod tests {
     use code_buddy_core::{
-        BuddyPose, BuddySpecies, CockpitController, Host, HostId, PanelSlot, SessionStatus,
-        TYPING_FRAME_DURATION_MS,
+        BuddyPose, BuddySpecies, CockpitController, Host, HostId, PanelSlot, RightDrawerTab,
+        SessionStatus, TYPING_FRAME_DURATION_MS,
     };
 
     use super::{
         BuddiesSliverState, KEEP_ALIVE_POPOVER_EDGE_MARGIN_PX,
         KEEP_ALIVE_POPOVER_HORIZONTAL_GAP_PX, KEEP_ALIVE_POPOVER_WIDTH_PX,
-        keep_alive_popover_anchor, should_poll_inline_buddies,
+        keep_alive_popover_anchor, right_drawer_footer_label, should_poll_inline_buddies,
     };
     use crate::theme;
 
@@ -867,5 +882,25 @@ mod tests {
             assert!(image.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn right_drawer_footer_label_reflects_open_and_collapsed_last_tab() {
+        assert_eq!(
+            right_drawer_footer_label(Some(RightDrawerTab::Tickets), RightDrawerTab::Tickets),
+            "Hide Panel (Tickets)"
+        );
+        assert_eq!(
+            right_drawer_footer_label(Some(RightDrawerTab::Artifact), RightDrawerTab::Artifact),
+            "Hide Panel (Artifacts)"
+        );
+        assert_eq!(
+            right_drawer_footer_label(None, RightDrawerTab::Tickets),
+            "Show Panel (Tickets)"
+        );
+        assert_eq!(
+            right_drawer_footer_label(None, RightDrawerTab::Artifact),
+            "Show Panel (Artifacts)"
+        );
     }
 }

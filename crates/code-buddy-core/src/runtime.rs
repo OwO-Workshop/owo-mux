@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use crate::controller::CockpitController;
-use crate::domain::{Host, HostId, PanelSlot, SessionId, SessionStatus, Ticket, TicketId};
+use crate::domain::{
+    Host, HostId, PanelSlot, RightDrawerTab, SessionId, SessionStatus, Ticket, TicketId,
+};
 use crate::error::CoreError;
 use crate::input::{TerminalKeyInput, encode_key_input, encode_paste_bytes};
 use crate::session_backend::{SessionBackend, SessionOutputEvent, SessionSpawnConfig};
@@ -272,6 +274,16 @@ where
     /// Explicitly sets visibility of a modular Panel slot.
     pub fn set_panel_visible(&mut self, slot: PanelSlot, visible: bool) -> Result<bool, CoreError> {
         self.controller.set_panel_visible(slot, visible)
+    }
+
+    /// Opens the unified right drawer on `tab`, hiding the sibling right-drawer tab.
+    pub fn select_right_drawer_tab(&mut self, tab: RightDrawerTab) -> Result<(), CoreError> {
+        self.controller.select_right_drawer_tab(tab)
+    }
+
+    /// Collapses the unified right drawer if open, or reopens it on the last active tab (`Cmd+B`).
+    pub fn toggle_right_drawer(&mut self) -> Result<Option<RightDrawerTab>, CoreError> {
+        self.controller.toggle_right_drawer()
     }
 
     /// Synchronizes open Tickets into controller state while preserving Session bindings.

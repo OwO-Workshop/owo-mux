@@ -11,7 +11,6 @@ use gpui::{Context, MouseButton, SharedString, Task, div, prelude::*, px, rgb};
 use crate::cockpit_shell::CockpitShell;
 use crate::gh_tickets::GhTicketSource;
 use crate::panels::status_color;
-use crate::theme;
 
 /// Supported preset coding agent CLIs offered in the Enter-to-go Dispatch launcher.
 const DISPATCH_AGENT_PRESETS: [&str; 4] = ["agy", "claude", "codex", "zsh"];
@@ -276,8 +275,9 @@ impl TicketsPanelState {
     }
 }
 
-/// Renders the live collapsible right-hand Tickets Panel (Frontier / Active / Blocked + Dispatch).
-pub(crate) fn render_tickets_panel(
+/// Renders the Tickets tab body (filter bar, Sync button, and scrollable Frontier / Active / Blocked sections)
+/// inside the unified right-hand drawer.
+pub(crate) fn render_tickets_tab_content(
     controller: &CockpitController,
     state: &TicketsPanelState,
     colors: ThemeColors,
@@ -399,77 +399,12 @@ pub(crate) fn render_tickets_panel(
     }
 
     div()
-        .flex_shrink_0()
-        .w(px(theme::TICKETS_PANEL_WIDTH_PX))
-        .h_full()
+        .flex_1()
+        .w_full()
+        .min_w_0()
+        .min_h_0()
         .flex()
         .flex_col()
-        .bg(rgb(colors.bg_panel))
-        .border_l_1()
-        .border_color(rgb(colors.border_subtle))
-        .child(
-            div()
-                .flex_shrink_0()
-                .h(px(theme::PANEL_HEADER_HEIGHT_PX))
-                .px_3()
-                .flex()
-                .items_center()
-                .justify_between()
-                .border_b_1()
-                .border_color(rgb(colors.border_subtle))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors.text_primary))
-                                .child("Tickets"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(colors.text_muted))
-                                .child(format!("{}", grouped.total_count())),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .id("tickets-refresh-button")
-                                .px_2()
-                                .py_0p5()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .bg(rgb(colors.bg_surface))
-                                .border_1()
-                                .border_color(rgb(colors.border_subtle))
-                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                                .text_xs()
-                                .text_color(rgb(colors.text_primary))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, _window, cx| {
-                                        shell.refresh_tickets(cx);
-                                    }),
-                                )
-                                .child(if state.loading { "Sync…" } else { "↻ Sync" }),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(colors.text_muted))
-                                .child("⌘B"),
-                        ),
-                ),
-        )
         .child(
             div()
                 .flex_shrink_0()
@@ -491,11 +426,34 @@ pub(crate) fn render_tickets_panel(
                 .child(render_filter_pill(
                     colors,
                     "tickets-filter-all",
-                    &format!("All Repos ({})", watched_repos.len()),
+                    &format!("All ({})", watched_repos.len()),
                     state.filter == TicketFilter::AllWatchedRepos,
                     TicketFilter::AllWatchedRepos,
                     cx,
-                )),
+                ))
+                .child(
+                    div()
+                        .id("tickets-refresh-button")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                        .text_xs()
+                        .text_color(rgb(colors.text_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, _window, cx| {
+                                cx.stop_propagation();
+                                shell.refresh_tickets(cx);
+                            }),
+                        )
+                        .child(if state.loading { "Sync…" } else { "↻" }),
+                ),
         )
         .child(content)
 }
@@ -513,7 +471,7 @@ fn render_error_banner(message: &str, colors: ThemeColors) -> impl IntoElement {
         .child(message.to_string())
 }
 
-/// Renders a clickable filter pill (`Current Repo` or `All Repos`) that switches `CockpitShell`'s ticket scope.
+/// Renders a clickable filter pill (`Current Repo` or `All (N)`) that switches `CockpitShell`'s ticket scope.
 fn render_filter_pill(
     colors: ThemeColors,
     id: &'static str,

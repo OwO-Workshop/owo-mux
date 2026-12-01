@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use crate::domain::{
-    Buddy, BuddyId, BuddySpecies, Host, HostId, KeepAliveState, Panel, PanelId, PanelSlot, Session,
-    SessionId, SessionStatus, Ticket, TicketId, TicketState,
+    Buddy, BuddyId, BuddySpecies, Host, HostId, KeepAliveState, Panel, PanelId, PanelSlot,
+    RightDrawerTab, Session, SessionId, SessionStatus, Ticket, TicketId, TicketState,
 };
 use crate::error::CoreError;
 
@@ -24,6 +24,7 @@ pub struct CockpitController {
     panels: Vec<Panel>,
     tickets: Vec<Ticket>,
     active_session_id: Option<SessionId>,
+    last_right_drawer_tab: RightDrawerTab,
     keep_alive: KeepAliveState,
     next_entity_raw_id: u64,
 }
@@ -71,6 +72,7 @@ impl CockpitController {
             panels: default_panels,
             tickets: Vec::new(),
             active_session_id: None,
+            last_right_drawer_tab: RightDrawerTab::Tickets,
             keep_alive: KeepAliveState::default(),
             next_entity_raw_id: INITIAL_ENTITY_ID,
         }
@@ -133,6 +135,22 @@ impl CockpitController {
             .iter()
             .find(|panel| panel.slot == slot)
             .is_some_and(|panel| panel.visible)
+    }
+
+    /// Returns the currently visible tab inside the unified right drawer, or `None` when collapsed.
+    pub fn active_right_drawer_tab(&self) -> Option<RightDrawerTab> {
+        if self.is_panel_visible(PanelSlot::Artifact) {
+            Some(RightDrawerTab::Artifact)
+        } else if self.is_panel_visible(PanelSlot::Tickets) {
+            Some(RightDrawerTab::Tickets)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the most recently active right-drawer tab so `Cmd+B` reopens it after collapse.
+    pub const fn last_right_drawer_tab(&self) -> RightDrawerTab {
+        self.last_right_drawer_tab
     }
 
     /// Returns the current Keep Alive state.
@@ -462,14 +480,14 @@ impl CockpitController {
 
     /// Toggles a Panel slot's visibility and returns the new visibility state.
     pub fn toggle_panel(&mut self, slot: PanelSlot) -> Result<bool, CoreError> {
-        let panel = self.find_panel_mut(slot)?;
-        panel.visible = !panel.visible;
-        Ok(panel.visible)
+        let next_visible = !self.is_panel_visible(slot);
+        self.set_panel_visible(slot, next_visible)
     }
 
     /// Explicitly sets a Panel slot's visibility and returns the applied state.
     ///
     /// The center `PanelSlot::Terminal` stays visible so the cockpit always keeps an active terminal surface.
+    /// `PanelSlot::Tickets` and `PanelSlot::Artifact` are mutually exclusive tabs inside the unified right drawer.
     pub fn set_panel_visible(&mut self, slot: PanelSlot, visible: bool) -> Result<bool, CoreError> {
         if slot == PanelSlot::Terminal && !visible {
             return Err(CoreError::backend(
@@ -479,7 +497,44 @@ impl CockpitController {
         }
         let panel = self.find_panel_mut(slot)?;
         panel.visible = visible;
-        Ok(panel.visible)
+        if visible {
+            let right_drawer_switch = match slot {
+                PanelSlot::Tickets => Some((PanelSlot::Artifact, RightDrawerTab::Tickets)),
+                PanelSlot::Artifact => Some((PanelSlot::Tickets, RightDrawerTab::Artifact)),
+                PanelSlot::Sidebar | PanelSlot::BuddiesSliver | PanelSlot::Terminal => None,
+            };
+            if let Some((sibling_slot, active_tab)) = right_drawer_switch {
+                if let Some(sibling) = self
+                    .panels
+                    .iter_mut()
+                    .find(|candidate| candidate.slot == sibling_slot)
+                {
+                    sibling.visible = false;
+                }
+                self.last_right_drawer_tab = active_tab;
+            }
+        }
+        Ok(visible)
+    }
+
+    /// Opens the unified right drawer on `tab`, hiding the sibling right-drawer tab.
+    pub fn select_right_drawer_tab(&mut self, tab: RightDrawerTab) -> Result<(), CoreError> {
+        self.set_panel_visible(tab.panel_slot(), true)?;
+        Ok(())
+    }
+
+    /// Collapses the unified right drawer if open, or reopens it on the last active tab (`Cmd+B`).
+    pub fn toggle_right_drawer(&mut self) -> Result<Option<RightDrawerTab>, CoreError> {
+        if let Some(active) = self.active_right_drawer_tab() {
+            self.last_right_drawer_tab = active;
+            self.set_panel_visible(PanelSlot::Tickets, false)?;
+            self.set_panel_visible(PanelSlot::Artifact, false)?;
+            Ok(None)
+        } else {
+            let tab = self.last_right_drawer_tab;
+            self.set_panel_visible(tab.panel_slot(), true)?;
+            Ok(Some(tab))
+        }
     }
 
     fn find_panel_mut(&mut self, slot: PanelSlot) -> Result<&mut Panel, CoreError> {
