@@ -176,7 +176,7 @@ impl BuddySpecies {
         Self::ALL[sequence_index % Self::ALL.len()]
     }
 
-    /// Short plain label shown in the placeholder sliver until Metal sprite sheets land.
+    /// Short plain display label for a Buddy species.
     pub const fn label(self) -> &'static str {
         match self {
             Self::RedPanda => "Red Panda",
