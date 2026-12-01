@@ -55,7 +55,7 @@ type LiveRuntime = CockpitRuntime<LocalPtySessionBackend, GhosttyTerminalBackend
 /// 1. Left Sidebar Panel (Hosts & Sessions)
 /// 2. Top-Middle Animal Buddies placeholder sliver
 /// 3. Center interactive raw Terminal Panel
-/// 4. Collapsible Right Tickets placeholder Panel
+/// 4. Collapsible Right Tickets Panel
 pub struct CockpitShell {
     runtime: LiveRuntime,
     focus_handle: FocusHandle,
