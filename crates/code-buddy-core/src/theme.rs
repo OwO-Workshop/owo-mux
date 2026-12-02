@@ -447,6 +447,7 @@ pub fn format_hex_rgb_color(rgb: u32) -> String {
     format!("#{:06X}", rgb & 0x00FF_FFFF)
 }
 
+/// Parses a `#RRGGBB` hex string for `set_theme`, returning a typed `ControlError::InvalidParams` on invalid input.
 fn parse_hex_rgb(raw: &str) -> Result<u32, ControlError> {
     parse_hex_rgb_color(raw).ok_or_else(|| ControlError::InvalidParams {
         tool: "set_theme".into(),

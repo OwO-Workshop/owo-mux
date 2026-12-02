@@ -2931,9 +2931,8 @@ impl CockpitShell {
         overrides: Option<&ThemeOverrides>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some((resolved_preset, resolved_attention, next_colors)) = resolve_next_theme_state(
+        let Some(transition) = resolve_next_theme_state(
             self.theme_preset,
-            self.app_settings.theme_preset,
             self.app_settings.attention_color,
             self.theme_colors,
             next_preset,
@@ -2942,12 +2941,14 @@ impl CockpitShell {
         ) else {
             return false;
         };
-        self.theme_preset = resolved_preset;
-        self.theme_colors = next_colors;
-        self.app_settings.theme_preset = resolved_preset;
-        self.app_settings.attention_color = resolved_attention;
+        self.theme_preset = transition.preset;
+        self.theme_colors = transition.colors;
+        self.app_settings.theme_preset = transition.preset;
+        self.app_settings.attention_color = transition.attention_color;
         *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
-        self.persist_settings_now();
+        if transition.settings_changed {
+            self.persist_settings_now();
+        }
         cx.notify();
         true
     }
@@ -8112,17 +8113,29 @@ impl CockpitShell {
     }
 }
 
-/// Pure transition computing the next `(preset, attention_color, colors)` when Settings, Command Palette,
-/// or `ControlCommand::SetTheme` mutates live theme state, returning `None` on no-op updates (`RULE-024`, `RULE-027`).
+/// Pure outcome of a live theme update separating in-memory token changes from persisted `settings.json` changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedThemeTransition {
+    /// Active `ThemePreset` after applying the update.
+    preset: ThemePreset,
+    /// Active custom Needs-Attention override after applying the update (`None` = palette default).
+    attention_color: Option<u32>,
+    /// Fully resolved live `ThemeColors` palette.
+    colors: ThemeColors,
+    /// `true` when persisted fields (`preset` or `attention_color`) changed and require writing `settings.json`.
+    settings_changed: bool,
+}
+
+/// Pure transition computing the next live theme state when Settings, Command Palette,
+/// or `ControlCommand::SetTheme` mutates theme state, returning `None` on no-op updates (`RULE-024`, `RULE-027`).
 fn resolve_next_theme_state(
     current_preset: ThemePreset,
-    persisted_preset: ThemePreset,
     current_attention_color: Option<u32>,
     current_colors: ThemeColors,
     next_preset: Option<ThemePreset>,
     next_attention_color: Option<Option<u32>>,
     overrides: Option<&ThemeOverrides>,
-) -> Option<(ThemePreset, Option<u32>, ThemeColors)> {
+) -> Option<ResolvedThemeTransition> {
     let resolved_preset = next_preset.unwrap_or(current_preset);
     let resolved_attention = next_attention_color.unwrap_or(current_attention_color);
     let mut next_colors = if next_preset.is_some() || next_attention_color.is_some() {
@@ -8133,11 +8146,15 @@ fn resolve_next_theme_state(
     if let Some(token_overrides) = overrides {
         next_colors = next_colors.with_overrides(token_overrides);
     }
-    let changed = current_preset != resolved_preset
-        || current_colors != next_colors
-        || persisted_preset != resolved_preset
-        || current_attention_color != resolved_attention;
-    changed.then_some((resolved_preset, resolved_attention, next_colors))
+    let settings_changed =
+        current_preset != resolved_preset || current_attention_color != resolved_attention;
+    let changed = settings_changed || current_colors != next_colors;
+    changed.then_some(ResolvedThemeTransition {
+        preset: resolved_preset,
+        attention_color: resolved_attention,
+        colors: next_colors,
+        settings_changed,
+    })
 }
 
 /// Formats a Command Palette Session item's `(subtitle, keywords)` without emitting `"needs input"` text (`RULE-027`).
@@ -10561,11 +10578,11 @@ mod tests {
     }
 
     #[test]
-    fn resolve_next_theme_state_preserves_attention_override_and_detects_noops() {
+    fn resolve_next_theme_state_preserves_attention_override_and_detects_noops()
+    -> Result<(), Box<dyn std::error::Error>> {
         let initial_colors = ThemeColors::from_preset(ThemePreset::Midnight);
         assert_eq!(
             resolve_next_theme_state(
-                ThemePreset::Midnight,
                 ThemePreset::Midnight,
                 None,
                 initial_colors,
@@ -10578,7 +10595,6 @@ mod tests {
 
         let updated = resolve_next_theme_state(
             ThemePreset::Midnight,
-            ThemePreset::Midnight,
             None,
             initial_colors,
             None,
@@ -10587,15 +10603,15 @@ mod tests {
         );
         assert_eq!(
             updated,
-            Some((
-                ThemePreset::Midnight,
-                Some(0x22D3EE),
-                ThemeColors::resolve(ThemePreset::Midnight, Some(0x22D3EE)),
-            ))
+            Some(ResolvedThemeTransition {
+                preset: ThemePreset::Midnight,
+                attention_color: Some(0x22D3EE),
+                colors: ThemeColors::resolve(ThemePreset::Midnight, Some(0x22D3EE)),
+                settings_changed: true,
+            })
         );
 
         let after_preset_switch = resolve_next_theme_state(
-            ThemePreset::Midnight,
             ThemePreset::Midnight,
             Some(0x22D3EE),
             ThemeColors::resolve(ThemePreset::Midnight, Some(0x22D3EE)),
@@ -10605,15 +10621,60 @@ mod tests {
         );
         assert_eq!(
             after_preset_switch,
-            Some((
-                ThemePreset::MonochromeLight,
-                Some(0x22D3EE),
-                ThemeColors::resolve(ThemePreset::MonochromeLight, Some(0x22D3EE)),
-            ))
+            Some(ResolvedThemeTransition {
+                preset: ThemePreset::MonochromeLight,
+                attention_color: Some(0x22D3EE),
+                colors: ThemeColors::resolve(ThemePreset::MonochromeLight, Some(0x22D3EE)),
+                settings_changed: true,
+            })
+        );
+
+        let parsed_args =
+            code_buddy_core::parse_json(r##"{"overrides":{"border_accent":"#123456"}}"##)?;
+        let code_buddy_core::ControlCommand::SetTheme { overrides, .. } =
+            code_buddy_core::ControlCommand::from_tool_call("set_theme", &parsed_args)?
+        else {
+            return Err("expected set_theme command".into());
+        };
+        let overrides_only = resolve_next_theme_state(
+            ThemePreset::MonochromeLight,
+            Some(0x22D3EE),
+            ThemeColors::resolve(ThemePreset::MonochromeLight, Some(0x22D3EE)),
+            None,
+            None,
+            Some(&overrides),
+        );
+        assert_eq!(
+            overrides_only,
+            Some(ResolvedThemeTransition {
+                preset: ThemePreset::MonochromeLight,
+                attention_color: Some(0x22D3EE),
+                colors: ThemeColors::resolve(ThemePreset::MonochromeLight, Some(0x22D3EE))
+                    .with_overrides(&overrides),
+                settings_changed: false,
+            })
+        );
+
+        let preset_and_overrides = resolve_next_theme_state(
+            ThemePreset::MonochromeLight,
+            Some(0x22D3EE),
+            ThemeColors::resolve(ThemePreset::MonochromeLight, Some(0x22D3EE)),
+            Some(ThemePreset::TokyoNight),
+            None,
+            Some(&overrides),
+        );
+        assert_eq!(
+            preset_and_overrides,
+            Some(ResolvedThemeTransition {
+                preset: ThemePreset::TokyoNight,
+                attention_color: Some(0x22D3EE),
+                colors: ThemeColors::resolve(ThemePreset::TokyoNight, Some(0x22D3EE))
+                    .with_overrides(&overrides),
+                settings_changed: true,
+            })
         );
 
         let reset_default = resolve_next_theme_state(
-            ThemePreset::MonochromeLight,
             ThemePreset::MonochromeLight,
             Some(0x22D3EE),
             ThemeColors::resolve(ThemePreset::MonochromeLight, Some(0x22D3EE)),
@@ -10623,11 +10684,13 @@ mod tests {
         );
         assert_eq!(
             reset_default,
-            Some((
-                ThemePreset::MonochromeLight,
-                None,
-                ThemeColors::from_preset(ThemePreset::MonochromeLight),
-            ))
+            Some(ResolvedThemeTransition {
+                preset: ThemePreset::MonochromeLight,
+                attention_color: None,
+                colors: ThemeColors::from_preset(ThemePreset::MonochromeLight),
+                settings_changed: true,
+            })
         );
+        Ok(())
     }
 }

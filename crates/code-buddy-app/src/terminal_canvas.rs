@@ -2,10 +2,10 @@ use std::collections::HashMap;
 
 use code_buddy_core::{
     ABSENT_ROW_ID, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, SessionId,
-    SmartCopyTarget, TerminalCell, TerminalCellPoint, TerminalGridGeometry, TerminalMouseButton,
-    TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalSelection, TerminalSelectionMode,
-    TerminalSize, TerminalSnapshot, ThemeColors, extract_selected_text, hit_test_terminal_cell,
-    is_safe_openable_url, resolve_smart_copy_target,
+    SmartCopyTarget, TerminalCell, TerminalCellPoint, TerminalCellStyle, TerminalGridGeometry,
+    TerminalMouseButton, TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalSelection,
+    TerminalSelectionMode, TerminalSize, TerminalSnapshot, ThemeColors, extract_selected_text,
+    hit_test_terminal_cell, is_safe_openable_url, resolve_smart_copy_target,
 };
 use gpui::{
     App, Bounds, ContentMask, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point,
@@ -16,7 +16,8 @@ use crate::theme::{
     TERMINAL_CONTEXT_MENU_HEIGHT_PX, TERMINAL_CONTEXT_MENU_MARGIN_PX,
     TERMINAL_CONTEXT_MENU_ROW_HEIGHT_PX, TERMINAL_CONTEXT_MENU_SEPARATOR_HEIGHT_PX,
     TERMINAL_CONTEXT_MENU_VERTICAL_PADDING_PX, TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX,
-    TerminalSelectionColors, bt601_luma, contrasting_foreground_for_bg, is_light_rgb, rgb_from_u32,
+    TerminalSelectionColors, WCAG_LUMINANCE_OFFSET, contrasting_foreground_for_bg, is_light_rgb,
+    linear_to_srgb_channel, relative_luminance, rgb_from_u32, srgb_channel_to_linear,
 };
 
 /// Default monospace font family on macOS for terminal cells.
@@ -47,8 +48,8 @@ const FOCUSED_CURSOR_OPACITY: f32 = 0.65;
 const UNDERLINE_THICKNESS_PX: f32 = 1.0;
 /// Maximum cached shaped terminal rows retained across frames and Session switches (~8x a 65-row 4K viewport).
 pub const MAX_SHAPED_ROW_CACHE_ENTRIES: usize = 512;
-/// Minimum BT.601 luma separation required between an explicit ANSI foreground and a light terminal background to guarantee WCAG AA legibility.
-const LIGHT_SURFACE_MIN_LUMA_DELTA: u32 = 164;
+/// Minimum WCAG 2.1 AA contrast ratio enforced for ANSI foreground colors painted onto light terminal surfaces.
+const LIGHT_SURFACE_MIN_CONTRAST_RATIO: f64 = 4.5;
 /// Maximum channel spread (`max - min`) treating an ANSI foreground as achromatic white/gray for clean lightness inversion on light surfaces.
 const ACHROMATIC_CHROMA_THRESHOLD: u8 = 24;
 
@@ -56,34 +57,22 @@ const ACHROMATIC_CHROMA_THRESHOLD: u8 = 24;
 ///
 /// Replaces unmodified backend defaults (`DEFAULT_TERMINAL_*`) with the active theme's `terminal_bg`,
 /// `terminal_fg`, and `terminal_cursor` while preserving explicit OSC 10/11/12 overrides emitted by TUI apps.
-pub const fn resolve_terminal_surface_palette(
+pub fn resolve_terminal_surface_palette(
     snapshot_palette: TerminalPalette,
     theme_colors: ThemeColors,
 ) -> TerminalPalette {
-    let default_bg = if snapshot_palette.default_bg.r == DEFAULT_TERMINAL_BG.r
-        && snapshot_palette.default_bg.g == DEFAULT_TERMINAL_BG.g
-        && snapshot_palette.default_bg.b == DEFAULT_TERMINAL_BG.b
-    {
+    let default_bg = if snapshot_palette.default_bg == DEFAULT_TERMINAL_BG {
         rgb_from_u32(theme_colors.terminal_bg)
     } else {
         snapshot_palette.default_bg
     };
-    let default_fg = if snapshot_palette.default_fg.r == DEFAULT_TERMINAL_FG.r
-        && snapshot_palette.default_fg.g == DEFAULT_TERMINAL_FG.g
-        && snapshot_palette.default_fg.b == DEFAULT_TERMINAL_FG.b
-    {
+    let default_fg = if snapshot_palette.default_fg == DEFAULT_TERMINAL_FG {
         rgb_from_u32(theme_colors.terminal_fg)
     } else {
         snapshot_palette.default_fg
     };
     let cursor = match snapshot_palette.cursor {
-        Some(c)
-            if c.r == DEFAULT_TERMINAL_CURSOR.r
-                && c.g == DEFAULT_TERMINAL_CURSOR.g
-                && c.b == DEFAULT_TERMINAL_CURSOR.b =>
-        {
-            Some(rgb_from_u32(theme_colors.terminal_cursor))
-        }
+        Some(c) if c == DEFAULT_TERMINAL_CURSOR => Some(rgb_from_u32(theme_colors.terminal_cursor)),
         None => Some(rgb_from_u32(theme_colors.terminal_cursor)),
         Some(custom) => Some(custom),
     };
@@ -94,11 +83,11 @@ pub const fn resolve_terminal_surface_palette(
     }
 }
 
-/// Adjusts an explicit ANSI foreground `fg` so bright dark-theme ANSI colors remain legible on light terminal surfaces.
+/// Adjusts an explicit ANSI foreground `fg` so bright dark-theme ANSI colors meet WCAG AA (`>= 4.5:1`) on light terminal surfaces.
 ///
 /// Dark surfaces return `fg` unchanged. On light surfaces (`is_light_rgb(bg)`), already-dark colors
 /// pass through untouched, achromatic light grays/white invert cleanly, and bright chromatic colors
-/// darken proportionally while preserving hue.
+/// darken proportionally in linear sRGB while preserving hue.
 pub fn resolve_readable_terminal_fg(
     fg: TerminalRgb,
     bg: TerminalRgb,
@@ -107,50 +96,97 @@ pub fn resolve_readable_terminal_fg(
     if !is_light_rgb(bg) {
         return fg;
     }
-    let bg_luma = bt601_luma(bg);
-    let fg_luma = bt601_luma(fg);
-    if bg_luma.saturating_sub(fg_luma) >= LIGHT_SURFACE_MIN_LUMA_DELTA {
+    let bg_lum = relative_luminance(bg);
+    let max_fg_lum =
+        (bg_lum + WCAG_LUMINANCE_OFFSET) / LIGHT_SURFACE_MIN_CONTRAST_RATIO - WCAG_LUMINANCE_OFFSET;
+    if max_fg_lum <= 0.0 {
+        return default_fg;
+    }
+    let fg_lum = relative_luminance(fg);
+    if fg_lum <= max_fg_lum {
         return fg;
     }
-    let target_luma = bg_luma.saturating_sub(LIGHT_SURFACE_MIN_LUMA_DELTA).max(16);
     let max_channel = fg.r.max(fg.g).max(fg.b);
     let min_channel = fg.r.min(fg.g).min(fg.b);
     if max_channel.saturating_sub(min_channel) < ACHROMATIC_CHROMA_THRESHOLD {
         let inverted = TerminalRgb {
-            r: 255 - fg.r,
-            g: 255 - fg.g,
-            b: 255 - fg.b,
+            r: u8::MAX - fg.r,
+            g: u8::MAX - fg.g,
+            b: u8::MAX - fg.b,
         };
-        let inv_luma = bt601_luma(inverted);
-        if inv_luma <= target_luma {
+        let inv_lum = relative_luminance(inverted);
+        if inv_lum <= max_fg_lum {
             return inverted;
         }
-        return scale_rgb_to_luma(inverted, inv_luma, target_luma, default_fg);
+        return scale_rgb_linear_to_luminance(inverted, inv_lum, max_fg_lum, default_fg);
     }
-    scale_rgb_to_luma(fg, fg_luma, target_luma, default_fg)
+    scale_rgb_linear_to_luminance(fg, fg_lum, max_fg_lum, default_fg)
 }
 
-/// Proportionally darkens `color` from `current_luma` down to `target_luma`, falling back to `fallback` if `current_luma == 0` (`RULE-027`).
-fn scale_rgb_to_luma(
+/// Darkens `color` proportionally in linear sRGB so its relative luminance does not exceed `target_lum` (`RULE-027`).
+fn scale_rgb_linear_to_luminance(
     color: TerminalRgb,
-    current_luma: u32,
-    target_luma: u32,
+    current_lum: f64,
+    target_lum: f64,
     fallback: TerminalRgb,
 ) -> TerminalRgb {
-    let scale_channel = |ch: u8| -> Option<u8> {
-        let scaled = u32::from(ch)
-            .checked_mul(target_luma)?
-            .checked_div(current_luma)?;
-        Some(scaled.min(255) as u8)
-    };
-    match (
-        scale_channel(color.r),
-        scale_channel(color.g),
-        scale_channel(color.b),
-    ) {
-        (Some(r), Some(g), Some(b)) => TerminalRgb { r, g, b },
-        _ => fallback,
+    if !current_lum.is_finite() || current_lum <= 0.0 {
+        return fallback;
     }
+    let scale = (target_lum / current_lum).clamp(0.0, 1.0);
+    TerminalRgb {
+        r: linear_to_srgb_channel(srgb_channel_to_linear(color.r) * scale),
+        g: linear_to_srgb_channel(srgb_channel_to_linear(color.g) * scale),
+        b: linear_to_srgb_channel(srgb_channel_to_linear(color.b) * scale),
+    }
+}
+
+/// Resolves `(background_quad, foreground)` colors for one terminal cell across normal and inverse video (`RULE-027`).
+///
+/// Guarantees readable contrast on light terminal surfaces for both normal cells and inverse-video
+/// cells (such as vim/tmux/less status bars emitting `\x1b[7;37m` or `\x1b[7;40m`).
+pub fn resolve_cell_colors(
+    style: TerminalCellStyle,
+    palette: TerminalPalette,
+) -> (Option<TerminalRgb>, TerminalRgb) {
+    if style.inverse {
+        let bg = match (style.fg, style.bg) {
+            (Some(explicit_fg), None) => {
+                resolve_readable_terminal_fg(explicit_fg, palette.default_bg, palette.default_fg)
+            }
+            (Some(explicit_fg), Some(_)) => explicit_fg,
+            (None, _) => palette.default_fg,
+        };
+        let fg = match (style.bg, style.fg) {
+            (Some(explicit_bg), None) => {
+                if is_light_rgb(explicit_bg) == is_light_rgb(bg) {
+                    rgb_from_u32(contrasting_foreground_for_bg(bg.to_u32()))
+                } else {
+                    explicit_bg
+                }
+            }
+            (Some(explicit_bg), Some(_)) => explicit_bg,
+            (None, _) => palette.default_bg,
+        };
+        return (Some(bg), fg);
+    }
+
+    let bg = style.bg;
+    let fg = match (style.fg, style.bg) {
+        (Some(explicit_fg), None) => {
+            resolve_readable_terminal_fg(explicit_fg, palette.default_bg, palette.default_fg)
+        }
+        (Some(explicit_fg), Some(_)) => explicit_fg,
+        (None, Some(explicit_bg)) => {
+            if is_light_rgb(explicit_bg) == is_light_rgb(palette.default_fg) {
+                rgb_from_u32(contrasting_foreground_for_bg(explicit_bg.to_u32()))
+            } else {
+                palette.default_fg
+            }
+        }
+        (None, None) => palette.default_fg,
+    };
+    (bg, fg)
 }
 
 /// One pre-shaped GPUI `ShapedLine` segment anchored at its starting column on a terminal row.
@@ -958,10 +994,8 @@ fn paint_row_backgrounds(
         });
         let resolved_bg = if let Some(bg) = selected_bg {
             Some(bg)
-        } else if cell.style.inverse {
-            Some(cell.style.fg.unwrap_or(palette.default_fg))
         } else {
-            cell.style.bg
+            resolve_cell_colors(cell.style, palette).0
         };
 
         if resolved_bg != run_bg {
@@ -1048,22 +1082,8 @@ fn shape_row_segments(
         });
         let fg = if let Some(fg) = selected_fg {
             fg
-        } else if cell.style.inverse {
-            cell.style.bg.unwrap_or(palette.default_bg)
-        } else if let Some(explicit_fg) = cell.style.fg {
-            if cell.style.bg.is_none() {
-                resolve_readable_terminal_fg(explicit_fg, palette.default_bg, palette.default_fg)
-            } else {
-                explicit_fg
-            }
-        } else if let Some(explicit_bg) = cell.style.bg {
-            if is_light_rgb(explicit_bg) == is_light_rgb(palette.default_fg) {
-                rgb_from_u32(contrasting_foreground_for_bg(explicit_bg.to_u32()))
-            } else {
-                palette.default_fg
-            }
         } else {
-            palette.default_fg
+            resolve_cell_colors(cell.style, palette).1
         };
         let key = TextRunStyleKey {
             fg,
@@ -1702,29 +1722,11 @@ mod tests {
     #[test]
     fn terminal_surface_palette_applies_theme_defaults_preserves_osc_overrides_and_keeps_light_ansi_legible()
      {
+        use crate::theme::wcag_contrast_ratio;
         use code_buddy_core::{
-            DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, TerminalPalette,
-            ThemeColors, ThemePreset,
+            DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, TerminalCellStyle,
+            TerminalPalette, ThemeColors, ThemePreset,
         };
-
-        fn relative_luminance(rgb: TerminalRgb) -> f64 {
-            fn linear(channel: u8) -> f64 {
-                let s = f64::from(channel) / 255.0;
-                if s <= 0.03928 {
-                    s / 12.92
-                } else {
-                    ((s + 0.055) / 1.055).powf(2.4)
-                }
-            }
-            0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
-        }
-
-        fn wcag_contrast(a: TerminalRgb, b: TerminalRgb) -> f64 {
-            let la = relative_luminance(a);
-            let lb = relative_luminance(b);
-            let (lighter, darker) = if la >= lb { (la, lb) } else { (lb, la) };
-            (lighter + 0.05) / (darker + 0.05)
-        }
 
         let mono_light = ThemeColors::from_preset(ThemePreset::MonochromeLight);
         let resolved_light =
@@ -1796,6 +1798,26 @@ mod tests {
                 b: 0x55,
             },
             TerminalRgb {
+                r: 0x00,
+                g: 0xFF,
+                b: 0x00,
+            },
+            TerminalRgb {
+                r: 0x00,
+                g: 0xCD,
+                b: 0x00,
+            },
+            TerminalRgb {
+                r: 0xFF,
+                g: 0x00,
+                b: 0x00,
+            },
+            TerminalRgb {
+                r: 0xFF,
+                g: 0x00,
+                b: 0xFF,
+            },
+            TerminalRgb {
                 r: 0xC0,
                 g: 0x20,
                 b: 0x20,
@@ -1808,14 +1830,79 @@ mod tests {
             for ansi in ansi_colors {
                 let adjusted =
                     resolve_readable_terminal_fg(ansi, surface.default_bg, surface.default_fg);
-                let contrast = wcag_contrast(adjusted, surface.default_bg);
+                let contrast = wcag_contrast_ratio(adjusted, surface.default_bg);
                 assert!(
                     contrast >= 4.5,
                     "expected >= 4.5 contrast for ANSI {ansi:?} on {light_preset:?} ({:?}), got {contrast:.2} (adjusted={adjusted:?})",
                     surface.default_bg
                 );
             }
+
+            let inverse_white = TerminalCellStyle {
+                fg: Some(TerminalRgb {
+                    r: 0xFF,
+                    g: 0xFF,
+                    b: 0xFF,
+                }),
+                bg: None,
+                inverse: true,
+                ..TerminalCellStyle::default()
+            };
+            let (inv_bg, inv_fg) = resolve_cell_colors(inverse_white, surface);
+            let inv_bg_rgb = inv_bg.unwrap_or(surface.default_bg);
+            assert!(
+                wcag_contrast_ratio(inv_bg_rgb, inv_fg) >= 4.5,
+                "expected legible inverse white cell on {light_preset:?}, got bg={inv_bg_rgb:?} fg={inv_fg:?}"
+            );
+
+            let inverse_dark_bg = TerminalCellStyle {
+                fg: None,
+                bg: Some(TerminalRgb {
+                    r: 0x10,
+                    g: 0x10,
+                    b: 0x10,
+                }),
+                inverse: true,
+                ..TerminalCellStyle::default()
+            };
+            let (inv_dark_bg, inv_dark_fg) = resolve_cell_colors(inverse_dark_bg, surface);
+            let inv_dark_bg_rgb = inv_dark_bg.unwrap_or(surface.default_bg);
+            assert!(
+                wcag_contrast_ratio(inv_dark_bg_rgb, inv_dark_fg) >= 4.5,
+                "expected legible inverse dark-bg cell on {light_preset:?}, got bg={inv_dark_bg_rgb:?} fg={inv_dark_fg:?}"
+            );
+
+            let explicit_dark_bar = TerminalCellStyle {
+                fg: None,
+                bg: Some(TerminalRgb {
+                    r: 0x18,
+                    g: 0x18,
+                    b: 0x1B,
+                }),
+                ..TerminalCellStyle::default()
+            };
+            let (bar_bg, bar_fg) = resolve_cell_colors(explicit_dark_bar, surface);
+            let bar_bg_rgb = bar_bg.unwrap_or(surface.default_bg);
+            assert!(
+                wcag_contrast_ratio(bar_bg_rgb, bar_fg) >= 4.5,
+                "expected legible default fg on explicit dark bar for {light_preset:?}"
+            );
         }
+
+        let mid_light_bg = TerminalRgb {
+            r: 0xA0,
+            g: 0xA0,
+            b: 0xA0,
+        };
+        let dark_navy = TerminalRgb {
+            r: 0x00,
+            g: 0x00,
+            b: 0x30,
+        };
+        assert_eq!(
+            resolve_readable_terminal_fg(dark_navy, mid_light_bg, resolved_light.default_fg),
+            dark_navy
+        );
 
         let dark_colors = ThemeColors::from_preset(ThemePreset::MonochromeDark);
         let dark_surface =

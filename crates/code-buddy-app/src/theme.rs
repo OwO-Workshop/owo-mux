@@ -97,6 +97,28 @@ const BT601_GREEN_WEIGHT: u32 = 587;
 const BT601_BLUE_WEIGHT: u32 = 114;
 /// Denominator scaling BT.601 channel weights back into the `0..=255` luma range.
 const BT601_WEIGHT_DENOMINATOR: u32 = 1_000;
+/// Maximum sRGB 8-bit channel value as `f64` for normalized `[0.0, 1.0]` conversions.
+const SRGB_CHANNEL_MAX: f64 = 255.0;
+/// Linear segment cutoff in the IEC 61966-2-1 sRGB transfer function (WCAG 2.1).
+const SRGB_LINEAR_THRESHOLD: f64 = 0.03928;
+/// Inverse linear segment cutoff in the IEC 61966-2-1 sRGB transfer function.
+const LINEAR_SRGB_THRESHOLD: f64 = 0.0031308;
+/// Slope of the linear dark segment in the sRGB transfer function.
+const SRGB_LINEAR_SLOPE: f64 = 12.92;
+/// Offset constant in the sRGB power-curve transfer function.
+const SRGB_GAMMA_OFFSET: f64 = 0.055;
+/// Scale constant (`1.0 + SRGB_GAMMA_OFFSET`) in the sRGB power-curve transfer function.
+const SRGB_GAMMA_SCALE: f64 = 1.055;
+/// Gamma exponent of the sRGB transfer function.
+const SRGB_GAMMA_EXPONENT: f64 = 2.4;
+/// WCAG 2.1 linear-sRGB relative luminance weight for the red channel.
+const WCAG_RED_WEIGHT: f64 = 0.2126;
+/// WCAG 2.1 linear-sRGB relative luminance weight for the green channel.
+const WCAG_GREEN_WEIGHT: f64 = 0.7152;
+/// WCAG 2.1 linear-sRGB relative luminance weight for the blue channel.
+const WCAG_BLUE_WEIGHT: f64 = 0.0722;
+/// WCAG 2.1 luminance offset added to numerator and denominator when computing contrast ratios.
+pub(crate) const WCAG_LUMINANCE_OFFSET: f64 = 0.05;
 
 /// Maps a live `SessionStatus` to its plain lowercase subtitle label, omitting text for `NeedsAttention` (signaled via border/ring color) (`RULE-027`).
 pub const fn session_status_label(status: SessionStatus) -> Option<&'static str> {
@@ -331,27 +353,48 @@ pub const fn is_light_rgb(color: TerminalRgb) -> bool {
     bt601_luma(color) >= SELECTION_BRIGHT_LUMA_THRESHOLD
 }
 
-/// Computes WCAG 2.1 sRGB relative luminance (`0.0..=1.0`) for `color` (`RULE-027`).
-fn relative_luminance(color: TerminalRgb) -> f64 {
-    fn linearize(channel: u8) -> f64 {
-        let s = f64::from(channel) / 255.0;
-        if s <= 0.03928 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
+/// Converts an 8-bit sRGB channel into linear light (`0.0..=1.0`) per WCAG 2.1 (`RULE-027`).
+pub(crate) fn srgb_channel_to_linear(channel: u8) -> f64 {
+    let s = f64::from(channel) / SRGB_CHANNEL_MAX;
+    if s <= SRGB_LINEAR_THRESHOLD {
+        s / SRGB_LINEAR_SLOPE
+    } else {
+        ((s + SRGB_GAMMA_OFFSET) / SRGB_GAMMA_SCALE).powf(SRGB_GAMMA_EXPONENT)
     }
-    0.2126 * linearize(color.r) + 0.7152 * linearize(color.g) + 0.0722 * linearize(color.b)
+}
+
+/// Encodes a linear-light channel (`0.0..=1.0`) back into a clamped 8-bit sRGB channel (`RULE-027`).
+pub(crate) fn linear_to_srgb_channel(linear: f64) -> u8 {
+    let clamped = linear.clamp(0.0, 1.0);
+    let encoded = if clamped <= LINEAR_SRGB_THRESHOLD {
+        clamped * SRGB_LINEAR_SLOPE
+    } else {
+        SRGB_GAMMA_SCALE * clamped.powf(1.0 / SRGB_GAMMA_EXPONENT) - SRGB_GAMMA_OFFSET
+    };
+    (encoded * SRGB_CHANNEL_MAX)
+        .floor()
+        .clamp(0.0, SRGB_CHANNEL_MAX) as u8
+}
+
+/// Computes WCAG 2.1 sRGB relative luminance (`0.0..=1.0`) for `color` (`RULE-027`).
+pub(crate) fn relative_luminance(color: TerminalRgb) -> f64 {
+    WCAG_RED_WEIGHT * srgb_channel_to_linear(color.r)
+        + WCAG_GREEN_WEIGHT * srgb_channel_to_linear(color.g)
+        + WCAG_BLUE_WEIGHT * srgb_channel_to_linear(color.b)
+}
+
+/// Computes the WCAG 2.1 contrast ratio (`1.0..=21.0`) between two RGB colors (`RULE-027`).
+pub(crate) fn wcag_contrast_ratio(a: TerminalRgb, b: TerminalRgb) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (lighter, darker) = if la >= lb { (la, lb) } else { (lb, la) };
+    (lighter + WCAG_LUMINANCE_OFFSET) / (darker + WCAG_LUMINANCE_OFFSET)
 }
 
 /// Returns whichever of `SELECTION_DARK_FG` (`#0F172A`) or `SELECTION_LIGHT_FG` (`#FFFFFF`) maximizes WCAG contrast against `bg_rgb` (`RULE-027`).
 pub fn contrasting_foreground_for_bg(bg_rgb: u32) -> u32 {
-    let bg_lum = relative_luminance(rgb_from_u32(bg_rgb));
-    let dark_lum = relative_luminance(SELECTION_DARK_FG);
-    let light_lum = relative_luminance(SELECTION_LIGHT_FG);
-    let contrast_dark = (bg_lum.max(dark_lum) + 0.05) / (bg_lum.min(dark_lum) + 0.05);
-    let contrast_light = (bg_lum.max(light_lum) + 0.05) / (bg_lum.min(light_lum) + 0.05);
-    if contrast_dark >= contrast_light {
+    let bg = rgb_from_u32(bg_rgb);
+    if wcag_contrast_ratio(bg, SELECTION_DARK_FG) >= wcag_contrast_ratio(bg, SELECTION_LIGHT_FG) {
         SELECTION_DARK_FG.to_u32()
     } else {
         SELECTION_LIGHT_FG.to_u32()
@@ -385,13 +428,6 @@ pub const fn rgb_from_u32(packed: u32) -> TerminalRgb {
 mod tests {
     use super::*;
     use code_buddy_core::{RightDrawerTab, SidebarMode, ThemePreset};
-
-    fn wcag_contrast_ratio(a: TerminalRgb, b: TerminalRgb) -> f64 {
-        let la = relative_luminance(a);
-        let lb = relative_luminance(b);
-        let (lighter, darker) = if la >= lb { (la, lb) } else { (lb, la) };
-        (lighter + 0.05) / (darker + 0.05)
-    }
 
     #[test]
     fn terminal_selection_colors_keep_legible_contrast_for_every_preset() {

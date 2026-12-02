@@ -17,7 +17,7 @@ use crate::buddy_sprites::BuddySpriteAtlas;
 use crate::cockpit_shell::{CockpitShell, to_key_modifiers};
 use crate::panels::{resolve_icon_sprite_source, simple_tooltip_builder};
 
-/// Default width in logical pixels of the native macOS Settings window (520 px fits 8 preview sprites and 5 theme swatches cleanly).
+/// Default width in logical pixels of the native macOS Settings window (520 px fits 8 preview sprites and 4 wrapping theme swatches per row cleanly).
 pub const SETTINGS_WINDOW_WIDTH_PX: f32 = 520.0;
 /// Default height in logical pixels of the native macOS Settings window (480 px fits all 3 preference sections comfortably with scroll headroom).
 pub const SETTINGS_WINDOW_HEIGHT_PX: f32 = 480.0;
@@ -25,9 +25,9 @@ pub const SETTINGS_WINDOW_HEIGHT_PX: f32 = 480.0;
 pub const SETTINGS_PREVIEW_MAX_ICONS: usize = 8;
 /// Logical width and height in pixels of each animated Buddy preview sprite (28 px keeps 8 sprites plus an overflow badge on one row with comfortable gaps).
 pub const SETTINGS_PREVIEW_SPRITE_PX: f32 = 28.0;
-/// Logical width in pixels of each wrapping Theme preset swatch card inside the 520 px Settings window (114 px fits 4 cards per row cleanly with 8 px gaps).
-const SETTINGS_THEME_CARD_WIDTH_PX: f32 = 114.0;
-/// Logical height in pixels of each Theme preset miniature preview swatch (28 px gives clear 16:9-like window proportions inside 114 px cards).
+/// Logical width in pixels of each wrapping Theme preset swatch card inside the 520 px Settings window (116 px fits 4 cards per row cleanly with 8 px gaps inside the 488 px inner body).
+const SETTINGS_THEME_CARD_WIDTH_PX: f32 = 116.0;
+/// Logical height in pixels of each Theme preset miniature preview swatch (28 px gives clear 16:9-like window proportions inside 116 px cards).
 const SETTINGS_THEME_SWATCH_HEIGHT_PX: f32 = 28.0;
 /// Logical width in pixels of the miniature sidebar bar inside each Theme preset preview swatch (14 px matches ~18% sidebar-to-window ratio).
 const SETTINGS_THEME_SWATCH_SIDEBAR_PX: f32 = 14.0;
@@ -593,7 +593,8 @@ impl SettingsWindow {
                         preset.as_str()
                     )))
                     .w(px(SETTINGS_THEME_CARD_WIDTH_PX))
-                    .p_2()
+                    .px_1p5()
+                    .py_2()
                     .rounded_lg()
                     .cursor_pointer()
                     .border_1()
