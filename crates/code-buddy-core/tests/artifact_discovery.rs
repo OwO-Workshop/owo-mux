@@ -596,7 +596,7 @@ fn layer2_viewport_scan_skips_phantom_untitled_remote_pull_when_titled_header_sc
 
     runtime.session_backend_mut().push_output(
         session_id,
-        "\u{1F4C4} Artifact - Scrolled Audit\n   artifact pull mini\nline-1\nline-2\n"
+        "\u{1F4C4} Artifact - Scrolled Audit\r\n   artifact pull mini\r\nline-1\r\nline-2"
             .as_bytes()
             .to_vec(),
     )?;
