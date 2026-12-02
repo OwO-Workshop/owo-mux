@@ -271,6 +271,11 @@ impl ArtifactPanelHost {
         self.desired_visible
     }
 
+    /// Invalidates cached `WKWebView` bounds so the next GPUI layout pass issues an authoritative `set_bounds` call.
+    pub fn invalidate_bounds(&mut self) {
+        self.synced_bounds = None;
+    }
+
     /// Shows or hides the mounted native `WKWebView` without destroying the active Artifact or server.
     ///
     /// Hiding immediately calls `webview.set_visible(false)` so the native `NSView` never bleeds

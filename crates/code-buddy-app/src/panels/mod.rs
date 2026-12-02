@@ -5,9 +5,9 @@ mod sidebar;
 mod tickets;
 
 use code_buddy_core::{
-    CockpitController, RightDrawerTab, SessionStatus, ThemeColors, WebViewBounds,
+    CockpitController, PanelSlot, RightDrawerTab, SessionStatus, ThemeColors, WebViewBounds,
 };
-use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
+use gpui::{Context, CursorStyle, FontWeight, MouseButton, div, prelude::*, px, rgb};
 use wry::Rect;
 use wry::dpi::{LogicalPosition, LogicalSize};
 
@@ -35,6 +35,89 @@ pub(super) fn to_wry_rect(bounds: WebViewBounds) -> Rect {
     }
 }
 
+/// Pure view projection for the slim top-left restore chip shown while the Left Sessions Sidebar is minimized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SidebarRestoreChipState {
+    /// Number of background Sessions currently flagged with unread `NeedsAttention`.
+    pub(crate) unread_attention_count: usize,
+}
+
+impl SidebarRestoreChipState {
+    /// Projects restore-chip state from `controller`, returning `None` while the Left Sidebar is visible.
+    pub(crate) fn from_controller(controller: &CockpitController) -> Option<Self> {
+        if controller.is_panel_visible(PanelSlot::Sidebar) {
+            return None;
+        }
+        Some(Self {
+            unread_attention_count: controller.unread_attention_count(),
+        })
+    }
+
+    /// Returns whether the minimized restore chip should display an unread attention count badge.
+    pub(crate) const fn has_attention_badge(self) -> bool {
+        self.unread_attention_count > 0
+    }
+}
+
+/// Renders the slim floating top-left restore chip (`»` + optional `NeedsAttention` badge) when the Sessions Sidebar is hidden.
+pub(crate) fn render_sidebar_restore_chip(
+    state: SidebarRestoreChipState,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let has_attention = state.has_attention_badge();
+    div()
+        .id("sidebar-restore-chip")
+        .occlude()
+        .absolute()
+        .top_2()
+        .left_2()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(rgb(colors.bg_panel))
+        .border_1()
+        .border_color(if has_attention {
+            rgb(colors.status_attention)
+        } else {
+            rgb(colors.border_subtle)
+        })
+        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+        .shadow_md()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.toggle_sidebar_panel(window, cx);
+            }),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(colors.text_primary))
+                .child("»"),
+        )
+        .when(has_attention, |el| {
+            el.child(
+                div()
+                    .id("sidebar-restore-attention-badge")
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(rgb(colors.status_attention))
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(colors.bg_window))
+                    .child(format!("{}", state.unread_attention_count)),
+            )
+        })
+}
+
 /// Maps a `SessionStatus` to its corresponding RGB hex color from `ThemeColors`.
 pub(crate) const fn status_color(status: SessionStatus, colors: ThemeColors) -> u32 {
     match status {
@@ -51,6 +134,8 @@ pub(crate) struct RightDrawerProps<'a> {
     pub(crate) active_tab: RightDrawerTab,
     /// Clamped logical drawer width sized for `active_tab`.
     pub(crate) width_px: f32,
+    /// Whether the user is actively dragging the left-edge resize divider.
+    pub(crate) is_resizing: bool,
     /// Tickets panel caches, filter, and dispatch launcher state.
     pub(crate) tickets: &'a TicketsPanelState,
     /// Native `WKWebView` Artifact host state.
@@ -59,7 +144,8 @@ pub(crate) struct RightDrawerProps<'a> {
     pub(crate) artifact_input: &'a ArtifactInputState,
 }
 
-/// Renders the unified collapsible right-hand drawer with a segmented `Tickets | Artifacts` header switcher.
+/// Renders the unified collapsible right-hand drawer with a draggable left-edge resize handle
+/// and segmented `Tickets | Artifacts` header switcher.
 pub(crate) fn render_right_drawer(
     controller: &CockpitController,
     props: RightDrawerProps<'_>,
@@ -81,6 +167,37 @@ pub(crate) fn render_right_drawer(
         }
     };
 
+    let resize_handle = div()
+        .id("right-drawer-resize-handle")
+        .flex_shrink_0()
+        .w(px(theme::RIGHT_DRAWER_DIVIDER_WIDTH_PX))
+        .h_full()
+        .cursor(CursorStyle::ResizeColumn)
+        .border_l_1()
+        .border_color(if props.is_resizing {
+            rgb(colors.border_accent)
+        } else {
+            rgb(colors.border_subtle)
+        })
+        .bg(if props.is_resizing {
+            rgb(colors.bg_surface_active)
+        } else {
+            rgb(colors.bg_panel)
+        })
+        .when(props.is_resizing, |el| el.border_l_2())
+        .hover(|style| {
+            style
+                .border_color(rgb(colors.border_accent))
+                .bg(rgb(colors.bg_surface_hover))
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                shell.handle_right_drawer_resize_mouse_down(event, window, cx);
+            }),
+        );
+
     div()
         .id("unified-right-drawer")
         .flex_shrink_0()
@@ -88,75 +205,83 @@ pub(crate) fn render_right_drawer(
         .h_full()
         .min_h_0()
         .flex()
-        .flex_col()
+        .flex_row()
         .bg(rgb(colors.bg_panel))
-        .border_l_1()
-        .border_color(rgb(colors.border_subtle))
+        .child(resize_handle)
         .child(
             div()
-                .flex_shrink_0()
-                .h(px(theme::PANEL_HEADER_HEIGHT_PX))
-                .px_2p5()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .min_h_0()
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .border_b_1()
-                .border_color(rgb(colors.border_subtle))
+                .flex_col()
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .h(px(theme::PANEL_HEADER_HEIGHT_PX))
+                        .px_2p5()
                         .flex()
                         .items_center()
-                        .p_0p5()
-                        .gap_0p5()
-                        .rounded_md()
-                        .bg(rgb(colors.bg_window))
-                        .border_1()
+                        .justify_between()
+                        .gap_2()
+                        .border_b_1()
                         .border_color(rgb(colors.border_subtle))
-                        .child(render_drawer_tab_button(
-                            "right-drawer-tab-tickets",
-                            RightDrawerTab::Tickets,
-                            tickets_active,
-                            Some(tickets_count),
-                            false,
-                            colors,
-                            cx,
-                        ))
-                        .child(render_drawer_tab_button(
-                            "right-drawer-tab-artifacts",
-                            RightDrawerTab::Artifact,
-                            artifacts_active,
-                            None,
-                            has_active_artifact,
-                            colors,
-                            cx,
-                        )),
-                )
-                .child(
-                    div()
-                        .id("right-drawer-collapse-button")
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(rgb(colors.bg_surface))
-                        .border_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, window, cx| {
-                                cx.stop_propagation();
-                                shell.toggle_right_drawer(window, cx);
-                            }),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .p_0p5()
+                                .gap_0p5()
+                                .rounded_md()
+                                .bg(rgb(colors.bg_window))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle))
+                                .child(render_drawer_tab_button(
+                                    "right-drawer-tab-tickets",
+                                    RightDrawerTab::Tickets,
+                                    tickets_active,
+                                    Some(tickets_count),
+                                    false,
+                                    colors,
+                                    cx,
+                                ))
+                                .child(render_drawer_tab_button(
+                                    "right-drawer-tab-artifacts",
+                                    RightDrawerTab::Artifact,
+                                    artifacts_active,
+                                    None,
+                                    has_active_artifact,
+                                    colors,
+                                    cx,
+                                )),
                         )
-                        .child("⌘B"),
-                ),
+                        .child(
+                            div()
+                                .id("right-drawer-collapse-button")
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(rgb(colors.bg_surface))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle))
+                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                .text_xs()
+                                .text_color(rgb(colors.text_muted))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.toggle_right_drawer(window, cx);
+                                    }),
+                                )
+                                .child("⌘B"),
+                        ),
+                )
+                .child(body),
         )
-        .child(body)
 }
 
 /// Renders one segment pill (`Tickets` or `Artifacts`) inside the unified right-drawer tab switcher.
