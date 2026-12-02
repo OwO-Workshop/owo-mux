@@ -1,6 +1,7 @@
 mod ambient_sliver;
 mod artifact_webview;
 mod buddies_sliver;
+mod command_palette;
 mod sidebar;
 mod tickets;
 
@@ -21,8 +22,7 @@ use crate::theme;
 pub(crate) use ambient_sliver::{AmbientFooterProps, AmbientSliverHost, render_ambient_sliver};
 pub(crate) use artifact_webview::{
     ArtifactInputAction, ArtifactInputState, ArtifactListProps, ArtifactListScope,
-    ArtifactListViewState, ArtifactPanelHost, format_remote_artifact_notice,
-    render_artifact_tab_content,
+    ArtifactListViewState, ArtifactPanelHost, render_artifact_tab_content,
 };
 pub(crate) use buddies_sliver::{
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
@@ -30,6 +30,7 @@ pub(crate) use buddies_sliver::{
     render_buddy_character_picker, render_keep_alive_popover, resolve_icon_sprite_source,
     select_buddy_picker_pack, toggle_buddy_character_picker,
 };
+pub(crate) use command_palette::{CommandPaletteState, render_command_palette};
 pub(crate) use sidebar::render_sidebar_panel;
 pub(crate) use tickets::{TicketsPanelState, render_tickets_tab_content};
 
@@ -147,6 +148,7 @@ pub(crate) fn render_sidebar_restore_chip(
             rgb(colors.border_subtle)
         })
         .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+        .tooltip(simple_tooltip_builder("Show Sidebar (⌘\\)", colors))
         .shadow_md()
         .flex()
         .items_center()

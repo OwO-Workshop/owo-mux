@@ -12,6 +12,7 @@ mod host_config;
 mod icon_packs;
 mod input;
 mod json;
+mod palette;
 mod power;
 mod prompt_edit;
 mod runtime;
@@ -36,9 +37,10 @@ pub use ambient::{
 };
 pub use artifact_discovery::{
     ArtifactStreamScanner, DiscoveredArtifact, DiscoveredArtifactKind, DiscoveredArtifactSource,
-    DiscoveredArtifactTarget, MAX_ARTIFACTS_PER_SESSION, RawArtifactCandidate,
-    file_url_to_renderable_path, is_renderable_artifact_path_candidate, line_may_contain_artifact,
-    normalize_renderable_artifact_path, resolve_relative_artifact_path,
+    DiscoveredArtifactTarget, MAX_ARTIFACTS_PER_SESSION, MAX_SAFE_ARTIFACT_FILENAME_CHARS,
+    RawArtifactCandidate, file_url_to_renderable_path, is_renderable_artifact_path_candidate,
+    line_may_contain_artifact, normalize_renderable_artifact_path, resolve_relative_artifact_path,
+    safe_artifact_filename,
 };
 pub use artifacts::{
     ArtifactError, ArtifactKind, ArtifactResolver, DEFAULT_ENTRY_FILENAME, DirectoryFingerprint,
@@ -117,6 +119,12 @@ pub use input::{
 pub use json::{
     JsonValue, MAX_CUSTOM_SPRITE_RGBA_BYTES, MAX_JSON_DEPTH, decode_base64, parse_json,
 };
+pub use palette::{
+    DEFAULT_MAX_PALETTE_RESULTS, FuzzyMatch, MAX_PALETTE_QUERY_CHARS, PaletteActionKind,
+    PaletteArtifactAction, PaletteCategory, PaletteInputState, PaletteItem, PaletteItemKind,
+    PaletteKeyAction, PalettePrefixFilter, ParsedPaletteQuery, RankedPaletteItem,
+    char_indices_to_byte_ranges, fuzzy_match, parse_palette_query, rank_palette_items,
+};
 #[cfg(any(test, feature = "sim"))]
 pub use power::SimPowerAssertion;
 pub use power::{
@@ -147,7 +155,7 @@ pub use session_backend::{
 };
 pub use session_persistence::{
     DEFAULT_SESSIONS_STATE_RELATIVE_PATH, PersistedSession, PersistedSessionsState,
-    SESSIONS_SCHEMA_VERSION, SessionPersistenceError, apply_restored_session_metadata,
+    SESSIONS_SCHEMA_VERSION, SessionPersistenceError, SidebarMode, apply_restored_session_metadata,
     capture_persisted_sessions, default_sessions_state_path, load_sessions_state,
     parse_sessions_state, resolve_restored_working_directory, save_sessions_state_atomic,
     serialize_sessions_state, take_matching_persisted_remote,

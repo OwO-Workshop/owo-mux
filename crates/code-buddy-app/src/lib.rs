@@ -5,12 +5,14 @@ pub mod buddy_sprites;
 mod cockpit_shell;
 pub mod control_socket;
 pub mod file_drop;
+pub mod file_index;
 mod gh_tickets;
 mod ghostty_backend;
 mod local_pty;
 mod macos_power;
 pub mod macos_qos;
 mod panels;
+pub mod remote_artifact;
 mod remote_tmux;
 pub mod settings_window;
 mod sidebar_rename;
@@ -56,7 +58,10 @@ pub use worktree_dispatch::{
     discover_remote_git_repo_from_dir, prepare_worktree_for_host, shell_single_quote,
 };
 
-actions!(code_buddy, [QuitApp, ResetLayout, OpenSettings]);
+actions!(
+    code_buddy,
+    [QuitApp, ResetLayout, OpenSettings, ToggleCommandPalette]
+);
 
 /// Builds the canonical macOS application menu bar for Code Buddy.
 pub fn build_app_menus() -> Vec<Menu> {
@@ -65,6 +70,7 @@ pub fn build_app_menus() -> Vec<Menu> {
         items: vec![
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::separator(),
+            MenuItem::action("Command Palette…", ToggleCommandPalette),
             MenuItem::action("Reset Panel Layout", ResetLayout),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
@@ -90,15 +96,16 @@ pub fn launch_app() {
 
 /// Launches the native macOS GPUI Code Buddy desktop window with explicit `LaunchOptions`.
 ///
-/// Binds global menu actions (`Cmd+,`, `Cmd+Q`, `Cmd+Shift+0`), opens a centered
+/// Binds global menu actions (`Cmd+,`, `Cmd+Q`, `Cmd+K`, `Cmd+Shift+0`), opens a centered
 /// `CockpitShell` window, wires the single-instance native Settings window lifecycle, hooks
-/// `sessions.json` persistence, `tmux -C` client detach, and `control.sock` cleanup on app quit,
-/// and exits if window creation fails.
+/// `sessions.json` persistence, `tmux -C` client detach, remote artifact cache cleanup, and
+/// `control.sock` cleanup on app quit, and exits if window creation fails.
 pub fn launch_app_with_options(options: LaunchOptions) {
     Application::new().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-q", QuitApp, None),
+            KeyBinding::new("cmd-k", ToggleCommandPalette, None),
             KeyBinding::new("cmd-shift-0", ResetLayout, None),
         ]);
         cx.on_action(|_: &QuitApp, cx| cx.quit());
@@ -173,7 +180,14 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                 // App-level fallback ensures Reset Layout fires even if focus is unset.
                 cx.on_action(move |_: &ResetLayout, cx| {
                     let _ = window_handle.update(cx, |shell, window, cx| {
-                        shell.reset_panel_layout(window, cx);
+                        if !shell.has_open_modal_overlay() {
+                            shell.reset_panel_layout(window, cx);
+                        }
+                    });
+                });
+                cx.on_action(move |_: &ToggleCommandPalette, cx| {
+                    let _ = window_handle.update(cx, |shell, window, cx| {
+                        shell.toggle_command_palette(window, cx);
                     });
                 });
                 // Persist sessions, detach tmux clients, and unlink control.sock before `[NSApp terminate:]` bypasses Rust `Drop` on Cmd+Q.
@@ -183,6 +197,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                             shell.persist_sessions_on_quit();
                             shell.shutdown_sessions();
                             shell.shutdown_control_socket();
+                            shell.cleanup_remote_artifact_cache();
                         })
                         .is_ok();
                     if !flushed_via_window
@@ -192,6 +207,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                             shell.persist_sessions_on_quit();
                             shell.shutdown_sessions();
                             shell.shutdown_control_socket();
+                            shell.cleanup_remote_artifact_cache();
                         });
                     }
                     async {}

@@ -16,7 +16,7 @@ use crate::artifact_server::{
     materialize_sample_wasm_artifact,
 };
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::to_wry_rect;
+use crate::panels::{simple_tooltip_builder, to_wry_rect};
 
 /// Width in logical pixels of the focused text caret inside the inline Artifact URL/path input (1.5 px matches macOS hairline insertion bars at 2x Retina).
 const ARTIFACT_INPUT_CARET_WIDTH_PX: f32 = 1.5;
@@ -39,13 +39,15 @@ pub(crate) enum ArtifactListScope {
     AllSessions,
 }
 
-/// Pure-Rust UI state for the Discovered Artifacts list and compact open-WebView tray.
+/// Pure-Rust UI state for the Discovered Artifacts list, open-WebView tray, and optional `Auto-open` toggle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct ArtifactListViewState {
     /// Active scope toggle (`This Session` or `All Sessions`).
     pub(crate) scope: ArtifactListScope,
     /// Whether the compact `List (N)` tray above an active `WKWebView` is currently expanded.
     pub(crate) tray_open: bool,
+    /// Whether newly discovered `📄 Artifact - <title>` blocks auto-open while the Artifacts tab is visible (defaults `false` for lazy WebKit).
+    pub(crate) auto_open: bool,
 }
 
 impl ArtifactListViewState {
@@ -64,12 +66,18 @@ impl ArtifactListViewState {
     pub(crate) fn collapse_tray(&mut self) {
         self.tray_open = false;
     }
+
+    /// Toggles automatic opening of newly discovered `📄 Artifact - <title>` blocks and returns the new state.
+    pub(crate) fn toggle_auto_open(&mut self) -> bool {
+        self.auto_open = !self.auto_open;
+        self.auto_open
+    }
 }
 
 /// Borrowed discovered-artifact slices and UI state passed into `render_artifact_tab_content`.
 #[derive(Clone, Copy)]
 pub(crate) struct ArtifactListProps<'a> {
-    /// Current scope toggle and open-WebView tray state.
+    /// Current scope toggle, open-WebView tray, and optional `Auto-open` state.
     pub(crate) view_state: ArtifactListViewState,
     /// Discovered artifacts for the currently active Session ordered newest-first.
     pub(crate) this_session: &'a [DiscoveredArtifact],
@@ -79,23 +87,8 @@ pub(crate) struct ArtifactListProps<'a> {
     pub(crate) all_sessions_count: usize,
     /// Local Host identifier used to show remote Host badges clearly.
     pub(crate) local_host_id: &'a HostId,
-}
-
-/// Builds a user-facing banner notice explaining that remote-Host file/pull items require SSH pull (`#104`).
-pub(crate) fn format_remote_artifact_notice(
-    host_id: &HostId,
-    target: &DiscoveredArtifactTarget,
-) -> String {
-    match target {
-        DiscoveredArtifactTarget::RemotePull { host } => format!(
-            "Remote artifact on '{host}' requires SSH pull (coming in #104). Run `artifact pull {host}` locally or open a URL."
-        ),
-        DiscoveredArtifactTarget::FilePath(path) => format!(
-            "Remote file on '{}' ({path}) requires SSH pull (coming in #104).",
-            host_id.as_str()
-        ),
-        DiscoveredArtifactTarget::Url(url) => format!("Unable to open remote URL {url}."),
-    }
+    /// Optional non-blocking loading banner displayed while a remote SSH Artifact fetch is in flight.
+    pub(crate) loading_status: Option<&'a str>,
 }
 
 /// Outcome produced by routing a keystroke to the inline Artifact URL / local path input.
@@ -428,6 +421,11 @@ impl ArtifactPanelHost {
         self.error_message = Some(message.into());
     }
 
+    /// Clears any displayed Artifact header error banner without modifying WebKit state.
+    pub fn clear_error(&mut self) {
+        self.error_message = None;
+    }
+
     /// Returns a thread-safe hot-reload handle when a local/WASM loopback server is active.
     pub fn hot_reload_handle(&self) -> Option<ArtifactHotReloadHandle> {
         self.server.as_ref().map(ArtifactServer::hot_reload_handle)
@@ -662,7 +660,9 @@ pub(crate) fn render_artifact_tab_content(
         });
     let revision_text = host.revision().map(|revision| format!("rev {revision}"));
     let has_active_artifact = active_artifact.is_some();
+    let loading_banner = list.loading_status.map(ToOwned::to_owned);
     let error_banner = host.error_message().map(ToOwned::to_owned);
+    let auto_open_enabled = list.view_state.auto_open;
     let input_focused = input.is_focused();
     let input_selected_all = input.is_all_selected();
     let input_value = input.value().to_string();
@@ -936,8 +936,75 @@ pub(crate) fn render_artifact_tab_content(
                                 cx.stop_propagation();
                                 shell.open_sample_wasm_artifact(cx);
                             }),
-                        )),
+                        ))
+                        .child(
+                            div()
+                                .id("artifact-auto-open-toggle")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(if auto_open_enabled {
+                                    rgb(colors.bg_surface_active)
+                                } else {
+                                    rgb(colors.bg_surface)
+                                })
+                                .border_1()
+                                .border_color(if auto_open_enabled {
+                                    rgb(colors.border_accent)
+                                } else {
+                                    rgb(colors.border_subtle)
+                                })
+                                .hover(move |style| style.bg(rgb(colors.bg_surface_hover)))
+                                .tooltip(simple_tooltip_builder(
+                                    if auto_open_enabled {
+                                        "Auto-open enabled: new 📄 Artifact blocks open automatically while this tab is visible (without stealing terminal focus)"
+                                    } else {
+                                        "Auto-open off (lazy WebKit): enable to auto-open new 📄 Artifact blocks while this tab is visible"
+                                    },
+                                    colors,
+                                ))
+                                .text_xs()
+                                .font_weight(if auto_open_enabled {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if auto_open_enabled {
+                                    rgb(colors.text_primary)
+                                } else {
+                                    rgb(colors.text_secondary)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        shell.toggle_artifact_auto_open(cx);
+                                    }),
+                                )
+                                .child(if auto_open_enabled {
+                                    "Auto-open: On"
+                                } else {
+                                    "Auto-open"
+                                }),
+                        ),
                 )
+                .when_some(loading_banner, |el, message| {
+                    el.child(
+                        div()
+                            .id("artifact-remote-loading-banner")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(colors.bg_surface_active))
+                            .border_1()
+                            .border_color(rgb(colors.border_accent))
+                            .text_xs()
+                            .truncate()
+                            .text_color(rgb(colors.text_primary))
+                            .child(message),
+                    )
+                })
                 .when_some(error_banner, |el, message| {
                     el.child(
                         div()
@@ -1629,10 +1696,11 @@ mod tests {
     }
 
     #[test]
-    fn artifact_list_view_state_toggles_scope_tray_and_formats_remote_notice() {
+    fn artifact_list_view_state_defaults_auto_open_off_and_toggles_scope_tray_and_auto_open() {
         let mut view = ArtifactListViewState::default();
         assert_eq!(view.scope, ArtifactListScope::ThisSession);
         assert!(!view.tray_open);
+        assert!(!view.auto_open);
 
         assert!(view.toggle_tray());
         assert!(view.tray_open);
@@ -1641,21 +1709,17 @@ mod tests {
         view.collapse_tray();
         assert!(!view.tray_open);
 
-        let pull_notice = format_remote_artifact_notice(
-            &HostId::new("mini"),
-            &DiscoveredArtifactTarget::RemotePull {
-                host: "mini".into(),
-            },
-        );
-        assert!(pull_notice.contains("mini"));
-        assert!(pull_notice.contains("#104"));
+        assert!(view.toggle_auto_open());
+        assert!(view.auto_open);
+        assert!(!view.toggle_auto_open());
+        assert!(!view.auto_open);
 
-        let file_notice = format_remote_artifact_notice(
-            &HostId::new("mini"),
-            &DiscoveredArtifactTarget::FilePath("/Volumes/Tabletop/out.html".into()),
-        );
-        assert!(file_notice.contains("mini"));
-        assert!(file_notice.contains("/Volumes/Tabletop/out.html"));
+        let mut host = ArtifactPanelHost::new();
+        host.set_error("transient error");
+        assert_eq!(host.error_message(), Some("transient error"));
+        host.clear_error();
+        assert_eq!(host.error_message(), None);
+        assert!(!host.is_webview_mounted());
     }
 
     #[test]

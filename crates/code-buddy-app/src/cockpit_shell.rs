@@ -3,6 +3,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,33 +14,35 @@ use code_buddy_core::{
     ActiveRepoResolution, AmbientSliverState, AppSettings, ArtifactResolver, ArtifactStateSnapshot,
     ArtifactTarget, BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController,
     CockpitRuntime, CockpitStateSnapshot, CodeBuddyConfig, ControlCommand, ControlError, CoreError,
-    CycleDirection, DefaultSidebarMode, DiscoveredArtifact, DiscoveredArtifactSource,
-    DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget,
-    Host, HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
+    CycleDirection, DefaultSidebarMode, DiscoveredArtifact, DiscoveredArtifactTarget,
+    DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget, Host,
+    HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
     KeyModifiers, LayoutPreset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy,
-    PanelSlot, PersistedSession, PopoverAction, PumpOutcome, RegisteredWasmPanel, RemoteHostConfig,
-    RepoSlug, RightDrawerTab, SessionBackend, SessionId, SessionStatus, SmartCopyTarget,
-    TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalKeyInput, TerminalMouseAction,
-    TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
-    ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase, TicketsConfig,
-    TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command,
-    apply_layout_to_runtime, apply_restored_session_metadata, artifact_kind_wire_name,
-    capture_persisted_sessions, decode_working_directory_path, default_ambient_state_path,
-    default_sessions_state_path, default_settings_path, encode_primary_screen_cmd_shortcut,
-    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
-    execute_set_theme, extract_logical_line_at, extract_word_at, file_url_to_renderable_path,
-    format_dropped_paths, group_tickets, is_renderable_artifact_path_candidate,
-    is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command, load_ambient_state,
-    load_app_settings_or_default, load_sessions_state, match_configured_repo_for_dir,
-    merge_repo_ticket_records, normalize_renderable_artifact_path, plan_worktree_dispatch,
-    resolve_active_session_repo, resolve_relative_artifact_path,
-    resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
-    save_ambient_state_atomic, save_app_settings_atomic, save_sessions_state_atomic,
-    serialize_attention_result, serialize_close_result, serialize_cockpit_state,
-    serialize_cycle_result, serialize_dispatch_launcher_payload, serialize_dispatch_result,
-    serialize_keep_alive_payload, serialize_layout_payload, serialize_panels_payload,
-    serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
-    should_auto_refresh_visible_tickets, take_matching_persisted_remote, tickets_next_deadline_ms,
+    PaletteActionKind, PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind,
+    PaletteKeyAction, PalettePrefixFilter, PanelSlot, PersistedSession, PopoverAction, PumpOutcome,
+    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
+    SessionStatus, SidebarMode, SmartCopyTarget, TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend,
+    TerminalKeyInput, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent, TerminalScroll,
+    TerminalSize, TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
+    TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command,
+    apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
+    artifact_kind_wire_name, capture_persisted_sessions, decode_working_directory_path,
+    default_ambient_state_path, default_sessions_state_path, default_settings_path,
+    encode_primary_screen_cmd_shortcut, execute_get_session_status, execute_list_sessions,
+    execute_read_terminal, execute_send_keys, execute_set_theme, extract_logical_line_at,
+    extract_word_at, file_url_to_renderable_path, format_dropped_paths, format_shell_path,
+    group_tickets, is_renderable_artifact_path_candidate, is_safe_openable_url,
+    is_ticket_sync_stale, is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
+    load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
+    normalize_renderable_artifact_path, plan_worktree_dispatch, resolve_active_session_repo,
+    resolve_relative_artifact_path, resolve_restored_working_directory, resolve_smart_copy_target,
+    resolve_target_session_id, save_ambient_state_atomic, save_app_settings_atomic,
+    save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
+    serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
+    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
+    serialize_panels_payload, serialize_tickets_payload, serialize_tickets_state_payload,
+    session_id_to_json, should_auto_refresh_visible_tickets, take_matching_persisted_remote,
+    tickets_next_deadline_ms,
 };
 use gpui::{
     AnyElement, AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
@@ -50,6 +53,10 @@ use gpui::{
 
 use crate::control_socket::UnixControlListener;
 use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
+use crate::file_index::{
+    FileCacheStatus, FileIndexCache, FileIndexTarget, RemoteFileIndexTarget, WorkspaceFileIndex,
+    index_workspace_target, is_local_artifact_previewable, join_workspace_path,
+};
 use crate::gh_tickets::load_tickets_config;
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
@@ -59,11 +66,16 @@ use crate::panels::{
     AmbientFooterProps, AmbientSliverHost, ArtifactInputAction, ArtifactInputState,
     ArtifactListProps, ArtifactListScope, ArtifactListViewState, ArtifactPanelHost,
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
-    KeepAlivePanelProps, RightDrawerProps, SidebarRestoreChipState, TicketsPanelState,
-    active_builtin_icon_for_session, apply_buddy_picker_sprite, format_remote_artifact_notice,
-    render_ambient_sliver, render_buddy_character_picker, render_keep_alive_popover,
-    render_right_drawer, render_sidebar_panel, render_sidebar_restore_chip,
-    select_buddy_picker_pack, toggle_buddy_character_picker,
+    CommandPaletteState, KeepAlivePanelProps, RightDrawerProps, SidebarRestoreChipState,
+    TicketsPanelState, active_builtin_icon_for_session, apply_buddy_picker_sprite,
+    render_ambient_sliver, render_buddy_character_picker, render_command_palette,
+    render_keep_alive_popover, render_right_drawer, render_sidebar_panel,
+    render_sidebar_restore_chip, select_buddy_picker_pack, toggle_buddy_character_picker,
+};
+use crate::remote_artifact::{
+    RemoteArtifactCache, RemoteArtifactFetchTracker, RemoteArtifactRequest,
+    build_remote_artifact_fetch_command, fetch_remote_artifact, resolve_allowlisted_remote_host,
+    select_auto_open_candidate,
 };
 use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
@@ -80,7 +92,7 @@ use crate::terminal_canvas::{
 };
 use crate::theme::{
     ResizeDividerMouseDownOutcome, RightPanelResizeState, SIDEBAR_CONTEXT_MENU_HEIGHT_PX,
-    TERMINAL_CONTEXT_MENU_WIDTH_PX, TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX,
+    TERMINAL_CONTEXT_MENU_WIDTH_PX, TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX, sidebar_width_px,
     terminal_selection_colors,
 };
 use crate::wakeup::{WakeupSignal, wakeup_channel};
@@ -88,7 +100,7 @@ use crate::worktree_dispatch::{
     build_dispatch_spawn_command, discover_git_repo_from_dir, discover_remote_git_repo_from_dir,
     prepare_worktree_for_host,
 };
-use crate::{LaunchOptions, ResetLayout};
+use crate::{LaunchOptions, ResetLayout, ToggleCommandPalette};
 
 /// Maximum idle sleep between `UiHeartbeat` refreshes (0.5 Hz, well inside `health`'s 5 s stall threshold).
 const UI_HEARTBEAT_IDLE_INTERVAL_MS: u64 = 2_000;
@@ -176,6 +188,10 @@ pub struct CockpitShell {
     terminal_selection: TerminalSelectionState,
     /// Active inline rename editor state for a Sidebar Session row, if any.
     sidebar_rename: Option<InlineSessionRename>,
+    /// Current 3-state display mode of the Left Sessions Sidebar (`Expanded`, `Condensed`, or `Hidden`).
+    sidebar_mode: SidebarMode,
+    /// Last non-hidden Left Sessions Sidebar mode restored when toggling back from `Hidden` (`Cmd+\` or `»`).
+    last_visible_sidebar_mode: SidebarMode,
     /// Active right-click context menu target and window coordinates for a Sidebar Session row, if any.
     sidebar_context_menu: Option<(SessionId, Point<Pixels>)>,
     /// Active floating Buddy character picker targeting a Sidebar Session row, if any.
@@ -210,8 +226,16 @@ pub struct CockpitShell {
     app_settings: AppSettings,
     /// Inline URL / local path editing and focus state inside the Artifacts tab header.
     artifact_input: ArtifactInputState,
-    /// Scope filter and expandable tray state for chat-discovered Artifacts.
+    /// Scope filter, expandable tray, and optional `Auto-open` toggle state for chat-discovered Artifacts.
     artifact_list_view: ArtifactListViewState,
+    /// Lazily initialized `0o700` temp cache for remote SSH-pulled Artifacts, cleaned up on exit/`Drop`.
+    remote_artifact_cache: Option<Arc<RemoteArtifactCache>>,
+    /// Per-fetch cache subdirectory backing the currently mounted remote Artifact, if any.
+    active_remote_artifact_dir: Option<PathBuf>,
+    /// Monotonic generation tracker suppressing stale async remote SSH Artifact pulls.
+    remote_artifact_fetch: RemoteArtifactFetchTracker,
+    /// Highest discovered-artifact sequence watermark already observed for `Auto-open`.
+    auto_open_artifact_seq_watermark: u64,
     /// Per-tab user-resized width overrides and active drag session for the unified right drawer.
     right_drawer_resize: RightPanelResizeState,
     /// Guards against opening overlapping native macOS file pickers while one is active.
@@ -272,6 +296,14 @@ pub struct CockpitShell {
     deadline_timer_task: Option<Task<()>>,
     /// Lazy 350 ms background hot-reload task active ONLY while a local HTML/WASM Artifact is mounted.
     hot_reload_task: Option<Task<()>>,
+    /// Active Cmd+K fuzzy search & command palette modal state, present only while open.
+    command_palette: Option<CommandPaletteState>,
+    /// 30-second per-`(HostId, root_dir)` cache and generation tracker for off-thread workspace file indexing.
+    file_index_cache: FileIndexCache,
+    /// `(HostId, root_dir)` currently being scanned by `file_index_task` to deduplicate overlapping scans.
+    in_flight_file_index_key: Option<(HostId, String)>,
+    /// Owned background workspace file indexing task replaced when switching workspace targets.
+    file_index_task: Option<Task<()>>,
 }
 
 impl CockpitShell {
@@ -381,13 +413,19 @@ impl CockpitShell {
             }
         };
         let initial_ambient_state = restore_startup_ambient_state(ambient_state_path.as_deref());
-        let (pending_remote_sessions, next_session_label_number) = restore_startup_sessions(
-            &mut runtime,
-            &mut buddies,
-            sessions_state_path.as_deref(),
-            home_dir.as_deref(),
-            &mut last_error,
-        );
+        let (pending_remote_sessions, next_session_label_number, sidebar_mode) =
+            restore_startup_sessions(
+                &mut runtime,
+                &mut buddies,
+                sessions_state_path.as_deref(),
+                home_dir.as_deref(),
+                &mut last_error,
+            );
+        let last_visible_sidebar_mode = if sidebar_mode.is_visible() {
+            sidebar_mode
+        } else {
+            SidebarMode::Expanded
+        };
         let last_sessions_cwd_hash = compute_sessions_cwd_hash(runtime.controller());
         let window_is_active = window.is_window_active();
         if let Err(err) = runtime.set_window_focused(window_is_active)
@@ -409,6 +447,7 @@ impl CockpitShell {
             shell.window_is_active = is_active;
             shell.ambient_sliver.set_window_active(is_active);
             if !is_active {
+                shell.close_command_palette_on_blur();
                 shell.terminal_selection.end_interaction();
                 shell.sidebar_context_menu = None;
                 shell.buddy_picker = None;
@@ -532,6 +571,8 @@ impl CockpitShell {
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             sidebar_rename: None,
+            sidebar_mode,
+            last_visible_sidebar_mode,
             sidebar_context_menu: None,
             buddy_picker: None,
             sessions_state_path,
@@ -550,6 +591,10 @@ impl CockpitShell {
             app_settings,
             artifact_input: ArtifactInputState::new(),
             artifact_list_view: ArtifactListViewState::default(),
+            remote_artifact_cache: None,
+            active_remote_artifact_dir: None,
+            remote_artifact_fetch: RemoteArtifactFetchTracker::new(),
+            auto_open_artifact_seq_watermark: 0,
             right_drawer_resize: RightPanelResizeState::new(),
             artifact_picker_open: false,
             last_error,
@@ -580,6 +625,10 @@ impl CockpitShell {
             _control_wakeup_task: control_wakeup_task,
             deadline_timer_task: None,
             hot_reload_task: None,
+            command_palette: None,
+            file_index_cache: FileIndexCache::new(),
+            in_flight_file_index_key: None,
+            file_index_task: None,
         };
         shell.reschedule_deadline_timer(cx);
         shell.pty_wakeup_signal.signal();
@@ -619,6 +668,10 @@ impl CockpitShell {
         }
 
         if self.sync_active_session_repo_if_cwd_changed(cx) {
+            should_notify = true;
+        }
+
+        if self.maybe_auto_open_discovered_artifact(cx) {
             should_notify = true;
         }
 
@@ -774,9 +827,10 @@ impl CockpitShell {
         self.reschedule_deadline_timer(cx);
     }
 
-    /// Starts the 350 ms background Artifact hot-reload task ONLY while a local Artifact is mounted, cancelling it otherwise.
+    /// Starts the 350 ms background Artifact hot-reload task ONLY while a local (non-remote-cached) Artifact is mounted, cancelling it otherwise.
     fn sync_artifact_hot_reload_task(&mut self, cx: &mut Context<Self>) {
-        let has_local_artifact = self.artifact_panel.hot_reload_handle().is_some();
+        let has_local_artifact = self.active_remote_artifact_dir.is_none()
+            && self.artifact_panel.hot_reload_handle().is_some();
         if !has_local_artifact {
             self.hot_reload_task = None;
             return;
@@ -983,7 +1037,8 @@ impl CockpitShell {
             &self.buddies.controller,
             &self.pending_remote_sessions,
             |session_id| backend.session_tmux_pane_id(session_id),
-        );
+        )
+        .with_sidebar_mode(self.sidebar_mode);
         if let Err(err) = save_sessions_state_atomic(path, &state) {
             eprintln!(
                 "code-buddy failed to persist sessions ({}): {err}",
@@ -1032,6 +1087,35 @@ impl CockpitShell {
         self._control_listener = None;
     }
 
+    /// Invalidates in-flight remote Artifact pulls and immediately deletes the `0o700` temp cache on disk before exit.
+    ///
+    /// Calls `RemoteArtifactCache::cleanup` explicitly so `[NSApp terminate:]` cannot leak the temp
+    /// directory even when detached background tasks still hold `Arc<RemoteArtifactCache>` clones.
+    pub(crate) fn cleanup_remote_artifact_cache(&mut self) {
+        self.remote_artifact_fetch.invalidate();
+        if self.active_remote_artifact_dir.take().is_some() {
+            self.artifact_panel.close();
+        }
+        if let Some(cache) = self.remote_artifact_cache.take() {
+            cache.cleanup();
+        }
+    }
+
+    /// Invalidates any in-flight remote fetch and removes the active cached remote fetch directory (`RULE-027`).
+    fn invalidate_and_clear_remote_artifact(&mut self) {
+        self.remote_artifact_fetch.invalidate();
+        self.clear_active_remote_artifact_dir();
+    }
+
+    /// Removes the previously cached remote Artifact fetch directory when replaced by a newer open or close.
+    fn clear_active_remote_artifact_dir(&mut self) {
+        if let Some(previous_dir) = self.active_remote_artifact_dir.take()
+            && let Some(cache) = &self.remote_artifact_cache
+        {
+            cache.remove_fetch_dir(&previous_dir);
+        }
+    }
+
     /// Verifies that the main Code Buddy GPUI window is still open before mutating state (`PROG-064`).
     fn ensure_window_activatable(&self, cx: &Context<Self>) -> Result<(), ControlError> {
         if !cx.windows().contains(&self.window_handle) {
@@ -1068,27 +1152,21 @@ impl CockpitShell {
         Ok(())
     }
 
-    /// Dismisses transient Sidebar overlays (Keep Alive popover, Buddy character picker, inline rename, and context menu) (`RULE-027`).
-    fn dismiss_sidebar_overlays(&mut self) {
-        self.keep_alive_popover_open = false;
-        self.sidebar_rename = None;
-        self.sidebar_context_menu = None;
-        self.buddy_picker = None;
-    }
-
-    /// Resets Panel visibility to `LayoutPreset::Default`, restores default right-drawer widths, and clears transient overlays and `last_error` (`RULE-027`).
+    /// Resets Panel visibility to `LayoutPreset::Default`, expands the Left Sidebar, restores default right-drawer widths,
+    /// invalidates both docked `WKWebView` hosts, persists `sessions.json`, and clears transient overlays and `last_error` (`RULE-027`).
     fn apply_reset_layout(&mut self, cx: &mut Context<Self>) -> Result<JsonValue, ControlError> {
-        let layout = apply_layout_to_runtime(
+        let layout = apply_default_layout_reset(
             &mut self.runtime,
-            Some(LayoutPreset::Default),
-            None,
-            None,
-            None,
-            None,
+            &mut self.sidebar_mode,
+            &mut self.last_visible_sidebar_mode,
         )?;
         self.right_drawer_resize.reset_all();
+        self.artifact_panel.invalidate_bounds();
+        self.ambient_sliver.invalidate_bounds();
         self.sync_right_drawer_side_effects(cx);
-        self.dismiss_sidebar_overlays();
+        self.dismiss_transient_overlays();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer(cx);
         self.last_error = None;
         Ok(layout)
     }
@@ -1099,18 +1177,20 @@ impl CockpitShell {
             self.last_error = Some(err.to_string());
         } else {
             self.focus_handle.focus(window);
-            self.reschedule_deadline_timer_if_sooner(cx);
         }
         cx.notify();
     }
 
-    /// GPUI action handler routing `ResetLayout` (`Cmd+Shift+0`) to `reset_panel_layout`.
+    /// GPUI action handler routing `ResetLayout` (`Cmd+Shift+0`) to `reset_panel_layout`, ignored while a modal overlay owns keyboard focus.
     fn handle_reset_layout(
         &mut self,
         _: &ResetLayout,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_open_modal_overlay() {
+            return;
+        }
         self.reset_panel_layout(window, cx);
     }
 
@@ -1175,6 +1255,7 @@ impl CockpitShell {
                     if let Err(err) = this.update(cx, |shell, _cx| {
                         shell.shutdown_sessions();
                         shell.shutdown_control_socket();
+                        shell.cleanup_remote_artifact_cache();
                     }) {
                         eprintln!("code-buddy control quit socket cleanup skipped: {err}");
                     }
@@ -1237,13 +1318,7 @@ impl CockpitShell {
             ControlCommand::TogglePanel { slot } => match self.runtime.toggle_panel(slot) {
                 Ok(visible) => {
                     self.sync_right_drawer_side_effects(cx);
-                    if !self
-                        .runtime
-                        .controller()
-                        .is_panel_visible(PanelSlot::Sidebar)
-                    {
-                        self.dismiss_sidebar_overlays();
-                    }
+                    self.sync_sidebar_side_effects(cx);
                     self.last_error = None;
                     let mut out = BTreeMap::new();
                     out.insert("slot".into(), JsonValue::String(slot.as_str().into()));
@@ -1264,9 +1339,12 @@ impl CockpitShell {
                 let had_active_artifact = self.artifact_panel.active_artifact().is_some();
                 let ui_changed = had_active_artifact
                     || self.artifact_panel.error_message().is_some()
+                    || self.remote_artifact_fetch.in_flight_label().is_some()
                     || self.artifact_input.is_focused()
                     || self.active_wasm_panel_id.is_some();
                 self.artifact_panel.close();
+                self.invalidate_and_clear_remote_artifact();
+                self.sync_artifact_hot_reload_task(cx);
                 self.active_wasm_panel_id = None;
                 self.artifact_input.blur();
                 let mut out = BTreeMap::new();
@@ -1285,10 +1363,12 @@ impl CockpitShell {
                 let kind = resolved.kind();
                 let display_title = title.clone().unwrap_or_else(|| resolved.display_label());
                 // Open Artifact BEFORE flipping panel visibility so failures leave layout unchanged (`PROG-064`).
+                self.remote_artifact_fetch.invalidate();
                 if let Err(err) = self.artifact_panel.open_artifact(resolved) {
                     self.artifact_panel.set_error(err.to_string());
                     return (Err(ControlError::Core(err)), true);
                 }
+                self.clear_active_remote_artifact_dir();
                 self.sync_artifact_hot_reload_task(cx);
                 self.artifact_panel.set_custom_title(title);
                 if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
@@ -1337,10 +1417,12 @@ impl CockpitShell {
                 let kind = resolved.kind();
                 let display_title = title.unwrap_or_else(|| id.clone());
                 if open {
+                    self.remote_artifact_fetch.invalidate();
                     if let Err(err) = self.artifact_panel.open_artifact(resolved) {
                         self.artifact_panel.set_error(err.to_string());
                         return (Err(ControlError::Core(err)), true);
                     }
+                    self.clear_active_remote_artifact_dir();
                     self.sync_artifact_hot_reload_task(cx);
                     self.artifact_panel
                         .set_custom_title(Some(display_title.clone()));
@@ -1387,10 +1469,12 @@ impl CockpitShell {
                         Ok(resolved) => resolved,
                         Err(err) => return (Err(ControlError::Artifact(err)), false),
                     };
+                    self.remote_artifact_fetch.invalidate();
                     if let Err(err) = self.artifact_panel.open_artifact(re_resolved) {
                         self.artifact_panel.set_error(err.to_string());
                         return (Err(ControlError::Core(err)), true);
                     }
+                    self.clear_active_remote_artifact_dir();
                     self.sync_artifact_hot_reload_task(cx);
                     self.artifact_panel.set_custom_title(Some(registered.title));
                     if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
@@ -1442,7 +1526,7 @@ impl CockpitShell {
                 );
                 if result.is_ok() {
                     self.sync_right_drawer_side_effects(cx);
-                    self.sync_sidebar_side_effects();
+                    self.sync_sidebar_side_effects(cx);
                 }
                 let changed = result.is_ok();
                 (result, changed)
@@ -2649,7 +2733,8 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Enters inline rename mode on `session_id`'s Sidebar row, focusing the shell so all keystrokes stay out of the PTY.
+    /// Enters inline rename mode on `session_id`'s Sidebar row, auto-expanding a Condensed or Hidden Sidebar first
+    /// so the inline editor is visible and focusing the shell so all keystrokes stay out of the PTY.
     pub(crate) fn start_session_rename(
         &mut self,
         session_id: SessionId,
@@ -2664,6 +2749,12 @@ impl CockpitShell {
         else {
             return;
         };
+        if self.sidebar_mode != SidebarMode::Expanded
+            && !self.set_sidebar_mode(SidebarMode::Expanded, cx)
+        {
+            cx.notify();
+            return;
+        }
         self.dismiss_transient_overlays();
         self.artifact_input.blur();
         self.sidebar_rename = Some(InlineSessionRename::new(session_id, &current_title));
@@ -2848,39 +2939,27 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Updates the default Sidebar mode preference, applies its visibility live, and persists `settings.json`.
+    /// Updates the default Sidebar mode preference, applies its mode live, and persists `settings.json`.
     pub(crate) fn set_default_sidebar_mode(
         &mut self,
         mode: DefaultSidebarMode,
         cx: &mut Context<Self>,
     ) {
-        let target_visible = mode.is_sidebar_visible();
+        let target_sidebar_mode = match mode {
+            DefaultSidebarMode::Expanded => SidebarMode::Expanded,
+            DefaultSidebarMode::Condensed => SidebarMode::Condensed,
+            DefaultSidebarMode::Hidden => SidebarMode::Hidden,
+        };
         if self.app_settings.default_sidebar_mode == mode
-            && self
-                .runtime
-                .controller()
-                .is_panel_visible(PanelSlot::Sidebar)
-                == target_visible
+            && self.sidebar_mode == target_sidebar_mode
         {
             return;
         }
-        match self
-            .runtime
-            .set_panel_visible(PanelSlot::Sidebar, target_visible)
-        {
-            Ok(_) => {
-                self.last_error = None;
-                self.app_settings.default_sidebar_mode = mode;
-                self.sync_sidebar_side_effects();
-                self.artifact_input.blur();
-                self.terminal_selection.dismiss_context_menu();
-                self.artifact_panel.invalidate_bounds();
-                self.persist_settings_now();
-                self.reschedule_deadline_timer_if_sooner(cx);
-            }
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-            }
+        if self.set_sidebar_mode(target_sidebar_mode, cx) {
+            self.app_settings.default_sidebar_mode = mode;
+            self.artifact_input.blur();
+            self.terminal_selection.dismiss_context_menu();
+            self.persist_settings_now();
         }
         cx.notify();
     }
@@ -2998,7 +3077,7 @@ impl CockpitShell {
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
         let was_tickets_visible = self.tickets_was_visible;
         self.tickets_was_visible = tickets_visible;
-        self.artifact_panel.set_visible(artifact_visible);
+        self.sync_modal_webview_occlusion();
         if !artifact_visible {
             self.artifact_input.blur();
         }
@@ -3013,37 +3092,92 @@ impl CockpitShell {
         }
     }
 
-    /// Dismisses Sidebar-anchored overlays whenever `PanelSlot::Sidebar` is hidden (`RULE-027`).
-    fn sync_sidebar_side_effects(&mut self) {
-        let sidebar_visible = self
+    /// Returns the current logical pixel width occupied by the Left Sessions Sidebar (`264.0`, `60.0`, or `0.0`).
+    fn current_sidebar_width_px(&self) -> f32 {
+        if self
             .runtime
             .controller()
-            .is_panel_visible(PanelSlot::Sidebar);
-        dismiss_sidebar_overlays_if_hidden(
-            sidebar_visible,
+            .is_panel_visible(PanelSlot::Sidebar)
+        {
+            sidebar_width_px(self.sidebar_mode)
+        } else {
+            0.0
+        }
+    }
+
+    /// Runs shared side effects after any `SidebarMode` change: dismisses incompatible overlays, blurs Artifact URL input,
+    /// invalidates both docked `WKWebView` hosts, persists `sessions.json`, and reschedules the deadline timer (`RULE-027`).
+    fn finish_sidebar_mode_change(&mut self, cx: &mut Context<Self>) {
+        dismiss_sidebar_overlays_for_mode(
+            self.sidebar_mode,
             &mut self.keep_alive_popover_open,
             &mut self.sidebar_rename,
             &mut self.sidebar_context_menu,
             &mut self.buddy_picker,
         );
+        self.artifact_input.blur();
+        self.terminal_selection.dismiss_context_menu();
+        self.artifact_panel.invalidate_bounds();
+        self.ambient_sliver.invalidate_bounds();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer(cx);
     }
 
-    /// Toggles Left Sessions Sidebar visibility (`«` / `»` controls and `Cmd+\`), closing Sidebar overlays cleanly,
-    /// blurring the Artifact URL input, dismissing stale terminal context menus, and re-syncing `WKWebView` bounds.
-    pub(crate) fn toggle_sidebar_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.runtime.toggle_panel(PanelSlot::Sidebar) {
-            Ok(_) => {
+    /// Applies `next_mode` via `apply_sidebar_mode_transition`, running shared side effects when the mode changed
+    /// and recording any backend error in `last_error` (`RULE-027`). Returns `true` on success.
+    fn set_sidebar_mode(&mut self, next_mode: SidebarMode, cx: &mut Context<Self>) -> bool {
+        match apply_sidebar_mode_transition(
+            &mut self.runtime,
+            &mut self.sidebar_mode,
+            &mut self.last_visible_sidebar_mode,
+            next_mode,
+        ) {
+            Ok(changed) => {
                 self.last_error = None;
-                self.sync_sidebar_side_effects();
-                self.artifact_input.blur();
-                self.terminal_selection.dismiss_context_menu();
-                self.artifact_panel.invalidate_bounds();
-                self.focus_handle.focus(window);
-                self.reschedule_deadline_timer_if_sooner(cx);
+                if changed {
+                    self.finish_sidebar_mode_change(cx);
+                }
+                true
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
+                false
             }
+        }
+    }
+
+    /// Reconciles `sidebar_mode` and transient overlays after MCP `toggle_panel` or `set_layout` updates `PanelSlot::Sidebar` (`RULE-027`).
+    fn sync_sidebar_side_effects(&mut self, cx: &mut Context<Self>) {
+        let sidebar_visible = self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::Sidebar);
+        if sync_sidebar_mode_from_panel_visibility(
+            sidebar_visible,
+            &mut self.sidebar_mode,
+            &mut self.last_visible_sidebar_mode,
+        ) {
+            self.finish_sidebar_mode_change(cx);
+        }
+    }
+
+    /// Toggles the Left Sessions Sidebar between `Expanded` (`264 px`) and `Condensed` (`60 px` icon rail),
+    /// expanding from `Hidden` if invoked while hidden.
+    pub(crate) fn toggle_sidebar_condensed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_mode = self.sidebar_mode.toggle_condensed();
+        if self.set_sidebar_mode(next_mode, cx) {
+            self.focus_handle.focus(window);
+        }
+        cx.notify();
+    }
+
+    /// Toggles Left Sessions Sidebar visibility (`«` / `»` controls and `Cmd+\`), remembering whether the Sidebar
+    /// was `Expanded` or `Condensed` before hiding so restoring returns to the user's previous visible width.
+    pub(crate) fn toggle_sidebar_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_mode =
+            toggle_sidebar_visibility_target(self.sidebar_mode, self.last_visible_sidebar_mode);
+        if self.set_sidebar_mode(next_mode, cx) {
+            self.focus_handle.focus(window);
         }
         cx.notify();
     }
@@ -3063,16 +3197,13 @@ impl CockpitShell {
         self.terminal_selection.end_drag();
 
         let viewport_width_px = f32::from(window.viewport_size().width);
-        let sidebar_visible = self
-            .runtime
-            .controller()
-            .is_panel_visible(PanelSlot::Sidebar);
+        let sidebar_width_px = self.current_sidebar_width_px();
         match self.right_drawer_resize.handle_divider_mouse_down(
             active_tab,
             f32::from(event.position.x),
             event.click_count,
             viewport_width_px,
-            sidebar_visible,
+            sidebar_width_px,
         ) {
             ResizeDividerMouseDownOutcome::StartedDrag => {}
             ResizeDividerMouseDownOutcome::ResetToDefault => {
@@ -4141,16 +4272,30 @@ impl CockpitShell {
 
     /// Opens a user-provided URL or local file/directory path in the Artifacts tab, returning `true` on success.
     fn open_artifact_from_input(&mut self, raw_input: &str, cx: &mut Context<Self>) -> bool {
+        self.open_artifact_from_input_with_options(raw_input, true, cx)
+    }
+
+    /// Opens a user-provided URL or local file/directory path, optionally preserving focused inline URL input text (`RULE-027`).
+    fn open_artifact_from_input_with_options(
+        &mut self,
+        raw_input: &str,
+        update_input_value: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.ensure_artifact_panel_open(cx) {
             cx.notify();
             return false;
         }
+        self.remote_artifact_fetch.invalidate();
         match self.artifact_panel.open_user_input(raw_input) {
             Ok(()) => {
+                self.clear_active_remote_artifact_dir();
                 self.active_wasm_panel_id = None;
                 self.artifact_list_view.collapse_tray();
                 self.artifact_panel.invalidate_bounds();
-                self.artifact_input.set_value(raw_input.trim());
+                if update_input_value {
+                    self.artifact_input.set_value(raw_input.trim());
+                }
                 self.sync_artifact_hot_reload_task(cx);
                 true
             }
@@ -4214,8 +4359,10 @@ impl CockpitShell {
             return;
         }
         self.artifact_input.blur();
+        self.remote_artifact_fetch.invalidate();
         match loader(&mut self.artifact_panel) {
             Ok(()) => {
+                self.clear_active_remote_artifact_dir();
                 self.active_wasm_panel_id = None;
                 self.artifact_list_view.collapse_tray();
                 self.artifact_panel.invalidate_bounds();
@@ -4279,6 +4426,7 @@ impl CockpitShell {
     pub(crate) fn close_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.buddy_picker = None;
         self.artifact_panel.close();
+        self.invalidate_and_clear_remote_artifact();
         self.artifact_list_view.collapse_tray();
         self.sync_artifact_hot_reload_task(cx);
         self.active_wasm_panel_id = None;
@@ -4330,7 +4478,15 @@ impl CockpitShell {
         }
     }
 
-    /// Opens a chat-discovered Artifact inside the docked `WKWebView`, or surfaces a remote-SSH-pull notice for remote-Host files.
+    /// Toggles automatic opening of newly discovered `📄 Artifact - <title>` blocks while keeping WebKit lazy when off.
+    pub(crate) fn toggle_artifact_auto_open(&mut self, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
+        self.artifact_list_view.toggle_auto_open();
+        self.auto_open_artifact_seq_watermark = self.runtime.latest_discovered_artifact_seq();
+        cx.notify();
+    }
+
+    /// Opens a chat-discovered Artifact inside the docked `WKWebView`, pulling remote-Host items over SSH `ControlPersist` (`#104`).
     pub(crate) fn open_discovered_artifact(
         &mut self,
         item: DiscoveredArtifact,
@@ -4338,37 +4494,223 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.buddy_picker = None;
+        if self.open_discovered_artifact_core(item, false, cx) {
+            self.artifact_input.blur();
+            self.focus_handle.focus(window);
+        }
+        cx.notify();
+    }
+
+    /// Shared opener for manual Artifact clicks and non-focus-stealing `Auto-open` (`RULE-027`).
+    ///
+    /// Returns `true` when the local artifact opened or an async remote SSH fetch was launched;
+    /// returns `false` when opening or pre-flight validation failed (recording an error banner).
+    fn open_discovered_artifact_core(
+        &mut self,
+        item: DiscoveredArtifact,
+        preserve_input_focus: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.ensure_artifact_panel_open(cx) {
-            cx.notify();
-            return;
+            return false;
         }
-        if item.is_remote_file || matches!(item.target, DiscoveredArtifactTarget::RemotePull { .. })
-        {
-            self.artifact_panel
-                .set_error(format_remote_artifact_notice(&item.host_id, &item.target));
-            cx.notify();
-            return;
-        }
-        let resolved_target = match &item.target {
-            DiscoveredArtifactTarget::Url(url) => url.clone(),
+        let is_explicit_block = item.is_explicit_artifact_block();
+        match item.target {
+            DiscoveredArtifactTarget::RemotePull { host } => {
+                let explicit_title = is_explicit_block.then(|| item.title.clone());
+                self.start_remote_artifact_fetch(
+                    RemoteArtifactRequest::ArtifactPull {
+                        host,
+                        title: explicit_title,
+                    },
+                    item.title,
+                    preserve_input_focus,
+                    cx,
+                )
+            }
             DiscoveredArtifactTarget::FilePath(path) => {
                 let cwd = self
                     .runtime
                     .controller()
                     .session(item.session_id)
                     .and_then(|session| session.working_directory.as_deref());
-                resolve_relative_artifact_path(path, cwd)
+                let resolved_path = resolve_relative_artifact_path(&path, cwd);
+                if item.is_remote_file {
+                    return self.start_remote_artifact_fetch(
+                        RemoteArtifactRequest::RemoteFile {
+                            host: item.host_id.as_str().to_string(),
+                            remote_path: resolved_path,
+                        },
+                        item.title,
+                        preserve_input_focus,
+                        cx,
+                    );
+                }
+                let update_input = !preserve_input_focus || !self.artifact_input.is_focused();
+                if self.open_artifact_from_input_with_options(&resolved_path, update_input, cx) {
+                    if is_explicit_block {
+                        self.artifact_panel.set_custom_title(Some(item.title));
+                    }
+                    return true;
+                }
+                false
             }
-            DiscoveredArtifactTarget::RemotePull { .. } => return,
-        };
-        if self.open_artifact_from_input(&resolved_target, cx) {
-            if item.source == DiscoveredArtifactSource::ArtifactBlock {
-                self.artifact_panel.set_custom_title(Some(item.title));
+            DiscoveredArtifactTarget::Url(url) => {
+                let update_input = !preserve_input_focus || !self.artifact_input.is_focused();
+                if self.open_artifact_from_input_with_options(&url, update_input, cx) {
+                    if is_explicit_block {
+                        self.artifact_panel.set_custom_title(Some(item.title));
+                    }
+                    return true;
+                }
+                false
             }
-            self.artifact_input.blur();
-            self.focus_handle.focus(window);
         }
-        cx.notify();
+    }
+
+    /// Validates allowlist and remote path upfront (`PROG-064`), then launches a `Utility`-QoS background SSH pull.
+    ///
+    /// Returns `true` when the async fetch was queued; returns `false` on pre-flight allowlist,
+    /// path-validation, or cache-creation failure after recording an error banner without spawning `ssh`.
+    fn start_remote_artifact_fetch(
+        &mut self,
+        request: RemoteArtifactRequest,
+        display_title: String,
+        preserve_input_focus: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let host_config = match resolve_allowlisted_remote_host(
+            request.requested_host(),
+            &self.remote_host_configs,
+        ) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.remote_artifact_fetch.invalidate();
+                self.artifact_panel.set_error(err.to_string());
+                return false;
+            }
+        };
+        if let Err(err) = build_remote_artifact_fetch_command(&request) {
+            self.remote_artifact_fetch.invalidate();
+            self.artifact_panel.set_error(err.to_string());
+            return false;
+        }
+        let loading_label = format!(
+            "Pulling '{display_title}' from {}…",
+            host_config.id.as_str()
+        );
+
+        let cache = match &self.remote_artifact_cache {
+            Some(existing) => Arc::clone(existing),
+            None => match RemoteArtifactCache::new() {
+                Ok(fresh) => {
+                    let shared = Arc::new(fresh);
+                    self.remote_artifact_cache = Some(Arc::clone(&shared));
+                    shared
+                }
+                Err(err) => {
+                    self.remote_artifact_fetch.invalidate();
+                    self.artifact_panel.set_error(err.to_string());
+                    return false;
+                }
+            },
+        };
+
+        let generation = self.remote_artifact_fetch.begin_fetch(loading_label);
+        self.artifact_panel.clear_error();
+        let remote_host_configs = self.remote_host_configs.clone();
+        let cache_for_task = Arc::clone(&cache);
+
+        cx.spawn(async move |this, cx| {
+            let fetch_result = cx
+                .background_executor()
+                .spawn(async move {
+                    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+                    fetch_remote_artifact(&request, &remote_host_configs, &cache_for_task)
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                if !shell.remote_artifact_fetch.finish_if_current(generation) {
+                    if let Ok(fetched) = &fetch_result {
+                        cache.remove_fetch_dir(&fetched.fetch_dir);
+                    }
+                    return;
+                }
+                match fetch_result {
+                    Ok(fetched) => match shell
+                        .artifact_panel
+                        .open_artifact(fetched.resolved_artifact)
+                    {
+                        Ok(()) => {
+                            if let Some(previous_dir) =
+                                shell.active_remote_artifact_dir.replace(fetched.fetch_dir)
+                            {
+                                cache.remove_fetch_dir(&previous_dir);
+                            }
+                            shell.active_wasm_panel_id = None;
+                            shell.artifact_list_view.collapse_tray();
+                            shell.artifact_panel.set_custom_title(Some(display_title));
+                            shell.artifact_panel.invalidate_bounds();
+                            if !preserve_input_focus || !shell.artifact_input.is_focused() {
+                                shell.artifact_input.set_value(fetched.display_target);
+                            }
+                            shell.sync_artifact_hot_reload_task(cx);
+                        }
+                        Err(err) => {
+                            cache.remove_fetch_dir(&fetched.fetch_dir);
+                            shell.artifact_panel.set_error(err.to_string());
+                            shell.sync_artifact_hot_reload_task(cx);
+                        }
+                    },
+                    Err(err) => {
+                        shell.artifact_panel.set_error(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// Auto-opens the newest newly-emitted `📄 Artifact - <title>` block when `Auto-open` is on and Artifacts tab is visible, without stealing focus.
+    ///
+    /// Returns `true` whenever a candidate was dispatched (including synchronous error banners) so the UI repaints.
+    fn maybe_auto_open_discovered_artifact(&mut self, cx: &mut Context<Self>) -> bool {
+        let latest_seq = self.runtime.latest_discovered_artifact_seq();
+        if latest_seq <= self.auto_open_artifact_seq_watermark {
+            return false;
+        }
+        let artifacts_tab_visible = self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::Artifact);
+        let auto_open_enabled = self.artifact_list_view.auto_open;
+        let all_artifacts = if auto_open_enabled
+            && artifacts_tab_visible
+            && self.artifact_list_view.scope == ArtifactListScope::AllSessions
+        {
+            self.runtime.all_discovered_artifacts()
+        } else {
+            Vec::new()
+        };
+        let scoped_slice: &[DiscoveredArtifact] = match self.artifact_list_view.scope {
+            ArtifactListScope::ThisSession => self.runtime.active_session_artifacts(),
+            ArtifactListScope::AllSessions => &all_artifacts,
+        };
+        let Some(candidate) = select_auto_open_candidate(
+            auto_open_enabled,
+            artifacts_tab_visible,
+            &mut self.auto_open_artifact_seq_watermark,
+            latest_seq,
+            scoped_slice,
+        )
+        .cloned() else {
+            return false;
+        };
+        let _ = self.open_discovered_artifact_core(candidate, true, cx);
+        true
     }
 
     /// Opens a terminal right-click smart URL or renderable file path inside the docked Artifacts tab.
@@ -4414,10 +4756,23 @@ impl CockpitShell {
             .unwrap_or_else(|| raw_path.trim().to_string());
         let resolved_path = resolve_relative_artifact_path(&normalized, cwd.as_deref());
         if session_host_id != local_host_id {
-            self.artifact_panel.set_error(format_remote_artifact_notice(
-                &session_host_id,
-                &DiscoveredArtifactTarget::FilePath(resolved_path),
-            ));
+            let host = session_host_id.as_str().to_string();
+            let display_title = Path::new(&resolved_path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| resolved_path.clone(), ToOwned::to_owned);
+            if self.start_remote_artifact_fetch(
+                RemoteArtifactRequest::RemoteFile {
+                    host,
+                    remote_path: resolved_path,
+                },
+                display_title,
+                false,
+                cx,
+            ) {
+                self.artifact_input.blur();
+            }
             return;
         }
         if self.open_artifact_from_input(&resolved_path, cx) {
@@ -4495,13 +4850,18 @@ impl CockpitShell {
     }
 
     /// Ensures the unified right drawer is open on the `Artifacts` tab before loading content.
+    ///
+    /// Returns immediately without firing drawer side-effects when `PanelSlot::Artifact` is already
+    /// visible so `Auto-open` never interrupts an active resize drag or open Buddy picker.
     fn ensure_artifact_panel_open(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self
+        if self
             .runtime
             .controller()
             .is_panel_visible(PanelSlot::Artifact)
-            && let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true)
         {
+            return true;
+        }
+        if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
             self.last_error = Some(err.to_string());
             return false;
         }
@@ -4669,20 +5029,7 @@ impl CockpitShell {
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
-            self.runtime.set_timestamp_ms(self.elapsed_ms());
-            match self.runtime.send_paste_to_active(&text) {
-                Ok(_) => {
-                    self.last_error = None;
-                    self.snapshot_dirty = true;
-                    self.terminal_selection.clear();
-                    self.reschedule_deadline_timer_if_sooner(cx);
-                    cx.notify();
-                }
-                Err(err) => {
-                    self.last_error = Some(err.to_string());
-                    cx.notify();
-                }
-            }
+            self.paste_text_to_active(&text, cx);
         } else if closed_menu {
             cx.notify();
         }
@@ -4922,15 +5269,12 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         let viewport_width_px = f32::from(window.viewport_size().width);
-        let sidebar_visible = self
-            .runtime
-            .controller()
-            .is_panel_visible(PanelSlot::Sidebar);
+        let sidebar_width_px = self.current_sidebar_width_px();
         let changed = self.right_drawer_resize.handle_mouse_move(
             f32::from(event.position.x),
             event.dragging(),
             viewport_width_px,
-            sidebar_visible,
+            sidebar_width_px,
         );
         if !self.right_drawer_resize.is_dragging() {
             self.artifact_panel.invalidate_bounds();
@@ -5058,9 +5402,10 @@ impl CockpitShell {
         }
     }
 
-    /// Returns `true` when any floating menu or popover overlay is open above the terminal surface.
+    /// Returns `true` when any modal, floating menu, or popover overlay is open above the terminal surface.
     fn has_open_overlay(&self, active_id: Option<SessionId>) -> bool {
-        self.keep_alive_popover_open
+        self.has_open_modal_overlay()
+            || self.keep_alive_popover_open
             || self.sidebar_context_menu.is_some()
             || self.buddy_picker.is_some()
             || self
@@ -5436,7 +5781,7 @@ impl CockpitShell {
         }
     }
 
-    /// Dispatches keyboard events to inline Session rename, the focused Artifacts URL input, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
+    /// Dispatches keyboard events to the open Command Palette modal, inline Session rename, the focused Artifacts URL input, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -5444,14 +5789,19 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.runtime.cancel_pending_cursor_move();
+        if self.command_palette.is_some() {
+            self.handle_command_palette_key_down(event, window, cx);
+            return;
+        }
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
 
         if let Some(rename) = self.sidebar_rename.as_mut() {
-            let rename_still_valid = self
-                .runtime
-                .controller()
-                .is_panel_visible(PanelSlot::Sidebar)
+            let rename_still_valid = self.sidebar_mode == SidebarMode::Expanded
+                && self
+                    .runtime
+                    .controller()
+                    .is_panel_visible(PanelSlot::Sidebar)
                 && self
                     .runtime
                     .controller()
@@ -6460,6 +6810,990 @@ impl CockpitShell {
                     .child("Close"),
             )
     }
+
+    /// Returns `true` while any full-window modal overlay is open and native `WKWebView`s must stay occluded.
+    pub(crate) fn has_open_modal_overlay(&self) -> bool {
+        self.command_palette.is_some()
+    }
+
+    /// Hides or restores docked native `WKWebView`s (`AmbientSliverHost` and `ArtifactPanelHost`)
+    /// non-destructively whenever a full-window modal overlay opens or closes (`RULE-027`).
+    pub(crate) fn sync_modal_webview_occlusion(&mut self) {
+        let occluded = self.has_open_modal_overlay();
+        if self.ambient_sliver.is_occluded() != occluded {
+            self.ambient_sliver.set_occluded(occluded);
+        }
+        let artifact_visible = !occluded
+            && self
+                .runtime
+                .controller()
+                .is_panel_visible(PanelSlot::Artifact);
+        if self.artifact_panel.is_visible() != artifact_visible {
+            self.artifact_panel.set_visible(artifact_visible);
+        }
+    }
+
+    /// GPUI action handler toggling the Cmd+K fuzzy search & command palette (`Cmd+K` / menu).
+    fn handle_toggle_command_palette(
+        &mut self,
+        _: &ToggleCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_command_palette(window, cx);
+    }
+
+    /// Opens the Cmd+K Command Palette if closed, or dismisses it cleanly and restores terminal focus if open.
+    pub(crate) fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command_palette.is_some() {
+            self.close_command_palette(window, cx);
+        } else {
+            self.open_command_palette(window, cx);
+        }
+    }
+
+    /// Opens the Cmd+K Command Palette, occludes native `WKWebView`s non-destructively, and launches off-thread file indexing with stale-while-revalidate caching.
+    pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_transient_overlays();
+        self.artifact_input.blur();
+        self.terminal_selection.end_interaction();
+        if self.right_drawer_resize.end_drag() {
+            self.artifact_panel.invalidate_bounds();
+        }
+
+        let static_items = self.build_command_palette_static_items();
+        let file_target = self.resolve_active_file_index_target();
+        let (
+            initial_files,
+            file_target_key,
+            file_target_label,
+            files_loading,
+            files_truncated,
+            should_fetch,
+        ) = match &file_target {
+            Some(target) => {
+                let label = format_workspace_target_label(target);
+                let cache_key = (target.host_id.clone(), target.root_dir.clone());
+                let already_in_flight = self.file_index_task.is_some()
+                    && self.in_flight_file_index_key.as_ref() == Some(&cache_key);
+                let (status, cached) = self.file_index_cache.lookup(&cache_key, Instant::now());
+                match status {
+                    FileCacheStatus::Fresh => {
+                        let (items, truncated) = cached
+                            .map(|index| (build_file_palette_items(target, index), index.truncated))
+                            .unwrap_or_else(|| (Vec::new(), false));
+                        (
+                            items,
+                            Some(cache_key),
+                            Some(label),
+                            already_in_flight,
+                            truncated,
+                            false,
+                        )
+                    }
+                    FileCacheStatus::Stale => {
+                        let (items, truncated) = cached
+                            .map(|index| (build_file_palette_items(target, index), index.truncated))
+                            .unwrap_or_else(|| (Vec::new(), false));
+                        (
+                            items,
+                            Some(cache_key),
+                            Some(label),
+                            true,
+                            truncated,
+                            !already_in_flight,
+                        )
+                    }
+                    FileCacheStatus::Miss => (
+                        Vec::new(),
+                        Some(cache_key),
+                        Some(label),
+                        true,
+                        false,
+                        !already_in_flight,
+                    ),
+                }
+            }
+            None => (Vec::new(), None, None, false, false, false),
+        };
+
+        self.command_palette = Some(CommandPaletteState::new(
+            static_items,
+            initial_files,
+            file_target_key,
+            file_target_label,
+            files_loading,
+            files_truncated,
+        ));
+        self.sync_modal_webview_occlusion();
+        if should_fetch && let Some(target) = file_target {
+            self.spawn_workspace_file_index(target, cx);
+        }
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Clears Command Palette state and restores modal `WKWebView` occlusion, returning `true` if open (`RULE-027`).
+    fn close_command_palette_state(&mut self) -> bool {
+        if self.command_palette.take().is_some() {
+            self.sync_modal_webview_occlusion();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Closes the Cmd+K Command Palette, restores `WKWebView` occlusion, and returns focus to the terminal.
+    pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_command_palette_state() {
+            self.focus_handle.focus(window);
+            cx.notify();
+        }
+    }
+
+    /// Dismisses the Cmd+K Command Palette when the GPUI window loses macOS focus without stealing foreground activation.
+    fn close_command_palette_on_blur(&mut self) {
+        let _ = self.close_command_palette_state();
+    }
+
+    /// Toggles one of the clickable prefix filter chips (`@`, `/`, `#`, `>`) inside the open Command Palette.
+    pub(crate) fn toggle_command_palette_prefix(
+        &mut self,
+        prefix: &str,
+        filter: PalettePrefixFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(palette) = self.command_palette.as_mut() {
+            palette.toggle_prefix_filter(prefix, filter);
+            cx.notify();
+        }
+    }
+
+    /// Executes the Command Palette item at `index`, running its secondary action when `secondary` is `true`.
+    pub(crate) fn execute_command_palette_index(
+        &mut self,
+        index: usize,
+        secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selected) = self
+            .command_palette
+            .as_ref()
+            .and_then(|palette| palette.ranked_results().get(index))
+            .map(|ranked| ranked.item.clone())
+        else {
+            return;
+        };
+        self.close_command_palette(window, cx);
+        self.execute_command_palette_item(selected, secondary, window, cx);
+    }
+
+    /// Resolves the active Session's local or remote workspace target for off-thread file indexing.
+    fn resolve_active_file_index_target(&self) -> Option<FileIndexTarget> {
+        let controller = self.runtime.controller();
+        let active_id = controller.active_session_id()?;
+        let session = controller.session(active_id)?;
+        let host = controller
+            .hosts()
+            .iter()
+            .find(|candidate| candidate.id == session.host_id)?;
+        let decoded_cwd = session
+            .working_directory
+            .as_deref()
+            .and_then(decode_working_directory_path);
+
+        match &host.kind {
+            HostKind::Local => {
+                let root_dir = decoded_cwd?;
+                Some(FileIndexTarget {
+                    host_id: host.id.clone(),
+                    root_dir,
+                    remote_ssh: None,
+                })
+            }
+            HostKind::RemoteSsh { alias } => {
+                let host_config = self.remote_host_configs.get(&host.id).cloned();
+                let root_dir = decoded_cwd.or_else(|| {
+                    host_config
+                        .as_ref()
+                        .and_then(|cfg| cfg.default_working_directory.clone())
+                })?;
+                Some(FileIndexTarget {
+                    host_id: host.id.clone(),
+                    root_dir,
+                    remote_ssh: Some(RemoteFileIndexTarget {
+                        ssh_alias: alias.clone(),
+                        host_config,
+                    }),
+                })
+            }
+        }
+    }
+
+    /// Runs local or remote workspace file indexing on `background_executor()` at `ThreadQosClass::Utility` with generation cancellation.
+    fn spawn_workspace_file_index(&mut self, target: FileIndexTarget, cx: &mut Context<Self>) {
+        let generation = self.file_index_cache.bump_generation();
+        let cache_key = (target.host_id.clone(), target.root_dir.clone());
+        self.in_flight_file_index_key = Some(cache_key.clone());
+        let target_for_bg = target.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+                    index_workspace_target(&target_for_bg)
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                if shell.file_index_cache.generation() != generation {
+                    return;
+                }
+                shell.file_index_task = None;
+                shell.in_flight_file_index_key = None;
+                match outcome {
+                    Ok(index) => {
+                        let items = build_file_palette_items(&target, &index);
+                        let truncated = index.truncated;
+                        let _ = shell.file_index_cache.insert_if_generation_matches(
+                            generation,
+                            cache_key.clone(),
+                            index,
+                            Instant::now(),
+                        );
+                        if let Some(palette) = shell.command_palette.as_mut()
+                            && palette.file_target_key() == Some(&cache_key)
+                        {
+                            palette.apply_file_index_result(Some((items, truncated)), None);
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(palette) = shell.command_palette.as_mut()
+                            && palette.file_target_key() == Some(&cache_key)
+                        {
+                            palette.apply_file_index_result(None, Some(err));
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        });
+        self.file_index_task = Some(task);
+    }
+
+    /// Builds static Command Palette candidates across Sessions, synced Tickets, Artifacts/WASM panels, and Quick Actions.
+    fn build_command_palette_static_items(&self) -> Vec<PaletteItem> {
+        let controller = self.runtime.controller();
+        let active_session_id = controller.active_session_id();
+        let linked_by_ticket = controller.linked_sessions_by_ticket();
+        let mut items = Vec::new();
+
+        for (index, session) in controller.sessions().iter().enumerate() {
+            let is_active = active_session_id == Some(session.id);
+            let status_text = match session.status {
+                SessionStatus::Running => "working",
+                SessionStatus::NeedsAttention => "needs input",
+                SessionStatus::Stopped => "stopped",
+                SessionStatus::Error => "error",
+            };
+            let cwd_suffix = session
+                .working_directory
+                .as_deref()
+                .and_then(decode_working_directory_path)
+                .map(|dir| format!(" · {dir}"))
+                .unwrap_or_default();
+            items.push(PaletteItem {
+                id: format!("session:{}", session.id.raw()),
+                category: PaletteCategory::Session,
+                title: session.title.clone(),
+                subtitle: format!("{} · {status_text}{cwd_suffix}", session.host_id),
+                keywords: format!("session {} {status_text}", session.host_id),
+                shortcut: None,
+                default_priority: u32::try_from(index).unwrap_or(u32::MAX),
+                kind: PaletteItemKind::Session {
+                    session_id: session.id,
+                    status: session.status,
+                    is_active,
+                },
+            });
+        }
+
+        for (index, ticket) in self.tickets.records.iter().enumerate() {
+            let linked_session_id = linked_by_ticket.get(&ticket.id).copied();
+            let link_tag = if linked_session_id.is_some() {
+                "linked"
+            } else if ticket.open_blocker_count > 0 || !ticket.blocked_by_numbers.is_empty() {
+                "blocked"
+            } else {
+                "ready"
+            };
+            let labels_joined = ticket.labels.join(" ");
+            items.push(PaletteItem {
+                id: format!("ticket:{}", ticket.id.as_str()),
+                category: PaletteCategory::Ticket,
+                title: format!("#{} {}", ticket.number, ticket.title),
+                subtitle: format!("{} · {link_tag}", ticket.repository),
+                keywords: format!(
+                    "ticket issue {} {} {labels_joined}",
+                    ticket.number, ticket.repository
+                ),
+                shortcut: None,
+                default_priority: u32::try_from(index).unwrap_or(u32::MAX),
+                kind: PaletteItemKind::Ticket {
+                    ticket_id: ticket.id.clone(),
+                    linked_session_id,
+                },
+            });
+        }
+
+        let mut artifact_priority: u32 = 0;
+        if let Some(active_artifact) = self.artifact_panel.active_artifact() {
+            let active_label = self
+                .artifact_panel
+                .custom_title()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| active_artifact.display_label());
+            items.push(PaletteItem {
+                id: "artifact:active".into(),
+                category: PaletteCategory::Artifact,
+                title: format!("Active Artifact: {active_label}"),
+                subtitle: format!(
+                    "Focus Artifacts tab ({})",
+                    active_artifact.kind().badge_label()
+                ),
+                keywords: "artifact webview preview".into(),
+                shortcut: Some("⌘⇧A"),
+                default_priority: artifact_priority,
+                kind: PaletteItemKind::Artifact(PaletteArtifactAction::FocusActive),
+            });
+            artifact_priority = artifact_priority.saturating_add(1);
+        }
+
+        for panel in self.registered_wasm_panels.values() {
+            items.push(PaletteItem {
+                id: format!("artifact:wasm:{}", panel.id),
+                category: PaletteCategory::Artifact,
+                title: format!("WASM Panel: {}", panel.title),
+                subtitle: panel.path.clone(),
+                keywords: format!("artifact wasm panel {}", panel.id),
+                shortcut: None,
+                default_priority: artifact_priority,
+                kind: PaletteItemKind::Artifact(PaletteArtifactAction::OpenRegisteredWasm {
+                    panel_id: panel.id.clone(),
+                }),
+            });
+            artifact_priority = artifact_priority.saturating_add(1);
+        }
+
+        let builtin_artifacts: [(&str, &str, &str, PaletteArtifactAction); 4] = [
+            (
+                "artifact:open-file",
+                "Open Artifact File or Folder…",
+                "Choose a local HTML file or HTML/WASM directory",
+                PaletteArtifactAction::OpenFilePicker,
+            ),
+            (
+                "artifact:open-clipboard",
+                "Open Artifact from Clipboard",
+                "Load an http(s) URL or local HTML/WASM path from clipboard",
+                PaletteArtifactAction::OpenClipboard,
+            ),
+            (
+                "artifact:sample-wasm",
+                "Open Sample WASM Visualization",
+                "Built-in Rust -> WASM Artifact demo",
+                PaletteArtifactAction::OpenSampleWasm,
+            ),
+            (
+                "artifact:sample-html",
+                "Open Sample HTML Artifact",
+                "Built-in local HTML/CSS/SVG Artifact demo",
+                PaletteArtifactAction::OpenSampleHtml,
+            ),
+        ];
+        for (id, title, subtitle, action) in builtin_artifacts {
+            items.push(PaletteItem {
+                id: id.into(),
+                category: PaletteCategory::Artifact,
+                title: title.into(),
+                subtitle: subtitle.into(),
+                keywords: "artifact webview preview".into(),
+                shortcut: None,
+                default_priority: artifact_priority,
+                kind: PaletteItemKind::Artifact(action),
+            });
+            artifact_priority = artifact_priority.saturating_add(1);
+        }
+
+        if self.artifact_panel.active_artifact().is_some() {
+            items.push(PaletteItem {
+                id: "artifact:reload".into(),
+                category: PaletteCategory::Artifact,
+                title: "Reload Active Artifact".into(),
+                subtitle: "Refresh the mounted Artifact WebView".into(),
+                keywords: "artifact reload refresh".into(),
+                shortcut: None,
+                default_priority: artifact_priority,
+                kind: PaletteItemKind::Artifact(PaletteArtifactAction::ReloadActive),
+            });
+            artifact_priority = artifact_priority.saturating_add(1);
+            items.push(PaletteItem {
+                id: "artifact:close".into(),
+                category: PaletteCategory::Artifact,
+                title: "Close Active Artifact".into(),
+                subtitle: "Tear down the mounted Artifact WebView and loopback server".into(),
+                keywords: "artifact close unload".into(),
+                shortcut: None,
+                default_priority: artifact_priority,
+                kind: PaletteItemKind::Artifact(PaletteArtifactAction::CloseActive),
+            });
+        }
+
+        let unread_attention = controller.unread_attention_count();
+        let keep_alive_subtitle = if self.keep_alive.is_enabled() {
+            "Currently ON — click or press Enter to disable"
+        } else {
+            "Currently OFF — prevent idle sleep while agents run"
+        };
+        let attention_subtitle = if unread_attention > 0 {
+            format!("{unread_attention} Session(s) waiting for input")
+        } else {
+            "Focus the next Session needing attention".to_string()
+        };
+
+        /// Declarative row specification for a built-in Quick Action item.
+        struct QuickActionSpec {
+            /// Stable deduplication identifier.
+            id: &'static str,
+            /// Primary Command Palette row title.
+            title: &'static str,
+            /// Secondary context description.
+            subtitle: String,
+            /// Space-separated hidden search keywords.
+            keywords: &'static str,
+            /// Optional trailing macOS shortcut glyph hint.
+            shortcut: Option<&'static str>,
+            /// Action payload executed on selection.
+            kind: PaletteActionKind,
+        }
+
+        let mut action_priority: u32 = 0;
+        let quick_actions = [
+            QuickActionSpec {
+                id: "action:new-session",
+                title: "New Session",
+                subtitle: "Spawn a new local terminal Session".into(),
+                keywords: "new spawn terminal shell tab",
+                shortcut: Some("⌘N"),
+                kind: PaletteActionKind::NewSession,
+            },
+            QuickActionSpec {
+                id: "action:jump-attention",
+                title: "Jump to Next Attention Session",
+                subtitle: attention_subtitle,
+                keywords: "attention waiting unread focus alert",
+                shortcut: None,
+                kind: PaletteActionKind::JumpNextAttention,
+            },
+            QuickActionSpec {
+                id: "action:toggle-sidebar",
+                title: "Toggle Sidebar",
+                subtitle: "Show or hide the Left Sessions Sidebar".into(),
+                keywords: "sidebar panel collapse expand",
+                shortcut: Some("⌘\\"),
+                kind: PaletteActionKind::ToggleSidebar,
+            },
+            QuickActionSpec {
+                id: "action:toggle-right-drawer",
+                title: "Toggle Right Drawer",
+                subtitle: "Show or hide the Tickets / Artifacts right drawer".into(),
+                keywords: "drawer right panel tickets artifacts",
+                shortcut: Some("⌘B"),
+                kind: PaletteActionKind::ToggleRightDrawer,
+            },
+            QuickActionSpec {
+                id: "action:toggle-tickets",
+                title: "Toggle Tickets Panel",
+                subtitle: "Open or close the Tickets tab in the right drawer".into(),
+                keywords: "tickets issues github drawer",
+                shortcut: Some("⌘⇧T"),
+                kind: PaletteActionKind::ToggleTicketsPanel,
+            },
+            QuickActionSpec {
+                id: "action:toggle-artifacts",
+                title: "Toggle Artifacts Panel",
+                subtitle: "Open or close the Artifacts tab in the right drawer".into(),
+                keywords: "artifacts webview preview drawer",
+                shortcut: Some("⌘⇧A"),
+                kind: PaletteActionKind::ToggleArtifactsPanel,
+            },
+            QuickActionSpec {
+                id: "action:toggle-buddies",
+                title: "Toggle Buddies",
+                subtitle: "Show or hide animated Buddy sprites in the Sidebar".into(),
+                keywords: "buddies pets sprites icons",
+                shortcut: None,
+                kind: PaletteActionKind::ToggleBuddies,
+            },
+            QuickActionSpec {
+                id: "action:toggle-ambient",
+                title: "Toggle Ambient Sliver",
+                subtitle: "Show or hide the top-middle Rust -> WASM ambient visualization".into(),
+                keywords: "ambient sliver wasm visualization shader",
+                shortcut: Some("⌘⇧V"),
+                kind: PaletteActionKind::ToggleAmbientSliver,
+            },
+            QuickActionSpec {
+                id: "action:next-ambient-preset",
+                title: "Next Ambient Preset",
+                subtitle: format!("Current preset: {}", self.ambient_sliver.preset().label()),
+                keywords: "ambient preset cycle visualization",
+                shortcut: None,
+                kind: PaletteActionKind::NextAmbientPreset,
+            },
+            QuickActionSpec {
+                id: "action:toggle-keep-alive",
+                title: "Toggle Keep Alive",
+                subtitle: keep_alive_subtitle.into(),
+                keywords: "keep alive caffeine sleep power clamshell",
+                shortcut: None,
+                kind: PaletteActionKind::ToggleKeepAlive,
+            },
+            QuickActionSpec {
+                id: "action:refresh-tickets",
+                title: "Refresh Tickets",
+                subtitle: "Sync open GitHub Issues across watched repositories".into(),
+                keywords: "tickets refresh sync github reload",
+                shortcut: Some("⌘R"),
+                kind: PaletteActionKind::RefreshTickets,
+            },
+            QuickActionSpec {
+                id: "action:reset-layout",
+                title: "Reset Panel Layout",
+                subtitle: "Restore default Sidebar, Right Drawer, and width overrides".into(),
+                keywords: "layout reset default panels",
+                shortcut: Some("⌘⇧0"),
+                kind: PaletteActionKind::ResetLayout,
+            },
+        ];
+
+        for spec in quick_actions {
+            items.push(PaletteItem {
+                id: spec.id.into(),
+                category: PaletteCategory::Action,
+                title: spec.title.into(),
+                subtitle: spec.subtitle,
+                keywords: spec.keywords.into(),
+                shortcut: spec.shortcut,
+                default_priority: action_priority,
+                kind: PaletteItemKind::Action(spec.kind),
+            });
+            action_priority = action_priority.saturating_add(1);
+        }
+
+        let theme_presets: [(ThemePreset, &str); 5] = [
+            (ThemePreset::Midnight, "Theme: Midnight"),
+            (ThemePreset::Nord, "Theme: Nord"),
+            (ThemePreset::Gruvbox, "Theme: Gruvbox"),
+            (ThemePreset::Catppuccin, "Theme: Catppuccin"),
+            (ThemePreset::SlateLight, "Theme: Slate Light"),
+        ];
+        for (preset, title) in theme_presets {
+            let is_current = self.theme_preset == preset;
+            items.push(PaletteItem {
+                id: format!("action:theme:{}", preset.as_str()),
+                category: PaletteCategory::Action,
+                title: title.into(),
+                subtitle: if is_current {
+                    "Active theme preset".into()
+                } else {
+                    "Switch cockpit color palette".into()
+                },
+                keywords: format!("theme color appearance {}", preset.as_str()),
+                shortcut: if is_current { Some("active") } else { None },
+                default_priority: action_priority,
+                kind: PaletteItemKind::Action(PaletteActionKind::SetTheme(preset)),
+            });
+            action_priority = action_priority.saturating_add(1);
+        }
+
+        items
+    }
+
+    /// Routes keyboard events while the Command Palette is open, guaranteeing zero keystroke leakage to the terminal PTY.
+    fn handle_command_palette_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let mods = KeyModifiers {
+            control: keystroke.modifiers.control,
+            alt: keystroke.modifiers.alt,
+            shift: keystroke.modifiers.shift,
+            platform: keystroke.modifiers.platform,
+        };
+
+        let Some(palette) = self.command_palette.as_mut() else {
+            return;
+        };
+        let result_count = palette.ranked_results().len();
+        let action = palette.input.handle_key(
+            keystroke.key.as_str(),
+            keystroke.key_char.as_deref(),
+            mods,
+            result_count,
+        );
+
+        match action {
+            PaletteKeyAction::PassThroughQuit => {}
+            PaletteKeyAction::Dismiss => {
+                cx.stop_propagation();
+                self.close_command_palette(window, cx);
+            }
+            PaletteKeyAction::SelectPrev | PaletteKeyAction::SelectNext => {
+                palette.scroll_selected_into_view();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            PaletteKeyAction::QueryChanged => {
+                palette.refresh_ranking();
+                palette.scroll_selected_into_view();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            PaletteKeyAction::SelectionHighlightChanged => {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            PaletteKeyAction::PasteClipboard => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && palette.input.paste(&text)
+                {
+                    palette.refresh_ranking();
+                    palette.scroll_selected_into_view();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            PaletteKeyAction::CopySelected => {
+                cx.stop_propagation();
+                let copy_query = palette.input.is_all_selected();
+                let query_copy = palette.input.query().to_string();
+                let selected_item = palette.selected_item().map(|entry| entry.item.clone());
+                if copy_query && !query_copy.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(query_copy));
+                } else if let Some(item) = selected_item
+                    && let Some(text) = self.resolve_palette_copy_text(&item)
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if matches!(item.kind, PaletteItemKind::File { .. }) {
+                        self.close_command_palette(window, cx);
+                    }
+                }
+            }
+            PaletteKeyAction::ExecutePrimary => {
+                cx.stop_propagation();
+                let index = palette.input.selected_index();
+                self.execute_command_palette_index(index, false, window, cx);
+            }
+            PaletteKeyAction::ExecuteSecondary => {
+                cx.stop_propagation();
+                let index = palette.input.selected_index();
+                self.execute_command_palette_index(index, true, window, cx);
+            }
+            PaletteKeyAction::Consumed => {
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    /// Resolves clipboard copy text for `Cmd+C` on a Command Palette item (full path for Files, URL for Tickets, title otherwise).
+    fn resolve_palette_copy_text(&self, item: &PaletteItem) -> Option<String> {
+        match &item.kind {
+            PaletteItemKind::File {
+                root_dir,
+                relative_path,
+                ..
+            } => Some(join_workspace_path(root_dir, relative_path)),
+            PaletteItemKind::Ticket { ticket_id, .. } => self
+                .tickets
+                .records
+                .iter()
+                .find(|record| &record.id == ticket_id)
+                .map(|record| record.url.clone())
+                .or_else(|| Some(item.title.clone())),
+            _ => Some(item.title.clone()),
+        }
+    }
+
+    /// Dispatches the selected `PaletteItem` after the Command Palette modal has closed and restored `WKWebView`s.
+    fn execute_command_palette_item(
+        &mut self,
+        item: PaletteItem,
+        secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match item.kind {
+            PaletteItemKind::Session { session_id, .. } => {
+                self.focus_session_by_id(session_id, window, cx);
+            }
+            PaletteItemKind::File {
+                root_dir,
+                relative_path,
+                is_remote,
+                ..
+            } => {
+                if secondary {
+                    let full_path = join_workspace_path(&root_dir, &relative_path);
+                    if is_remote {
+                        match format_shell_path(&full_path) {
+                            Ok(formatted) => self.paste_text_to_active(&formatted, cx),
+                            Err(err) => {
+                                self.last_error = Some(err.to_string());
+                                cx.notify();
+                            }
+                        }
+                    } else if !(is_local_artifact_previewable(&full_path)
+                        && self.try_open_local_file_as_artifact(&full_path, cx))
+                    {
+                        self.open_local_path_in_system(&full_path, cx);
+                    }
+                } else {
+                    match format_shell_path(&relative_path) {
+                        Ok(formatted) => self.paste_text_to_active(&formatted, cx),
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            PaletteItemKind::Ticket { ticket_id, .. } => {
+                if self
+                    .runtime
+                    .controller()
+                    .linked_sessions_by_ticket()
+                    .contains_key(&ticket_id)
+                {
+                    self.focus_ticket_by_id(&ticket_id, window, cx);
+                } else if let Some(record) = self
+                    .tickets
+                    .records
+                    .iter()
+                    .find(|candidate| candidate.id == ticket_id)
+                    .cloned()
+                {
+                    self.select_right_drawer_tab(RightDrawerTab::Tickets, window, cx);
+                    self.open_dispatch_launcher(record, window, cx);
+                }
+            }
+            PaletteItemKind::Artifact(action) => match action {
+                PaletteArtifactAction::FocusActive => {
+                    self.select_right_drawer_tab(RightDrawerTab::Artifact, window, cx);
+                }
+                PaletteArtifactAction::OpenRegisteredWasm { panel_id, .. } => {
+                    self.open_registered_wasm_panel(&panel_id, cx);
+                }
+                PaletteArtifactAction::OpenSampleWasm => self.open_sample_wasm_artifact(cx),
+                PaletteArtifactAction::OpenSampleHtml => self.open_sample_html_artifact(cx),
+                PaletteArtifactAction::OpenFilePicker => self.prompt_open_artifact_file(cx),
+                PaletteArtifactAction::OpenClipboard => self.open_clipboard_artifact(cx),
+                PaletteArtifactAction::ReloadActive => self.reload_artifact_panel(cx),
+                PaletteArtifactAction::CloseActive => self.close_artifact_panel(window, cx),
+            },
+            PaletteItemKind::Action(action) => match action {
+                PaletteActionKind::NewSession => self.spawn_new_session(window, cx),
+                PaletteActionKind::ToggleSidebar => self.toggle_sidebar_panel(window, cx),
+                PaletteActionKind::ToggleRightDrawer => self.toggle_right_drawer(window, cx),
+                PaletteActionKind::ToggleTicketsPanel => self.toggle_tickets_panel(window, cx),
+                PaletteActionKind::ToggleArtifactsPanel => self.toggle_artifact_panel(window, cx),
+                PaletteActionKind::ToggleBuddies => self.toggle_buddies_panel(window, cx),
+                PaletteActionKind::ToggleAmbientSliver => self.toggle_ambient_sliver(window, cx),
+                PaletteActionKind::NextAmbientPreset => self.next_ambient_preset(window, cx),
+                PaletteActionKind::SetTheme(preset) => self.apply_theme_preset(preset, cx),
+                PaletteActionKind::ToggleKeepAlive => self.toggle_keep_alive(cx),
+                PaletteActionKind::RefreshTickets => self.refresh_tickets(cx),
+                PaletteActionKind::JumpNextAttention => {
+                    self.jump_next_attention_session(window, cx);
+                }
+                PaletteActionKind::ResetLayout => self.reset_panel_layout(window, cx),
+            },
+        }
+    }
+
+    /// Pastes `text` into the active Session PTY via bracketed paste, updating snapshot dirtiness and surfacing errors cleanly.
+    fn paste_text_to_active(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
+        match self.runtime.send_paste_to_active(text) {
+            Ok(_) => {
+                self.last_error = None;
+                self.snapshot_dirty = true;
+                self.terminal_selection.clear();
+                self.reschedule_deadline_timer_if_sooner(cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Attempts to resolve and open a local `.html`/`.htm`/`.svg`/`.wasm` file inside the Artifacts tab, returning `false` when it should fall back to macOS `open`.
+    fn try_open_local_file_as_artifact(&mut self, full_path: &str, cx: &mut Context<Self>) -> bool {
+        let candidate_path = Path::new(full_path);
+        let is_wasm = candidate_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"));
+
+        let resolved_target = if is_wasm {
+            candidate_path
+                .parent()
+                .and_then(|parent| parent.to_str())
+                .and_then(|parent_str| {
+                    ArtifactResolver::resolve_user_input(parent_str)
+                        .ok()
+                        .map(|resolved| (resolved, parent_str.to_string()))
+                })
+        } else {
+            ArtifactResolver::resolve_user_input(full_path)
+                .ok()
+                .map(|resolved| (resolved, full_path.to_string()))
+        };
+
+        let Some((resolved, input_display)) = resolved_target else {
+            return false;
+        };
+        if !self.ensure_artifact_panel_open(cx) {
+            cx.notify();
+            return true;
+        }
+        self.remote_artifact_fetch.invalidate();
+        match self.artifact_panel.open_artifact(resolved) {
+            Ok(()) => {
+                self.active_wasm_panel_id = None;
+                self.artifact_list_view.collapse_tray();
+                self.artifact_panel.invalidate_bounds();
+                self.artifact_input.set_value(input_display);
+                self.sync_artifact_hot_reload_task(cx);
+            }
+            Err(err) => {
+                self.artifact_panel.set_error(err.to_string());
+                self.sync_artifact_hot_reload_task(cx);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// Launches macOS `open -- <path>` on the background executor so the child process is always reaped cleanly and failures surface in `last_error`.
+    fn open_local_path_in_system(&mut self, full_path: &str, cx: &mut Context<Self>) {
+        let target_path = full_path.to_string();
+        cx.spawn(async move |this, cx| {
+            let path_for_bg = target_path.clone();
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+                    Command::new("open")
+                        .arg("--")
+                        .arg(&path_for_bg)
+                        .stdin(Stdio::null())
+                        .output()
+                })
+                .await;
+
+            let error_msg = match outcome {
+                Ok(output) if output.status.success() => None,
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    if stderr.is_empty() {
+                        Some(format!(
+                            "failed to open `{target_path}` (exit status {})",
+                            output.status
+                        ))
+                    } else {
+                        Some(format!("failed to open `{target_path}`: {stderr}"))
+                    }
+                }
+                Err(err) => Some(format!("failed to open `{target_path}`: {err}")),
+            };
+            if let Some(message) = error_msg {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.last_error = Some(message);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Opens a previously registered custom Rust -> WASM Panel inside the Artifacts tab, validating the directory before opening the drawer (`PROG-064`).
+    fn open_registered_wasm_panel(&mut self, panel_id: &str, cx: &mut Context<Self>) {
+        let Some(registered) = self.registered_wasm_panels.get(panel_id).cloned() else {
+            return;
+        };
+        let resolved = match ArtifactResolver::resolve_target(&ArtifactTarget::WasmModuleDirectory(
+            registered.path.clone(),
+        )) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                self.artifact_panel.set_error(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        if !self.ensure_artifact_panel_open(cx) {
+            cx.notify();
+            return;
+        }
+        self.remote_artifact_fetch.invalidate();
+        match self.artifact_panel.open_artifact(resolved) {
+            Ok(()) => {
+                self.artifact_panel.set_custom_title(Some(registered.title));
+                self.artifact_list_view.collapse_tray();
+                self.artifact_panel.invalidate_bounds();
+                self.artifact_input.set_value(registered.path);
+                self.active_wasm_panel_id = Some(panel_id.to_string());
+                self.sync_artifact_hot_reload_task(cx);
+            }
+            Err(err) => {
+                self.artifact_panel.set_error(err.to_string());
+                self.sync_artifact_hot_reload_task(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Toggles inline animated Buddy sprites (`PanelSlot::BuddiesSliver`) inside the Left Sidebar.
+    pub(crate) fn toggle_buddies_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.runtime.toggle_panel(PanelSlot::BuddiesSliver) {
+            Ok(_) => {
+                self.last_error = None;
+                self.buddy_picker = None;
+                self.focus_handle.focus(window);
+                self.reschedule_deadline_timer(cx);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Applies `preset` to the live cockpit theme and resets shaped terminal row caches.
+    pub(crate) fn apply_theme_preset(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
+        self.theme_preset = preset;
+        self.theme_colors = ThemeColors::from_preset(preset);
+        *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+        cx.notify();
+    }
 }
 
 impl Render for CockpitShell {
@@ -6471,15 +7805,11 @@ impl Render for CockpitShell {
         }
         let colors = self.theme_colors;
         let is_focused = self.focus_handle.is_focused(window);
-        let artifact_visible = self
-            .runtime
-            .controller()
-            .is_panel_visible(PanelSlot::Artifact);
-        if self.artifact_panel.is_visible() != artifact_visible {
-            self.artifact_panel.set_visible(artifact_visible);
-        }
+        self.sync_modal_webview_occlusion();
         let controller = self.runtime.controller();
         let sidebar_visible = controller.is_panel_visible(PanelSlot::Sidebar);
+        let sidebar_mode = self.sidebar_mode;
+        let sidebar_width_px = self.current_sidebar_width_px();
         let active_right_tab = controller.active_right_drawer_tab();
         let keep_alive_summary = self
             .keep_alive
@@ -6495,7 +7825,7 @@ impl Render for CockpitShell {
         } else {
             None
         };
-        let active_sidebar_rename = if sidebar_visible {
+        let active_sidebar_rename = if sidebar_visible && sidebar_mode == SidebarMode::Expanded {
             self.sidebar_rename
                 .as_ref()
                 .filter(|rename| controller.session(rename.session_id()).is_some())
@@ -6555,6 +7885,7 @@ impl Render for CockpitShell {
             render_sidebar_panel(
                 controller,
                 &mut self.buddies,
+                sidebar_mode,
                 active_sidebar_rename,
                 active_buddy_picker.map(|picker| picker.session_id),
                 now_ms,
@@ -6572,7 +7903,7 @@ impl Render for CockpitShell {
             self.right_drawer_resize.resolved_width_px(
                 RightDrawerTab::Artifact,
                 viewport_width_px,
-                sidebar_visible,
+                sidebar_width_px,
             )
         } else {
             0.0
@@ -6586,6 +7917,7 @@ impl Render for CockpitShell {
                 BuddyCharacterPickerViewport {
                     width_px: viewport_width_px,
                     height_px: f32::from(viewport_size.height),
+                    sidebar_width_px,
                     ambient_visible,
                     artifact_right_inset_px,
                 },
@@ -6599,6 +7931,7 @@ impl Render for CockpitShell {
             .relative()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::handle_reset_layout))
+            .on_action(cx.listener(Self::handle_toggle_command_palette))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(
                 MouseButton::Left,
@@ -6683,7 +8016,7 @@ impl Render for CockpitShell {
                 let drawer_width_px = self.right_drawer_resize.resolved_width_px(
                     active_tab,
                     viewport_width_px,
-                    sidebar_visible,
+                    sidebar_width_px,
                 );
                 let needs_all_discovered_list = active_tab == RightDrawerTab::Artifact
                     && self.artifact_list_view.scope == ArtifactListScope::AllSessions
@@ -6710,6 +8043,7 @@ impl Render for CockpitShell {
                             all_sessions: &all_discovered,
                             all_sessions_count: self.runtime.total_discovered_artifact_count(),
                             local_host_id: self.runtime.local_host_id(),
+                            loading_status: self.remote_artifact_fetch.in_flight_label(),
                         },
                     },
                     colors,
@@ -6724,6 +8058,7 @@ impl Render for CockpitShell {
                     &keep_alive_summary,
                     keep_alive_error.as_deref(),
                     viewport_width_px,
+                    sidebar_width_px,
                     colors,
                     cx,
                 ))
@@ -6738,6 +8073,15 @@ impl Render for CockpitShell {
             .when_some(sidebar_context_menu, |el, (session_id, click_pos)| {
                 el.child(self.render_sidebar_context_menu(session_id, click_pos, viewport_size, cx))
             })
+            .when_some(self.command_palette.as_ref(), |el, palette| {
+                el.child(render_command_palette(
+                    palette,
+                    viewport_width_px,
+                    f32::from(viewport_size.height),
+                    colors,
+                    cx,
+                ))
+            })
             .when_some(resize_drag_capture, |el, capture| el.child(capture))
     }
 }
@@ -6748,6 +8092,7 @@ impl Drop for CockpitShell {
             self.persist_sessions_now();
         }
         self.shutdown_sessions();
+        self.cleanup_remote_artifact_cache();
     }
 }
 
@@ -6832,19 +8177,21 @@ where
     }
 }
 
-/// Restores persisted local Sessions in order on startup (or queues tmux metadata for adoption) and returns unmatched metadata plus next label counter.
+/// Restores persisted local Sessions in order on startup (or queues tmux metadata for adoption),
+/// restores persisted `SidebarMode` while syncing `PanelSlot::Sidebar` visibility, and returns unmatched metadata, next label counter, and mode.
 fn restore_startup_sessions(
     runtime: &mut LiveRuntime,
     buddies: &mut BuddiesSliverState,
     sessions_state_path: Option<&Path>,
     home_dir: Option<&str>,
     last_error: &mut Option<String>,
-) -> (Vec<PersistedSession>, u64) {
+) -> (Vec<PersistedSession>, u64, SidebarMode) {
     let uses_local_tmux = runtime.session_backend().uses_local_tmux();
     let mut pending_remote_sessions = Vec::new();
     let mut restored_local_count: u64 = 0;
     let mut pending_local_count: u64 = 0;
     let mut max_seen_label_number: u64 = 0;
+    let mut restored_sidebar_mode = SidebarMode::Expanded;
 
     let loaded_state = match sessions_state_path {
         Some(path) => match load_sessions_state(path) {
@@ -6864,6 +8211,15 @@ fn restore_startup_sessions(
     };
 
     if let Some(state) = loaded_state {
+        restored_sidebar_mode = state.sidebar_mode;
+        if !restored_sidebar_mode.is_visible()
+            && let Err(err) = runtime.set_panel_visible(PanelSlot::Sidebar, false)
+        {
+            if last_error.is_none() {
+                *last_error = Some(err.to_string());
+            }
+            restored_sidebar_mode = SidebarMode::Expanded;
+        }
         let local_host_id = runtime.local_host_id().clone();
         let registered_host_ids: HashSet<HostId> = runtime
             .controller()
@@ -6966,7 +8322,11 @@ fn restore_startup_sessions(
         .checked_add(1)
         .unwrap_or(highest_index)
         .max(INITIAL_SESSION_LABEL_NUMBER);
-    (pending_remote_sessions, next_label_number)
+    (
+        pending_remote_sessions,
+        next_label_number,
+        restored_sidebar_mode,
+    )
 }
 
 /// Extracts a trailing `#N` label suffix (for example `"zsh #4"` -> `Some(4)`) to prevent duplicate numbers after restore.
@@ -7317,19 +8677,110 @@ const fn is_cmd_click_open_url_gesture(click_count: usize, modifiers: KeyModifie
         && !modifiers.shift
 }
 
-/// Clears Sidebar-anchored overlays whenever `sidebar_visible` is `false` (`RULE-027`).
-fn dismiss_sidebar_overlays_if_hidden(
+/// Computes the target `SidebarMode` when toggling visibility (`«` / `»` / `Cmd+\`): hides when visible,
+/// or restores `last_visible_sidebar_mode` (defaulting to `Expanded`) when hidden.
+const fn toggle_sidebar_visibility_target(
+    current: SidebarMode,
+    last_visible: SidebarMode,
+) -> SidebarMode {
+    if current.is_visible() {
+        SidebarMode::Hidden
+    } else if last_visible.is_visible() {
+        last_visible
+    } else {
+        SidebarMode::Expanded
+    }
+}
+
+/// Applies `next_mode` to `runtime` and updates `(sidebar_mode, last_visible_sidebar_mode)` atomically (`PROG-064`, `RULE-027`).
+///
+/// Updates `PanelSlot::Sidebar` visibility before mutating local mode fields so backend errors leave UI state consistent.
+/// Returns `Ok(true)` when `sidebar_mode` changed.
+fn apply_sidebar_mode_transition<S: SessionBackend, T: TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>,
+    sidebar_mode: &mut SidebarMode,
+    last_visible_sidebar_mode: &mut SidebarMode,
+    next_mode: SidebarMode,
+) -> Result<bool, CoreError> {
+    let previous = *sidebar_mode;
+    let target_visible = next_mode.is_visible();
+    if runtime.controller().is_panel_visible(PanelSlot::Sidebar) != target_visible {
+        runtime.set_panel_visible(PanelSlot::Sidebar, target_visible)?;
+    }
+    if next_mode.is_visible() {
+        *last_visible_sidebar_mode = next_mode;
+    } else if previous.is_visible() {
+        *last_visible_sidebar_mode = previous;
+    }
+    *sidebar_mode = next_mode;
+    Ok(previous != next_mode)
+}
+
+/// Reconciles `(sidebar_mode, last_visible_sidebar_mode)` from external `PanelSlot::Sidebar` visibility changes (MCP `toggle_panel` / `set_layout`).
+/// Returns `true` when `sidebar_mode` changed.
+fn sync_sidebar_mode_from_panel_visibility(
     sidebar_visible: bool,
+    sidebar_mode: &mut SidebarMode,
+    last_visible_sidebar_mode: &mut SidebarMode,
+) -> bool {
+    if sidebar_visible {
+        if *sidebar_mode == SidebarMode::Hidden {
+            *sidebar_mode = if last_visible_sidebar_mode.is_visible() {
+                *last_visible_sidebar_mode
+            } else {
+                SidebarMode::Expanded
+            };
+            true
+        } else {
+            false
+        }
+    } else if sidebar_mode.is_visible() {
+        *last_visible_sidebar_mode = *sidebar_mode;
+        *sidebar_mode = SidebarMode::Hidden;
+        true
+    } else {
+        false
+    }
+}
+
+/// Resets runtime panel visibility to `LayoutPreset::Default` and expands `(sidebar_mode, last_visible_sidebar_mode)` (`RULE-027`).
+fn apply_default_layout_reset<S: SessionBackend, T: TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>,
+    sidebar_mode: &mut SidebarMode,
+    last_visible_sidebar_mode: &mut SidebarMode,
+) -> Result<JsonValue, ControlError> {
+    let layout =
+        apply_layout_to_runtime(runtime, Some(LayoutPreset::Default), None, None, None, None)?;
+    apply_sidebar_mode_transition(
+        runtime,
+        sidebar_mode,
+        last_visible_sidebar_mode,
+        SidebarMode::Expanded,
+    )?;
+    Ok(layout)
+}
+
+/// Dismisses incompatible Sidebar overlays after a `SidebarMode` transition (`RULE-027`):
+/// always clears `sidebar_context_menu` (anchored to stale pixel coordinates), closes `sidebar_rename`
+/// outside `Expanded`, and closes `keep_alive_popover_open` and `buddy_picker` when `Hidden`.
+fn dismiss_sidebar_overlays_for_mode(
+    mode: SidebarMode,
     keep_alive_popover_open: &mut bool,
     sidebar_rename: &mut Option<InlineSessionRename>,
     sidebar_context_menu: &mut Option<(SessionId, Point<Pixels>)>,
     buddy_picker: &mut Option<BuddyCharacterPickerState>,
 ) {
-    if !sidebar_visible {
-        *keep_alive_popover_open = false;
-        *sidebar_rename = None;
-        *sidebar_context_menu = None;
-        *buddy_picker = None;
+    *sidebar_context_menu = None;
+    match mode {
+        SidebarMode::Hidden => {
+            *keep_alive_popover_open = false;
+            *sidebar_rename = None;
+            *buddy_picker = None;
+        }
+        SidebarMode::Condensed => {
+            *sidebar_rename = None;
+        }
+        SidebarMode::Expanded => {}
     }
 }
 
@@ -7396,6 +8847,50 @@ const fn to_terminal_mouse_button(button: MouseButton) -> Option<TerminalMouseBu
         MouseButton::Right => Some(TerminalMouseButton::Right),
         _ => None,
     }
+}
+
+/// Formats a compact `"host · folder"` workspace label for the Command Palette footer and File subtitles.
+fn format_workspace_target_label(target: &FileIndexTarget) -> String {
+    let folder = Path::new(&target.root_dir)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(target.root_dir.as_str());
+    format!("{} · {folder}", target.host_id)
+}
+
+/// Projects indexed local or remote workspace files into searchable `PaletteItem` rows (`RULE-027`).
+fn build_file_palette_items(
+    target: &FileIndexTarget,
+    index: &WorkspaceFileIndex,
+) -> Vec<PaletteItem> {
+    let subtitle = format_workspace_target_label(target);
+    let is_remote = target.remote_ssh.is_some();
+    let host_keywords = if is_remote {
+        format!("file remote {}", target.host_id)
+    } else {
+        format!("file local {}", target.host_id)
+    };
+    index
+        .files
+        .iter()
+        .enumerate()
+        .map(|(idx, relative_path)| PaletteItem {
+            id: format!("file:{}:{relative_path}", target.host_id),
+            category: PaletteCategory::File,
+            title: relative_path.clone(),
+            subtitle: subtitle.clone(),
+            keywords: host_keywords.clone(),
+            shortcut: None,
+            default_priority: u32::try_from(idx).unwrap_or(u32::MAX),
+            kind: PaletteItemKind::File {
+                host_id: target.host_id.clone(),
+                root_dir: target.root_dir.clone(),
+                relative_path: relative_path.clone(),
+                is_remote,
+            },
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -7651,8 +9146,12 @@ mod tests {
             selected_pack: IconPackId::FitnessFrenzy,
         });
         let visible_after_collapse = runtime.toggle_panel(PanelSlot::Sidebar)?;
-        dismiss_sidebar_overlays_if_hidden(
-            visible_after_collapse,
+        dismiss_sidebar_overlays_for_mode(
+            if visible_after_collapse {
+                SidebarMode::Expanded
+            } else {
+                SidebarMode::Hidden
+            },
             &mut keep_alive_popover_open,
             &mut sidebar_rename,
             &mut sidebar_context_menu,
@@ -7698,8 +9197,12 @@ mod tests {
         );
 
         let visible_after_restore = runtime.toggle_panel(PanelSlot::Sidebar)?;
-        dismiss_sidebar_overlays_if_hidden(
-            visible_after_restore,
+        dismiss_sidebar_overlays_for_mode(
+            if visible_after_restore {
+                SidebarMode::Expanded
+            } else {
+                SidebarMode::Hidden
+            },
             &mut keep_alive_popover_open,
             &mut sidebar_rename,
             &mut sidebar_context_menu,
@@ -7960,11 +9463,12 @@ mod tests {
                     tmux_pane_id: None,
                 },
             ],
+            sidebar_mode: SidebarMode::Condensed,
         };
         save_sessions_state_atomic(&temp_path, &saved_state)
             .map_err(|err| CoreError::backend("save test sessions", err.to_string()))?;
 
-        let (mut pending, next_label) = restore_startup_sessions(
+        let (mut pending, next_label, restored_sidebar_mode) = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
             Some(&temp_path),
@@ -7973,6 +9477,8 @@ mod tests {
         );
 
         assert_eq!(last_error, None);
+        assert_eq!(restored_sidebar_mode, SidebarMode::Condensed);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
         assert!(runtime.controller().sessions().is_empty());
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[0].tmux_pane_id.as_deref(), Some("%0"));
@@ -7983,6 +9489,21 @@ mod tests {
             Some("Legacy PTY")
         );
         assert_eq!(next_label, 5);
+
+        let hidden_state = code_buddy_core::PersistedSessionsState::default()
+            .with_sidebar_mode(SidebarMode::Hidden);
+        save_sessions_state_atomic(&temp_path, &hidden_state)
+            .map_err(|err| CoreError::backend("save hidden sessions", err.to_string()))?;
+        let (_pending_hidden, _next_hidden, restored_hidden_mode) = restore_startup_sessions(
+            &mut runtime,
+            &mut buddies,
+            Some(&temp_path),
+            Some("/tmp"),
+            &mut last_error,
+        );
+        assert_eq!(last_error, None);
+        assert_eq!(restored_hidden_mode, SidebarMode::Hidden);
+        assert!(!runtime.controller().is_panel_visible(PanelSlot::Sidebar));
         Ok(())
     }
 
@@ -8158,5 +9679,295 @@ mod tests {
             resolve_plain_command_shortcut("n", key_modifiers(false, false, false, false)),
             None
         );
+    }
+
+    #[test]
+    fn build_file_palette_items_projects_host_metadata_and_root_paths() {
+        let target = FileIndexTarget {
+            host_id: HostId::new("mini"),
+            root_dir: "/Volumes/Tabletop/Office/code-buddy".into(),
+            remote_ssh: Some(RemoteFileIndexTarget {
+                ssh_alias: "mini".into(),
+                host_config: None,
+            }),
+        };
+        let index = WorkspaceFileIndex {
+            files: vec!["crates/code-buddy-core/src/palette.rs".into()],
+            truncated: false,
+        };
+        assert_eq!(format_workspace_target_label(&target), "mini · code-buddy");
+
+        let items = build_file_palette_items(&target, &index);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].category, PaletteCategory::File);
+        assert_eq!(items[0].title, "crates/code-buddy-core/src/palette.rs");
+        assert_eq!(items[0].subtitle, "mini · code-buddy");
+        assert_eq!(
+            items[0].kind,
+            PaletteItemKind::File {
+                host_id: HostId::new("mini"),
+                root_dir: "/Volumes/Tabletop/Office/code-buddy".into(),
+                relative_path: "crates/code-buddy-core/src/palette.rs".into(),
+                is_remote: true,
+            }
+        );
+    }
+
+    #[test]
+    fn modal_occlusion_hides_both_ambient_and_artifact_hosts_without_losing_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct ScopedTempDir(PathBuf);
+        impl Drop for ScopedTempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = ScopedTempDir(std::env::temp_dir().join(format!(
+            "code-buddy-modal-occlusion-test-{}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0)?;
+
+        let mut ambient = AmbientSliverHost::with_bundle_directory(
+            AmbientSliverState::default(),
+            true,
+            dir.0.clone(),
+        );
+        let mut artifact = ArtifactPanelHost::new();
+        artifact.set_visible(true);
+        assert!(ambient.toggle_visible()?);
+
+        ambient.set_occluded(true);
+        artifact.set_visible(false);
+        assert!(ambient.is_occluded());
+        assert!(ambient.is_visible());
+        assert!(!artifact.is_visible());
+
+        ambient.set_occluded(false);
+        artifact.set_visible(true);
+        assert!(!ambient.is_occluded());
+        assert!(ambient.is_visible());
+        assert!(artifact.is_visible());
+        Ok(())
+    }
+
+    #[test]
+    fn condensed_sessions_rail_mode_transitions_overlays_and_persistence_round_trip()
+    -> Result<(), CoreError> {
+        let mut runtime = build_sim_runtime()?;
+        let s1 = runtime.spawn_local_session("one".into(), None)?;
+        let mut sidebar_mode = SidebarMode::Expanded;
+        let mut last_visible_sidebar_mode = SidebarMode::Expanded;
+
+        let condensed_target = sidebar_mode.toggle_condensed();
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            condensed_target,
+        )?);
+        assert_eq!(sidebar_mode, SidebarMode::Condensed);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Condensed);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+        assert_eq!(
+            crate::theme::sidebar_width_px(sidebar_mode),
+            crate::theme::SIDEBAR_CONDENSED_WIDTH_PX
+        );
+
+        let mut keep_alive_popover_open = true;
+        let mut sidebar_rename = Some(InlineSessionRename::new(s1, "one"));
+        let mut sidebar_context_menu = Some((s1, Point::new(px(24.0), px(48.0))));
+        let mut buddy_picker = Some(BuddyCharacterPickerState {
+            session_id: s1,
+            anchor_y_px: 96.0,
+            selected_pack: IconPackId::default(),
+        });
+        dismiss_sidebar_overlays_for_mode(
+            SidebarMode::Condensed,
+            &mut keep_alive_popover_open,
+            &mut sidebar_rename,
+            &mut sidebar_context_menu,
+            &mut buddy_picker,
+        );
+        assert!(keep_alive_popover_open);
+        assert!(sidebar_rename.is_none());
+        assert!(sidebar_context_menu.is_none());
+        assert!(buddy_picker.is_some());
+
+        let hide_target = toggle_sidebar_visibility_target(sidebar_mode, last_visible_sidebar_mode);
+        assert_eq!(hide_target, SidebarMode::Hidden);
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            hide_target,
+        )?);
+        assert_eq!(sidebar_mode, SidebarMode::Hidden);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Condensed);
+        assert!(!runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+        dismiss_sidebar_overlays_for_mode(
+            sidebar_mode,
+            &mut keep_alive_popover_open,
+            &mut sidebar_rename,
+            &mut sidebar_context_menu,
+            &mut buddy_picker,
+        );
+        assert!(!keep_alive_popover_open);
+        assert!(buddy_picker.is_none());
+
+        let restore_target =
+            toggle_sidebar_visibility_target(sidebar_mode, last_visible_sidebar_mode);
+        assert_eq!(restore_target, SidebarMode::Condensed);
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            restore_target,
+        )?);
+        assert_eq!(sidebar_mode, SidebarMode::Condensed);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+        assert!(sync_sidebar_mode_from_panel_visibility(
+            false,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+        ));
+        assert_eq!(sidebar_mode, SidebarMode::Hidden);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Condensed);
+        assert!(!sync_sidebar_mode_from_panel_visibility(
+            false,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+        ));
+        assert!(sync_sidebar_mode_from_panel_visibility(
+            true,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+        ));
+        assert_eq!(sidebar_mode, SidebarMode::Condensed);
+
+        let expanded_target = sidebar_mode.toggle_condensed();
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            expanded_target,
+        )?);
+        assert_eq!(sidebar_mode, SidebarMode::Expanded);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+        let mut expanded_keep_alive = true;
+        let mut expanded_rename = None;
+        let mut expanded_context_menu = Some((s1, Point::new(px(30.0), px(72.0))));
+        let mut expanded_buddy_picker = Some(BuddyCharacterPickerState {
+            session_id: s1,
+            anchor_y_px: 120.0,
+            selected_pack: IconPackId::default(),
+        });
+        dismiss_sidebar_overlays_for_mode(
+            SidebarMode::Expanded,
+            &mut expanded_keep_alive,
+            &mut expanded_rename,
+            &mut expanded_context_menu,
+            &mut expanded_buddy_picker,
+        );
+        assert!(expanded_keep_alive);
+        assert!(expanded_context_menu.is_none());
+        assert!(expanded_buddy_picker.is_some());
+
+        assert!(!apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Expanded,
+        )?);
+        assert_eq!(sidebar_mode, SidebarMode::Expanded);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
+
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Condensed,
+        )?);
+        assert!(!apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Condensed,
+        )?);
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Hidden,
+        )?);
+        assert!(!apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Hidden,
+        )?);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Condensed);
+
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Expanded,
+        )?);
+        assert_eq!(sidebar_mode, SidebarMode::Expanded);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Condensed,
+        )?);
+        apply_default_layout_reset(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+        )
+        .map_err(|err| CoreError::backend("reset layout from condensed", err.to_string()))?;
+        assert_eq!(sidebar_mode, SidebarMode::Expanded);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Condensed,
+        )?);
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Hidden,
+        )?);
+        apply_default_layout_reset(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+        )
+        .map_err(|err| CoreError::backend("reset layout from hidden", err.to_string()))?;
+        assert_eq!(sidebar_mode, SidebarMode::Expanded);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+        let buddies = code_buddy_core::BuddyStateController::new();
+        let persisted = capture_persisted_sessions(runtime.controller(), &buddies, &[], |_| None)
+            .with_sidebar_mode(SidebarMode::Condensed);
+        let encoded = code_buddy_core::serialize_sessions_state(&persisted);
+        let decoded = code_buddy_core::parse_sessions_state(&encoded)
+            .map_err(|err| CoreError::backend("parse sessions", err.to_string()))?;
+        assert_eq!(decoded.sidebar_mode, SidebarMode::Condensed);
+
+        Ok(())
     }
 }
