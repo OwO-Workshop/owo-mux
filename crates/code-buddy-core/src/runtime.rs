@@ -6,7 +6,11 @@ use crate::domain::{
     TicketId,
 };
 use crate::error::CoreError;
-use crate::input::{TerminalKeyInput, encode_key_input, encode_paste_bytes};
+use crate::input::{
+    ClickCursorContext, TerminalKeyInput, TerminalMouseEvent, TerminalMouseSurface,
+    encode_alt_scroll_bytes, encode_key_input, encode_paste_bytes, plan_click_to_cursor_bytes,
+};
+use crate::selection::TerminalCellPoint;
 use crate::session_backend::{SessionBackend, SessionOutputEvent, SessionSpawnConfig};
 use crate::state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, SessionStateDetector, status_for_exit_code,
@@ -417,6 +421,113 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Returns whether the active Session's terminal currently has any DECSET mouse tracking mode enabled.
+    pub fn active_mouse_tracking_enabled(&self) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        match self.terminals.get(&active_id) {
+            Some(terminal) => terminal.mouse_tracking_enabled(),
+            None => Ok(false),
+        }
+    }
+
+    /// Returns whether the active Session's terminal currently has `DECSET 1007` (`ALT_SCROLL`) enabled.
+    pub fn active_alt_scroll_enabled(&self) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        match self.terminals.get(&active_id) {
+            Some(terminal) => terminal.alt_scroll_enabled(),
+            None => Ok(false),
+        }
+    }
+
+    /// Returns whether the active Session's terminal is currently on the alternate screen buffer.
+    pub fn active_screen_is_alternate(&self) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        match self.terminals.get(&active_id) {
+            Some(terminal) => terminal.active_screen_is_alternate(),
+            None => Ok(false),
+        }
+    }
+
+    /// Encodes a mouse event for the active Session and writes any resulting VT bytes to its PTY.
+    ///
+    /// Returns `Ok(true)` when non-empty mouse report bytes were written.
+    pub fn send_mouse_event_to_active(
+        &mut self,
+        event: &TerminalMouseEvent,
+        surface: TerminalMouseSurface,
+    ) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        let bytes = match self.terminals.get_mut(&active_id) {
+            Some(terminal) => terminal.encode_mouse_event(event, surface)?,
+            None => return Ok(false),
+        };
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        self.session_backend.write_input(active_id, &bytes)?;
+        Ok(true)
+    }
+
+    /// Translates vertical scroll wheel lines into `DECSET 1007` (`ALT_SCROLL`) Up/Down arrows on the alternate screen.
+    ///
+    /// Returns `Ok(true)` when `ALT_SCROLL` handled the scroll and wrote arrow bytes to the active PTY.
+    pub fn send_alt_scroll_to_active(&mut self, delta_lines: isize) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        let Some(terminal) = self.terminals.get(&active_id) else {
+            return Ok(false);
+        };
+        if terminal.mouse_tracking_enabled()?
+            || !terminal.active_screen_is_alternate()?
+            || !terminal.alt_scroll_enabled()?
+        {
+            return Ok(false);
+        }
+        let app_cursor = terminal.application_cursor_keys_enabled()?;
+        let bytes = encode_alt_scroll_bytes(delta_lines, app_cursor);
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        self.session_backend.write_input(active_id, &bytes)?;
+        Ok(true)
+    }
+
+    /// Synthesizes safe Left/Right cursor-movement arrows for a click on the active Session's prompt line.
+    ///
+    /// Returns `Ok(true)` when all safety gates passed and arrow bytes were written to the active PTY.
+    pub fn click_to_position_active_cursor(
+        &mut self,
+        target: TerminalCellPoint,
+        snapshot: &TerminalSnapshot,
+    ) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        let Some(terminal) = self.terminals.get(&active_id) else {
+            return Ok(false);
+        };
+        let context = ClickCursorContext {
+            mouse_tracking_enabled: terminal.mouse_tracking_enabled()?,
+            active_screen_is_alternate: terminal.active_screen_is_alternate()?,
+            viewport_is_active: terminal.viewport_is_active()?,
+            application_cursor_keys: terminal.application_cursor_keys_enabled()?,
+        };
+        let Some(bytes) = plan_click_to_cursor_bytes(snapshot, target, context) else {
+            return Ok(false);
+        };
+        self.session_backend.write_input(active_id, &bytes)?;
+        Ok(true)
     }
 
     /// Updates viewport dimensions across every active terminal engine and live PTY backend.

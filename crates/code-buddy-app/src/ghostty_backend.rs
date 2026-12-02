@@ -1,11 +1,21 @@
 use code_buddy_core::{
-    CoreError, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG,
-    MAX_OSC52_CLIPBOARD_BYTES, OscSignalScanner, TerminalBackend, TerminalCell, TerminalCellStyle,
-    TerminalCursor, TerminalEvent, TerminalPalette, TerminalRgb, TerminalRow, TerminalScroll,
-    TerminalSize, TerminalSnapshot,
+    CellSemanticContent, CoreError, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR,
+    DEFAULT_TERMINAL_FG, KeyModifiers, MAX_OSC52_CLIPBOARD_BYTES, OscSignalScanner,
+    TerminalBackend, TerminalCell, TerminalCellPoint, TerminalCellStyle, TerminalCursor,
+    TerminalEvent, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent,
+    TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalRow, TerminalScroll, TerminalSize,
+    TerminalSnapshot,
+};
+use ghostty_vt::key::Mods as GhosttyMods;
+use ghostty_vt::mouse::{
+    Action as GhosttyMouseAction, Button as GhosttyMouseButton, Encoder as GhosttyMouseEncoder,
+    EncoderSize as GhosttyMouseEncoderSize, Event as GhosttyMouseEvent,
+    Position as GhosttyMousePosition,
 };
 use ghostty_vt::render::{CellIterator, RenderState, RowIterator, Snapshot};
-use ghostty_vt::screen::CellWide;
+use ghostty_vt::screen::{
+    CellSemanticContent as GhosttyCellSemanticContent, CellWide, Screen as GhosttyScreen,
+};
 use ghostty_vt::style::{RgbColor, Underline};
 use ghostty_vt::terminal::{
     ClipboardLocation, ClipboardWrite, Event as GhosttyEvent, Mode, Options, ScrollViewport,
@@ -21,6 +31,9 @@ pub struct GhosttyTerminalBackend {
     render_state: RenderState,
     row_iter: RowIterator,
     cell_iter: CellIterator,
+    mouse_encoder: GhosttyMouseEncoder,
+    mouse_event: GhosttyMouseEvent,
+    last_motion_report: Option<(TerminalCellPoint, Option<TerminalMouseButton>, KeyModifiers)>,
     size: TerminalSize,
     queued_events: Vec<TerminalEvent>,
     signal_scanner: OscSignalScanner,
@@ -60,12 +73,19 @@ impl GhosttyTerminalBackend {
             .map_err(|err| CoreError::backend("ghostty row iterator init", err.to_string()))?;
         let cell_iter = CellIterator::new()
             .map_err(|err| CoreError::backend("ghostty cell iterator init", err.to_string()))?;
+        let mouse_encoder = GhosttyMouseEncoder::new()
+            .map_err(|err| CoreError::backend("ghostty mouse encoder init", err.to_string()))?;
+        let mouse_event = GhosttyMouseEvent::new()
+            .map_err(|err| CoreError::backend("ghostty mouse event init", err.to_string()))?;
 
         Ok(Self {
             terminal,
             render_state,
             row_iter,
             cell_iter,
+            mouse_encoder,
+            mouse_event,
+            last_motion_report: None,
             size,
             queued_events: Vec::new(),
             signal_scanner: OscSignalScanner::new(),
@@ -177,6 +197,8 @@ impl TerminalBackend for GhosttyTerminalBackend {
             )
             .map_err(|err| CoreError::backend("ghostty resize", err.to_string()))?;
         self.size = size;
+        self.last_motion_report = None;
+        self.mouse_encoder.reset();
         Ok(())
     }
 
@@ -253,6 +275,13 @@ impl TerminalBackend for GhosttyTerminalBackend {
                     CellWide::Wide => 2,
                     CellWide::SpacerTail | CellWide::SpacerHead => 0,
                 };
+                let semantic_content = match raw_cell.semantic_content().map_err(|err| {
+                    CoreError::backend("ghostty cell semantic_content", err.to_string())
+                })? {
+                    GhosttyCellSemanticContent::Output => CellSemanticContent::Output,
+                    GhosttyCellSemanticContent::Input => CellSemanticContent::Input,
+                    GhosttyCellSemanticContent::Prompt => CellSemanticContent::Prompt,
+                };
 
                 grapheme_buf.clear();
                 let text = if display_width == 0 {
@@ -307,6 +336,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
                     text,
                     style,
                     display_width,
+                    semantic_content,
                 });
             }
 
@@ -430,6 +460,180 @@ impl TerminalBackend for GhosttyTerminalBackend {
         self.terminal
             .mode(Mode::FOCUS_EVENT)
             .map_err(|err| CoreError::backend("ghostty focus event mode", err.to_string()))
+    }
+
+    fn mouse_tracking_enabled(&self) -> Result<bool, CoreError> {
+        self.terminal
+            .is_mouse_tracking()
+            .map_err(|err| CoreError::backend("ghostty mouse tracking query", err.to_string()))
+    }
+
+    fn active_screen_is_alternate(&self) -> Result<bool, CoreError> {
+        self.terminal
+            .active_screen()
+            .map(|screen| screen == GhosttyScreen::Alternate)
+            .map_err(|err| CoreError::backend("ghostty active screen query", err.to_string()))
+    }
+
+    fn viewport_is_active(&self) -> Result<bool, CoreError> {
+        self.terminal
+            .is_viewport_active()
+            .map_err(|err| CoreError::backend("ghostty viewport active query", err.to_string()))
+    }
+
+    fn cursor_at_prompt(&self) -> Result<bool, CoreError> {
+        self.terminal
+            .is_cursor_at_prompt()
+            .map_err(|err| CoreError::backend("ghostty cursor at prompt query", err.to_string()))
+    }
+
+    fn alt_scroll_enabled(&self) -> Result<bool, CoreError> {
+        self.terminal
+            .mode(Mode::ALT_SCROLL)
+            .map_err(|err| CoreError::backend("ghostty alt scroll mode", err.to_string()))
+    }
+
+    fn encode_mouse_event(
+        &mut self,
+        event: &TerminalMouseEvent,
+        surface: TerminalMouseSurface,
+    ) -> Result<Vec<u8>, CoreError> {
+        if !self.mouse_tracking_enabled()? {
+            self.last_motion_report = None;
+            self.mouse_encoder.reset();
+            return Ok(Vec::new());
+        }
+
+        let sgr_pixels = self
+            .terminal
+            .mode(Mode::SGR_PIXELS_MOUSE)
+            .map_err(|err| CoreError::backend("ghostty sgr pixels mode", err.to_string()))?;
+
+        let motion_key = (event.cell, event.button, event.modifiers);
+        if event.action == TerminalMouseAction::Motion {
+            if !sgr_pixels && self.last_motion_report == Some(motion_key) {
+                return Ok(Vec::new());
+            }
+        } else {
+            self.last_motion_report = None;
+            self.mouse_encoder.reset();
+        }
+
+        let (encoder_size, position) = if sgr_pixels {
+            (
+                GhosttyMouseEncoderSize {
+                    screen_width: surface.width_px.max(1),
+                    screen_height: surface.height_px.max(1),
+                    cell_width: surface.cell_width_px.max(1),
+                    cell_height: surface.cell_height_px.max(1),
+                    padding_top: surface.padding_px,
+                    padding_bottom: surface.padding_px,
+                    padding_right: surface.padding_px,
+                    padding_left: surface.padding_px,
+                },
+                GhosttyMousePosition {
+                    x: sanitize_pixel_coordinate(event.surface_x_px),
+                    y: sanitize_pixel_coordinate(event.surface_y_px),
+                },
+            )
+        } else {
+            let cell_width = self.size.cell_width_px().max(1);
+            let cell_height = self.size.cell_height_px().max(1);
+            let screen_width = u32::from(self.size.cols())
+                .saturating_mul(cell_width)
+                .max(1);
+            let screen_height = u32::from(self.size.rows())
+                .saturating_mul(cell_height)
+                .max(1);
+            let clamped_col = event.cell.col.min(self.size.cols().saturating_sub(1));
+            let clamped_row = event.cell.row.min(self.size.rows().saturating_sub(1));
+            (
+                GhosttyMouseEncoderSize {
+                    screen_width,
+                    screen_height,
+                    cell_width,
+                    cell_height,
+                    padding_top: 0,
+                    padding_bottom: 0,
+                    padding_right: 0,
+                    padding_left: 0,
+                },
+                GhosttyMousePosition {
+                    x: (f32::from(clamped_col) + 0.5) * (cell_width as f32),
+                    y: (f32::from(clamped_row) + 0.5) * (cell_height as f32),
+                },
+            )
+        };
+
+        self.mouse_encoder
+            .set_options_from_terminal(&self.terminal)
+            .set_size(encoder_size)
+            .set_any_button_pressed(event.any_button_pressed)
+            .set_track_last_cell(false);
+
+        self.mouse_event
+            .set_action(to_ghostty_mouse_action(event.action))
+            .set_button(event.button.map(to_ghostty_mouse_button))
+            .set_mods(to_ghostty_mods(event.modifiers))
+            .set_position(position);
+
+        let mut encoded = Vec::new();
+        self.mouse_encoder
+            .encode_to_vec(&self.mouse_event, &mut encoded)
+            .map_err(|err| CoreError::backend("ghostty encode mouse event", err.to_string()))?;
+        if event.action == TerminalMouseAction::Motion && !sgr_pixels && !encoded.is_empty() {
+            self.last_motion_report = Some(motion_key);
+        }
+        Ok(encoded)
+    }
+}
+
+/// Maps a core `TerminalMouseAction` to `ghostty_vt::mouse::Action`.
+const fn to_ghostty_mouse_action(action: TerminalMouseAction) -> GhosttyMouseAction {
+    match action {
+        TerminalMouseAction::Press => GhosttyMouseAction::Press,
+        TerminalMouseAction::Release => GhosttyMouseAction::Release,
+        TerminalMouseAction::Motion => GhosttyMouseAction::Motion,
+    }
+}
+
+/// Maps a core `TerminalMouseButton` to `ghostty_vt::mouse::Button`.
+const fn to_ghostty_mouse_button(button: TerminalMouseButton) -> GhosttyMouseButton {
+    match button {
+        TerminalMouseButton::Left => GhosttyMouseButton::Left,
+        TerminalMouseButton::Middle => GhosttyMouseButton::Middle,
+        TerminalMouseButton::Right => GhosttyMouseButton::Right,
+        TerminalMouseButton::ScrollUp => GhosttyMouseButton::Four,
+        TerminalMouseButton::ScrollDown => GhosttyMouseButton::Five,
+        TerminalMouseButton::ScrollLeft => GhosttyMouseButton::Six,
+        TerminalMouseButton::ScrollRight => GhosttyMouseButton::Seven,
+    }
+}
+
+/// Maps core `KeyModifiers` into `ghostty_vt::key::Mods`.
+fn to_ghostty_mods(modifiers: KeyModifiers) -> GhosttyMods {
+    let mut mods = GhosttyMods::empty();
+    if modifiers.shift {
+        mods |= GhosttyMods::SHIFT;
+    }
+    if modifiers.alt {
+        mods |= GhosttyMods::ALT;
+    }
+    if modifiers.control {
+        mods |= GhosttyMods::CTRL;
+    }
+    if modifiers.platform {
+        mods |= GhosttyMods::SUPER;
+    }
+    mods
+}
+
+/// Clamps non-finite or negative pixel coordinates to `0.0` before passing them to `libghostty-vt`.
+fn sanitize_pixel_coordinate(coord: f32) -> f32 {
+    if coord.is_finite() && coord > 0.0 {
+        coord
+    } else {
+        0.0
     }
 }
 

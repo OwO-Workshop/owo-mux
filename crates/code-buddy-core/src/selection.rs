@@ -315,7 +315,7 @@ pub fn extract_selected_text(snapshot: &TerminalSnapshot, selection: &TerminalSe
 }
 
 /// Snaps a zero-width spacer tail column left onto its preceding 2-column wide lead cell.
-fn snap_spacer_to_lead_col(cells: &[TerminalCell], col_index: usize) -> usize {
+pub(crate) fn snap_spacer_to_lead_col(cells: &[TerminalCell], col_index: usize) -> usize {
     if cells
         .get(col_index)
         .is_some_and(|cell| cell.display_width == 0)
@@ -360,7 +360,7 @@ fn clamp_point(snapshot: &TerminalSnapshot, point: TerminalCellPoint) -> Option<
 }
 
 /// Returns the inclusive `(top_row, bottom_row)` span of the logical soft-wrapped line containing `row_index`.
-fn logical_line_row_bounds(snapshot: &TerminalSnapshot, row_index: usize) -> (usize, usize) {
+pub fn logical_line_row_bounds(snapshot: &TerminalSnapshot, row_index: usize) -> (usize, usize) {
     let mut top = row_index;
     while top > 0
         && snapshot
