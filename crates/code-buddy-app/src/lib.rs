@@ -12,6 +12,7 @@ mod local_pty;
 mod macos_power;
 pub mod macos_qos;
 mod panels;
+pub mod remote_artifact;
 mod remote_tmux;
 mod sidebar_rename;
 pub mod standard_pack;
@@ -141,6 +142,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                         shell.persist_sessions_on_quit();
                         shell.shutdown_sessions();
                         shell.shutdown_control_socket();
+                        shell.cleanup_remote_artifact_cache();
                     });
                     async {}
                 })

@@ -22,8 +22,7 @@ use crate::theme;
 pub(crate) use ambient_sliver::{AmbientFooterProps, AmbientSliverHost, render_ambient_sliver};
 pub(crate) use artifact_webview::{
     ArtifactInputAction, ArtifactInputState, ArtifactListProps, ArtifactListScope,
-    ArtifactListViewState, ArtifactPanelHost, format_remote_artifact_notice,
-    render_artifact_tab_content,
+    ArtifactListViewState, ArtifactPanelHost, render_artifact_tab_content,
 };
 pub(crate) use buddies_sliver::{
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,

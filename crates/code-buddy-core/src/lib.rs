@@ -36,9 +36,10 @@ pub use ambient::{
 };
 pub use artifact_discovery::{
     ArtifactStreamScanner, DiscoveredArtifact, DiscoveredArtifactKind, DiscoveredArtifactSource,
-    DiscoveredArtifactTarget, MAX_ARTIFACTS_PER_SESSION, RawArtifactCandidate,
-    file_url_to_renderable_path, is_renderable_artifact_path_candidate, line_may_contain_artifact,
-    normalize_renderable_artifact_path, resolve_relative_artifact_path,
+    DiscoveredArtifactTarget, MAX_ARTIFACTS_PER_SESSION, MAX_SAFE_ARTIFACT_FILENAME_CHARS,
+    RawArtifactCandidate, file_url_to_renderable_path, is_renderable_artifact_path_candidate,
+    line_may_contain_artifact, normalize_renderable_artifact_path, resolve_relative_artifact_path,
+    safe_artifact_filename,
 };
 pub use artifacts::{
     ArtifactError, ArtifactKind, ArtifactResolver, DEFAULT_ENTRY_FILENAME, DirectoryFingerprint,

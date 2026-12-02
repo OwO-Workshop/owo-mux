@@ -25,6 +25,12 @@ const MAX_ARTIFACT_TITLE_CHARS: usize = 120;
 const MAX_ARTIFACT_TARGET_BYTES: usize = 4_096;
 /// Maximum byte length accepted for an SSH Host alias in `artifact pull <host>` (128 exceeds realistic DNS/SSH host aliases while rejecting garbage).
 const MAX_PULL_HOST_BYTES: usize = 128;
+/// Maximum character length preserved by `safe_artifact_filename` before trimming dashes (40 matches `cut -c1-40` in `artifact.sh`).
+pub const MAX_SAFE_ARTIFACT_FILENAME_CHARS: usize = 40;
+/// Fallback stem returned by `safe_artifact_filename` when a title contains no ASCII alphanumeric characters (matches `artifact.sh`).
+const FALLBACK_SAFE_ARTIFACT_FILENAME: &str = "artifact";
+/// Replacement stem returned by `safe_artifact_filename` when a title sanitizes to the reserved `latest` pointer name (matches `artifact.sh`).
+const RESERVED_LATEST_ARTIFACT_FILENAME: &str = "latest-artifact";
 /// ASCII Escape byte (`ESC`).
 const ASCII_ESC: u8 = 0x1B;
 /// ASCII Bell byte (`BEL`), terminating OSC sequences.
@@ -154,6 +160,13 @@ pub struct DiscoveredArtifact {
     pub last_seen_seq: u64,
 }
 
+impl DiscoveredArtifact {
+    /// Returns `true` when this artifact originated from an explicit `📄 Artifact - <title>` block (`#104`).
+    pub const fn is_explicit_artifact_block(&self) -> bool {
+        matches!(self.source, DiscoveredArtifactSource::ArtifactBlock)
+    }
+}
+
 /// Intermediate parser output emitted by Layer 1 streaming, OSC 8, or Layer 2 viewport scans.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawArtifactCandidate {
@@ -244,11 +257,27 @@ impl SessionArtifacts {
             }
         };
 
-        let dedup_key = compute_dedup_key(&target, is_remote_file);
         let explicit_title = candidate.title.as_deref().and_then(sanitize_title);
+        let dedup_key = compute_dedup_key(&target, is_remote_file, explicit_title.as_deref());
         let derived_title = explicit_title
             .clone()
             .unwrap_or_else(|| derive_default_title(&target));
+
+        if !promote_existing
+            && candidate.source == DiscoveredArtifactSource::Text
+            && explicit_title.is_none()
+            && let DiscoveredArtifactTarget::RemotePull { host } = &target
+            && self.items.iter().any(|existing| {
+                matches!(
+                    &existing.target,
+                    DiscoveredArtifactTarget::RemotePull {
+                        host: existing_host
+                    } if existing_host.eq_ignore_ascii_case(host)
+                )
+            })
+        {
+            return false;
+        }
 
         if let Some(existing_idx) = self
             .items
@@ -276,7 +305,9 @@ impl SessionArtifacts {
                         .items
                         .first()
                         .is_some_and(|item| item.last_seen_seq == *next_seq && *next_seq > 0);
-                if !already_global_top {
+                let force_refresh_seq =
+                    changed || candidate.source == DiscoveredArtifactSource::ArtifactBlock;
+                if !already_global_top || force_refresh_seq {
                     *next_seq = next_seq.saturating_add(1);
                     let mut item = self.items.remove(existing_idx);
                     item.last_seen_seq = *next_seq;
@@ -1104,8 +1135,40 @@ fn is_placeholder_url(url: &str) -> bool {
     false
 }
 
+/// Computes the stored filename stem for a `📄 Artifact - <title>` block matching `~/context/harness/tools/artifact/artifact.sh` `safe_name()` (`RULE-027`).
+///
+/// Mirrors `tr 'A-Z' 'a-z' | tr -cs 'a-z0-9' '-' | cut -c1-40 | sed 's/^-*//; s/-*$//'`,
+/// returning `"artifact"` when empty and `"latest-artifact"` when equal to `"latest"`.
+pub fn safe_artifact_filename(title: &str) -> String {
+    let mut collapsed = String::with_capacity(title.len().min(MAX_SAFE_ARTIFACT_FILENAME_CHARS));
+    let mut prev_was_dash = false;
+    for ch in title.chars() {
+        if collapsed.len() >= MAX_SAFE_ARTIFACT_FILENAME_CHARS {
+            break;
+        }
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            collapsed.push(lower);
+            prev_was_dash = false;
+        } else if !prev_was_dash {
+            collapsed.push('-');
+            prev_was_dash = true;
+        }
+    }
+    let trimmed = collapsed.trim_matches('-');
+    match trimmed {
+        "" => FALLBACK_SAFE_ARTIFACT_FILENAME.to_string(),
+        "latest" => RESERVED_LATEST_ARTIFACT_FILENAME.to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Computes a stable deduplication key for a normalized target.
-fn compute_dedup_key(target: &DiscoveredArtifactTarget, is_remote_file: bool) -> String {
+fn compute_dedup_key(
+    target: &DiscoveredArtifactTarget,
+    is_remote_file: bool,
+    explicit_title: Option<&str>,
+) -> String {
     match target {
         DiscoveredArtifactTarget::Url(url) => normalize_url_dedup_key(url),
         DiscoveredArtifactTarget::FilePath(path) => {
@@ -1118,7 +1181,11 @@ fn compute_dedup_key(target: &DiscoveredArtifactTarget, is_remote_file: bool) ->
             format!("file:{path}")
         }
         DiscoveredArtifactTarget::RemotePull { host } => {
-            format!("pull:{}", host.to_ascii_lowercase())
+            let host_lower = host.to_ascii_lowercase();
+            match explicit_title {
+                Some(title) => format!("pull:{host_lower}:{}", safe_artifact_filename(title)),
+                None => format!("pull:{host_lower}"),
+            }
         }
     }
 }
