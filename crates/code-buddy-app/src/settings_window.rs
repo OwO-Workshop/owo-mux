@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -14,28 +14,28 @@ use gpui::{
 };
 
 use crate::buddy_sprites::BuddySpriteAtlas;
-use crate::cockpit_shell::CockpitShell;
+use crate::cockpit_shell::{CockpitShell, to_key_modifiers};
 use crate::panels::resolve_icon_sprite_source;
 
 /// Default width in logical pixels of the native macOS Settings window (520 px fits 8 preview sprites and 5 theme swatches cleanly).
 pub const SETTINGS_WINDOW_WIDTH_PX: f32 = 520.0;
 /// Default height in logical pixels of the native macOS Settings window (480 px fits all 3 preference sections comfortably with scroll headroom).
 pub const SETTINGS_WINDOW_HEIGHT_PX: f32 = 480.0;
-/// Maximum number of animated character sprites shown per Icon Pack preview strip before collapsing remainder into a `+N` badge.
+/// Maximum number of animated character sprites shown per Icon Pack preview strip (8 matches `BuddySpecies::DEFAULT_ROTATION` and `StandardBuddy::ALL` on a single 464 px card row).
 pub const SETTINGS_PREVIEW_MAX_ICONS: usize = 8;
-/// Logical width and height in pixels of each animated Buddy preview sprite inside the Settings window.
+/// Logical width and height in pixels of each animated Buddy preview sprite (28 px keeps 8 sprites plus an overflow badge on one row with comfortable gaps).
 pub const SETTINGS_PREVIEW_SPRITE_PX: f32 = 28.0;
-/// Logical height in pixels of each Theme preset miniature preview swatch.
+/// Logical height in pixels of each Theme preset miniature preview swatch (28 px gives clear 16:9-like window proportions inside 86 px cards).
 const SETTINGS_THEME_SWATCH_HEIGHT_PX: f32 = 28.0;
-/// Logical width in pixels of the miniature sidebar bar inside each Theme preset preview swatch.
+/// Logical width in pixels of the miniature sidebar bar inside each Theme preset preview swatch (14 px matches ~18% sidebar-to-window ratio).
 const SETTINGS_THEME_SWATCH_SIDEBAR_PX: f32 = 14.0;
-/// Diameter in logical pixels of the miniature status dots inside each Theme preset preview swatch.
+/// Diameter in logical pixels of the miniature status dots inside each Theme preset preview swatch (6 px keeps 3 dots legible inside a 28 px tall swatch).
 const SETTINGS_THEME_SWATCH_DOT_PX: f32 = 6.0;
-/// Width in logical pixels of the pill toggle switch track in the Interface section.
+/// Width in logical pixels of the pill toggle switch track (38 px matches standard macOS compact switch width).
 const SETTINGS_TOGGLE_TRACK_WIDTH_PX: f32 = 38.0;
-/// Height in logical pixels of the pill toggle switch track in the Interface section.
+/// Height in logical pixels of the pill toggle switch track (20 px aligns vertically with single-line `text_sm` row titles).
 const SETTINGS_TOGGLE_TRACK_HEIGHT_PX: f32 = 20.0;
-/// Diameter in logical pixels of the circular knob inside the Interface pill toggle switch.
+/// Diameter in logical pixels of the circular knob inside the pill toggle switch (14 px leaves a 3 px inset inside the 20 px track).
 const SETTINGS_TOGGLE_KNOB_PX: f32 = 14.0;
 /// Animation tick interval for live Settings character strip previews (matches 8 FPS `TYPING_FRAME_DURATION_MS`).
 const SETTINGS_ANIMATION_INTERVAL: Duration = Duration::from_millis(TYPING_FRAME_DURATION_MS);
@@ -83,13 +83,8 @@ pub fn pack_preview_strip(pack: IconPackId) -> PackPreviewStrip {
     let visible_len = all.len().min(SETTINGS_PREVIEW_MAX_ICONS);
     PackPreviewStrip {
         icons: &all[..visible_len],
-        overflow_count: all.len().saturating_sub(visible_len),
+        overflow_count: all.len() - visible_len,
     }
-}
-
-/// Returns `true` only while the Settings window is active so background previews drop to 0 Hz idle.
-pub const fn should_animate_settings_previews(window_is_active: bool) -> bool {
-    window_is_active
 }
 
 /// Live snapshot of cockpit settings read by `SettingsWindow` on every render.
@@ -157,31 +152,41 @@ pub(crate) fn settings_window_options(cx: &App) -> WindowOptions {
 }
 
 /// Opens the single-instance native macOS Settings window or brings the existing instance to the foreground.
+///
+/// Defers `cx.activate(true)` onto the next foreground turn so synchronous AppKit `windowDidBecomeKey:`
+/// callbacks never re-enter GPUI while `AppCell` is mutably borrowed.
 pub(crate) fn open_or_focus_settings_window(
     cockpit: &Entity<CockpitShell>,
-    slot: &Rc<RefCell<Option<WindowHandle<SettingsWindow>>>>,
+    slot: &Rc<Cell<Option<WindowHandle<SettingsWindow>>>>,
     cx: &mut App,
 ) {
-    let existing = *slot.borrow();
-    if let Some(handle) = existing {
-        let activated = handle.update(cx, |_view, window, cx| {
-            cx.activate(true);
+    if let Some(handle) = slot.get() {
+        let activated = handle.update(cx, |view, window, _cx| {
+            view.focus_handle.focus(window);
             window.activate_window();
+            window.refresh();
         });
         if activated.is_ok() {
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.activate(true));
+            })
+            .detach();
             return;
         }
-        *slot.borrow_mut() = None;
+        slot.set(None);
     }
 
     let cockpit_entity = cockpit.clone();
     let options = settings_window_options(cx);
     match cx.open_window(options, move |window, cx| {
-        cx.activate(true);
         cx.new(|cx| SettingsWindow::new(cockpit_entity, window, cx))
     }) {
         Ok(handle) => {
-            *slot.borrow_mut() = Some(handle);
+            slot.set(Some(handle));
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         }
         Err(err) => {
             eprintln!("code-buddy failed to open Settings window: {err}");
@@ -191,10 +196,10 @@ pub(crate) fn open_or_focus_settings_window(
 
 /// Closes the Settings window if one is currently open (called when the main cockpit window closes).
 pub(crate) fn close_settings_window_if_open(
-    slot: &Rc<RefCell<Option<WindowHandle<SettingsWindow>>>>,
+    slot: &Rc<Cell<Option<WindowHandle<SettingsWindow>>>>,
     cx: &mut App,
 ) {
-    if let Some(handle) = slot.borrow_mut().take() {
+    if let Some(handle) = slot.take() {
         let _ = handle.update(cx, |_view, window, _cx| {
             window.remove_window();
         });
@@ -209,11 +214,13 @@ pub struct SettingsWindow {
     focus_handle: FocusHandle,
     /// Lazy built-in BGRA8 `RenderImage` cache backing live animated Icon Pack preview strips.
     sprites: BuddySpriteAtlas,
+    /// Last rendered `SettingsSnapshot` used to skip unfocused repaints during streaming PTY updates.
+    last_snapshot: SettingsSnapshot,
     /// Tracks window activation so the 8 FPS preview timer pauses at 0 Hz when unfocused.
     window_is_active: bool,
     /// Launch timestamp driving deterministic animation phase across all pack preview strips.
     started_at: Instant,
-    /// Subscription repainting Settings whenever `CockpitShell` theme, pack, or panel state changes.
+    /// Subscription repainting Settings only when cockpit preference state actually changes.
     _cockpit_subscription: Subscription,
     /// Subscription pausing/resuming the preview animation timer on window focus changes.
     _activation_subscription: Subscription,
@@ -227,12 +234,20 @@ impl SettingsWindow {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
         let window_is_active = window.is_window_active();
+        let initial_snapshot = cockpit.read(cx).settings_snapshot();
 
-        let cockpit_subscription = cx.observe(&cockpit, |_this, _cockpit, cx| {
-            cx.notify();
+        let cockpit_subscription = cx.observe(&cockpit, |view, cockpit, cx| {
+            let next_snapshot = cockpit.read(cx).settings_snapshot();
+            if next_snapshot != view.last_snapshot {
+                view.last_snapshot = next_snapshot;
+                cx.notify();
+            }
         });
         let activation_subscription = cx.observe_window_activation(window, |view, window, cx| {
             view.window_is_active = window.is_window_active();
+            if view.window_is_active {
+                view.focus_handle.focus(window);
+            }
             view.sync_animation_task(cx);
             cx.notify();
         });
@@ -241,6 +256,7 @@ impl SettingsWindow {
             cockpit: cockpit.downgrade(),
             focus_handle,
             sprites: BuddySpriteAtlas::new(),
+            last_snapshot: initial_snapshot,
             window_is_active,
             started_at: Instant::now(),
             _cockpit_subscription: cockpit_subscription,
@@ -253,7 +269,7 @@ impl SettingsWindow {
 
     /// Starts or stops the 8 FPS preview animation timer based on window focus state.
     fn sync_animation_task(&mut self, cx: &mut Context<Self>) {
-        if !should_animate_settings_previews(self.window_is_active) {
+        if !self.window_is_active {
             self.animation_task = None;
             return;
         }
@@ -280,7 +296,7 @@ impl SettingsWindow {
         }));
     }
 
-    /// Returns elapsed milliseconds since the Settings window opened for animated preview framing.
+    /// Returns monotonic milliseconds elapsed since Settings opened, saturating at `u64::MAX`.
     fn elapsed_ms(&self) -> u64 {
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -292,12 +308,7 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let modifiers = KeyModifiers {
-            control: event.keystroke.modifiers.control,
-            alt: event.keystroke.modifiers.alt,
-            shift: event.keystroke.modifiers.shift,
-            platform: event.keystroke.modifiers.platform,
-        };
+        let modifiers = to_key_modifiers(event.keystroke.modifiers);
         if resolve_settings_window_key(event.keystroke.key.as_str(), modifiers)
             == SettingsWindowKeyAction::Close
         {
@@ -420,7 +431,11 @@ impl SettingsWindow {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(colors.text_muted))
+                                            .text_color(if is_active {
+                                                rgb(colors.text_secondary)
+                                            } else {
+                                                rgb(colors.text_muted)
+                                            })
                                             .child(format!("{total_icons} icons")),
                                     ),
                             )
@@ -430,7 +445,9 @@ impl SettingsWindow {
                                         .px_2()
                                         .py_0p5()
                                         .rounded_full()
-                                        .bg(rgb(colors.accent_primary))
+                                        .bg(rgb(colors.bg_window))
+                                        .border_1()
+                                        .border_color(rgb(colors.border_accent))
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(colors.text_primary))
@@ -572,7 +589,7 @@ impl SettingsWindow {
                                     .items_center()
                                     .justify_center()
                                     .gap_1()
-                                    .child(swatch_dot(palette.accent_primary))
+                                    .child(swatch_dot(palette.border_accent))
                                     .child(swatch_dot(palette.status_running))
                                     .child(swatch_dot(palette.status_attention)),
                             ),
@@ -733,14 +750,11 @@ impl SettingsWindow {
                                     .when(!inline_enabled, |el| el.justify_start())
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |view, _, _window, cx| {
+                                        cx.listener(|view, _, _window, cx| {
                                             cx.stop_propagation();
                                             if let Some(cockpit) = view.cockpit.upgrade() {
                                                 cockpit.update(cx, |shell, cx| {
-                                                    shell.set_show_inline_buddies(
-                                                        !inline_enabled,
-                                                        cx,
-                                                    );
+                                                    shell.toggle_show_inline_buddies(cx);
                                                 });
                                             }
                                         }),
@@ -792,6 +806,7 @@ impl Render for SettingsWindow {
             return div().size_full().into_any_element();
         };
         let snapshot = cockpit.read(cx).settings_snapshot();
+        self.last_snapshot = snapshot;
         let colors = snapshot.theme_colors;
         let now_ms = self.elapsed_ms();
 

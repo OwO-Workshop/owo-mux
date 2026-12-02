@@ -20,13 +20,14 @@ mod theme;
 pub mod wakeup;
 mod worktree_dispatch;
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
     AnyWindowHandle, App, Application, Bounds, Entity, KeyBinding, Menu, MenuItem, SystemMenuType,
-    TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, actions, prelude::*, px, size,
+    TitlebarOptions, WeakEntity, WindowBounds, WindowHandle, WindowOptions, actions, prelude::*,
+    px, size,
 };
 
 pub use cockpit_shell::CockpitShell;
@@ -133,35 +134,38 @@ pub fn launch_app_with_options(options: LaunchOptions) {
 
         match open_result {
             Ok(window_handle) => {
-                let settings_slot: Rc<RefCell<Option<WindowHandle<SettingsWindow>>>> =
-                    Rc::new(RefCell::new(None));
-                if let Some(cockpit) = cockpit_entity {
+                let settings_slot: Rc<Cell<Option<WindowHandle<SettingsWindow>>>> =
+                    Rc::new(Cell::new(None));
+                let cockpit_weak: Option<WeakEntity<CockpitShell>> =
+                    cockpit_entity.take().map(|entity| entity.downgrade());
+                if let Some(weak_for_action) = cockpit_weak.clone() {
                     let slot_for_action = Rc::clone(&settings_slot);
                     cx.on_action(move |_: &OpenSettings, cx| {
-                        let cockpit_for_defer = cockpit.clone();
+                        let weak_for_defer = weak_for_action.clone();
                         let slot_for_defer = Rc::clone(&slot_for_action);
                         cx.defer(move |cx| {
-                            settings_window::open_or_focus_settings_window(
-                                &cockpit_for_defer,
-                                &slot_for_defer,
-                                cx,
-                            );
+                            if let Some(cockpit) = weak_for_defer.upgrade() {
+                                settings_window::open_or_focus_settings_window(
+                                    &cockpit,
+                                    &slot_for_defer,
+                                    cx,
+                                );
+                            }
                         });
                     });
                 }
                 let slot_for_close = Rc::clone(&settings_slot);
+                let quitting = Rc::new(Cell::new(false));
                 cx.on_window_closed(move |cx| {
                     let windows = cx.windows();
-                    if let Some(settings_handle) = *slot_for_close.borrow()
+                    if let Some(settings_handle) = slot_for_close.get()
                         && !windows.contains(&settings_handle.into())
                     {
-                        *slot_for_close.borrow_mut() = None;
+                        slot_for_close.set(None);
                     }
                     let main_handle: AnyWindowHandle = window_handle.into();
-                    if !windows.contains(&main_handle) {
+                    if !windows.contains(&main_handle) && !quitting.replace(true) {
                         settings_window::close_settings_window_if_open(&slot_for_close, cx);
-                        cx.quit();
-                    } else if windows.is_empty() {
                         cx.quit();
                     }
                 })
@@ -174,11 +178,22 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                 });
                 // Persist sessions, detach tmux clients, and unlink control.sock before `[NSApp terminate:]` bypasses Rust `Drop` on Cmd+Q.
                 cx.on_app_quit(move |cx| {
-                    let _ = window_handle.update(cx, |shell, _window, _cx| {
-                        shell.persist_sessions_on_quit();
-                        shell.shutdown_sessions();
-                        shell.shutdown_control_socket();
-                    });
+                    let flushed_via_window = window_handle
+                        .update(cx, |shell, _window, _cx| {
+                            shell.persist_sessions_on_quit();
+                            shell.shutdown_sessions();
+                            shell.shutdown_control_socket();
+                        })
+                        .is_ok();
+                    if !flushed_via_window
+                        && let Some(cockpit) = cockpit_weak.as_ref().and_then(WeakEntity::upgrade)
+                    {
+                        cockpit.update(cx, |shell, _cx| {
+                            shell.persist_sessions_on_quit();
+                            shell.shutdown_sessions();
+                            shell.shutdown_control_socket();
+                        });
+                    }
                     async {}
                 })
                 .detach();

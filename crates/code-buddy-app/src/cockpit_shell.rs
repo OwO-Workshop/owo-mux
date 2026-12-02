@@ -2752,6 +2752,9 @@ impl CockpitShell {
 
     /// Switches the workspace-wide active Icon Pack live, immediately re-skinning all non-overridden Sessions.
     pub(crate) fn set_active_icon_pack(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
+        if self.buddies.controller.active_pack() == pack && self.app_settings.icon_pack == pack {
+            return;
+        }
         self.buddies.controller.set_active_pack(pack);
         self.app_settings.icon_pack = pack;
         if let Some(picker) = self.buddy_picker.as_mut() {
@@ -2791,15 +2794,40 @@ impl CockpitShell {
 
     /// Switches the cockpit Theme Preset live across both windows and persists `settings.json` atomically.
     pub(crate) fn set_theme_preset(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
+        let next_colors = ThemeColors::from_preset(preset);
+        if self.theme_preset == preset
+            && self.theme_colors == next_colors
+            && self.app_settings.theme_preset == preset
+        {
+            return;
+        }
         self.theme_preset = preset;
-        self.theme_colors = ThemeColors::from_preset(preset);
+        self.theme_colors = next_colors;
         self.app_settings.theme_preset = preset;
         self.persist_settings_now();
         cx.notify();
     }
 
-    /// Toggles inline Sidebar Buddy sprites live and persists the preference to `settings.json`.
+    /// Toggles inline Sidebar Buddy sprites live from current cockpit visibility and persists `settings.json`.
+    pub(crate) fn toggle_show_inline_buddies(&mut self, cx: &mut Context<Self>) {
+        let next_visible = !self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::BuddiesSliver);
+        self.set_show_inline_buddies(next_visible, cx);
+    }
+
+    /// Sets inline Sidebar Buddy sprite visibility live and persists the preference to `settings.json`.
     pub(crate) fn set_show_inline_buddies(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::BuddiesSliver)
+            == visible
+            && self.app_settings.show_inline_buddies == visible
+        {
+            return;
+        }
         match self
             .runtime
             .set_panel_visible(PanelSlot::BuddiesSliver, visible)
@@ -2807,6 +2835,9 @@ impl CockpitShell {
             Ok(_) => {
                 self.last_error = None;
                 self.app_settings.show_inline_buddies = visible;
+                if !visible {
+                    self.buddy_picker = None;
+                }
                 self.persist_settings_now();
                 self.reschedule_deadline_timer(cx);
             }
@@ -2823,9 +2854,19 @@ impl CockpitShell {
         mode: DefaultSidebarMode,
         cx: &mut Context<Self>,
     ) {
+        let target_visible = mode.is_sidebar_visible();
+        if self.app_settings.default_sidebar_mode == mode
+            && self
+                .runtime
+                .controller()
+                .is_panel_visible(PanelSlot::Sidebar)
+                == target_visible
+        {
+            return;
+        }
         match self
             .runtime
-            .set_panel_visible(PanelSlot::Sidebar, mode.is_sidebar_visible())
+            .set_panel_visible(PanelSlot::Sidebar, target_visible)
         {
             Ok(_) => {
                 self.last_error = None;
@@ -2844,8 +2885,14 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Persists `self.app_settings` atomically to `settings.json` (`0o600`), logging errors without disrupting UI state.
-    fn persist_settings_now(&self) {
+    /// Synchronizes live preferences and persists `self.app_settings` atomically to `settings.json` (`0o600`), logging errors without disrupting UI state.
+    fn persist_settings_now(&mut self) {
+        self.app_settings.icon_pack = self.buddies.controller.active_pack();
+        self.app_settings.theme_preset = self.theme_preset;
+        self.app_settings.show_inline_buddies = self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::BuddiesSliver);
         let Some(path) = self.settings_path.as_deref() else {
             return;
         };
@@ -7332,7 +7379,7 @@ const fn should_extend_selection_on_shift_click(shift: bool, mouse_tracking: boo
 }
 
 /// Converts GPUI modifier flags into platform-neutral `KeyModifiers`.
-const fn to_key_modifiers(modifiers: gpui::Modifiers) -> KeyModifiers {
+pub(crate) const fn to_key_modifiers(modifiers: gpui::Modifiers) -> KeyModifiers {
     KeyModifiers {
         control: modifiers.control,
         alt: modifiers.alt,

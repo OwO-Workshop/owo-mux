@@ -2,7 +2,7 @@ use code_buddy_app::build_app_menus;
 use code_buddy_app::settings_window::{
     SETTINGS_PREVIEW_MAX_ICONS, SETTINGS_WINDOW_HEIGHT_PX, SETTINGS_WINDOW_WIDTH_PX,
     SettingsWindowKeyAction, apply_startup_app_settings, pack_preview_strip,
-    resolve_settings_window_key, should_animate_settings_previews,
+    resolve_settings_window_key,
 };
 use code_buddy_core::{
     AppSettings, BuddyIconId, BuddyStateController, CockpitRuntime, DefaultSidebarMode, Host,
@@ -108,8 +108,6 @@ fn settings_window_key_handler_closes_on_plain_escape_and_cmd_w_only() {
 fn pack_preview_strip_dynamically_covers_every_registered_icon_pack() {
     assert_eq!(SETTINGS_WINDOW_WIDTH_PX, 520.0);
     assert_eq!(SETTINGS_WINDOW_HEIGHT_PX, 480.0);
-    assert!(should_animate_settings_previews(true));
-    assert!(!should_animate_settings_previews(false));
 
     for pack in IconPackId::ALL {
         let all_icons = pack.icons();

@@ -258,5 +258,13 @@ fn settings_parse_returns_typed_errors_and_loader_degrades_gracefully_on_missing
         Some(SettingsPersistenceError::UnsupportedVersion(99))
     );
 
+    assert!(matches!(
+        load_app_settings(dir.path()),
+        Err(SettingsPersistenceError::Io { .. })
+    ));
+    let (io_settings, io_err) = load_app_settings_or_default(dir.path());
+    assert_eq!(io_settings, AppSettings::default());
+    assert!(matches!(io_err, Some(SettingsPersistenceError::Io { .. })));
+
     Ok(())
 }
