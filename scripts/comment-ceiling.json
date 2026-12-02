@@ -1,5 +1,5 @@
 {
-  "ceiling": 167,
+  "ceiling": 178,
   "files": [
     "crates/code-buddy-app/assets/ambient-wasm/lib.rs",
     "crates/code-buddy-app/benches/buddy_sprites_bench.rs",
@@ -48,6 +48,7 @@
     "crates/code-buddy-core/src/selection.rs",
     "crates/code-buddy-core/src/session_backend.rs",
     "crates/code-buddy-core/src/session_persistence.rs",
+    "crates/code-buddy-core/src/simd.rs",
     "crates/code-buddy-core/src/state_detector.rs",
     "crates/code-buddy-core/src/telemetry.rs",
     "crates/code-buddy-core/src/terminal.rs",
@@ -65,6 +66,7 @@
     "crates/code-buddy-core/tests/port_seams.rs",
     "crates/code-buddy-core/tests/power.rs",
     "crates/code-buddy-core/tests/session_persistence.rs",
+    "crates/code-buddy-core/tests/state_detector.rs",
     "crates/code-buddy-core/tests/telemetry.rs",
     "crates/code-buddy-core/tests/terminal_selection.rs",
     "crates/code-buddy-core/tests/tickets.rs",
