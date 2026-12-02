@@ -928,45 +928,54 @@ impl SimTerminalBackend {
             self.current_style = TerminalCellStyle::default();
             return;
         }
-        let codes: Vec<u16> = list
+        let codes: Vec<Option<u16>> = list
             .split(';')
             .map(|part| {
                 if part.is_empty() {
-                    0
+                    Some(0)
                 } else {
-                    part.parse::<u16>().unwrap_or(u16::MAX)
+                    part.parse::<u16>().ok()
                 }
             })
             .collect();
         let mut idx = 0usize;
-        while idx < codes.len() {
-            match codes[idx] {
-                0 => self.current_style = TerminalCellStyle::default(),
-                7 => self.current_style.inverse = true,
-                27 => self.current_style.inverse = false,
-                40..=47 => {
-                    let palette_offset = (codes[idx] - 40) as u8;
+        while let Some(&code) = codes.get(idx) {
+            match code {
+                Some(0) => self.current_style = TerminalCellStyle::default(),
+                Some(7) => self.current_style.inverse = true,
+                Some(27) => self.current_style.inverse = false,
+                Some(color @ 40..=47) => {
+                    let palette_offset = (color - 40) as u8;
                     self.current_style.bg = Some(TerminalRgb {
                         r: 0x20 + palette_offset.saturating_mul(0x18),
                         g: 0x24 + palette_offset.saturating_mul(0x14),
                         b: 0x2C + palette_offset.saturating_mul(0x10),
                     });
                 }
-                48 => {
-                    if codes.get(idx + 1) == Some(&2)
-                        && let (Some(&r), Some(&g), Some(&b)) =
-                            (codes.get(idx + 2), codes.get(idx + 3), codes.get(idx + 4))
-                        && let (Ok(r), Ok(g), Ok(b)) =
-                            (u8::try_from(r), u8::try_from(g), u8::try_from(b))
-                    {
-                        self.current_style.bg = Some(TerminalRgb { r, g, b });
-                        idx += 4;
+                Some(38 | 48 | 58) => {
+                    let is_bg = code == Some(48);
+                    match codes.get(idx + 1).copied().flatten() {
+                        Some(2) => {
+                            if is_bg
+                                && let (Some(Some(r)), Some(Some(g)), Some(Some(b))) =
+                                    (codes.get(idx + 2), codes.get(idx + 3), codes.get(idx + 4))
+                                && let (Ok(r), Ok(g), Ok(b)) =
+                                    (u8::try_from(*r), u8::try_from(*g), u8::try_from(*b))
+                            {
+                                self.current_style.bg = Some(TerminalRgb { r, g, b });
+                            }
+                            idx = idx.saturating_add(4);
+                        }
+                        Some(5) => {
+                            idx = idx.saturating_add(2);
+                        }
+                        _ => {}
                     }
                 }
-                49 => self.current_style.bg = None,
+                Some(49) => self.current_style.bg = None,
                 _ => {}
             }
-            idx += 1;
+            idx = idx.saturating_add(1);
         }
     }
 

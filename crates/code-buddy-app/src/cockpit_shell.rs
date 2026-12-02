@@ -4844,7 +4844,10 @@ impl CockpitShell {
         trigger: ClickCursorTrigger,
         cx: &mut Context<Self>,
     ) {
-        self.ensure_fresh_snapshot();
+        if !self.ensure_fresh_snapshot() {
+            cx.notify();
+            return;
+        }
         if let Some(snapshot) = self.cached_snapshot.as_deref() {
             self.runtime.set_timestamp_ms(self.elapsed_ms());
             match self
@@ -5092,6 +5095,7 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.runtime.cancel_pending_cursor_move();
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
 
@@ -5255,14 +5259,17 @@ impl CockpitShell {
                 cx,
             ) {
                 cx.stop_propagation();
-            } else if !self.is_artifact_input_focused() && !dispatch_launcher_open {
-                let key_modifiers = to_key_modifiers(modifiers);
-                if is_primary_screen_cmd_line_edit_shortcut(keystroke.key.as_str(), key_modifiers) {
-                    let input = TerminalKeyInput {
-                        key: keystroke.key.clone(),
-                        key_char: keystroke.key_char.clone(),
-                        modifiers: key_modifiers,
-                    };
+            } else if !self.is_artifact_input_focused()
+                && !dispatch_launcher_open
+                && !has_live_buddy_picker
+                && !self.has_open_overlay(self.runtime.controller().active_session_id())
+            {
+                let input = TerminalKeyInput {
+                    key: keystroke.key.clone(),
+                    key_char: keystroke.key_char.clone(),
+                    modifiers: to_key_modifiers(modifiers),
+                };
+                if encode_primary_screen_cmd_shortcut(&input, false).is_some() {
                     self.send_terminal_key_input(&input, cx);
                 }
             }
@@ -5468,6 +5475,7 @@ impl CockpitShell {
     /// Routes discrete line or smooth pixel scroll-wheel events to TUI wheel reporting (`64`/`65`),
     /// `DECSET 1007` (`ALT_SCROLL`) Up/Down arrows on the alternate screen, or local viewport scrollback.
     fn handle_scroll_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        self.runtime.cancel_pending_cursor_move();
         let delta_lines = match event.delta {
             ScrollDelta::Lines(point) => {
                 self.scroll_pixel_remainder = 0.0;
@@ -6225,6 +6233,7 @@ impl Render for CockpitShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, _window, cx| {
+                    shell.runtime.cancel_pending_cursor_move();
                     let mut changed = false;
                     if shell.keep_alive_popover_open {
                         shell.keep_alive_popover_open = false;
@@ -6254,6 +6263,7 @@ impl Render for CockpitShell {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|shell, _, _window, cx| {
+                    shell.runtime.cancel_pending_cursor_move();
                     let mut changed = false;
                     if shell.terminal_selection.dismiss_context_menu() {
                         changed = true;
@@ -6897,16 +6907,6 @@ fn is_copy_visible_screen_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
         && key.eq_ignore_ascii_case("c")
 }
 
-/// Returns `true` when `(key, modifiers)` is a macOS primary-screen `Cmd` line-editing shortcut (`RULE-027`).
-fn is_primary_screen_cmd_line_edit_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
-    let input = TerminalKeyInput {
-        key: key.to_string(),
-        key_char: None,
-        modifiers,
-    };
-    encode_primary_screen_cmd_shortcut(&input, false).is_some()
-}
-
 /// Returns `true` when a left mouse-down event is a plain single `Cmd+Click` gesture for opening URLs.
 const fn is_cmd_click_open_url_gesture(click_count: usize, modifiers: KeyModifiers) -> bool {
     click_count == 1
@@ -7165,29 +7165,6 @@ mod tests {
         );
 
         Ok(())
-    }
-
-    /// Verifies macOS primary-screen `Cmd` line-editing shortcut matching in `cockpit_shell`.
-    #[test]
-    fn primary_screen_cmd_line_edit_shortcut_matches_only_unmodified_cmd_chords() {
-        let cmd_only = key_modifiers(true, false, false, false);
-        for key in ["backspace", "delete", "left", "right"] {
-            assert!(is_primary_screen_cmd_line_edit_shortcut(key, cmd_only));
-            assert!(!is_primary_screen_cmd_line_edit_shortcut(
-                key,
-                key_modifiers(true, false, false, true)
-            ));
-            assert!(!is_primary_screen_cmd_line_edit_shortcut(
-                key,
-                key_modifiers(true, false, true, false)
-            ));
-            assert!(!is_primary_screen_cmd_line_edit_shortcut(
-                key,
-                key_modifiers(false, false, false, false)
-            ));
-        }
-        assert!(!is_primary_screen_cmd_line_edit_shortcut("c", cmd_only));
-        assert!(!is_primary_screen_cmd_line_edit_shortcut("up", cmd_only));
     }
 
     /// Verifies `Cmd+Shift+V` resolves as the ambient sliver toggle while `Cmd+V`, plain `v`, and other chords do not.

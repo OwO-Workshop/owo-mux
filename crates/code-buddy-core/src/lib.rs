@@ -110,8 +110,9 @@ pub use power::{
 };
 pub use prompt_edit::{
     ClickCursorPlan, CursorSource, EffectiveCursor, PENDING_CURSOR_MOVE_TIMEOUT_MS,
-    PendingCursorMove, PromptRegion, PromptRegionLayer, PromptRowSpan, detect_active_prompt_region,
-    detect_osc133_prompt_region, detect_prompt_region, detect_tui_prompt_box_at,
+    PendingCursorMove, PendingCursorResolution, PromptRegion, PromptRegionLayer, PromptRowSpan,
+    PromptShellState, detect_active_prompt_region, detect_osc133_prompt_region,
+    detect_prompt_region, detect_tui_prompt_box_at, evaluate_pending_cursor_move,
     locate_effective_cursor, plan_click_cursor_move, resolve_pending_cursor_move,
 };
 pub use runtime::{

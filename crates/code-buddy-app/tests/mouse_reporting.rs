@@ -1,9 +1,9 @@
 use code_buddy_app::GhosttyTerminalBackend;
 use code_buddy_core::{
     CellSemanticContent, ClickCursorContext, ClickCursorPlan, ClickCursorTrigger, CoreError,
-    CursorSource, EffectiveCursor, KeyModifiers, PromptRegionLayer, SessionId, SimTerminalBackend,
-    TerminalBackend, TerminalCellPoint, TerminalMouseAction, TerminalMouseButton,
-    TerminalMouseEvent, TerminalMouseSurface, TerminalScroll, TerminalSize,
+    CursorSource, EffectiveCursor, KeyModifiers, PromptRegionLayer, PromptShellState, SessionId,
+    SimTerminalBackend, TerminalBackend, TerminalCellPoint, TerminalMouseAction,
+    TerminalMouseButton, TerminalMouseEvent, TerminalMouseSurface, TerminalScroll, TerminalSize,
     detect_tui_prompt_box_at, locate_effective_cursor, plan_click_cursor_move,
     plan_click_to_cursor_bytes, resolve_pending_cursor_move,
 };
@@ -361,6 +361,10 @@ fn ghostty_terminal_backend_supports_claude_codex_and_agy_prompt_boxes_and_two_p
         application_cursor_keys: ghostty.application_cursor_keys_enabled()?,
         cursor_pending_wrap: ghostty.cursor_pending_wrap()?,
     };
+    let shell_state = PromptShellState {
+        shell_integration_active: true,
+        cursor_at_prompt: false,
+    };
     let Some(ClickCursorPlan::TwoPhase {
         initial_bytes,
         pending,
@@ -370,8 +374,7 @@ fn ghostty_terminal_backend_supports_claude_codex_and_agy_prompt_boxes_and_two_p
         TerminalCellPoint { col: 18, row: 4 },
         ClickCursorTrigger::PlainClick,
         ctx,
-        true,
-        false,
+        shell_state,
         500,
     )
     else {
@@ -438,8 +441,7 @@ fn ghostty_terminal_backend_supports_claude_codex_and_agy_prompt_boxes_and_two_p
             TerminalCellPoint { col: 0, row: 1 },
             ClickCursorTrigger::PlainClick,
             ctx,
-            true,
-            false,
+            shell_state,
             600,
         ),
         Some(ClickCursorPlan::Immediate(b"\x1b[D".repeat(5)))

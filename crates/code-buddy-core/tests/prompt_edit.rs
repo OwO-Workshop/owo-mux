@@ -1,13 +1,14 @@
 use code_buddy_core::{
     CellGlyph, CellSemanticContent, ClickCursorContext, ClickCursorPlan, ClickCursorTrigger,
     CockpitRuntime, CoreError, CursorSource, EffectiveCursor, Host, HostId, KeyModifiers,
-    PENDING_CURSOR_MOVE_TIMEOUT_MS, PromptRegionLayer, SessionId, SimSessionBackend,
-    SimTerminalBackend, TerminalCell, TerminalCellPoint, TerminalCellStyle, TerminalCursor,
-    TerminalKeyInput, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent,
-    TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalRowMeta, TerminalScroll,
-    TerminalSize, TerminalSnapshot, detect_prompt_region, detect_tui_prompt_box_at,
-    encode_primary_screen_cmd_shortcut, locate_effective_cursor, plan_click_cursor_move,
-    resolve_pending_cursor_move,
+    PENDING_CURSOR_MOVE_TIMEOUT_MS, PendingCursorResolution, PromptRegionLayer, PromptShellState,
+    SessionId, SimSessionBackend, SimTerminalBackend, TerminalBackend, TerminalCell,
+    TerminalCellPoint, TerminalCellStyle, TerminalCursor, TerminalKeyInput, TerminalMouseAction,
+    TerminalMouseButton, TerminalMouseEvent, TerminalMouseSurface, TerminalPalette, TerminalRgb,
+    TerminalRowMeta, TerminalScroll, TerminalSize, TerminalSnapshot, detect_active_prompt_region,
+    detect_osc133_prompt_region, detect_prompt_region, detect_tui_prompt_box_at,
+    encode_primary_screen_cmd_shortcut, evaluate_pending_cursor_move, locate_effective_cursor,
+    plan_click_cursor_move, resolve_pending_cursor_move,
 };
 
 fn safe_context() -> ClickCursorContext {
@@ -17,6 +18,20 @@ fn safe_context() -> ClickCursorContext {
         viewport_is_active: true,
         application_cursor_keys: false,
         cursor_pending_wrap: false,
+    }
+}
+
+fn shell_running_cmd() -> PromptShellState {
+    PromptShellState {
+        shell_integration_active: true,
+        cursor_at_prompt: false,
+    }
+}
+
+fn shell_at_prompt() -> PromptShellState {
+    PromptShellState {
+        shell_integration_active: true,
+        cursor_at_prompt: true,
     }
 }
 
@@ -157,24 +172,28 @@ fn detects_claude_code_ruled_box_and_unique_inverse_software_cursor() -> Result<
         },
     );
     if let Some(row_cells) = wide_inverse.row_cells_mut(1) {
-        row_cells[3] = TerminalCell {
-            glyph: CellGlyph::from_char('漢'),
-            style: TerminalCellStyle {
-                inverse: true,
-                ..TerminalCellStyle::default()
-            },
-            display_width: 2,
-            semantic_content: CellSemanticContent::Output,
-        };
-        row_cells[4] = TerminalCell {
-            glyph: CellGlyph::EMPTY,
-            style: TerminalCellStyle {
-                inverse: true,
-                ..TerminalCellStyle::default()
-            },
-            display_width: 0,
-            semantic_content: CellSemanticContent::Output,
-        };
+        if let Some(lead) = row_cells.get_mut(3) {
+            *lead = TerminalCell {
+                glyph: CellGlyph::from_char('漢'),
+                style: TerminalCellStyle {
+                    inverse: true,
+                    ..TerminalCellStyle::default()
+                },
+                display_width: 2,
+                semantic_content: CellSemanticContent::Output,
+            };
+        }
+        if let Some(spacer) = row_cells.get_mut(4) {
+            *spacer = TerminalCell {
+                glyph: CellGlyph::EMPTY,
+                style: TerminalCellStyle {
+                    inverse: true,
+                    ..TerminalCellStyle::default()
+                },
+                display_width: 0,
+                semantic_content: CellSemanticContent::Output,
+            };
+        }
     }
     let wide_region = detect_tui_prompt_box_at(&wide_inverse, 1)
         .ok_or_else(|| CoreError::backend("test", "expected wide inverse box"))?;
@@ -189,8 +208,8 @@ fn detects_claude_code_ruled_box_and_unique_inverse_software_cursor() -> Result<
 }
 
 #[test]
-fn detects_codex_shaded_composer_and_agy_unicode_box_with_gutter_clamping() -> Result<(), CoreError>
-{
+fn detects_codex_shaded_composer_and_all_unicode_box_families_with_gutter_clamping()
+-> Result<(), CoreError> {
     let shade = TerminalRgb {
         r: 0x24,
         g: 0x29,
@@ -200,37 +219,41 @@ fn detects_codex_shaded_composer_and_agy_unicode_box_with_gutter_clamping() -> R
         &[
             "diff output",
             "",
+            "",
             " › explain this crate",
             "   second line",
+            "",
             "",
             "status footer",
         ],
         36,
         TerminalCursor {
             col: 14,
-            row: 3,
+            row: 4,
             visible: true,
         },
     );
-    for row in 1..=4 {
+    for row in 1..=6 {
         shade_row_range(&mut codex, row, 0, 35, shade);
     }
 
-    let codex_region = detect_tui_prompt_box_at(&codex, 2)
+    let codex_region = detect_tui_prompt_box_at(&codex, 3)
         .ok_or_else(|| CoreError::backend("test", "expected codex shaded box"))?;
     assert_eq!(codex_region.layer, PromptRegionLayer::TuiPromptBox);
-    assert_eq!(codex_region.box_top, 2);
-    assert_eq!(codex_region.box_bottom, 3);
-    assert_eq!(
-        codex_region.row_span(2).map(|s| (s.min_col, s.max_col)),
-        Some((3, 35))
-    );
+    assert_eq!(codex_region.box_top, 3);
+    assert_eq!(codex_region.box_bottom, 4);
     assert_eq!(
         codex_region.row_span(3).map(|s| (s.min_col, s.max_col)),
         Some((3, 35))
     );
+    assert_eq!(
+        codex_region.row_span(4).map(|s| (s.min_col, s.max_col)),
+        Some((3, 35))
+    );
     assert_eq!(detect_tui_prompt_box_at(&codex, 1), None);
-    assert_eq!(detect_tui_prompt_box_at(&codex, 4), None);
+    assert_eq!(detect_tui_prompt_box_at(&codex, 2), None);
+    assert_eq!(detect_tui_prompt_box_at(&codex, 5), None);
+    assert_eq!(detect_tui_prompt_box_at(&codex, 6), None);
 
     let agy = snapshot_from_lines(
         &[
@@ -257,14 +280,38 @@ fn detects_codex_shaded_composer_and_agy_unicode_box_with_gutter_clamping() -> R
         Some((4, 24))
     );
 
+    assert_eq!(
+        plan_click_cursor_move(
+            SessionId::new(1),
+            &agy,
+            TerminalCellPoint { col: 10, row: 0 },
+            ClickCursorTrigger::PlainClick,
+            safe_context(),
+            shell_running_cmd(),
+            100,
+        ),
+        None
+    );
+    assert_eq!(
+        plan_click_cursor_move(
+            SessionId::new(1),
+            &agy,
+            TerminalCellPoint { col: 10, row: 4 },
+            ClickCursorTrigger::PlainClick,
+            safe_context(),
+            shell_running_cmd(),
+            100,
+        ),
+        None
+    );
+
     let click_gutter = plan_click_cursor_move(
         SessionId::new(1),
         &agy,
         TerminalCellPoint { col: 1, row: 1 },
         ClickCursorTrigger::PlainClick,
         safe_context(),
-        true,
-        false,
+        shell_running_cmd(),
         100,
     );
     assert_eq!(
@@ -278,19 +325,55 @@ fn detects_codex_shaded_composer_and_agy_unicode_box_with_gutter_clamping() -> R
         TerminalCellPoint { col: 24, row: 1 },
         ClickCursorTrigger::PlainClick,
         safe_context(),
-        true,
-        false,
+        shell_running_cmd(),
         100,
     );
     assert_eq!(
         click_past_text,
         Some(ClickCursorPlan::Immediate(b"\x1b[C".repeat(5)))
     );
+
+    for (top, mid, bot) in [
+        (
+            "┌──────────────────────┐",
+            "│ > square box         │",
+            "└──────────────────────┘",
+        ),
+        (
+            "┏━━━━━━━━━━━━━━━━━━━━━━┓",
+            "┃ > heavy box          ┃",
+            "┗━━━━━━━━━━━━━━━━━━━━━━┛",
+        ),
+        (
+            "╔══════════════════════╗",
+            "║ > double box         ║",
+            "╚══════════════════════╝",
+        ),
+    ] {
+        let box_snap = snapshot_from_lines(
+            &[top, mid, bot],
+            24,
+            TerminalCursor {
+                col: 8,
+                row: 1,
+                visible: true,
+            },
+        );
+        let region = detect_tui_prompt_box_at(&box_snap, 1)
+            .ok_or_else(|| CoreError::backend("test", "expected unicode box family"))?;
+        assert_eq!(region.box_top, 1);
+        assert_eq!(region.box_bottom, 1);
+        assert_eq!(
+            region.row_span(1).map(|s| (s.min_col, s.max_col)),
+            Some((4, 22))
+        );
+    }
     Ok(())
 }
 
 #[test]
-fn soft_wrapped_rows_never_emit_up_down_and_box_top_blocks_up() -> Result<(), CoreError> {
+fn soft_wrapped_rows_never_emit_up_down_and_box_bounds_block_out_of_box_moves()
+-> Result<(), CoreError> {
     let mut wrapped_in_box = snapshot_from_lines(
         &[
             "────────────────────",
@@ -305,7 +388,9 @@ fn soft_wrapped_rows_never_emit_up_down_and_box_top_blocks_up() -> Result<(), Co
             visible: true,
         },
     );
-    wrapped_in_box.row_meta[1].wrapped = true;
+    if let Some(meta) = wrapped_in_box.row_meta.get_mut(1) {
+        meta.wrapped = true;
+    }
 
     let plan = plan_click_cursor_move(
         SessionId::new(1),
@@ -313,8 +398,7 @@ fn soft_wrapped_rows_never_emit_up_down_and_box_top_blocks_up() -> Result<(), Co
         TerminalCellPoint { col: 4, row: 1 },
         ClickCursorTrigger::PlainClick,
         safe_context(),
-        true,
-        false,
+        shell_running_cmd(),
         50,
     );
     let Some(ClickCursorPlan::Immediate(bytes)) = plan else {
@@ -326,7 +410,38 @@ fn soft_wrapped_rows_never_emit_up_down_and_box_top_blocks_up() -> Result<(), Co
     assert!(!bytes.windows(3).any(|w| w == b"\x1b[A" || w == b"\x1b[B"));
     assert!(bytes.starts_with(b"\x1b[D"));
 
-    let box_top_snap = snapshot_from_lines(
+    let mut intermediate_wrap = snapshot_from_lines(
+        &[
+            "────────────────────",
+            "❯ first line",
+            "  wrapped middle row",
+            "  continuation tail",
+            "────────────────────",
+        ],
+        20,
+        TerminalCursor {
+            col: 5,
+            row: 1,
+            visible: true,
+        },
+    );
+    if let Some(meta) = intermediate_wrap.row_meta.get_mut(2) {
+        meta.wrapped = true;
+    }
+    assert_eq!(
+        plan_click_cursor_move(
+            SessionId::new(1),
+            &intermediate_wrap,
+            TerminalCellPoint { col: 5, row: 3 },
+            ClickCursorTrigger::PlainClick,
+            safe_context(),
+            shell_running_cmd(),
+            50,
+        ),
+        None
+    );
+
+    let box_bounds_snap = snapshot_from_lines(
         &[
             "────────────────────",
             "❯ top line",
@@ -343,12 +458,26 @@ fn soft_wrapped_rows_never_emit_up_down_and_box_top_blocks_up() -> Result<(), Co
     assert_eq!(
         plan_click_cursor_move(
             SessionId::new(1),
-            &box_top_snap,
+            &box_bounds_snap,
             TerminalCellPoint { col: 5, row: 0 },
             ClickCursorTrigger::PlainClick,
             safe_context(),
-            true,
-            false,
+            shell_running_cmd(),
+            50,
+        ),
+        None
+    );
+
+    let mut at_bottom = box_bounds_snap;
+    at_bottom.cursor.row = 2;
+    assert_eq!(
+        plan_click_cursor_move(
+            SessionId::new(1),
+            &at_bottom,
+            TerminalCellPoint { col: 5, row: 3 },
+            ClickCursorTrigger::PlainClick,
+            safe_context(),
+            shell_running_cmd(),
             50,
         ),
         None
@@ -357,10 +486,10 @@ fn soft_wrapped_rows_never_emit_up_down_and_box_top_blocks_up() -> Result<(), Co
 }
 
 #[test]
-fn two_phase_move_converges_over_short_intermediate_row_and_aborts_on_row_mismatch()
+fn two_phase_move_converges_over_short_intermediate_row_checks_timeout_boundaries_and_aborts_on_mismatch()
 -> Result<(), CoreError> {
     let rule = "─".repeat(40);
-    let initial = snapshot_from_lines(
+    let mut initial = snapshot_from_lines(
         &[
             rule.as_str(),
             "❯ a very long first line of prompt",
@@ -375,7 +504,6 @@ fn two_phase_move_converges_over_short_intermediate_row_and_aborts_on_row_mismat
             visible: false,
         },
     );
-    let mut initial = initial;
     set_cell_inverse(&mut initial, 1, 30);
 
     let plan = plan_click_cursor_move(
@@ -384,8 +512,7 @@ fn two_phase_move_converges_over_short_intermediate_row_and_aborts_on_row_mismat
         TerminalCellPoint { col: 25, row: 3 },
         ClickCursorTrigger::PlainClick,
         safe_context(),
-        true,
-        false,
+        shell_running_cmd(),
         1_000,
     )
     .ok_or_else(|| CoreError::backend("test", "expected 2-phase plan"))?;
@@ -401,6 +528,11 @@ fn two_phase_move_converges_over_short_intermediate_row_and_aborts_on_row_mismat
     };
     assert_eq!(initial_bytes, b"\x1b[B\x1b[B");
     assert_eq!(pending.deadline_ms, 1_000 + PENDING_CURSOR_MOVE_TIMEOUT_MS);
+
+    assert_eq!(
+        evaluate_pending_cursor_move(&pending, &initial, safe_context(), 1_020),
+        PendingCursorResolution::Waiting
+    );
 
     let mut redrawn = snapshot_from_lines(
         &[
@@ -419,8 +551,24 @@ fn two_phase_move_converges_over_short_intermediate_row_and_aborts_on_row_mismat
     );
     set_cell_inverse(&mut redrawn, 3, 4);
 
-    let phase2 = resolve_pending_cursor_move(&pending, &redrawn, safe_context(), 1_050);
-    assert_eq!(phase2, Some(b"\x1b[C".repeat(21)));
+    assert_eq!(
+        resolve_pending_cursor_move(
+            &pending,
+            &redrawn,
+            safe_context(),
+            1_000 + PENDING_CURSOR_MOVE_TIMEOUT_MS - 1,
+        ),
+        Some(b"\x1b[C".repeat(21))
+    );
+    assert_eq!(
+        resolve_pending_cursor_move(
+            &pending,
+            &redrawn,
+            safe_context(),
+            1_000 + PENDING_CURSOR_MOVE_TIMEOUT_MS,
+        ),
+        None
+    );
 
     let mut wrong_row = snapshot_from_lines(
         &[
@@ -439,24 +587,18 @@ fn two_phase_move_converges_over_short_intermediate_row_and_aborts_on_row_mismat
     );
     set_cell_inverse(&mut wrong_row, 2, 4);
     assert_eq!(
-        resolve_pending_cursor_move(&pending, &wrong_row, safe_context(), 1_050),
-        None
+        evaluate_pending_cursor_move(&pending, &wrong_row, safe_context(), 1_050),
+        PendingCursorResolution::Abort
     );
-
     assert_eq!(
-        resolve_pending_cursor_move(
-            &pending,
-            &redrawn,
-            safe_context(),
-            1_000 + PENDING_CURSOR_MOVE_TIMEOUT_MS,
-        ),
+        resolve_pending_cursor_move(&pending, &wrong_row, safe_context(), 1_050),
         None
     );
     Ok(())
 }
 
 #[test]
-fn runtime_fixes_osc133_c_lockout_for_harnesses_blocks_non_tui_commands_and_cancels_pending_moves()
+fn runtime_fixes_osc133_c_lockout_survives_same_size_resize_and_spinner_ticks_and_cancels_correctly()
 -> Result<(), CoreError> {
     let (mut runtime, session_id) = build_sim_runtime(40, 8)?;
     let rule = "─".repeat(36);
@@ -503,6 +645,15 @@ fn runtime_fixes_osc133_c_lockout_for_harnesses_blocks_non_tui_commands_and_canc
         runtime.next_timer_deadline_ms(100),
         Some(100 + PENDING_CURSOR_MOVE_TIMEOUT_MS)
     );
+
+    runtime.resize_viewport(TerminalSize::new(40, 8, 8, 16)?)?;
+    assert!(runtime.has_pending_cursor_move());
+
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b[1;1HAgent output ...".to_vec())?;
+    runtime.pump_events_at(120)?;
+    assert!(runtime.has_pending_cursor_move());
 
     let redraw_after_down = "\x1b[3;1H❯ first line of prompt\
          \x1b[5;1H  th\x1b[7mi\x1b[27mrd line long text here";
@@ -732,26 +883,35 @@ fn cmd_line_editing_shortcuts_emit_emacs_bytes_on_primary_and_ignore_alternate_s
         },
         palette: TerminalPalette::default(),
     };
-    osc_snap.cells[0] = TerminalCell {
-        glyph: CellGlyph::from_char('$'),
-        semantic_content: CellSemanticContent::Prompt,
-        ..TerminalCell::blank()
-    };
-    osc_snap.cells[2] = TerminalCell {
-        glyph: CellGlyph::from_char('h'),
-        semantic_content: CellSemanticContent::Input,
-        ..TerminalCell::blank()
-    };
+    if let Some(cell) = osc_snap.cells.get_mut(0) {
+        *cell = TerminalCell {
+            glyph: CellGlyph::from_char('$'),
+            semantic_content: CellSemanticContent::Prompt,
+            ..TerminalCell::blank()
+        };
+    }
+    if let Some(cell) = osc_snap.cells.get_mut(2) {
+        *cell = TerminalCell {
+            glyph: CellGlyph::from_char('h'),
+            semantic_content: CellSemanticContent::Input,
+            ..TerminalCell::blank()
+        };
+    }
     assert_eq!(
-        detect_prompt_region(&osc_snap, 0, ClickCursorTrigger::PlainClick, true, true)
-            .map(|r| r.layer),
+        detect_prompt_region(
+            &osc_snap,
+            0,
+            ClickCursorTrigger::PlainClick,
+            shell_at_prompt()
+        )
+        .map(|r| r.layer),
         Some(PromptRegionLayer::Osc133)
     );
     Ok(())
 }
 
 #[test]
-fn verifies_hard_safety_gates_decckm_echoed_boxes_all_box_families_and_osc133_multiline()
+fn verifies_hard_safety_gates_decckm_echoed_boxes_osc133_boundaries_and_shaded_inverse_edges()
 -> Result<(), CoreError> {
     let heavy_rule = "━".repeat(30);
     let double_rule = "═".repeat(30);
@@ -782,8 +942,7 @@ fn verifies_hard_safety_gates_decckm_echoed_boxes_all_box_families_and_osc133_mu
             TerminalCellPoint { col: 5, row: 1 },
             ClickCursorTrigger::PlainClick,
             safe_context(),
-            true,
-            false,
+            shell_running_cmd(),
             100,
         ),
         None
@@ -796,9 +955,8 @@ fn verifies_hard_safety_gates_decckm_echoed_boxes_all_box_families_and_osc133_mu
         Some((0, 29))
     );
 
-    let (active_region, active_cursor) =
-        code_buddy_core::detect_active_prompt_region(&echoed_and_live)
-            .ok_or_else(|| CoreError::backend("test", "expected active prompt region"))?;
+    let (active_region, active_cursor) = detect_active_prompt_region(&echoed_and_live)
+        .ok_or_else(|| CoreError::backend("test", "expected active prompt region"))?;
     assert_eq!(active_region.box_top, 5);
     assert_eq!(active_region.box_bottom, 6);
     assert_eq!(
@@ -822,8 +980,7 @@ fn verifies_hard_safety_gates_decckm_echoed_boxes_all_box_families_and_osc133_mu
         TerminalCellPoint { col: 5, row: 6 },
         ClickCursorTrigger::OptionClick,
         decckm_ctx,
-        true,
-        false,
+        shell_running_cmd(),
         100,
     )
     else {
@@ -876,8 +1033,7 @@ fn verifies_hard_safety_gates_decckm_echoed_boxes_all_box_families_and_osc133_mu
                 TerminalCellPoint { col: 5, row: 6 },
                 ClickCursorTrigger::OptionClick,
                 blocked_ctx,
-                true,
-                false,
+                shell_running_cmd(),
                 100,
             ),
             None
@@ -893,8 +1049,8 @@ fn verifies_hard_safety_gates_decckm_echoed_boxes_all_box_families_and_osc133_mu
         g: 0x24,
         b: 0x30,
     };
-    let mut shaded_inverse = snapshot_from_lines(
-        &["  › shaded line one", "    shaded line two"],
+    let mut shaded_flush_left = snapshot_from_lines(
+        &["› shaded line one", "shaded line two"],
         30,
         TerminalCursor {
             col: 0,
@@ -902,23 +1058,86 @@ fn verifies_hard_safety_gates_decckm_echoed_boxes_all_box_families_and_osc133_mu
             visible: false,
         },
     );
-    shade_row_range(&mut shaded_inverse, 0, 0, 29, shade);
-    shade_row_range(&mut shaded_inverse, 1, 0, 29, shade);
-    if let Some(cell) = shaded_inverse
-        .row_cells_mut(0)
-        .and_then(|row| row.get_mut(8))
+    shade_row_range(&mut shaded_flush_left, 0, 0, 29, shade);
+    shade_row_range(&mut shaded_flush_left, 1, 0, 29, shade);
+    if let Some(cell) = shaded_flush_left
+        .row_cells_mut(1)
+        .and_then(|row| row.get_mut(0))
     {
         cell.style.bg = None;
         cell.style.inverse = true;
     }
-    let shaded_region = detect_tui_prompt_box_at(&shaded_inverse, 1)
-        .ok_or_else(|| CoreError::backend("test", "expected shaded box with inverse cursor"))?;
+    let shaded_region = detect_tui_prompt_box_at(&shaded_flush_left, 1)
+        .ok_or_else(|| CoreError::backend("test", "expected shaded box with flush-left inverse"))?;
     assert_eq!(
-        locate_effective_cursor(&shaded_inverse, &shaded_region),
+        locate_effective_cursor(&shaded_flush_left, &shaded_region),
         Some(EffectiveCursor {
-            point: TerminalCellPoint { col: 8, row: 0 },
+            point: TerminalCellPoint { col: 0, row: 1 },
             source: CursorSource::SoftwareInverse,
         })
+    );
+
+    let mut back_to_back_shell = snapshot_from_lines(
+        &["$ cd foo", "$ echo bar"],
+        20,
+        TerminalCursor {
+            col: 10,
+            row: 1,
+            visible: true,
+        },
+    );
+    for row in 0..=1 {
+        for col in 0..2 {
+            if let Some(cell) = back_to_back_shell
+                .row_cells_mut(row)
+                .and_then(|r| r.get_mut(col))
+            {
+                cell.semantic_content = CellSemanticContent::Prompt;
+            }
+        }
+        for col in 2..10 {
+            if let Some(cell) = back_to_back_shell
+                .row_cells_mut(row)
+                .and_then(|r| r.get_mut(col))
+            {
+                cell.semantic_content = CellSemanticContent::Input;
+            }
+        }
+    }
+    assert_eq!(detect_osc133_prompt_region(&back_to_back_shell, 0), None);
+    assert_eq!(
+        plan_click_cursor_move(
+            SessionId::new(2),
+            &back_to_back_shell,
+            TerminalCellPoint { col: 4, row: 0 },
+            ClickCursorTrigger::PlainClick,
+            safe_context(),
+            shell_at_prompt(),
+            200,
+        ),
+        None
+    );
+
+    let untagged_prompt = snapshot_from_lines(
+        &["$ echo after clear"],
+        24,
+        TerminalCursor {
+            col: 18,
+            row: 0,
+            visible: true,
+        },
+    );
+    assert_eq!(
+        plan_click_cursor_move(
+            SessionId::new(2),
+            &untagged_prompt,
+            TerminalCellPoint { col: 5, row: 0 },
+            ClickCursorTrigger::PlainClick,
+            safe_context(),
+            shell_at_prompt(),
+            200,
+        ),
+        Some(ClickCursorPlan::Immediate(b"\x1b[D".repeat(13)))
     );
 
     let mut osc_multiline = snapshot_from_lines(
@@ -954,8 +1173,7 @@ fn verifies_hard_safety_gates_decckm_echoed_boxes_all_box_families_and_osc133_mu
         TerminalCellPoint { col: 8, row: 1 },
         ClickCursorTrigger::PlainClick,
         safe_context(),
-        true,
-        true,
+        shell_at_prompt(),
         200,
     )
     else {
@@ -972,6 +1190,15 @@ fn verifies_hard_safety_gates_decckm_echoed_boxes_all_box_families_and_osc133_mu
         resolve_pending_cursor_move(&osc_pending, &osc_multiline, safe_context(), 240),
         Some(b"\x1b[C".repeat(3))
     );
+
+    let mut sim_term = SimTerminalBackend::new(TerminalSize::new(20, 2, 8, 16)?);
+    sim_term.feed_bytes(b"\x1b[38;2;7;0;42mA")?;
+    let sgr_snap = sim_term.snapshot()?;
+    let cell_a = sgr_snap
+        .cell(0, 0)
+        .ok_or_else(|| CoreError::backend("test", "missing cell A"))?;
+    assert!(!cell_a.style.inverse);
+    assert_eq!(cell_a.style.bg, None);
     Ok(())
 }
 
