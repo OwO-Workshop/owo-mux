@@ -3262,3 +3262,34 @@ fn tickets_state_snapshot_serializes_sync_phase_progress_repo_and_timestamp() ->
 
     Ok(())
 }
+
+#[test]
+fn get_state_exposes_tmux_hosts_synced_readiness_flag() -> Result<(), Box<dyn std::error::Error>> {
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let default_state = sim.execute(ControlCommand::GetState)?;
+    assert_eq!(
+        default_state
+            .get("tmux_hosts_synced")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    sim.set_tmux_hosts_synced(false);
+    let syncing_state = sim.execute(ControlCommand::GetState)?;
+    assert_eq!(
+        syncing_state
+            .get("tmux_hosts_synced")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    sim.set_tmux_hosts_synced(true);
+    let synced_state = sim.execute(ControlCommand::GetState)?;
+    assert_eq!(
+        synced_state
+            .get("tmux_hosts_synced")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    Ok(())
+}

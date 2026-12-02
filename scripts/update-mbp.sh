@@ -43,6 +43,7 @@ SOCKET_PATH="${CODE_BUDDY_SOCKET:-}"
 PS_BIN="${CODE_BUDDY_PS_BIN:-ps}"
 QUIT_TIMEOUT_SECS="${CODE_BUDDY_QUIT_TIMEOUT_SECS:-10}"
 HEALTH_TIMEOUT_SECS="${CODE_BUDDY_HEALTH_TIMEOUT_SECS:-15}"
+TMUX_SYNC_TIMEOUT_SECS="${CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS:-8}"
 FORCE_RESTORE=0
 NO_RESTART=0
 ALLOW_ORCHESTRATE=0
@@ -101,8 +102,8 @@ if [[ -z "${PULL_SOURCE}" || -z "${DEST_DIR}" ]]; then
     echo "error: pull source and destination must be non-empty" >&2
     exit 1
 fi
-if [[ ! "${QUIT_TIMEOUT_SECS}" =~ ^[0-9]+$ || ! "${HEALTH_TIMEOUT_SECS}" =~ ^[0-9]+$ ]]; then
-    echo "error: timeout settings must be non-negative integers (quit=${QUIT_TIMEOUT_SECS}, health=${HEALTH_TIMEOUT_SECS})" >&2
+if [[ ! "${QUIT_TIMEOUT_SECS}" =~ ^[0-9]+$ || ! "${HEALTH_TIMEOUT_SECS}" =~ ^[0-9]+$ || ! "${TMUX_SYNC_TIMEOUT_SECS}" =~ ^[0-9]+$ ]]; then
+    echo "error: timeout settings must be non-negative integers (quit=${QUIT_TIMEOUT_SECS}, health=${HEALTH_TIMEOUT_SECS}, tmux_sync=${TMUX_SYNC_TIMEOUT_SECS})" >&2
     exit 2
 fi
 
@@ -232,7 +233,53 @@ if [[ "${NO_RESTART}" -eq 0 && -n "${pre_bin}" ]]; then
     fi
 fi
 
-# Capture session snapshot in memory first; only write to SNAPSHOT_FILE when restarting and non-empty (or no prior snapshot).
+# Wait up to TMUX_SYNC_TIMEOUT_SECS for persistent local/remote tmux hosts to finish initial pane adoption.
+wait_for_tmux_hosts_synced() {
+    local bin="$1"
+    local sync_deadline=$((SECONDS + TMUX_SYNC_TIMEOUT_SECS))
+    while true; do
+        local state_out=""
+        local state_status=0
+        state_out="$("${bin}" ctl state ${socket_args[@]+"${socket_args[@]}"} 2>&1)" || state_status=$?
+        if [[ "${state_status}" -eq 0 ]]; then
+            local sync_probe
+            sync_probe="$(
+                STATE_JSON="${state_out}" python3 -I - <<'PY'
+import json, os
+raw = os.environ.get("STATE_JSON", "").strip()
+try:
+    data = json.loads(raw)
+except json.JSONDecodeError:
+    print("retry")
+    raise SystemExit(0)
+if not isinstance(data, dict) or "tmux_hosts_synced" not in data:
+    print("unsupported")
+elif data["tmux_hosts_synced"] is True:
+    print("synced")
+else:
+    print("pending")
+PY
+            )"
+            if [[ "${sync_probe}" == "synced" || "${sync_probe}" == "unsupported" ]]; then
+                return 0
+            fi
+        else
+            local lower_err
+            lower_err="$(printf '%s' "${state_out}" | tr '[:upper:]' '[:lower:]')"
+            if [[ "${lower_err}" == *"ctl"* && ( "${lower_err}" == *"unknown argument"* || "${lower_err}" == *"unknown subcommand"* || "${lower_err}" == *"unrecognized"* ) ]]; then
+                return 0
+            fi
+        fi
+
+        if (( SECONDS >= sync_deadline )); then
+            echo "Note: timed out after ${TMUX_SYNC_TIMEOUT_SECS}s waiting for tmux_hosts_synced; proceeding with restore."
+            return 0
+        fi
+        sleep 0.25
+    done
+}
+
+# Capture session snapshot in memory first; write atomically to SNAPSHOT_FILE once restarting.
 snapshot_count=0
 snapshot_json=""
 if [[ "${NO_RESTART}" -eq 0 ]]; then
@@ -275,9 +322,8 @@ if [[ "${NO_RESTART}" -eq 1 ]]; then
     exit 0
 fi
 
-# Persist snapshot atomically without clobbering a prior non-empty snapshot on a 0-session retry.
-if (( snapshot_count > 0 )) || [[ ! -f "${SNAPSHOT_FILE}" ]]; then
-    SNAPSHOT_JSON="${snapshot_json}" python3 -I - "${SNAPSHOT_FILE}" <<'PY'
+# Persist the freshly captured snapshot atomically (including 0-session empty snapshots so old sessions never resurrect).
+SNAPSHOT_JSON="${snapshot_json}" python3 -I - "${SNAPSHOT_FILE}" <<'PY'
 import os, pathlib, sys, tempfile
 target = pathlib.Path(sys.argv[1])
 target.parent.mkdir(parents=True, exist_ok=True)
@@ -299,21 +345,7 @@ except Exception:
         pass
     raise
 PY
-    echo "Snapshotted ${snapshot_count} session(s) to ${SNAPSHOT_FILE}"
-else
-    echo "Captured 0 live sessions; preserving existing snapshot at ${SNAPSHOT_FILE}"
-    snapshot_count="$(
-        python3 -I - "${SNAPSHOT_FILE}" <<'PY'
-import json, pathlib, sys
-try:
-    data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-    sessions = data if isinstance(data, list) else data.get("sessions", [])
-    print(len(sessions) if isinstance(sessions, list) else 0)
-except (OSError, json.JSONDecodeError):
-    print(0)
-PY
-    )"
-fi
+echo "Snapshotted ${snapshot_count} session(s) to ${SNAPSHOT_FILE}"
 
 if is_app_running "${NEW_BIN}"; then
     echo "Stopping running Code Buddy cleanly..."
@@ -368,6 +400,7 @@ fi
 echo "Code Buddy is healthy."
 
 if (( snapshot_count > 0 )) || [[ "${FORCE_RESTORE}" -eq 1 ]]; then
+    wait_for_tmux_hosts_synced "${NEW_BIN}"
     restore_args=(restore --from "${SNAPSHOT_FILE}" --code-buddy "${NEW_BIN}")
     if [[ -n "${SOCKET_PATH}" ]]; then
         restore_args+=(--socket "${SOCKET_PATH}")

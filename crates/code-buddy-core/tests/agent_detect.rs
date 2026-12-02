@@ -643,6 +643,7 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
         buddies: &buddies,
         now_ms: 0,
         host_statuses: &host_statuses,
+        tmux_hosts_synced: true,
         theme_preset: ThemePreset::default(),
         theme_colors: ThemeColors::from_preset(ThemePreset::default()),
         wasm_panels: &wasm_panels,

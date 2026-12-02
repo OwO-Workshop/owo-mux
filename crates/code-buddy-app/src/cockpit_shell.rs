@@ -1304,6 +1304,10 @@ impl CockpitShell {
             ControlCommand::GetState => {
                 let controller = self.runtime.controller();
                 let host_statuses = self.build_host_connection_statuses();
+                let configured_tmux_hosts =
+                    self.runtime.session_backend().configured_tmux_host_ids();
+                let tmux_hosts_synced =
+                    are_all_tmux_hosts_synced(&configured_tmux_hosts, &self.pruned_remote_hosts);
                 let keep_alive_summary = self
                     .keep_alive
                     .summary(controller.hosts(), controller.sessions());
@@ -1314,6 +1318,7 @@ impl CockpitShell {
                     buddies: &self.buddies.controller,
                     now_ms: self.elapsed_ms(),
                     host_statuses: &host_statuses,
+                    tmux_hosts_synced,
                     theme_preset: self.theme_preset,
                     theme_colors: self.theme_colors,
                     wasm_panels: &self.registered_wasm_panels,
@@ -8475,6 +8480,16 @@ fn resolve_adopted_pane_title(
     pane.display_title()
 }
 
+/// Returns `true` once every configured persistent `tmux` Host has completed initial `list-panes` pane adoption.
+fn are_all_tmux_hosts_synced(
+    configured_tmux_hosts: &[HostId],
+    adopted_synced_hosts: &HashSet<HostId>,
+) -> bool {
+    configured_tmux_hosts
+        .iter()
+        .all(|host_id| adopted_synced_hosts.contains(host_id))
+}
+
 /// Attaches durable `"tmux_pane_id"` (`String` or `Null`) onto a serialized Session JSON object.
 fn attach_tmux_pane_id_to_session_object(payload: &mut JsonValue, tmux_pane_id: Option<String>) {
     if let JsonValue::Object(map) = payload {
@@ -9778,6 +9793,64 @@ mod tests {
                 .and_then(|obj| obj.get("tmux_pane_id")),
             Some(&JsonValue::String("%7".into()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn are_all_tmux_hosts_synced_requires_every_configured_tmux_host() -> Result<(), CoreError> {
+        let mbp = HostId::new("mbp");
+        let mini = HostId::new("mini");
+
+        let empty_adopted = HashSet::new();
+        assert!(are_all_tmux_hosts_synced(&[], &empty_adopted));
+
+        let configured = vec![mbp.clone(), mini.clone()];
+        assert!(!are_all_tmux_hosts_synced(&configured, &empty_adopted));
+
+        let mut partial = HashSet::new();
+        partial.insert(mbp.clone());
+        assert!(!are_all_tmux_hosts_synced(&configured, &partial));
+
+        partial.insert(mini.clone());
+        assert!(are_all_tmux_hosts_synced(&configured, &partial));
+
+        struct IdleTmuxTransport;
+        impl crate::remote_tmux::TmuxTransport for IdleTmuxTransport {
+            fn connect(
+                &mut self,
+            ) -> Result<crate::remote_tmux::TmuxTransportConnection, CoreError> {
+                Err(CoreError::backend("idle test transport", "offline"))
+            }
+        }
+
+        let pty_only = MultiHostSessionBackend::new(
+            mbp.clone(),
+            crate::local_pty::LocalPtySessionBackend::new(),
+        );
+        assert!(pty_only.configured_tmux_host_ids().is_empty());
+
+        let local_cfg = code_buddy_core::LocalHostConfig::new(mbp.clone(), "MacBook Pro")
+            .map_err(CoreError::from)?;
+        let local_tmux = RemoteTmuxSessionBackend::with_local_transport(
+            &local_cfg,
+            IdleTmuxTransport,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )?;
+        let remote_cfg = code_buddy_core::RemoteHostConfig::new(mini.clone(), "Mac Mini", "mini")
+            .map_err(CoreError::from)?;
+        let remote_tmux = RemoteTmuxSessionBackend::with_transport(
+            remote_cfg,
+            IdleTmuxTransport,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )?;
+        let mut with_both = MultiHostSessionBackend::with_local_backend(
+            mbp.clone(),
+            LocalSessionBackend::Tmux(local_tmux),
+        );
+        with_both.add_remote_host(mini.clone(), remote_tmux);
+        assert_eq!(with_both.configured_tmux_host_ids(), vec![mbp, mini]);
         Ok(())
     }
 
