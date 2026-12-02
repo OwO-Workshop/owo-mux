@@ -48,6 +48,31 @@ fn standard_pack_renders_anti_aliased_64x64_bgra_frames_for_all_companions_poses
                     bgra[3], 0,
                     "{buddy:?} {pose:?} frame {frame_index} top-left corner should stay transparent"
                 );
+                let dim = STANDARD_SPRITE_PIXEL_DIM as usize;
+                for x in 0..dim {
+                    assert_eq!(
+                        bgra[x * 4 + 3],
+                        0,
+                        "{buddy:?} {pose:?} frame {frame_index} clipped top border at x={x}"
+                    );
+                    assert_eq!(
+                        bgra[((dim - 1) * dim + x) * 4 + 3],
+                        0,
+                        "{buddy:?} {pose:?} frame {frame_index} clipped bottom border at x={x}"
+                    );
+                }
+                for y in 0..dim {
+                    assert_eq!(
+                        bgra[(y * dim) * 4 + 3],
+                        0,
+                        "{buddy:?} {pose:?} frame {frame_index} clipped left border at y={y}"
+                    );
+                    assert_eq!(
+                        bgra[(y * dim + (dim - 1)) * 4 + 3],
+                        0,
+                        "{buddy:?} {pose:?} frame {frame_index} clipped right border at y={y}"
+                    );
+                }
 
                 if frame_index == 0 {
                     pose_frame_zeros.insert(bgra.clone());

@@ -9,9 +9,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use code_buddy_app::buddy_sprites::BuddySpriteAtlas;
+use code_buddy_app::standard_pack::render_standard_buddy_bgra;
 use code_buddy_core::{
     BuddyPose, BuddySpecies, BuddyStateController, CockpitController, CustomSpriteGrid, Host,
-    HostId, SessionStatus,
+    HostId, STANDARD_BUDDY_FRAME_COUNT, SessionStatus, StandardBuddy,
 };
 use common::{MS_PER_SEC, NS_PER_US, US_PER_SEC, percentile_f64};
 
@@ -73,6 +74,23 @@ fn warm_full_atlas() -> Result<(f64, usize), Box<dyn Error>> {
     Ok((elapsed_ms, total_frames))
 }
 
+/// Rasterizes all 8 `StandardBuddy::ALL` x 4 `BuddyPose::ALL` x 8 frames via pure-Rust analytical SDFs.
+fn bench_standard_pack_sdf() -> (f64, usize) {
+    let mut total_frames = 0usize;
+    let start = Instant::now();
+    for buddy in StandardBuddy::ALL {
+        for pose in BuddyPose::ALL {
+            for frame_index in 0..STANDARD_BUDDY_FRAME_COUNT {
+                let bgra = render_standard_buddy_bgra(buddy, pose, frame_index);
+                black_box(bgra);
+                total_frames += 1;
+            }
+        }
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * MS_PER_SEC;
+    (elapsed_ms, total_frames)
+}
+
 /// Builds a 10-session `CockpitController` spanning local (`mbp`) and remote (`mini`) hosts.
 fn build_ten_session_controller() -> Result<CockpitController, Box<dyn Error>> {
     let local_id = HostId::new("mbp");
@@ -122,6 +140,21 @@ fn run() -> Result<(), Box<dyn Error>> {
         first_cold_ms,
         warm_median_ms,
         (warm_median_ms * US_PER_MS) / (frame_count.max(1) as f64),
+    );
+
+    let mut standard_samples_ms = Vec::with_capacity(ATLAS_WARM_ITERS);
+    let mut standard_frame_count = 0usize;
+    for _ in 0..ATLAS_WARM_ITERS {
+        let (elapsed_ms, frames) = bench_standard_pack_sdf();
+        standard_frame_count = frames;
+        standard_samples_ms.push(elapsed_ms);
+    }
+    let standard_median_ms = percentile_f64(&standard_samples_ms, P50);
+    println!(
+        "{:<34} median_all={:>7.2} ms  ({standard_frame_count} frames, {:.1} us/frame)",
+        "standard_pack_sdf_8x4x8",
+        standard_median_ms,
+        (standard_median_ms * US_PER_MS) / (standard_frame_count.max(1) as f64),
     );
 
     let custom_rgba = make_custom_rgba(CUSTOM_SPRITE_DIM, CUSTOM_SPRITE_DIM, CUSTOM_SPRITE_SEED);

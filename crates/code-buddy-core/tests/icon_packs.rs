@@ -1,16 +1,16 @@
 #![cfg(feature = "sim")]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use code_buddy_core::{
     BUDDY_ANIMATION_FRAME_COUNT, BuddyError, BuddyIconId, BuddyPose, BuddySpecies,
     BuddySpriteCommand, BuddyStateController, CockpitController, CockpitRuntime, ControlCommand,
-    CoreError, Host, HostId, IconPackId, PersistedSession, PersistedSessionsState,
-    STANDARD_BUDDY_FRAME_COUNT, SessionIconContext, SessionStatus, SimSessionBackend,
-    SimTerminalBackend, StandardBuddy, TYPING_FRAME_DURATION_MS, TerminalSize,
-    apply_buddy_sprite_command, apply_restored_session_metadata, capture_persisted_sessions,
-    frame_index_for_icon_at, frame_index_for_icon_session, parse_sessions_state,
-    serialize_session_payload, serialize_sessions_state,
+    ControlError, CoreError, Host, HostId, IconPackId, JsonValue, McpPolicy, McpServer,
+    PersistedSession, PersistedSessionsState, STANDARD_BUDDY_FRAME_COUNT, SessionIconContext,
+    SessionStatus, SimSessionBackend, SimTerminalBackend, StandardBuddy, TYPING_FRAME_DURATION_MS,
+    TerminalSize, apply_buddy_sprite_command, apply_restored_session_metadata,
+    capture_persisted_sessions, frame_index_for_icon_at, frame_index_for_icon_session,
+    parse_sessions_state, serialize_session_payload, serialize_sessions_state,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -139,7 +139,7 @@ fn icon_pack_registry_covers_both_packs_unique_dense_indices_and_wire_id_round_t
     );
     assert_eq!(
         BuddyIconId::parse_wire_id("fitness_frenzy:nope"),
-        Err(BuddyError::UnknownSpeciesName("nope".into()))
+        Err(BuddyError::UnknownIconId("fitness_frenzy:nope".into()))
     );
     Ok(())
 }
@@ -185,7 +185,6 @@ fn live_pack_switch_reskins_non_overridden_sessions_respects_priority_and_update
     let mut buddies = BuddyStateController::new();
     assert_eq!(buddies.active_pack(), IconPackId::FitnessFrenzy);
 
-    // Pin s2 explicitly to a Fitness Frenzy species and s3 to a custom RGBA grid.
     buddies.set_icon_override(s2, BuddyIconId::FitnessFrenzy(BuddySpecies::Diamond));
     buddies.set_custom_sprite(s3, 4, 4, vec![255u8; 4 * 4 * 4])?;
 
@@ -206,7 +205,6 @@ fn live_pack_switch_reskins_non_overridden_sessions_respects_priority_and_update
 
     let ff_sig = buddies.frame_signature(&controller, 0);
 
-    // Switching active pack live re-skins s1 immediately, leaves s2 pinned and s3 custom.
     buddies.set_active_pack(IconPackId::CodeBuddyStandard);
     assert_eq!(buddies.active_pack(), IconPackId::CodeBuddyStandard);
 
@@ -224,7 +222,53 @@ fn live_pack_switch_reskins_non_overridden_sessions_respects_priority_and_update
     let std_sig = buddies.frame_signature(&controller, 0);
     assert_ne!(ff_sig, std_sig);
 
-    // Clearing s2's override resets it to active_pack's slot 1 (StandardBuddy::Pill).
+    let reference_signature = |buddies: &BuddyStateController, now_ms: u64| -> u64 {
+        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0100_0000_01b3;
+        let fold_bytes = |mut h: u64, bytes: &[u8]| -> u64 {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(PRIME);
+            }
+            h
+        };
+        let fold_u64 = |h: u64, v: u64| fold_bytes(h, &v.to_le_bytes());
+        let fold_str = |h: u64, s: &str| fold_bytes(fold_u64(h, s.len() as u64), s.as_bytes());
+        let fold_opt = |h: u64, opt: Option<&str>| match opt {
+            None => fold_bytes(h, &[0]),
+            Some(s) => fold_str(fold_bytes(h, &[1]), s),
+        };
+        let views = buddies.project_buddies(&controller, now_ms);
+        let mut h = fold_u64(OFFSET, views.len() as u64);
+        for view in &views {
+            h = fold_u64(h, view.session_id.raw());
+            h = fold_u64(h, view.pose.index() as u64);
+            let frame = if view.custom_sprite.is_some() {
+                0
+            } else {
+                view.frame_index as u64
+            };
+            h = fold_u64(h, frame);
+            h = fold_u64(h, view.icon.dense_index() as u64);
+            match view.custom_sprite.as_ref() {
+                None => h = fold_bytes(h, &[0]),
+                Some(grid) => h = fold_u64(fold_bytes(h, &[1]), grid.content_hash()),
+            }
+            h = fold_u64(h, u64::from(view.is_active));
+            h = fold_u64(h, u64::from(view.unread_attention));
+            h = fold_str(h, &view.pill_label);
+            h = fold_opt(h, view.note.as_deref());
+            h = fold_opt(h, view.lid_safe_badge.as_deref());
+        }
+        h
+    };
+    for now_ms in [0, TYPING_FRAME_DURATION_MS, TYPING_FRAME_DURATION_MS * 3] {
+        assert_eq!(
+            buddies.frame_signature(&controller, now_ms),
+            reference_signature(&buddies, now_ms)
+        );
+    }
+
     buddies.clear_sprite_override(s2);
     assert!(!buddies.has_sprite_override(s2));
     let after_clear = buddies.project_buddies(&controller, 0);
@@ -233,7 +277,6 @@ fn live_pack_switch_reskins_non_overridden_sessions_respects_priority_and_update
         BuddyIconId::CodeBuddyStandard(StandardBuddy::Pill)
     );
 
-    // Clearing all sprite overrides resets s3's custom sprite while keeping any custom note.
     buddies.set_note(s3, Some("keep me".into()))?;
     buddies.set_icon_override(s1, BuddyIconId::CodeBuddyStandard(StandardBuddy::Ghost));
     buddies.clear_all_sprite_overrides();
@@ -251,7 +294,6 @@ fn live_pack_switch_reskins_non_overridden_sessions_respects_priority_and_update
         BuddyIconId::CodeBuddyStandard(StandardBuddy::Spark)
     );
 
-    // Icon frame helpers match deterministic boundaries for StandardBuddy.
     let orb = BuddyIconId::CodeBuddyStandard(StandardBuddy::Orbit);
     assert_eq!(frame_index_for_icon_at(orb, BuddyPose::Typing, 0), 0);
     assert_eq!(
@@ -272,7 +314,7 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_preserves_legacy_buddy_sp
     let mut buddies = BuddyStateController::new();
     buddies.set_active_pack(IconPackId::CodeBuddyStandard);
 
-    let s1 = runtime.spawn_local_session("Default Standard".into(), None)?;
+    let _s1 = runtime.spawn_local_session("Default Standard".into(), None)?;
     let s2 = runtime.spawn_local_session("Pinned Standard".into(), None)?;
     let s3 = runtime.spawn_local_session("Pinned FF".into(), None)?;
 
@@ -299,7 +341,6 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_preserves_legacy_buddy_sp
     let parsed = parse_sessions_state(&json)?;
     assert_eq!(parsed, captured);
 
-    // Restore onto a fresh runtime with CodeBuddyStandard active.
     let mut restored_runtime = build_sim_runtime()?;
     let mut restored_buddies = BuddyStateController::new();
     restored_buddies.set_active_pack(IconPackId::CodeBuddyStandard);
@@ -325,12 +366,11 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_preserves_legacy_buddy_sp
         Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Gold))
     );
 
-    // Legacy sessions.json without buddy_icon plus unknown future buddy_icon both degrade cleanly.
     let legacy_and_future = r#"{
         "version": 1,
         "sessions": [
             {"host_id": "mbp", "title": "Legacy", "buddy_species": "diamond", "active": true},
-            {"host_id": "mbp", "title": "Future", "buddy_icon": "future_pack:nebula", "active": false}
+            {"host_id": "mbp", "title": "Future", "buddy_species": "gold", "buddy_icon": "future_pack:nebula", "active": false}
         ]
     }"#;
     let decoded = parse_sessions_state(legacy_and_future)?;
@@ -340,15 +380,38 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_preserves_legacy_buddy_sp
     );
     assert_eq!(decoded.sessions[0].buddy_icon, None);
     assert_eq!(decoded.sessions[1].buddy_icon, None);
+    assert_eq!(decoded.sessions[1].buddy_species, None);
 
-    // Explicit PersistedSession with buddy_icon overrides legacy buddy_species on restore.
+    let mut legacy_runtime = build_sim_runtime()?;
+    let mut legacy_buddies = BuddyStateController::new();
+    legacy_buddies.set_active_pack(IconPackId::CodeBuddyStandard);
+    let l1 = legacy_runtime.spawn_local_session("Legacy".into(), None)?;
+    let l2 = legacy_runtime.spawn_local_session("Future".into(), None)?;
+    apply_restored_session_metadata(
+        &mut legacy_runtime,
+        &mut legacy_buddies,
+        l1,
+        &decoded.sessions[0],
+    )?;
+    apply_restored_session_metadata(
+        &mut legacy_runtime,
+        &mut legacy_buddies,
+        l2,
+        &decoded.sessions[1],
+    )?;
+    assert_eq!(
+        legacy_buddies.icon_override(l1),
+        Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Diamond))
+    );
+    assert!(!legacy_buddies.has_sprite_override(l2));
+
     let mixed = PersistedSessionsState {
         sessions: vec![PersistedSession {
             host_id: HostId::new("mbp"),
             title: "Mixed".into(),
             working_directory: None,
             linked_ticket_id: None,
-            buddy_species: Some(BuddySpecies::Mumbo),
+            buddy_species: Some(BuddySpecies::Gold),
             buddy_icon: Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Orbit)),
             buddy_note: None,
             active: true,
@@ -357,27 +420,34 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_preserves_legacy_buddy_sp
     };
     let mixed_roundtrip = parse_sessions_state(&serialize_sessions_state(&mixed))?;
     assert_eq!(mixed_roundtrip, mixed);
-    let _ = s1;
+    let m1 = legacy_runtime.spawn_local_session("Mixed".into(), None)?;
+    apply_restored_session_metadata(
+        &mut legacy_runtime,
+        &mut legacy_buddies,
+        m1,
+        &mixed_roundtrip.sessions[0],
+    )?;
+    assert_eq!(
+        legacy_buddies.icon_override(m1),
+        Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Orbit))
+    );
     Ok(())
 }
 
 #[test]
-fn mcp_set_buddy_sprite_supports_cross_pack_icon_and_preserves_legacy_species_and_payload()
+fn mcp_set_buddy_sprite_supports_cross_pack_icon_validates_conflicts_and_preserves_schema()
 -> TestResult {
     let mut controller = build_controller_with_hosts()?;
     let s1 = controller.create_session(&HostId::new("mbp"), "dev".into(), None)?;
     let mut buddies = BuddyStateController::new();
 
-    let mut args = std::collections::BTreeMap::new();
-    args.insert("session_id".into(), code_buddy_core::JsonValue::Integer(1));
+    let mut args = BTreeMap::new();
+    args.insert("session_id".into(), JsonValue::Integer(1));
     args.insert(
         "icon".into(),
-        code_buddy_core::JsonValue::String("code_buddy_standard:hex".into()),
+        JsonValue::String("code_buddy_standard:hex".into()),
     );
-    let cmd = ControlCommand::from_tool_call(
-        "set_buddy_sprite",
-        &code_buddy_core::JsonValue::Object(args),
-    )?;
+    let cmd = ControlCommand::from_tool_call("set_buddy_sprite", &JsonValue::Object(args))?;
     assert_eq!(
         cmd,
         ControlCommand::SetBuddySprite {
@@ -385,6 +455,30 @@ fn mcp_set_buddy_sprite_supports_cross_pack_icon_and_preserves_legacy_species_an
             sprite: BuddySpriteCommand::Icon(BuddyIconId::CodeBuddyStandard(StandardBuddy::Hex)),
         }
     );
+    let wire_name = cmd.tool_name();
+    let wire_args = cmd.to_wire_params();
+    assert_eq!(wire_name, "set_buddy_sprite");
+    assert_eq!(ControlCommand::from_tool_call(wire_name, &wire_args)?, cmd);
+
+    let mut conflicting = BTreeMap::new();
+    conflicting.insert("session_id".into(), JsonValue::Integer(1));
+    conflicting.insert("species".into(), JsonValue::String("mumbo".into()));
+    conflicting.insert(
+        "icon".into(),
+        JsonValue::String("code_buddy_standard:hex".into()),
+    );
+    assert!(matches!(
+        ControlCommand::from_tool_call("set_buddy_sprite", &JsonValue::Object(conflicting)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut invalid_icon = BTreeMap::new();
+    invalid_icon.insert("session_id".into(), JsonValue::Integer(1));
+    invalid_icon.insert("icon".into(), JsonValue::String("bad_pack:nope".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("set_buddy_sprite", &JsonValue::Object(invalid_icon)),
+        Err(ControlError::InvalidParams { .. })
+    ));
 
     let result = apply_buddy_sprite_command(
         &controller,
@@ -415,7 +509,16 @@ fn mcp_set_buddy_sprite_supports_cross_pack_icon_and_preserves_legacy_species_an
         Some("mumbo")
     );
 
-    // Clear reverts back to active pack default.
+    let mut server = McpServer::new(
+        McpPolicy::default(),
+        code_buddy_core::SimControlServer::new_with_local_session()?,
+    );
+    let tools_line = server
+        .handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        .ok_or("expected tools/list response")?;
+    assert!(tools_line.contains("\"icon\""));
+    assert!(tools_line.contains("code_buddy_standard"));
+
     apply_buddy_sprite_command(&controller, &mut buddies, s1, BuddySpriteCommand::Clear)?;
     assert!(!buddies.has_sprite_override(s1));
     Ok(())

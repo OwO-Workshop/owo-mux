@@ -5,12 +5,16 @@ use std::sync::{Arc, OnceLock};
 
 use code_buddy_core::{
     BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyIconId, BuddyPose, BuddySpecies,
-    CustomSpriteGrid, PETS_SHEET_FRAME_COUNT, ROBOT_SHEET_FRAME_COUNT,
+    CustomSpriteGrid, PETS_SHEET_FRAME_COUNT, ROBOT_SHEET_FRAME_COUNT, STANDARD_BUDDY_FRAME_COUNT,
 };
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 
 use crate::standard_pack::{STANDARD_SPRITE_PIXEL_DIM, render_standard_buddy_bgra};
+
+const _: () = assert!(
+    STANDARD_BUDDY_FRAME_COUNT > 0 && STANDARD_BUDDY_FRAME_COUNT <= BUDDY_ANIMATION_FRAME_COUNT
+);
 
 /// Logical display width and height of a Buddy pixel-art sprite in GPUI logical pixels.
 pub const BUDDY_SPRITE_LOGICAL_PX: f32 = 32.0;
@@ -297,10 +301,15 @@ pub fn decode_rgba_png(png_bytes: &[u8]) -> Result<RgbaSpriteBuffer, SpriteError
 
 /// Lazy, pre-upscaled GPUI `RenderImage` cache for all registered Buddy Icon Packs plus custom sprites.
 pub struct BuddySpriteAtlas {
+    /// Flat O(1) cache indexed by `(icon.dense_index() * pose_count + pose.index()) * frame_stride + frame`.
     builtin_frames: Vec<Option<Arc<RenderImage>>>,
+    /// Per-`(icon, pose)` flags tracking whether all animation frames have already been warmed.
     warmed_poses: [[bool; BuddyPose::ALL.len()]; BuddyIconId::TOTAL_COUNT],
+    /// LRU cache of integer-upscaled custom RGBA sprites keyed by `CustomSpriteGrid::content_hash()`.
     custom_cache: HashMap<u64, Arc<RenderImage>>,
+    /// Recency queue ordering keys in `custom_cache` from least- to most-recently used.
     custom_order: VecDeque<u64>,
+    /// Evicted custom sprite textures held until no active GPUI render tree still retains a clone.
     evicted_custom_images: Vec<Arc<RenderImage>>,
 }
 

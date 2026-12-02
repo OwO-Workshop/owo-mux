@@ -12,14 +12,44 @@ const CANVAS_CENTER_PX: f32 = 32.0;
 const AA_HALF_WIDTH_PX: f32 = 0.5;
 /// Crisp dark outline stroke thickness around companion bodies in pixels.
 const OUTLINE_WIDTH_PX: f32 = 1.5;
+/// Dark readability outline stroke thickness around top-right pose badges in pixels.
+const GLYPH_OUTLINE_WIDTH_PX: f32 = 1.35;
 /// Snoozing pose RGB dimming multiplier (~62% luminance so active Buddies pop).
 const SNOOZING_LUMA_SCALE: f32 = 0.62;
 /// Frame index in `BuddyPose::Typing` where the companion performs a natural eye blink.
 const TYPING_BLINK_FRAME: usize = 6;
 /// Number of animation frames per cycle as `f32`.
 const FRAME_COUNT_F32: f32 = STANDARD_BUDDY_FRAME_COUNT as f32;
+/// Maximum 8-bit color channel value as `f32` for alpha conversion and clamping.
+const CHANNEL_MAX_F32: f32 = 255.0;
+/// Small positive threshold avoiding division by zero in compositing and segment SDFs.
+const EPSILON_F32: f32 = 1e-6;
+/// Local-space bounding-box half-extent skipping empty pixels outside companion geometry.
+const BODY_BBOX_HALF_EXTENT_PX: f32 = 25.5;
+/// Major semi-axis of `StandardBuddy::Orbit`'s tilted orbital ring in local pixels.
+const ORBIT_RING_RX: f32 = 21.5;
+/// Minor semi-axis of `StandardBuddy::Orbit`'s tilted orbital ring in local pixels.
+const ORBIT_RING_RY: f32 = 7.6;
+/// Cosine of `StandardBuddy::Orbit`'s orbital ring tilt angle (~16.3 degrees).
+const ORBIT_TILT_COS: f32 = 0.96;
+/// Sine of `StandardBuddy::Orbit`'s orbital ring tilt angle (~16.3 degrees).
+const ORBIT_TILT_SIN: f32 = 0.28;
+/// Half-stroke thickness of `StandardBuddy::Orbit`'s orbital ring in pixels.
+const ORBIT_RING_HALF_STROKE_PX: f32 = 1.4;
+/// Radius of `StandardBuddy::Orbit`'s orbiting satellite dot in pixels.
+const ORBIT_SATELLITE_RADIUS_PX: f32 = 2.7;
+/// Minimum X pixel coordinate for evaluating top-right pose badges.
+const BADGE_MIN_X_PX: f32 = 38.0;
+/// Maximum Y pixel coordinate for evaluating top-right pose badges.
+const BADGE_MAX_Y_PX: f32 = 30.0;
+/// Signed-distance constants for regular hexagon folding (`-sqrt(3)/2`, `1/2`, `1/sqrt(3)`).
+const HEX_FOLD_X: f32 = -0.866_025_4;
+/// Y component of regular hexagon normal vector (`sin(30 deg)`).
+const HEX_FOLD_Y: f32 = 0.5;
+/// Tangent of 30 degrees (`tan(pi/6) = 1/sqrt(3)`) clamping regular hexagon edges.
+const HEX_FOLD_TAN: f32 = 0.577_350_26;
 
-/// Dark ink RGBA used for eyes, mouths, and body outlines (`#151828`).
+/// Dark ink RGB (`#151828`) used for eyes, mouths, and body outlines.
 const INK_COLOR: [f32; 3] = [21.0, 24.0, 40.0];
 /// Soft white highlight / sclera RGB (`#F8FAFC`).
 const WHITE_COLOR: [f32; 3] = [248.0, 250.0, 252.0];
@@ -78,9 +108,13 @@ struct FrameTransform {
     sin_tilt: f32,
     /// Normalized animation phase `[0.0, TAU)`.
     phase: f32,
-    /// Pose-specific badge vertical bob or drift offset in pixels.
+    /// Precomputed `Spark` star scale pulse (`1.0 + 0.04 * sin(phase)`).
+    spark_pulse: f32,
+    /// Precomputed reciprocal of `spark_pulse`.
+    spark_inv_pulse: f32,
+    /// Pose-specific badge horizontal drift offset in pixels.
     badge_dx: f32,
-    /// Pose-specific badge vertical offset in pixels.
+    /// Pose-specific badge vertical bob or drift offset in pixels.
     badge_dy: f32,
     /// Opacity multiplier for drifting `Snoozing` `z` glyph.
     z_alpha: f32,
@@ -88,10 +122,14 @@ struct FrameTransform {
     luma_scale: f32,
     /// Whether `Typing` eyes are blinking on this frame.
     is_blinking: bool,
-    /// Orbiting satellite angle for `StandardBuddy::Orbit`.
-    orbit_cos: f32,
-    /// Orbiting satellite sine angle for `StandardBuddy::Orbit`.
-    orbit_sin: f32,
+    /// Vertical face offset in local pixels per companion shape.
+    face_y_offset: f32,
+    /// Local-space X coordinate of `StandardBuddy::Orbit`'s orbiting satellite dot.
+    sat_x: f32,
+    /// Local-space Y coordinate of `StandardBuddy::Orbit`'s orbiting satellite dot.
+    sat_y: f32,
+    /// True when `StandardBuddy::Orbit`'s satellite is on the front half of its tilted ring.
+    sat_in_front: bool,
 }
 
 /// Renders one animated `StandardBuddy` companion frame directly into a 64x64 Retina BGRA8 buffer (`16,384` bytes).
@@ -109,143 +147,159 @@ pub fn render_standard_buddy_bgra(
     let has_orbit_ring = buddy == StandardBuddy::Orbit;
     let has_cube_facet = buddy == StandardBuddy::Cube;
     let show_cheeks = matches!(pose, BuddyPose::Typing | BuddyPose::Waving);
+    let has_badge = pose != BuddyPose::Typing;
+
+    let ink_dim = scale_rgb(INK_COLOR, tf.luma_scale);
+    let accent_dim = scale_rgb(palette.accent, tf.luma_scale);
+    let white_dim = scale_rgb(WHITE_COLOR, tf.luma_scale);
 
     for py in 0..dim {
         let fy = py as f32 + 0.5;
         let row_base = py * dim * BGRA_BYTES_PER_PIXEL;
+        let dy = fy - tf.cy;
+        let in_badge_y = has_badge && fy <= BADGE_MAX_Y_PX;
+
         for px in 0..dim {
             let fx = px as f32 + 0.5;
+            let dx = fx - tf.cx;
+            let lx = (dx * tf.cos_tilt + dy * tf.sin_tilt) * tf.inv_sx;
+            let ly = (-dx * tf.sin_tilt + dy * tf.cos_tilt) * tf.inv_sy;
+            let in_body_box =
+                lx.abs() <= BODY_BBOX_HALF_EXTENT_PX && ly.abs() <= BODY_BBOX_HALF_EXTENT_PX;
+            let in_badge_box = in_badge_y && fx >= BADGE_MIN_X_PX;
+
+            if !in_body_box && !in_badge_box {
+                continue;
+            }
 
             let mut out_r = 0.0f32;
             let mut out_g = 0.0f32;
             let mut out_b = 0.0f32;
             let mut out_a = 0.0f32;
 
-            let dx = fx - tf.cx;
-            let dy = fy - tf.cy;
-            let lx = (dx * tf.cos_tilt + dy * tf.sin_tilt) * tf.inv_sx;
-            let ly = (-dx * tf.sin_tilt + dy * tf.cos_tilt) * tf.inv_sy;
+            let orbit_sample = if has_orbit_ring && in_body_box {
+                Some(sample_orbit_ring(lx, ly))
+            } else {
+                None
+            };
 
-            if has_orbit_ring {
-                let ring_d = sd_orbit_ring(lx, ly);
-                let ring_cov = aa_coverage(ring_d);
-                if ring_cov > 0.0 && ly < 0.0 {
-                    composite_over(
-                        &mut out_r,
-                        &mut out_g,
-                        &mut out_b,
-                        &mut out_a,
-                        palette.accent[0] * tf.luma_scale,
-                        palette.accent[1] * tf.luma_scale,
-                        palette.accent[2] * tf.luma_scale,
-                        ring_cov * 0.85,
-                    );
-                }
-            }
-
-            let body_sdf = companion_body_sdf(buddy, lx, ly, tf.phase) * tf.dist_scale;
-            let outer_cov = aa_coverage(body_sdf - OUTLINE_WIDTH_PX);
-            if outer_cov > 0.0 {
-                let fill_cov = aa_coverage(body_sdf);
-                let grad_t = ((ly + 20.0) / 40.0).clamp(0.0, 1.0);
-                let mut r = lerp(palette.top[0], palette.bottom[0], grad_t);
-                let mut g = lerp(palette.top[1], palette.bottom[1], grad_t);
-                let mut b = lerp(palette.top[2], palette.bottom[2], grad_t);
-
-                if has_cube_facet && ly < -9.0 && lx.abs() < 14.5 {
-                    let facet_t = ((-9.0 - ly) / 8.0).clamp(0.0, 1.0) * 0.35;
-                    r = lerp(r, palette.accent[0], facet_t);
-                    g = lerp(g, palette.accent[1], facet_t);
-                    b = lerp(b, palette.accent[2], facet_t);
-                }
-
-                let spec_d = sd_ellipse(lx + 4.5, ly + 10.5, 7.5, 3.2);
-                let spec_cov = aa_coverage(spec_d) * 0.24 * fill_cov;
-                r = lerp(r, WHITE_COLOR[0], spec_cov);
-                g = lerp(g, WHITE_COLOR[1], spec_cov);
-                b = lerp(b, WHITE_COLOR[2], spec_cov);
-
-                if show_cheeks {
-                    let cheek_d = sd_circle(lx.abs() - 8.5, ly - 2.6, 2.7);
-                    let cheek_cov = aa_coverage(cheek_d) * 0.38 * fill_cov;
-                    r = lerp(r, palette.cheek[0], cheek_cov);
-                    g = lerp(g, palette.cheek[1], cheek_cov);
-                    b = lerp(b, palette.cheek[2], cheek_cov);
-                }
-
-                r *= tf.luma_scale;
-                g *= tf.luma_scale;
-                b *= tf.luma_scale;
-
-                let outline_r = INK_COLOR[0] * tf.luma_scale;
-                let outline_g = INK_COLOR[1] * tf.luma_scale;
-                let outline_b = INK_COLOR[2] * tf.luma_scale;
-                let body_r = lerp(outline_r, r, fill_cov);
-                let body_g = lerp(outline_g, g, fill_cov);
-                let body_b = lerp(outline_b, b, fill_cov);
-
+            if let Some((ring_cov, ring_in_front)) = orbit_sample
+                && ring_cov > 0.0
+                && !ring_in_front
+            {
                 composite_over(
-                    &mut out_r, &mut out_g, &mut out_b, &mut out_a, body_r, body_g, body_b,
-                    outer_cov,
+                    &mut out_r,
+                    &mut out_g,
+                    &mut out_b,
+                    &mut out_a,
+                    accent_dim[0],
+                    accent_dim[1],
+                    accent_dim[2],
+                    ring_cov * 0.85,
                 );
+            }
+            if has_orbit_ring && in_body_box && !tf.sat_in_front {
+                composite_orbit_satellite(
+                    lx, ly, tf.sat_x, tf.sat_y, white_dim, &mut out_r, &mut out_g, &mut out_b,
+                    &mut out_a,
+                );
+            }
 
-                if fill_cov > 0.05 {
-                    let face_y_offset = match buddy {
-                        StandardBuddy::Cloud => 2.0,
-                        StandardBuddy::Ghost => -1.5,
-                        _ => 0.0,
-                    };
-                    let flx = lx;
-                    let fly = ly - face_y_offset;
-                    composite_face(
-                        pose,
-                        tf.is_blinking,
-                        tf.luma_scale,
-                        flx,
-                        fly,
-                        fill_cov,
-                        &mut out_r,
-                        &mut out_g,
-                        &mut out_b,
-                        &mut out_a,
+            if in_body_box {
+                let body_sdf = companion_body_sdf(buddy, lx, ly, tf) * tf.dist_scale;
+                let outer_cov = aa_coverage(body_sdf - OUTLINE_WIDTH_PX);
+                if outer_cov > 0.0 {
+                    let fill_cov = aa_coverage(body_sdf);
+                    let grad_t = ((ly + 20.0) / 40.0).clamp(0.0, 1.0);
+                    let mut r = lerp(palette.top[0], palette.bottom[0], grad_t);
+                    let mut g = lerp(palette.top[1], palette.bottom[1], grad_t);
+                    let mut b = lerp(palette.top[2], palette.bottom[2], grad_t);
+
+                    if has_cube_facet && ly < -9.0 && lx.abs() < 14.5 {
+                        let facet_t = ((-9.0 - ly) / 8.0).clamp(0.0, 1.0) * 0.35;
+                        r = lerp(r, palette.accent[0], facet_t);
+                        g = lerp(g, palette.accent[1], facet_t);
+                        b = lerp(b, palette.accent[2], facet_t);
+                    }
+
+                    if fill_cov > 0.0 {
+                        if (-13.0..=4.0).contains(&lx) && (-15.0..=-6.0).contains(&ly) {
+                            let spec_d = sd_ellipse_euclid(lx + 4.5, ly + 10.5, 7.5, 3.2);
+                            let spec_cov = aa_coverage(spec_d) * 0.24 * fill_cov;
+                            if spec_cov > 0.0 {
+                                r = lerp(r, WHITE_COLOR[0], spec_cov);
+                                g = lerp(g, WHITE_COLOR[1], spec_cov);
+                                b = lerp(b, WHITE_COLOR[2], spec_cov);
+                            }
+                        }
+
+                        if show_cheeks && (lx.abs() - 8.5).abs() <= 3.5 && (ly - 2.6).abs() <= 3.5 {
+                            let cheek_d = sd_circle(lx.abs() - 8.5, ly - 2.6, 2.7);
+                            let cheek_cov = aa_coverage(cheek_d) * 0.38 * fill_cov;
+                            if cheek_cov > 0.0 {
+                                r = lerp(r, palette.cheek[0], cheek_cov);
+                                g = lerp(g, palette.cheek[1], cheek_cov);
+                                b = lerp(b, palette.cheek[2], cheek_cov);
+                            }
+                        }
+                    }
+
+                    r *= tf.luma_scale;
+                    g *= tf.luma_scale;
+                    b *= tf.luma_scale;
+
+                    let body_r = lerp(ink_dim[0], r, fill_cov);
+                    let body_g = lerp(ink_dim[1], g, fill_cov);
+                    let body_b = lerp(ink_dim[2], b, fill_cov);
+
+                    composite_over(
+                        &mut out_r, &mut out_g, &mut out_b, &mut out_a, body_r, body_g, body_b,
+                        outer_cov,
                     );
+
+                    if fill_cov > 0.05 {
+                        let fly = ly - tf.face_y_offset;
+                        if lx.abs() <= 11.5 && (-8.5..=9.5).contains(&fly) {
+                            composite_face(
+                                pose,
+                                tf.is_blinking,
+                                ink_dim,
+                                lx,
+                                fly,
+                                fill_cov,
+                                &mut out_r,
+                                &mut out_g,
+                                &mut out_b,
+                                &mut out_a,
+                            );
+                        }
+                    }
                 }
             }
 
-            if has_orbit_ring {
-                let ring_d = sd_orbit_ring(lx, ly);
-                let ring_cov = aa_coverage(ring_d);
-                if ring_cov > 0.0 && ly >= 0.0 {
-                    composite_over(
-                        &mut out_r,
-                        &mut out_g,
-                        &mut out_b,
-                        &mut out_a,
-                        palette.accent[0] * tf.luma_scale,
-                        palette.accent[1] * tf.luma_scale,
-                        palette.accent[2] * tf.luma_scale,
-                        ring_cov * 0.92,
-                    );
-                }
-                let sat_x = tf.orbit_cos * 21.5;
-                let sat_y = tf.orbit_sin * 7.8 + sat_x * 0.28;
-                let sat_d = sd_circle(lx - sat_x, ly - sat_y, 2.7);
-                let sat_cov = aa_coverage(sat_d);
-                if sat_cov > 0.0 {
-                    composite_over(
-                        &mut out_r,
-                        &mut out_g,
-                        &mut out_b,
-                        &mut out_a,
-                        WHITE_COLOR[0] * tf.luma_scale,
-                        WHITE_COLOR[1] * tf.luma_scale,
-                        WHITE_COLOR[2] * tf.luma_scale,
-                        sat_cov,
-                    );
-                }
+            if let Some((ring_cov, ring_in_front)) = orbit_sample
+                && ring_cov > 0.0
+                && ring_in_front
+            {
+                composite_over(
+                    &mut out_r,
+                    &mut out_g,
+                    &mut out_b,
+                    &mut out_a,
+                    accent_dim[0],
+                    accent_dim[1],
+                    accent_dim[2],
+                    ring_cov * 0.92,
+                );
+            }
+            if has_orbit_ring && in_body_box && tf.sat_in_front {
+                composite_orbit_satellite(
+                    lx, ly, tf.sat_x, tf.sat_y, white_dim, &mut out_r, &mut out_g, &mut out_b,
+                    &mut out_a,
+                );
             }
 
-            if fx >= 34.0 && fy <= 32.0 {
+            if in_badge_box {
                 composite_pose_badge(
                     pose,
                     fx,
@@ -265,12 +319,18 @@ pub fn render_standard_buddy_bgra(
                 bgra[off] = to_u8_channel(out_b);
                 bgra[off + 1] = to_u8_channel(out_g);
                 bgra[off + 2] = to_u8_channel(out_r);
-                bgra[off + 3] = to_u8_channel(out_a * 255.0);
+                bgra[off + 3] = to_u8_channel(out_a * CHANNEL_MAX_F32);
             }
         }
     }
 
     bgra
+}
+
+/// Scales an RGB triplet uniformly by `scale`.
+#[inline]
+const fn scale_rgb(rgb: [f32; 3], scale: f32) -> [f32; 3] {
+    [rgb[0] * scale, rgb[1] * scale, rgb[2] * scale]
 }
 
 /// Returns the distinct gradient and accent palette for each `StandardBuddy`.
@@ -327,7 +387,7 @@ const fn palette_for(buddy: StandardBuddy) -> BuddyPalette {
     }
 }
 
-/// Precomputes pose transform, squash/stretch, tilt, blink state, and badge drift for `frame`.
+/// Precomputes pose transform, squash/stretch, tilt, blink state, satellite position, and badge drift for `frame`.
 fn build_frame_transform(buddy: StandardBuddy, pose: BuddyPose, frame: usize) -> FrameTransform {
     let phase = (frame as f32 / FRAME_COUNT_F32) * TAU;
     let sin_p = phase.sin();
@@ -359,14 +419,14 @@ fn build_frame_transform(buddy: StandardBuddy, pose: BuddyPose, frame: usize) ->
             let sx = WAVING_SCALE_X[frame];
             let sy = WAVING_SCALE_Y[frame];
             let tilt = sin_p * 0.09;
-            let mark_bob = if frame.is_multiple_of(2) { 0.0 } else { -1.6 };
+            let mark_bob = if frame.is_multiple_of(2) { 0.0 } else { -1.4 };
             (0.0, hop_dy, sx, sy, tilt, 1.0, 0.0, mark_bob, 0.0)
         }
         BuddyPose::Snoozing => {
             let sway_y = 2.0 + sin_p * 1.1;
             let drift_progress = frame as f32 / FRAME_COUNT_F32;
-            let z_dx = drift_progress * 4.5;
-            let z_dy = -drift_progress * 5.5;
+            let z_dx = drift_progress * 4.2;
+            let z_dy = -drift_progress * 4.8;
             let z_alpha = (1.0 - (drift_progress - 0.35).abs() * 0.9).clamp(0.55, 1.0);
             (
                 0.0,
@@ -384,7 +444,7 @@ fn build_frame_transform(buddy: StandardBuddy, pose: BuddyPose, frame: usize) ->
             let shake_dx = ALARMED_SHAKE_DX[frame];
             let shake_dy = ALARMED_SHAKE_DY[frame];
             let tilt = if frame.is_multiple_of(2) { -0.08 } else { 0.08 };
-            let mark_bob = if frame.is_multiple_of(2) { -1.2 } else { 0.8 };
+            let mark_bob = if frame.is_multiple_of(2) { -1.0 } else { 0.8 };
             (
                 shake_dx, shake_dy, 0.98, 1.02, tilt, 1.0, 0.0, mark_bob, 0.0,
             )
@@ -392,6 +452,20 @@ fn build_frame_transform(buddy: StandardBuddy, pose: BuddyPose, frame: usize) ->
     };
 
     let orbit_angle = phase + FRAC_PI_4;
+    let orbit_cos = orbit_angle.cos();
+    let orbit_sin = orbit_angle.sin();
+    let u = orbit_cos * ORBIT_RING_RX;
+    let v = orbit_sin * ORBIT_RING_RY;
+    let sat_x = u * ORBIT_TILT_COS + v * ORBIT_TILT_SIN;
+    let sat_y = -u * ORBIT_TILT_SIN + v * ORBIT_TILT_COS;
+    let spark_pulse = 1.0 + 0.04 * sin_p;
+
+    let face_y_offset = match buddy {
+        StandardBuddy::Cloud => 2.0,
+        StandardBuddy::Ghost => -1.5,
+        _ => 0.0,
+    };
+
     FrameTransform {
         cx: CANVAS_CENTER_PX + dx,
         cy: CANVAS_CENTER_PX + 2.0 + dy,
@@ -401,25 +475,29 @@ fn build_frame_transform(buddy: StandardBuddy, pose: BuddyPose, frame: usize) ->
         cos_tilt: tilt_rad.cos(),
         sin_tilt: tilt_rad.sin(),
         phase,
+        spark_pulse,
+        spark_inv_pulse: 1.0 / spark_pulse,
         badge_dx,
         badge_dy,
         z_alpha,
         luma_scale,
         is_blinking: pose == BuddyPose::Typing && frame == TYPING_BLINK_FRAME,
-        orbit_cos: orbit_angle.cos(),
-        orbit_sin: orbit_angle.sin(),
+        face_y_offset,
+        sat_x,
+        sat_y,
+        sat_in_front: orbit_sin >= 0.0,
     }
 }
 
 /// Evaluates the signed distance field (in local companion pixels) for each of the 8 `StandardBuddy` shapes.
 #[inline]
-fn companion_body_sdf(buddy: StandardBuddy, x: f32, y: f32, phase: f32) -> f32 {
+fn companion_body_sdf(buddy: StandardBuddy, x: f32, y: f32, tf: FrameTransform) -> f32 {
     match buddy {
         StandardBuddy::Squircle => sd_rounded_box(x, y, 17.0, 16.5, 7.5),
         StandardBuddy::Pill => sd_rounded_box(x, y, 13.0, 18.5, 12.5),
         StandardBuddy::Spark => {
-            let pulse = 1.0 + 0.04 * phase.sin();
-            sd_four_point_star(x / pulse, y / pulse, 21.0, 10.5) * pulse
+            sd_four_point_star(x * tf.spark_inv_pulse, y * tf.spark_inv_pulse, 21.0, 7.4)
+                * tf.spark_pulse
         }
         StandardBuddy::Hex => sd_regular_hexagon(x, y, 16.5) - 2.6,
         StandardBuddy::Cloud => {
@@ -433,19 +511,65 @@ fn companion_body_sdf(buddy: StandardBuddy, x: f32, y: f32, phase: f32) -> f32 {
         StandardBuddy::Orbit => sd_circle(x, y, 15.2),
         StandardBuddy::Ghost => {
             let dome = sd_circle(x, y + 3.5, 15.0);
-            let wave = (x * 0.42 + phase).sin() * 2.2;
-            let skirt = sd_rounded_box(x, y - 4.0, 15.0, 11.5 + wave * 0.5, 2.5);
-            dome.min(skirt)
+            if y < -2.0 {
+                dome
+            } else {
+                let wave = (x * 0.42 + tf.phase).sin() * 2.0;
+                let skirt_half_h = 8.5 + wave * 0.5;
+                let skirt_center_y = 6.0 + wave * 0.5;
+                let skirt = sd_rounded_box(x, y - skirt_center_y, 15.0, skirt_half_h, 2.2);
+                dome.min(skirt)
+            }
         }
     }
 }
 
-/// Signed distance to a tilted elliptical orbital ring around `StandardBuddy::Orbit`.
+/// Evaluates `StandardBuddy::Orbit`'s tilted orbital ring coverage and front/back occlusion side once per pixel.
 #[inline]
-fn sd_orbit_ring(x: f32, y: f32) -> f32 {
-    let rx = x * 0.96 - y * 0.28;
-    let ry = x * 0.28 + y * 0.96;
-    sd_ellipse(rx, ry, 21.5, 7.6).abs() - 1.4
+fn sample_orbit_ring(x: f32, y: f32) -> (f32, bool) {
+    let rx = x * ORBIT_TILT_COS - y * ORBIT_TILT_SIN;
+    let ry = x * ORBIT_TILT_SIN + y * ORBIT_TILT_COS;
+    if rx.abs() > ORBIT_RING_RX + 3.0 || ry.abs() > ORBIT_RING_RY + 3.0 {
+        return (0.0, ry >= 0.0);
+    }
+    let ring_d =
+        sd_ellipse_euclid(rx, ry, ORBIT_RING_RX, ORBIT_RING_RY).abs() - ORBIT_RING_HALF_STROKE_PX;
+    (aa_coverage(ring_d), ry >= 0.0)
+}
+
+/// Composites `StandardBuddy::Orbit`'s satellite dot when `(lx, ly)` lies inside its local bounding box.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn composite_orbit_satellite(
+    lx: f32,
+    ly: f32,
+    sat_x: f32,
+    sat_y: f32,
+    white_dim: [f32; 3],
+    out_r: &mut f32,
+    out_g: &mut f32,
+    out_b: &mut f32,
+    out_a: &mut f32,
+) {
+    let dx = lx - sat_x;
+    let dy = ly - sat_y;
+    let bound = ORBIT_SATELLITE_RADIUS_PX + 1.0;
+    if dx.abs() > bound || dy.abs() > bound {
+        return;
+    }
+    let sat_cov = aa_coverage(sd_circle(dx, dy, ORBIT_SATELLITE_RADIUS_PX));
+    if sat_cov > 0.0 {
+        composite_over(
+            out_r,
+            out_g,
+            out_b,
+            out_a,
+            white_dim[0],
+            white_dim[1],
+            white_dim[2],
+            sat_cov,
+        );
+    }
 }
 
 /// Composites expressive eyes and mouth matching `pose` onto the companion face.
@@ -454,7 +578,7 @@ fn sd_orbit_ring(x: f32, y: f32) -> f32 {
 fn composite_face(
     pose: BuddyPose,
     is_blinking: bool,
-    luma_scale: f32,
+    ink_dim: [f32; 3],
     x: f32,
     y: f32,
     body_mask: f32,
@@ -463,27 +587,91 @@ fn composite_face(
     out_b: &mut f32,
     out_a: &mut f32,
 ) {
-    let ink_r = INK_COLOR[0] * luma_scale;
-    let ink_g = INK_COLOR[1] * luma_scale;
-    let ink_b = INK_COLOR[2] * luma_scale;
+    let ink_r = ink_dim[0];
+    let ink_g = ink_dim[1];
+    let ink_b = ink_dim[2];
 
     match pose {
         BuddyPose::Typing => {
-            if is_blinking {
-                let blink_d = sd_segment(x.abs(), y, 3.2, -1.8, 7.8, -1.8) - 1.25;
-                let cov = aa_coverage(blink_d) * body_mask;
-                if cov > 0.0 {
-                    composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, cov);
+            if y <= 1.5 {
+                if is_blinking {
+                    let blink_d = sd_segment(x.abs(), y, 3.2, -1.8, 7.8, -1.8) - 1.25;
+                    let cov = aa_coverage(blink_d) * body_mask;
+                    if cov > 0.0 {
+                        composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, cov);
+                    }
+                } else {
+                    let eye_d = sd_circle(x.abs() - 5.4, y + 2.0, 2.5);
+                    let eye_cov = aa_coverage(eye_d) * body_mask;
+                    if eye_cov > 0.0 {
+                        composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, eye_cov);
+                        let glint_d = sd_circle(x.abs() - 4.7, y + 2.8, 0.85);
+                        let glint_cov = aa_coverage(glint_d) * body_mask;
+                        if glint_cov > 0.0 {
+                            composite_over(
+                                out_r,
+                                out_g,
+                                out_b,
+                                out_a,
+                                WHITE_COLOR[0],
+                                WHITE_COLOR[1],
+                                WHITE_COLOR[2],
+                                glint_cov,
+                            );
+                        }
+                    }
                 }
-            } else {
-                let eye_d = sd_circle(x.abs() - 5.4, y + 2.0, 2.5);
-                let eye_cov = aa_coverage(eye_d) * body_mask;
+            }
+            if y >= 0.5 && x.abs() <= 6.5 {
+                let smile_d = sd_smile_arc(x, y - 2.8, 4.2);
+                let smile_cov = aa_coverage(smile_d) * body_mask;
+                if smile_cov > 0.0 {
+                    composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, smile_cov);
+                }
+            }
+        }
+        BuddyPose::Waving => {
+            if y <= 1.0 {
+                let ex = x.abs() - 5.6;
+                let ey = y + 2.2;
+                let chevron_l = sd_segment(ex, ey, -2.5, 1.0, 0.0, -1.7);
+                let chevron_r = sd_segment(ex, ey, 0.0, -1.7, 2.5, 1.0);
+                let eye_cov = aa_coverage(chevron_l.min(chevron_r) - 1.2) * body_mask;
                 if eye_cov > 0.0 {
                     composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, eye_cov);
                 }
-                let glint_d = sd_circle(x.abs() - 4.7, y + 2.8, 0.85);
-                let glint_cov = aa_coverage(glint_d) * body_mask;
-                if glint_cov > 0.0 {
+            }
+            if y >= 1.0 && x.abs() <= 5.0 {
+                let mouth_d = sd_circle(x, y - 2.6, 3.6).max(2.2 - y);
+                let mouth_cov = aa_coverage(mouth_d) * body_mask;
+                if mouth_cov > 0.0 {
+                    composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, mouth_cov);
+                }
+            }
+        }
+        BuddyPose::Snoozing => {
+            if y <= 2.5 {
+                let sleepy_d = sd_smile_arc(x.abs() - 5.5, y + 1.5, 2.6);
+                let eye_cov = aa_coverage(sleepy_d) * body_mask;
+                if eye_cov > 0.0 {
+                    composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, eye_cov);
+                }
+            }
+            if y >= 2.0 && x.abs() <= 2.5 {
+                let mouth_d = sd_circle(x, y - 4.0, 1.35);
+                let mouth_cov = aa_coverage(mouth_d) * body_mask;
+                if mouth_cov > 0.0 {
+                    composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, mouth_cov);
+                }
+            }
+        }
+        BuddyPose::Alarmed => {
+            if y <= 2.5 {
+                let ex = x.abs() - 5.6;
+                let ey = y + 2.2;
+                let sclera_d = sd_circle(ex, ey, 3.5);
+                let sclera_cov = aa_coverage(sclera_d) * body_mask;
+                if sclera_cov > 0.0 {
                     composite_over(
                         out_r,
                         out_g,
@@ -492,72 +680,24 @@ fn composite_face(
                         WHITE_COLOR[0],
                         WHITE_COLOR[1],
                         WHITE_COLOR[2],
-                        glint_cov,
+                        sclera_cov,
                     );
                 }
+                let ring_cov = aa_coverage(sclera_d.abs() - 0.75) * body_mask;
+                if ring_cov > 0.0 {
+                    composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, ring_cov);
+                }
+                let pupil_cov = aa_coverage(sclera_d + 2.15) * body_mask;
+                if pupil_cov > 0.0 {
+                    composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, pupil_cov);
+                }
             }
-            let smile_d = sd_smile_arc(x, y - 2.8, 4.2, true);
-            let smile_cov = aa_coverage(smile_d) * body_mask;
-            if smile_cov > 0.0 {
-                composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, smile_cov);
-            }
-        }
-        BuddyPose::Waving => {
-            let ex = x.abs() - 5.6;
-            let ey = y + 2.2;
-            let chevron_l = sd_segment(ex, ey, -2.5, 1.0, 0.0, -1.7);
-            let chevron_r = sd_segment(ex, ey, 0.0, -1.7, 2.5, 1.0);
-            let eye_cov = aa_coverage(chevron_l.min(chevron_r) - 1.2) * body_mask;
-            if eye_cov > 0.0 {
-                composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, eye_cov);
-            }
-            let mouth_d = sd_circle(x, y - 2.6, 3.6).max(2.2 - y);
-            let mouth_cov = aa_coverage(mouth_d) * body_mask;
-            if mouth_cov > 0.0 {
-                composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, mouth_cov);
-            }
-        }
-        BuddyPose::Snoozing => {
-            let sleepy_d = sd_smile_arc(x.abs() - 5.5, y + 1.5, 2.6, true);
-            let eye_cov = aa_coverage(sleepy_d) * body_mask;
-            if eye_cov > 0.0 {
-                composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, eye_cov);
-            }
-            let mouth_d = sd_circle(x, y - 4.0, 1.35);
-            let mouth_cov = aa_coverage(mouth_d) * body_mask;
-            if mouth_cov > 0.0 {
-                composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, mouth_cov);
-            }
-        }
-        BuddyPose::Alarmed => {
-            let ex = x.abs() - 5.6;
-            let ey = y + 2.2;
-            let sclera_d = sd_circle(ex, ey, 3.5);
-            let sclera_cov = aa_coverage(sclera_d) * body_mask;
-            if sclera_cov > 0.0 {
-                composite_over(
-                    out_r,
-                    out_g,
-                    out_b,
-                    out_a,
-                    WHITE_COLOR[0],
-                    WHITE_COLOR[1],
-                    WHITE_COLOR[2],
-                    sclera_cov,
-                );
-            }
-            let ring_cov = aa_coverage(sclera_d.abs() - 0.75) * body_mask;
-            if ring_cov > 0.0 {
-                composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, ring_cov);
-            }
-            let pupil_cov = aa_coverage(sd_circle(ex, ey, 1.35)) * body_mask;
-            if pupil_cov > 0.0 {
-                composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, pupil_cov);
-            }
-            let mouth_d = sd_ellipse(x, y - 4.2, 2.5, 3.0);
-            let mouth_cov = aa_coverage(mouth_d) * body_mask;
-            if mouth_cov > 0.0 {
-                composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, mouth_cov);
+            if y >= 0.5 && x.abs() <= 4.0 {
+                let mouth_d = sd_ellipse_euclid(x, y - 4.2, 2.5, 3.0);
+                let mouth_cov = aa_coverage(mouth_d) * body_mask;
+                if mouth_cov > 0.0 {
+                    composite_over(out_r, out_g, out_b, out_a, ink_r, ink_g, ink_b, mouth_cov);
+                }
             }
         }
     }
@@ -582,36 +722,52 @@ fn composite_pose_badge(
         BuddyPose::Typing => {}
         BuddyPose::Waving => {
             let bx = fx - (54.5 + badge_dx);
-            let by = fy - (12.0 + badge_dy);
+            let by = fy - (14.2 + badge_dy);
+            if bx.abs() > 5.0 || !(-11.5..=11.0).contains(&by) {
+                return;
+            }
             let stem = sd_segment(bx, by, 0.0, -7.2, 0.0, 1.8) - 2.1;
             let dot = sd_circle(bx, by - 6.6, 2.1);
             let d = stem.min(dot);
             composite_outlined_glyph(d, WAVING_AMBER_COLOR, 1.0, out_r, out_g, out_b, out_a);
         }
         BuddyPose::Snoozing => {
-            let bx = fx - (50.0 + badge_dx);
+            let bx = fx - (49.5 + badge_dx);
             let by = fy - (15.5 + badge_dy);
-            let top = sd_segment(bx, by, -4.2, -4.0, 4.2, -4.0);
-            let diag = sd_segment(bx, by, 4.2, -4.0, -4.2, 4.0);
-            let bot = sd_segment(bx, by, -4.2, 4.0, 4.2, 4.0);
+            if bx.abs() > 7.8 || by.abs() > 7.6 {
+                return;
+            }
+            let top = sd_segment(bx, by, -4.0, -3.8, 4.0, -3.8);
+            let diag = sd_segment(bx, by, 4.0, -3.8, -4.0, 3.8);
+            let bot = sd_segment(bx, by, -4.0, 3.8, 4.0, 3.8);
             let d = top.min(diag).min(bot) - 1.35;
             composite_outlined_glyph(d, SNOOZING_Z_COLOR, z_alpha, out_r, out_g, out_b, out_a);
         }
         BuddyPose::Alarmed => {
-            let bx = fx - (52.0 + badge_dx);
-            let by = fy - (12.5 + badge_dy);
-            let hook_top = sd_circle(bx, by + 3.2, 4.0).abs() - 1.85;
-            let hook = if by < -3.2 || bx > 0.0 {
-                hook_top
-            } else {
-                100.0
-            };
+            let bx = fx - (51.8 + badge_dx);
+            let by = fy - (14.2 + badge_dy);
+            if bx.abs() > 8.5 || !(-11.2..=11.5).contains(&by) {
+                return;
+            }
+            let hook = sd_question_hook_arc(bx, by + 3.2, 4.0) - 1.85;
             let stem = sd_segment(bx, by, 0.2, 0.8, 0.2, 3.0) - 1.85;
             let neck = sd_segment(bx, by, 3.6, -1.8, 0.2, 0.8) - 1.85;
             let dot = sd_circle(bx - 0.2, by - 7.0, 2.0);
             let d = hook.min(stem).min(neck).min(dot);
             composite_outlined_glyph(d, ALARMED_RED_COLOR, 1.0, out_r, out_g, out_b, out_a);
         }
+    }
+}
+
+/// Continuous Euclidean distance to the 270-degree top-and-right circular hook arc of `?` centered at the origin.
+#[inline]
+fn sd_question_hook_arc(x: f32, y: f32, radius: f32) -> f32 {
+    if y <= 0.0 || x >= 0.0 {
+        sd_circle(x, y, radius).abs()
+    } else {
+        let d_left = ((x + radius) * (x + radius) + y * y).sqrt();
+        let d_bottom = (x * x + (y - radius) * (y - radius)).sqrt();
+        d_left.min(d_bottom)
     }
 }
 
@@ -626,7 +782,7 @@ fn composite_outlined_glyph(
     out_b: &mut f32,
     out_a: &mut f32,
 ) {
-    let outer_cov = aa_coverage(sdf - 1.35) * opacity;
+    let outer_cov = aa_coverage(sdf - GLYPH_OUTLINE_WIDTH_PX) * opacity;
     if outer_cov <= 0.0 {
         return;
     }
@@ -661,7 +817,7 @@ fn composite_over(
     }
     let inv = 1.0 - src_a;
     let new_a = src_a + *dst_a * inv;
-    if new_a > 1e-6 {
+    if new_a > EPSILON_F32 {
         let dst_weight = *dst_a * inv;
         *dst_r = (src_r * src_a + *dst_r * dst_weight) / new_a;
         *dst_g = (src_g * src_a + *dst_g * dst_weight) / new_a;
@@ -679,7 +835,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 /// Clamps and rounds a floating-point channel `[0.0, 255.0]` to `u8`.
 #[inline]
 fn to_u8_channel(value: f32) -> u8 {
-    value.clamp(0.0, 255.0).round() as u8
+    value.clamp(0.0, CHANNEL_MAX_F32).round() as u8
 }
 
 /// Signed distance to a circle of radius `r` centered at the origin.
@@ -688,13 +844,19 @@ fn sd_circle(x: f32, y: f32, r: f32) -> f32 {
     (x * x + y * y).sqrt() - r
 }
 
-/// Approximate Euclidean signed distance to an axis-aligned ellipse `(rx, ry)`.
+/// Gradient-normalized Euclidean signed distance to an axis-aligned ellipse `(rx, ry)` keeping stroke widths uniform.
 #[inline]
-fn sd_ellipse(x: f32, y: f32, rx: f32, ry: f32) -> f32 {
-    let nx = x / rx;
-    let ny = y / ry;
-    let len = (nx * nx + ny * ny).sqrt();
-    (len - 1.0) * rx.min(ry)
+fn sd_ellipse_euclid(x: f32, y: f32, rx: f32, ry: f32) -> f32 {
+    let k0x = x / rx;
+    let k0y = y / ry;
+    let k0 = (k0x * k0x + k0y * k0y).sqrt();
+    if k0 <= EPSILON_F32 {
+        return -rx.min(ry);
+    }
+    let k1x = k0x / rx;
+    let k1y = k0y / ry;
+    let k1 = (k1x * k1x + k1y * k1y).sqrt();
+    k0 * (k0 - 1.0) / k1
 }
 
 /// Signed distance to a rounded box with half-extents `(bx, by)` and corner radius `r`.
@@ -707,23 +869,20 @@ fn sd_rounded_box(x: f32, y: f32, bx: f32, by: f32, r: f32) -> f32 {
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
 }
 
-/// Signed distance to a regular pointy-top hexagon with apothem `r`.
+/// Signed distance to a regular flat-top hexagon with apothem `r`.
 #[inline]
 fn sd_regular_hexagon(x: f32, y: f32, r: f32) -> f32 {
-    const KX: f32 = -0.866_025_4;
-    const KY: f32 = 0.5;
-    const KZ: f32 = 0.577_350_26;
     let mut px = x.abs();
     let mut py = y.abs();
-    let dot = (KX * px + KY * py).min(0.0);
-    px -= 2.0 * dot * KX;
-    py -= 2.0 * dot * KY;
-    px -= px.clamp(-KZ * r, KZ * r);
+    let dot = (HEX_FOLD_X * px + HEX_FOLD_Y * py).min(0.0);
+    px -= 2.0 * dot * HEX_FOLD_X;
+    py -= 2.0 * dot * HEX_FOLD_Y;
+    px -= px.clamp(-HEX_FOLD_TAN * r, HEX_FOLD_TAN * r);
     py -= r;
     (px * px + py * py).sqrt() * py.signum()
 }
 
-/// Signed distance to a plump curved 4-point diamond star with outer reach `outer` and inner waist `waist`.
+/// Signed distance to a plump concave 4-point star with outer reach `outer` and inner waist `waist` (`waist < outer / 2`).
 #[inline]
 fn sd_four_point_star(x: f32, y: f32, outer: f32, waist: f32) -> f32 {
     let ax = x.abs();
@@ -739,7 +898,7 @@ fn sd_four_point_star(x: f32, y: f32, outer: f32, waist: f32) -> f32 {
     let dist = (cx * cx + cy * cy).sqrt();
     let cross = dx * ey - dy * ex;
     let signed = if cross < 0.0 { -dist } else { dist };
-    signed - 2.6
+    signed - 2.4
 }
 
 /// Signed distance to a line segment from `(ax, ay)` to `(bx, by)`.
@@ -750,7 +909,7 @@ fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let bax = bx - ax;
     let bay = by - ay;
     let denom = bax * bax + bay * bay;
-    let h = if denom > 1e-6 {
+    let h = if denom > EPSILON_F32 {
         ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
     } else {
         0.0
@@ -760,14 +919,13 @@ fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
-/// Signed distance to a smooth smile (`downward_bowl == true`) or frown arc of half-width `radius`.
+/// Continuous signed distance to a smooth downward-curved smile arc (`y >= 0`) with round endcaps.
 #[inline]
-fn sd_smile_arc(x: f32, y: f32, radius: f32, downward_bowl: bool) -> f32 {
-    let bowl_y = if downward_bowl { y } else { -y };
-    if bowl_y >= 0.0 {
-        (sd_circle(x, bowl_y, radius).abs() - 1.15).max(x.abs() - radius)
+fn sd_smile_arc(x: f32, y: f32, radius: f32) -> f32 {
+    if y >= 0.0 {
+        sd_circle(x, y, radius).abs() - 1.15
     } else {
         let end_x = x.abs() - radius;
-        (end_x * end_x + bowl_y * bowl_y).sqrt() - 1.15
+        (end_x * end_x + y * y).sqrt() - 1.15
     }
 }

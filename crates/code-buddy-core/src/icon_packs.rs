@@ -100,7 +100,7 @@ impl IconPackId {
     }
 
     /// Resolves the deterministic default `BuddyIconId` for a non-overridden Session at `slot_index`.
-    pub const fn resolve_default_icon(
+    pub fn resolve_default_icon(
         self,
         slot_index: usize,
         _ctx: &SessionIconContext<'_>,
@@ -116,6 +116,8 @@ impl IconPackId {
     }
 
     /// Parses a case-insensitive icon pack slug or display label.
+    ///
+    /// Returns `Err(BuddyError::UnknownIconPack)` when `raw` does not match any registered pack.
     pub fn parse(raw: &str) -> Result<Self, BuddyError> {
         let normalized = normalize_identifier(raw);
         match normalized.as_str() {
@@ -214,6 +216,8 @@ impl StandardBuddy {
     }
 
     /// Parses a case-insensitive companion slug or friendly label.
+    ///
+    /// Returns `Err(BuddyError::UnknownIconId)` when `raw` does not match any `StandardBuddy`.
     pub fn parse(raw: &str) -> Result<Self, BuddyError> {
         let normalized = normalize_identifier(raw);
         match normalized.as_str() {
@@ -290,6 +294,9 @@ impl BuddyIconId {
     }
 
     /// Parses a canonical `"<pack>:<slug>"` wire identifier into a `BuddyIconId`.
+    ///
+    /// Returns `Err(BuddyError::UnknownIconPack)` for an unrecognized pack prefix or
+    /// `Err(BuddyError::UnknownIconId)` for missing `:` syntax or an unrecognized character slug.
     pub fn parse_wire_id(raw: &str) -> Result<Self, BuddyError> {
         let trimmed = raw.trim();
         let Some((raw_pack, raw_character)) = trimmed.split_once(':') else {
@@ -297,7 +304,9 @@ impl BuddyIconId {
         };
         let pack = IconPackId::parse(raw_pack)?;
         match pack {
-            IconPackId::FitnessFrenzy => parse_species_name(raw_character).map(Self::FitnessFrenzy),
+            IconPackId::FitnessFrenzy => parse_species_name(raw_character)
+                .map(Self::FitnessFrenzy)
+                .map_err(|_| BuddyError::UnknownIconId(trimmed.to_string())),
             IconPackId::CodeBuddyStandard => StandardBuddy::parse(raw_character)
                 .map(Self::CodeBuddyStandard)
                 .map_err(|_| BuddyError::UnknownIconId(trimmed.to_string())),
@@ -311,18 +320,10 @@ impl BuddyIconId {
             Self::CodeBuddyStandard(_) => None,
         }
     }
-
-    /// Extracts the underlying `StandardBuddy` when this icon belongs to Pack 2.
-    pub const fn as_standard(self) -> Option<StandardBuddy> {
-        match self {
-            Self::CodeBuddyStandard(buddy) => Some(buddy),
-            Self::FitnessFrenzy(_) => None,
-        }
-    }
 }
 
 /// Strips common identifier punctuation and lowercases ASCII for forgiving name parsing (`RULE-027`).
-fn normalize_identifier(raw: &str) -> String {
+pub(crate) fn normalize_identifier(raw: &str) -> String {
     raw.trim()
         .chars()
         .filter(|ch| !matches!(ch, '-' | '_' | ' ' | '.'))

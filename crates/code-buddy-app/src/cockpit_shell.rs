@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use code_buddy_core::{
     ActiveRepoResolution, AmbientSliverState, ArtifactResolver, ArtifactStateSnapshot,
-    ArtifactTarget, BuddyIconId, ClickCursorTrigger, CockpitController, CockpitRuntime,
-    CockpitStateSnapshot, CodeBuddyConfig, ControlCommand, ControlError, CoreError, CycleDirection,
-    DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget, Host,
+    ArtifactTarget, BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController,
+    CockpitRuntime, CockpitStateSnapshot, CodeBuddyConfig, ControlCommand, ControlError, CoreError,
+    CycleDirection, DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget, Host,
     HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
     KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot, PersistedSession, PopoverAction,
     PumpOutcome, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend,
@@ -54,10 +54,10 @@ use crate::panels::{
     AmbientFooterProps, AmbientSliverHost, ArtifactInputAction, ArtifactInputState,
     ArtifactPanelHost, BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
     KeepAlivePanelProps, RightDrawerProps, SidebarRestoreChipState, TicketsPanelState,
-    active_builtin_icon_for_session, render_ambient_sliver, render_buddy_character_picker,
-    render_keep_alive_popover, render_right_drawer, render_sidebar_panel,
-    render_sidebar_restore_chip, reset_buddy_to_pack_default, select_buddy_icon,
-    select_buddy_picker_pack, toggle_buddy_character_picker,
+    active_builtin_icon_for_session, apply_buddy_picker_sprite, render_ambient_sliver,
+    render_buddy_character_picker, render_keep_alive_popover, render_right_drawer,
+    render_sidebar_panel, render_sidebar_restore_chip, select_buddy_picker_pack,
+    toggle_buddy_character_picker,
 };
 use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
@@ -2660,6 +2660,7 @@ impl CockpitShell {
         if let Some(picker) = self.buddy_picker.as_mut() {
             picker.selected_pack = pack;
         }
+        self.persist_sessions_now();
         self.reschedule_deadline_timer_if_sooner(cx);
         cx.notify();
     }
@@ -2675,51 +2676,26 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Applies any built-in `BuddyIconId` to `session_id` (clearing any custom sprite override),
-    /// persists `sessions.json`, closes the Buddy character picker, and returns focus to the terminal.
-    pub(crate) fn set_buddy_icon(
+    /// Applies a Buddy character picker sprite selection or `"Pack Default"` reset to `session_id`,
+    /// persists `sessions.json`, closes the picker, and returns keyboard focus to the terminal.
+    pub(crate) fn apply_buddy_picker_sprite(
         &mut self,
         session_id: SessionId,
-        icon: BuddyIconId,
+        sprite: BuddySpriteCommand,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match select_buddy_icon(
+        match apply_buddy_picker_sprite(
             self.runtime.controller(),
             &mut self.buddies.controller,
             &mut self.buddy_picker,
             session_id,
-            icon,
+            sprite,
         ) {
             Ok(()) => {
                 self.last_error = None;
                 self.persist_sessions_now();
-            }
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-            }
-        }
-        self.focus_handle.focus(window);
-        cx.notify();
-    }
-
-    /// Resets `session_id` back to the active workspace pack's default icon (`"Pack Default"`),
-    /// persists `sessions.json`, closes the Buddy character picker, and returns focus to the terminal.
-    pub(crate) fn reset_buddy_icon_to_pack_default(
-        &mut self,
-        session_id: SessionId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match reset_buddy_to_pack_default(
-            self.runtime.controller(),
-            &mut self.buddies.controller,
-            &mut self.buddy_picker,
-            session_id,
-        ) {
-            Ok(()) => {
-                self.last_error = None;
-                self.persist_sessions_now();
+                self.reschedule_deadline_timer_if_sooner(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());

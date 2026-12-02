@@ -1,5 +1,5 @@
 use code_buddy_core::{
-    BuddyIconId, BuddyPose, BuddySpecies, BuddySpriteCommand, BuddyStateController, BuddyViewState,
+    BuddyIconId, BuddyPose, BuddySpriteCommand, BuddyStateController, BuddyViewState,
     ClamshellBehavior, CockpitController, ControlError, IconPackId, KeepAliveSummary, PanelSlot,
     RightDrawerTab, SessionId, TYPING_FRAME_DURATION_MS, ThemeColors, apply_buddy_sprite_command,
     frame_index_for_icon_at,
@@ -216,57 +216,20 @@ pub(crate) fn select_buddy_picker_pack(
     true
 }
 
-/// Selects any built-in `BuddyIconId` for `session_id` via the shared MCP/GUI command path (`RULE-027`),
-/// clearing any custom RGBA sprite override.
+/// Applies a picker sprite action (`BuddySpriteCommand::Icon` or `BuddySpriteCommand::Clear`)
+/// to `session_id` via the shared MCP/GUI command path (`RULE-027`).
 ///
 /// Unconditionally dismisses `*picker` (even when `session_id` is stale) and returns
-/// `ControlError::Core(CoreError::UnknownSession(session_id))` if the target Session no longer exists.
-pub(crate) fn select_buddy_icon(
+/// `Err(ControlError::Core(CoreError::UnknownSession(session_id)))` if the target Session no longer exists.
+pub(crate) fn apply_buddy_picker_sprite(
     controller: &CockpitController,
     buddies: &mut BuddyStateController,
     picker: &mut Option<BuddyCharacterPickerState>,
     session_id: SessionId,
-    icon: BuddyIconId,
+    sprite: BuddySpriteCommand,
 ) -> Result<(), ControlError> {
     *picker = None;
-    apply_buddy_sprite_command(
-        controller,
-        buddies,
-        session_id,
-        BuddySpriteCommand::Icon(icon),
-    )?;
-    Ok(())
-}
-
-/// Selects a Pack 1 Fitness Frenzy `BuddySpecies` for `session_id` via the shared MCP/GUI command path (`RULE-027`).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn select_buddy_species(
-    controller: &CockpitController,
-    buddies: &mut BuddyStateController,
-    picker: &mut Option<BuddyCharacterPickerState>,
-    session_id: SessionId,
-    species: BuddySpecies,
-) -> Result<(), ControlError> {
-    *picker = None;
-    apply_buddy_sprite_command(
-        controller,
-        buddies,
-        session_id,
-        BuddySpriteCommand::Species(species),
-    )?;
-    Ok(())
-}
-
-/// Resets `session_id` back to the active workspace Icon Pack's default icon (`"Pack Default"`),
-/// clearing any per-session built-in icon or custom RGBA override.
-pub(crate) fn reset_buddy_to_pack_default(
-    controller: &CockpitController,
-    buddies: &mut BuddyStateController,
-    picker: &mut Option<BuddyCharacterPickerState>,
-    session_id: SessionId,
-) -> Result<(), ControlError> {
-    *picker = None;
-    apply_buddy_sprite_command(controller, buddies, session_id, BuddySpriteCommand::Clear)?;
+    apply_buddy_sprite_command(controller, buddies, session_id, sprite)?;
     Ok(())
 }
 
@@ -281,17 +244,6 @@ pub(crate) fn active_builtin_icon_for_session(
         .into_iter()
         .find(|view| view.session_id == session_id)
         .and_then(|view| view.custom_sprite.is_none().then_some(view.icon))
-}
-
-/// Returns the Session's currently rendered Pack 1 `BuddySpecies`, or `None` when using another pack, a custom RGBA sprite, or missing Session.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn active_builtin_species_for_session(
-    controller: &CockpitController,
-    buddies: &BuddyStateController,
-    session_id: SessionId,
-) -> Option<BuddySpecies> {
-    active_builtin_icon_for_session(controller, buddies, session_id)
-        .and_then(BuddyIconId::as_fitness_frenzy)
 }
 
 /// ASCII `"PICKER\0\x01"` domain-separation seed mixed into `BuddiesSliverState::last_frame_signature` while the Buddy character picker is open so picker hashes stay disjoint from inline-only hashes.
@@ -313,7 +265,7 @@ fn should_poll_inline_buddies(
 
 /// UI state backing inline Sidebar Buddy sprites and animation frame polling.
 pub(crate) struct BuddiesSliverState {
-    /// Domain controller holding per-Session Buddy species, notes, custom sprites, and animation phase.
+    /// Domain controller holding the active workspace Icon Pack, per-Session overrides, notes, and animation phase.
     pub(crate) controller: BuddyStateController,
     /// Lazy BGRA8 `RenderImage` sprite atlas caching built-in frames and LRU-evicted custom RGBA images.
     pub(crate) sprites: BuddySpriteAtlas,
@@ -533,6 +485,7 @@ pub(crate) fn render_buddy_character_picker(
 
     let pack_bar = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap_1p5()
@@ -626,7 +579,12 @@ pub(crate) fn render_buddy_character_picker(
                         MouseButton::Left,
                         cx.listener(move |shell, _, window, cx| {
                             cx.stop_propagation();
-                            shell.set_buddy_icon(session_id, icon, window, cx);
+                            shell.apply_buddy_picker_sprite(
+                                session_id,
+                                BuddySpriteCommand::Icon(icon),
+                                window,
+                                cx,
+                            );
                         }),
                     )
                     .child(sprite_element)
@@ -741,8 +699,11 @@ pub(crate) fn render_buddy_character_picker(
                                         MouseButton::Left,
                                         cx.listener(move |shell, _, window, cx| {
                                             cx.stop_propagation();
-                                            shell.reset_buddy_icon_to_pack_default(
-                                                session_id, window, cx,
+                                            shell.apply_buddy_picker_sprite(
+                                                session_id,
+                                                BuddySpriteCommand::Clear,
+                                                window,
+                                                cx,
                                             );
                                         }),
                                     )
@@ -1309,8 +1270,9 @@ const fn clamshell_accent_color(behavior: ClamshellBehavior, colors: ThemeColors
 #[cfg(test)]
 mod tests {
     use code_buddy_core::{
-        BuddyIconId, BuddyPose, BuddySpecies, CockpitController, Host, HostId, IconPackId,
-        PanelSlot, RightDrawerTab, SessionStatus, StandardBuddy, TYPING_FRAME_DURATION_MS,
+        BuddyIconId, BuddyPose, BuddySpecies, BuddySpriteCommand, CockpitController, Host, HostId,
+        IconPackId, PanelSlot, RightDrawerTab, SessionStatus, StandardBuddy,
+        TYPING_FRAME_DURATION_MS,
     };
 
     use super::{
@@ -1318,10 +1280,9 @@ mod tests {
         BUDDY_PICKER_WIDTH_PX, BuddiesSliverState, BuddyCharacterPickerState,
         BuddyCharacterPickerViewport, KEEP_ALIVE_POPOVER_WIDTH_PX, SIDEBAR_POPOVER_EDGE_MARGIN_PX,
         SIDEBAR_POPOVER_HORIZONTAL_GAP_PX, active_builtin_icon_for_session,
-        active_builtin_species_for_session, buddy_character_picker_anchor,
-        keep_alive_popover_anchor, reset_buddy_to_pack_default, right_drawer_footer_label,
-        select_buddy_icon, select_buddy_picker_pack, select_buddy_species,
-        should_poll_inline_buddies, toggle_buddy_character_picker,
+        apply_buddy_picker_sprite, buddy_character_picker_anchor, keep_alive_popover_anchor,
+        right_drawer_footer_label, select_buddy_picker_pack, should_poll_inline_buddies,
+        toggle_buddy_character_picker,
     };
     use crate::theme;
 
@@ -1841,35 +1802,36 @@ mod tests {
         );
 
         assert_eq!(
-            active_builtin_species_for_session(&controller, &buddies.controller, s1),
-            Some(BuddySpecies::Mumbo)
+            active_builtin_icon_for_session(&controller, &buddies.controller, s1),
+            Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo))
         );
         buddies
             .controller
             .set_custom_sprite(s1, 4, 4, vec![255u8; 4 * 4 * 4])?;
         assert_eq!(
-            active_builtin_species_for_session(&controller, &buddies.controller, s1),
+            active_builtin_icon_for_session(&controller, &buddies.controller, s1),
             None
         );
 
         for &species in &BuddySpecies::ALL {
+            let icon = BuddyIconId::FitnessFrenzy(species);
             assert!(toggle_buddy_character_picker(
                 &mut picker,
                 s1,
                 160.0,
                 IconPackId::FitnessFrenzy
             ));
-            select_buddy_species(
+            apply_buddy_picker_sprite(
                 &controller,
                 &mut buddies.controller,
                 &mut picker,
                 s1,
-                species,
+                BuddySpriteCommand::Icon(icon),
             )?;
             assert_eq!(picker, None);
             assert_eq!(
-                active_builtin_species_for_session(&controller, &buddies.controller, s1),
-                Some(species)
+                active_builtin_icon_for_session(&controller, &buddies.controller, s1),
+                Some(icon)
             );
             let projected = buddies.controller.project_buddies(&controller, 0);
             assert_eq!(projected[0].species, species);
@@ -1888,8 +1850,8 @@ mod tests {
             assert_eq!(image.as_bytes(0).map(<[u8]>::len), Some(64 * 64 * 4));
         }
 
-        let species_before_error =
-            active_builtin_species_for_session(&controller, &buddies.controller, s1);
+        let icon_before_error =
+            active_builtin_icon_for_session(&controller, &buddies.controller, s1);
         assert!(toggle_buddy_character_picker(
             &mut picker,
             s1,
@@ -1897,12 +1859,12 @@ mod tests {
             IconPackId::FitnessFrenzy
         ));
         let missing_id = code_buddy_core::SessionId::new(999);
-        let err = select_buddy_species(
+        let err = apply_buddy_picker_sprite(
             &controller,
             &mut buddies.controller,
             &mut picker,
             missing_id,
-            BuddySpecies::Diamond,
+            BuddySpriteCommand::Icon(BuddyIconId::FitnessFrenzy(BuddySpecies::Diamond)),
         );
         assert_eq!(
             err.err(),
@@ -1913,8 +1875,8 @@ mod tests {
         assert_eq!(picker, None);
         assert!(!buddies.controller.has_customization(missing_id));
         assert_eq!(
-            active_builtin_species_for_session(&controller, &buddies.controller, s1),
-            species_before_error
+            active_builtin_icon_for_session(&controller, &buddies.controller, s1),
+            icon_before_error
         );
         Ok(())
     }
@@ -1936,12 +1898,12 @@ mod tests {
                 anchor_y_px: 100.0,
                 selected_pack: IconPackId::FitnessFrenzy,
             });
-            select_buddy_species(
+            apply_buddy_picker_sprite(
                 runtime.controller(),
                 &mut buddies.controller,
                 &mut picker,
                 s1,
-                species,
+                BuddySpriteCommand::Icon(BuddyIconId::FitnessFrenzy(species)),
             )?;
 
             let persisted = code_buddy_core::capture_persisted_sessions(
@@ -1970,12 +1932,12 @@ mod tests {
                 &decoded.sessions[0],
             )?;
             assert_eq!(
-                active_builtin_species_for_session(
+                active_builtin_icon_for_session(
                     restored_runtime.controller(),
                     &restored_buddies.controller,
                     restored_id
                 ),
-                Some(species)
+                Some(BuddyIconId::FitnessFrenzy(species))
             );
         }
         Ok(())
@@ -2121,12 +2083,12 @@ mod tests {
                 100.0,
                 IconPackId::CodeBuddyStandard
             ));
-            select_buddy_icon(
+            apply_buddy_picker_sprite(
                 runtime.controller(),
                 &mut buddies.controller,
                 &mut picker,
                 s1,
-                icon,
+                BuddySpriteCommand::Icon(icon),
             )?;
             assert_eq!(picker, None);
             assert!(buddies.controller.has_sprite_override(s1));
@@ -2135,7 +2097,8 @@ mod tests {
                 Some(icon)
             );
             assert_eq!(
-                active_builtin_species_for_session(runtime.controller(), &buddies.controller, s1),
+                active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s1)
+                    .and_then(BuddyIconId::as_fitness_frenzy),
                 None
             );
             let frame_index =
@@ -2205,11 +2168,12 @@ mod tests {
             100.0,
             IconPackId::CodeBuddyStandard
         ));
-        reset_buddy_to_pack_default(
+        apply_buddy_picker_sprite(
             runtime.controller(),
             &mut buddies.controller,
             &mut picker,
             s1,
+            BuddySpriteCommand::Clear,
         )?;
         assert_eq!(picker, None);
         assert!(!buddies.controller.has_sprite_override(s1));
@@ -2217,6 +2181,28 @@ mod tests {
             active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s1),
             Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Squircle))
         );
+
+        let missing_id = code_buddy_core::SessionId::new(999);
+        assert!(toggle_buddy_character_picker(
+            &mut picker,
+            s1,
+            100.0,
+            IconPackId::CodeBuddyStandard
+        ));
+        assert_eq!(
+            apply_buddy_picker_sprite(
+                runtime.controller(),
+                &mut buddies.controller,
+                &mut picker,
+                missing_id,
+                BuddySpriteCommand::Clear,
+            )
+            .err(),
+            Some(code_buddy_core::ControlError::Core(
+                code_buddy_core::CoreError::UnknownSession(missing_id)
+            ))
+        );
+        assert_eq!(picker, None);
 
         buddies
             .controller

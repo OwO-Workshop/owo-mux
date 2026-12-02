@@ -366,7 +366,8 @@ pub fn take_matching_persisted_remote(
     Some(pending_remote.remove(position))
 }
 
-/// Restores saved Buddy species, linked Ticket, and Buddy note metadata onto a newly spawned or adopted Session.
+/// Restores saved cross-pack Buddy icon (taking priority over legacy `buddy_species`), linked Ticket,
+/// and Buddy note metadata onto a newly spawned or adopted Session.
 pub fn apply_restored_session_metadata<S, T>(
     runtime: &mut CockpitRuntime<S, T>,
     buddies: &mut BuddyStateController,
@@ -465,10 +466,17 @@ fn parse_persisted_session(
     let working_directory = parse_optional_string(map, "working_directory", index)?;
     let linked_ticket_id =
         parse_optional_string(map, "linked_ticket_id", index)?.map(TicketId::new);
-    let buddy_species = parse_optional_string(map, "buddy_species", index)?
-        .and_then(|raw| parse_species_name(&raw).ok());
-    let buddy_icon = parse_optional_string(map, "buddy_icon", index)?
-        .and_then(|raw| BuddyIconId::parse_wire_id(&raw).ok());
+    let raw_buddy_icon = parse_optional_string(map, "buddy_icon", index)?;
+    let buddy_icon = raw_buddy_icon
+        .as_deref()
+        .and_then(|raw| BuddyIconId::parse_wire_id(raw).ok());
+    let has_unrecognized_icon = raw_buddy_icon.is_some() && buddy_icon.is_none();
+    let buddy_species = if has_unrecognized_icon {
+        None
+    } else {
+        parse_optional_string(map, "buddy_species", index)?
+            .and_then(|raw| parse_species_name(&raw).ok())
+    };
     let buddy_note = parse_optional_string(map, "buddy_note", index)?;
     let tmux_pane_id = parse_optional_string(map, "tmux_pane_id", index)?;
     let active = match map.get("active") {

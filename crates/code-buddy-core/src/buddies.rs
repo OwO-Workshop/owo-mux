@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::controller::CockpitController;
 use crate::domain::{BuddySpecies, Session, SessionId, SessionStatus};
-use crate::icon_packs::{BuddyIconId, IconPackId, SessionIconContext};
+use crate::icon_packs::{BuddyIconId, IconPackId, SessionIconContext, normalize_identifier};
 use crate::power::{
     LID_SAFE_BADGE_PREFIX, LID_SAFE_BADGE_SUFFIX, lid_safe_badge_host_name, lid_safe_badge_label,
 };
@@ -458,6 +458,8 @@ impl BuddyStateController {
 
     /// Resolves effective built-in icon, backward-compatible species, and optional custom sprite grid
     /// under priority `CustomGrid > BuddyIconId override > active_pack.resolve_default_icon(...)`.
+    ///
+    /// Clamps raw `SessionId(0)` via `saturating_sub(1)` to slot `0` so synthetic zero IDs never underflow (`PROG-072`).
     fn resolve_icon_and_custom_grid(
         &self,
         session: &Session,
@@ -662,12 +664,7 @@ pub const fn species_index(species: BuddySpecies) -> usize {
 
 /// Parses a case-insensitive Fitness Frenzy pet name, internal sheet alias, or legacy species alias.
 pub fn parse_species_name(raw_name: &str) -> Result<BuddySpecies, BuddyError> {
-    let normalized: String = raw_name
-        .trim()
-        .chars()
-        .filter(|ch| !matches!(ch, '-' | '_' | ' ' | '.'))
-        .map(|ch| ch.to_ascii_lowercase())
-        .collect();
+    let normalized = normalize_identifier(raw_name);
 
     match normalized.as_str() {
         "mumbo" | "penguin" | "redpanda" => Ok(BuddySpecies::Mumbo),
