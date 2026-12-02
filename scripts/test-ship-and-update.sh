@@ -278,7 +278,7 @@ exit 72
 EOF
     chmod +x "${fake_bin_dir}/xcrun-missing"
 
-    # 1. With functional Metal Toolchain and unset RUSTFLAGS: uses apple-m1 + --no-default-features.
+    # 1. With functional Metal Toolchain and unset RUSTFLAGS: uses apple-m1 + scoped --no-default-features.
     env -u RUSTFLAGS \
     CODE_BUDDY_TMPDIR="${dir}/tmp" \
     CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
@@ -288,7 +288,7 @@ EOF
     CODE_BUDDY_INSTALL_BIN="${dir}/install-1/code-buddy" \
         "${REPO_ROOT}/scripts/ship.sh" >/dev/null
 
-    grep -Fq "build --release --no-default-features --bin code-buddy|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
+    grep -Fq "build --release -p code-buddy-app --no-default-features --bin code-buddy|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
 
     # 2. Caller RUSTFLAGS override is preserved and missing Metal Toolchain warns & falls back cleanly.
     local warn_out=""
@@ -305,8 +305,35 @@ EOF
     grep -Fq "MetalToolchain" <<<"${warn_out}"
     grep -Fq "build --release --bin code-buddy|RUSTFLAGS=-C target-cpu=apple-m2" "${cargo_log}"
 
-    # 3. Strict CODE_BUDDY_PRECOMPILED_SHADERS=1 fails preflight when Metal Toolchain is absent.
+    # 3. Explicit CODE_BUDDY_PRECOMPILED_SHADERS=0 forces runtime-shaders even when Metal Toolchain works.
+    env -u RUSTFLAGS \
+    CODE_BUDDY_TMPDIR="${dir}/tmp" \
+    CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
+    CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
+    CODE_BUDDY_XCRUN_BIN="${fake_bin_dir}/xcrun-ok" \
+    CODE_BUDDY_PRECOMPILED_SHADERS=0 \
+    CODE_BUDDY_PLAY_KIT_DIR="${dir}/play-kit-3" \
+    CODE_BUDDY_INSTALL_BIN="${dir}/install-3/code-buddy" \
+        "${REPO_ROOT}/scripts/ship.sh" >/dev/null
+
+    grep -Fq "build --release --bin code-buddy|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
+
+    # 4. Invalid CODE_BUDDY_PRECOMPILED_SHADERS exits 2 without side effects.
     local status=0 err_out=""
+    err_out="$(
+        CODE_BUDDY_TMPDIR="${dir}/invalid-tmp" \
+        CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
+        CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
+        CODE_BUDDY_PRECOMPILED_SHADERS=bogus \
+        CODE_BUDDY_PLAY_KIT_DIR="${dir}/invalid-play-kit" \
+        CODE_BUDDY_INSTALL_BIN="${dir}/invalid-install/code-buddy" \
+            "${REPO_ROOT}/scripts/ship.sh" 2>&1
+    )" || status=$?
+    assert_eq "${status}" "2" "invalid precompiled shader mode exit code"
+    grep -Fq "invalid CODE_BUDDY_PRECOMPILED_SHADERS=bogus" <<<"${err_out}"
+
+    # 5. Strict CODE_BUDDY_PRECOMPILED_SHADERS=1 fails preflight when Metal Toolchain is absent.
+    status=0
     err_out="$(
         CODE_BUDDY_TMPDIR="${dir}/strict-tmp" \
         CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
@@ -323,6 +350,119 @@ EOF
         echo "  expected failed strict precompiled shader check to leave dirs untouched" >&2
         return 1
     fi
+}
+
+test_bench_runtime_macos_behavioral() {
+    local dir="$1"
+    local fake_bin_dir="${dir}/bin"
+    local real_home="${dir}/real-home"
+    local bench_tmp="${dir}/bench-tmp"
+    local quit_log="${dir}/quit.log"
+    mkdir -p "${fake_bin_dir}" "${real_home}" "${bench_tmp}"
+
+    # 1. guide prints pgrep -nx code-buddy and succeeds without requiring temp dirs.
+    local guide_out
+    guide_out="$("${REPO_ROOT}/scripts/bench-runtime-macos.sh" guide --bin "/tmp/mock/code-buddy")"
+    grep -Fq "pgrep -nx code-buddy" <<<"${guide_out}"
+
+    # 2. Missing option values and invalid labels exit 2 cleanly.
+    local status=0 err_out=""
+    err_out="$("${REPO_ROOT}/scripts/bench-runtime-macos.sh" idle --pid 2>&1)" || status=$?
+    assert_eq "${status}" "2" "missing --pid value exit code"
+    grep -Fq -- "--pid requires a value" <<<"${err_out}"
+
+    status=0
+    err_out="$("${REPO_ROOT}/scripts/bench-runtime-macos.sh" idle --pid "$$" --label bogus 2>&1)" || status=$?
+    assert_eq "${status}" "2" "invalid --label exit code"
+    grep -Fq -- "--label must be visible or occluded" <<<"${err_out}"
+
+    # 3. startup isolates HOME (never writes real HOME), emits valid JSON, sends ctl quit, and cleans up.
+    cat > "${fake_bin_dir}/code-buddy" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--socket" ]]; then
+    sock="\${2}"
+    printf '%s\n' "\${HOME}" > "\${sock}.home"
+    touch "\${sock}.ready"
+    while [[ -e "\${sock}.ready" ]]; do
+        sleep 0.02
+    done
+    exit 0
+fi
+if [[ "\${1:-}" == "health" && "\${2:-}" == "--socket" ]]; then
+    sock="\${3}"
+    if [[ -e "\${sock}.ready" ]]; then
+        echo '{"status":"ok"}'
+        exit 0
+    fi
+    exit 1
+fi
+if [[ "\${1:-}" == "ctl" && "\${2:-}" == "--socket" && "\${4:-}" == "quit" ]]; then
+    sock="\${3}"
+    cp "\${sock}.home" "${quit_log}"
+    rm -f "\${sock}.ready"
+    exit 0
+fi
+exit 2
+EOF
+    chmod +x "${fake_bin_dir}/code-buddy"
+
+    local startup_json
+    startup_json="$(
+        HOME="${real_home}" \
+        CODE_BUDDY_TMPDIR="${bench_tmp}" \
+            "${REPO_ROOT}/scripts/bench-runtime-macos.sh" startup --bin "${fake_bin_dir}/code-buddy" --timeout-secs 5
+    )"
+    python3 -I - "${startup_json}" "${fake_bin_dir}/code-buddy" "${real_home}" "${quit_log}" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+assert data["mode"] == "startup", data
+assert data["binary"] == sys.argv[2], data
+assert isinstance(data["startup_to_health_ok_ms"], (int, float)) and data["startup_to_health_ok_ms"] >= 0, data
+isolated_home = open(sys.argv[4], encoding="utf-8").read().strip()
+assert isolated_home != sys.argv[3] and isolated_home.endswith("/home"), isolated_home
+PY
+    if [[ -n "$(ls -A "${bench_tmp}")" ]]; then
+        echo "  expected startup temp dir to be cleaned up, found leftovers in ${bench_tmp}" >&2
+        return 1
+    fi
+
+    # 4. idle computes per-second IDLEW deltas from cumulative top snapshots (supporting K units and - suffix).
+    cat > "${fake_bin_dir}/top" <<'EOF'
+#!/usr/bin/env bash
+pid=""
+while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "-pid" ]]; then
+        pid="$2"
+        shift 2
+    else
+        shift
+    fi
+done
+cat <<OUT
+PID   %CPU IDLEW  POWER MEM
+${pid}  1.2  1000+  0.5  42M
+${pid}* 0.4  1005-  0.2  42M
+${pid}  0.6  1.01K  0.3  43M
+OUT
+EOF
+    chmod +x "${fake_bin_dir}/top"
+
+    local idle_json
+    idle_json="$(
+        CODE_BUDDY_TOP_BIN="${fake_bin_dir}/top" \
+            "${REPO_ROOT}/scripts/bench-runtime-macos.sh" idle --pid "$$" --label occluded --samples 2
+    )"
+    python3 -I - "${idle_json}" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+assert data["mode"] == "idle-occluded", data
+assert data["samples"] == 2, data
+# Cumulative IDLEW: 1000 -> 1005 (+5) -> 1010 (+5)
+assert data["idle_wakeups_per_sec"]["median"] == 5.0, data
+assert data["idle_wakeups_per_sec"]["max"] == 5, data
+assert data["mem_last"] == "43M", data
+PY
 }
 
 test_restore_sessions_snapshot_merges_and_preserves_parallel_panes() {
@@ -860,6 +1000,7 @@ run_test test_bash_syntax_all_scripts
 run_test test_ship_resolves_target_directory_symlink_and_tmpdir
 run_test test_ship_no_build_and_error_paths
 run_test test_ship_apple_m1_rustflags_and_precompiled_metal_probe
+run_test test_bench_runtime_macos_behavioral
 run_test test_restore_sessions_snapshot_merges_and_preserves_parallel_panes
 run_test test_restore_sessions_snapshot_fallback_and_corrupt_error
 run_test test_restore_sessions_restore_creates_missing_and_is_idempotent

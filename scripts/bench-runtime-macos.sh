@@ -12,11 +12,20 @@ Usage:
   $0 guide [--bin <path>]
 
 Subcommands:
-  startup   Launch release binary on an isolated Tabletop socket, measure ms until \`code-buddy health\` reports ok, then quit cleanly
-  idle      Sample CPU%, idle wakeups/sec (idlew), power score, and RSS for a live Code Buddy PID via \`top -l\`
-  flood     Sample CPU%, idle wakeups/sec, and power score during a 10-session flood workload
+  startup   Launch release binary with isolated HOME & socket on Tabletop, measure ms until \`code-buddy health\` reports ok, then quit cleanly
+  idle      Sample CPU%, per-second idle wakeups/sec (delta IDLEW), power score, and RSS for a live Code Buddy PID via \`top -l\`
+  flood     Sample CPU%, per-second idle wakeups/sec, and power score during a 10-session flood workload
   guide     Print repeatable commands for visible/occluded idle wakeups, startup latency, and 10-session flood energy capture
 USAGE
+}
+
+require_value() {
+    local flag="$1"
+    local remaining="$2"
+    if [[ "${remaining}" -lt 2 ]]; then
+        echo "error: ${flag} requires a value" >&2
+        exit 2
+    fi
 }
 
 if [[ $# -eq 0 ]]; then
@@ -49,15 +58,6 @@ fi
 SCRIPT_PATH="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
 REPO_ROOT="${CODE_BUDDY_REPO_ROOT:-$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)}"
 
-if [[ -n "${CODE_BUDDY_TMPDIR:-}" ]]; then
-    TMP_BASE="${CODE_BUDDY_TMPDIR}"
-elif [[ -d "/Volumes/Tabletop" ]]; then
-    TMP_BASE="/Volumes/Tabletop/.tmp"
-else
-    echo "error: /Volumes/Tabletop is not mounted and CODE_BUDDY_TMPDIR is unset; refusing to write temp files to internal disk" >&2
-    exit 1
-fi
-
 resolve_default_bin() {
     if [[ -n "${CODE_BUDDY_BIN:-}" ]]; then
         printf '%s' "${CODE_BUDDY_BIN}"
@@ -70,10 +70,22 @@ resolve_default_bin() {
     fi
 }
 
+resolve_tmp_base() {
+    if [[ -n "${CODE_BUDDY_TMPDIR:-}" ]]; then
+        printf '%s' "${CODE_BUDDY_TMPDIR}"
+    elif [[ -d "/Volumes/Tabletop" ]]; then
+        printf '%s' "/Volumes/Tabletop/.tmp"
+    else
+        echo "error: /Volumes/Tabletop is not mounted and CODE_BUDDY_TMPDIR is unset; refusing to write temp files to internal disk" >&2
+        exit 1
+    fi
+}
+
 sample_top_metrics() {
     local pid="$1"
     local samples="$2"
     local label="$3"
+    local top_bin="${CODE_BUDDY_TOP_BIN:-top}"
 
     if ! [[ "${pid}" =~ ^[0-9]+$ ]] || [[ "${pid}" -le 0 ]]; then
         echo "error: --pid must be a positive integer, got: ${pid}" >&2
@@ -87,17 +99,16 @@ sample_top_metrics() {
         echo "error: process ${pid} is not running" >&2
         exit 1
     fi
-    if ! command -v top >/dev/null 2>&1; then
-        echo "error: macOS top binary not found" >&2
+    if ! command -v "${top_bin}" >/dev/null 2>&1; then
+        echo "error: macOS top binary not found: ${top_bin}" >&2
         exit 1
     fi
 
-    # top -l N emits an initial cumulative sample (index 0) followed by N-1 1-second delta samples.
+    # Capture samples+1 snapshots at 1s intervals; top -l (without -d) prints cumulative lifetime IDLEW
+    # while keeping live RSS in MEM, so we compute per-second IDLEW deltas between adjacent samples.
     local total_loops=$((samples + 1))
-    local raw_output
-    raw_output="$(top -l "${total_loops}" -s 1 -pid "${pid}" -stats pid,cpu,idlew,power,mem)"
-
-    python3 -I - "${pid}" "${label}" "${raw_output}" <<'PY'
+    local parser_py
+    parser_py='
 import json
 import re
 import statistics
@@ -105,25 +116,44 @@ import sys
 
 pid = sys.argv[1]
 label = sys.argv[2]
-raw = sys.argv[3]
 
-row_re = re.compile(rf"^\s*{re.escape(pid)}\s+([0-9.]+)\s+([0-9]+)\+?\s+([0-9.]+)\s+(\S+)")
+def parse_scaled_count(token: str) -> int:
+    cleaned = token.rstrip("+-")
+    mult = 1
+    if cleaned.endswith(("K", "k")):
+        mult = 1_000
+        cleaned = cleaned[:-1]
+    elif cleaned.endswith(("M", "m")):
+        mult = 1_000_000
+        cleaned = cleaned[:-1]
+    return int(round(float(cleaned) * mult))
+
+row_re = re.compile(
+    rf"^\s*{re.escape(pid)}[+*-]?\s+([0-9.]+)\s+([0-9.]+[KkMm]?[+-]?)\s+([0-9.]+)\s+(\S+)"
+)
 parsed = []
-for line in raw.splitlines():
+for line in sys.stdin:
     match = row_re.match(line)
     if match:
         parsed.append({
             "cpu_pct": float(match.group(1)),
-            "idle_wakeups_per_sec": int(match.group(2)),
+            "idlew_cum": parse_scaled_count(match.group(2)),
             "power_score": float(match.group(3)),
             "mem": match.group(4),
         })
 
-# Drop the initial cumulative top sample so all stats reflect 1-second deltas.
-deltas = parsed[1:] if len(parsed) > 1 else parsed
-if not deltas:
-    print(json.dumps({"error": "no_samples_captured", "pid": int(pid)}), file=sys.stderr)
+if len(parsed) < 2:
+    print(json.dumps({"error": "insufficient_samples_captured", "pid": int(pid), "captured": len(parsed)}), file=sys.stderr)
     sys.exit(1)
+
+deltas = []
+for prev, curr in zip(parsed, parsed[1:]):
+    deltas.append({
+        "cpu_pct": curr["cpu_pct"],
+        "idle_wakeups_per_sec": max(0, curr["idlew_cum"] - prev["idlew_cum"]),
+        "power_score": curr["power_score"],
+        "mem": curr["mem"],
+    })
 
 cpus = [d["cpu_pct"] for d in deltas]
 wakeups = [d["idle_wakeups_per_sec"] for d in deltas]
@@ -148,7 +178,9 @@ summary = {
     "mem_last": deltas[-1]["mem"],
 }
 print(json.dumps(summary, indent=2))
-PY
+'
+    "${top_bin}" -l "${total_loops}" -s 1 -pid "${pid}" -stats pid,cpu,idlew,power,mem \
+        | python3 -I -c "${parser_py}" "${pid}" "${label}"
 }
 
 run_startup() {
@@ -159,11 +191,13 @@ run_startup() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --bin)
-                bin_path="${2:-}"
+                require_value "$1" "$#"
+                bin_path="$2"
                 shift 2
                 ;;
             --timeout-secs)
-                timeout_secs="${2:-}"
+                require_value "$1" "$#"
+                timeout_secs="$2"
                 shift 2
                 ;;
             *)
@@ -182,55 +216,105 @@ run_startup() {
         exit 2
     fi
 
-    mkdir -p "${TMP_BASE}"
-    local run_dir
-    run_dir="$(mktemp -d "${TMP_BASE}/cb-startup.XXXXXX")"
-    local sock_path="${run_dir}/control.sock"
-    local log_path="${run_dir}/app.log"
-    local app_pid=""
+    local tmp_base
+    tmp_base="$(resolve_tmp_base)"
+    mkdir -p "${tmp_base}"
 
-    cleanup_startup() {
-        if [[ -n "${app_pid}" ]] && kill -0 "${app_pid}" 2>/dev/null; then
-            "${bin_path}" ctl --socket "${sock_path}" quit >/dev/null 2>&1 || true
-            sleep 0.2
-            if kill -0 "${app_pid}" 2>/dev/null; then
-                kill "${app_pid}" 2>/dev/null || true
-            fi
-            wait "${app_pid}" 2>/dev/null || true
-        fi
-        rm -rf "${run_dir}"
-    }
-    trap cleanup_startup EXIT INT TERM
+    python3 -I - "${bin_path}" "${timeout_secs}" "${tmp_base}" <<'PY'
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
 
-    local start_ns
-    start_ns="$(python3 -I -c 'import time; print(time.monotonic_ns())')"
-    "${bin_path}" --socket "${sock_path}" >"${log_path}" 2>&1 &
-    app_pid=$!
+bin_path = sys.argv[1]
+timeout_secs = int(sys.argv[2])
+tmp_base = sys.argv[3]
 
-    local ready_ns=""
-    local deadline_ns=$((start_ns + timeout_secs * 1000000000))
-    while true; do
-        if "${bin_path}" health --socket "${sock_path}" >/dev/null 2>&1; then
-            ready_ns="$(python3 -I -c 'import time; print(time.monotonic_ns())')"
+def handle_signal(signum, _frame):
+    raise SystemExit(128 + signum)
+
+signal.signal(signal.SIGINT, handle_signal)
+signal.signal(signal.SIGTERM, handle_signal)
+
+run_dir = tempfile.mkdtemp(prefix="cb-startup.", dir=tmp_base)
+isolated_home = os.path.join(run_dir, "home")
+isolated_config = os.path.join(run_dir, "config")
+os.makedirs(isolated_home, exist_ok=True)
+os.makedirs(isolated_config, exist_ok=True)
+sock_path = os.path.join(run_dir, "control.sock")
+log_path = os.path.join(run_dir, "app.log")
+
+env = os.environ.copy()
+env["HOME"] = isolated_home
+env["XDG_CONFIG_HOME"] = isolated_config
+env["TMPDIR"] = tmp_base
+
+proc = None
+try:
+    with open(log_path, "wb") as log_file:
+        start_ns = time.monotonic_ns()
+        proc = subprocess.Popen(
+            [bin_path, "--socket", sock_path],
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            env=env,
+        )
+
+    deadline_ns = start_ns + timeout_secs * 1_000_000_000
+    ready_ns = None
+    while True:
+        probe = subprocess.run(
+            [bin_path, "health", "--socket", sock_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            check=False,
+        )
+        if probe.returncode == 0:
+            ready_ns = time.monotonic_ns()
             break
-        fi
-        if ! kill -0 "${app_pid}" 2>/dev/null; then
-            echo "error: code-buddy exited before health became ready (log: ${log_path})" >&2
-            cat "${log_path}" >&2 || true
-            exit 1
-        fi
-        local now_ns
-        now_ns="$(python3 -I -c 'import time; print(time.monotonic_ns())')"
-        if [[ "${now_ns}" -ge "${deadline_ns}" ]]; then
-            echo "error: timed out after ${timeout_secs}s waiting for code-buddy health on ${sock_path}" >&2
-            exit 1
-        fi
-        sleep 0.01
-    done
+        if proc.poll() is not None:
+            sys.stderr.write(f"error: code-buddy exited before health became ready (code={proc.returncode})\n")
+            if os.path.isfile(log_path):
+                with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                    sys.stderr.write(fh.read())
+            raise SystemExit(1)
+        if time.monotonic_ns() >= deadline_ns:
+            sys.stderr.write(f"error: timed out after {timeout_secs}s waiting for code-buddy health on {sock_path}\n")
+            raise SystemExit(1)
+        time.sleep(0.01)
 
-    local elapsed_ms
-    elapsed_ms="$(python3 -I -c 'import sys; print(round((int(sys.argv[2]) - int(sys.argv[1])) / 1_000_000, 2))' "${start_ns}" "${ready_ns}")"
-    printf '{"mode":"startup","binary":"%s","startup_to_health_ok_ms":%s}\n' "${bin_path}" "${elapsed_ms}"
+    elapsed_ms = round((ready_ns - start_ns) / 1_000_000, 2)
+    print(json.dumps({
+        "mode": "startup",
+        "binary": bin_path,
+        "startup_to_health_ok_ms": elapsed_ms,
+    }))
+finally:
+    if proc is not None and proc.poll() is None:
+        subprocess.run(
+            [bin_path, "ctl", "--socket", sock_path, "quit"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            check=False,
+            timeout=5,
+        )
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+    shutil.rmtree(run_dir, ignore_errors=True)
+PY
 }
 
 run_guide() {
@@ -239,7 +323,8 @@ run_guide() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --bin)
-                bin_path="${2:-}"
+                require_value "$1" "$#"
+                bin_path="$2"
                 shift 2
                 ;;
             *)
@@ -253,11 +338,11 @@ run_guide() {
 Code Buddy — macOS Live Runtime Telemetry Capture Guide
 =======================================================
 
-1. Startup-to-first-frame / UI-heartbeat readiness (requires desktop GUI session):
+1. Startup-to-first-frame / UI-heartbeat readiness (isolated HOME, requires desktop GUI session):
    ./scripts/bench-runtime-macos.sh startup --bin "${bin_path}"
 
 2. Idle wakeups/sec — Visible window (10s unprivileged top delta sample):
-   PID=\$(pgrep -nf 'code-buddy$')
+   PID=\$(pgrep -nx code-buddy)
    ./scripts/bench-runtime-macos.sh idle --pid "\$PID" --label visible --samples 10
 
 3. Idle wakeups/sec — Occluded / Hidden window (press Cmd+H or switch Spaces, wait 2s, then run):
@@ -277,60 +362,54 @@ case "${SUBCOMMAND}" in
     startup)
         run_startup "$@"
         ;;
-    idle)
+    idle|flood)
         PID=""
         LABEL="visible"
         SAMPLES=10
         while [[ $# -gt 0 ]]; do
             case "$1" in
                 --pid)
-                    PID="${2:-}"
+                    require_value "$1" "$#"
+                    PID="$2"
                     shift 2
                     ;;
                 --label)
-                    LABEL="${2:-}"
+                    if [[ "${SUBCOMMAND}" != "idle" ]]; then
+                        echo "error: --label is only valid for idle" >&2
+                        exit 2
+                    fi
+                    require_value "$1" "$#"
+                    LABEL="$2"
                     shift 2
                     ;;
                 --samples)
-                    SAMPLES="${2:-}"
+                    require_value "$1" "$#"
+                    SAMPLES="$2"
                     shift 2
                     ;;
                 *)
-                    echo "error: unknown idle option: $1" >&2
+                    echo "error: unknown ${SUBCOMMAND} option: $1" >&2
                     exit 2
                     ;;
             esac
         done
         if [[ -z "${PID}" ]]; then
-            echo "error: idle requires --pid <pid>" >&2
+            echo "error: ${SUBCOMMAND} requires --pid <pid>" >&2
             exit 2
         fi
-        sample_top_metrics "${PID}" "${SAMPLES}" "idle-${LABEL}"
-        ;;
-    flood)
-        PID=""
-        SAMPLES=10
-        while [[ $# -gt 0 ]]; do
-            case "$1" in
-                --pid)
-                    PID="${2:-}"
-                    shift 2
-                    ;;
-                --samples)
-                    SAMPLES="${2:-}"
-                    shift 2
+        if [[ "${SUBCOMMAND}" == "idle" ]]; then
+            case "${LABEL}" in
+                visible|occluded)
                     ;;
                 *)
-                    echo "error: unknown flood option: $1" >&2
+                    echo "error: --label must be visible or occluded, got: ${LABEL}" >&2
                     exit 2
                     ;;
             esac
-        done
-        if [[ -z "${PID}" ]]; then
-            echo "error: flood requires --pid <pid>" >&2
-            exit 2
+            sample_top_metrics "${PID}" "${SAMPLES}" "idle-${LABEL}"
+        else
+            sample_top_metrics "${PID}" "${SAMPLES}" "flood-10-sessions"
         fi
-        sample_top_metrics "${PID}" "${SAMPLES}" "flood-10-sessions"
         ;;
     guide)
         run_guide "$@"

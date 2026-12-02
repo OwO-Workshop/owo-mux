@@ -1,70 +1,62 @@
 //! Microbenchmark for `GhosttyTerminalBackend::feed_bytes` and `OscSignalScanner::feed`
 //! across 10 MiB synthetic ANSI build logs at 8 KiB and 64 KiB chunk sizes.
 
-use std::fmt;
+mod common;
+
+use std::error::Error;
 use std::hint::black_box;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use code_buddy_app::GhosttyTerminalBackend;
-use code_buddy_core::{CoreError, OscSignalScanner, TerminalBackend, TerminalEvent, TerminalSize};
+use code_buddy_core::{OscSignalScanner, TerminalBackend, TerminalEvent, TerminalSize};
+use common::{
+    BYTES_PER_KIB, BYTES_PER_KIB_USIZE, BYTES_PER_MIB, DEFAULT_CELL_HEIGHT_PX,
+    DEFAULT_CELL_WIDTH_PX, DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, MS_PER_SEC, NS_PER_SEC,
+    percentile_f64,
+};
 
 /// Total corpus payload size in bytes (10 MiB) per benchmark scenario.
 const CORPUS_BYTES: usize = 10 * 1024 * 1024;
 /// Chunk sizes exercised to compare local PTY 8 KiB reads against coalesced 64 KiB batches.
-const CHUNK_SIZES: [usize; 2] = [8 * 1024, 64 * 1024];
-/// Standard terminal grid width in columns for VT ingestion benchmarking.
-const TERMINAL_COLS: u16 = 120;
-/// Standard terminal grid height in rows for VT ingestion benchmarking.
-const TERMINAL_ROWS: u16 = 40;
-/// Default monospace cell width in pixels.
-const CELL_WIDTH_PX: u32 = 8;
-/// Default monospace cell height in pixels.
-const CELL_HEIGHT_PX: u32 = 19;
+const CHUNK_SIZES: [usize; 2] = [8 * BYTES_PER_KIB_USIZE, 64 * BYTES_PER_KIB_USIZE];
 /// Number of unmeasured warmup passes executed before collecting samples.
 const WARMUP_ITERS: usize = 1;
 /// Number of timed passes collected per scenario to compute median throughput.
 const MEASURE_ITERS: usize = 3;
-/// Bytes per mebibyte for MiB/s reporting.
-const BYTES_PER_MIB: f64 = (1024 * 1024) as f64;
-/// Bytes per kibibyte for ns/KiB reporting.
-const BYTES_PER_KIB: f64 = 1024.0;
-
-/// Error wrapper returned by benchmark helpers without panicking.
-#[derive(Debug)]
-struct BenchError(String);
-
-impl fmt::Display for BenchError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl From<CoreError> for BenchError {
-    fn from(err: CoreError) -> Self {
-        Self(err.to_string())
-    }
-}
+/// Preallocated event buffer capacity for standalone `OscSignalScanner` passes.
+const EVENT_VEC_CAPACITY: usize = 256;
+/// Median percentile rank reported for throughput and latency.
+const MEDIAN_PERCENTILE: usize = 50;
 
 /// Summary metrics for one `(stage, corpus, chunk_size)` benchmark cell.
 struct PipelineMetrics {
+    /// Median wall-clock elapsed time in seconds for one 10 MiB pass.
     median_secs: f64,
+    /// Median ingestion throughput in mebibytes per second.
     mib_per_sec: f64,
+    /// Median ingestion latency in nanoseconds per kibibyte.
     ns_per_kib: f64,
+    /// Total `TerminalEvent`s parsed across the 10 MiB pass.
     events_emitted: usize,
 }
 
 /// Builds a deterministic `CORPUS_BYTES` buffer by repeating `lines` until full.
 fn build_corpus(lines: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::with_capacity(CORPUS_BYTES);
+    if lines.is_empty() {
+        return out;
+    }
     let mut line_idx = 0usize;
     while out.len() < CORPUS_BYTES {
-        if let Some(line) = lines.get(line_idx) {
-            let remaining = CORPUS_BYTES - out.len();
-            let take = remaining.min(line.len());
-            out.extend_from_slice(&line[..take]);
+        let line = lines[line_idx];
+        if line.is_empty() {
+            break;
         }
-        line_idx = (line_idx + 1) % lines.len().max(1);
+        let remaining = CORPUS_BYTES - out.len();
+        let take = remaining.min(line.len());
+        out.extend_from_slice(&line[..take]);
+        line_idx = (line_idx + 1) % lines.len();
     }
     out
 }
@@ -104,17 +96,20 @@ fn build_osc_signal_corpus() -> Vec<u8> {
     build_corpus(&LINES)
 }
 
-/// Computes the median of a non-empty ascending-sorted `f64` slice.
-fn median_f64(samples: &mut [f64]) -> f64 {
-    samples.sort_by(f64::total_cmp);
-    let len = samples.len();
-    if len == 0 {
-        return 0.0;
-    }
-    if len % 2 == 1 {
-        samples[len / 2]
-    } else {
-        (samples[len / 2 - 1] + samples[len / 2]) * 0.5
+/// Computes `PipelineMetrics` from recorded pass durations and corpus byte length.
+fn summarize_pipeline(
+    durations: &[f64],
+    corpus_len: usize,
+    events_emitted: usize,
+) -> PipelineMetrics {
+    let median_secs = percentile_f64(durations, MEDIAN_PERCENTILE).max(f64::EPSILON);
+    let mib_per_sec = (corpus_len as f64 / BYTES_PER_MIB) / median_secs;
+    let ns_per_kib = (median_secs * NS_PER_SEC) / (corpus_len as f64 / BYTES_PER_KIB);
+    PipelineMetrics {
+        median_secs,
+        mib_per_sec,
+        ns_per_kib,
+        events_emitted,
     }
 }
 
@@ -123,7 +118,7 @@ fn bench_ghostty_feed(
     corpus: &[u8],
     chunk_size: usize,
     size: TerminalSize,
-) -> Result<PipelineMetrics, BenchError> {
+) -> Result<PipelineMetrics, Box<dyn Error>> {
     let mut durations = Vec::with_capacity(MEASURE_ITERS);
     let mut last_events = 0usize;
 
@@ -143,15 +138,7 @@ fn bench_ghostty_feed(
         }
     }
 
-    let median_secs = median_f64(&mut durations);
-    let mib_per_sec = (corpus.len() as f64 / BYTES_PER_MIB) / median_secs;
-    let ns_per_kib = (median_secs * 1e9) / (corpus.len() as f64 / BYTES_PER_KIB);
-    Ok(PipelineMetrics {
-        median_secs,
-        mib_per_sec,
-        ns_per_kib,
-        events_emitted: last_events,
-    })
+    Ok(summarize_pipeline(&durations, corpus.len(), last_events))
 }
 
 /// Benchmarks standalone `OscSignalScanner::feed` over `corpus` sliced into `chunk_size` writes.
@@ -161,7 +148,7 @@ fn bench_osc_scanner(corpus: &[u8], chunk_size: usize) -> PipelineMetrics {
 
     for iter in 0..(WARMUP_ITERS + MEASURE_ITERS) {
         let mut scanner = OscSignalScanner::new();
-        let mut events: Vec<TerminalEvent> = Vec::with_capacity(256);
+        let mut events: Vec<TerminalEvent> = Vec::with_capacity(EVENT_VEC_CAPACITY);
         let mut total_events = 0usize;
         let start = Instant::now();
         for chunk in corpus.chunks(chunk_size) {
@@ -177,20 +164,17 @@ fn bench_osc_scanner(corpus: &[u8], chunk_size: usize) -> PipelineMetrics {
         }
     }
 
-    let median_secs = median_f64(&mut durations);
-    let mib_per_sec = (corpus.len() as f64 / BYTES_PER_MIB) / median_secs;
-    let ns_per_kib = (median_secs * 1e9) / (corpus.len() as f64 / BYTES_PER_KIB);
-    PipelineMetrics {
-        median_secs,
-        mib_per_sec,
-        ns_per_kib,
-        events_emitted: last_events,
-    }
+    summarize_pipeline(&durations, corpus.len(), last_events)
 }
 
 /// Executes all `vt_pipeline` benchmark scenarios and prints a tabular summary.
-fn run() -> Result<(), BenchError> {
-    let size = TerminalSize::new(TERMINAL_COLS, TERMINAL_ROWS, CELL_WIDTH_PX, CELL_HEIGHT_PX)?;
+fn run() -> Result<(), Box<dyn Error>> {
+    let size = TerminalSize::new(
+        DEFAULT_TERMINAL_COLS,
+        DEFAULT_TERMINAL_ROWS,
+        DEFAULT_CELL_WIDTH_PX,
+        DEFAULT_CELL_HEIGHT_PX,
+    )?;
     let corpora: [(&str, Vec<u8>); 3] = [
         ("plain_ascii", build_plain_ascii_corpus()),
         ("dense_sgr", build_dense_sgr_corpus()),
@@ -205,7 +189,7 @@ fn run() -> Result<(), BenchError> {
 
     for (corpus_name, corpus) in &corpora {
         for &chunk_size in &CHUNK_SIZES {
-            let chunk_label = format!("{}KiB", chunk_size / 1024);
+            let chunk_label = format!("{}KiB", chunk_size / BYTES_PER_KIB_USIZE);
 
             let ghostty = bench_ghostty_feed(corpus, chunk_size, size)?;
             println!(
@@ -213,7 +197,7 @@ fn run() -> Result<(), BenchError> {
                 "ghostty_feed",
                 corpus_name,
                 chunk_label,
-                ghostty.median_secs * 1_000.0,
+                ghostty.median_secs * MS_PER_SEC,
                 ghostty.mib_per_sec,
                 ghostty.ns_per_kib,
                 ghostty.events_emitted,
@@ -225,7 +209,7 @@ fn run() -> Result<(), BenchError> {
                 "osc_scanner",
                 corpus_name,
                 chunk_label,
-                scanner.median_secs * 1_000.0,
+                scanner.median_secs * MS_PER_SEC,
                 scanner.mib_per_sec,
                 scanner.ns_per_kib,
                 scanner.events_emitted,
