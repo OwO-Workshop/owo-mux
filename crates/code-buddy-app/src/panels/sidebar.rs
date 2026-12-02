@@ -2,27 +2,23 @@ use std::time::Duration;
 
 use code_buddy_core::{
     CockpitController, ContextUsageLevel, HostKind, PanelSlot, SessionId, SessionStatus,
-    ThemeColors, lid_safe_badge_label,
+    ThemeColors,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, FontWeight, ImageSource, MouseButton,
-    SharedString, Window, div, img, prelude::*, pulsating_between, px, rgb,
+    SharedString, Window, div, img, prelude::*, pulsating_between, px, rgb, rgba,
 };
 
 use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::buddies_sliver::{
-    BUDDY_META_FONT_PX, BUDDY_META_LINE_HEIGHT_PX, render_lid_safe_badge,
-    render_sidebar_footer_controls, resolve_buddy_sprite_source,
-};
+use crate::panels::buddies_sliver::{render_sidebar_footer_controls, resolve_buddy_sprite_source};
 use crate::panels::{
-    AmbientFooterProps, BuddiesSliverState, KeepAlivePanelProps, context_usage_color, status_color,
+    AmbientFooterProps, BuddiesSliverState, KeepAlivePanelProps, context_usage_color,
+    simple_tooltip_builder, status_color,
 };
 use crate::sidebar_rename::InlineSessionRename;
 use crate::theme;
 
-/// Maximum number of Sessions directly reachable via `Cmd+1..9` shortcuts.
-const MAX_NUMBERED_SESSION_SHORTCUTS: usize = 9;
 /// Maximum width in logical pixels of the inline remote Host badge on a Sidebar Session row (56 px fits short aliases like `mini` without starving the title column).
 const HOST_BADGE_MAX_WIDTH_PX: f32 = 56.0;
 /// Logical width in pixels of the inline Session rename caret indicator.
@@ -31,6 +27,165 @@ const INLINE_RENAME_CARET_WIDTH_PX: f32 = 1.5;
 const INLINE_RENAME_CARET_HEIGHT_PX: f32 = 14.0;
 /// Mouse click count threshold that triggers inline Session rename on a Sidebar row.
 const DOUBLE_CLICK_COUNT: usize = 2;
+/// Maximum Unicode scalar characters kept in a pre-truncated Sidebar Buddy note before appending `…` (fits one 10 px line inside the 264 px Sidebar without GPUI's nowrap-truncate cache bug).
+const MAX_SIDEBAR_BUDDY_NOTE_CHARS: usize = 28;
+/// Transparent RGBA hex value used for the reserved idle border on inline Sidebar Buddy buttons.
+const TRANSPARENT_RGBA: u32 = 0x0000_0000;
+/// Hover tooltip copy explaining that clicking a Session's Buddy sprite opens the character picker.
+const BUDDY_SPRITE_TOOLTIP: &str = "Click to change icon";
+
+/// Action triggered when clicking a single-action pill in the bottom-left Sidebar shortcut strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShortcutStripAction {
+    /// Spawns a new local Session (`Cmd+N`).
+    NewSession,
+    /// Toggles the unified collapsible right drawer (`Cmd+B`).
+    ToggleRightDrawer,
+}
+
+/// Data-driven definition for one interactive hover-tooltip pill in the bottom-left Sidebar shortcut strip (`RULE-027`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShortcutStripItem {
+    /// Stable GPUI element identifier used for hover and tooltip state tracking.
+    id: &'static str,
+    /// Compact macOS shortcut glyph label displayed inside the pill.
+    key_label: &'static str,
+    /// Plain-English tooltip description shown on hover.
+    tooltip: &'static str,
+    /// Highlights the primary Session navigation hint (`⌘↑↓`) above secondary pills.
+    highlighted: bool,
+    /// Click action for single-action shortcuts (`⌘N`, `⌘B`); `None` for directional pairs (`⌘↑↓`).
+    action: Option<ShortcutStripAction>,
+}
+
+/// Single source of truth for the bottom-left Sidebar shortcut strip pills and hover tooltips.
+const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 3] = [
+    ShortcutStripItem {
+        id: "sidebar-shortcut-switch-sessions",
+        key_label: "⌘↑↓",
+        tooltip: "Switch between Sessions",
+        highlighted: true,
+        action: None,
+    },
+    ShortcutStripItem {
+        id: "sidebar-shortcut-new-session",
+        key_label: "⌘N",
+        tooltip: "New Session",
+        highlighted: false,
+        action: Some(ShortcutStripAction::NewSession),
+    },
+    ShortcutStripItem {
+        id: "sidebar-shortcut-toggle-right-panel",
+        key_label: "⌘B",
+        tooltip: "Toggle right panel (Tickets / Artifacts)",
+        highlighted: false,
+        action: Some(ShortcutStripAction::ToggleRightDrawer),
+    },
+];
+
+/// Returns the outer logical size in pixels of the inline Sidebar Buddy button, reserving 1 px per edge for hover accent borders without shrinking the 32×32 Retina sprite.
+const fn buddy_sprite_button_size_px() -> f32 {
+    BUDDY_SPRITE_LOGICAL_PX + 2.0 * theme::SIDEBAR_BUDDY_BORDER_PX
+}
+
+/// Maps a live `SessionStatus` to its plain lowercase Sidebar subtitle label.
+const fn session_status_label(status: SessionStatus) -> &'static str {
+    match status {
+        SessionStatus::Running => "working",
+        SessionStatus::NeedsAttention => "needs input",
+        SessionStatus::Stopped => "stopped",
+        SessionStatus::Error => "error",
+    }
+}
+
+/// Maps a `SessionStatus` to its plain Sidebar subtitle foreground color.
+const fn session_status_text_color(status: SessionStatus, colors: ThemeColors) -> u32 {
+    match status {
+        SessionStatus::Running => colors.text_secondary,
+        SessionStatus::NeedsAttention => colors.status_attention,
+        SessionStatus::Stopped => colors.text_muted,
+        SessionStatus::Error => colors.status_error,
+    }
+}
+
+/// Normalizes whitespace and pre-truncates a Sidebar Buddy note to at most `max_chars` Unicode scalar values so GPUI renders it cleanly without `.whitespace_nowrap().truncate()`.
+fn truncate_sidebar_note(note: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let normalized = note.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    let char_count = normalized.chars().count();
+    if char_count <= max_chars {
+        return Some(normalized);
+    }
+    if max_chars == 1 {
+        return Some("…".to_string());
+    }
+    let prefix: String = normalized.chars().take(max_chars - 1).collect();
+    Some(format!("{}…", prefix.trim_end()))
+}
+
+/// Single plain unbordered text segment inside a Sidebar Session row subtitle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SidebarMetaSegment {
+    /// Plain lowercase or compact telemetry text rendered without borders.
+    text: String,
+    /// Theme RGB hex color for `text`.
+    color: u32,
+}
+
+/// Pure view model for the plain unbordered status, telemetry, and optional Buddy note beneath a Sidebar Session title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SidebarRowSubtitle {
+    /// Ordered status and `·`-separated inline telemetry segments (`working`, `42%`, `⚡2`, `lid-safe`).
+    segments: Vec<SidebarMetaSegment>,
+    /// Optional pre-truncated Buddy status note rendered beneath `segments`.
+    note: Option<String>,
+}
+
+/// Projects plain status text, compact telemetry segments, `lid-safe`, and a pre-truncated Buddy note for one Sidebar Session row.
+fn build_sidebar_row_subtitle(
+    status: SessionStatus,
+    context_used_percent: Option<u8>,
+    active_subagents: Option<u16>,
+    is_lid_safe: bool,
+    buddy_note: Option<&str>,
+    colors: ThemeColors,
+) -> SidebarRowSubtitle {
+    let mut segments = Vec::with_capacity(4);
+    segments.push(SidebarMetaSegment {
+        text: session_status_label(status).to_string(),
+        color: session_status_text_color(status, colors),
+    });
+    if let Some(percent) = context_used_percent {
+        segments.push(SidebarMetaSegment {
+            text: format!("{percent}%"),
+            color: context_usage_color(ContextUsageLevel::from_percent(percent), colors),
+        });
+    }
+    if let Some(subagent_count) = active_subagents.filter(|&count| count > 0) {
+        segments.push(SidebarMetaSegment {
+            text: format!("⚡{subagent_count}"),
+            color: colors.border_accent,
+        });
+    }
+    if is_lid_safe {
+        segments.push(SidebarMetaSegment {
+            text: "lid-safe".to_string(),
+            color: colors.status_running,
+        });
+    }
+    let note = buddy_note.and_then(|raw| truncate_sidebar_note(raw, MAX_SIDEBAR_BUDDY_NOTE_CHARS));
+    SidebarRowSubtitle { segments, note }
+}
+
+/// Formats the clickable Sidebar unread attention pill copy (`"{N} waiting"`).
+fn format_unread_attention_label(unread_count: usize) -> String {
+    format!("{unread_count} waiting")
+}
 
 /// Applies the shared breathing-opacity pulse animation when a Session needs attention (`RULE-027`).
 fn apply_attention_pulse(
@@ -127,8 +282,8 @@ fn render_buddy_status_dot(
     )
 }
 
-/// Renders an animated Fitness Frenzy Buddy sprite at exact 1:1 Retina pixel scale with a corner status dot
-/// and click handler opening or toggling the floating Buddy character picker.
+/// Renders an animated Fitness Frenzy Buddy sprite at exact 1:1 Retina pixel scale with a corner status dot,
+/// a distinct accent hover affordance + `"Click to change icon"` tooltip, and click handler opening or toggling the floating Buddy character picker.
 fn render_inline_buddy_sprite(
     session_id: SessionId,
     status: SessionStatus,
@@ -152,11 +307,25 @@ fn render_inline_buddy_sprite(
         )))
         .relative()
         .flex_shrink_0()
-        .size(px(BUDDY_SPRITE_LOGICAL_PX))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(buddy_sprite_button_size_px()))
         .rounded_md()
         .cursor_pointer()
+        .border_1()
+        .border_color(if is_picker_target {
+            rgb(colors.border_accent)
+        } else {
+            rgba(TRANSPARENT_RGBA)
+        })
         .when(is_picker_target, |el| el.bg(rgb(colors.bg_surface_active)))
-        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+        .hover(|style| {
+            style
+                .border_color(rgb(colors.border_accent))
+                .bg(rgb(colors.bg_surface_active))
+        })
+        .tooltip(simple_tooltip_builder(BUDDY_SPRITE_TOOLTIP, colors))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
@@ -176,25 +345,111 @@ fn render_inline_buddy_sprite(
         .into_any_element()
 }
 
-/// Renders a compact bordered telemetry pill shared by context % and active subagent chips (`RULE-027`).
-fn render_telemetry_badge(
-    label: String,
-    accent_color: u32,
+/// Renders crisp unbordered small status + `·`-separated telemetry text and an optional pre-truncated Buddy note beneath a Sidebar Session title.
+fn render_sidebar_row_subtitle(subtitle: SidebarRowSubtitle, colors: ThemeColors) -> AnyElement {
+    let mut status_row = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_1()
+        .w_full()
+        .min_w_0();
+    for (idx, segment) in subtitle.segments.into_iter().enumerate() {
+        if idx > 0 {
+            status_row = status_row.child(
+                div()
+                    .text_size(px(theme::SIDEBAR_META_FONT_PX))
+                    .line_height(px(theme::SIDEBAR_META_LINE_HEIGHT_PX))
+                    .text_color(rgb(colors.text_muted))
+                    .child("·"),
+            );
+        }
+        status_row = status_row.child(
+            div()
+                .text_size(px(theme::SIDEBAR_META_FONT_PX))
+                .line_height(px(theme::SIDEBAR_META_LINE_HEIGHT_PX))
+                .text_color(rgb(segment.color))
+                .child(segment.text),
+        );
+    }
+
+    let mut container = div().flex().flex_col().w_full().min_w_0().child(status_row);
+    if let Some(note) = subtitle.note {
+        container = container.child(
+            div()
+                .w_full()
+                .overflow_hidden()
+                .text_size(px(theme::SIDEBAR_META_FONT_PX))
+                .line_height(px(theme::SIDEBAR_META_LINE_HEIGHT_PX))
+                .text_color(rgb(colors.text_secondary))
+                .child(note),
+        );
+    }
+    container.into_any_element()
+}
+
+/// Renders the bottom-left Sidebar shortcut strip from `SHORTCUT_STRIP_ITEMS` with themed hover tooltips and clickable single-action pills (`RULE-027`).
+fn render_shortcut_strip(
     colors: ThemeColors,
-) -> impl IntoElement {
-    div()
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement + use<> {
+    let mut strip = div()
         .flex_shrink_0()
-        .whitespace_nowrap()
-        .px_1()
-        .rounded_sm()
-        .bg(rgb(colors.bg_window))
-        .border_1()
-        .border_color(rgb(accent_color))
-        .text_size(px(BUDDY_META_FONT_PX))
-        .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(accent_color))
-        .child(label)
+        .px_2p5()
+        .py_1p5()
+        .border_t_1()
+        .border_color(rgb(colors.border_subtle))
+        .flex()
+        .items_center()
+        .gap_1p5();
+
+    for item in SHORTCUT_STRIP_ITEMS {
+        let mut pill = div()
+            .id(item.id)
+            .px_1p5()
+            .py_0p5()
+            .rounded_sm()
+            .border_1()
+            .text_xs()
+            .tooltip(simple_tooltip_builder(item.tooltip, colors));
+
+        pill = if item.highlighted {
+            pill.bg(rgb(colors.bg_surface_active))
+                .border_color(rgb(colors.border_accent))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colors.text_primary))
+                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+        } else {
+            pill.bg(rgb(colors.bg_surface))
+                .border_color(rgb(colors.border_subtle))
+                .text_color(rgb(colors.text_secondary))
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .border_color(rgb(colors.border_accent))
+                        .text_color(rgb(colors.text_primary))
+                })
+        };
+
+        if let Some(action) = item.action {
+            pill = pill.cursor_pointer().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |shell, _, window, cx| {
+                    cx.stop_propagation();
+                    match action {
+                        ShortcutStripAction::NewSession => shell.spawn_new_session(window, cx),
+                        ShortcutStripAction::ToggleRightDrawer => {
+                            shell.toggle_right_drawer(window, cx);
+                        }
+                    }
+                }),
+            );
+        }
+
+        strip = strip.child(pill.child(item.key_label));
+    }
+
+    strip
 }
 
 /// Renders the Left Sidebar Panel listing Hosts, live Sessions with inline animated Buddies, and footer controls.
@@ -251,16 +506,11 @@ pub(crate) fn render_sidebar_panel(
     for (index, session) in sessions.iter().enumerate() {
         let is_active = active_id == Some(session.id);
         let session_id = session.id;
-        let shortcut_hint = if index < MAX_NUMBERED_SESSION_SHORTCUTS {
-            format!("⌘{}", index + 1)
-        } else {
-            String::new()
-        };
         let session_host = hosts.iter().find(|host| host.id == session.host_id);
         let host_is_remote =
             session_host.is_some_and(|host| matches!(host.kind, HostKind::RemoteSsh { .. }));
+        let is_lid_safe = session_host.is_some_and(|host| host.is_lid_safe);
         let host_badge = session.host_id.to_string();
-        let lid_safe_badge = session_host.and_then(lid_safe_badge_label);
 
         let row_border_color = if is_active {
             colors.border_accent
@@ -302,15 +552,15 @@ pub(crate) fn render_sidebar_panel(
             render_status_ring(session_id, session.status, colors)
         };
 
-        let buddy_note = matching_buddy.and_then(|buddy| buddy.note.clone());
-        let context_percent = session.telemetry.context_used_percent;
-        let active_subagents = session
-            .telemetry
-            .active_subagents
-            .filter(|&count| count > 0);
-        let has_badge_row =
-            lid_safe_badge.is_some() || context_percent.is_some() || active_subagents.is_some();
-        let has_meta_line = has_badge_row || buddy_note.is_some();
+        let buddy_note = matching_buddy.and_then(|buddy| buddy.note.as_deref());
+        let subtitle = build_sidebar_row_subtitle(
+            session.status,
+            session.telemetry.context_used_percent,
+            session.telemetry.active_subagents,
+            is_lid_safe,
+            buddy_note,
+            colors,
+        );
         let row_rename = active_rename.filter(|state| state.session_id() == session_id);
 
         let title_element: AnyElement = if let Some(rename_state) = row_rename {
@@ -376,68 +626,13 @@ pub(crate) fn render_sidebar_panel(
                 .into_any_element()
         };
 
-        let mut title_column = div()
+        let title_column = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
-            .child(title_element);
-
-        if has_meta_line {
-            let mut meta_col = div()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap_0p5()
-                .min_w_0()
-                .w_full();
-            if has_badge_row {
-                let mut badge_row = div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .min_w_0()
-                    .w_full()
-                    .overflow_hidden();
-                if let Some(percent) = context_percent {
-                    let level_color =
-                        context_usage_color(ContextUsageLevel::from_percent(percent), colors);
-                    badge_row = badge_row.child(render_telemetry_badge(
-                        format!("{percent}%"),
-                        level_color,
-                        colors,
-                    ));
-                }
-                if let Some(subagent_count) = active_subagents {
-                    badge_row = badge_row.child(render_telemetry_badge(
-                        format!("⚡{subagent_count}"),
-                        colors.border_accent,
-                        colors,
-                    ));
-                }
-                if let Some(badge_label) = lid_safe_badge {
-                    badge_row = badge_row.child(render_lid_safe_badge(badge_label, true, colors));
-                }
-                meta_col = meta_col.child(badge_row);
-            }
-            if let Some(note) = buddy_note {
-                meta_col = meta_col.child(
-                    div()
-                        .max_w_full()
-                        .min_w_0()
-                        .whitespace_nowrap()
-                        .truncate()
-                        .px_1()
-                        .rounded_sm()
-                        .bg(rgb(colors.bg_window))
-                        .text_size(px(BUDDY_META_FONT_PX))
-                        .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
-                        .text_color(rgb(colors.text_secondary))
-                        .child(note),
-                );
-            }
-            title_column = title_column.child(meta_col);
-        }
+            .child(title_element)
+            .child(render_sidebar_row_subtitle(subtitle, colors));
 
         let row = div()
             .id(SharedString::from(format!(
@@ -513,12 +708,6 @@ pub(crate) fn render_sidebar_panel(
                                 .child(host_badge),
                         )
                     })
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(colors.text_muted))
-                            .child(shortcut_hint),
-                    )
                     .child(
                         div()
                             .id(SharedString::from(format!(
@@ -729,21 +918,185 @@ pub(crate) fn render_sidebar_panel(
                                     shell.jump_next_attention_session(window, cx);
                                 }),
                             )
-                            .child(format!("{unread_count} • ⌘⇧U")),
+                            .child(format_unread_attention_label(unread_count)),
                     )
                 }),
         )
         .child(session_list)
         .child(footer_controls)
-        .child(
-            div()
-                .flex_shrink_0()
-                .px_3()
-                .py_1p5()
-                .border_t_1()
-                .border_color(rgb(colors.border_subtle))
-                .text_xs()
-                .text_color(rgb(colors.text_muted))
-                .child("⌘1..9 • ⌘↑↓ • ⌘⇧U • ⌘N • ⌘B"),
-        )
+        .child(render_shortcut_strip(colors, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use code_buddy_core::{SessionStatus, ThemeColors, ThemePreset};
+
+    use super::{
+        BUDDY_SPRITE_TOOLTIP, MAX_SIDEBAR_BUDDY_NOTE_CHARS, SHORTCUT_STRIP_ITEMS,
+        ShortcutStripAction, buddy_sprite_button_size_px, build_sidebar_row_subtitle,
+        format_unread_attention_label, session_status_label, truncate_sidebar_note,
+    };
+    use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
+    use crate::theme;
+
+    #[test]
+    fn session_status_labels_map_to_plain_sidebar_words() {
+        assert_eq!(session_status_label(SessionStatus::Running), "working");
+        assert_eq!(
+            session_status_label(SessionStatus::NeedsAttention),
+            "needs input"
+        );
+        assert_eq!(session_status_label(SessionStatus::Stopped), "stopped");
+        assert_eq!(session_status_label(SessionStatus::Error), "error");
+    }
+
+    #[test]
+    fn sidebar_row_subtitle_renders_plain_status_telemetry_lid_safe_and_note() {
+        let colors = ThemeColors::from_preset(ThemePreset::Midnight);
+
+        let local_plain =
+            build_sidebar_row_subtitle(SessionStatus::Running, None, None, false, None, colors);
+        assert_eq!(local_plain.segments.len(), 1);
+        assert_eq!(local_plain.segments[0].text, "working");
+        assert_eq!(local_plain.segments[0].color, colors.text_secondary);
+        assert_eq!(local_plain.note, None);
+
+        let remote_full = build_sidebar_row_subtitle(
+            SessionStatus::NeedsAttention,
+            Some(42),
+            Some(2),
+            true,
+            Some("  running tests \n now  "),
+            colors,
+        );
+        let texts: Vec<&str> = remote_full
+            .segments
+            .iter()
+            .map(|seg| seg.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["needs input", "42%", "⚡2", "lid-safe"]);
+        assert_eq!(remote_full.segments[0].color, colors.status_attention);
+        assert_eq!(remote_full.segments[1].color, colors.context_warn);
+        assert_eq!(remote_full.segments[2].color, colors.border_accent);
+        assert_eq!(remote_full.segments[3].color, colors.status_running);
+        assert_eq!(remote_full.note.as_deref(), Some("running tests now"));
+
+        let low_context =
+            build_sidebar_row_subtitle(SessionStatus::Stopped, Some(15), None, false, None, colors);
+        let low_texts: Vec<&str> = low_context
+            .segments
+            .iter()
+            .map(|seg| seg.text.as_str())
+            .collect();
+        assert_eq!(low_texts, vec!["stopped", "15%"]);
+        assert_eq!(low_context.segments[0].color, colors.text_muted);
+        assert_eq!(low_context.segments[1].color, colors.status_running);
+
+        let zero_subagents = build_sidebar_row_subtitle(
+            SessionStatus::Error,
+            Some(92),
+            Some(0),
+            false,
+            Some("   "),
+            colors,
+        );
+        let zero_texts: Vec<&str> = zero_subagents
+            .segments
+            .iter()
+            .map(|seg| seg.text.as_str())
+            .collect();
+        assert_eq!(zero_texts, vec!["error", "92%"]);
+        assert_eq!(zero_subagents.segments[0].color, colors.status_error);
+        assert_eq!(zero_subagents.segments[1].color, colors.status_error);
+        assert_eq!(zero_subagents.note, None);
+    }
+
+    #[test]
+    fn truncate_sidebar_note_respects_boundaries_and_utf8_scalar_values() {
+        assert_eq!(truncate_sidebar_note("", 10), None);
+        assert_eq!(truncate_sidebar_note("   \t\n  ", 10), None);
+        assert_eq!(truncate_sidebar_note("hello", 0), None);
+        assert_eq!(truncate_sidebar_note("hello", 1).as_deref(), Some("…"));
+
+        let exact = "a".repeat(MAX_SIDEBAR_BUDDY_NOTE_CHARS);
+        assert_eq!(
+            truncate_sidebar_note(&exact, MAX_SIDEBAR_BUDDY_NOTE_CHARS).as_deref(),
+            Some(exact.as_str())
+        );
+
+        let one_over = "a".repeat(MAX_SIDEBAR_BUDDY_NOTE_CHARS + 1);
+        let truncated = truncate_sidebar_note(&one_over, MAX_SIDEBAR_BUDDY_NOTE_CHARS);
+        let expected = format!("{}…", "a".repeat(MAX_SIDEBAR_BUDDY_NOTE_CHARS - 1));
+        assert_eq!(truncated.as_deref(), Some(expected.as_str()));
+
+        let multibyte = "🚀🎉🔥✨💡🎯";
+        assert_eq!(
+            truncate_sidebar_note(multibyte, 6).as_deref(),
+            Some(multibyte)
+        );
+        assert_eq!(
+            truncate_sidebar_note(multibyte, 5).as_deref(),
+            Some("🚀🎉🔥✨…")
+        );
+    }
+
+    #[test]
+    fn unread_attention_label_drops_cmd_shift_u_and_shows_waiting_copy() {
+        assert_eq!(format_unread_attention_label(1), "1 waiting");
+        assert_eq!(format_unread_attention_label(4), "4 waiting");
+        assert!(!format_unread_attention_label(2).contains("⌘⇧U"));
+    }
+
+    #[test]
+    fn shortcut_strip_items_highlight_arrows_and_wire_clickable_actions() {
+        let keys: Vec<&str> = SHORTCUT_STRIP_ITEMS
+            .iter()
+            .map(|item| item.key_label)
+            .collect();
+        assert_eq!(keys, vec!["⌘↑↓", "⌘N", "⌘B"]);
+        for key in &keys {
+            assert!(!key.contains("1..9"));
+            assert!(!key.contains("⇧U"));
+        }
+
+        assert!(SHORTCUT_STRIP_ITEMS[0].highlighted);
+        assert_eq!(SHORTCUT_STRIP_ITEMS[0].action, None);
+        assert_eq!(SHORTCUT_STRIP_ITEMS[0].tooltip, "Switch between Sessions");
+
+        assert!(!SHORTCUT_STRIP_ITEMS[1].highlighted);
+        assert_eq!(
+            SHORTCUT_STRIP_ITEMS[1].action,
+            Some(ShortcutStripAction::NewSession)
+        );
+        assert_eq!(SHORTCUT_STRIP_ITEMS[1].tooltip, "New Session");
+
+        assert!(!SHORTCUT_STRIP_ITEMS[2].highlighted);
+        assert_eq!(
+            SHORTCUT_STRIP_ITEMS[2].action,
+            Some(ShortcutStripAction::ToggleRightDrawer)
+        );
+        assert_eq!(
+            SHORTCUT_STRIP_ITEMS[2].tooltip,
+            "Toggle right panel (Tickets / Artifacts)"
+        );
+
+        let unique_ids: HashSet<&str> = SHORTCUT_STRIP_ITEMS.iter().map(|item| item.id).collect();
+        assert_eq!(unique_ids.len(), SHORTCUT_STRIP_ITEMS.len());
+        assert!(unique_ids.iter().all(|id| !id.is_empty()));
+    }
+
+    #[test]
+    fn buddy_sprite_hover_container_reserves_border_without_shrinking_retina_sprite() {
+        assert_eq!(BUDDY_SPRITE_TOOLTIP, "Click to change icon");
+        assert_eq!(
+            buddy_sprite_button_size_px(),
+            BUDDY_SPRITE_LOGICAL_PX + 2.0 * theme::SIDEBAR_BUDDY_BORDER_PX
+        );
+        const {
+            assert!(theme::SIDEBAR_META_FONT_PX >= 9.0 && theme::SIDEBAR_META_FONT_PX <= 10.0);
+            assert!(theme::SIDEBAR_META_LINE_HEIGHT_PX == 12.0);
+        }
+    }
 }
