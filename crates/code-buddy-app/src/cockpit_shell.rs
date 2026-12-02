@@ -80,7 +80,7 @@ use crate::worktree_dispatch::{
     build_dispatch_spawn_command, discover_git_repo_from_dir, discover_remote_git_repo_from_dir,
     prepare_worktree_for_host,
 };
-use crate::{JumpNextAttention, LaunchOptions, ResetLayout};
+use crate::{LaunchOptions, ResetLayout};
 
 /// Maximum idle sleep between `UiHeartbeat` refreshes (0.5 Hz, well inside `health`'s 5 s stall threshold).
 const UI_HEARTBEAT_IDLE_INTERVAL_MS: u64 = 2_000;
@@ -2705,7 +2705,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Cycles focus to the next Session with unread `NeedsAttention` status (`Cmd+Shift+U`) and syncs its repository.
+    /// Cycles focus to the next Session with unread `NeedsAttention` status and syncs its repository.
     pub(crate) fn jump_next_attention_session(
         &mut self,
         window: &mut Window,
@@ -2716,16 +2716,6 @@ impl CockpitShell {
             self.finish_session_focus_change(previous_active != Some(target_id), Some(window), cx);
             cx.notify();
         }
-    }
-
-    /// GPUI action handler routing `JumpNextAttention` (`Cmd+Shift+U`) to `jump_next_attention_session`.
-    fn handle_jump_next_attention(
-        &mut self,
-        _: &JumpNextAttention,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.jump_next_attention_session(window, cx);
     }
 
     /// Reconciles `WKWebView` visibility, URL input focus, active resize drag, and Dispatch launcher state after right-drawer changes.
@@ -5197,60 +5187,34 @@ impl CockpitShell {
             }
         }
 
-        if !alt && !shift {
-            if let Some(digit_index) = parse_one_based_digit(key) {
-                let previous_active = self.runtime.controller().active_session_id();
-                match self.runtime.focus_session_by_number(digit_index) {
-                    Ok(target_id) => {
-                        self.finish_session_focus_change(
-                            previous_active != Some(target_id),
-                            Some(window),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                    Err(CoreError::SessionIndexOutOfRange { .. }) => {}
-                    Err(err) => {
-                        self.last_error = Some(err.to_string());
-                        cx.notify();
-                    }
-                }
-                return true;
-            }
-
-            match key {
-                "n" => {
-                    self.spawn_new_session(window, cx);
-                    return true;
-                }
-                "w" => {
+        if let Some(shortcut) = resolve_plain_command_shortcut(
+            key,
+            KeyModifiers {
+                control,
+                alt,
+                shift,
+                platform: true,
+            },
+        ) {
+            match shortcut {
+                PlainCommandShortcut::NewSession => self.spawn_new_session(window, cx),
+                PlainCommandShortcut::CloseSession => {
                     if let Some(active_id) = self.runtime.controller().active_session_id() {
                         self.close_session_by_id(active_id, cx);
                     }
-                    return true;
                 }
-                "b" => {
-                    self.toggle_right_drawer(window, cx);
-                    return true;
-                }
-                "a" => {
-                    self.select_all_terminal_text(cx);
-                    return true;
-                }
-                "c" => {
+                PlainCommandShortcut::ToggleRightDrawer => self.toggle_right_drawer(window, cx),
+                PlainCommandShortcut::SelectAll => self.select_all_terminal_text(cx),
+                PlainCommandShortcut::Copy => {
                     let closed_menu = self.terminal_selection.dismiss_context_menu();
                     self.copy_selected_terminal_text(cx);
                     if closed_menu {
                         cx.notify();
                     }
-                    return true;
                 }
-                "v" => {
-                    self.paste_clipboard_to_active(cx);
-                    return true;
-                }
-                _ => {}
+                PlainCommandShortcut::Paste => self.paste_clipboard_to_active(cx),
             }
+            return true;
         }
 
         false
@@ -6011,7 +5975,6 @@ impl Render for CockpitShell {
             .id("code-buddy-root")
             .relative()
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::handle_jump_next_attention))
             .on_action(cx.listener(Self::handle_reset_layout))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(
@@ -6435,18 +6398,38 @@ fn probe_repo_for_target(
     }
 }
 
-/// Parses an ASCII shortcut digit `"1".."9"` into a 1-based Session index, returning `None` for any other key.
-fn parse_one_based_digit(key: &str) -> Option<usize> {
+/// Active plain `Cmd+<key>` shortcuts (without Ctrl, Option, or Shift) handled by `CockpitShell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlainCommandShortcut {
+    /// Spawns a new local Session (`Cmd+N`).
+    NewSession,
+    /// Closes the currently focused Session (`Cmd+W`).
+    CloseSession,
+    /// Toggles the collapsible right drawer (`Cmd+B`).
+    ToggleRightDrawer,
+    /// Selects all visible terminal rows (`Cmd+A`).
+    SelectAll,
+    /// Copies the active terminal selection (`Cmd+C`).
+    Copy,
+    /// Pastes clipboard text into the active terminal (`Cmd+V`).
+    Paste,
+}
+
+/// Resolves plain `Cmd+<key>` cockpit shortcuts while leaving retired `Cmd+1..9` and unrelated chords unhandled.
+fn resolve_plain_command_shortcut(
+    key: &str,
+    modifiers: KeyModifiers,
+) -> Option<PlainCommandShortcut> {
+    if !modifiers.platform || modifiers.control || modifiers.alt || modifiers.shift {
+        return None;
+    }
     match key {
-        "1" => Some(1),
-        "2" => Some(2),
-        "3" => Some(3),
-        "4" => Some(4),
-        "5" => Some(5),
-        "6" => Some(6),
-        "7" => Some(7),
-        "8" => Some(8),
-        "9" => Some(9),
+        "n" => Some(PlainCommandShortcut::NewSession),
+        "w" => Some(PlainCommandShortcut::CloseSession),
+        "b" => Some(PlainCommandShortcut::ToggleRightDrawer),
+        "a" => Some(PlainCommandShortcut::SelectAll),
+        "c" => Some(PlainCommandShortcut::Copy),
+        "v" => Some(PlainCommandShortcut::Paste),
         _ => None,
     }
 }
@@ -7392,6 +7375,66 @@ mod tests {
         assert_eq!(
             compute_next_shell_deadline_ms(1_000, None, Some(9_000), None, Some(5_000)),
             1_000 + UI_HEARTBEAT_IDLE_INTERVAL_MS
+        );
+    }
+
+    #[test]
+    fn plain_command_shortcuts_retire_cmd_digits_and_cmd_shift_u_while_preserving_active_bindings()
+    {
+        let cmd_only = key_modifiers(true, false, false, false);
+        let cmd_shift = key_modifiers(true, false, false, true);
+
+        for digit in ["1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+            assert_eq!(
+                resolve_plain_command_shortcut(digit, cmd_only),
+                None,
+                "expected Cmd+{digit} shortcut to be retired"
+            );
+        }
+        assert_eq!(resolve_plain_command_shortcut("u", cmd_shift), None);
+        assert_eq!(resolve_plain_command_shortcut("U", cmd_shift), None);
+        assert_eq!(resolve_plain_command_shortcut("u", cmd_only), None);
+
+        assert_eq!(
+            resolve_plain_command_shortcut("n", cmd_only),
+            Some(PlainCommandShortcut::NewSession)
+        );
+        assert_eq!(
+            resolve_plain_command_shortcut("w", cmd_only),
+            Some(PlainCommandShortcut::CloseSession)
+        );
+        assert_eq!(
+            resolve_plain_command_shortcut("b", cmd_only),
+            Some(PlainCommandShortcut::ToggleRightDrawer)
+        );
+        assert_eq!(
+            resolve_plain_command_shortcut("a", cmd_only),
+            Some(PlainCommandShortcut::SelectAll)
+        );
+        assert_eq!(
+            resolve_plain_command_shortcut("c", cmd_only),
+            Some(PlainCommandShortcut::Copy)
+        );
+        assert_eq!(
+            resolve_plain_command_shortcut("v", cmd_only),
+            Some(PlainCommandShortcut::Paste)
+        );
+
+        assert_eq!(
+            resolve_plain_command_shortcut("n", key_modifiers(true, true, false, false)),
+            None
+        );
+        assert_eq!(
+            resolve_plain_command_shortcut("n", key_modifiers(true, false, true, false)),
+            None
+        );
+        assert_eq!(
+            resolve_plain_command_shortcut("n", key_modifiers(true, false, false, true)),
+            None
+        );
+        assert_eq!(
+            resolve_plain_command_shortcut("n", key_modifiers(false, false, false, false)),
+            None
         );
     }
 }

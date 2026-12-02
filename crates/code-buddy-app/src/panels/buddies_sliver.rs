@@ -31,10 +31,10 @@ const KEEP_ALIVE_POPOVER_BOTTOM_OFFSET_PX: f32 = 12.0;
 const SIDEBAR_POPOVER_EDGE_MARGIN_PX: f32 = 8.0;
 /// Maximum width in logical pixels of the `Lid-safe` host list badge inside the 344 px popover so `"Remote Host Persistence"` never overflows.
 const KEEP_ALIVE_POPOVER_BADGE_MAX_WIDTH_PX: f32 = 160.0;
-/// Font size in logical pixels for compact inline metadata badges (9 px fits Lid-safe and custom notes beneath 14 px session titles).
-pub(super) const BUDDY_META_FONT_PX: f32 = 9.0;
-/// Line height in logical pixels for compact inline metadata badges (11 px gives 2 px vertical breathing room for 9 px labels).
-pub(super) const BUDDY_META_LINE_HEIGHT_PX: f32 = 11.0;
+/// Font size in logical pixels for compact Buddy character picker labels (9 px fits species names beneath 32 px sprites).
+const BUDDY_META_FONT_PX: f32 = 9.0;
+/// Line height in logical pixels for compact Buddy character picker labels (11 px gives 2 px vertical breathing room for 9 px labels).
+const BUDDY_META_LINE_HEIGHT_PX: f32 = 11.0;
 
 /// Anchor coordinates for the Keep Alive clamshell popover floating beside the Left Sidebar footer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -974,7 +974,7 @@ pub(crate) fn render_keep_alive_popover(
                         .items_center()
                         .gap_1p5()
                         .min_w_0()
-                        .child(render_lid_safe_badge(remote_badge, false, colors))
+                        .child(render_lid_safe_badge(remote_badge, colors))
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -1046,37 +1046,22 @@ pub(crate) fn render_keep_alive_popover(
         )
 }
 
-/// Renders an explicit emerald `Lid-safe` badge used on remote Session rows and in the Keep Alive popover.
-pub(super) fn render_lid_safe_badge(
-    label: String,
-    compact: bool,
-    colors: ThemeColors,
-) -> impl IntoElement {
-    let badge = div()
+/// Renders an explicit emerald `Lid-safe` badge inside the Keep Alive popover.
+fn render_lid_safe_badge(label: String, colors: ThemeColors) -> impl IntoElement {
+    div()
         .min_w_0()
-        .whitespace_nowrap()
+        .max_w(px(KEEP_ALIVE_POPOVER_BADGE_MAX_WIDTH_PX))
         .truncate()
+        .px_1p5()
+        .py_0p5()
         .rounded_sm()
         .bg(rgb(colors.bg_panel))
         .border_1()
         .border_color(rgb(colors.status_running))
+        .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(colors.status_running))
-        .child(label);
-
-    if compact {
-        badge
-            .max_w_full()
-            .px_1()
-            .text_size(px(BUDDY_META_FONT_PX))
-            .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
-    } else {
-        badge
-            .max_w(px(KEEP_ALIVE_POPOVER_BADGE_MAX_WIDTH_PX))
-            .px_1p5()
-            .py_0p5()
-            .text_xs()
-    }
+        .child(label)
 }
 
 /// Renders a two-column label/value telemetry row inside the Keep Alive popover.

@@ -8,7 +8,10 @@ use code_buddy_core::{
     CockpitController, ContextUsageLevel, PanelSlot, RightDrawerTab, SessionStatus, ThemeColors,
     WebViewBounds,
 };
-use gpui::{Context, CursorStyle, FontWeight, MouseButton, div, prelude::*, px, rgb};
+use gpui::{
+    AnyView, App, Context, CursorStyle, FontWeight, MouseButton, Render, SharedString, Window, div,
+    prelude::*, px, rgb,
+};
 use wry::Rect;
 use wry::dpi::{LogicalPosition, LogicalSize};
 
@@ -29,6 +32,60 @@ pub(crate) use tickets::{TicketsPanelState, render_tickets_tab_content};
 
 /// Diameter in logical pixels of the live active-artifact indicator dot on the Artifacts tab pill (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
 const ARTIFACT_ACTIVE_DOT_PX: f32 = 6.0;
+
+/// Reusable theme-aware GPUI hover tooltip view shared across Sidebar, Buddy picker, and upcoming rail/palette controls (`RULE-027`).
+///
+/// Wraps the tooltip bubble in bottom padding (`pb_1`) for breathing space above pointers near the bottom window edge.
+/// Every element attaching `.tooltip(...)` MUST also declare `.hover(...)` so GPUI 0.2.2 refreshes and dismisses tooltips on mouse-leave under 0 Hz idle.
+pub(crate) struct SimpleTooltip {
+    /// Human-readable tooltip copy rendered inside the themed bubble.
+    text: SharedString,
+    /// Active cockpit theme colors captured when the tooltip view is constructed.
+    colors: ThemeColors,
+}
+
+impl SimpleTooltip {
+    /// Constructs a theme-aware tooltip view for `text`.
+    pub(crate) fn new(text: impl Into<SharedString>, colors: ThemeColors) -> Self {
+        Self {
+            text: text.into(),
+            colors,
+        }
+    }
+}
+
+impl Render for SimpleTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().pb_1().child(
+            div()
+                .max_w(px(theme::TOOLTIP_MAX_WIDTH_PX))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(self.colors.bg_surface))
+                .border_1()
+                .border_color(rgb(self.colors.border_accent))
+                .shadow_md()
+                .text_xs()
+                .text_color(rgb(self.colors.text_primary))
+                .child(self.text.clone()),
+        )
+    }
+}
+
+/// Builds a GPUI `.tooltip(...)` closure producing a themed `SimpleTooltip` view (`RULE-027`).
+///
+/// Callers MUST pair `.tooltip(simple_tooltip_builder(...))` with `.hover(...)` so GPUI 0.2.2 triggers a prepaint refresh and dismisses the tooltip immediately on mouse-leave.
+pub(crate) fn simple_tooltip_builder(
+    text: impl Into<SharedString>,
+    colors: ThemeColors,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_window, cx| {
+        let label = text.clone();
+        cx.new(|_cx| SimpleTooltip::new(label, colors)).into()
+    }
+}
 
 /// Converts validated logical `WebViewBounds` into a `wry::Rect` shared by docked `WKWebView` hosts (`RULE-027`).
 pub(super) fn to_wry_rect(bounds: WebViewBounds) -> Rect {
@@ -362,4 +419,23 @@ fn render_drawer_tab_button(
                     .child(format!("{count}")),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use code_buddy_core::{ThemeColors, ThemePreset};
+
+    use super::SimpleTooltip;
+    use crate::theme;
+
+    #[test]
+    fn simple_tooltip_preserves_copy_theme_and_max_width_contract() {
+        let colors = ThemeColors::from_preset(ThemePreset::Nord);
+        let tooltip = SimpleTooltip::new("Switch between Sessions", colors);
+        assert_eq!(tooltip.text.as_ref(), "Switch between Sessions");
+        assert_eq!(tooltip.colors, colors);
+        const {
+            assert!(theme::TOOLTIP_MAX_WIDTH_PX == 240.0);
+        }
+    }
 }
