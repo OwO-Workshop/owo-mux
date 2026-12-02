@@ -204,6 +204,7 @@ pub(crate) fn render_right_drawer(
         .w(px(props.width_px))
         .h_full()
         .min_h_0()
+        .overflow_hidden()
         .flex()
         .flex_row()
         .bg(rgb(colors.bg_panel))

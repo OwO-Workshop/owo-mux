@@ -1088,6 +1088,21 @@ mod tests {
     }
 
     #[test]
+    fn invalidate_bounds_clears_cached_webview_bounds_without_dropping_active_artifact()
+    -> Result<(), ArtifactError> {
+        let mut host = ArtifactPanelHost::new();
+        host.open_user_input("https://localhost:3000/preview")?;
+        host.synced_bounds = WebViewBounds::from_logical(680.0, 56.0, 680.0, 804.0);
+        assert!(host.synced_bounds.is_some());
+
+        host.invalidate_bounds();
+        assert_eq!(host.synced_bounds, None);
+        assert_eq!(host.active_url(), Some("https://localhost:3000/preview"));
+        assert!(host.is_visible());
+        Ok(())
+    }
+
+    #[test]
     fn artifact_input_state_handles_typing_submit_escape_paste_and_select_all_without_leaking() {
         let mut input = ArtifactInputState::new();
         assert!(!input.is_focused());

@@ -28,10 +28,10 @@ use code_buddy_core::{
     serialize_tickets_payload, session_id_to_json, take_matching_persisted_remote,
 };
 use gpui::{
-    AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, ExternalPaths, FocusHandle,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
-    Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, Subscription, Task, Window, canvas, div,
-    prelude::*, px, rgb,
+    AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ExternalPaths,
+    FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathPromptOptions, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, Subscription, Task,
+    Window, canvas, div, prelude::*, px, rgb,
 };
 
 use crate::control_socket::UnixControlListener;
@@ -710,7 +710,7 @@ impl CockpitShell {
         Ok(())
     }
 
-    /// Restores the default Panel visibility layout (`Cmd+Shift+0`) so hidden Sidebar/Buddies can always return.
+    /// Restores the default Panel visibility layout and right-drawer widths (`Cmd+Shift+0`) so hidden Sidebar/Buddies can always return.
     pub(crate) fn reset_panel_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = apply_layout_to_runtime(
             &mut self.runtime,
@@ -723,9 +723,7 @@ impl CockpitShell {
             self.last_error = Some(err.to_string());
         } else {
             self.right_drawer_resize.reset_all();
-            self.artifact_panel.invalidate_bounds();
             self.sync_right_drawer_side_effects();
-            self.sync_sidebar_side_effects();
             self.keep_alive_popover_open = false;
             self.last_error = None;
             self.focus_handle.focus(window);
@@ -990,7 +988,6 @@ impl CockpitShell {
                 if result.is_ok() {
                     self.sync_right_drawer_side_effects();
                     self.sync_sidebar_side_effects();
-                    self.artifact_panel.invalidate_bounds();
                 }
                 let changed = result.is_ok();
                 (result, changed)
@@ -1834,23 +1831,27 @@ impl CockpitShell {
 
     /// Dismisses Sidebar-anchored overlays whenever `PanelSlot::Sidebar` is hidden (`RULE-027`).
     fn sync_sidebar_side_effects(&mut self) {
-        if !self
+        let sidebar_visible = self
             .runtime
             .controller()
-            .is_panel_visible(PanelSlot::Sidebar)
-        {
-            self.keep_alive_popover_open = false;
-            self.sidebar_rename = None;
-            self.sidebar_context_menu = None;
-        }
+            .is_panel_visible(PanelSlot::Sidebar);
+        dismiss_sidebar_overlays_if_hidden(
+            sidebar_visible,
+            &mut self.keep_alive_popover_open,
+            &mut self.sidebar_rename,
+            &mut self.sidebar_context_menu,
+        );
     }
 
-    /// Toggles Left Sessions Sidebar visibility (`«` / `»` controls and `Cmd+\`), closing Keep Alive popover cleanly and re-syncing `WKWebView` bounds.
+    /// Toggles Left Sessions Sidebar visibility (`«` / `»` controls and `Cmd+\`), closing Sidebar overlays cleanly,
+    /// blurring the Artifact URL input, dismissing stale terminal context menus, and re-syncing `WKWebView` bounds.
     pub(crate) fn toggle_sidebar_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match apply_sidebar_toggle(&mut self.runtime, &mut self.keep_alive_popover_open) {
+        match self.runtime.toggle_panel(PanelSlot::Sidebar) {
             Ok(_) => {
                 self.last_error = None;
                 self.sync_sidebar_side_effects();
+                self.artifact_input.blur();
+                self.terminal_selection.dismiss_context_menu();
                 self.artifact_panel.invalidate_bounds();
                 self.focus_handle.focus(window);
             }
@@ -1894,6 +1895,9 @@ impl CockpitShell {
             ResizeDividerMouseDownOutcome::ResetToDefault => {
                 self.artifact_panel.invalidate_bounds();
                 self.focus_handle.focus(window);
+            }
+            ResizeDividerMouseDownOutcome::Ignored => {
+                self.artifact_panel.invalidate_bounds();
             }
         }
         cx.notify();
@@ -3160,6 +3164,32 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Updates right-drawer width from a window-level capture pointer move while dragging the resize divider.
+    fn handle_resize_drag_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport_width_px = f32::from(window.viewport_size().width);
+        let sidebar_visible = self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::Sidebar);
+        let changed = self.right_drawer_resize.handle_mouse_move(
+            f32::from(event.position.x),
+            event.dragging(),
+            viewport_width_px,
+            sidebar_visible,
+        );
+        if !self.right_drawer_resize.is_dragging() {
+            self.artifact_panel.invalidate_bounds();
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     /// Routes root pointer movement to active right-drawer resize drags first, falling back to terminal text selection drags.
     fn handle_root_mouse_move(
         &mut self,
@@ -3168,23 +3198,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         if self.right_drawer_resize.is_dragging() {
-            let viewport_width_px = f32::from(window.viewport_size().width);
-            let sidebar_visible = self
-                .runtime
-                .controller()
-                .is_panel_visible(PanelSlot::Sidebar);
-            let changed = self.right_drawer_resize.handle_mouse_move(
-                f32::from(event.position.x),
-                event.dragging(),
-                viewport_width_px,
-                sidebar_visible,
-            );
-            if !self.right_drawer_resize.is_dragging() {
-                self.artifact_panel.invalidate_bounds();
-            }
-            if changed {
-                cx.notify();
-            }
+            self.handle_resize_drag_mouse_move(event, window, cx);
             return;
         }
         if cx.has_active_drag() {
@@ -4159,6 +4173,41 @@ impl Render for CockpitShell {
         };
         let sidebar_restore_chip = SidebarRestoreChipState::from_controller(controller);
         let is_resizing_right_drawer = self.right_drawer_resize.is_dragging();
+        let resize_drag_capture = is_resizing_right_drawer.then(|| {
+            let move_entity = cx.entity().clone();
+            let up_entity = cx.entity().clone();
+            canvas(
+                |_bounds, _window, _cx| {},
+                move |_bounds, (), window, _cx| {
+                    window.set_window_cursor_style(CursorStyle::ResizeColumn);
+                    window.on_mouse_event({
+                        let entity = move_entity.clone();
+                        move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                entity.update(cx, |shell, cx| {
+                                    shell.handle_resize_drag_mouse_move(event, window, cx);
+                                });
+                                cx.stop_propagation();
+                            }
+                        }
+                    });
+                    window.on_mouse_event({
+                        let entity = up_entity.clone();
+                        move |event: &MouseUpEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
+                            {
+                                entity.update(cx, |shell, cx| {
+                                    shell.handle_root_mouse_up(event, window, cx);
+                                });
+                                cx.stop_propagation();
+                            }
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        });
         let now_ms = self.elapsed_ms();
         let sidebar_panel = sidebar_visible.then(|| {
             render_sidebar_panel(
@@ -4180,9 +4229,6 @@ impl Render for CockpitShell {
         div()
             .id("code-buddy-root")
             .relative()
-            .when(is_resizing_right_drawer, |el| {
-                el.cursor(CursorStyle::ResizeColumn)
-            })
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::handle_jump_next_attention))
             .on_action(cx.listener(Self::handle_reset_layout))
@@ -4292,6 +4338,7 @@ impl Render for CockpitShell {
             .when_some(sidebar_context_menu, |el, (session_id, click_pos)| {
                 el.child(self.render_sidebar_context_menu(session_id, click_pos, viewport_size, cx))
             })
+            .when_some(resize_drag_capture, |el, capture| el.child(capture))
     }
 }
 
@@ -4632,16 +4679,18 @@ fn is_toggle_sidebar_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
     modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift && key == "\\"
 }
 
-/// Toggles `PanelSlot::Sidebar` visibility in `runtime`, closing `keep_alive_popover_open` whenever the Sidebar hides.
-fn apply_sidebar_toggle<S: SessionBackend, T: TerminalBackend>(
-    runtime: &mut CockpitRuntime<S, T>,
+/// Clears Sidebar-anchored overlays whenever `sidebar_visible` is `false` (`RULE-027`).
+fn dismiss_sidebar_overlays_if_hidden(
+    sidebar_visible: bool,
     keep_alive_popover_open: &mut bool,
-) -> Result<bool, CoreError> {
-    let visible = runtime.toggle_panel(PanelSlot::Sidebar)?;
-    if !visible {
+    sidebar_rename: &mut Option<InlineSessionRename>,
+    sidebar_context_menu: &mut Option<(SessionId, Point<Pixels>)>,
+) {
+    if !sidebar_visible {
         *keep_alive_popover_open = false;
+        *sidebar_rename = None;
+        *sidebar_context_menu = None;
     }
-    Ok(visible)
 }
 
 /// Applies `direction` to `runtime`, focusing the previous or next Session with wraparound.
@@ -4891,10 +4940,19 @@ mod tests {
         assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, 0));
 
         let mut keep_alive_popover_open = true;
-        let visible_after_collapse =
-            apply_sidebar_toggle(&mut runtime, &mut keep_alive_popover_open)?;
+        let mut sidebar_rename = Some(InlineSessionRename::new(s1, "one"));
+        let mut sidebar_context_menu = Some((s1, Point::new(px(24.0), px(48.0))));
+        let visible_after_collapse = runtime.toggle_panel(PanelSlot::Sidebar)?;
+        dismiss_sidebar_overlays_if_hidden(
+            visible_after_collapse,
+            &mut keep_alive_popover_open,
+            &mut sidebar_rename,
+            &mut sidebar_context_menu,
+        );
         assert!(!visible_after_collapse);
         assert!(!keep_alive_popover_open);
+        assert!(sidebar_rename.is_none());
+        assert!(sidebar_context_menu.is_none());
         assert!(!runtime.controller().is_panel_visible(PanelSlot::Sidebar));
         assert!(!buddies.poll_frame_changed_if_visible(runtime.controller(), true, 500));
         assert_eq!(
@@ -4929,8 +4987,13 @@ mod tests {
             })
         );
 
-        let visible_after_restore =
-            apply_sidebar_toggle(&mut runtime, &mut keep_alive_popover_open)?;
+        let visible_after_restore = runtime.toggle_panel(PanelSlot::Sidebar)?;
+        dismiss_sidebar_overlays_if_hidden(
+            visible_after_restore,
+            &mut keep_alive_popover_open,
+            &mut sidebar_rename,
+            &mut sidebar_context_menu,
+        );
         assert!(visible_after_restore);
         assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
         assert_eq!(
