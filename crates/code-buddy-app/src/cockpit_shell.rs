@@ -141,9 +141,9 @@ pub struct CockpitShell {
     sidebar_context_menu: Option<(SessionId, Point<Pixels>)>,
     /// Resolved path to `~/Library/Application Support/code-buddy/sessions.json`, if `$HOME` is set.
     sessions_state_path: Option<PathBuf>,
-    /// Persisted remote Session metadata waiting to re-associate as `drain_discovered_panes()` adopts live panes.
+    /// Persisted local/remote `tmux` Session metadata waiting to re-associate as `drain_discovered_panes()` adopts live panes.
     pending_remote_sessions: Vec<PersistedSession>,
-    /// Remote Hosts whose initial `list-panes` sync has already pruned stale `pending_remote_sessions` entries.
+    /// `tmux`-backed Hosts (local and remote) whose initial `list-panes` sync has already pruned stale persisted entries.
     pruned_remote_hosts: HashSet<HostId>,
     /// Tracks whether the user explicitly changed Session focus after startup so late remote adoption never steals focus.
     user_switched_session: bool,
@@ -500,7 +500,7 @@ impl CockpitShell {
         shell
     }
 
-    /// Adopts newly discovered remote tmux panes (rolling back on bind failure) and pumps all Session events at `now_ms`.
+    /// Adopts newly discovered local/remote `tmux` panes in saved order (rolling back on bind failure) and pumps all Session events at `now_ms`.
     fn poll_and_adopt_remote_events(&mut self, now_ms: u64) -> Result<bool, CoreError> {
         let mut changed = false;
         let mut adopted_any = false;

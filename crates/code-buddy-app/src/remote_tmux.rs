@@ -1012,7 +1012,7 @@ impl RemoteTmuxSessionBackend {
             .unwrap_or(RemoteConnectionStatus::Disconnected)
     }
 
-    /// Drains newly discovered pre-existing remote `tmux` panes awaiting adoption.
+    /// Drains newly discovered `tmux` panes awaiting adoption into the Sidebar.
     pub fn drain_discovered_panes(&mut self) -> Vec<DiscoveredRemotePane> {
         let mut panes = Vec::new();
         while let Ok(pane) = self.discovered_rx.try_recv() {
@@ -1021,12 +1021,12 @@ impl RemoteTmuxSessionBackend {
         panes
     }
 
-    /// Returns `true` once this remote Host has completed at least one `list-panes` reconciliation pass.
+    /// Returns `true` once this Host has completed at least one `list-panes` reconciliation pass.
     pub fn has_completed_initial_sync(&self) -> bool {
         self.initial_list_synced.load(Ordering::Acquire)
     }
 
-    /// Returns the remote `tmux` pane identifier (for example `%3`) bound to `session_id`, if any.
+    /// Returns the `tmux` pane identifier (for example `%3`) bound to `session_id`, if any.
     pub fn session_tmux_pane_id(&self, session_id: SessionId) -> Option<String> {
         self.session_pane_ids
             .lock()
@@ -1034,7 +1034,7 @@ impl RemoteTmuxSessionBackend {
             .and_then(|guard| guard.get(&session_id).cloned())
     }
 
-    /// Binds a local `SessionId` to a discovered remote `tmux` pane and triggers resize + scrollback replay.
+    /// Binds a `SessionId` to a discovered local or remote `tmux` pane and triggers resize + scrollback replay.
     pub fn adopt_pane(
         &mut self,
         session_id: SessionId,

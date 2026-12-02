@@ -129,7 +129,7 @@ where
         self.controller.register_host(host)
     }
 
-    /// Adopts an already-running remote Session without spawning a new process or stealing active focus.
+    /// Adopts an already-running local or remote `tmux` Session, registers its `SessionStateDetector`, and preserves active focus.
     pub fn adopt_session(
         &mut self,
         host_id: &HostId,
