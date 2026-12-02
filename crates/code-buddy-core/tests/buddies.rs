@@ -182,12 +182,24 @@ fn species_parser_handles_fitness_frenzy_names_aliases_legacy_names_and_rejects_
         assert_eq!(parse_species_name(species.label()), Ok(*species));
     }
 
-    assert_eq!(BuddySpecies::DEFAULT_ROTATION.len(), 8);
+    assert_eq!(
+        BuddySpecies::DEFAULT_ROTATION,
+        [
+            BuddySpecies::Mumbo,
+            BuddySpecies::Crypto,
+            BuddySpecies::Jumper,
+            BuddySpecies::Shiney,
+            BuddySpecies::MrMelts,
+            BuddySpecies::Cake,
+            BuddySpecies::Caky3,
+            BuddySpecies::MiniCoach,
+        ]
+    );
     assert_eq!(BuddySpecies::ALL.len(), 13);
     assert_eq!(BuddySpecies::from_sequence(0), BuddySpecies::Mumbo);
     assert_eq!(BuddySpecies::from_sequence(1), BuddySpecies::Crypto);
-    assert_eq!(BuddySpecies::from_sequence(2), BuddySpecies::LilCoach);
-    assert_eq!(BuddySpecies::from_sequence(7), BuddySpecies::Caky3);
+    assert_eq!(BuddySpecies::from_sequence(2), BuddySpecies::Jumper);
+    assert_eq!(BuddySpecies::from_sequence(7), BuddySpecies::MiniCoach);
     assert_eq!(BuddySpecies::from_sequence(8), BuddySpecies::Mumbo);
 
     assert_eq!(parse_species_name("penguin"), Ok(BuddySpecies::Mumbo));
@@ -587,5 +599,33 @@ fn next_frame_deadline_ms_returns_exact_pose_boundaries_and_none_for_empty_or_cu
         buddy_controller.next_frame_deadline_ms(&controller, 100),
         None
     );
+    Ok(())
+}
+
+#[test]
+fn has_any_sprite_overrides_tracks_icon_and_custom_overrides_only() -> TestResult {
+    let mut controller = build_controller_with_local_and_remote_hosts()?;
+    let local_id = HostId::new("mbp");
+    let s1 = controller.create_session(&local_id, "one".into(), None)?;
+    let s2 = controller.create_session(&local_id, "two".into(), None)?;
+
+    let mut buddy_controller = BuddyStateController::new();
+    assert!(!buddy_controller.has_any_sprite_overrides());
+
+    buddy_controller.set_note(s1, Some("just a note".into()))?;
+    assert!(!buddy_controller.has_any_sprite_overrides());
+
+    buddy_controller.set_species_override(s1, BuddySpecies::Cake);
+    assert!(buddy_controller.has_any_sprite_overrides());
+
+    buddy_controller.set_custom_sprite(s2, 4, 4, vec![255u8; 4 * 4 * 4])?;
+    assert!(buddy_controller.has_any_sprite_overrides());
+
+    buddy_controller.clear_sprite_override(s1);
+    assert!(buddy_controller.has_any_sprite_overrides());
+
+    buddy_controller.clear_all_sprite_overrides();
+    assert!(!buddy_controller.has_any_sprite_overrides());
+    assert_eq!(buddy_controller.note_override(s1), Some("just a note"));
     Ok(())
 }

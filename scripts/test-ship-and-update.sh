@@ -473,7 +473,7 @@ assert data["mem_last"] == "43M", data
 PY
 }
 
-test_restore_sessions_snapshot_merges_and_preserves_parallel_panes() {
+test_restore_sessions_snapshot_ctl_authoritative_ignores_stale_and_default_tmux() {
     local dir="$1"
     local fake_bin_dir="${dir}/bin"
     local sessions_file="${dir}/sessions.json"
@@ -524,9 +524,9 @@ EOF
     },
     {
       "session_id": 9,
-      "title": "Persisted Notes",
+      "title": "Stale Pre-Quit Session Must Be Ignored",
       "host_id": "mbp",
-      "working_directory": "/Users/test/notes"
+      "working_directory": "/Users/test/stale"
     }
   ]
 }
@@ -537,15 +537,11 @@ JSON
 set -euo pipefail
 printf '%s\n' "\$*" >> "${tmux_log}"
 if [[ "\${1:-}" == "-L" && "\${2:-}" == "code-buddy-local" ]]; then
-    # Require -s (all windows) and exact =session match.
-    [[ "\${3:-}" == "list-panes" && "\${4:-}" == "-s" && "\${5:-}" == "-t" && "\${6:-}" == "=code-buddy-local" ]]
-    printf '%%1\tzsh-window\t/Volumes/Tabletop/Office/code-buddy\tclaude\n'
-    # Same title and cwd as a parallel pane, but distinct pane_id %2 must NOT be dropped.
-    printf '%%2\tAgent Alpha\t/Volumes/Tabletop/Office/code-buddy\tagy\n'
+    printf '%%1\tzsh-window\t/Volumes/Tabletop/Office/code-buddy\tclaude\t0\n'
+    printf '%%2\tExtra Local Pane\t/Volumes/Tabletop/Office/code-buddy\tagy\t0\n'
     exit 0
 fi
-[[ "\${1:-}" == "list-panes" && "\${2:-}" == "-s" && "\${3:-}" == "-t" && "\${4:-}" == "=code-buddy" ]]
-printf '%%7\tmini-shell\t/Volumes/Tabletop/Office\tzsh\n'
+printf '%%99\tpersonal-default-server\t/Users/test\tzsh\t0\n'
 EOF
     chmod +x "${fake_bin_dir}/tmux"
 
@@ -559,25 +555,87 @@ EOF
     assert_file_exists "${out_file}"
     assert_eq "$(stat -f '%Lp' "${out_file}")" "600" "snapshot permissions"
 
-    python3 -I - "${out_file}" "${stdout_json}" <<'PY'
-import json, sys
+    python3 -I - "${out_file}" "${stdout_json}" "${tmux_log}" <<'PY'
+import json, os, sys
 
 file_data = json.loads(open(sys.argv[1], encoding="utf-8").read())
 stdout_data = json.loads(sys.argv[2])
 assert file_data == stdout_data, "stdout and --out JSON must match"
 assert file_data["schema_version"] == 1
+assert file_data["sources"] == ["ctl"], f"expected authoritative ctl source only, got {file_data['sources']}"
 sessions = file_data["sessions"]
-assert len(sessions) == 4, f"expected 4 sessions (preserving distinct pane %2), got {len(sessions)}: {sessions}"
+assert len(sessions) == 2, f"expected 2 authoritative ctl sessions, got {len(sessions)}: {sessions}"
+assert not any(s["title"] == "Stale Pre-Quit Session Must Be Ignored" for s in sessions), sessions
+assert not any(s["tmux_pane_id"] == "%99" for s in sessions), sessions
+assert not os.path.exists(sys.argv[3]), "tmux should not be queried when ctl sessions list succeeds"
 
 by_pane = {s["tmux_pane_id"]: s for s in sessions if s["tmux_pane_id"]}
+assert by_pane["%1"]["host_id"] == "mbp"
 assert by_pane["%1"]["title"] == "Agent Alpha"
-assert by_pane["%1"]["pane_current_command"] == "claude"
-assert by_pane["%2"]["title"] == "Agent Alpha"
-assert by_pane["%2"]["pane_current_command"] == "agy"
 assert by_pane["%7"]["host_id"] == "mini"
 assert by_pane["%7"]["title"] == "Mini Build"
-assert by_pane["%7"]["pane_current_command"] == "zsh"
-assert any(s["title"] == "Persisted Notes" for s in sessions)
+PY
+}
+
+test_restore_sessions_snapshot_fallback_reads_config_local_id_and_filters_dead_panes() {
+    local dir="$1"
+    local fake_bin_dir="${dir}/bin"
+    local xdg_dir="${dir}/xdg"
+    local tmux_log="${dir}/tmux.log"
+    mkdir -p "${fake_bin_dir}" "${xdg_dir}/code-buddy"
+
+    cat > "${xdg_dir}/code-buddy/config.toml" <<'TOML'
+[local]
+id = "studio-box"
+label = "Mac Studio"
+tmux_socket = "custom-local-sock"
+tmux_session = "custom-local-sess"
+TOML
+
+    cat > "${fake_bin_dir}/code-buddy" <<'EOF'
+#!/usr/bin/env bash
+echo "error: Code Buddy control socket unavailable" >&2
+exit 1
+EOF
+    chmod +x "${fake_bin_dir}/code-buddy"
+
+    cat > "${fake_bin_dir}/tmux" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "\$*" >> "${tmux_log}"
+if [[ "\${1:-}" == "-L" && "\${2:-}" == "custom-local-sock" ]]; then
+    [[ "\${3:-}" == "list-panes" && "\${4:-}" == "-s" && "\${5:-}" == "-t" && "\${6:-}" == "=custom-local-sess" ]]
+    printf '%%1\tlive-agent\t/Volumes/Tabletop/Office/code-buddy\tclaude\t0\n'
+    printf '%%2\tlive-agent\t/Volumes/Tabletop/Office/code-buddy\tagy\t0\n'
+    printf '%%3\tdead-shell\t/Volumes/Tabletop/Office/code-buddy\tzsh\t1\n'
+    exit 0
+fi
+echo "unexpected default-server tmux query: \$*" >&2
+exit 99
+EOF
+    chmod +x "${fake_bin_dir}/tmux"
+
+    local out
+    out="$(
+        XDG_CONFIG_HOME="${xdg_dir}" \
+        CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
+            "${REPO_ROOT}/scripts/restore-sessions.sh" snapshot \
+            --code-buddy "${fake_bin_dir}/code-buddy" \
+            --tmux "${fake_bin_dir}/tmux"
+    )"
+
+    python3 -I - "${out}" "${tmux_log}" <<'PY'
+import json, sys
+
+data = json.loads(sys.argv[1])
+sessions = data["sessions"]
+assert len(sessions) == 2, f"expected 2 live panes (filtering dead pane %3), got {sessions}"
+assert all(s["host_id"] == "studio-box" for s in sessions), f"expected [local].id studio-box, got {sessions}"
+pane_ids = [s["tmux_pane_id"] for s in sessions]
+assert pane_ids == ["%1", "%2"], f"expected live panes %1 and %2 only, got {pane_ids}"
+tmux_calls = open(sys.argv[2], encoding="utf-8").read().splitlines()
+assert len(tmux_calls) == 1, f"expected only isolated local tmux query (no default server), got {tmux_calls}"
+assert "#{pane_dead}" in tmux_calls[0], tmux_calls[0]
 PY
 }
 
@@ -757,6 +815,133 @@ assert payload["code"] == "snapshot_not_found", payload
 PY
 }
 
+test_restore_sessions_cross_restart_shifted_session_id_and_ephemeral_title_drift() {
+    local dir="$1"
+    local fake_bin_dir="${dir}/bin"
+    local state_file="${dir}/live.json"
+    local create_log="${dir}/create.log"
+    local snapshot_file="${dir}/snapshot.json"
+    local helper_py="${dir}/mock_ctl.py"
+    mkdir -p "${fake_bin_dir}"
+    write_mock_ctl_create_helper "${helper_py}"
+
+    # Post-restart live state: same tmux panes with shifted sequential session_ids,
+    # plus 1 ephemeral PTY session whose OSC title drifted from "blog — claude" to "zsh".
+    cat > "${state_file}" <<'JSON'
+{
+  "sessions": [
+    {
+      "session_id": 4,
+      "host_id": "mbp",
+      "title": "Renamed After Adopt",
+      "working_directory": "/Volumes/Tabletop/Office/code-buddy",
+      "tmux_pane_id": "%1"
+    },
+    {
+      "session_id": 5,
+      "host_id": "mini",
+      "title": "Mini Build",
+      "working_directory": "/Volumes/Tabletop/Office",
+      "tmux_pane_id": "%7"
+    },
+    {
+      "session_id": 6,
+      "host_id": "mbp",
+      "title": "zsh",
+      "working_directory": "/Volumes/Tabletop/Office/blog"
+    }
+  ]
+}
+JSON
+
+    cat > "${snapshot_file}" <<'JSON'
+{
+  "schema_version": 1,
+  "sessions": [
+    {
+      "session_id": 1,
+      "host_id": "mbp",
+      "title": "Agent Alpha",
+      "working_directory": "/Volumes/Tabletop/Office/code-buddy",
+      "tmux_pane_id": "%1"
+    },
+    {
+      "session_id": 2,
+      "host_id": "mini",
+      "title": "Mini Build",
+      "working_directory": "/Volumes/Tabletop/Office",
+      "tmux_pane_id": "%7"
+    },
+    {
+      "session_id": 3,
+      "host_id": "mbp",
+      "title": "blog — claude",
+      "working_directory": "/Volumes/Tabletop/Office/blog"
+    }
+  ]
+}
+JSON
+
+    cat > "${fake_bin_dir}/code-buddy" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec python3 -I "${helper_py}" "${state_file}" "${create_log}" "\$@"
+EOF
+    chmod +x "${fake_bin_dir}/code-buddy"
+
+    local out
+    out="$("${REPO_ROOT}/scripts/restore-sessions.sh" restore \
+        --from "${snapshot_file}" \
+        --code-buddy "${fake_bin_dir}/code-buddy")"
+
+    python3 -I - "${out}" "${create_log}" <<'PY'
+import json, os, sys
+res = json.loads(sys.argv[1])
+assert len(res["discovered"]) == 3, res
+assert len(res["already_running"]) == 3, f"expected all 3 matched without duplicates, got {res}"
+assert len(res["restored"]) == 0, f"expected 0 duplicates created, got {res}"
+assert not os.path.exists(sys.argv[2]), "ctl sessions create must not be called"
+PY
+
+    # Opposite boundary (PROG-020): when snapshot has 2 ephemeral sessions in the same (host, cwd)
+    # and live has only 1 drifted session (count mismatch 1 < 2), relaxed fallback must not drop the missing session.
+    local count_mismatch_state="${dir}/live-mismatch.json"
+    local count_mismatch_snap="${dir}/snap-mismatch.json"
+    local count_mismatch_log="${dir}/create-mismatch.log"
+    cat > "${count_mismatch_state}" <<'JSON'
+{
+  "sessions": [
+    {"session_id": 20, "host_id": "mbp", "title": "zsh", "working_directory": "/Volumes/Tabletop/Office/blog"}
+  ]
+}
+JSON
+    cat > "${count_mismatch_snap}" <<'JSON'
+{
+  "schema_version": 1,
+  "sessions": [
+    {"session_id": 1, "host_id": "mbp", "title": "blog — claude", "working_directory": "/Volumes/Tabletop/Office/blog"},
+    {"session_id": 2, "host_id": "mbp", "title": "blog — codex", "working_directory": "/Volumes/Tabletop/Office/blog"}
+  ]
+}
+JSON
+    cat > "${fake_bin_dir}/code-buddy-mismatch" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec python3 -I "${helper_py}" "${count_mismatch_state}" "${count_mismatch_log}" "\$@"
+EOF
+    chmod +x "${fake_bin_dir}/code-buddy-mismatch"
+
+    local mismatch_out
+    mismatch_out="$("${REPO_ROOT}/scripts/restore-sessions.sh" restore \
+        --from "${count_mismatch_snap}" \
+        --code-buddy "${fake_bin_dir}/code-buddy-mismatch")"
+    python3 -I - "${mismatch_out}" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert len(res["restored"]) == 2, f"expected count mismatch to refuse relaxed matching, got {res}"
+PY
+}
+
 test_update_mbp_full_flow_and_auto_restore_without_flag() {
     local dir="$1"
     local play_kit="${dir}/mini-play-kit"
@@ -815,6 +1000,11 @@ fi
 if [[ "\${cmd}" == "ctl" && "\${2:-}" == "quit" ]]; then
     echo "ctl-quit" >> "\${LOG}"
     printf 'stopped\n' > "\${STATE_DIR}/daemon-state"
+    exit 0
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "state" ]]; then
+    echo '{"tmux_hosts_synced":true}'
+    echo "diagnostic warning on stderr" >&2
     exit 0
 fi
 if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" ]]; then
@@ -887,7 +1077,8 @@ test_update_mbp_no_restart_sigterm_and_snapshot_preservation() {
     local launched_flag="${dir}/launched"
     mkdir -p "${play_kit}" "${countertop}" "$(dirname "${snapshot_file}")"
 
-    # Pre-seed a non-empty snapshot so we can prove --no-restart and 0-session retries never wipe it.
+    # Pre-seed a non-empty snapshot so we can prove --no-restart leaves it untouched
+    # while a 0-session restart overwrites it with an empty snapshot instead of resurrecting stale sessions.
     cat > "${snapshot_file}" <<'JSON'
 {"schema_version": 1, "sessions": [{"host_id": "mbp", "title": "Saved Before Crash", "working_directory": "/Volumes/Tabletop"}]}
 JSON
@@ -940,7 +1131,8 @@ EOF
     fi
     grep -Fq "Saved Before Crash" "${snapshot_file}"
 
-    # 2. Graceful SIGTERM fallback stops GUI dummy PID, leaves MCP dummy PID alive, and preserves existing snapshot!
+    # 2. Graceful SIGTERM fallback stops GUI dummy PID, leaves MCP dummy PID alive,
+    # and overwrites stale snapshot with empty snapshot when 0 live sessions are open (never resurrecting old sessions).
     sleep 30 &
     local gui_pid=$!
     sleep 30 &
@@ -980,7 +1172,319 @@ EOF
         return 1
     fi
     assert_file_exists "${launched_flag}"
-    grep -Fq "Saved Before Crash" "${snapshot_file}"
+    python3 -I - "${snapshot_file}" <<'PY'
+import json, sys
+snap = json.loads(open(sys.argv[1], encoding="utf-8").read())
+assert snap["sessions"] == [], f"expected empty snapshot when 0 live sessions open, got {snap}"
+PY
+}
+
+test_update_mbp_waits_for_tmux_hosts_synced_before_restore() {
+    local dir="$1"
+    local play_kit="${dir}/mini-play-kit"
+    local countertop="${dir}/Countertop/code-buddy"
+    local local_bin="${dir}/local-bin/code-buddy"
+    local snapshot_file="${dir}/app-support/last-update-sessions.json"
+    local state_dir="${dir}/mock-state"
+    local event_log="${dir}/events.log"
+    local helper_py="${dir}/mock_ctl.py"
+    mkdir -p "${play_kit}" "${countertop}" "${dir}/local-bin" "${state_dir}"
+    write_mock_ctl_create_helper "${helper_py}"
+
+    printf 'sha=abcdefabcdefabcdefabcdefabcdefabcdefabcd\nshort_sha=abcdefa\nbuilt_at=2026-12-02T19:00:00Z\n' > "${play_kit}/VERSION"
+    printf 'running\n' > "${state_dir}/daemon-state"
+    printf '0\n' > "${state_dir}/state-polls"
+    cat > "${state_dir}/live-sessions.json" <<'JSON'
+{
+  "sessions": [
+    {"session_id": 1, "host_id": "mbp", "title": "Local Agent", "working_directory": "/Volumes/Tabletop/Office/code-buddy", "tmux_pane_id": "%1"},
+    {"session_id": 2, "host_id": "mini", "title": "Remote Agent", "working_directory": "/Volumes/Tabletop/Office", "tmux_pane_id": "%7"}
+  ]
+}
+JSON
+
+    cat > "${play_kit}/code-buddy" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+STATE_DIR="${state_dir}"
+LOG="${event_log}"
+cmd="\${1:-}"
+if [[ -z "\${cmd}" || "\${cmd}" == "--allow-orchestrate" || "\${cmd}" == "--socket" ]]; then
+    echo "launch-new" >> "\${LOG}"
+    printf 'running-new\n' > "\${STATE_DIR}/daemon-state"
+    printf '0\n' > "\${STATE_DIR}/state-polls"
+    # Immediately after startup, async tmux workers have NOT yet adopted panes.
+    cat > "\${STATE_DIR}/live-sessions.json" <<'JSON'
+{"sessions": []}
+JSON
+    exit 0
+fi
+if [[ "\${cmd}" == "health" ]]; then
+    st="\$(cat "\${STATE_DIR}/daemon-state" 2>/dev/null || echo stopped)"
+    if [[ "\${st}" == "running" || "\${st}" == "running-new" ]]; then
+        echo '{"status":"ok","pid":888888,"allow_orchestrate":false}'
+        exit 0
+    fi
+    echo '{"status":"not_running"}'
+    exit 1
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "quit" ]]; then
+    echo "ctl-quit" >> "\${LOG}"
+    printf 'stopped\n' > "\${STATE_DIR}/daemon-state"
+    exit 0
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "state" ]]; then
+    polls="\$(cat "\${STATE_DIR}/state-polls")"
+    polls=\$((polls + 1))
+    printf '%s\n' "\${polls}" > "\${STATE_DIR}/state-polls"
+    echo "ctl-state:\${polls}" >> "\${LOG}"
+    if (( polls < 3 )); then
+        echo '{"tmux_hosts_synced":false}'
+        exit 0
+    fi
+    # On poll 3, both local and remote tmux panes finish adoption with shifted session_ids.
+    cat > "\${STATE_DIR}/live-sessions.json" <<'JSON'
+{
+  "sessions": [
+    {"session_id": 10, "host_id": "mini", "title": "Remote Agent", "working_directory": "/Volumes/Tabletop/Office", "tmux_pane_id": "%7"},
+    {"session_id": 11, "host_id": "mbp", "title": "Local Agent", "working_directory": "/Volumes/Tabletop/Office/code-buddy", "tmux_pane_id": "%1"}
+  ]
+}
+JSON
+    echo '{"tmux_hosts_synced":true}'
+    echo "diagnostic warning on stderr" >&2
+    exit 0
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" ]]; then
+    echo "ctl-sessions:\${3:-}" >> "\${LOG}"
+    exec python3 -I "${helper_py}" "\${STATE_DIR}/live-sessions.json" "\${LOG}" "\$@"
+fi
+exit 2
+EOF
+    chmod +x "${play_kit}/code-buddy"
+    cp "${play_kit}/code-buddy" "${countertop}/code-buddy"
+
+    local fake_bin_dir="${dir}/fake-sys-bin"
+    mkdir -p "${fake_bin_dir}"
+    cat > "${fake_bin_dir}/ps" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    chmod +x "${fake_bin_dir}/ps"
+
+    cat > "${fake_bin_dir}/tmux" <<'EOF'
+#!/usr/bin/env bash
+echo "no server running" >&2
+exit 1
+EOF
+    chmod +x "${fake_bin_dir}/tmux"
+
+    CODE_BUDDY_LOCAL_BIN="${local_bin}" \
+    CODE_BUDDY_CARGO_BIN_LINK="${dir}/nonexistent-cargo/code-buddy" \
+    CODE_BUDDY_SNAPSHOT_FILE="${snapshot_file}" \
+    CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
+    CODE_BUDDY_PS_BIN="${fake_bin_dir}/ps" \
+    CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
+    CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
+    CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS=5 \
+        "${REPO_ROOT}/scripts/update-mbp.sh" \
+        --source "${play_kit}/" \
+        --dest "${countertop}" >/dev/null
+
+    python3 -I - "${event_log}" "${state_dir}/live-sessions.json" <<'PY'
+import json, sys
+events = open(sys.argv[1], encoding="utf-8").read().splitlines()
+assert "ctl-state:1" in events and "ctl-state:2" in events and "ctl-state:3" in events, events
+# Post-launch restore must run AFTER ctl-state:3 reported tmux_hosts_synced=true.
+launch_idx = events.index("launch-new")
+state3_idx = events.index("ctl-state:3")
+post_launch_list_indices = [i for i, e in enumerate(events) if i > launch_idx and e == "ctl-sessions:list"]
+assert post_launch_list_indices, events
+assert post_launch_list_indices[0] > state3_idx, events
+creates = [e for e in events if e.startswith("ctl-create:")]
+assert len(creates) == 0, f"expected 0 duplicate creates after waiting for tmux_hosts_synced, got {creates}"
+live = json.loads(open(sys.argv[2], encoding="utf-8").read())
+assert len(live["sessions"]) == 2, live
+PY
+
+    # Sub-case 2: live ctl returns 0 sessions while an older non-empty snapshot file exists ->
+    # must overwrite snapshot with empty sessions and create 0 resurrected sessions.
+    local zero_log="${dir}/zero-events.log"
+    cat > "${snapshot_file}" <<'JSON'
+{"schema_version": 1, "sessions": [{"host_id": "mbp", "title": "Old Closed Session", "working_directory": "/Volumes/Tabletop"}]}
+JSON
+    cat > "${state_dir}/live-sessions.json" <<'JSON'
+{"sessions": []}
+JSON
+    cat > "${play_kit}/code-buddy" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+STATE_DIR="${state_dir}"
+LOG="${zero_log}"
+cmd="\${1:-}"
+if [[ -z "\${cmd}" || "\${cmd}" == "--allow-orchestrate" || "\${cmd}" == "--socket" ]]; then
+    echo "launch-zero" >> "\${LOG}"
+    printf 'running-new\n' > "\${STATE_DIR}/daemon-state"
+    exit 0
+fi
+if [[ "\${cmd}" == "health" ]]; then
+    st="\$(cat "\${STATE_DIR}/daemon-state" 2>/dev/null || echo stopped)"
+    if [[ "\${st}" == "running" || "\${st}" == "running-new" ]]; then
+        echo '{"status":"ok","pid":888888,"allow_orchestrate":false}'
+        exit 0
+    fi
+    exit 1
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "quit" ]]; then
+    printf 'stopped\n' > "\${STATE_DIR}/daemon-state"
+    exit 0
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "state" ]]; then
+    echo '{"tmux_hosts_synced":true}'
+    echo "diagnostic warning on stderr" >&2
+    exit 0
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" ]]; then
+    exec python3 -I "${helper_py}" "\${STATE_DIR}/live-sessions.json" "\${LOG}" "\$@"
+fi
+exit 2
+EOF
+    chmod +x "${play_kit}/code-buddy"
+    cp "${play_kit}/code-buddy" "${countertop}/code-buddy"
+
+    CODE_BUDDY_LOCAL_BIN="${local_bin}" \
+    CODE_BUDDY_CARGO_BIN_LINK="${dir}/nonexistent-cargo/code-buddy" \
+    CODE_BUDDY_SNAPSHOT_FILE="${snapshot_file}" \
+    CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
+    CODE_BUDDY_PS_BIN="${fake_bin_dir}/ps" \
+    CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
+    CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
+        "${REPO_ROOT}/scripts/update-mbp.sh" \
+        --source "${play_kit}/" \
+        --dest "${countertop}" >/dev/null
+
+    python3 -I - "${snapshot_file}" "${zero_log}" <<'PY'
+import json, sys
+snap = json.loads(open(sys.argv[1], encoding="utf-8").read())
+assert snap["sessions"] == [], f"expected empty snapshot overwrite, got {snap}"
+events = open(sys.argv[2], encoding="utf-8").read().splitlines()
+assert not any(e.startswith("ctl-create:") for e in events), f"must not resurrect old sessions: {events}"
+PY
+
+    # Sub-case 3: bounded wait times out cleanly when tmux_hosts_synced remains false (e.g. unreachable remote host).
+    cat > "${state_dir}/live-sessions.json" <<'JSON'
+{"sessions": [{"session_id": 1, "host_id": "mbp", "title": "Local Only", "working_directory": "/Volumes/Tabletop", "tmux_pane_id": "%1"}]}
+JSON
+    cat > "${play_kit}/code-buddy" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+STATE_DIR="${state_dir}"
+cmd="\${1:-}"
+if [[ -z "\${cmd}" || "\${cmd}" == "--allow-orchestrate" || "\${cmd}" == "--socket" ]]; then
+    printf 'running-new\n' > "\${STATE_DIR}/daemon-state"
+    exit 0
+fi
+if [[ "\${cmd}" == "health" ]]; then
+    st="\$(cat "\${STATE_DIR}/daemon-state" 2>/dev/null || echo stopped)"
+    [[ "\${st}" == "running" || "\${st}" == "running-new" ]] && echo '{"status":"ok"}' && exit 0
+    exit 1
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "quit" ]]; then
+    printf 'stopped\n' > "\${STATE_DIR}/daemon-state"
+    exit 0
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "state" ]]; then
+    echo '{"tmux_hosts_synced":false}'
+    exit 0
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" ]]; then
+    exec python3 -I "${helper_py}" "\${STATE_DIR}/live-sessions.json" "" "\$@"
+fi
+exit 2
+EOF
+    chmod +x "${play_kit}/code-buddy"
+    cp "${play_kit}/code-buddy" "${countertop}/code-buddy"
+
+    local timeout_out
+    timeout_out="$(
+        CODE_BUDDY_LOCAL_BIN="${local_bin}" \
+        CODE_BUDDY_CARGO_BIN_LINK="${dir}/nonexistent-cargo/code-buddy" \
+        CODE_BUDDY_SNAPSHOT_FILE="${snapshot_file}" \
+        CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
+        CODE_BUDDY_PS_BIN="${fake_bin_dir}/ps" \
+        CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
+        CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
+        CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS=1 \
+            "${REPO_ROOT}/scripts/update-mbp.sh" \
+            --source "${play_kit}/" \
+            --dest "${countertop}"
+    )"
+    grep -Fq "timed out after 1s waiting for tmux_hosts_synced" <<<"${timeout_out}"
+
+    # Sub-case 4: invalid CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS fails upfront validation (exit 2) before side effects.
+    local bad_status=0 bad_err=""
+    bad_err="$(
+        CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS=bogus \
+            "${REPO_ROOT}/scripts/update-mbp.sh" \
+            --source "${play_kit}/" \
+            --dest "${dir}/untouched-dest" 2>&1
+    )" || bad_status=$?
+    assert_eq "${bad_status}" "2" "invalid tmux sync timeout exit code"
+    grep -Fq "tmux_sync=bogus" <<<"${bad_err}"
+    if [[ -e "${dir}/untouched-dest" ]]; then
+        echo "  expected failed timeout preflight check to leave dest untouched" >&2
+        return 1
+    fi
+
+    # Sub-case 5: older binary returning ctl state JSON without tmux_hosts_synced short-circuits immediately.
+    cat > "${play_kit}/code-buddy" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+STATE_DIR="${state_dir}"
+cmd="\${1:-}"
+if [[ -z "\${cmd}" || "\${cmd}" == "--allow-orchestrate" || "\${cmd}" == "--socket" ]]; then
+    printf 'running-new\n' > "\${STATE_DIR}/daemon-state"
+    exit 0
+fi
+if [[ "\${cmd}" == "health" ]]; then
+    st="\$(cat "\${STATE_DIR}/daemon-state" 2>/dev/null || echo stopped)"
+    [[ "\${st}" == "running" || "\${st}" == "running-new" ]] && echo '{"status":"ok"}' && exit 0
+    exit 1
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "quit" ]]; then
+    printf 'stopped\n' > "\${STATE_DIR}/daemon-state"
+    exit 0
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "state" ]]; then
+    echo '{"hosts":[],"sessions":[]}'
+    exit 0
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" ]]; then
+    exec python3 -I "${helper_py}" "\${STATE_DIR}/live-sessions.json" "" "\$@"
+fi
+exit 2
+EOF
+    chmod +x "${play_kit}/code-buddy"
+    cp "${play_kit}/code-buddy" "${countertop}/code-buddy"
+
+    local legacy_out
+    legacy_out="$(
+        CODE_BUDDY_LOCAL_BIN="${local_bin}" \
+        CODE_BUDDY_CARGO_BIN_LINK="${dir}/nonexistent-cargo/code-buddy" \
+        CODE_BUDDY_SNAPSHOT_FILE="${snapshot_file}" \
+        CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
+        CODE_BUDDY_PS_BIN="${fake_bin_dir}/ps" \
+        CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
+        CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
+        CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS=5 \
+            "${REPO_ROOT}/scripts/update-mbp.sh" \
+            --source "${play_kit}/" \
+            --dest "${countertop}"
+    )"
+    if grep -Fq "timed out" <<<"${legacy_out}"; then
+        echo "  expected older binary lacking tmux_hosts_synced to short-circuit without timing out" >&2
+        return 1
+    fi
 }
 
 test_readme_documents_one_line_commands() {
@@ -1009,11 +1513,14 @@ run_test test_ship_resolves_target_directory_symlink_and_tmpdir
 run_test test_ship_no_build_and_error_paths
 run_test test_ship_apple_m1_rustflags_and_precompiled_metal_probe
 run_test test_bench_runtime_macos_behavioral
-run_test test_restore_sessions_snapshot_merges_and_preserves_parallel_panes
+run_test test_restore_sessions_snapshot_ctl_authoritative_ignores_stale_and_default_tmux
+run_test test_restore_sessions_snapshot_fallback_reads_config_local_id_and_filters_dead_panes
 run_test test_restore_sessions_snapshot_fallback_and_corrupt_error
 run_test test_restore_sessions_restore_creates_missing_and_is_idempotent
+run_test test_restore_sessions_cross_restart_shifted_session_id_and_ephemeral_title_drift
 run_test test_update_mbp_full_flow_and_auto_restore_without_flag
 run_test test_update_mbp_no_restart_sigterm_and_snapshot_preservation
+run_test test_update_mbp_waits_for_tmux_hosts_synced_before_restore
 run_test test_readme_documents_one_line_commands
 
 printf 'Summary: %d passed, %d failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"
