@@ -96,12 +96,16 @@ test_bash_syntax_all_scripts() {
     bash -n "${REPO_ROOT}/scripts/update-mbp.sh"
     bash -n "${REPO_ROOT}/scripts/bench-runtime-macos.sh"
     bash -n "${REPO_ROOT}/scripts/test-ship-and-update.sh"
+    bash -n "${REPO_ROOT}/scripts/package-dmg.sh"
+    bash -n "${REPO_ROOT}/scripts/test-package-dmg.sh"
     if command -v shellcheck >/dev/null 2>&1; then
         shellcheck "${REPO_ROOT}/scripts/ship.sh" \
             "${REPO_ROOT}/scripts/restore-sessions.sh" \
             "${REPO_ROOT}/scripts/update-mbp.sh" \
             "${REPO_ROOT}/scripts/bench-runtime-macos.sh" \
-            "${REPO_ROOT}/scripts/test-ship-and-update.sh"
+            "${REPO_ROOT}/scripts/test-ship-and-update.sh" \
+            "${REPO_ROOT}/scripts/package-dmg.sh" \
+            "${REPO_ROOT}/scripts/test-package-dmg.sh"
     fi
 }
 

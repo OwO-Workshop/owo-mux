@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.png" width="160" alt="Code Buddy logo: a black Big Sur squircle with a dark-gray terminal monitor, neutral-gray UwU screen face, and a prompt chevron on the chin"></p>
+
 # Code Buddy
 
 Native macOS Rust desktop cockpit for organizing parallel AI coding agents (`agy`, `claude`, `codex`, etc.) across local and remote (`ssh mini`) Hosts — built as a zero-bloat, zero-prompt-injection, zero-telemetry alternative to Herdr.
@@ -49,6 +51,26 @@ Code Buddy follows the pull-only workflow (`mini` builds and publishes into giti
 ```
 
 `./scripts/ship.sh` builds with `RUSTFLAGS="-C target-cpu=apple-m1"` by default (preserving any caller `RUSTFLAGS`) so `mini` M4 release builds run safely across all Apple Silicon Macs (`mbp` M1–M4). When Xcode's Metal Toolchain is installed (`xcodebuild -downloadComponent MetalToolchain`), `ship.sh` automatically passes `-p code-buddy-app --no-default-features` to precompile and embed GPUI's `.metallib` shaders; otherwise it warns and falls back to `runtime-shaders` (set `CODE_BUDDY_PRECOMPILED_SHADERS=1` to require precompiled shaders).
+
+## macOS App Bundle & `.dmg` Packaging
+
+Package an Apple Silicon `Code Buddy.app` (`dev.constdecimalserrno.code-buddy`), compressed `CodeBuddy-<version>-arm64.dmg` (with Terminal Buddy vector `AppIcon.icns`, Retina `.background/background.tiff`, `/Applications` symlink, and volume icon), and `SHA256SUMS.txt` into gitignored `dist/`:
+
+```bash
+# Local ad-hoc signed .app + .dmg
+./scripts/package-dmg.sh
+
+# Package an already-built binary with an explicit version
+./scripts/package-dmg.sh --no-build --bin play-kit/code-buddy --version 0.1.0 --out-dir dist
+
+# Regenerate docs/logo.png and AppIcon.iconset + Retina DMG backgrounds
+swift scripts/icon.swift --ad-hoc "${TMPDIR:-/Volumes/Tabletop/.tmp}/code-buddy-icon" docs/logo.png
+
+# Run the icon + DMG packaging test suite
+./scripts/test-package-dmg.sh
+```
+
+Set `CODE_BUDDY_SIGN_IDENTITY` together with either `APPLE_NOTARY_KEYCHAIN_PROFILE` or (`APPLE_NOTARY_KEY_PATH`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`) to sign with hardened runtime + timestamp, notarize via `xcrun notarytool submit --wait`, staple with `xcrun stapler staple`, and verify with `codesign` + `spctl`. Pass `--require-signing` in release CI to fail closed if signing credentials are missing.
 
 ## Benchmarks & Runtime Telemetry
 
