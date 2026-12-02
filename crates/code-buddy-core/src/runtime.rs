@@ -129,7 +129,7 @@ where
         self.controller.register_host(host)
     }
 
-    /// Adopts an already-running remote Session without spawning a new process or stealing active focus.
+    /// Adopts an already-running local or remote `tmux` Session, registers its `SessionStateDetector`, and preserves active focus.
     pub fn adopt_session(
         &mut self,
         host_id: &HostId,
@@ -156,7 +156,10 @@ where
         if let Some(prev_id) = previous_active {
             self.controller.focus_session(prev_id)?;
         }
+        let effectively_focused = self.is_session_effectively_focused(session_id);
         self.terminals.insert(session_id, terminal);
+        self.detectors
+            .insert(session_id, SessionStateDetector::new(effectively_focused));
         Ok(session_id)
     }
 

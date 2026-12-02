@@ -12,6 +12,10 @@ use crate::tmux_control::{DEFAULT_PAUSE_AFTER_SECS, quote_tmux_arg};
 pub const DEFAULT_LOCAL_HOST_ID: &str = "mbp";
 /// Default local Host display label when `[local]` is omitted from `config.toml`.
 pub const DEFAULT_LOCAL_HOST_LABEL: &str = "MacBook Pro";
+/// Default isolated `tmux -L` socket name for persistent local Sessions (`PROG-051`).
+pub const DEFAULT_LOCAL_TMUX_SOCKET: &str = "code-buddy-local";
+/// Default `tmux` session name for persistent local Sessions (`PROG-051`).
+pub const DEFAULT_LOCAL_TMUX_SESSION: &str = "code-buddy-local";
 /// Default anchor tmux session name created when no pre-existing session is present on a remote Host.
 pub const DEFAULT_TMUX_SESSION_NAME: &str = "code-buddy";
 /// Default OpenSSH `ControlPersist` lifetime in seconds (10 minutes) keeping multiplexed sockets warm.
@@ -95,6 +99,12 @@ pub struct LocalHostConfig {
     pub id: HostId,
     /// Human-readable label shown for the local Host in the Sidebar.
     pub label: String,
+    /// When `true`, local Sessions run inside an isolated local `tmux -C` server so they survive app restarts.
+    pub persistent_tmux: bool,
+    /// Isolated local `tmux -L <socket>` server name preventing collisions with personal `tmux` servers.
+    pub tmux_socket: String,
+    /// Session name attached or created on the isolated local `tmux` server.
+    pub tmux_session: String,
 }
 
 impl Default for LocalHostConfig {
@@ -102,16 +112,22 @@ impl Default for LocalHostConfig {
         Self {
             id: HostId::new(DEFAULT_LOCAL_HOST_ID),
             label: DEFAULT_LOCAL_HOST_LABEL.to_string(),
+            persistent_tmux: true,
+            tmux_socket: DEFAULT_LOCAL_TMUX_SOCKET.to_string(),
+            tmux_session: DEFAULT_LOCAL_TMUX_SESSION.to_string(),
         }
     }
 }
 
 impl LocalHostConfig {
-    /// Builds a validated local Host configuration (`PROG-075`).
+    /// Builds a validated local Host configuration with persistent local `tmux` defaults (`PROG-075`).
     pub fn new(id: HostId, label: impl Into<String>) -> Result<Self, HostConfigError> {
         let config = Self {
             id,
             label: label.into(),
+            persistent_tmux: true,
+            tmux_socket: DEFAULT_LOCAL_TMUX_SOCKET.to_string(),
+            tmux_session: DEFAULT_LOCAL_TMUX_SESSION.to_string(),
         };
         config.validate()?;
         Ok(config)
@@ -122,10 +138,31 @@ impl LocalHostConfig {
         Host::local(self.id.clone(), self.label.clone())
     }
 
-    /// Validates the local Host identifier and label before registering the Host (`PROG-075`).
+    /// Validates the local Host identifier, label, and persistent `tmux` socket/session names (`PROG-075`).
     pub fn validate(&self) -> Result<(), HostConfigError> {
-        validate_host_id(self.id.as_str())?;
-        validate_host_label(self.id.as_str(), &self.label)?;
+        let host_id = self.id.as_str();
+        validate_host_id(host_id)?;
+        validate_host_label(host_id, &self.label)?;
+        validate_ssh_token(host_id, "tmux_socket", &self.tmux_socket, true)?;
+        if self.tmux_socket == "."
+            || self.tmux_socket == ".."
+            || self.tmux_socket.contains('/')
+            || self.tmux_socket.contains('\\')
+        {
+            return Err(HostConfigError::InvalidField {
+                host_id: host_id.to_string(),
+                field: "tmux_socket",
+                reason: "must be a plain socket name without '/', '\\', '.', or '..'".into(),
+            });
+        }
+        validate_ssh_token(host_id, "tmux_session", &self.tmux_session, true)?;
+        if self.tmux_session.contains(':') || self.tmux_session.contains('.') {
+            return Err(HostConfigError::InvalidField {
+                host_id: host_id.to_string(),
+                field: "tmux_session",
+                reason: "cannot contain ':' or '.' (tmux rewrites them to '_')".into(),
+            });
+        }
         Ok(())
     }
 }
@@ -628,6 +665,9 @@ struct LocalDraft {
     id: Option<String>,
     /// Optional parsed `label` string before defaulting.
     label: Option<String>,
+    persistent_tmux: Option<bool>,
+    tmux_socket: Option<String>,
+    tmux_session: Option<String>,
 }
 
 impl LocalDraft {
@@ -637,6 +677,9 @@ impl LocalDraft {
             seen_keys: HashSet::new(),
             id: None,
             label: None,
+            persistent_tmux: None,
+            tmux_socket: None,
+            tmux_session: None,
         }
     }
 
@@ -651,6 +694,9 @@ impl LocalDraft {
         match key {
             "id" => self.id = Some(parse_toml_string(value, line)?),
             "label" => self.label = Some(parse_toml_string(value, line)?),
+            "persistent_tmux" => self.persistent_tmux = Some(parse_toml_bool(value, line)?),
+            "tmux_socket" => self.tmux_socket = Some(parse_toml_string(value, line)?),
+            "tmux_session" => self.tmux_session = Some(parse_toml_string(value, line)?),
             other => {
                 return Err(HostConfigError::UnknownField {
                     host_id: "local".into(),
@@ -675,7 +721,19 @@ impl LocalDraft {
                 DEFAULT_LOCAL_HOST_LABEL.to_string(),
             ),
         };
-        LocalHostConfig::new(HostId::new(id), label)
+        let config = LocalHostConfig {
+            id: HostId::new(id),
+            label,
+            persistent_tmux: self.persistent_tmux.unwrap_or(true),
+            tmux_socket: self
+                .tmux_socket
+                .unwrap_or_else(|| DEFAULT_LOCAL_TMUX_SOCKET.to_string()),
+            tmux_session: self
+                .tmux_session
+                .unwrap_or_else(|| DEFAULT_LOCAL_TMUX_SESSION.to_string()),
+        };
+        config.validate()?;
+        Ok(config)
     }
 }
 

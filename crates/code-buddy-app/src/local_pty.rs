@@ -21,16 +21,30 @@ const MAX_QUEUED_PTY_WRITES: usize = 256;
 const POSIX_EIO_ERRNO: i32 = 5;
 /// POSIX `ESRCH` (errno 3 on macOS/BSD), returned when signaling an already-exited child process.
 const POSIX_ESRCH_ERRNO: i32 = 3;
-/// Interactive shell executable basenames where `tcgetpgrp == shell_pid` means the prompt is idle.
+/// Interactive shell executable basenames where `tcgetpgrp == shell_pid` or `pane_current_command` means the prompt is idle.
 const INTERACTIVE_SHELL_NAMES: [&str; 4] = ["zsh", "bash", "fish", "sh"];
+/// Fallback UTF-8 locale applied when both `LANG` and `LC_ALL` are absent (`PROG-051`, `RULE-027`).
+pub(crate) const DEFAULT_UTF8_LANG: &str = "en_US.UTF-8";
+/// Truecolor hint advertised to local shells and isolated `tmux` servers (`PROG-051`, `RULE-027`).
+pub(crate) const DEFAULT_COLORTERM: &str = "truecolor";
+/// Terminal program identifier advertised to local shells and isolated `tmux` servers (`PROG-051`, `RULE-027`).
+pub(crate) const DEFAULT_TERM_PROGRAM: &str = "CodeBuddy";
 /// Parent-terminal env vars stripped so nested CLI agents (`claude`, `tmux`, etc.) launch cleanly.
-const SCRUBBED_PARENT_ENV_VARS: [&str; 5] = [
+pub(crate) const SCRUBBED_PARENT_ENV_VARS: [&str; 5] = [
     "CLAUDECODE",
     "TMUX",
     "TMUX_PANE",
     "TERM_PROGRAM_VERSION",
     "ITERM_SESSION_ID",
 ];
+
+/// Returns `true` when `command` names an idle interactive shell (`zsh`, `bash`, `fish`, `sh`, with optional leading `-` or path).
+pub(crate) fn is_idle_interactive_shell_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    let basename = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let normalized = basename.strip_prefix('-').unwrap_or(basename);
+    INTERACTIVE_SHELL_NAMES.contains(&normalized)
+}
 
 /// Live handles and metadata for one local PTY Session owned by `LocalPtySessionBackend`.
 struct LiveLocalPtySession {
@@ -157,11 +171,11 @@ impl SessionBackend for LocalPtySessionBackend {
             command.env_remove(env_key);
         }
         if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
-            command.env("LANG", "en_US.UTF-8");
+            command.env("LANG", DEFAULT_UTF8_LANG);
         }
         command.env("TERM", "xterm-256color");
-        command.env("COLORTERM", "truecolor");
-        command.env("TERM_PROGRAM", "CodeBuddy");
+        command.env("COLORTERM", DEFAULT_COLORTERM);
+        command.env("TERM_PROGRAM", DEFAULT_TERM_PROGRAM);
 
         let mut child = pty_pair
             .slave
@@ -479,8 +493,7 @@ fn foreground_pid_is_non_shell(pgid: u32) -> bool {
     let Some(name) = macos_proc::process_name(pid) else {
         return false;
     };
-    let normalized = name.strip_prefix('-').unwrap_or(&name);
-    !INTERACTIVE_SHELL_NAMES.contains(&normalized)
+    !is_idle_interactive_shell_command(&name)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
