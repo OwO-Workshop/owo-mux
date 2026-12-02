@@ -13,18 +13,25 @@ use code_buddy_core::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Socket read/write timeout bounding loopback HTTP test requests (2 s catches hangs without flaking).
 const TEST_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Byte length of the `\r\n\r\n` HTTP header terminator sequence.
 const HTTP_HEADER_TERMINATOR_LEN: usize = 4;
+/// System WebKit JavaScriptCore CLI path used on macOS to verify WASM/native pixel parity.
 const MACOS_JSC_PATH: &str =
     "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc";
 
+/// Monotonic counter keeping temporary integration test directories unique within the process.
 static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(1);
 
+/// RAII temporary directory removed automatically when dropped.
 struct TempDir {
+    /// Absolute path to the created temporary directory.
     path: PathBuf,
 }
 
 impl TempDir {
+    /// Creates a unique temporary directory under `std::env::temp_dir()` with the given `prefix`.
     fn new(prefix: &str) -> Result<Self, std::io::Error> {
         let id = NEXT_TEST_DIR_ID.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -35,6 +42,7 @@ impl TempDir {
         Ok(Self { path })
     }
 
+    /// Returns the filesystem path of this temporary directory.
     fn path(&self) -> &Path {
         &self.path
     }
@@ -46,13 +54,18 @@ impl Drop for TempDir {
     }
 }
 
+/// Parsed HTTP/1.1 response returned by `send_http_request`.
 struct HttpResponse {
+    /// First response status line (e.g. `"HTTP/1.1 200 OK"`).
     status_line: String,
+    /// Parsed `(name, value)` response header pairs.
     headers: Vec<(String, String)>,
+    /// Raw response body bytes following `\r\n\r\n`.
     body: Vec<u8>,
 }
 
 impl HttpResponse {
+    /// Looks up the first response header matching `name` case-insensitively.
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -61,6 +74,7 @@ impl HttpResponse {
     }
 }
 
+/// Sends a raw HTTP/1.1 request to `server`'s loopback socket and returns the parsed response.
 fn send_http_request(
     server: &ArtifactServer,
     method: &str,

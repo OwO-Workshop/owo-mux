@@ -152,7 +152,9 @@ impl AmbientPreset {
 /// Pure-Rust visibility and preset selection state for the top-middle ambient visualization sliver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AmbientSliverState {
+    /// Whether the top-middle ambient sliver is currently visible (defaults `false` for zero startup WebKit cost).
     visible: bool,
+    /// Currently selected slow ambient preset persisted across restarts.
     preset: AmbientPreset,
 }
 
@@ -214,10 +216,16 @@ pub enum AmbientPersistenceError {
     /// Schema `version` number is not supported by this build.
     UnsupportedVersion(u64),
     /// Filesystem I/O failed while reading or atomically writing `ambient.json`.
-    Io { context: String, message: String },
+    Io {
+        /// Short operation label identifying which filesystem step failed.
+        context: String,
+        /// Underlying OS error string captured for user/log display.
+        message: String,
+    },
 }
 
 impl AmbientPersistenceError {
+    /// Constructs an `Io` error from a step label and underlying `std::io::Error`.
     fn io(context: impl Into<String>, err: &std::io::Error) -> Self {
         Self::Io {
             context: context.into(),

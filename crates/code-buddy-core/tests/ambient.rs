@@ -12,13 +12,17 @@ use code_buddy_core::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Monotonic counter keeping temporary test directories unique across parallel test threads.
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
+/// RAII temporary directory cleaned up automatically when the test finishes.
 struct TempDir {
+    /// Absolute path to the created temporary directory.
     path: PathBuf,
 }
 
 impl TempDir {
+    /// Creates a unique temporary directory under `std::env::temp_dir()` with the given `prefix`.
     fn new(prefix: &str) -> Result<Self, std::io::Error> {
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -29,6 +33,7 @@ impl TempDir {
         Ok(Self { path })
     }
 
+    /// Returns the filesystem path of this temporary directory.
     fn path(&self) -> &Path {
         &self.path
     }
