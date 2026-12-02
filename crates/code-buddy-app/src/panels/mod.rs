@@ -5,7 +5,8 @@ mod sidebar;
 mod tickets;
 
 use code_buddy_core::{
-    CockpitController, PanelSlot, RightDrawerTab, SessionStatus, ThemeColors, WebViewBounds,
+    CockpitController, ContextUsageLevel, PanelSlot, RightDrawerTab, SessionStatus, ThemeColors,
+    WebViewBounds,
 };
 use gpui::{Context, CursorStyle, FontWeight, MouseButton, div, prelude::*, px, rgb};
 use wry::Rect;
@@ -125,6 +126,15 @@ pub(crate) const fn status_color(status: SessionStatus, colors: ThemeColors) -> 
         SessionStatus::NeedsAttention => colors.status_attention,
         SessionStatus::Stopped => colors.status_stopped,
         SessionStatus::Error => colors.status_error,
+    }
+}
+
+/// Maps a `ContextUsageLevel` to its green/orange/red RGB hex color from `ThemeColors`.
+pub(crate) const fn context_usage_color(level: ContextUsageLevel, colors: ThemeColors) -> u32 {
+    match level {
+        ContextUsageLevel::Low => colors.status_running,
+        ContextUsageLevel::Moderate => colors.context_warn,
+        ContextUsageLevel::High => colors.status_error,
     }
 }
 

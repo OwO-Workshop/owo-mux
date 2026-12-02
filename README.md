@@ -89,13 +89,13 @@ args = ["mcp"]
 
 ### Capability Tiers (Fail-Closed by Default)
 
-- **`customize` + `read` (default, 16 tools):** `list_panels`, `open_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`.
-- **`orchestrate` (disabled fail-closed by default, 6 tools):** `create_session`, `close_session`, `dispatch_ticket`, `send_keys`, `read_terminal`, `quit`.
+- **`customize` + `read` (default, 25 tools):** `get_state`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`.
+- **`orchestrate` (disabled fail-closed by default, 11 tools):** `create_session`, `close_session`, `dispatch_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `confirm_ticket_launcher`, `cancel_ticket_launcher`, `send_keys`, `read_terminal`, `quit`.
 
 ### Native Control CLI (`code-buddy ctl`)
 
 ```bash
-code-buddy ctl [--socket <path>] activate | quit
+code-buddy ctl [--socket <path>] state | activate | quit
 code-buddy ctl sessions list [--host <id>] [--status <status>]
 code-buddy ctl sessions focus (<id> | --index <1..N>) [--no-activate]
 code-buddy ctl sessions cycle (next | prev) [--no-activate]
@@ -104,9 +104,15 @@ code-buddy ctl sessions create [--host <id>] [--title <t>] [--cwd <dir>] [--prog
 code-buddy ctl sessions close [<id>]
 code-buddy ctl send [--session <id>] [--text <str>] [--paste] [--enter] [--key <name>]...
 code-buddy ctl read [--session <id>]
+code-buddy ctl panels list | toggle <slot> | set-layout [...] | reset-layout
+code-buddy ctl theme set <midnight|nord|gruvbox|catppuccin|slate-light>
+code-buddy ctl keep-alive status | toggle | popover (open | close | toggle)
+code-buddy ctl artifact open (--url <url> | --path <path>) [--title <t>] | reload [--panel <id>] | close
+code-buddy ctl wasm register --id <id> [--title <t>] --path <wasm_dir> [--no-open]
+code-buddy ctl tickets list | filter (all|current-repo|frontier|active|blocked) | refresh | focus <ticket_id> | dispatch <ticket_id> [--host <id>] [--agent <agent>] | launcher (open|select-host|select-agent|confirm|cancel)
 ```
 
-Outputs a single JSON object on stdout and returns nonzero exit + typed error JSON (`{"error":{"code":"...","message":"..."}}`) on failure. Uses the dedicated `ctl/call` channel over the user-only `0o600` socket (restricted to the 10-command CLI allowlist) so `3-key Claude` and local shell automation work without weakening `code-buddy mcp`'s fail-closed `McpPolicy`.
+Outputs a single JSON object on stdout and returns nonzero exit + typed error JSON (`{"error":{"code":"...","message":"..."}}`) on failure. Uses the dedicated `ctl/call` channel over the user-only `0o600` socket (restricted to the 32-command CLI allowlist) so `3-key Claude`, local shell automation, and Tier 4 `/agent-fuzzing` work without weakening `code-buddy mcp`'s fail-closed `McpPolicy`. See [`docs/cli-control.md`](docs/cli-control.md) for the complete JSON schemas, exit codes, and `3-key Claude` Wooting UwU snippets for `mini` and `mbp`.
 
 ### Health Probe CLI
 

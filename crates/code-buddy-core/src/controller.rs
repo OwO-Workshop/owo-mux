@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use crate::domain::{
     Buddy, BuddyId, BuddySpecies, Host, HostId, KeepAliveState, Panel, PanelId, PanelSlot,
-    RightDrawerTab, Session, SessionId, SessionStatus, Ticket, TicketId, TicketState,
+    RightDrawerTab, Session, SessionId, SessionStatus, SessionTelemetry, Ticket, TicketId,
+    TicketState,
 };
 use crate::error::CoreError;
 
@@ -295,6 +296,7 @@ impl CockpitController {
             buddy_id,
             linked_ticket_id: None,
             unread_attention: false,
+            telemetry: SessionTelemetry::default(),
         });
         self.buddies.push(Buddy {
             id: buddy_id,
@@ -479,6 +481,21 @@ impl CockpitController {
             .find(|candidate| candidate.id == session_id)
             .ok_or(CoreError::UnknownSession(session_id))?;
         session.working_directory = Some(working_directory);
+        Ok(())
+    }
+
+    /// Updates a Session's live context % and active subagent count telemetry.
+    pub fn set_session_telemetry(
+        &mut self,
+        session_id: SessionId,
+        telemetry: SessionTelemetry,
+    ) -> Result<(), CoreError> {
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        session.telemetry = telemetry;
         Ok(())
     }
 

@@ -17,6 +17,7 @@ mod session_backend;
 mod session_persistence;
 mod simd;
 mod state_detector;
+mod telemetry;
 mod terminal;
 mod theme;
 mod tickets;
@@ -45,43 +46,55 @@ pub use buddies::{
 #[cfg(any(test, feature = "sim"))]
 pub use control::SimControlServer;
 pub use control::{
-    BuddySpriteCommand, CapabilityTier, ControlCommand, ControlError, ControlServer,
-    CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS,
-    FocusTarget, HealthReport, HealthStatus, JSONRPC_CAPABILITY_DENIED, JSONRPC_EXECUTION_ERROR,
-    JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
-    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, LayoutPreset, MAX_CONTROL_MESSAGE_BYTES,
-    MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES, MAX_WASM_PANEL_ID_LEN,
-    MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer, RegisteredWasmPanel,
+    ArtifactStateSnapshot, BuddySpriteCommand, CapabilityTier, CockpitStateSnapshot,
+    ControlCommand, ControlError, ControlServer, CycleDirection,
+    DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS,
+    DispatchLauncherSnapshot, FocusTarget, HealthReport, HealthStatus, HostConnectionStatus,
+    JSONRPC_CAPABILITY_DENIED, JSONRPC_EXECUTION_ERROR, JSONRPC_INTERNAL_ERROR,
+    JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
+    LayoutPreset, MAX_CONTROL_MESSAGE_BYTES, MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES,
+    MAX_UNIX_SOCKET_PATH_BYTES, MAX_WASM_PANEL_ID_LEN, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME,
+    McpConfig, McpPolicy, McpServer, PopoverAction, RegisteredWasmPanel, TicketsStateSnapshot,
     UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
     artifact_kind_wire_name, current_epoch_ms, decode_control_health_response,
-    decode_control_socket_response, default_app_control_socket_path, encode_control_ctl_request,
-    encode_control_health_request, encode_control_socket_request, evaluate_ui_heartbeat,
-    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
-    execute_set_theme, handle_control_socket_line, handle_control_socket_line_with_health,
-    jsonrpc_error_line, parse_mcp_config, parse_one_based_index_str, parse_session_id_str,
-    parse_session_status, parse_terminal_key_name, resolve_target_session_id,
-    serialize_attention_result, serialize_close_result, serialize_cycle_result,
+    decode_control_socket_response, default_app_control_socket_path, detect_layout_preset,
+    encode_control_ctl_request, encode_control_health_request, encode_control_socket_request,
+    evaluate_ui_heartbeat, execute_get_session_status, execute_list_sessions,
+    execute_read_terminal, execute_send_keys, execute_set_theme, handle_control_socket_line,
+    handle_control_socket_line_with_health, jsonrpc_error_line, parse_mcp_config,
+    parse_one_based_index_str, parse_panel_slot, parse_session_id_str, parse_session_status,
+    parse_terminal_key_name, parse_ticket_filter, parse_ticket_state, resolve_target_session_id,
+    serialize_artifact_state_payload, serialize_attention_result, serialize_close_result,
+    serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
+    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
     serialize_panels_payload, serialize_session_payload, serialize_tickets_payload,
-    session_id_to_json, tool_tier_by_name, validate_unix_socket_path,
+    serialize_tickets_state_payload, session_id_to_json, tool_tier_by_name,
+    validate_unix_socket_path, validate_wasm_panel_id,
 };
 pub use controller::CockpitController;
 pub use domain::{
-    Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies, Host, HostId, HostKind,
-    KeepAliveState, PETS_SHEET_FRAME_COUNT, Panel, PanelId, PanelSlot, ROBOT_SHEET_FRAME_COUNT,
-    RightDrawerTab, Session, SessionId, SessionStatus, Ticket, TicketId, TicketState,
+    Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies,
+    CONTEXT_USAGE_HIGH_THRESHOLD_PERCENT, CONTEXT_USAGE_MODERATE_THRESHOLD_PERCENT,
+    ContextUsageLevel, Host, HostId, HostKind, KeepAliveState, PETS_SHEET_FRAME_COUNT, Panel,
+    PanelId, PanelSlot, ROBOT_SHEET_FRAME_COUNT, RightDrawerTab, Session, SessionId, SessionStatus,
+    SessionTelemetry, Ticket, TicketId, TicketState,
 };
 pub use error::CoreError;
 pub use host_config::{
     CodeBuddyConfig, DEFAULT_CONTROL_PERSIST_SECS, DEFAULT_LOCAL_HOST_ID, DEFAULT_LOCAL_HOST_LABEL,
-    DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
-    DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_TMUX_SESSION_NAME, HostConfigError, LocalHostConfig,
-    MAX_CONTROL_PATH_BYTES, REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig,
-    build_remote_tmux_command, build_ssh_control_args, build_ssh_multiplexed_command_args,
-    default_control_socket_path, is_valid_absolute_remote_dir,
+    DEFAULT_LOCAL_TMUX_SESSION, DEFAULT_LOCAL_TMUX_SOCKET, DEFAULT_SERVER_ALIVE_COUNT_MAX,
+    DEFAULT_SERVER_ALIVE_INTERVAL_SECS, DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+    DEFAULT_TMUX_SESSION_NAME, HostConfigError, LocalHostConfig, MAX_CONTROL_PATH_BYTES,
+    REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig, build_remote_tmux_command,
+    build_ssh_control_args, build_ssh_multiplexed_command_args, default_control_socket_path,
+    is_valid_absolute_remote_dir,
 };
 pub use input::{
-    DropPathError, KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes,
-    format_dropped_paths, format_shell_path, shell_single_quote,
+    ClickCursorContext, ClickCursorTrigger, DropPathError, KeyModifiers, MAX_ALT_SCROLL_STEPS,
+    MAX_CLICK_CURSOR_ARROW_STEPS, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
+    TerminalMouseEvent, TerminalMouseFormat, TerminalMouseSurface, TerminalMouseTrackingMode,
+    encode_alt_scroll_bytes, encode_key_input, encode_mouse_event_pure, encode_paste_bytes,
+    format_dropped_paths, format_shell_path, plan_click_to_cursor_bytes, shell_single_quote,
 };
 pub use json::{
     JsonValue, MAX_CUSTOM_SPRITE_RGBA_BYTES, MAX_JSON_DEPTH, decode_base64, parse_json,
@@ -96,7 +109,7 @@ pub use power::{
 pub use runtime::{CockpitRuntime, TerminalFactory, WORKING_DIRECTORY_POLL_INTERVAL_MS};
 pub use selection::{
     TerminalCellPoint, TerminalGridGeometry, TerminalSelection, TerminalSelectionMode,
-    extract_selected_text, hit_test_terminal_cell,
+    extract_selected_text, hit_test_terminal_cell, logical_line_row_bounds,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use session_backend::SimSessionBackend;
@@ -115,13 +128,17 @@ pub use state_detector::{
     OUTPUT_BURST_THRESHOLD_BYTES, OscSignalScanner, POST_ENTER_GRACE_MS, SILENCE_DEBOUNCE_MS,
     SessionStateDetector,
 };
+pub use telemetry::{
+    FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS, parse_footer_telemetry,
+};
 #[cfg(any(test, feature = "sim"))]
 pub use terminal::SimTerminalBackend;
 pub use terminal::{
-    DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, MAX_OSC52_CLIPBOARD_BYTES,
-    ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent, TerminalBackend, TerminalCell,
-    TerminalCellStyle, TerminalCursor, TerminalEvent, TerminalPalette, TerminalProgressState,
-    TerminalRgb, TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot,
+    CellSemanticContent, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG,
+    MAX_OSC52_CLIPBOARD_BYTES, ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent,
+    TerminalBackend, TerminalCell, TerminalCellStyle, TerminalCursor, TerminalEvent,
+    TerminalPalette, TerminalProgressState, TerminalRgb, TerminalRow, TerminalScroll, TerminalSize,
+    TerminalSnapshot,
 };
 pub use theme::{ThemeColors, ThemeOverrides, ThemePreset};
 #[cfg(any(test, feature = "sim"))]
@@ -132,7 +149,7 @@ pub use tickets::{
     MAX_BRANCH_SLUG_LEN, READY_FOR_AGENT_LABEL, RepoSlug, TicketFilter, TicketFuture, TicketRecord,
     TicketSource, TicketsConfig, WORKTREE_SETUP_HOOK_RELATIVE_PATH, build_agent_invocation,
     decode_working_directory_path, default_config_path, extract_fallback_blockers,
-    extract_fallback_parent, group_tickets, match_configured_repo_for_dir,
+    extract_fallback_parent, group_tickets, is_valid_agent_command, match_configured_repo_for_dir,
     merge_repo_ticket_records, merge_watched_repos, parse_github_remote_url, parse_tickets_config,
     plan_worktree_dispatch, resolve_active_session_repo, slugify_issue_title,
 };

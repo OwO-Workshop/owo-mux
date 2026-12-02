@@ -4,7 +4,7 @@ Pure-Rust domain model, state machine (`CockpitController`), runtime coordinator
 
 ## Seams
 
-- `TerminalBackend` (sim: `SimTerminalBackend`) - headless VT parser, screen grid, resize reflow, viewport scroll, and event queue.
+- `TerminalBackend` (sim: `SimTerminalBackend`) - headless VT parser, screen grid, resize reflow, viewport scroll, mouse tracking/encoding (`DECSET 9/1000/1002/1003` + `1005/1006/1015/1016` + `1007 ALT_SCROLL`), OSC 133 semantic cell/prompt queries, and event queue.
 - `SessionBackend` (sim: `SimSessionBackend`) - transport-agnostic Session lifecycle (local native PTYs on `mbp`, `tmux -CC` over SSH on `mini`).
 - `TicketSource` (sim: `SimTicketSource`) - pluggable async Ticket tracker port, Frontier/Active/Blocked grouping, `~/.config/code-buddy/config.toml` parser, and worktree Dispatch planner.
 - `PowerAssertion` (sim: `SimPowerAssertion`) - unprivileged idle-sleep assertion lifecycle and local AC/battery + external display probing.

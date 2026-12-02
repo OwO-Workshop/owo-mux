@@ -3,8 +3,8 @@
 use code_buddy_core::{
     BuddyId, ClamshellBehavior, CoreError, DEFAULT_KEEP_ALIVE_REASON, Host, HostId,
     KeepAliveController, KeepAliveState, PowerAssertion, PowerAssertionHandle, PowerEnvironment,
-    PowerSource, Session, SessionId, SessionStatus, SimPowerAssertion, classify_clamshell_behavior,
-    lid_safe_badge_label,
+    PowerSource, Session, SessionId, SessionStatus, SessionTelemetry, SimPowerAssertion,
+    classify_clamshell_behavior, lid_safe_badge_label,
 };
 
 #[test]
@@ -32,7 +32,6 @@ fn toggle_acquires_and_releases_assertion_idempotently() -> Result<(), CoreError
         }
     );
 
-    // Enabling acquires exactly one assertion with the default powerd reason.
     let state_on = controller.enable()?;
     assert!(state_on.enabled);
     assert!(controller.is_enabled());
@@ -45,13 +44,11 @@ fn toggle_acquires_and_releases_assertion_idempotently() -> Result<(), CoreError
         vec![DEFAULT_KEEP_ALIVE_REASON.to_string()]
     );
 
-    // Calling enable again must be a no-op and must not leak a second OS assertion.
     let state_still_on = controller.enable()?;
     assert_eq!(state_still_on, state_on);
     assert_eq!(observer.acquire_count()?, 1);
     assert_eq!(observer.active_handle_count()?, 1);
 
-    // Toggle turns it off and releases the exact active handle.
     let state_off = controller.toggle()?;
     assert!(!state_off.enabled);
     assert!(!controller.is_enabled());
@@ -59,12 +56,10 @@ fn toggle_acquires_and_releases_assertion_idempotently() -> Result<(), CoreError
     assert_eq!(observer.active_handle_count()?, 0);
     assert_eq!(observer.release_count()?, 1);
 
-    // Calling disable while already off must be a no-op.
     let state_still_off = controller.disable()?;
     assert_eq!(state_still_off, state_off);
     assert_eq!(observer.release_count()?, 1);
 
-    // Toggle turns it back on with a fresh handle.
     let state_re_enabled = controller.toggle()?;
     assert!(state_re_enabled.enabled);
     assert_eq!(
@@ -92,7 +87,6 @@ fn dropping_keep_alive_controller_releases_active_assertion() -> Result<(), Core
     assert_eq!(observer.active_handle_count()?, 0);
     assert_eq!(observer.release_count()?, 1);
 
-    // Dropping a disabled controller must not call release_assertion.
     let idle_sim = SimPowerAssertion::new(PowerEnvironment::default());
     let idle_observer = idle_sim.clone();
     {
@@ -125,12 +119,10 @@ fn acquire_and_release_failures_preserve_state_and_return_exact_error() -> Resul
     assert_eq!(controller.active_handle(), None);
     assert_eq!(observer.active_handle_count()?, 0);
 
-    // Next enable succeeds once the transient fault clears.
     controller.enable()?;
     let active_handle = controller.active_handle();
     assert_eq!(active_handle, Some(PowerAssertionHandle::new(1)));
 
-    // A release failure must leave the controller enabled so the handle is not dropped on the floor.
     observer.fail_next_release("IOKit release timeout")?;
     assert_eq!(
         controller.disable(),
@@ -143,12 +135,10 @@ fn acquire_and_release_failures_preserve_state_and_return_exact_error() -> Resul
     assert_eq!(controller.active_handle(), active_handle);
     assert_eq!(observer.active_handle_count()?, 1);
 
-    // Retrying disable succeeds cleanly.
     controller.disable()?;
     assert!(!controller.is_enabled());
     assert_eq!(observer.active_handle_count()?, 0);
 
-    // Releasing an unknown handle directly on the adapter fails with a typed error.
     let mut direct_sim = SimPowerAssertion::new(PowerEnvironment::default());
     let bogus = PowerAssertionHandle::new(999);
     assert_eq!(
@@ -176,7 +166,6 @@ fn refresh_environment_updates_state_and_preserves_prior_on_probe_failure() -> R
     assert_eq!(controller.refresh_environment()?, ac_env);
     assert_eq!(controller.environment(), ac_env);
 
-    // Probe failure preserves the last known environment rather than resetting it.
     observer.fail_next_probe("IOPS unavailable")?;
     assert_eq!(
         controller.refresh_environment(),
@@ -187,7 +176,6 @@ fn refresh_environment_updates_state_and_preserves_prior_on_probe_failure() -> R
     );
     assert_eq!(controller.environment(), ac_env);
 
-    // Unplugging AC and monitor updates live power state cleanly.
     let battery_env = PowerEnvironment {
         source: PowerSource::Battery,
         external_display_connected: false,
@@ -264,7 +252,6 @@ fn clamshell_classification_is_honest_for_every_power_and_display_combination()
         ClamshellBehavior::IdleOnlyUnknownPower
     );
 
-    // Battery summary explicitly warns that closing the lid sleeps local Sessions.
     let battery_sim = SimPowerAssertion::new(battery_without_display);
     let mut battery_controller = KeepAliveController::new(battery_sim);
     battery_controller.refresh_environment()?;
@@ -277,7 +264,6 @@ fn clamshell_classification_is_honest_for_every_power_and_display_combination()
     assert!(battery_summary.lid_warning.contains("battery"));
     assert!(battery_summary.lid_warning.contains("sleeps"));
 
-    // UPS summary states UPS power accurately instead of claiming battery.
     let ups_sim = SimPowerAssertion::new(ups_with_display);
     let mut ups_controller = KeepAliveController::new(ups_sim);
     ups_controller.refresh_environment()?;
@@ -317,6 +303,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             buddy_id: BuddyId::new(1),
             linked_ticket_id: None,
             unread_attention: false,
+            telemetry: SessionTelemetry::default(),
         },
         Session {
             id: SessionId::new(2),
@@ -327,6 +314,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             buddy_id: BuddyId::new(2),
             linked_ticket_id: None,
             unread_attention: false,
+            telemetry: SessionTelemetry::default(),
         },
         Session {
             id: SessionId::new(3),
@@ -337,6 +325,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             buddy_id: BuddyId::new(3),
             linked_ticket_id: None,
             unread_attention: false,
+            telemetry: SessionTelemetry::default(),
         },
         Session {
             id: SessionId::new(4),
@@ -347,6 +336,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             buddy_id: BuddyId::new(4),
             linked_ticket_id: None,
             unread_attention: false,
+            telemetry: SessionTelemetry::default(),
         },
     ];
 
@@ -376,6 +366,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
         buddy_id: BuddyId::new(5),
         linked_ticket_id: None,
         unread_attention: true,
+        telemetry: SessionTelemetry::default(),
     });
 
     let plural = controller.summary(&hosts, &two_live);
@@ -387,4 +378,33 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
     );
 
     Ok(())
+}
+
+#[test]
+fn power_source_and_clamshell_behavior_expose_stable_wire_names() {
+    assert_eq!(PowerSource::Ac.as_str(), "ac");
+    assert_eq!(PowerSource::Battery.as_str(), "battery");
+    assert_eq!(PowerSource::Ups.as_str(), "ups");
+    assert_eq!(PowerSource::Unknown.as_str(), "unknown");
+
+    assert_eq!(
+        ClamshellBehavior::IdleSleepAllowed.as_str(),
+        "idle_sleep_allowed"
+    );
+    assert_eq!(
+        ClamshellBehavior::AppleClamshellSupported.as_str(),
+        "apple_clamshell_supported"
+    );
+    assert_eq!(
+        ClamshellBehavior::IdleOnlyAcNoExternalDisplay.as_str(),
+        "idle_only_ac_no_external_display"
+    );
+    assert_eq!(
+        ClamshellBehavior::IdleOnlyOnBattery.as_str(),
+        "idle_only_on_battery"
+    );
+    assert_eq!(
+        ClamshellBehavior::IdleOnlyUnknownPower.as_str(),
+        "idle_only_unknown_power"
+    );
 }

@@ -117,7 +117,7 @@ fn is_valid_host_alias(host: &str) -> bool {
 }
 
 /// Returns `true` for a single non-empty executable name or path without whitespace or control bytes.
-fn is_valid_agent_command(command: &str) -> bool {
+pub fn is_valid_agent_command(command: &str) -> bool {
     !command.is_empty()
         && command
             .bytes()
@@ -194,12 +194,45 @@ pub trait TicketSource: Send + Sync {
     ) -> TicketFuture<'a, ()>;
 }
 
-/// Filter controlling whether the Tickets Panel shows only the active Session's repo or all watched repos.
+/// Filter controlling which Tickets appear in the Tickets Panel (`all`, `current-repo`, `frontier`, `active`, or `blocked`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TicketFilter {
+    /// Show only open Tickets belonging to the active Session's repository.
     CurrentRepo,
+    /// Show open Tickets across all configured and discovered repositories.
     #[default]
     AllWatchedRepos,
+    /// Show only unblocked, unclaimed Frontier Tickets.
+    Frontier,
+    /// Show only Active Tickets linked to a live Session.
+    Active,
+    /// Show only Blocked Tickets with open upstream blockers.
+    Blocked,
+}
+
+impl TicketFilter {
+    /// Parses a case-insensitive Tickets Panel filter wire name (`all`, `current-repo`, `frontier`, `active`, or `blocked`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "all" | "all-watched-repos" => Some(Self::AllWatchedRepos),
+            "current-repo" => Some(Self::CurrentRepo),
+            "frontier" => Some(Self::Frontier),
+            "active" => Some(Self::Active),
+            "blocked" => Some(Self::Blocked),
+            _ => None,
+        }
+    }
+
+    /// Lowercase wire identifier for JSON responses and CLI parity (`PROG-012`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AllWatchedRepos => "all",
+            Self::CurrentRepo => "current-repo",
+            Self::Frontier => "frontier",
+            Self::Active => "active",
+            Self::Blocked => "blocked",
+        }
+    }
 }
 
 /// A Ticket classified into a Tickets Panel section alongside any linked live Session and active blocker count.
@@ -327,6 +360,22 @@ pub fn group_tickets(
             .cmp(&right.record.repository)
             .then_with(|| left.record.number.cmp(&right.record.number))
     });
+
+    match filter {
+        TicketFilter::AllWatchedRepos | TicketFilter::CurrentRepo => {}
+        TicketFilter::Frontier => {
+            grouped.active.clear();
+            grouped.blocked.clear();
+        }
+        TicketFilter::Active => {
+            grouped.frontier.clear();
+            grouped.blocked.clear();
+        }
+        TicketFilter::Blocked => {
+            grouped.frontier.clear();
+            grouped.active.clear();
+        }
+    }
 
     grouped
 }
