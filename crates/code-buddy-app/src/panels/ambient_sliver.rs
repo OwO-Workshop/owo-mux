@@ -32,16 +32,27 @@ pub(crate) struct AmbientFooterProps {
 /// Field declaration order is load-bearing: `webview` drops before `server` so `WKWebView`
 /// detaches its child `NSView` before the local loopback listener shuts down.
 pub struct AmbientSliverHost {
+    /// Mounted native child `WKWebView`, present only while visible and built into valid bounds.
     webview: Option<WebView>,
+    /// Ephemeral loopback HTTP server serving the materialized ambient WASM bundle while visible.
     server: Option<ArtifactServer>,
+    /// Pure-Rust visibility and preset selection persisted to `ambient.json`.
     state: AmbientSliverState,
+    /// Mirrors whether the parent GPUI window is active so the animation pauses on blur.
     window_is_active: bool,
+    /// Bound `http://127.0.0.1:<port>` origin enforced by the `WKWebView` navigation filter.
     active_origin: Option<String>,
+    /// Entry URL including `preset` and `paused` query flags synced with `state` and `window_is_active`.
     active_url: Option<String>,
+    /// Last logical bounds successfully applied to `webview` to avoid redundant AppKit frame updates.
     synced_bounds: Option<WebViewBounds>,
+    /// Latches mount/server failure so layout passes do not retry-loop until visibility toggles again.
     mount_failed: bool,
+    /// Tracks whether the mounted `WKWebView` was explicitly hidden during degenerate zero-size bounds.
     webview_hidden: bool,
+    /// Most recent non-fatal error surfaced inline when the `WKWebView` is not mounted.
     error_message: Option<String>,
+    /// Directory where `index.html`, `ambient.js`, and `module.wasm` are materialized before serving.
     bundle_directory: PathBuf,
 }
 
@@ -315,6 +326,10 @@ impl AmbientSliverHost {
         self.error_message != previous_error
     }
 
+    /// Materializes the embedded ambient WASM bundle and starts the loopback `ArtifactServer` idempotently.
+    ///
+    /// Returns `CoreError::BackendFailure` if writing assets, binding loopback, or mounting fails,
+    /// leaving `server` and `active_origin` unset.
     fn ensure_server_started(&mut self) -> Result<(), CoreError> {
         if self.server.is_some() && self.active_origin.is_some() {
             return Ok(());
@@ -331,6 +346,7 @@ impl AmbientSliverHost {
         Ok(())
     }
 
+    /// Recomputes `active_url` with current `preset` and `paused` query flags from `active_origin`.
     fn refresh_active_url(&mut self) {
         let Some(origin) = self.active_origin.as_deref() else {
             self.active_url = None;
@@ -347,6 +363,7 @@ impl AmbientSliverHost {
         ));
     }
 
+    /// Toggles the mounted `WKWebView` child view visibility only when it differs from `webview_hidden`.
     fn set_mounted_webview_visible(&mut self, visible: bool) {
         let should_be_hidden = !visible;
         if let Some(webview) = &self.webview
@@ -518,6 +535,7 @@ pub(crate) fn render_ambient_sliver(
         )
 }
 
+/// Renders a compact icon-style GPUI button inside the right-hand ambient sliver control strip.
 fn sliver_icon_button(
     id: &'static str,
     label: &'static str,
@@ -551,13 +569,17 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    /// Monotonic counter keeping concurrent test fixture directories unique within the process.
     static NEXT_AMBIENT_HOST_DIR_ID: AtomicU64 = AtomicU64::new(1);
 
+    /// RAII temporary fixture directory removed automatically when dropped.
     struct TestFixtureDir {
+        /// Absolute path to the temporary fixture directory on disk.
         path: PathBuf,
     }
 
     impl TestFixtureDir {
+        /// Creates a fresh temporary directory prefixed with `prefix` under `std::env::temp_dir()`.
         fn new(prefix: &str) -> Result<Self, std::io::Error> {
             let id = NEXT_AMBIENT_HOST_DIR_ID.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(

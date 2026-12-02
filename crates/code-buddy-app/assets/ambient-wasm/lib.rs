@@ -41,8 +41,10 @@ const MAX_CHANNEL_F32: f32 = 255.0;
 /// Opaque alpha byte written to every rendered pixel.
 const OPAQUE_ALPHA: u8 = 255;
 
+/// Static RGBA linear-memory frame buffer read directly by `ambient.js` via `frame_buffer_ptr()`.
 static mut FRAME_BUFFER: [u8; FRAME_BUFFER_BYTES] = [0; FRAME_BUFFER_BYTES];
 
+/// Branchless parabolic sine approximation matching `code-buddy-core::ambient::fast_sin` bit-for-bit.
 #[inline]
 fn fast_sin(x: f32) -> f32 {
     let wrapped_turns = x * INV_TAU;
@@ -52,11 +54,13 @@ fn fast_sin(x: f32) -> f32 {
     SIN_P * (rough * rough.abs() - rough) + rough
 }
 
+/// Cosine built on `fast_sin` so WASM and native shaders share identical phase rounding.
 #[inline]
 fn fast_cos(x: f32) -> f32 {
     fast_sin(x + HALF_PI)
 }
 
+/// Clamps a normalized color channel into `[0.0, 1.0]` and quantizes it to `0..=255`.
 #[inline]
 fn channel_to_u8(value: f32) -> u8 {
     let clamped = value.clamp(0.0, 1.0);
