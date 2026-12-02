@@ -291,6 +291,17 @@ fn should_poll_inline_buddies(
         && (cockpit.is_panel_visible(PanelSlot::BuddiesSliver) || picker_open)
 }
 
+/// Returns `true` when inline Sidebar Buddies, an open Buddy picker, or open Kanban linked-Session Buddies are visible with active Sessions to animate.
+fn should_poll_buddies_surface(
+    cockpit: &CockpitController,
+    window_is_active: bool,
+    picker_open: bool,
+    kanban_buddies_visible: bool,
+) -> bool {
+    should_poll_inline_buddies(cockpit, window_is_active, picker_open)
+        || (window_is_active && !cockpit.sessions().is_empty() && kanban_buddies_visible)
+}
+
 /// UI state backing inline Sidebar Buddy sprites and animation frame polling.
 pub(crate) struct BuddiesSliverState {
     /// Domain controller holding the active workspace Icon Pack, per-Session overrides, notes, and animation phase.
@@ -313,9 +324,7 @@ impl BuddiesSliverState {
 
     /// Polls Buddy animation frames only when the window and Sidebar are visible with active Sessions
     /// and either inline Buddies or a live-Session Buddy character picker are showing.
-    ///
-    /// Uses intentional wrapping 64-bit mixing (`PROG-072`) when folding open-picker frame steps into
-    /// `last_frame_signature` so animation ticks advance cleanly at 8 FPS without overflowing.
+    #[cfg(test)]
     pub(crate) fn poll_frame_changed_if_visible(
         &mut self,
         cockpit: &CockpitController,
@@ -323,11 +332,43 @@ impl BuddiesSliverState {
         picker: Option<BuddyCharacterPickerState>,
         now_ms: u64,
     ) -> bool {
-        let live_picker = picker.filter(|state| cockpit.session(state.session_id).is_some());
-        if !should_poll_inline_buddies(cockpit, window_is_active, live_picker.is_some()) {
+        self.poll_frame_changed_if_visible_with_kanban(
+            cockpit,
+            window_is_active,
+            picker,
+            false,
+            now_ms,
+        )
+    }
+
+    /// Polls Buddy animation frames when inline Sidebar Buddies, an open Buddy picker, or open Kanban linked-Session Buddies are visible.
+    ///
+    /// Uses intentional wrapping 64-bit mixing (`PROG-072`) when folding open-picker frame steps into
+    /// `last_frame_signature` so animation ticks advance cleanly at 8 FPS without overflowing.
+    pub(crate) fn poll_frame_changed_if_visible_with_kanban(
+        &mut self,
+        cockpit: &CockpitController,
+        window_is_active: bool,
+        picker: Option<BuddyCharacterPickerState>,
+        kanban_buddies_visible: bool,
+        now_ms: u64,
+    ) -> bool {
+        let live_picker = picker.filter(|state| {
+            cockpit.is_panel_visible(PanelSlot::Sidebar)
+                && cockpit.session(state.session_id).is_some()
+        });
+        if !should_poll_buddies_surface(
+            cockpit,
+            window_is_active,
+            live_picker.is_some(),
+            kanban_buddies_visible,
+        ) {
             return false;
         }
-        let mut signature = if cockpit.is_panel_visible(PanelSlot::BuddiesSliver) {
+        let sprite_grid_visible = (cockpit.is_panel_visible(PanelSlot::Sidebar)
+            && cockpit.is_panel_visible(PanelSlot::BuddiesSliver))
+            || kanban_buddies_visible;
+        let mut signature = if sprite_grid_visible {
             self.controller.frame_signature(cockpit, now_ms)
         } else {
             0
@@ -354,6 +395,7 @@ impl BuddiesSliverState {
     }
 
     /// Returns the exact next Buddy animation frame boundary when visible and active (including an open Buddy picker), or `None` when idle/occluded.
+    #[cfg(test)]
     pub(crate) fn next_frame_deadline_ms(
         &self,
         cockpit: &CockpitController,
@@ -361,11 +403,34 @@ impl BuddiesSliverState {
         picker: Option<BuddyCharacterPickerState>,
         now_ms: u64,
     ) -> Option<u64> {
-        let live_picker = picker.filter(|state| cockpit.session(state.session_id).is_some());
-        if !should_poll_inline_buddies(cockpit, window_is_active, live_picker.is_some()) {
+        self.next_frame_deadline_ms_with_kanban(cockpit, window_is_active, picker, false, now_ms)
+    }
+
+    /// Returns the exact next Buddy animation frame boundary including open Kanban linked-Session Buddies, or `None` when idle/occluded.
+    pub(crate) fn next_frame_deadline_ms_with_kanban(
+        &self,
+        cockpit: &CockpitController,
+        window_is_active: bool,
+        picker: Option<BuddyCharacterPickerState>,
+        kanban_buddies_visible: bool,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let live_picker = picker.filter(|state| {
+            cockpit.is_panel_visible(PanelSlot::Sidebar)
+                && cockpit.session(state.session_id).is_some()
+        });
+        if !should_poll_buddies_surface(
+            cockpit,
+            window_is_active,
+            live_picker.is_some(),
+            kanban_buddies_visible,
+        ) {
             return None;
         }
-        let inline_deadline = if cockpit.is_panel_visible(PanelSlot::BuddiesSliver) {
+        let sprite_grid_visible = (cockpit.is_panel_visible(PanelSlot::Sidebar)
+            && cockpit.is_panel_visible(PanelSlot::BuddiesSliver))
+            || kanban_buddies_visible;
+        let inline_deadline = if sprite_grid_visible {
             self.controller.next_frame_deadline_ms(cockpit, now_ms)
         } else {
             None
@@ -2799,6 +2864,55 @@ mod tests {
             active_builtin_icon_for_session(&controller, &buddies.controller, s1),
             Some(BuddyIconId::Agent(DetectedAgentKind::GeminiAntigravity))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn kanban_buddies_polling_animates_while_sidebar_is_hidden_and_stops_when_closed_or_blurred()
+    -> Result<(), code_buddy_core::CoreError> {
+        let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
+        let _s1 = controller.create_session(&HostId::new("mbp"), "Linked session".into(), None)?;
+        controller.set_panel_visible(PanelSlot::Sidebar, false)?;
+        controller.set_panel_visible(PanelSlot::BuddiesSliver, false)?;
+
+        let mut buddies = BuddiesSliverState::new();
+        assert_eq!(
+            buddies.next_frame_deadline_ms_with_kanban(&controller, true, None, false, 100),
+            None
+        );
+        assert!(!buddies.poll_frame_changed_if_visible_with_kanban(
+            &controller,
+            true,
+            None,
+            false,
+            100,
+        ));
+
+        let expected = buddies.controller.next_frame_deadline_ms(&controller, 100);
+        assert!(expected.is_some());
+        assert_eq!(
+            buddies.next_frame_deadline_ms_with_kanban(&controller, true, None, true, 100),
+            expected
+        );
+        assert!(buddies.poll_frame_changed_if_visible_with_kanban(
+            &controller,
+            true,
+            None,
+            true,
+            100,
+        ));
+
+        assert_eq!(
+            buddies.next_frame_deadline_ms_with_kanban(&controller, false, None, true, 100),
+            None
+        );
+        assert!(!buddies.poll_frame_changed_if_visible_with_kanban(
+            &controller,
+            false,
+            None,
+            true,
+            250,
+        ));
         Ok(())
     }
 }

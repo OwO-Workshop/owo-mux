@@ -704,12 +704,23 @@ impl CockpitShell {
             || self.kanban_modal.is_visible()
     }
 
+    /// Returns `true` when the open Tickets Kanban board displays at least one live linked-Session Buddy.
+    fn kanban_buddies_visible(&self) -> bool {
+        self.kanban_modal.is_visible()
+            && !self
+                .runtime
+                .controller()
+                .linked_sessions_by_ticket()
+                .is_empty()
+    }
+
     /// Computes the earliest upcoming monotonic millisecond deadline for Buddy frames, runtime timers, debounced saves, power probes, Tickets status/auto-refresh, or idle heartbeat.
     fn compute_next_deadline_ms(&self, now_ms: u64) -> u64 {
-        let buddy_deadline = self.buddies.next_frame_deadline_ms(
+        let buddy_deadline = self.buddies.next_frame_deadline_ms_with_kanban(
             self.runtime.controller(),
             self.window_is_active,
             self.buddy_picker,
+            self.kanban_buddies_visible(),
             now_ms,
         );
         let runtime_deadline = self.runtime.next_timer_deadline_ms(now_ms);
@@ -800,10 +811,11 @@ impl CockpitShell {
             self.next_power_probe_ms = None;
         }
 
-        if self.buddies.poll_frame_changed_if_visible(
+        if self.buddies.poll_frame_changed_if_visible_with_kanban(
             self.runtime.controller(),
             self.window_is_active,
             self.buddy_picker,
+            self.kanban_buddies_visible(),
             now_ms,
         ) {
             should_notify = true;
@@ -2406,10 +2418,16 @@ impl CockpitShell {
             self.tickets.dispatch_launcher = None;
             self.tickets.dispatch_task = None;
         }
-        if self.kanban_modal.is_interactive() {
+        let closed_kanban_on_dispatch = if self.kanban_modal.is_interactive() {
             self.kanban_modal.start_close(self.elapsed_ms());
+            if !self.window_is_active {
+                self.kanban_modal.snap_on_blur();
+            }
             self.sync_modal_webview_occlusion();
-        }
+            true
+        } else {
+            false
+        };
         self.sync_active_session_repo(cx);
         self.sync_tickets_to_controller();
         self.last_error = None;
@@ -2418,7 +2436,11 @@ impl CockpitShell {
         self.pending_terminal_focus = true;
         self.user_switched_session = true;
         self.persist_sessions_now();
-        self.reschedule_deadline_timer_if_sooner(cx);
+        if closed_kanban_on_dispatch {
+            self.reschedule_deadline_timer(cx);
+        } else {
+            self.reschedule_deadline_timer_if_sooner(cx);
+        }
 
         // Claim the GitHub Issue asynchronously in a detached task so parallel dispatches never cancel each other.
         let source = self.tickets.source.clone();
@@ -3349,7 +3371,11 @@ impl CockpitShell {
             .linked_sessions_by_ticket()
             .contains_key(&ticket.id)
         {
-            self.focus_ticket_by_id(&ticket.id, window, cx);
+            if self.kanban_modal.is_interactive() {
+                self.focus_ticket_from_kanban(&ticket.id, window, cx);
+            } else {
+                self.focus_ticket_by_id(&ticket.id, window, cx);
+            }
             return;
         }
         self.dismiss_transient_overlays();
@@ -3685,7 +3711,11 @@ impl CockpitShell {
         {
             let ticket_id = plan.ticket_id.clone();
             self.tickets.cancel_dispatch();
-            self.focus_ticket_by_id(&ticket_id, window, cx);
+            if self.kanban_modal.is_interactive() {
+                self.focus_ticket_from_kanban(&ticket_id, window, cx);
+            } else {
+                self.focus_ticket_by_id(&ticket_id, window, cx);
+            }
             return;
         }
         let Some(host) = self
@@ -6142,19 +6172,6 @@ impl CockpitShell {
             return true;
         }
 
-        if is_toggle_tickets_kanban_shortcut(
-            key,
-            KeyModifiers {
-                control,
-                alt,
-                shift,
-                platform: true,
-            },
-        ) {
-            self.toggle_tickets_kanban(window, cx);
-            return true;
-        }
-
         if shift && !alt {
             if key.eq_ignore_ascii_case("t") {
                 self.toggle_tickets_panel(window, cx);
@@ -6899,9 +6916,6 @@ impl CockpitShell {
         self.maybe_auto_refresh_stale_tickets(cx);
         self.reschedule_deadline_timer(cx);
         self.focus_handle.focus(window);
-        if self.kanban_modal.is_animating() && self.window_is_active {
-            window.request_animation_frame();
-        }
         cx.notify();
     }
 
@@ -6919,9 +6933,6 @@ impl CockpitShell {
         self.sync_modal_webview_occlusion();
         self.reschedule_deadline_timer(cx);
         self.focus_handle.focus(window);
-        if self.kanban_modal.is_animating() && self.window_is_active {
-            window.request_animation_frame();
-        }
         cx.notify();
     }
 
@@ -6954,6 +6965,9 @@ impl CockpitShell {
         let modifiers = to_key_modifiers(keystroke.modifiers);
 
         if modifiers.platform {
+            if should_pass_through_kanban_platform_key(keystroke.key.as_str(), modifiers) {
+                return;
+            }
             if is_toggle_tickets_kanban_shortcut(keystroke.key.as_str(), modifiers) {
                 self.toggle_tickets_kanban(window, cx);
                 cx.stop_propagation();
@@ -7023,6 +7037,17 @@ impl CockpitShell {
 
     /// Opens the Cmd+K Command Palette, occludes native `WKWebView`s non-destructively, and launches off-thread file indexing with stale-while-revalidate caching.
     pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let closed_kanban = self.kanban_modal.is_visible();
+        if closed_kanban {
+            self.kanban_modal = KanbanModalState::Closed;
+            if !self
+                .runtime
+                .controller()
+                .is_panel_visible(PanelSlot::Tickets)
+            {
+                self.tickets.cancel_dispatch();
+            }
+        }
         self.dismiss_transient_overlays();
         self.artifact_input.blur();
         self.terminal_selection.end_interaction();
@@ -7095,6 +7120,9 @@ impl CockpitShell {
             files_truncated,
         ));
         self.sync_modal_webview_occlusion();
+        if closed_kanban {
+            self.reschedule_deadline_timer(cx);
+        }
         if should_fetch && let Some(target) = file_target {
             self.spawn_workspace_file_index(target, cx);
         }
@@ -8125,7 +8153,7 @@ impl Render for CockpitShell {
         let kanban_modal_overlay = self.kanban_modal.is_visible().then(|| {
             render_tickets_kanban_modal(
                 controller,
-                &self.tickets,
+                &mut self.tickets,
                 &mut self.buddies,
                 self.kanban_modal,
                 KanbanModalViewport {
@@ -8650,6 +8678,15 @@ fn resolve_plain_command_shortcut(
         "v" => Some(PlainCommandShortcut::Paste),
         _ => None,
     }
+}
+
+/// Returns `true` when a `Cmd`-modified keystroke should pass through to global macOS GPUI bindings while the Kanban modal is open (plain `Cmd+Q`).
+fn should_pass_through_kanban_platform_key(key: &str, modifiers: KeyModifiers) -> bool {
+    modifiers.platform
+        && !modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && key.eq_ignore_ascii_case("q")
 }
 
 /// Returns `true` when `key` + `modifiers` matches `Cmd+Shift+K` (without Ctrl or Option) to toggle the Tickets Kanban board.
@@ -10263,5 +10300,26 @@ mod tests {
             resolve_kanban_escape_action(false, false),
             KanbanEscapeAction::Ignore
         );
+    }
+
+    #[test]
+    fn kanban_platform_key_passes_through_plain_cmd_q_only() {
+        let cmd_only = key_modifiers(true, false, false, false);
+        assert!(should_pass_through_kanban_platform_key("q", cmd_only));
+        assert!(should_pass_through_kanban_platform_key("Q", cmd_only));
+
+        assert!(!should_pass_through_kanban_platform_key(
+            "q",
+            key_modifiers(true, false, false, true)
+        ));
+        assert!(!should_pass_through_kanban_platform_key(
+            "q",
+            key_modifiers(true, true, false, false)
+        ));
+        assert!(!should_pass_through_kanban_platform_key(
+            "q",
+            key_modifiers(false, false, false, false)
+        ));
+        assert!(!should_pass_through_kanban_platform_key("w", cmd_only));
     }
 }
