@@ -1,4 +1,4 @@
-// Code Buddy's app icon (Option B — Terminal Buddy): a black Big Sur squircle, a dark-gray terminal chassis,
+// Code Buddy's app icon (Terminal Buddy): a black Big Sur squircle, a dark-gray terminal chassis,
 // a neutral-gray screen housing the UwU face, and a dead-centered >_ prompt on the chin, drawn from vectors at every size.
 // usage: swift scripts/icon.swift [--signed | --ad-hoc] <out-dir> [logo.png]
 import AppKit
@@ -15,13 +15,19 @@ enum IconError: Error, CustomStringConvertible {
     }
 }
 
-let black = CGColor(gray: 0, alpha: 1)                                    // #000000 squircle body & strokes
-let screenGray = CGColor(srgbRed: 0.58, green: 0.58, blue: 0.58, alpha: 1) // #949494 primary neutral gray (matches 3kc)
+let usageMessage = "usage: swift scripts/icon.swift [--signed | --ad-hoc] <out-dir> [logo.png]"
+
+let black = CGColor(gray: 0, alpha: 1)                                     // #000000 squircle body & strokes
+let screenGray = CGColor(srgbRed: 0.58, green: 0.58, blue: 0.58, alpha: 1)  // #949494 primary neutral gray (matches 3kc)
 let chassisGray = CGColor(srgbRed: 0.37, green: 0.37, blue: 0.37, alpha: 1) // #5E5E5E chassis & trim gray (matches 3kc)
 
 let gridSize: CGFloat = 1024
 let squircleHalf: CGFloat = 412
 let squircleExponent: CGFloat = 5
+let tinyThreshold = 16
+let smallThreshold = 32
+let logoSize = 512
+let iconsetPointSizes = [16, 32, 128, 256, 512]
 let dmgWidth: CGFloat = 640
 let dmgHeight: CGFloat = 400
 
@@ -44,6 +50,15 @@ func squircle(_ half: CGFloat, n: CGFloat = squircleExponent) -> CGPath {
     }
     path.closeSubpath()
     return path
+}
+
+func strokeRounded(_ ctx: CGContext, path: CGPath, color: CGColor, lineWidth: CGFloat) {
+    ctx.addPath(path)
+    ctx.setStrokeColor(color)
+    ctx.setLineWidth(lineWidth)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+    ctx.strokePath()
 }
 
 func uwuFacePath(
@@ -78,16 +93,14 @@ func uwuFacePath(
     return path
 }
 
-func drawPromptGlyph(
-    _ ctx: CGContext,
+func promptGlyphPath(
     originX: CGFloat,
     centerY: CGFloat,
     chevronWidth: CGFloat,
     chevronHeight: CGFloat,
     dashGap: CGFloat,
-    dashWidth: CGFloat,
-    lineWidth: CGFloat
-) {
+    dashWidth: CGFloat
+) -> CGPath {
     let path = CGMutablePath()
     path.move(to: CGPoint(x: originX, y: centerY + chevronHeight))
     path.addLine(to: CGPoint(x: originX + chevronWidth, y: centerY))
@@ -96,12 +109,7 @@ func drawPromptGlyph(
     let dashY = centerY - chevronHeight
     path.move(to: CGPoint(x: dashStartX, y: dashY))
     path.addLine(to: CGPoint(x: dashStartX + dashWidth, y: dashY))
-    ctx.addPath(path)
-    ctx.setStrokeColor(black)
-    ctx.setLineWidth(lineWidth)
-    ctx.setLineCap(.round)
-    ctx.setLineJoin(.round)
-    ctx.strokePath()
+    return path
 }
 
 // Below 64px curved w arcs blur, so lay down the six crisp square pixels: X.XX.X over .X..X.
@@ -153,34 +161,29 @@ func renderIcon(_ size: Int) throws -> Data {
     ctx.translateBy(x: gridSize / 2, y: gridSize / 2)
 
     ctx.saveGState()
-    if size > 32 {
+    if size > smallThreshold {
         ctx.setShadow(
             offset: CGSize(width: 0, height: -10 * scale),
             blur: 20 * scale,
             color: CGColor(gray: 0, alpha: 0.3)
         )
     }
-    let bodyHalf = size > 32 ? squircleHalf : (squircleHalf * scale).rounded(.up) / scale
+    let bodyHalf = size > smallThreshold ? squircleHalf : (squircleHalf * scale).rounded(.up) / scale
     ctx.addPath(squircle(bodyHalf))
     ctx.setFillColor(black)
     ctx.fillPath()
     ctx.restoreGState()
 
-    if size <= 16 {
+    if size <= tinyThreshold {
         let screenRect = CGRect(x: -320, y: -288, width: 640, height: 576)
         ctx.setFillColor(screenGray)
         ctx.addPath(CGPath(roundedRect: screenRect, cornerWidth: 128, cornerHeight: 128, transform: nil))
         ctx.fillPath()
 
         let face = uwuFacePath(y: 0, eyeX: 160, eyeHalf: 64, eyeTop: 128, eyeBowl: 64, mouthX: 0, mouth: 0, mouthY: -96)
-        ctx.addPath(face)
-        ctx.setStrokeColor(black)
-        ctx.setLineWidth(64)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-        ctx.strokePath()
+        strokeRounded(ctx, path: face, color: black, lineWidth: 64)
         drawPixelMouth(ctx, y: 0, mouthY: -96, pixel: 64)
-    } else if size <= 32 {
+    } else if size <= smallThreshold {
         let px: CGFloat = 32
         let outer = CGRect(x: -10 * px, y: -9 * px, width: 20 * px, height: 18 * px)
         ctx.setFillColor(chassisGray)
@@ -207,12 +210,7 @@ func renderIcon(_ size: Int) throws -> Data {
             mouth: 0,
             mouthY: -3 * px
         )
-        ctx.addPath(face)
-        ctx.setStrokeColor(black)
-        ctx.setLineWidth(px)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-        ctx.strokePath()
+        strokeRounded(ctx, path: face, color: black, lineWidth: px)
         drawPixelMouth(ctx, y: 1.5 * px, mouthY: -3 * px, pixel: px)
     } else {
         let chassis = CGRect(x: -280, y: -248, width: 560, height: 504)
@@ -226,23 +224,17 @@ func renderIcon(_ size: Int) throws -> Data {
         ctx.fillPath()
 
         let face = uwuFacePath(y: 36, eyeX: 100, eyeHalf: 34, eyeTop: 42, eyeBowl: 12, mouthX: 22, mouth: 24, mouthY: -44)
-        ctx.addPath(face)
-        ctx.setStrokeColor(black)
-        ctx.setLineWidth(26)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-        ctx.strokePath()
+        strokeRounded(ctx, path: face, color: black, lineWidth: 26)
 
-        drawPromptGlyph(
-            ctx,
+        let prompt = promptGlyphPath(
             originX: -45,
             centerY: -200,
             chevronWidth: 24,
             chevronHeight: 16,
             dashGap: 18,
-            dashWidth: 48,
-            lineWidth: 16
+            dashWidth: 48
         )
+        strokeRounded(ctx, path: prompt, color: black, lineWidth: 16)
     }
 
     return try encodePNG(ctx)
@@ -262,20 +254,20 @@ func renderBackground(scale: CGFloat, signed: Bool) throws -> Data {
     let from = CGPoint(x: 238, y: 182)
     let to = CGPoint(x: 402, y: 182)
     let control = CGPoint(x: 320, y: 142)
-    ctx.move(to: from)
-    ctx.addQuadCurve(to: to, control: control)
+    let arrow = CGMutablePath()
+    arrow.move(to: from)
+    arrow.addQuadCurve(to: to, control: control)
     let landingAngle = atan2(to.y - control.y, to.x - control.x)
     for turn: CGFloat in [-0.6, 0.6] {
-        ctx.move(to: to)
-        ctx.addLine(to: CGPoint(x: to.x - 11 * cos(landingAngle + turn), y: to.y - 11 * sin(landingAngle + turn)))
+        arrow.move(to: to)
+        arrow.addLine(to: CGPoint(x: to.x - 11 * cos(landingAngle + turn), y: to.y - 11 * sin(landingAngle + turn)))
     }
-    ctx.setStrokeColor(chassisGray)
-    ctx.setLineWidth(2.5)
-    ctx.setLineCap(.round)
-    ctx.setLineJoin(.round)
-    ctx.strokePath()
+    strokeRounded(ctx, path: arrow, color: chassisGray, lineWidth: 2.5)
 
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
     NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+
     func drawCentered(_ text: String, y: CGFloat, pt: CGFloat, weight: NSFont.Weight, color: CGColor) throws {
         guard let nsColor = NSColor(cgColor: color) else {
             throw IconError.graphicsInit("failed to convert CGColor to NSColor")
@@ -310,22 +302,14 @@ struct Options {
 func parseArgs(_ argv: [String]) throws -> Options {
     var opts = Options()
     var positionals: [String] = []
-    var index = 1
-    while index < argv.count {
-        let arg = argv[index]
+    for arg in argv.dropFirst() {
         switch arg {
         case "--signed":
             opts.signed = true
         case "--ad-hoc":
             opts.signed = false
-        case "--logo":
-            guard index + 1 < argv.count else {
-                throw IconError.invalidArguments("missing value for --logo")
-            }
-            index += 1
-            opts.logoPath = argv[index]
         case "-h", "--help":
-            print("usage: swift scripts/icon.swift [--signed | --ad-hoc] [--logo <logo.png>] <out-dir> [logo.png]")
+            print(usageMessage)
             exit(0)
         default:
             if arg.hasPrefix("-") {
@@ -333,15 +317,17 @@ func parseArgs(_ argv: [String]) throws -> Options {
             }
             positionals.append(arg)
         }
-        index += 1
     }
     guard positionals.count >= 1 && positionals.count <= 2 else {
-        throw IconError.invalidArguments("usage: swift scripts/icon.swift [--signed | --ad-hoc] <out-dir> [logo.png]")
+        throw IconError.invalidArguments(usageMessage)
+    }
+    guard !positionals[0].isEmpty else {
+        throw IconError.invalidArguments("out-dir must not be empty")
     }
     opts.outDir = positionals[0]
     if positionals.count == 2 {
-        if opts.logoPath != nil {
-            throw IconError.invalidArguments("logo path specified both via --logo and positional argument")
+        guard !positionals[1].isEmpty else {
+            throw IconError.invalidArguments("logo.png path must not be empty")
         }
         opts.logoPath = positionals[1]
     }
@@ -354,19 +340,21 @@ do {
     let iconsetURL = outURL.appendingPathComponent("AppIcon.iconset")
     try FileManager.default.createDirectory(at: iconsetURL, withIntermediateDirectories: true)
 
-    for pt in [16, 32, 128, 256, 512] {
-        try renderIcon(pt).write(to: iconsetURL.appendingPathComponent("icon_\(pt)x\(pt).png"))
-        try renderIcon(pt * 2).write(to: iconsetURL.appendingPathComponent("icon_\(pt)x\(pt)@2x.png"))
+    for pt in iconsetPointSizes {
+        try renderIcon(pt).write(to: iconsetURL.appendingPathComponent("icon_\(pt)x\(pt).png"), options: .atomic)
+        try renderIcon(pt * 2).write(to: iconsetURL.appendingPathComponent("icon_\(pt)x\(pt)@2x.png"), options: .atomic)
     }
 
     if let logoPath = options.logoPath {
         let logoURL = URL(fileURLWithPath: logoPath)
         try FileManager.default.createDirectory(at: logoURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try renderIcon(512).write(to: logoURL)
+        try renderIcon(logoSize).write(to: logoURL, options: .atomic)
     }
 
-    try renderBackground(scale: 1, signed: options.signed).write(to: outURL.appendingPathComponent("background.png"))
-    try renderBackground(scale: 2, signed: options.signed).write(to: outURL.appendingPathComponent("background@2x.png"))
+    try renderBackground(scale: 1, signed: options.signed)
+        .write(to: outURL.appendingPathComponent("background.png"), options: .atomic)
+    try renderBackground(scale: 2, signed: options.signed)
+        .write(to: outURL.appendingPathComponent("background@2x.png"), options: .atomic)
     print("wrote \(iconsetURL.path)")
 } catch let err as IconError {
     FileHandle.standardError.write(Data("error: \(err.description)\n".utf8))

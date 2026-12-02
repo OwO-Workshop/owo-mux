@@ -8,6 +8,18 @@ DMG_PREFIX="CodeBuddy"
 EXECUTABLE_NAME="code-buddy"
 FINDER_CUSTOM_ICON_HEX="0000000000000000040000000000000000000000000000000000000000000000"
 
+# DMG Finder window geometry (640x400 Retina background + 28px Finder title bar; icons match scripts/icon.swift).
+DMG_WIN_X=200
+DMG_WIN_Y=120
+DMG_WIN_W=640
+DMG_WIN_H=428
+DMG_ICON_SIZE=128
+DMG_TEXT_SIZE=13
+DMG_APP_X=160
+DMG_APP_Y=185
+DMG_APPS_X=480
+DMG_APPS_Y=185
+
 usage() {
     cat >&2 <<USAGE
 Usage:
@@ -17,23 +29,10 @@ Options:
   --version <ver>    Release version string (default: workspace.package.version from Cargo.toml)
   --out-dir <dir>    Output directory for .app, .dmg, and SHA256SUMS.txt (default: <repo>/dist)
   --bin <path>       Use an already-built code-buddy binary (implies skipping cargo build)
-  --no-build         Skip cargo build and package an existing binary (--bin, CODE_BUDDY_BIN, or release target)
+  --no-build         Skip cargo build and package an existing binary (--bin or release target)
   --require-signing  Fail closed unless Developer ID identity and notarization credentials are configured
   -h, --help         Print this help message
 USAGE
-}
-
-resolve_realpath() {
-    local target="$1"
-    local dir base
-    while [[ -L "${target}" ]]; do
-        dir="$(cd -P "$(dirname "${target}")" && pwd)"
-        target="$(readlink "${target}")"
-        [[ "${target}" != /* ]] && target="${dir}/${target}"
-    done
-    dir="$(cd -P "$(dirname "${target}")" && pwd)"
-    base="$(basename "${target}")"
-    printf '%s/%s' "${dir}" "${base}"
 }
 
 read_workspace_version() {
@@ -59,17 +58,17 @@ REQUIRE_SIGNING=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --version)
-            [[ $# -ge 2 ]] || { echo "error: --version requires a value" >&2; usage; exit 2; }
+            [[ $# -ge 2 && -n "$2" ]] || { echo "error: --version requires a non-empty value" >&2; usage; exit 2; }
             VERSION="$2"
             shift 2
             ;;
         --out-dir)
-            [[ $# -ge 2 ]] || { echo "error: --out-dir requires a value" >&2; usage; exit 2; }
+            [[ $# -ge 2 && -n "$2" ]] || { echo "error: --out-dir requires a non-empty value" >&2; usage; exit 2; }
             OUT_DIR="$2"
             shift 2
             ;;
         --bin)
-            [[ $# -ge 2 ]] || { echo "error: --bin requires a value" >&2; usage; exit 2; }
+            [[ $# -ge 2 && -n "$2" ]] || { echo "error: --bin requires a non-empty value" >&2; usage; exit 2; }
             BIN_PATH="$2"
             NO_BUILD=1
             shift 2
@@ -94,21 +93,26 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-SCRIPT_PATH="$(resolve_realpath "${BASH_SOURCE[0]}")"
-REPO_ROOT="${CODE_BUDDY_REPO_ROOT:-$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)}"
+SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]}")"
+REPO_ROOT="$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/dist}"
 
 if [[ -z "${VERSION}" ]]; then
     VERSION="$(read_workspace_version "${REPO_ROOT}/Cargo.toml")"
 fi
-if [[ -z "${VERSION}" ]] || [[ "${VERSION}" == *".."* ]] || [[ ! "${VERSION}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
-    echo "error: invalid --version value: '${VERSION}' (expected [A-Za-z0-9._+-]+ without '..')" >&2
+if [[ -z "${VERSION}" ]] || [[ "${VERSION}" == *".."* ]] || [[ ! "${VERSION}" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+    echo "error: invalid --version value: '${VERSION}' (expected [A-Za-z0-9][A-Za-z0-9._+-]* without '..')" >&2
     exit 2
 fi
 PLIST_VERSION="${VERSION#v}"
 if [[ -z "${PLIST_VERSION}" ]]; then
     echo "error: invalid --version value: '${VERSION}'" >&2
     exit 2
+fi
+
+if [[ -e "${OUT_DIR}" && ! -d "${OUT_DIR}" ]]; then
+    echo "error: --out-dir exists and is not a directory: ${OUT_DIR}" >&2
+    exit 1
 fi
 
 SIGN_IDENTITY="${CODE_BUDDY_SIGN_IDENTITY:-}"
@@ -140,22 +144,30 @@ elif [[ "${REQUIRE_SIGNING}" -eq 1 ]]; then
     exit 1
 fi
 
+is_ci_env() {
+    case "${CI:-}" in
+        true|TRUE|1|yes|YES) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Prefer Tabletop on local Mac mini (matching ship.sh), RUNNER_TEMP/TMPDIR in CI, and fail closed locally if Tabletop is unmounted.
 if [[ -n "${CODE_BUDDY_TMPDIR:-}" ]]; then
     TMP_ROOT="${CODE_BUDDY_TMPDIR}"
 elif [[ -d "/Volumes/Tabletop" ]]; then
     TMP_ROOT="/Volumes/Tabletop/.tmp"
-elif [[ -n "${TMPDIR:-}" ]]; then
+elif [[ -n "${RUNNER_TEMP:-}" ]]; then
+    TMP_ROOT="${RUNNER_TEMP}"
+elif is_ci_env && [[ -n "${TMPDIR:-}" ]]; then
     TMP_ROOT="${TMPDIR}"
 else
-    echo "error: /Volumes/Tabletop is not mounted and neither CODE_BUDDY_TMPDIR nor TMPDIR is set" >&2
+    echo "error: /Volumes/Tabletop is not mounted and CODE_BUDDY_TMPDIR is unset (outside CI, refusing to spill build temp files onto internal disk)" >&2
     exit 1
 fi
 
-SWIFT_BIN="${CODE_BUDDY_SWIFT_BIN:-swift}"
 CODESIGN_BIN="${CODE_BUDDY_CODESIGN_BIN:-codesign}"
 XCRUN_BIN="${CODE_BUDDY_XCRUN_BIN:-xcrun}"
 SPCTL_BIN="${CODE_BUDDY_SPCTL_BIN:-spctl}"
-OSASCRIPT_BIN="${CODE_BUDDY_OSASCRIPT_BIN:-osascript}"
 CREATE_DMG_BIN="${CODE_BUDDY_CREATE_DMG_BIN:-create-dmg}"
 
 need_cmd() {
@@ -167,7 +179,7 @@ need_cmd() {
     fi
 }
 
-for cmd in "${SWIFT_BIN}" iconutil tiffutil hdiutil "${CODESIGN_BIN}" plutil shasum xattr ditto; do
+for cmd in swift iconutil tiffutil hdiutil "${CODESIGN_BIN}" plutil shasum xattr ditto; do
     need_cmd "${cmd}"
 done
 if [[ "${SIGNED_MODE}" -eq 1 ]]; then
@@ -203,16 +215,9 @@ has_metal_toolchain() {
         && "${XCRUN_BIN}" -sdk macosx -f metallib >/dev/null 2>&1
 }
 
-# Validate --bin early before doing work.
 if [[ -n "${BIN_PATH}" ]]; then
     if [[ ! -f "${BIN_PATH}" || ! -x "${BIN_PATH}" ]]; then
         echo "error: binary not found or not executable: ${BIN_PATH}" >&2
-        exit 1
-    fi
-elif [[ "${NO_BUILD}" -eq 1 && -n "${CODE_BUDDY_BIN:-}" ]]; then
-    BIN_PATH="${CODE_BUDDY_BIN}"
-    if [[ ! -f "${BIN_PATH}" || ! -x "${BIN_PATH}" ]]; then
-        echo "error: CODE_BUDDY_BIN not found or not executable: ${BIN_PATH}" >&2
         exit 1
     fi
 fi
@@ -228,7 +233,7 @@ if [[ "${NO_BUILD}" -eq 0 ]]; then
             if has_metal_toolchain; then
                 USE_PRECOMPILED_SHADERS=1
             else
-                echo "warning: Xcode Metal Toolchain unavailable; building with GPUI runtime-shaders fallback" >&2
+                echo "warning: Xcode Metal Toolchain unavailable (run 'xcodebuild -downloadComponent MetalToolchain'); building with GPUI runtime-shaders fallback" >&2
             fi
             ;;
         1)
@@ -260,16 +265,29 @@ WORK_DIR="$(mktemp -d "${TMP_ROOT}/code-buddy-dmg.XXXXXX")"
 MOUNTED_VOLUME=""
 MOUNTED_DEV=""
 
+detach_volume() {
+    local target="$1"
+    local attempt
+    for attempt in 1 2 3 4 5; do
+        if hdiutil detach -quiet "${target}" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    hdiutil detach -quiet -force "${target}" >/dev/null 2>&1 || true
+}
+
 cleanup() {
-    if [[ -n "${MOUNTED_VOLUME}" ]] && mount | grep -Fq "on ${MOUNTED_VOLUME} "; then
-        hdiutil detach -quiet "${MOUNTED_VOLUME}" >/dev/null 2>&1 \
-            || hdiutil detach -quiet -force "${MOUNTED_VOLUME}" >/dev/null 2>&1 || true
-    elif [[ -n "${MOUNTED_DEV}" ]]; then
-        hdiutil detach -quiet -force "${MOUNTED_DEV}" >/dev/null 2>&1 || true
+    if [[ -n "${MOUNTED_DEV}" ]]; then
+        detach_volume "${MOUNTED_DEV}"
+    elif [[ -n "${MOUNTED_VOLUME}" ]] && mount | grep -Fq "on ${MOUNTED_VOLUME} ("; then
+        detach_volume "${MOUNTED_VOLUME}"
     fi
     rm -rf "${WORK_DIR}"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 HOST_ARCH="$(uname -m)"
 CARGO_TARGET_TRIPLE=""
@@ -290,14 +308,10 @@ if [[ "${NO_BUILD}" -eq 0 ]]; then
 fi
 
 if [[ -z "${BIN_PATH}" ]]; then
-    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
-        target_dir="${CARGO_TARGET_DIR}"
-    else
-        target_dir="$(
-            cd "${REPO_ROOT}" && "${CARGO_BIN}" metadata --no-deps --format-version 1 \
-                | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p'
-        )"
-    fi
+    target_dir="$(
+        cd "${REPO_ROOT}" && "${CARGO_BIN}" metadata --no-deps --format-version 1 \
+            | plutil -extract target_directory raw -
+    )"
     if [[ -z "${target_dir}" ]]; then
         echo "error: unable to resolve cargo target_directory" >&2
         exit 1
@@ -328,13 +342,13 @@ ICON_MODE_FLAG="--ad-hoc"
 if [[ "${SIGNED_MODE}" -eq 1 ]]; then
     ICON_MODE_FLAG="--signed"
 fi
-"${SWIFT_BIN}" -module-cache-path "${MODCACHE_DIR}" "${ICON_GENERATOR}" "${ICON_MODE_FLAG}" "${ASSETS_DIR}" >/dev/null
+swift -module-cache-path "${MODCACHE_DIR}" "${ICON_GENERATOR}" "${ICON_MODE_FLAG}" "${ASSETS_DIR}" >/dev/null
 iconutil -c icns "${ASSETS_DIR}/AppIcon.iconset" -o "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 
 cp "${INFO_PLIST_TEMPLATE}" "${APP_BUNDLE}/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "${PLIST_VERSION}" "${APP_BUNDLE}/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "${PLIST_VERSION}" "${APP_BUNDLE}/Contents/Info.plist"
-plutil -lint "${APP_BUNDLE}/Contents/Info.plist" >/dev/null
+plutil -lint -s "${APP_BUNDLE}/Contents/Info.plist"
 
 cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/${EXECUTABLE_NAME}"
 chmod 0755 "${APP_BUNDLE}/Contents/MacOS/${EXECUTABLE_NAME}"
@@ -350,18 +364,22 @@ fi
 mkdir -p "${DMG_SRC}/.background"
 ditto "${APP_BUNDLE}" "${DMG_SRC}/${APP_NAME}.app"
 ln -s /Applications "${DMG_SRC}/Applications"
-tiffutil -cathidpicheck "${ASSETS_DIR}/background.png" "${ASSETS_DIR}/background@2x.png" \
-    -out "${DMG_SRC}/.background/background.tiff" >/dev/null 2>&1
+if ! tiff_err="$(tiffutil -cathidpicheck "${ASSETS_DIR}/background.png" "${ASSETS_DIR}/background@2x.png" \
+    -out "${DMG_SRC}/.background/background.tiff" 2>&1)"; then
+    echo "error: tiffutil failed: ${tiff_err}" >&2
+    exit 1
+fi
 
 is_headless() {
-    if [[ "${CODE_BUDDY_SKIP_FINDER_LAYOUT:-0}" == "1" ]]; then
+    if [[ "${CODE_BUDDY_SKIP_FINDER_LAYOUT:-}" == "1" ]]; then
         return 0
     fi
-    case "${CI:-}" in
-        true|TRUE|1|yes|YES)
-            return 0
-            ;;
-    esac
+    if [[ "${CODE_BUDDY_SKIP_FINDER_LAYOUT:-}" == "0" ]]; then
+        return 1
+    fi
+    if is_ci_env; then
+        return 0
+    fi
     if [[ "$(launchctl managername 2>/dev/null || true)" != "Aqua" ]]; then
         return 0
     fi
@@ -374,36 +392,40 @@ is_headless() {
 apply_volume_icon() {
     local volume_dir="$1"
     cp "${APP_BUNDLE}/Contents/Resources/AppIcon.icns" "${volume_dir}/.VolumeIcon.icns"
-    if [[ -x /usr/bin/SetFile ]]; then
-        /usr/bin/SetFile -a C "${volume_dir}"
-    elif command -v SetFile >/dev/null 2>&1; then
-        SetFile -a C "${volume_dir}"
-    else
-        xattr -wx com.apple.FinderInfo "${FINDER_CUSTOM_ICON_HEX}" "${volume_dir}"
+    if [[ -x /usr/bin/SetFile ]] && /usr/bin/SetFile -a C "${volume_dir}" >/dev/null 2>&1; then
+        return 0
     fi
+    if command -v SetFile >/dev/null 2>&1 && SetFile -a C "${volume_dir}" >/dev/null 2>&1; then
+        return 0
+    fi
+    xattr -wx com.apple.FinderInfo "${FINDER_CUSTOM_ICON_HEX}" "${volume_dir}"
 }
 
 BUILT_WITH_CREATE_DMG=0
-if ! is_headless && command -v "${CREATE_DMG_BIN}" >/dev/null 2>&1; then
+if ! is_headless && [[ ! -e "/Volumes/${APP_NAME}" ]] && command -v "${CREATE_DMG_BIN}" >/dev/null 2>&1; then
     CREATE_DMG_SRC="${WORK_DIR}/create-dmg-src"
+    CREATE_DMG_LOG="${WORK_DIR}/create-dmg.log"
     mkdir -p "${CREATE_DMG_SRC}"
     ditto "${APP_BUNDLE}" "${CREATE_DMG_SRC}/${APP_NAME}.app"
     if "${CREATE_DMG_BIN}" \
         --volname "${APP_NAME}" \
         --volicon "${APP_BUNDLE}/Contents/Resources/AppIcon.icns" \
-        --background "${ASSETS_DIR}/background.png" \
-        --window-pos 200 120 \
-        --window-size 640 428 \
-        --icon-size 128 \
-        --text-size 13 \
-        --icon "${APP_NAME}.app" 160 185 \
-        --app-drop-link 480 185 \
+        --background "${DMG_SRC}/.background/background.tiff" \
+        --window-pos "${DMG_WIN_X}" "${DMG_WIN_Y}" \
+        --window-size "${DMG_WIN_W}" "${DMG_WIN_H}" \
+        --icon-size "${DMG_ICON_SIZE}" \
+        --text-size "${DMG_TEXT_SIZE}" \
+        --icon "${APP_NAME}.app" "${DMG_APP_X}" "${DMG_APP_Y}" \
+        --app-drop-link "${DMG_APPS_X}" "${DMG_APPS_Y}" \
         --no-internet-enable \
         "${DMG_STAGE}" \
-        "${CREATE_DMG_SRC}" >/dev/null 2>&1; then
+        "${CREATE_DMG_SRC}" >"${CREATE_DMG_LOG}" 2>&1; then
         BUILT_WITH_CREATE_DMG=1
     else
-        echo "warning: create-dmg failed; falling back to hdiutil packager" >&2
+        echo "warning: create-dmg failed ($(tail -n 3 "${CREATE_DMG_LOG}" | tr '\n' ' ')); falling back to hdiutil packager" >&2
+        if mount | grep -Fq "on /Volumes/${APP_NAME} ("; then
+            detach_volume "/Volumes/${APP_NAME}"
+        fi
         rm -f "${DMG_STAGE}"
     fi
 fi
@@ -412,8 +434,12 @@ if [[ "${BUILT_WITH_CREATE_DMG}" -eq 0 ]]; then
     hdiutil create -quiet -volname "${APP_NAME}" -srcfolder "${DMG_SRC}" -fs HFS+ -format UDRW "${RW_DMG}"
 
     USE_FINDER_LAYOUT=0
-    if ! is_headless && [[ ! -e "/Volumes/${APP_NAME}" ]]; then
-        USE_FINDER_LAYOUT=1
+    if ! is_headless; then
+        if [[ -e "/Volumes/${APP_NAME}" ]]; then
+            echo "warning: /Volumes/${APP_NAME} is already mounted; skipping Finder window layout" >&2
+        else
+            USE_FINDER_LAYOUT=1
+        fi
     fi
 
     if [[ "${USE_FINDER_LAYOUT}" -eq 1 ]]; then
@@ -422,7 +448,7 @@ if [[ "${BUILT_WITH_CREATE_DMG}" -eq 0 ]]; then
         # Avoid -mountpoint inside external volumes (macOS hdiutil rejects non-/Volumes mountpoints with EACCES).
         attach_out="$(hdiutil attach -readwrite -noverify -noautoopen -nobrowse "${RW_DMG}")"
     fi
-    MOUNTED_DEV="$(printf '%s\n' "${attach_out}" | awk 'NR == 1 { print $1 }')"
+    MOUNTED_DEV="$(printf '%s\n' "${attach_out}" | awk '/^\/dev\// { print $1; exit }')"
     MOUNTED_VOLUME="$(printf '%s\n' "${attach_out}" | awk 'index($0, "/Volumes/") { print substr($0, index($0, "/Volumes/")); exit }')"
     if [[ -z "${MOUNTED_VOLUME}" || ! -d "${MOUNTED_VOLUME}" ]]; then
         echo "error: hdiutil attach did not report a mount point" >&2
@@ -430,21 +456,24 @@ if [[ "${BUILT_WITH_CREATE_DMG}" -eq 0 ]]; then
     fi
 
     if [[ "${USE_FINDER_LAYOUT}" -eq 1 && "${MOUNTED_VOLUME}" == "/Volumes/${APP_NAME}" ]]; then
-        if "${OSASCRIPT_BIN}" >/dev/null 2>&1 <<EOF
+        OSASCRIPT_LOG="${WORK_DIR}/osascript.log"
+        DMG_WIN_RIGHT=$((DMG_WIN_X + DMG_WIN_W))
+        DMG_WIN_BOTTOM=$((DMG_WIN_Y + DMG_WIN_H))
+        if osascript >"${OSASCRIPT_LOG}" 2>&1 <<EOF
 tell application "Finder"
     tell disk "${APP_NAME}"
         open
         set current view of container window to icon view
         set toolbar visible of container window to false
         set statusbar visible of container window to false
-        set bounds of container window to {200, 120, 840, 548}
+        set bounds of container window to {${DMG_WIN_X}, ${DMG_WIN_Y}, ${DMG_WIN_RIGHT}, ${DMG_WIN_BOTTOM}}
         set opts to icon view options of container window
         set arrangement of opts to not arranged
-        set icon size of opts to 128
-        set text size of opts to 13
+        set icon size of opts to ${DMG_ICON_SIZE}
+        set text size of opts to ${DMG_TEXT_SIZE}
         set background picture of opts to file ".background:background.tiff"
-        set position of item "${APP_NAME}.app" of container window to {160, 185}
-        set position of item "Applications" of container window to {480, 185}
+        set position of item "${APP_NAME}.app" of container window to {${DMG_APP_X}, ${DMG_APP_Y}}
+        set position of item "Applications" of container window to {${DMG_APPS_X}, ${DMG_APPS_Y}}
         update without registering applications
         delay 1
         close
@@ -457,14 +486,14 @@ EOF
                 sleep 1
             done
         else
-            echo "warning: Finder AppleScript layout unavailable; continuing with headless DMG metadata" >&2
+            echo "warning: Finder AppleScript layout unavailable ($(tail -n 2 "${OSASCRIPT_LOG}" | tr '\n' ' ')); continuing with headless DMG metadata" >&2
         fi
     fi
 
     # Write .VolumeIcon.icns and FinderInfo after Finder runs because macOS 15 Finder can clear them on open.
     apply_volume_icon "${MOUNTED_VOLUME}"
     sync
-    hdiutil detach -quiet "${MOUNTED_VOLUME}" || { sleep 2; hdiutil detach -quiet -force "${MOUNTED_VOLUME}"; }
+    detach_volume "${MOUNTED_DEV}"
     MOUNTED_VOLUME=""
     MOUNTED_DEV=""
 
@@ -475,26 +504,48 @@ if [[ "${SIGNED_MODE}" -eq 1 ]]; then
     "${CODESIGN_BIN}" --force --timestamp --sign "${SIGN_IDENTITY}" "${DMG_STAGE}"
     "${CODESIGN_BIN}" --verify --deep --strict "${DMG_STAGE}"
 
+    notary_auth_args=()
     if [[ "${NOTARY_AUTH_MODE}" == "keychain-profile" ]]; then
-        "${XCRUN_BIN}" notarytool submit "${DMG_STAGE}" --keychain-profile "${NOTARY_PROFILE}" --wait
+        notary_auth_args=(--keychain-profile "${NOTARY_PROFILE}")
     else
-        "${XCRUN_BIN}" notarytool submit "${DMG_STAGE}" \
-            --key "${NOTARY_KEY_PATH}" \
-            --key-id "${NOTARY_KEY_ID}" \
-            --issuer "${NOTARY_ISSUER_ID}" \
-            --wait
+        notary_auth_args=(--key "${NOTARY_KEY_PATH}" --key-id "${NOTARY_KEY_ID}" --issuer "${NOTARY_ISSUER_ID}")
+    fi
+
+    NOTARY_JSON="${WORK_DIR}/notary-result.json"
+    "${XCRUN_BIN}" notarytool submit "${DMG_STAGE}" "${notary_auth_args[@]}" --wait --output-format json >"${NOTARY_JSON}"
+    notary_status="$(plutil -extract status raw "${NOTARY_JSON}" 2>/dev/null || true)"
+    notary_id="$(plutil -extract id raw "${NOTARY_JSON}" 2>/dev/null || true)"
+    if [[ "${notary_status}" != "Accepted" ]]; then
+        echo "error: Apple notarization did not return Accepted (status=${notary_status:-unknown}, id=${notary_id:-unknown})" >&2
+        if [[ -n "${notary_id}" ]]; then
+            "${XCRUN_BIN}" notarytool log "${notary_id}" "${notary_auth_args[@]}" >&2 || true
+        fi
+        exit 1
     fi
 
     "${XCRUN_BIN}" stapler staple "${DMG_STAGE}"
+    "${XCRUN_BIN}" stapler staple "${APP_BUNDLE}"
+    "${XCRUN_BIN}" stapler validate "${DMG_STAGE}"
+    "${XCRUN_BIN}" stapler validate "${APP_BUNDLE}"
     "${SPCTL_BIN}" --assess --type execute --verbose=2 "${APP_BUNDLE}"
     "${SPCTL_BIN}" --assess --type open --context context:primary-signature --verbose=2 "${DMG_STAGE}"
 fi
 
 mkdir -p "${OUT_DIR}"
-rm -rf "${OUT_DIR}/${APP_NAME}.app" "${OUT_DIR}/${DMG_NAME}"
-ditto "${APP_BUNDLE}" "${OUT_DIR}/${APP_NAME}.app"
-cp "${DMG_STAGE}" "${OUT_DIR}/${DMG_NAME}"
-(cd "${OUT_DIR}" && shasum -a 256 "${DMG_NAME}" > SHA256SUMS.txt)
+STAGE_APP="${OUT_DIR}/.${APP_NAME}.app.tmp.$$"
+STAGE_DMG="${OUT_DIR}/.${DMG_NAME}.tmp.$$"
+STAGE_SUMS="${OUT_DIR}/.SHA256SUMS.txt.tmp.$$"
+rm -rf "${STAGE_APP}" "${STAGE_DMG}" "${STAGE_SUMS}"
+
+ditto "${APP_BUNDLE}" "${STAGE_APP}"
+cp "${DMG_STAGE}" "${STAGE_DMG}"
+dmg_sha256="$(shasum -a 256 "${STAGE_DMG}" | awk '{ print $1 }')"
+printf '%s  %s\n' "${dmg_sha256}" "${DMG_NAME}" > "${STAGE_SUMS}"
+
+rm -rf "${OUT_DIR}/${APP_NAME}.app"
+mv "${STAGE_APP}" "${OUT_DIR}/${APP_NAME}.app"
+mv -f "${STAGE_DMG}" "${OUT_DIR}/${DMG_NAME}"
+mv -f "${STAGE_SUMS}" "${OUT_DIR}/SHA256SUMS.txt"
 
 mode_label="ad-hoc"
 if [[ "${SIGNED_MODE}" -eq 1 ]]; then

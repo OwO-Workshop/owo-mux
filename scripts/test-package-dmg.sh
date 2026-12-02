@@ -4,8 +4,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ -n "${CODE_BUDDY_TEST_TMP_ROOT:-}" ]]; then
     TMP_BASE="${CODE_BUDDY_TEST_TMP_ROOT}"
-elif [[ -d "/Volumes/Tabletop/.tmp" ]]; then
+elif [[ -d "/Volumes/Tabletop" ]]; then
     TMP_BASE="/Volumes/Tabletop/.tmp"
+elif [[ -n "${RUNNER_TEMP:-}" ]]; then
+    TMP_BASE="${RUNNER_TEMP}"
 elif [[ -n "${TMPDIR:-}" ]]; then
     TMP_BASE="${TMPDIR}"
 else
@@ -16,6 +18,8 @@ mkdir -p "${TMP_BASE}"
 
 PASS_COUNT=0
 FAIL_COUNT=0
+TEST_MOUNTED_DEV=""
+TEST_MOUNTED_VOL=""
 
 run_test() {
     local name="$1"
@@ -58,6 +62,16 @@ assert_contains() {
     fi
 }
 
+assert_not_contains() {
+    local haystack="$1"
+    local needle="$2"
+    local context="${3:-not_contains}"
+    if [[ "${haystack}" == *"${needle}"* ]]; then
+        printf '  %s: did not expect output to contain %q\n  actual: %s\n' "${context}" "${needle}" "${haystack}" >&2
+        return 1
+    fi
+}
+
 png_dimensions() {
     local file="$1"
     local width height
@@ -70,6 +84,18 @@ plist_value() {
     local file="$1"
     local key="$2"
     /usr/libexec/PlistBuddy -c "Print :${key}" "${file}"
+}
+
+cleanup_test_mount() {
+    if [[ -n "${TEST_MOUNTED_DEV}" ]]; then
+        hdiutil detach -quiet "${TEST_MOUNTED_DEV}" >/dev/null 2>&1 \
+            || hdiutil detach -quiet -force "${TEST_MOUNTED_DEV}" >/dev/null 2>&1 || true
+    elif [[ -n "${TEST_MOUNTED_VOL}" ]] && mount | grep -Fq "on ${TEST_MOUNTED_VOL} ("; then
+        hdiutil detach -quiet "${TEST_MOUNTED_VOL}" >/dev/null 2>&1 \
+            || hdiutil detach -quiet -force "${TEST_MOUNTED_VOL}" >/dev/null 2>&1 || true
+    fi
+    TEST_MOUNTED_DEV=""
+    TEST_MOUNTED_VOL=""
 }
 
 test_gitignore_ignores_dist() {
@@ -88,13 +114,14 @@ test_bash_syntax_packaging_scripts() {
 test_info_plist_valid_and_required_keys() {
     local plist="${REPO_ROOT}/packaging/Info.plist"
     assert_file_exists "${plist}"
-    plutil -lint "${plist}" >/dev/null
+    plutil -lint -s "${plist}"
     assert_eq "$(plist_value "${plist}" CFBundleIdentifier)" "dev.constdecimalserrno.code-buddy" "CFBundleIdentifier"
     assert_eq "$(plist_value "${plist}" CFBundleName)" "Code Buddy" "CFBundleName"
     assert_eq "$(plist_value "${plist}" CFBundleDisplayName)" "Code Buddy" "CFBundleDisplayName"
     assert_eq "$(plist_value "${plist}" CFBundleExecutable)" "code-buddy" "CFBundleExecutable"
     assert_eq "$(plist_value "${plist}" CFBundleIconFile)" "AppIcon" "CFBundleIconFile"
     assert_eq "$(plist_value "${plist}" CFBundlePackageType)" "APPL" "CFBundlePackageType"
+    assert_eq "$(plist_value "${plist}" LSApplicationCategoryType)" "public.app-category.developer-tools" "LSApplicationCategoryType"
     assert_eq "$(plist_value "${plist}" LSMinimumSystemVersion)" "13.0" "LSMinimumSystemVersion"
     assert_eq "$(plist_value "${plist}" NSHighResolutionCapable)" "true" "NSHighResolutionCapable"
 }
@@ -152,10 +179,15 @@ test_icon_swift_generates_iconset_backgrounds_and_logo() {
 
     local bad_status=0
     swift -module-cache-path "${modcache}" "${REPO_ROOT}/scripts/icon.swift" --bogus-flag "${dir}/bad" >/dev/null 2>&1 || bad_status=$?
-    if [[ "${bad_status}" -eq 0 ]]; then
-        echo "  expected icon.swift to reject unknown flag" >&2
+    assert_eq "${bad_status}" "2" "unknown flag exit code"
+    if [[ -e "${dir}/bad" ]]; then
+        echo "  expected no output dir created on invalid flag" >&2
         return 1
     fi
+
+    local empty_status=0
+    swift -module-cache-path "${modcache}" "${REPO_ROOT}/scripts/icon.swift" "" >/dev/null 2>&1 || empty_status=$?
+    assert_eq "${empty_status}" "2" "empty out-dir exit code"
 }
 
 test_docs_logo_committed_and_readme_references_it() {
@@ -171,7 +203,6 @@ test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums() {
     local dir="$1"
     local dummy_bin="${dir}/code-buddy"
     local out_dir="${dir}/out"
-    local mnt_dir="${dir}/mnt"
     cp /usr/bin/true "${dummy_bin}"
     chmod 0755 "${dummy_bin}"
 
@@ -181,11 +212,11 @@ test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums() {
         "${REPO_ROOT}/scripts/package-dmg.sh" \
             --no-build \
             --bin "${dummy_bin}" \
-            --version "0.2.3" \
+            --version "v0.2.3" \
             --out-dir "${out_dir}" >/dev/null
 
     local app="${out_dir}/Code Buddy.app"
-    local dmg="${out_dir}/CodeBuddy-0.2.3-arm64.dmg"
+    local dmg="${out_dir}/CodeBuddy-v0.2.3-arm64.dmg"
     local sums="${out_dir}/SHA256SUMS.txt"
 
     assert_file_exists "${app}/Contents/Info.plist"
@@ -194,10 +225,10 @@ test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums() {
     assert_file_exists "${dmg}"
     assert_file_exists "${sums}"
 
-    plutil -lint "${app}/Contents/Info.plist" >/dev/null
+    plutil -lint -s "${app}/Contents/Info.plist"
     assert_eq "$(plist_value "${app}/Contents/Info.plist" CFBundleIdentifier)" "dev.constdecimalserrno.code-buddy" "bundle id"
-    assert_eq "$(plist_value "${app}/Contents/Info.plist" CFBundleShortVersionString)" "0.2.3" "short version"
-    assert_eq "$(plist_value "${app}/Contents/Info.plist" CFBundleVersion)" "0.2.3" "bundle version"
+    assert_eq "$(plist_value "${app}/Contents/Info.plist" CFBundleShortVersionString)" "0.2.3" "short version strips leading v"
+    assert_eq "$(plist_value "${app}/Contents/Info.plist" CFBundleVersion)" "0.2.3" "bundle version strips leading v"
 
     local icns_magic
     icns_magic="$(head -c 4 "${app}/Contents/Resources/AppIcon.icns")"
@@ -205,36 +236,48 @@ test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums() {
 
     codesign --verify --deep --strict "${app}"
 
+    local dmg_format
+    dmg_format="$(hdiutil imageinfo "${dmg}" | awk '/Format:/ { print $2; exit }')"
+    assert_eq "${dmg_format}" "UDZO" "compressed DMG format"
+
     (cd "${out_dir}" && shasum -a 256 -c SHA256SUMS.txt >/dev/null)
 
-    local mounted_vol=""
-    cleanup_mount() {
-        if [[ -n "${mounted_vol}" ]] && mount | grep -Fq "on ${mounted_vol} "; then
-            hdiutil detach -quiet "${mounted_vol}" || hdiutil detach -quiet -force "${mounted_vol}" || true
-        fi
-    }
-    trap cleanup_mount EXIT
+    trap cleanup_test_mount EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     local attach_out
     attach_out="$(hdiutil attach -readonly -nobrowse -noverify -noautoopen "${dmg}")"
-    mounted_vol="$(printf '%s\n' "${attach_out}" | awk 'index($0, "/Volumes/") { print substr($0, index($0, "/Volumes/")); exit }')"
-    if [[ -z "${mounted_vol}" || ! -d "${mounted_vol}" ]]; then
+    TEST_MOUNTED_DEV="$(printf '%s\n' "${attach_out}" | awk '/^\/dev\// { print $1; exit }')"
+    TEST_MOUNTED_VOL="$(printf '%s\n' "${attach_out}" | awk 'index($0, "/Volumes/") { print substr($0, index($0, "/Volumes/")); exit }')"
+    if [[ -z "${TEST_MOUNTED_VOL}" || ! -d "${TEST_MOUNTED_VOL}" ]]; then
         echo "  failed to mount produced DMG" >&2
         return 1
     fi
-    assert_file_exists "${mounted_vol}/Code Buddy.app/Contents/MacOS/code-buddy"
-    assert_file_exists "${mounted_vol}/Code Buddy.app/Contents/Resources/AppIcon.icns"
-    assert_file_exists "${mounted_vol}/.background/background.tiff"
-    assert_file_exists "${mounted_vol}/.VolumeIcon.icns"
-    if [[ ! -L "${mounted_vol}/Applications" ]]; then
+
+    assert_file_exists "${TEST_MOUNTED_VOL}/Code Buddy.app/Contents/MacOS/code-buddy"
+    assert_file_exists "${TEST_MOUNTED_VOL}/Code Buddy.app/Contents/Resources/AppIcon.icns"
+    assert_file_exists "${TEST_MOUNTED_VOL}/.background/background.tiff"
+    assert_file_exists "${TEST_MOUNTED_VOL}/.VolumeIcon.icns"
+
+    codesign --verify --deep --strict "${TEST_MOUNTED_VOL}/Code Buddy.app"
+
+    local tiff_dirs
+    tiff_dirs="$(tiffutil -info "${TEST_MOUNTED_VOL}/.background/background.tiff" | grep -c '^Directory at')"
+    assert_eq "${tiff_dirs}" "2" "Retina TIFF contains both 1x and 2x directories"
+
+    local finder_info
+    finder_info="$(xattr -px com.apple.FinderInfo "${TEST_MOUNTED_VOL}" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
+    assert_contains "${finder_info}" "0400" "mounted DMG has custom-icon FinderInfo flag"
+
+    if [[ ! -L "${TEST_MOUNTED_VOL}/Applications" ]]; then
         echo "  expected Applications symlink inside mounted DMG" >&2
         return 1
     fi
-    assert_eq "$(readlink "${mounted_vol}/Applications")" "/Applications" "Applications symlink target"
+    assert_eq "$(readlink "${TEST_MOUNTED_VOL}/Applications")" "/Applications" "Applications symlink target"
 
-    hdiutil detach -quiet "${mounted_vol}"
-    mounted_vol=""
-    trap - EXIT
+    cleanup_test_mount
+    trap - EXIT INT TERM
 }
 
 test_package_dmg_require_signing_fails_closed() {
@@ -256,13 +299,10 @@ test_package_dmg_require_signing_fails_closed() {
             --out-dir "${out_dir}" \
             --require-signing > /dev/null 2>"${err_file}" || status=$?
 
-    if [[ "${status}" -eq 0 ]]; then
-        echo "  expected --require-signing without CODE_BUDDY_SIGN_IDENTITY to fail" >&2
-        return 1
-    fi
+    assert_eq "${status}" "1" "missing identity exit code"
     assert_contains "$(cat "${err_file}")" "CODE_BUDDY_SIGN_IDENTITY" "missing identity error"
-    if [[ -e "${out_dir}/CodeBuddy-0.2.3-arm64.dmg" ]]; then
-        echo "  expected no DMG written on preflight failure" >&2
+    if [[ -e "${out_dir}" ]]; then
+        echo "  expected out_dir untouched on preflight failure" >&2
         return 1
     fi
 
@@ -282,11 +322,12 @@ test_package_dmg_require_signing_fails_closed() {
             --out-dir "${out_dir}" \
             --require-signing > /dev/null 2>"${err_file2}" || status=$?
 
-    if [[ "${status}" -eq 0 ]]; then
-        echo "  expected --require-signing without notary creds to fail" >&2
+    assert_eq "${status}" "1" "missing notary creds exit code"
+    assert_contains "$(cat "${err_file2}")" "APPLE_NOTARY_" "missing notary creds error"
+    if [[ -e "${out_dir}" ]]; then
+        echo "  expected out_dir untouched on notary preflight failure" >&2
         return 1
     fi
-    assert_contains "$(cat "${err_file2}")" "APPLE_NOTARY_" "missing notary creds error"
 }
 
 test_package_dmg_signed_mode_invokes_codesign_notary_stapler_spctl() {
@@ -302,22 +343,27 @@ test_package_dmg_signed_mode_invokes_codesign_notary_stapler_spctl() {
 
     cat > "${mock_bin}/codesign" <<EOF
 #!/usr/bin/env bash
-printf 'codesign %s\n' "\$*" >> "${log_file}"
+{ printf 'codesign'; for a in "\$@"; do printf ' [%s]' "\$a"; done; printf '\n'; } >> "${log_file}"
 exit 0
 EOF
     cat > "${mock_bin}/xcrun" <<EOF
 #!/usr/bin/env bash
-printf 'xcrun %s\n' "\$*" >> "${log_file}"
+{ printf 'xcrun'; for a in "\$@"; do printf ' [%s]' "\$a"; done; printf '\n'; } >> "${log_file}"
+if [[ "\${1:-}" == "notarytool" && "\${2:-}" == "submit" ]]; then
+    printf '{"id":"sub-123","status":"%s"}\n' "\${MOCK_NOTARY_STATUS:-Accepted}"
+elif [[ "\${1:-}" == "notarytool" && "\${2:-}" == "log" ]]; then
+    printf '{"issues":[{"message":"mock rejection"}]}\n'
+fi
 exit 0
 EOF
     cat > "${mock_bin}/spctl" <<EOF
 #!/usr/bin/env bash
-printf 'spctl %s\n' "\$*" >> "${log_file}"
+{ printf 'spctl'; for a in "\$@"; do printf ' [%s]' "\$a"; done; printf '\n'; } >> "${log_file}"
 exit 0
 EOF
     chmod 0755 "${mock_bin}/codesign" "${mock_bin}/xcrun" "${mock_bin}/spctl"
 
-    # Case 1: App Store Connect API key env vars
+    # Case 1: App Store Connect API key env vars + exact ordered sequence
     CI=true \
     CODE_BUDDY_TMPDIR="${dir}/tmp1" \
     CODE_BUDDY_CODESIGN_BIN="${mock_bin}/codesign" \
@@ -335,20 +381,35 @@ EOF
             --out-dir "${dir}/out1" \
             --require-signing >/dev/null
 
-    local calls
-    calls="$(cat "${log_file}")"
-    assert_contains "${calls}" "codesign --force --deep --options runtime --timestamp --sign Developer ID Application: Test (TEAM123)" "sign app"
-    assert_contains "${calls}" "codesign --force --timestamp --sign Developer ID Application: Test (TEAM123)" "sign dmg"
-    assert_contains "${calls}" "xcrun notarytool submit" "notarytool submit"
-    assert_contains "${calls}" "--key ${fake_key} --key-id KEY123 --issuer ISSUER123 --wait" "notarytool API key flags"
-    assert_contains "${calls}" "xcrun stapler staple" "stapler staple"
-    assert_contains "${calls}" "codesign --verify --deep --strict" "codesign verify"
-    assert_contains "${calls}" "spctl --assess --type execute" "spctl app assess"
-    assert_contains "${calls}" "spctl --assess --type open" "spctl dmg assess"
+    local line_num=0
+    local expected_ordered=(
+        "codesign [--force] [--deep] [--options] [runtime] [--timestamp] [--sign] [Developer ID Application: Test (TEAM123)]"
+        "codesign [--verify] [--deep] [--strict]"
+        "codesign [--force] [--timestamp] [--sign] [Developer ID Application: Test (TEAM123)]"
+        "codesign [--verify] [--deep] [--strict]"
+        "xcrun [notarytool] [submit]"
+        "xcrun [stapler] [staple]"
+        "xcrun [stapler] [staple]"
+        "xcrun [stapler] [validate]"
+        "xcrun [stapler] [validate]"
+        "spctl [--assess] [--type] [execute] [--verbose=2]"
+        "spctl [--assess] [--type] [open] [--context] [context:primary-signature] [--verbose=2]"
+    )
+    local actual_lines=()
+    while IFS= read -r line; do
+        actual_lines+=("${line}")
+    done < "${log_file}"
+    assert_eq "${#actual_lines[@]}" "${#expected_ordered[@]}" "signed workflow call count"
+    for line_num in "${!expected_ordered[@]}"; do
+        assert_contains "${actual_lines[${line_num}]}" "${expected_ordered[${line_num}]}" "ordered call #$((line_num + 1))"
+    done
+    assert_contains "${actual_lines[4]}" "[--key] [${fake_key}] [--key-id] [KEY123] [--issuer] [ISSUER123] [--wait] [--output-format] [json]" "notarytool API key flags"
+    assert_contains "${actual_lines[5]}" "CodeBuddy-1.0.0-arm64.dmg]" "staple dmg"
+    assert_contains "${actual_lines[6]}" "Code Buddy.app]" "staple app"
     assert_file_exists "${dir}/out1/CodeBuddy-1.0.0-arm64.dmg"
     (cd "${dir}/out1" && shasum -a 256 -c SHA256SUMS.txt >/dev/null)
 
-    # Case 2: Keychain profile auth
+    # Case 2: Keychain profile auth omits API key flags
     : > "${log_file}"
     CI=true \
     CODE_BUDDY_TMPDIR="${dir}/tmp2" \
@@ -367,25 +428,95 @@ EOF
             --out-dir "${dir}/out2" \
             --require-signing >/dev/null
 
+    local calls
     calls="$(cat "${log_file}")"
-    assert_contains "${calls}" "--keychain-profile code-buddy-notary --wait" "notarytool keychain profile"
+    assert_contains "${calls}" "[--keychain-profile] [code-buddy-notary] [--wait] [--output-format] [json]" "notarytool keychain profile"
+    assert_not_contains "${calls}" "[--key]" "keychain profile omits --key"
+
+    # Case 3: Rejected notarization (status=Invalid) fails closed and fetches notarytool log
+    : > "${log_file}"
+    local reject_status=0
+    local reject_err="${dir}/reject.err"
+    CI=true \
+    MOCK_NOTARY_STATUS="Invalid" \
+    CODE_BUDDY_TMPDIR="${dir}/tmp3" \
+    CODE_BUDDY_CODESIGN_BIN="${mock_bin}/codesign" \
+    CODE_BUDDY_XCRUN_BIN="${mock_bin}/xcrun" \
+    CODE_BUDDY_SPCTL_BIN="${mock_bin}/spctl" \
+    CODE_BUDDY_SIGN_IDENTITY="Developer ID Application: Test (TEAM123)" \
+    APPLE_NOTARY_KEYCHAIN_PROFILE="code-buddy-notary" \
+        "${REPO_ROOT}/scripts/package-dmg.sh" \
+            --no-build \
+            --bin "${dummy_bin}" \
+            --version "1.0.2" \
+            --out-dir "${dir}/out3" \
+            --require-signing >/dev/null 2>"${reject_err}" || reject_status=$?
+    assert_eq "${reject_status}" "1" "rejected notarization exit code"
+    assert_contains "$(cat "${log_file}")" "xcrun [notarytool] [log] [sub-123]" "fetches notarytool log on rejection"
+    if [[ -e "${dir}/out3/CodeBuddy-1.0.2-arm64.dmg" ]]; then
+        echo "  expected no DMG published on rejected notarization" >&2
+        return 1
+    fi
 }
 
-test_package_dmg_rejects_invalid_version() {
+test_package_dmg_default_build_and_cli_validation() {
     local dir="$1"
+    local fake_bin="${dir}/fake-bin"
+    local fake_target="${dir}/cargo-target"
+    local cargo_log="${dir}/cargo.log"
+    mkdir -p "${fake_bin}" "${fake_target}/release"
+
+    cat > "${fake_bin}/cargo" <<EOF
+#!/usr/bin/env bash
+printf 'cargo %s\n' "\$*" >> "${cargo_log}"
+if [[ "\${1:-}" == "metadata" ]]; then
+    printf '{"target_directory":"%s"}\n' "${fake_target}"
+    exit 0
+fi
+cp /usr/bin/true "${fake_target}/release/code-buddy"
+chmod 0755 "${fake_target}/release/code-buddy"
+exit 0
+EOF
+    chmod 0755 "${fake_bin}/cargo"
+
+    CI=true \
+    CODE_BUDDY_TMPDIR="${dir}/tmp" \
+    CODE_BUDDY_CARGO_BIN="${fake_bin}/cargo" \
+    CODE_BUDDY_PRECOMPILED_SHADERS="0" \
+        "${REPO_ROOT}/scripts/package-dmg.sh" \
+            --out-dir "${dir}/out" >/dev/null
+
+    local expected_version
+    expected_version="$(awk '/^\[workspace\.package\]/{f=1;next}/^\[/{f=0}f && /^version/{gsub(/.*=[[:space:]]*"/,"");gsub(/".*/,"");print;exit}' "${REPO_ROOT}/Cargo.toml")"
+    assert_file_exists "${dir}/out/CodeBuddy-${expected_version}-arm64.dmg"
+    assert_contains "$(cat "${cargo_log}")" "cargo build --release --bin code-buddy" "default build invoked cargo"
+
+    # Reject invalid version, leading-dash version, empty option value, and regular-file --out-dir
     local dummy_bin="${dir}/code-buddy"
     cp /usr/bin/true "${dummy_bin}"
     chmod 0755 "${dummy_bin}"
 
     local status=0
-    CI=true \
-    CODE_BUDDY_TMPDIR="${dir}/tmp" \
-        "${REPO_ROOT}/scripts/package-dmg.sh" \
-            --no-build \
-            --bin "${dummy_bin}" \
-            --version "../escape" \
-            --out-dir "${dir}/out" >/dev/null 2>&1 || status=$?
-    assert_eq "${status}" "2" "invalid version exit code"
+    CI=true CODE_BUDDY_TMPDIR="${dir}/tmp" \
+        "${REPO_ROOT}/scripts/package-dmg.sh" --no-build --bin "${dummy_bin}" --version "../escape" --out-dir "${dir}/bad1" >/dev/null 2>&1 || status=$?
+    assert_eq "${status}" "2" "path traversal version exit code"
+
+    status=0
+    CI=true CODE_BUDDY_TMPDIR="${dir}/tmp" \
+        "${REPO_ROOT}/scripts/package-dmg.sh" --no-build --bin "${dummy_bin}" --version "--no-build" --out-dir "${dir}/bad2" >/dev/null 2>&1 || status=$?
+    assert_eq "${status}" "2" "leading-dash version exit code"
+
+    status=0
+    CI=true CODE_BUDDY_TMPDIR="${dir}/tmp" \
+        "${REPO_ROOT}/scripts/package-dmg.sh" --no-build --bin "${dummy_bin}" --version "" --out-dir "${dir}/bad3" >/dev/null 2>&1 || status=$?
+    assert_eq "${status}" "2" "empty --version exit code"
+
+    local not_a_dir="${dir}/existing-file"
+    printf 'file' > "${not_a_dir}"
+    status=0
+    CI=true CODE_BUDDY_TMPDIR="${dir}/tmp" \
+        "${REPO_ROOT}/scripts/package-dmg.sh" --no-build --bin "${dummy_bin}" --version "0.1.0" --out-dir "${not_a_dir}" >/dev/null 2>&1 || status=$?
+    assert_eq "${status}" "1" "regular file --out-dir exit code"
 }
 
 if [[ "${1:-}" == "--run-single" ]]; then
@@ -399,7 +530,9 @@ TEST_ROOT="$(mktemp -d "${TMP_BASE}/code-buddy-pkg-tests.XXXXXX")"
 cleanup() {
     rm -rf "${TEST_ROOT}"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 run_test test_gitignore_ignores_dist
 run_test test_bash_syntax_packaging_scripts
@@ -409,7 +542,7 @@ run_test test_docs_logo_committed_and_readme_references_it
 run_test test_package_dmg_ad_hoc_no_build_produces_valid_app_dmg_and_checksums
 run_test test_package_dmg_require_signing_fails_closed
 run_test test_package_dmg_signed_mode_invokes_codesign_notary_stapler_spctl
-run_test test_package_dmg_rejects_invalid_version
+run_test test_package_dmg_default_build_and_cli_validation
 
 printf '\nSummary: %d passed, %d failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"
 if [[ "${FAIL_COUNT}" -ne 0 ]]; then

@@ -54,7 +54,7 @@ Code Buddy follows the pull-only workflow (`mini` builds and publishes into giti
 
 ## macOS App Bundle & `.dmg` Packaging
 
-Package an Apple Silicon `Code Buddy.app` (`dev.constdecimalserrno.code-buddy`), compressed `CodeBuddy-<version>-arm64.dmg` (with Option B vector `AppIcon.icns`, Retina `.background/background.tiff`, `/Applications` symlink, and volume icon), and `SHA256SUMS.txt` into gitignored `dist/`:
+Package an Apple Silicon `Code Buddy.app` (`dev.constdecimalserrno.code-buddy`), compressed `CodeBuddy-<version>-arm64.dmg` (with Terminal Buddy vector `AppIcon.icns`, Retina `.background/background.tiff`, `/Applications` symlink, and volume icon), and `SHA256SUMS.txt` into gitignored `dist/`:
 
 ```bash
 # Local ad-hoc signed .app + .dmg
@@ -64,7 +64,7 @@ Package an Apple Silicon `Code Buddy.app` (`dev.constdecimalserrno.code-buddy`),
 ./scripts/package-dmg.sh --no-build --bin play-kit/code-buddy --version 0.1.0 --out-dir dist
 
 # Regenerate docs/logo.png and AppIcon.iconset + Retina DMG backgrounds
-swift scripts/icon.swift --ad-hoc /Volumes/Tabletop/.tmp/code-buddy-icon docs/logo.png
+swift scripts/icon.swift --ad-hoc "${TMPDIR:-/Volumes/Tabletop/.tmp}/code-buddy-icon" docs/logo.png
 
 # Run the icon + DMG packaging test suite
 ./scripts/test-package-dmg.sh
