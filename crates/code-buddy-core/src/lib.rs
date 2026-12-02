@@ -15,6 +15,7 @@ mod runtime;
 mod selection;
 mod session_backend;
 mod session_persistence;
+mod simd;
 mod state_detector;
 mod telemetry;
 mod terminal;

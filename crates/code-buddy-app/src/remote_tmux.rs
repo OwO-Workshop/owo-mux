@@ -1818,7 +1818,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     if bound.awaiting_capture_sync {
                         return;
                     }
-                    let clean_bytes = bound.passthrough.feed(&bytes);
+                    let clean_bytes = bound.passthrough.feed(bytes);
                     if !clean_bytes.is_empty() {
                         self.emit_output(session_id, clean_bytes);
                     }
