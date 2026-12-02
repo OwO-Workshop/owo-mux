@@ -621,9 +621,9 @@ pub fn encode_alt_scroll_bytes(delta_lines: isize, application_cursor_keys: bool
 /// Gesture that initiated a click-to-position cursor request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClickCursorTrigger {
-    /// Plain unmodified zero-drag single click (subject to OSC 133 prompt gating when shell integration is active).
+    /// Plain unmodified zero-drag single click (subject to OSC 133 / verified Layer 2 TUI prompt-box gating).
     PlainClick,
-    /// Explicit `Option+Click` override anywhere on the cursor's active logical line.
+    /// Explicit `Option+Click` override across a detected prompt region or the cursor's active logical line.
     OptionClick,
 }
 
