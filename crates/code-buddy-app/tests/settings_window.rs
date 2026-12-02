@@ -1,0 +1,216 @@
+use code_buddy_app::build_app_menus;
+use code_buddy_app::settings_window::{
+    SETTINGS_PREVIEW_MAX_ICONS, SETTINGS_WINDOW_HEIGHT_PX, SETTINGS_WINDOW_WIDTH_PX,
+    SettingsWindowKeyAction, apply_startup_app_settings, pack_preview_strip,
+    resolve_settings_window_key, should_animate_settings_previews,
+};
+use code_buddy_core::{
+    AppSettings, BuddyIconId, BuddyStateController, CockpitRuntime, DefaultSidebarMode, Host,
+    HostId, IconPackId, KeyModifiers, PanelSlot, SimSessionBackend, SimTerminalBackend,
+    StandardBuddy, TerminalSize, ThemeColors, ThemePreset,
+};
+use gpui::{MenuItem, SystemMenuType};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// Returns `KeyModifiers` with all flags cleared.
+fn no_mods() -> KeyModifiers {
+    KeyModifiers {
+        control: false,
+        alt: false,
+        shift: false,
+        platform: false,
+    }
+}
+
+/// Returns `KeyModifiers` with only macOS Command (`platform`) pressed.
+fn cmd_only() -> KeyModifiers {
+    KeyModifiers {
+        platform: true,
+        ..no_mods()
+    }
+}
+
+#[test]
+fn settings_window_key_handler_closes_on_plain_escape_and_cmd_w_only() {
+    assert_eq!(
+        resolve_settings_window_key("escape", no_mods()),
+        SettingsWindowKeyAction::Close
+    );
+    assert_eq!(
+        resolve_settings_window_key("w", cmd_only()),
+        SettingsWindowKeyAction::Close
+    );
+    assert_eq!(
+        resolve_settings_window_key("W", cmd_only()),
+        SettingsWindowKeyAction::Close
+    );
+
+    assert_eq!(
+        resolve_settings_window_key(
+            "escape",
+            KeyModifiers {
+                shift: true,
+                ..no_mods()
+            }
+        ),
+        SettingsWindowKeyAction::Ignore
+    );
+    assert_eq!(
+        resolve_settings_window_key("escape", cmd_only()),
+        SettingsWindowKeyAction::Ignore
+    );
+    assert_eq!(
+        resolve_settings_window_key("w", no_mods()),
+        SettingsWindowKeyAction::Ignore
+    );
+    assert_eq!(
+        resolve_settings_window_key(
+            "w",
+            KeyModifiers {
+                control: true,
+                ..no_mods()
+            }
+        ),
+        SettingsWindowKeyAction::Ignore
+    );
+    assert_eq!(
+        resolve_settings_window_key(
+            "w",
+            KeyModifiers {
+                shift: true,
+                ..cmd_only()
+            }
+        ),
+        SettingsWindowKeyAction::Ignore
+    );
+    assert_eq!(
+        resolve_settings_window_key(
+            "w",
+            KeyModifiers {
+                alt: true,
+                ..cmd_only()
+            }
+        ),
+        SettingsWindowKeyAction::Ignore
+    );
+    assert_eq!(
+        resolve_settings_window_key(",", cmd_only()),
+        SettingsWindowKeyAction::Ignore
+    );
+    assert_eq!(
+        resolve_settings_window_key("q", cmd_only()),
+        SettingsWindowKeyAction::Ignore
+    );
+}
+
+#[test]
+fn pack_preview_strip_dynamically_covers_every_registered_icon_pack() {
+    assert_eq!(SETTINGS_WINDOW_WIDTH_PX, 520.0);
+    assert_eq!(SETTINGS_WINDOW_HEIGHT_PX, 480.0);
+    assert!(should_animate_settings_previews(true));
+    assert!(!should_animate_settings_previews(false));
+
+    for pack in IconPackId::ALL {
+        let all_icons = pack.icons();
+        let strip = pack_preview_strip(pack);
+        assert!(!strip.icons.is_empty());
+        assert!(strip.icons.len() <= SETTINGS_PREVIEW_MAX_ICONS);
+        assert_eq!(strip.icons.len() + strip.overflow_count, all_icons.len());
+        assert_eq!(strip.icons, &all_icons[..strip.icons.len()]);
+    }
+}
+
+#[test]
+fn macos_application_menu_includes_settings_services_and_separators() {
+    let menus = build_app_menus();
+    assert_eq!(menus.len(), 1);
+    let app_menu = &menus[0];
+    assert_eq!(app_menu.name.as_ref(), "Code Buddy");
+    assert_eq!(app_menu.items.len(), 7);
+
+    assert!(matches!(
+        &app_menu.items[0],
+        MenuItem::Action { name, .. } if name.as_ref() == "Settings…"
+    ));
+    assert!(matches!(&app_menu.items[1], MenuItem::Separator));
+    assert!(matches!(
+        &app_menu.items[2],
+        MenuItem::Action { name, .. } if name.as_ref() == "Reset Panel Layout"
+    ));
+    assert!(matches!(&app_menu.items[3], MenuItem::Separator));
+    assert!(matches!(
+        &app_menu.items[4],
+        MenuItem::SystemMenu(os_menu)
+            if os_menu.name.as_ref() == "Services"
+                && os_menu.menu_type == SystemMenuType::Services
+    ));
+    assert!(matches!(&app_menu.items[5], MenuItem::Separator));
+    assert!(matches!(
+        &app_menu.items[6],
+        MenuItem::Action { name, .. } if name.as_ref() == "Quit Code Buddy"
+    ));
+}
+
+#[test]
+fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> TestResult {
+    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let mut runtime = CockpitRuntime::new(
+        local_host,
+        SimSessionBackend::new(),
+        TerminalSize::new_clamped(80, 24, 8, 18),
+        |size| Ok(SimTerminalBackend::new(size)),
+    );
+    let mut buddies = BuddyStateController::new();
+
+    let custom_settings = AppSettings {
+        icon_pack: IconPackId::CodeBuddyStandard,
+        theme_preset: ThemePreset::Catppuccin,
+        show_inline_buddies: false,
+        default_sidebar_mode: DefaultSidebarMode::Hidden,
+    };
+    let (preset, colors) =
+        apply_startup_app_settings(&mut runtime, &mut buddies, &custom_settings)?;
+
+    assert_eq!(buddies.active_pack(), IconPackId::CodeBuddyStandard);
+    assert_eq!(preset, ThemePreset::Catppuccin);
+    assert_eq!(colors, ThemeColors::from_preset(ThemePreset::Catppuccin));
+    assert!(
+        !runtime
+            .controller()
+            .is_panel_visible(PanelSlot::BuddiesSliver)
+    );
+    assert!(!runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+    let condensed_settings = AppSettings {
+        icon_pack: IconPackId::FitnessFrenzy,
+        theme_preset: ThemePreset::SlateLight,
+        show_inline_buddies: true,
+        default_sidebar_mode: DefaultSidebarMode::Condensed,
+    };
+    let (preset2, colors2) =
+        apply_startup_app_settings(&mut runtime, &mut buddies, &condensed_settings)?;
+    assert_eq!(buddies.active_pack(), IconPackId::FitnessFrenzy);
+    assert_eq!(preset2, ThemePreset::SlateLight);
+    assert_eq!(colors2, ThemeColors::from_preset(ThemePreset::SlateLight));
+    assert!(
+        runtime
+            .controller()
+            .is_panel_visible(PanelSlot::BuddiesSliver)
+    );
+    assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+    let session_id =
+        runtime.spawn_session(&HostId::new("mbp"), "Work".into(), None, Vec::new(), None)?;
+    buddies.set_icon_override(
+        session_id,
+        BuddyIconId::CodeBuddyStandard(StandardBuddy::Orbit),
+    );
+    buddies.set_note(session_id, Some("ship #107".into()))?;
+    assert!(buddies.has_sprite_override(session_id));
+
+    buddies.clear_all_sprite_overrides();
+    assert!(!buddies.has_sprite_override(session_id));
+    assert_eq!(buddies.note_override(session_id), Some("ship #107"));
+    Ok(())
+}

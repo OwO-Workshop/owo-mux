@@ -27,8 +27,8 @@ pub(crate) use artifact_webview::{
 pub(crate) use buddies_sliver::{
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
     KeepAlivePanelProps, active_builtin_icon_for_session, apply_buddy_picker_sprite,
-    render_buddy_character_picker, render_keep_alive_popover, select_buddy_picker_pack,
-    toggle_buddy_character_picker,
+    render_buddy_character_picker, render_keep_alive_popover, resolve_icon_sprite_source,
+    select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 pub(crate) use sidebar::render_sidebar_panel;
 pub(crate) use tickets::{TicketsPanelState, render_tickets_tab_content};

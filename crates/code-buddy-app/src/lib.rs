@@ -12,6 +12,7 @@ mod macos_power;
 pub mod macos_qos;
 mod panels;
 mod remote_tmux;
+pub mod settings_window;
 mod sidebar_rename;
 pub mod standard_pack;
 mod terminal_canvas;
@@ -19,11 +20,13 @@ mod theme;
 pub mod wakeup;
 mod worktree_dispatch;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
-    App, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
-    WindowOptions, actions, prelude::*, px, size,
+    AnyWindowHandle, App, Application, Bounds, Entity, KeyBinding, Menu, MenuItem, SystemMenuType,
+    TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, actions, prelude::*, px, size,
 };
 
 pub use cockpit_shell::CockpitShell;
@@ -42,6 +45,7 @@ pub use remote_tmux::{
     RemoteConnectionStatus, RemoteTmuxOptions, RemoteTmuxSessionBackend, TmuxTransport,
     TmuxTransportConnection, parse_tmux_version, probe_local_tmux_binary_from,
 };
+pub use settings_window::SettingsWindow;
 pub use sidebar_rename::{InlineRenameOutcome, InlineSessionRename, MAX_SESSION_TITLE_CHARS};
 pub use wakeup::{WakeupReceiver, WakeupSignal, wakeup_channel};
 pub use worktree_dispatch::{
@@ -51,7 +55,23 @@ pub use worktree_dispatch::{
     discover_remote_git_repo_from_dir, prepare_worktree_for_host, shell_single_quote,
 };
 
-actions!(code_buddy, [QuitApp, ResetLayout]);
+actions!(code_buddy, [QuitApp, ResetLayout, OpenSettings]);
+
+/// Builds the canonical macOS application menu bar for Code Buddy.
+pub fn build_app_menus() -> Vec<Menu> {
+    vec![Menu {
+        name: "Code Buddy".into(),
+        items: vec![
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Reset Panel Layout", ResetLayout),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Quit Code Buddy", QuitApp),
+        ],
+    }]
+}
 
 /// Runtime launch options controlling the desktop app's `0o600` Unix control socket.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -69,29 +89,19 @@ pub fn launch_app() {
 
 /// Launches the native macOS GPUI Code Buddy desktop window with explicit `LaunchOptions`.
 ///
-/// Binds global menu actions (`Cmd+Q`, `Cmd+Shift+0`), opens a centered
-/// `CockpitShell` window, hooks `sessions.json` persistence, `tmux -C` client detach, and
-/// `control.sock` cleanup on app quit, and exits if window creation fails.
+/// Binds global menu actions (`Cmd+,`, `Cmd+Q`, `Cmd+Shift+0`), opens a centered
+/// `CockpitShell` window, wires the single-instance native Settings window lifecycle, hooks
+/// `sessions.json` persistence, `tmux -C` client detach, and `control.sock` cleanup on app quit,
+/// and exits if window creation fails.
 pub fn launch_app_with_options(options: LaunchOptions) {
     Application::new().run(move |cx: &mut App| {
         cx.bind_keys([
+            KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("cmd-shift-0", ResetLayout, None),
         ]);
         cx.on_action(|_: &QuitApp, cx| cx.quit());
-        cx.set_menus(vec![Menu {
-            name: "Code Buddy".into(),
-            items: vec![
-                MenuItem::action("Reset Panel Layout", ResetLayout),
-                MenuItem::action("Quit Code Buddy", QuitApp),
-            ],
-        }]);
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+        cx.set_menus(build_app_menus());
 
         let bounds = Bounds::centered(
             None,
@@ -102,6 +112,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             cx,
         );
 
+        let mut cockpit_entity: Option<Entity<CockpitShell>> = None;
         let open_result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -113,12 +124,48 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             },
             |window, cx| {
                 cx.activate(true);
-                cx.new(|cx| CockpitShell::new_with_options(options.clone(), window, cx))
+                let entity =
+                    cx.new(|cx| CockpitShell::new_with_options(options.clone(), window, cx));
+                cockpit_entity = Some(entity.clone());
+                entity
             },
         );
 
         match open_result {
             Ok(window_handle) => {
+                let settings_slot: Rc<RefCell<Option<WindowHandle<SettingsWindow>>>> =
+                    Rc::new(RefCell::new(None));
+                if let Some(cockpit) = cockpit_entity {
+                    let slot_for_action = Rc::clone(&settings_slot);
+                    cx.on_action(move |_: &OpenSettings, cx| {
+                        let cockpit_for_defer = cockpit.clone();
+                        let slot_for_defer = Rc::clone(&slot_for_action);
+                        cx.defer(move |cx| {
+                            settings_window::open_or_focus_settings_window(
+                                &cockpit_for_defer,
+                                &slot_for_defer,
+                                cx,
+                            );
+                        });
+                    });
+                }
+                let slot_for_close = Rc::clone(&settings_slot);
+                cx.on_window_closed(move |cx| {
+                    let windows = cx.windows();
+                    if let Some(settings_handle) = *slot_for_close.borrow()
+                        && !windows.contains(&settings_handle.into())
+                    {
+                        *slot_for_close.borrow_mut() = None;
+                    }
+                    let main_handle: AnyWindowHandle = window_handle.into();
+                    if !windows.contains(&main_handle) {
+                        settings_window::close_settings_window_if_open(&slot_for_close, cx);
+                        cx.quit();
+                    } else if windows.is_empty() {
+                        cx.quit();
+                    }
+                })
+                .detach();
                 // App-level fallback ensures Reset Layout fires even if focus is unset.
                 cx.on_action(move |_: &ResetLayout, cx| {
                     let _ = window_handle.update(cx, |shell, window, cx| {

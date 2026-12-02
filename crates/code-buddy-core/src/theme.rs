@@ -15,6 +15,26 @@ pub enum ThemePreset {
 }
 
 impl ThemePreset {
+    /// Canonical ordered list of all curated theme presets rendered in the Settings window.
+    pub const ALL: [Self; 5] = [
+        Self::Midnight,
+        Self::Nord,
+        Self::Gruvbox,
+        Self::Catppuccin,
+        Self::SlateLight,
+    ];
+
+    /// Human-readable display label rendered on Theme preset swatches in Settings.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Midnight => "Midnight",
+            Self::Nord => "Nord",
+            Self::Gruvbox => "Gruvbox",
+            Self::Catppuccin => "Catppuccin",
+            Self::SlateLight => "Slate Light",
+        }
+    }
+
     /// Parses a case-insensitive preset identifier.
     pub fn parse(raw: &str) -> Result<Self, ControlError> {
         let normalized = raw.trim().to_ascii_lowercase().replace(['_', ' '], "-");

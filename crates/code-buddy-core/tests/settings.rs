@@ -1,0 +1,262 @@
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use code_buddy_core::{
+    AppSettings, DEFAULT_SETTINGS_RELATIVE_PATH, DefaultSidebarMode, IconPackId,
+    SETTINGS_SCHEMA_VERSION, SettingsPersistenceError, ThemePreset, default_config_path,
+    default_settings_path, load_app_settings, load_app_settings_or_default, parse_app_settings,
+    save_app_settings_atomic, serialize_app_settings,
+};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// Monotonic counter keeping temporary test directories unique across parallel test threads.
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+/// RAII temporary directory cleaned up automatically when the test finishes.
+struct TempDir {
+    /// Absolute path to the created temporary directory.
+    path: PathBuf,
+}
+
+impl TempDir {
+    /// Creates a unique temporary directory under `std::env::temp_dir()` with the given `prefix`.
+    fn new(prefix: &str) -> Result<Self, std::io::Error> {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "code-buddy-settings-core-test-{prefix}-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    /// Returns the filesystem path of this temporary directory.
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn defaults_paths_and_theme_preset_metadata_match_contract() {
+    let home = Path::new("/Users/tester");
+    assert_eq!(
+        DEFAULT_SETTINGS_RELATIVE_PATH,
+        "Library/Application Support/code-buddy/settings.json"
+    );
+    assert_eq!(
+        default_settings_path(home),
+        home.join(DEFAULT_SETTINGS_RELATIVE_PATH)
+    );
+    assert_ne!(default_settings_path(home), default_config_path(home));
+    assert_eq!(SETTINGS_SCHEMA_VERSION, 1);
+
+    let defaults = AppSettings::default();
+    assert_eq!(defaults.icon_pack, IconPackId::FitnessFrenzy);
+    assert_eq!(defaults.theme_preset, ThemePreset::Midnight);
+    assert!(defaults.show_inline_buddies);
+    assert_eq!(defaults.default_sidebar_mode, DefaultSidebarMode::Expanded);
+
+    assert_eq!(
+        ThemePreset::ALL,
+        [
+            ThemePreset::Midnight,
+            ThemePreset::Nord,
+            ThemePreset::Gruvbox,
+            ThemePreset::Catppuccin,
+            ThemePreset::SlateLight,
+        ]
+    );
+    assert_eq!(ThemePreset::Midnight.label(), "Midnight");
+    assert_eq!(ThemePreset::Nord.label(), "Nord");
+    assert_eq!(ThemePreset::Gruvbox.label(), "Gruvbox");
+    assert_eq!(ThemePreset::Catppuccin.label(), "Catppuccin");
+    assert_eq!(ThemePreset::SlateLight.label(), "Slate Light");
+
+    assert_eq!(
+        DefaultSidebarMode::ALL,
+        [
+            DefaultSidebarMode::Expanded,
+            DefaultSidebarMode::Condensed,
+            DefaultSidebarMode::Hidden,
+        ]
+    );
+    assert!(DefaultSidebarMode::Expanded.is_sidebar_visible());
+    assert!(DefaultSidebarMode::Condensed.is_sidebar_visible());
+    assert!(!DefaultSidebarMode::Hidden.is_sidebar_visible());
+    assert_eq!(DefaultSidebarMode::Expanded.slug(), "expanded");
+    assert_eq!(DefaultSidebarMode::Condensed.slug(), "condensed");
+    assert_eq!(DefaultSidebarMode::Hidden.slug(), "hidden");
+    assert_eq!(DefaultSidebarMode::Expanded.label(), "Expanded");
+    assert_eq!(DefaultSidebarMode::Condensed.label(), "Condensed");
+    assert_eq!(DefaultSidebarMode::Hidden.label(), "Hidden");
+}
+
+#[test]
+fn settings_serialize_parse_and_atomic_save_round_trip_with_owner_only_permissions() -> TestResult {
+    let dir = TempDir::new("roundtrip")?;
+    let home = dir.path();
+    let settings_path = default_settings_path(home);
+    let config_path = default_config_path(home);
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let sentinel_config = "# user edited config\n[tickets]\n";
+    fs::write(&config_path, sentinel_config)?;
+
+    assert_eq!(load_app_settings(&settings_path)?, None);
+
+    for icon_pack in IconPackId::ALL {
+        for theme_preset in ThemePreset::ALL {
+            for show_inline_buddies in [true, false] {
+                for default_sidebar_mode in DefaultSidebarMode::ALL {
+                    let expected = AppSettings {
+                        icon_pack,
+                        theme_preset,
+                        show_inline_buddies,
+                        default_sidebar_mode,
+                    };
+                    let serialized = serialize_app_settings(&expected);
+                    assert!(serialized.ends_with('\n'));
+                    assert_eq!(parse_app_settings(&serialized)?, expected);
+
+                    save_app_settings_atomic(&settings_path, &expected)?;
+                    assert_eq!(load_app_settings(&settings_path)?, Some(expected));
+
+                    #[cfg(unix)]
+                    {
+                        let mode = fs::metadata(&settings_path)?.permissions().mode() & 0o777;
+                        assert_eq!(mode, 0o600);
+                    }
+                }
+            }
+        }
+    }
+
+    assert_eq!(fs::read_to_string(&config_path)?, sentinel_config);
+    Ok(())
+}
+
+#[test]
+fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() -> TestResult {
+    let with_unknown = r#"{
+        "version": 1,
+        "icon_pack": "code_buddy_standard",
+        "theme_preset": "gruvbox",
+        "show_inline_buddies": false,
+        "default_sidebar_mode": "condensed",
+        "future_toggle": true,
+        "future_nested": {"nested_key": [1, 2, 3]}
+    }"#;
+    let parsed = parse_app_settings(with_unknown)?;
+    assert_eq!(
+        parsed,
+        AppSettings {
+            icon_pack: IconPackId::CodeBuddyStandard,
+            theme_preset: ThemePreset::Gruvbox,
+            show_inline_buddies: false,
+            default_sidebar_mode: DefaultSidebarMode::Condensed,
+        }
+    );
+
+    let minimal = r#"{"version": 1, "theme_preset": "nord"}"#;
+    assert_eq!(
+        parse_app_settings(minimal)?,
+        AppSettings {
+            theme_preset: ThemePreset::Nord,
+            ..AppSettings::default()
+        }
+    );
+
+    let explicit_nulls = r#"{
+        "version": 1,
+        "icon_pack": null,
+        "theme_preset": null,
+        "show_inline_buddies": null,
+        "default_sidebar_mode": null
+    }"#;
+    assert_eq!(parse_app_settings(explicit_nulls)?, AppSettings::default());
+
+    Ok(())
+}
+
+#[test]
+fn settings_parse_returns_typed_errors_and_loader_degrades_gracefully_on_missing_or_corrupt()
+-> TestResult {
+    let dir = TempDir::new("corrupt")?;
+    let missing_path = dir.path().join("does-not-exist.json");
+    assert_eq!(load_app_settings(&missing_path)?, None);
+    let (missing_settings, missing_err) = load_app_settings_or_default(&missing_path);
+    assert_eq!(missing_settings, AppSettings::default());
+    assert_eq!(missing_err, None);
+
+    assert_eq!(
+        parse_app_settings(r#"{"version": 2}"#),
+        Err(SettingsPersistenceError::UnsupportedVersion(2))
+    );
+    assert_eq!(
+        parse_app_settings(r#"{"version": 0}"#),
+        Err(SettingsPersistenceError::UnsupportedVersion(0))
+    );
+    assert!(matches!(
+        parse_app_settings("[]"),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings("{not valid json"),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "show_inline_buddies": "yes"}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "icon_pack": 42}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "icon_pack": "nonexistent_pack"}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "theme_preset": "ultraviolet"}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "default_sidebar_mode": "floating"}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+
+    let corrupt_path = dir.path().join("settings.json");
+    fs::write(&corrupt_path, "{corrupt json!!!")?;
+    assert!(matches!(
+        load_app_settings(&corrupt_path),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    let (fallback_settings, fallback_err) = load_app_settings_or_default(&corrupt_path);
+    assert_eq!(fallback_settings, AppSettings::default());
+    assert!(matches!(
+        fallback_err,
+        Some(SettingsPersistenceError::Parse(_))
+    ));
+
+    let unsupported_path = dir.path().join("future.json");
+    fs::write(&unsupported_path, r#"{"version": 99}"#)?;
+    let (future_settings, future_err) = load_app_settings_or_default(&unsupported_path);
+    assert_eq!(future_settings, AppSettings::default());
+    assert_eq!(
+        future_err,
+        Some(SettingsPersistenceError::UnsupportedVersion(99))
+    );
+
+    Ok(())
+}
