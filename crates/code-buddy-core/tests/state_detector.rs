@@ -655,17 +655,27 @@ fn osc_signal_scanner_matches_byte_by_byte_across_chunk_boundaries_and_caps() {
     over_cap.push(0x07);
     stream.extend_from_slice(&over_cap);
 
+    let mut long_ignored_osc = b"\x1b]9;".to_vec();
+    long_ignored_osc.extend(std::iter::repeat_n(b'm', 8_192 + 256));
+    long_ignored_osc.push(0x07);
+    stream.extend_from_slice(&long_ignored_osc);
+
     let mut exact_dcs = b"\x1bPtmux;\x1b\x1b]9;".to_vec();
-    exact_dcs.extend(std::iter::repeat_n(b'z', 8_192 - 12));
+    exact_dcs.extend(std::iter::repeat_n(b'z', 8_192 - 11));
     exact_dcs.extend_from_slice(b"\x07\x1b\\");
     stream.extend_from_slice(&exact_dcs);
 
     let mut over_dcs = b"\x1bPtmux;\x1b\x1b]9;".to_vec();
-    over_dcs.extend(std::iter::repeat_n(b'w', 8_192));
+    over_dcs.extend(std::iter::repeat_n(b'w', 8_192 - 10));
     over_dcs.extend_from_slice(b"\x07\x1b\\");
     stream.extend_from_slice(&over_dcs);
 
-    stream.extend_from_slice(b"\x1bPignored_dcs_with_can\x18\x07");
+    let mut long_ignored_dcs = b"\x1bPtmux;".to_vec();
+    long_ignored_dcs.extend(std::iter::repeat_n(b'q', 8_192 + 256));
+    long_ignored_dcs.extend_from_slice(b"\x18\x07");
+    stream.extend_from_slice(&long_ignored_dcs);
+
+    stream.extend_from_slice(b"\x1bPshort_dcs_with_can\x18\x07");
     stream.extend_from_slice(
         b"\x1bPtmux;\x1b\x1b]7501;state=done:msg=YWxsIGdvb2Q=\x1b\x1b\\\x1b\\\x1b]133;D;0\x07",
     );

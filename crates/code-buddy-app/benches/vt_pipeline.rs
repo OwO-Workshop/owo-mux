@@ -1,5 +1,6 @@
-//! Microbenchmark for `GhosttyTerminalBackend::feed_bytes` and `OscSignalScanner::feed`
-//! across 10 MiB synthetic ANSI build logs at 8 KiB and 64 KiB chunk sizes.
+//! Microbenchmark for `GhosttyTerminalBackend::feed_bytes`, `OscSignalScanner::feed`, and
+//! `TmuxControlParser::feed` + `TmuxPassthroughUnwrapper::feed` across 10 MiB synthetic corpora
+//! at 8 KiB and 64 KiB chunk sizes.
 
 mod common;
 
@@ -40,12 +41,12 @@ struct PipelineMetrics {
     mib_per_sec: f64,
     /// Median ingestion latency in nanoseconds per kibibyte.
     ns_per_kib: f64,
-    /// Total `TerminalEvent`s parsed across the 10 MiB pass.
+    /// Total decoded events (`TerminalEvent` or `TmuxControlEvent`) parsed across the 10 MiB pass.
     events_emitted: usize,
 }
 
-/// Builds a deterministic `CORPUS_BYTES` buffer by repeating `lines` until full.
-fn build_corpus(lines: &[&[u8]]) -> Vec<u8> {
+/// Builds a deterministic corpus up to `CORPUS_BYTES` by repeating `lines`, optionally stopping on whole lines.
+fn build_corpus(lines: &[&[u8]], truncate_last_line: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(CORPUS_BYTES);
     if lines.is_empty() {
         return out;
@@ -57,6 +58,9 @@ fn build_corpus(lines: &[&[u8]]) -> Vec<u8> {
             break;
         }
         let remaining = CORPUS_BYTES - out.len();
+        if !truncate_last_line && line.len() > remaining {
+            break;
+        }
         let take = remaining.min(line.len());
         out.extend_from_slice(&line[..take]);
         line_idx = (line_idx + 1) % lines.len();
@@ -72,7 +76,7 @@ fn build_plain_ascii_corpus() -> Vec<u8> {
         b"test cockpit_runtime::drains_batched_pty_chunks_in_order ... ok\r\n",
         b"    Finished `release` profile [optimized] target(s) in 4.18s\r\n",
     ];
-    build_corpus(&LINES)
+    build_corpus(&LINES, true)
 }
 
 /// Builds the 10 MiB dense ANSI SGR (24-bit RGB + 256-color + attributes) build log corpus.
@@ -83,7 +87,7 @@ fn build_dense_sgr_corpus() -> Vec<u8> {
         b"  \x1b[38;2;96;165;250m|\x1b[0m \x1b[38;2;244;244;245mlet snapshot = backend.snapshot()?;\x1b[0m \x1b[38;2;167;139;250m// 120x40 grid\x1b[0m\r\n",
         b"\x1b[1;38;2;52;211;153m    Finished\x1b[0m \x1b[3;38;2;203;213;225mrelease\x1b[0m profile [optimized] in \x1b[1;38;2;250;204;21m3.92s\x1b[0m\r\n",
     ];
-    build_corpus(&LINES)
+    build_corpus(&LINES, true)
 }
 
 /// Builds the 10 MiB mixed build log interleaved with OSC 7501, OSC 133, OSC 9;4, and BEL signals.
@@ -96,25 +100,7 @@ fn build_osc_signal_corpus() -> Vec<u8> {
         b"\x1b]7501;state=done:msg=YWxsIHRlc3RzIHBhc3NlZA==\x1b\\\x07\x1b]9;4;0\x07",
         b"\x1b]133;D;0\x07    Finished test suite in 1.12s\r\n",
     ];
-    build_corpus(&LINES)
-}
-
-/// Builds a complete-line `tmux -C` wire corpus of at least `CORPUS_BYTES` bytes without truncating escapes.
-fn build_complete_line_corpus(lines: &[&[u8]]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(CORPUS_BYTES);
-    if lines.is_empty() {
-        return out;
-    }
-    let mut line_idx = 0usize;
-    while out.len() < CORPUS_BYTES {
-        let line = lines[line_idx];
-        if line.is_empty() {
-            break;
-        }
-        out.extend_from_slice(line);
-        line_idx = (line_idx + 1) % lines.len();
-    }
-    out
+    build_corpus(&LINES, true)
 }
 
 /// Builds a 10 MiB `tmux -C` `%output` wire stream carrying plain ASCII build log lines and octal CRLF.
@@ -125,7 +111,7 @@ fn build_tmux_plain_corpus() -> Vec<u8> {
         b"%output %0 test cockpit_runtime::drains_batched_pty_chunks_in_order ... ok\\015\\012\n",
         b"%output %0     Finished release profile [optimized] target(s) in 4.18s\\015\\012\n",
     ];
-    build_complete_line_corpus(&LINES)
+    build_corpus(&LINES, false)
 }
 
 /// Builds a 10 MiB `tmux -C` `%output` wire stream carrying dense octal-escaped ANSI SGR and passthrough OSC frames.
@@ -136,7 +122,7 @@ fn build_tmux_mixed_corpus() -> Vec<u8> {
         b"%extended-output %0 0 : \\033Ptmux;\\033\\033]7501;state=working:progress=50\\007\\033\\134running 42 tests across workspace\\015\\012\n",
         b"%output %0 \\033[1;38;2;52;211;153m    Finished\\033[0m release profile [optimized] in 3.92s\\015\\012\n",
     ];
-    build_complete_line_corpus(&LINES)
+    build_corpus(&LINES, false)
 }
 
 /// Computes `PipelineMetrics` from recorded pass durations and corpus byte length.

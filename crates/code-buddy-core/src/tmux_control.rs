@@ -11,6 +11,9 @@ const TMUX_DCS_CONTROL_ENTRY: &[u8] = b"\x1bP1000p";
 const TMUX_DCS_CONTROL_EXIT: &[u8] = b"\x1b\\";
 /// Upper bound on a single control-mode line (1 MiB) so malformed streams cannot exhaust memory.
 const MAX_TMUX_CONTROL_LINE_BYTES: usize = 1024 * 1024;
+/// Upper bound on retained `TmuxControlParser::line_buffer` heap capacity across lines so a rare
+/// multi-hundred-KiB split line does not pin idle RSS for the lifetime of the connection.
+const MAX_RETAINED_LINE_BUFFER_CAPACITY: usize = 64 * 1024;
 /// Maximum raw input bytes encoded per `send-keys -H` command so large pastes fit tmux command buffers.
 const MAX_SEND_KEYS_HEX_CHUNK_BYTES: usize = 256;
 /// Default `refresh-client -f pause-after=<secs>` threshold preventing chatty panes from stalling Ctrl-C.
@@ -250,8 +253,8 @@ impl TmuxControlParser {
         while cursor < chunk.len() {
             let remaining = &chunk[cursor..];
             match simd::find_byte(remaining, b'\n') {
-                Some(nl_offset) => {
-                    let segment = &remaining[..nl_offset];
+                Some(newline_offset) => {
+                    let segment = &remaining[..newline_offset];
                     if self.line_buffer.is_empty() {
                         if segment.len() > MAX_TMUX_CONTROL_LINE_BYTES {
                             return Err(TmuxProtocolError::LineTooLong {
@@ -260,41 +263,19 @@ impl TmuxControlParser {
                         }
                         parse_complete_line(&mut self.active_block, segment, &mut events)?;
                     } else {
-                        if self
-                            .line_buffer
-                            .len()
-                            .checked_add(segment.len())
-                            .is_none_or(|total| total > MAX_TMUX_CONTROL_LINE_BYTES)
-                        {
-                            self.line_buffer.clear();
-                            return Err(TmuxProtocolError::LineTooLong {
-                                max_bytes: MAX_TMUX_CONTROL_LINE_BYTES,
-                            });
-                        }
-                        self.line_buffer.extend_from_slice(segment);
+                        self.append_to_line_buffer(segment)?;
                         let result = parse_complete_line(
                             &mut self.active_block,
                             &self.line_buffer,
                             &mut events,
                         );
-                        self.line_buffer.clear();
+                        self.clear_line_buffer();
                         result?;
                     }
-                    cursor += nl_offset + 1;
+                    cursor += newline_offset + 1;
                 }
                 None => {
-                    if self
-                        .line_buffer
-                        .len()
-                        .checked_add(remaining.len())
-                        .is_none_or(|total| total > MAX_TMUX_CONTROL_LINE_BYTES)
-                    {
-                        self.line_buffer.clear();
-                        return Err(TmuxProtocolError::LineTooLong {
-                            max_bytes: MAX_TMUX_CONTROL_LINE_BYTES,
-                        });
-                    }
-                    self.line_buffer.extend_from_slice(remaining);
+                    self.append_to_line_buffer(remaining)?;
                     break;
                 }
             }
@@ -302,7 +283,7 @@ impl TmuxControlParser {
 
         // Handle a bare DCS exit sequence (`\x1b\\`) with no trailing newline.
         if self.active_block.is_none() && self.line_buffer.as_slice() == TMUX_DCS_CONTROL_EXIT {
-            self.line_buffer.clear();
+            self.clear_line_buffer();
             events.push(TmuxControlEvent::ControlModeExited);
         }
 
@@ -315,10 +296,36 @@ impl TmuxControlParser {
         if !self.line_buffer.is_empty() {
             let result =
                 parse_complete_line(&mut self.active_block, &self.line_buffer, &mut events);
-            self.line_buffer.clear();
+            self.clear_line_buffer();
             result?;
         }
         Ok(events)
+    }
+
+    /// Appends `segment` to `self.line_buffer` while enforcing `MAX_TMUX_CONTROL_LINE_BYTES`.
+    fn append_to_line_buffer(&mut self, segment: &[u8]) -> Result<(), TmuxProtocolError> {
+        if self
+            .line_buffer
+            .len()
+            .checked_add(segment.len())
+            .is_none_or(|total| total > MAX_TMUX_CONTROL_LINE_BYTES)
+        {
+            self.clear_line_buffer();
+            return Err(TmuxProtocolError::LineTooLong {
+                max_bytes: MAX_TMUX_CONTROL_LINE_BYTES,
+            });
+        }
+        self.line_buffer.extend_from_slice(segment);
+        Ok(())
+    }
+
+    /// Clears `self.line_buffer` while reusing capacity up to `MAX_RETAINED_LINE_BUFFER_CAPACITY`.
+    fn clear_line_buffer(&mut self) {
+        self.line_buffer.clear();
+        if self.line_buffer.capacity() > MAX_RETAINED_LINE_BUFFER_CAPACITY {
+            self.line_buffer
+                .shrink_to(MAX_RETAINED_LINE_BUFFER_CAPACITY);
+        }
     }
 }
 
@@ -494,14 +501,9 @@ impl TmuxPassthroughUnwrapper {
 
 /// Stateless convenience helper unwrapping complete `\x1bPtmux;...\x1b\\` wrappers from a single slice.
 pub fn unwrap_tmux_passthrough_sequences(input: &[u8]) -> Vec<u8> {
-    let Some(first_candidate) = find_passthrough_candidate(input) else {
-        return input.to_vec();
-    };
-    let mut pending = Vec::new();
-    let mut output = Vec::with_capacity(input.len());
-    output.extend_from_slice(&input[..first_candidate]);
-    unwrap_passthrough_into(input, first_candidate, &mut pending, &mut output);
-    output.extend_from_slice(&pending);
+    let mut unwrapper = TmuxPassthroughUnwrapper::new();
+    let mut output = unwrapper.feed(input.to_vec());
+    output.extend_from_slice(&unwrapper.flush());
     output
 }
 
@@ -851,6 +853,9 @@ fn validate_no_control_or_tab_chars(value: &str) -> Result<(), TmuxProtocolError
 }
 
 /// Branchlessly decodes three ASCII octal digits (`\000`..=`\377`) into a byte, returning `None` if invalid or > 255.
+///
+/// Uses intentional unsigned `wrapping_sub(b'0')` so any ASCII byte `< b'0'` wraps into `>= 208`
+/// and fails the bitmask check alongside bytes `> b'3'` / `> b'7'` (`PROG-072`).
 #[inline]
 fn decode_octal_escape(high_ascii: u8, mid_ascii: u8, low_ascii: u8) -> Option<u8> {
     let high = high_ascii.wrapping_sub(b'0');
@@ -1013,11 +1018,12 @@ fn next_header_u64<'a>(
 
 /// Parses a `%output <pane_id> <octal_payload>` notification into `TmuxControlEvent::Output`.
 fn parse_output_notification(rest: &[u8]) -> Result<TmuxControlEvent, TmuxProtocolError> {
-    let space_pos =
-        simd::find_byte(rest, b' ').ok_or_else(|| TmuxProtocolError::MalformedNotification {
+    let space_pos = rest.iter().position(|&byte| byte == b' ').ok_or_else(|| {
+        TmuxProtocolError::MalformedNotification {
             line: format!("%output {}", String::from_utf8_lossy(rest)),
             reason: "missing space separating pane id and payload".into(),
-        })?;
+        }
+    })?;
     let pane_id = std::str::from_utf8(&rest[..space_pos]).map_err(|_| {
         TmuxProtocolError::MalformedNotification {
             line: format!("%output {}", String::from_utf8_lossy(rest)),
@@ -1228,10 +1234,10 @@ fn non_empty_string(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TmuxControlParser, TmuxProtocolError};
+    use super::{MAX_RETAINED_LINE_BUFFER_CAPACITY, TmuxControlParser, TmuxProtocolError};
 
     #[test]
-    fn line_buffer_stays_unallocated_for_complete_lines_and_reuses_capacity_across_splits()
+    fn line_buffer_stays_unallocated_for_complete_lines_reuses_normal_capacity_and_shrinks_spikes()
     -> Result<(), TmuxProtocolError> {
         let mut parser = TmuxControlParser::new();
 
@@ -1240,13 +1246,23 @@ mod tests {
         assert_eq!(parser.line_buffer.capacity(), 0);
 
         assert!(parser.feed(b"%output %0 partial ")?.is_empty());
-        let cap_after_first_half = parser.line_buffer.capacity();
-        assert!(cap_after_first_half > 0);
+        let capacity_after_first_half = parser.line_buffer.capacity();
+        assert!(capacity_after_first_half > 0);
 
         let completed = parser.feed(b"second half\\012\n")?;
         assert_eq!(completed.len(), 1);
         assert!(parser.line_buffer.is_empty());
-        assert!(parser.line_buffer.capacity() >= cap_after_first_half);
+        assert!(parser.line_buffer.capacity() >= capacity_after_first_half);
+
+        let mut large_prefix = b"%output %0 ".to_vec();
+        large_prefix.extend(std::iter::repeat_n(b'a', 256 * 1024));
+        assert!(parser.feed(&large_prefix)?.is_empty());
+        assert!(parser.line_buffer.capacity() > MAX_RETAINED_LINE_BUFFER_CAPACITY);
+
+        let large_completed = parser.feed(b"tail\\012\n")?;
+        assert_eq!(large_completed.len(), 1);
+        assert!(parser.line_buffer.is_empty());
+        assert!(parser.line_buffer.capacity() <= MAX_RETAINED_LINE_BUFFER_CAPACITY);
         Ok(())
     }
 }

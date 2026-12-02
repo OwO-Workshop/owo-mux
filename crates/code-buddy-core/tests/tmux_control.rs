@@ -272,6 +272,18 @@ fn passthrough_unwrapper_returns_owned_buffer_without_reallocation_when_no_wrapp
     let second = unwrapper.feed(b"ux;\x1b\x1b]133;A\x07\x1b\\done".to_vec());
     assert_eq!(second, b"\x1b]133;A\x07done");
     assert!(unwrapper.flush().is_empty());
+
+    let doubled_esc_before_prefix = b"pre\x1b\x1bPtmux;\x1b\x1b]133;B\x07\x1b\\post".to_vec();
+    assert_eq!(
+        unwrapper.feed(doubled_esc_before_prefix),
+        b"pre\x1b\x1b]133;B\x07post"
+    );
+
+    let mut overflow_frame = b"keep\x1bPtmux;\x1b\x1b]9;".to_vec();
+    overflow_frame.extend(std::iter::repeat_n(b'x', 16 * 1024));
+    let expected_raw = overflow_frame.clone();
+    assert_eq!(unwrapper.feed(overflow_frame), expected_raw);
+    assert!(unwrapper.flush().is_empty());
 }
 
 #[test]
@@ -318,6 +330,7 @@ fn octal_decoder_roundtrips_all_256_bytes_across_long_literal_runs_and_rejects_b
 #[test]
 fn parser_enforces_exact_line_limit_and_recovers_across_split_and_zero_copy_chunks()
 -> Result<(), TmuxProtocolError> {
+    /// Mirrors `MAX_TMUX_CONTROL_LINE_BYTES` (1 MiB) from `tmux_control`.
     const LIMIT: usize = 1024 * 1024;
     let mut parser = TmuxControlParser::new();
 
@@ -341,6 +354,22 @@ fn parser_enforces_exact_line_limit_and_recovers_across_split_and_zero_copy_chun
     over_with_nl.push(b'\n');
     assert_eq!(
         parser.feed(&over_with_nl),
+        Err(TmuxProtocolError::LineTooLong { max_bytes: LIMIT })
+    );
+
+    let split_chunk_a = vec![b'y'; 600_000];
+    let split_chunk_b = vec![b'y'; 500_000];
+    assert!(parser.feed(&split_chunk_a)?.is_empty());
+    assert_eq!(
+        parser.feed(&split_chunk_b),
+        Err(TmuxProtocolError::LineTooLong { max_bytes: LIMIT })
+    );
+
+    assert!(parser.feed(&split_chunk_a)?.is_empty());
+    let mut split_over_nl = split_chunk_b;
+    split_over_nl.push(b'\n');
+    assert_eq!(
+        parser.feed(&split_over_nl),
         Err(TmuxProtocolError::LineTooLong { max_bytes: LIMIT })
     );
 

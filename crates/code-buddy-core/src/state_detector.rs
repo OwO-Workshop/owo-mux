@@ -92,11 +92,12 @@ impl OscSignalScanner {
         while cursor < bytes.len() {
             match self.state {
                 ScannerState::Ground => {
-                    let Some(rel) = simd::find_any_of_2(&bytes[cursor..], ASCII_ESC, ASCII_BEL)
+                    let Some(match_offset) =
+                        simd::find_any_of_2(&bytes[cursor..], ASCII_ESC, ASCII_BEL)
                     else {
                         break;
                     };
-                    cursor += rel;
+                    cursor += match_offset;
                     if bytes[cursor] == ASCII_ESC {
                         self.state = ScannerState::Escape;
                     } else {
@@ -104,41 +105,33 @@ impl OscSignalScanner {
                     }
                     cursor += 1;
                 }
-                ScannerState::Osc => {
+                ScannerState::Osc | ScannerState::Dcs => {
+                    let ignored_state = if self.state == ScannerState::Osc {
+                        ScannerState::IgnoredOsc
+                    } else {
+                        ScannerState::IgnoredDcs
+                    };
                     let remaining = &bytes[cursor..];
                     match simd::find_lt_u8(remaining, ASCII_CONTROL_LIMIT) {
-                        Some(rel) => {
-                            self.append_control_bytes(&remaining[..rel], ScannerState::IgnoredOsc);
-                            cursor += rel;
+                        Some(match_offset) => {
+                            self.append_control_bytes(&remaining[..match_offset], ignored_state);
+                            cursor += match_offset;
                             self.step_byte(bytes[cursor], out_events, depth);
                             cursor += 1;
                         }
                         None => {
-                            self.append_control_bytes(remaining, ScannerState::IgnoredOsc);
-                            break;
-                        }
-                    }
-                }
-                ScannerState::Dcs => {
-                    let remaining = &bytes[cursor..];
-                    match simd::find_lt_u8(remaining, ASCII_CONTROL_LIMIT) {
-                        Some(rel) => {
-                            self.append_control_bytes(&remaining[..rel], ScannerState::IgnoredDcs);
-                            cursor += rel;
-                            self.step_byte(bytes[cursor], out_events, depth);
-                            cursor += 1;
-                        }
-                        None => {
-                            self.append_control_bytes(remaining, ScannerState::IgnoredDcs);
+                            self.append_control_bytes(remaining, ignored_state);
                             break;
                         }
                     }
                 }
                 ScannerState::IgnoredOsc | ScannerState::IgnoredDcs => {
-                    let Some(rel) = simd::find_lt_u8(&bytes[cursor..], ASCII_CONTROL_LIMIT) else {
+                    let Some(match_offset) =
+                        simd::find_lt_u8(&bytes[cursor..], ASCII_CONTROL_LIMIT)
+                    else {
                         break;
                     };
-                    cursor += rel;
+                    cursor += match_offset;
                     self.step_byte(bytes[cursor], out_events, depth);
                     cursor += 1;
                 }
@@ -156,7 +149,11 @@ impl OscSignalScanner {
 
     /// Appends plain control payload bytes to `self.buffer` or switches to `ignored_state` on cap overflow.
     fn append_control_bytes(&mut self, slice: &[u8], ignored_state: ScannerState) {
-        let remaining_cap = MAX_CONTROL_SEQUENCE_BYTES.saturating_sub(self.buffer.len());
+        let Some(remaining_cap) = MAX_CONTROL_SEQUENCE_BYTES.checked_sub(self.buffer.len()) else {
+            self.buffer.clear();
+            self.state = ignored_state;
+            return;
+        };
         if slice.len() <= remaining_cap {
             self.buffer.extend_from_slice(slice);
         } else {
