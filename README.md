@@ -48,7 +48,7 @@ Code Buddy follows the pull-only workflow (`mini` builds and publishes into giti
 ./scripts/test-ship-and-update.sh
 ```
 
-`./scripts/ship.sh` builds with `RUSTFLAGS="-C target-cpu=apple-m1"` by default (preserving any caller `RUSTFLAGS`) so `mini` M4 release builds run safely across all Apple Silicon Macs (`mbp` M1–M4). When Xcode's Metal Toolchain is installed (`xcodebuild -downloadComponent MetalToolchain`), `ship.sh` automatically passes `--no-default-features` to precompile and embed GPUI's `.metallib` shaders; otherwise it warns and falls back to `runtime-shaders` (set `CODE_BUDDY_PRECOMPILED_SHADERS=1` to require precompiled shaders).
+`./scripts/ship.sh` builds with `RUSTFLAGS="-C target-cpu=apple-m1"` by default (preserving any caller `RUSTFLAGS`) so `mini` M4 release builds run safely across all Apple Silicon Macs (`mbp` M1–M4). When Xcode's Metal Toolchain is installed (`xcodebuild -downloadComponent MetalToolchain`), `ship.sh` automatically passes `-p code-buddy-app --no-default-features` to precompile and embed GPUI's `.metallib` shaders; otherwise it warns and falls back to `runtime-shaders` (set `CODE_BUDDY_PRECOMPILED_SHADERS=1` to require precompiled shaders).
 
 ## Benchmarks & Runtime Telemetry
 
