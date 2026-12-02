@@ -49,6 +49,7 @@ where
     footer_telemetry: HashMap<SessionId, SessionTelemetry>,
     telemetry_dirty_sessions: HashSet<SessionId>,
     idle_shell_sessions: HashSet<SessionId>,
+    last_foreground_job_active: HashMap<SessionId, bool>,
     pending_clipboard_write: Option<String>,
     deferred_errors: Vec<CoreError>,
     terminal_factory: TerminalFactory<T>,
@@ -85,6 +86,7 @@ where
             footer_telemetry: HashMap::new(),
             telemetry_dirty_sessions: HashSet::new(),
             idle_shell_sessions: HashSet::new(),
+            last_foreground_job_active: HashMap::new(),
             pending_clipboard_write: None,
             deferred_errors: Vec::new(),
             terminal_factory,
@@ -229,6 +231,7 @@ where
         self.footer_telemetry.remove(&session_id);
         self.telemetry_dirty_sessions.remove(&session_id);
         self.idle_shell_sessions.remove(&session_id);
+        self.last_foreground_job_active.remove(&session_id);
         let close_result = match self.session_backend.close_session(session_id) {
             Ok(()) | Err(CoreError::UnknownSession(_)) => Ok(()),
             Err(err) => Err(err),
@@ -399,8 +402,16 @@ where
 
     /// Scrolls the active Session's terminal viewport.
     pub fn scroll_active_viewport(&mut self, scroll: TerminalScroll) -> Result<(), CoreError> {
-        if let Some(terminal) = self.active_terminal_mut() {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(());
+        };
+        if let Some(terminal) = self.terminals.get_mut(&active_id) {
             terminal.scroll_viewport(scroll)?;
+            let scrolled_toward_bottom = matches!(scroll, TerminalScroll::Bottom)
+                || matches!(scroll, TerminalScroll::Delta(delta) if delta > 0);
+            if scrolled_toward_bottom {
+                self.telemetry_dirty_sessions.insert(active_id);
+            }
         }
         Ok(())
     }
@@ -480,6 +491,7 @@ where
                     };
                     self.reported_focus.remove(&session_id);
                     self.idle_shell_sessions.remove(&session_id);
+                    self.last_foreground_job_active.remove(&session_id);
                     let telemetry_result = self.clear_session_telemetry(session_id).map(|_| ());
                     let status_result = self.sync_session_status(session_id, status).map(|_| ());
                     telemetry_result.and(status_result)
@@ -492,6 +504,8 @@ where
                         Some(detector) => detector.on_backend_error(),
                         None => SessionStatus::Error,
                     };
+                    self.idle_shell_sessions.remove(&session_id);
+                    let _ = self.clear_session_telemetry(session_id);
                     let _ = self.sync_session_status(session_id, status);
                     Err(CoreError::backend(format!("session {session_id}"), message))
                 }
@@ -699,7 +713,7 @@ where
         }
     }
 
-    /// Polls throttled Layer 2 process liveness, 1 Hz working directories, and silence timers for all non-exited Sessions at `now_ms`.
+    /// Polls throttled Layer 2 process liveness, 1 Hz working directories, throttled footer telemetry, and silence timers for all non-exited Sessions at `now_ms`.
     fn poll_liveness_and_timers(&mut self, now_ms: u64) -> Result<bool, CoreError> {
         if self.controller.sessions().is_empty() {
             return Ok(false);
@@ -720,13 +734,9 @@ where
             self.last_working_directory_poll_ms = Some(now_ms);
         }
 
-        let should_poll_telemetry = !self.telemetry_dirty_sessions.is_empty()
-            && self
-                .last_telemetry_poll_ms
-                .is_none_or(|last| now_ms.saturating_sub(last) >= TELEMETRY_POLL_INTERVAL_MS);
-        if should_poll_telemetry {
-            self.last_telemetry_poll_ms = Some(now_ms);
-        }
+        let telemetry_interval_elapsed = self
+            .last_telemetry_poll_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= TELEMETRY_POLL_INTERVAL_MS);
 
         let session_ids: Vec<SessionId> = self
             .controller
@@ -736,6 +746,7 @@ where
             .collect();
 
         let mut changed = false;
+        let mut ran_telemetry_poll = false;
         let mut first_error: Option<CoreError> = None;
         for session_id in session_ids {
             let is_exited = self
@@ -760,8 +771,15 @@ where
                 None
             };
             if let Some(liveness) = liveness {
+                let previous_foreground_active = self
+                    .last_foreground_job_active
+                    .insert(session_id, liveness.foreground_job_active);
                 if liveness.foreground_job_active {
-                    self.idle_shell_sessions.remove(&session_id);
+                    if previous_foreground_active == Some(false)
+                        && self.idle_shell_sessions.remove(&session_id)
+                    {
+                        self.telemetry_dirty_sessions.insert(session_id);
+                    }
                 } else {
                     self.idle_shell_sessions.insert(session_id);
                     match self.clear_session_telemetry(session_id) {
@@ -772,7 +790,11 @@ where
                 }
             }
 
-            if should_poll_telemetry {
+            if telemetry_interval_elapsed
+                && self.telemetry_dirty_sessions.contains(&session_id)
+                && !self.idle_shell_sessions.contains(&session_id)
+            {
+                ran_telemetry_poll = true;
                 match self.poll_session_footer_telemetry(session_id) {
                     Ok(updated) => changed |= updated,
                     Err(err) if first_error.is_none() => first_error = Some(err),
@@ -795,6 +817,10 @@ where
                 Err(err) if first_error.is_none() => first_error = Some(err),
                 Err(_) => {}
             }
+        }
+
+        if ran_telemetry_poll {
+            self.last_telemetry_poll_ms = Some(now_ms);
         }
 
         match first_error {
@@ -915,10 +941,9 @@ where
 
     /// Scans the bottom visible rows of a dirty non-idle Session for Layer 2 footer telemetry.
     fn poll_session_footer_telemetry(&mut self, session_id: SessionId) -> Result<bool, CoreError> {
-        if !self.telemetry_dirty_sessions.remove(&session_id) {
-            return Ok(false);
-        }
-        if self.idle_shell_sessions.contains(&session_id) {
+        if !self.telemetry_dirty_sessions.contains(&session_id)
+            || self.idle_shell_sessions.contains(&session_id)
+        {
             return Ok(false);
         }
         if self
@@ -926,12 +951,17 @@ where
             .get(&session_id)
             .is_some_and(|osc| osc.context_used_percent.is_some() && osc.active_subagents.is_some())
         {
+            self.telemetry_dirty_sessions.remove(&session_id);
             return Ok(false);
         }
         let Some(terminal) = self.terminals.get_mut(&session_id) else {
             return Ok(false);
         };
+        if !terminal.is_viewport_at_bottom()? {
+            return Ok(false);
+        }
         let tail_lines = terminal.tail_visible_lines(FOOTER_TELEMETRY_TAIL_ROWS)?;
+        self.telemetry_dirty_sessions.remove(&session_id);
         let parsed = parse_footer_telemetry(&tail_lines);
         if parsed.is_empty() {
             self.footer_telemetry.remove(&session_id);
@@ -970,7 +1000,11 @@ where
         };
         terminal.feed_bytes(bytes)?;
         let terminal_events = terminal.drain_events();
-        if !bytes.is_empty() {
+        let is_exited = self
+            .detectors
+            .get(&session_id)
+            .is_some_and(SessionStateDetector::is_exited);
+        if !bytes.is_empty() && !is_exited {
             self.telemetry_dirty_sessions.insert(session_id);
         }
         let mut first_error: Option<CoreError> = None;
@@ -1032,9 +1066,12 @@ where
                     self.clear_session_telemetry(session_id).map(|_| ())
                 }
                 TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandExecuted) => {
+                    let clear_result = self.clear_session_telemetry(session_id).map(|_| ());
                     self.idle_shell_sessions.remove(&session_id);
-                    self.telemetry_dirty_sessions.insert(session_id);
-                    Ok(())
+                    if !is_exited {
+                        self.telemetry_dirty_sessions.insert(session_id);
+                    }
+                    clear_result
                 }
                 TerminalEvent::TitleChanged(_)
                 | TerminalEvent::Bell

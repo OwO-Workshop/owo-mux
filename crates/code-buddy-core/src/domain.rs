@@ -118,9 +118,9 @@ impl SessionStatus {
     }
 }
 
-/// Context usage percentage threshold at or above which utilization is classified as `Moderate` (orange).
+/// Context usage percentage threshold at or above which utilization is classified as `Moderate` (orange; matches the `< 30%` green / `30–59%` orange split).
 pub const CONTEXT_USAGE_MODERATE_THRESHOLD_PERCENT: u8 = 30;
-/// Context usage percentage threshold at or above which utilization is classified as `High` (red).
+/// Context usage percentage threshold at or above which utilization is classified as `High` (red; flags sessions approaching auto-compact at `>= 60%`).
 pub const CONTEXT_USAGE_HIGH_THRESHOLD_PERCENT: u8 = 60;
 
 /// Color-coding bucket for a Session's live context window utilization percentage.

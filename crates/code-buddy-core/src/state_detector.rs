@@ -25,6 +25,8 @@ pub const OUTPUT_BURST_THRESHOLD_BYTES: usize = 16;
 const MAX_CONTROL_SEQUENCE_BYTES: usize = 8_192;
 /// Maximum valid percentage for OSC 7501 and OSC 9;4 progress indicators.
 const MAX_PROGRESS_PERCENT: u8 = 100;
+/// Maximum valid percentage for OSC 7501 `ctx=<0..=100>` context window usage reports.
+const MAX_CONTEXT_PERCENT: u8 = 100;
 /// ASCII Escape byte (`ESC`).
 const ASCII_ESC: u8 = 0x1B;
 /// ASCII Bell byte (`BEL`), used both as standalone bell and as an OSC terminator.
@@ -330,14 +332,19 @@ fn parse_osc_7501(payload: &str, out_events: &mut Vec<TerminalEvent>) {
                 message = decode_osc_7501_message(value);
             }
             "ctx" => {
-                if let Ok(parsed) = value.parse::<u8>()
-                    && parsed <= MAX_PROGRESS_PERCENT
+                if !value.is_empty()
+                    && value.bytes().all(|byte| byte.is_ascii_digit())
+                    && let Ok(parsed) = value.parse::<u8>()
+                    && parsed <= MAX_CONTEXT_PERCENT
                 {
                     context_used_percent = Some(parsed);
                 }
             }
             "subagents" => {
-                if let Ok(parsed) = value.parse::<u16>() {
+                if !value.is_empty()
+                    && value.bytes().all(|byte| byte.is_ascii_digit())
+                    && let Ok(parsed) = value.parse::<u16>()
+                {
                     active_subagents = Some(parsed);
                 }
             }

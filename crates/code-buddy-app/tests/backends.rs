@@ -825,5 +825,11 @@ fn ghostty_tail_visible_lines_reads_bottom_rows_and_preserves_snapshot() -> Resu
     let snapshot = terminal.snapshot()?;
     assert_eq!(snapshot.rows, 12);
     assert_eq!(snapshot.cols, 80);
+
+    assert!(terminal.is_viewport_at_bottom()?);
+    terminal.scroll_viewport(code_buddy_core::TerminalScroll::Top)?;
+    assert!(!terminal.is_viewport_at_bottom()?);
+    terminal.scroll_viewport(code_buddy_core::TerminalScroll::Bottom)?;
+    assert!(terminal.is_viewport_at_bottom()?);
     Ok(())
 }

@@ -153,9 +153,12 @@ fn render_inline_buddy_sprite(
         .into_any_element()
 }
 
-/// Renders a compact color-coded context window % pill (green < 30%, orange 30..=59%, red >= 60%).
-fn render_context_usage_badge(percent: u8, colors: ThemeColors) -> impl IntoElement {
-    let badge_color = context_usage_color(ContextUsageLevel::from_percent(percent), colors);
+/// Renders a compact bordered telemetry pill shared by context % and active subagent chips (`RULE-027`).
+fn render_telemetry_badge(
+    label: String,
+    accent_color: u32,
+    colors: ThemeColors,
+) -> impl IntoElement {
     div()
         .flex_shrink_0()
         .whitespace_nowrap()
@@ -163,29 +166,12 @@ fn render_context_usage_badge(percent: u8, colors: ThemeColors) -> impl IntoElem
         .rounded_sm()
         .bg(rgb(colors.bg_window))
         .border_1()
-        .border_color(rgb(badge_color))
+        .border_color(rgb(accent_color))
         .text_size(px(BUDDY_META_FONT_PX))
         .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(badge_color))
-        .child(format!("{percent}%"))
-}
-
-/// Renders a compact active subagent count chip shown when a Session has one or more running subagents.
-fn render_active_subagents_badge(count: u16, colors: ThemeColors) -> impl IntoElement {
-    div()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px_1()
-        .rounded_sm()
-        .bg(rgb(colors.bg_window))
-        .border_1()
-        .border_color(rgb(colors.border_accent))
-        .text_size(px(BUDDY_META_FONT_PX))
-        .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(colors.border_accent))
-        .child(format!("⚡{count}"))
+        .text_color(rgb(accent_color))
+        .child(label)
 }
 
 /// Renders the Left Sidebar Panel listing Hosts, live Sessions with inline animated Buddies, and footer controls.
@@ -381,13 +367,28 @@ pub(crate) fn render_sidebar_panel(
                 .min_w_0()
                 .w_full();
             if has_badge_row {
-                let mut badge_row = div().flex().items_center().gap_1().min_w_0().w_full();
+                let mut badge_row = div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .w_full()
+                    .overflow_hidden();
                 if let Some(percent) = context_percent {
-                    badge_row = badge_row.child(render_context_usage_badge(percent, colors));
+                    let level_color =
+                        context_usage_color(ContextUsageLevel::from_percent(percent), colors);
+                    badge_row = badge_row.child(render_telemetry_badge(
+                        format!("{percent}%"),
+                        level_color,
+                        colors,
+                    ));
                 }
                 if let Some(subagent_count) = active_subagents {
-                    badge_row =
-                        badge_row.child(render_active_subagents_badge(subagent_count, colors));
+                    badge_row = badge_row.child(render_telemetry_badge(
+                        format!("⚡{subagent_count}"),
+                        colors.border_accent,
+                        colors,
+                    ));
                 }
                 if let Some(badge_label) = lid_safe_badge {
                     badge_row = badge_row.child(render_lid_safe_badge(badge_label, true, colors));

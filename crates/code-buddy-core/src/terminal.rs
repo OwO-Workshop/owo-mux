@@ -326,7 +326,12 @@ pub trait TerminalBackend {
         })
     }
 
-    /// Extracts up to the bottom `max_rows` trimmed visible text lines ending at the last non-empty row.
+    /// Returns `true` when the viewport is pinned to the live bottom active area (not scrolled up into history).
+    fn is_viewport_at_bottom(&self) -> Result<bool, CoreError> {
+        Ok(true)
+    }
+
+    /// Extracts up to the bottom `max_rows` trimmed visible text lines ending at the last non-empty row, clamping the start row at 0 when fewer lines exist.
     fn tail_visible_lines(&mut self, max_rows: usize) -> Result<Vec<String>, CoreError> {
         if max_rows == 0 {
             return Ok(Vec::new());

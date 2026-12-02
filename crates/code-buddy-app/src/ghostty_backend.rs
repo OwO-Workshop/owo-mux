@@ -102,7 +102,7 @@ impl GhosttyTerminalBackend {
     }
 }
 
-/// Reads trimmed UTF-8 text lines for viewport rows `[start_row, end_row)` without color or style FFI calls.
+/// Reads trimmed UTF-8 text lines for viewport rows `[start_row, end_row)` without color or style FFI calls, clamping empty ranges to zero capacity.
 fn extract_row_range_text<'a>(
     row_iter: &mut RowIterator,
     cell_iter: &mut CellIterator,
@@ -326,6 +326,13 @@ impl TerminalBackend for GhosttyTerminalBackend {
         })
     }
 
+    fn is_viewport_at_bottom(&self) -> Result<bool, CoreError> {
+        self.terminal
+            .is_viewport_active()
+            .map_err(|err| CoreError::backend("ghostty viewport active", err.to_string()))
+    }
+
+    /// Clamps bottom-tail and fallback upper-slice row bounds at 0 when fewer than `max_rows` rows exist.
     fn tail_visible_lines(&mut self, max_rows: usize) -> Result<Vec<String>, CoreError> {
         if max_rows == 0 {
             return Ok(Vec::new());
@@ -358,7 +365,7 @@ impl TerminalBackend for GhosttyTerminalBackend {
             .count();
 
         if trailing_empty == 0 || start_row == 0 {
-            let end = tail_lines.len().saturating_sub(trailing_empty);
+            let end = tail_lines.len() - trailing_empty;
             return Ok(tail_lines[..end].to_vec());
         }
 

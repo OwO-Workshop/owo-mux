@@ -41,9 +41,13 @@ fn relative_luminance(rgb: TerminalRgb) -> f64 {
 }
 
 fn wcag_contrast_ratio(a: u32, b: u32) -> f64 {
-    let la = relative_luminance(rgb_from_hex(a));
-    let lb = relative_luminance(rgb_from_hex(b));
-    let (lighter, darker) = if la >= lb { (la, lb) } else { (lb, la) };
+    let luminance_a = relative_luminance(rgb_from_hex(a));
+    let luminance_b = relative_luminance(rgb_from_hex(b));
+    let (lighter, darker) = if luminance_a >= luminance_b {
+        (luminance_a, luminance_b)
+    } else {
+        (luminance_b, luminance_a)
+    };
     (lighter + 0.05) / (darker + 0.05)
 }
 
@@ -68,7 +72,7 @@ fn context_usage_level_classifies_all_threshold_boundaries() {
 
 #[test]
 fn footer_parser_extracts_context_percent_across_all_agent_formats() {
-    let cases: [(&str, Option<u8>); 16] = [
+    let cases: [(&str, Option<u8>); 20] = [
         ("opus 4.6 │ ctx 27% │ main", Some(27)),
         ("claude │ ctx: 42% │ ready", Some(42)),
         ("agy │ ctx 27.4% │ 0m", Some(27)),
@@ -85,6 +89,10 @@ fn footer_parser_extracts_context_percent_across_all_agent_formats() {
         ("context left: 40%", Some(60)),
         ("gpt-5.4 high · 62% left · ~/code", Some(38)),
         ("context: 25% left", Some(75)),
+        ("ctx 73% left", Some(27)),
+        ("ctx: 25% left", Some(75)),
+        ("ctx left: 18%", Some(82)),
+        ("context left (at 12:30): 18%", Some(82)),
     ];
 
     for (line, expected) in cases {
@@ -98,19 +106,22 @@ fn footer_parser_extracts_context_percent_across_all_agent_formats() {
 
 #[test]
 fn footer_parser_extracts_subagent_counts_across_all_agent_formats() {
-    let cases: [(&str, Option<u16>); 13] = [
+    let cases: [(&str, Option<u16>); 16] = [
         ("opus │ ctx 27% │ 2 subagents", Some(2)),
         ("1 subagent running", Some(1)),
         ("0 subagents", Some(0)),
         ("subagent: 1", Some(1)),
         ("subagents: 4", Some(4)),
         ("opus │ ctx 34% │ sub 3", Some(3)),
+        ("opus │ ctx 34% │ sub: 3", Some(3)),
         ("2 local agents · ↓ to manage", Some(2)),
         ("1 local agent", Some(1)),
         ("3 task agents", Some(3)),
         ("2 background agents", Some(2)),
         ("4 running agents", Some(4)),
         ("2 active agents", Some(2)),
+        ("2 running subagents", Some(2)),
+        ("opus │ ctx 27% │ 2 agents", Some(2)),
         ("5 agents", Some(5)),
     ];
 
@@ -141,12 +152,19 @@ fn footer_parser_prefers_bottom_rows_and_rejects_scrollback_false_positives() {
 
     let false_positives = [
         "/dev/disk3s1 85% used /Volumes/Tabletop",
+        "| /dev/disk3s1 | 85% used |",
+        "• Disk is 85% used",
         "Battery: 40% left",
+        "context left │ cpu: 90%",
         "sub 2 from total",
         "myctx 45%",
         "ctx 101%",
         "ctx 100.5%",
         "ctx -5%",
+        "Fixed a race between 2 agents",
+        "I spawned 3 agents to review",
+        "1 agent per worktree",
+        "1,002 agents",
         "v2 agents",
         "-3 agents",
         "1.5 agents",
@@ -180,7 +198,7 @@ fn osc_7501_parses_standalone_combined_chunked_and_tmux_dcs_telemetry() -> Resul
     );
 
     terminal.feed_bytes(
-        b"\x1b]7501;state=working:ctx=67:subagents=3\x07\x1bPtmux;\x1b\x1b]7501;ctx=100:subagents=0\x07\x1b\\\x1b]7501;ctx=101:subagents=99999\x07",
+        b"\x1b]7501;state=working:ctx=67:subagents=3\x07\x1bPtmux;\x1b\x1b]7501;ctx=100:subagents=0\x07\x1b\\\x1b]7501;ctx=101:subagents=99999\x07\x1b]7501;ctx=+42:subagents=+2\x07",
     )?;
     assert_eq!(
         terminal.drain_events(),
@@ -551,5 +569,100 @@ fn theme_presets_expose_high_contrast_context_warn_token() -> Result<(), CoreErr
     let reply = mcp.handle_json_line(req);
     assert!(reply.is_some(), "expected JSON-RPC reply from set_theme");
     assert_eq!(mcp.backend().theme_colors().context_warn, 0xFF7700);
+    Ok(())
+}
+
+#[test]
+fn runtime_re_dirties_on_idle_to_active_transition_clears_on_error_and_rejects_unknown_session()
+-> Result<(), CoreError> {
+    let mut controller =
+        code_buddy_core::CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
+    let missing_id = code_buddy_core::SessionId::new(999);
+    assert_eq!(
+        controller.set_session_telemetry(
+            missing_id,
+            SessionTelemetry {
+                context_used_percent: Some(42),
+                active_subagents: Some(1),
+            }
+        ),
+        Err(CoreError::UnknownSession(missing_id))
+    );
+
+    let mut runtime = build_sim_runtime()?;
+    let session_id = runtime.spawn_local_session("claude".into(), None)?;
+
+    runtime.session_backend_mut().set_liveness(
+        session_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: false,
+        }),
+    )?;
+    let _ = runtime.pump_events_at(1_000)?;
+
+    runtime.session_backend_mut().push_output(
+        session_id,
+        b"opus \xe2\x94\x82 ctx 44% \xe2\x94\x82 2 subagents\r\n".to_vec(),
+    )?;
+    let _ = runtime.pump_events_at(1_100)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.telemetry),
+        Some(SessionTelemetry::default())
+    );
+
+    runtime.session_backend_mut().set_liveness(
+        session_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+    assert!(runtime.pump_events_at(1_600)?);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.telemetry),
+        Some(SessionTelemetry {
+            context_used_percent: Some(44),
+            active_subagents: Some(2),
+        })
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]7501;ctx=80:subagents=3\x07".to_vec())?;
+    assert!(runtime.pump_events_at(1_700)?);
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]133;C\x07\x1b[2Jworking...\r\n".to_vec())?;
+    assert!(runtime.pump_events_at(2_200)?);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.telemetry),
+        Some(SessionTelemetry::default())
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]7501;ctx=65\x07".to_vec())?;
+    assert!(runtime.pump_events_at(2_300)?);
+    runtime
+        .session_backend_mut()
+        .push_error(session_id, "pty disconnect")?;
+    let err = runtime.pump_events_at(2_400);
+    assert!(err.is_err());
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.telemetry),
+        Some(SessionTelemetry::default())
+    );
+
     Ok(())
 }
