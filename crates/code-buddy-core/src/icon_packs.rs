@@ -1,3 +1,4 @@
+use crate::agent_detect::DetectedAgentKind;
 use crate::buddies::{BuddyError, parse_species_name, species_index};
 use crate::domain::{BuddySpecies, Session};
 
@@ -33,6 +34,14 @@ const CODE_BUDDY_STANDARD_ICONS: [BuddyIconId; StandardBuddy::ALL.len()] = [
     BuddyIconId::CodeBuddyStandard(StandardBuddy::Ghost),
 ];
 
+/// Built-in Agent (Auto) icons exposed via `IconPackId::Agent::icons()`.
+const AGENT_ICONS: [BuddyIconId; DetectedAgentKind::ALL.len()] = [
+    BuddyIconId::Agent(DetectedAgentKind::ClaudeCode),
+    BuddyIconId::Agent(DetectedAgentKind::GeminiAntigravity),
+    BuddyIconId::Agent(DetectedAgentKind::Codex),
+    BuddyIconId::Agent(DetectedAgentKind::Shell),
+];
+
 /// Borrowed Session metadata passed into `IconPackId::resolve_default_icon` so context-driven
 /// packs (such as the live `"Agent"` auto-detect pack) plug in without changing call sites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,7 +57,7 @@ impl<'a> SessionIconContext<'a> {
     pub fn from_session(session: &'a Session) -> Self {
         Self {
             title: session.title.as_str(),
-            detected_agent: None,
+            detected_agent: Some(session.detected_agent.slug()),
         }
     }
 }
@@ -61,17 +70,20 @@ pub enum IconPackId {
     FitnessFrenzy,
     /// Friendly anti-aliased geometric companions rendered via analytical SDFs (Grokbot / Muse vibe).
     CodeBuddyStandard,
+    /// Context-driven pack that morphs live to match the coding agent running in each Session.
+    Agent,
 }
 
 impl IconPackId {
     /// Ordered list of every registered icon pack rendered in pickers and Settings strips.
-    pub const ALL: [Self; 2] = [Self::FitnessFrenzy, Self::CodeBuddyStandard];
+    pub const ALL: [Self; 3] = [Self::FitnessFrenzy, Self::CodeBuddyStandard, Self::Agent];
 
     /// Zero-based index matching `IconPackId::ALL`.
     pub const fn index(self) -> usize {
         match self {
             Self::FitnessFrenzy => 0,
             Self::CodeBuddyStandard => 1,
+            Self::Agent => 2,
         }
     }
 
@@ -80,6 +92,7 @@ impl IconPackId {
         match self {
             Self::FitnessFrenzy => "fitness_frenzy",
             Self::CodeBuddyStandard => "code_buddy_standard",
+            Self::Agent => "agent",
         }
     }
 
@@ -88,6 +101,7 @@ impl IconPackId {
         match self {
             Self::FitnessFrenzy => "Fitness Frenzy",
             Self::CodeBuddyStandard => "Code Buddy",
+            Self::Agent => "Agent (Auto)",
         }
     }
 
@@ -96,6 +110,7 @@ impl IconPackId {
         match self {
             Self::FitnessFrenzy => &FITNESS_FRENZY_ICONS,
             Self::CodeBuddyStandard => &CODE_BUDDY_STANDARD_ICONS,
+            Self::Agent => &AGENT_ICONS,
         }
     }
 
@@ -103,7 +118,7 @@ impl IconPackId {
     pub fn resolve_default_icon(
         self,
         slot_index: usize,
-        _ctx: &SessionIconContext<'_>,
+        ctx: &SessionIconContext<'_>,
     ) -> BuddyIconId {
         match self {
             Self::FitnessFrenzy => {
@@ -111,6 +126,13 @@ impl IconPackId {
             }
             Self::CodeBuddyStandard => {
                 BuddyIconId::CodeBuddyStandard(StandardBuddy::from_sequence(slot_index))
+            }
+            Self::Agent => {
+                let kind = ctx
+                    .detected_agent
+                    .and_then(|raw| DetectedAgentKind::parse(raw).ok())
+                    .unwrap_or(DetectedAgentKind::Shell);
+                BuddyIconId::Agent(kind)
             }
         }
     }
@@ -123,6 +145,7 @@ impl IconPackId {
         match normalized.as_str() {
             "fitnessfrenzy" => Ok(Self::FitnessFrenzy),
             "codebuddystandard" | "codebuddy" | "standard" => Ok(Self::CodeBuddyStandard),
+            "agent" | "agentauto" | "auto" => Ok(Self::Agent),
             _ => Err(BuddyError::UnknownIconPack(raw.trim().to_string())),
         }
     }
@@ -241,17 +264,21 @@ pub enum BuddyIconId {
     FitnessFrenzy(BuddySpecies),
     /// Anti-aliased geometric companion from the Code Buddy Standard pack.
     CodeBuddyStandard(StandardBuddy),
+    /// Live auto-detected coding agent or shell icon from the Agent pack.
+    Agent(DetectedAgentKind),
 }
 
 impl BuddyIconId {
     /// Total count of built-in icons across all packs, sizing flat O(1) sprite-atlas caches.
-    pub const TOTAL_COUNT: usize = BuddySpecies::ALL.len() + StandardBuddy::ALL.len();
+    pub const TOTAL_COUNT: usize =
+        BuddySpecies::ALL.len() + StandardBuddy::ALL.len() + DetectedAgentKind::ALL.len();
 
     /// Returns the owning `IconPackId` for this icon.
     pub const fn pack(self) -> IconPackId {
         match self {
             Self::FitnessFrenzy(_) => IconPackId::FitnessFrenzy,
             Self::CodeBuddyStandard(_) => IconPackId::CodeBuddyStandard,
+            Self::Agent(_) => IconPackId::Agent,
         }
     }
 
@@ -261,6 +288,7 @@ impl BuddyIconId {
         match self {
             Self::FitnessFrenzy(species) => species_index(species),
             Self::CodeBuddyStandard(buddy) => BuddySpecies::ALL.len() + buddy.index(),
+            Self::Agent(kind) => BuddySpecies::ALL.len() + StandardBuddy::ALL.len() + kind.index(),
         }
     }
 
@@ -269,6 +297,7 @@ impl BuddyIconId {
         match self {
             Self::FitnessFrenzy(species) => species.frame_count(),
             Self::CodeBuddyStandard(buddy) => buddy.frame_count(),
+            Self::Agent(kind) => kind.frame_count(),
         }
     }
 
@@ -277,14 +306,16 @@ impl BuddyIconId {
         match self {
             Self::FitnessFrenzy(species) => species.label(),
             Self::CodeBuddyStandard(buddy) => buddy.label(),
+            Self::Agent(kind) => kind.label(),
         }
     }
 
-    /// Character slug within its pack (for example `"mumbo"` or `"squircle"`).
+    /// Character slug within its pack (for example `"mumbo"`, `"squircle"`, or `"claude_code"`).
     pub const fn slug(self) -> &'static str {
         match self {
             Self::FitnessFrenzy(species) => species.slug(),
             Self::CodeBuddyStandard(buddy) => buddy.slug(),
+            Self::Agent(kind) => kind.slug(),
         }
     }
 
@@ -310,6 +341,9 @@ impl BuddyIconId {
             IconPackId::CodeBuddyStandard => StandardBuddy::parse(raw_character)
                 .map(Self::CodeBuddyStandard)
                 .map_err(|_| BuddyError::UnknownIconId(trimmed.to_string())),
+            IconPackId::Agent => DetectedAgentKind::parse(raw_character)
+                .map(Self::Agent)
+                .map_err(|_| BuddyError::UnknownIconId(trimmed.to_string())),
         }
     }
 
@@ -317,7 +351,7 @@ impl BuddyIconId {
     pub const fn as_fitness_frenzy(self) -> Option<BuddySpecies> {
         match self {
             Self::FitnessFrenzy(species) => Some(species),
-            Self::CodeBuddyStandard(_) => None,
+            Self::CodeBuddyStandard(_) | Self::Agent(_) => None,
         }
     }
 }
@@ -326,7 +360,7 @@ impl BuddyIconId {
 pub(crate) fn normalize_identifier(raw: &str) -> String {
     raw.trim()
         .chars()
-        .filter(|ch| !matches!(ch, '-' | '_' | ' ' | '.'))
+        .filter(|ch| !matches!(ch, '-' | '_' | ' ' | '.' | '(' | ')'))
         .map(|ch| ch.to_ascii_lowercase())
         .collect()
 }

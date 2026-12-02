@@ -7,8 +7,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use code_buddy_core::{
-    CoreError, DEFAULT_FALLBACK_LOGIN_SHELL, SessionBackend, SessionId, SessionOutputEvent,
-    SessionProcessLiveness, SessionSpawnConfig, TerminalSize,
+    CoreError, DEFAULT_FALLBACK_LOGIN_SHELL, INTERACTIVE_SHELL_COMMANDS, SessionBackend, SessionId,
+    SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig, TerminalSize,
+    is_idle_shell_command,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -41,8 +42,6 @@ const OSC7_CWD_FRESHNESS_WINDOW: Duration = Duration::from_secs(10);
 const POSIX_EIO_ERRNO: i32 = 5;
 /// POSIX `ESRCH` (errno 3 on macOS/BSD), returned when signaling an already-exited child process.
 const POSIX_ESRCH_ERRNO: i32 = 3;
-/// Interactive shell executable basenames where `tcgetpgrp == shell_pid` or `pane_current_command` means the prompt is idle.
-const INTERACTIVE_SHELL_NAMES: [&str; 4] = ["zsh", "bash", "fish", "sh"];
 /// Fallback UTF-8 locale applied when both `LANG` and `LC_ALL` are absent (`PROG-051`, `RULE-027`).
 pub(crate) const DEFAULT_UTF8_LANG: &str = "en_US.UTF-8";
 /// Truecolor hint advertised to local shells and isolated `tmux` servers (`PROG-051`, `RULE-027`).
@@ -57,14 +56,6 @@ pub(crate) const SCRUBBED_PARENT_ENV_VARS: [&str; 5] = [
     "TERM_PROGRAM_VERSION",
     "ITERM_SESSION_ID",
 ];
-
-/// Returns `true` when `command` names an idle interactive shell (`zsh`, `bash`, `fish`, `sh`, with optional leading `-` or path).
-pub(crate) fn is_idle_interactive_shell_command(command: &str) -> bool {
-    let trimmed = command.trim();
-    let basename = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    let normalized = basename.strip_prefix('-').unwrap_or(basename);
-    INTERACTIVE_SHELL_NAMES.contains(&normalized)
-}
 
 /// Shared master PTY handle allowing safe resizing on the main thread and off-thread `tcgetpgrp` probing.
 type SharedMasterPty = Arc<Mutex<Box<dyn MasterPty + Send>>>;
@@ -94,6 +85,8 @@ struct PtyProbeState {
     cached_liveness: HashMap<SessionId, SessionProcessLiveness>,
     /// Latest probed or OSC 7-refreshed working directory keyed by `SessionId`.
     cached_cwds: HashMap<SessionId, String>,
+    /// Latest probed foreground process name (`proc_name(tcgetpgrp)`) keyed by `SessionId`.
+    cached_foreground_commands: HashMap<SessionId, String>,
     /// Flag instructing the background probe thread to exit cleanly on backend `Drop`.
     shutdown: bool,
     /// Session requesting an immediate priority probe after spawn or Enter submission.
@@ -547,6 +540,7 @@ impl SessionBackend for LocalPtySessionBackend {
                     .retain(|target| target.session_id != session_id);
                 guard.cached_liveness.remove(&session_id);
                 guard.cached_cwds.remove(&session_id);
+                guard.cached_foreground_commands.remove(&session_id);
                 cvar.notify_one();
             }
         }
@@ -662,6 +656,14 @@ impl SessionBackend for LocalPtySessionBackend {
             .ok()
             .and_then(|guard| guard.cached_cwds.get(&session_id).cloned())
     }
+
+    #[cfg(target_os = "macos")]
+    fn session_foreground_command(&self, session_id: SessionId) -> Option<String> {
+        let (lock, _) = &*self.probe_state;
+        lock.lock()
+            .ok()
+            .and_then(|guard| guard.cached_foreground_commands.get(&session_id).cloned())
+    }
 }
 
 impl Drop for LocalPtySessionBackend {
@@ -690,6 +692,18 @@ impl Drop for LocalPtySessionBackend {
             }
         }
     }
+}
+
+/// Output returned by one background local PTY OS probe pass (`tcgetpgrp` + `proc_name` + `proc_pidinfo`).
+struct ProbeResult {
+    /// Session identifier that was probed.
+    session_id: SessionId,
+    /// Probed Layer 2 foreground job liveness, when available.
+    liveness: Option<SessionProcessLiveness>,
+    /// Probed current working directory, when available and not suppressed by fresh OSC 7.
+    cwd: Option<String>,
+    /// Probed foreground process group executable name (`proc_name(tcgetpgrp)`), when available.
+    foreground_command: Option<String>,
 }
 
 /// Snapshot of one local PTY probe target cloned outside `PtyProbeState` so OS syscalls never hold the registry mutex.
@@ -793,13 +807,7 @@ fn run_pty_probe_loop(
             }
         };
 
-        let results: Vec<(SessionId, Option<SessionProcessLiveness>, Option<String>)> = batch
-            .iter()
-            .map(|snapshot| {
-                let (liveness, cwd) = probe_single_pty_target(snapshot);
-                (snapshot.session_id, liveness, cwd)
-            })
-            .collect();
+        let results: Vec<ProbeResult> = batch.iter().map(probe_single_pty_target).collect();
 
         let mut changed = false;
         {
@@ -810,7 +818,13 @@ fn run_pty_probe_loop(
             if guard.shutdown {
                 return;
             }
-            for (session_id, probed_liveness, probed_cwd) in results {
+            for ProbeResult {
+                session_id,
+                liveness: probed_liveness,
+                cwd: probed_cwd,
+                foreground_command: probed_cmd,
+            } in results
+            {
                 if !guard
                     .targets
                     .iter()
@@ -829,6 +843,29 @@ fn run_pty_probe_loop(
                 {
                     guard.cached_cwds.insert(session_id, dir);
                     changed = true;
+                }
+                match probed_cmd {
+                    Some(cmd) => {
+                        if guard
+                            .cached_foreground_commands
+                            .get(&session_id)
+                            .map(String::as_str)
+                            != Some(cmd.as_str())
+                        {
+                            guard.cached_foreground_commands.insert(session_id, cmd);
+                            changed = true;
+                        }
+                    }
+                    None if probed_liveness
+                        .is_some_and(|liveness| !liveness.foreground_job_active)
+                        && guard
+                            .cached_foreground_commands
+                            .remove(&session_id)
+                            .is_some() =>
+                    {
+                        changed = true;
+                    }
+                    None => {}
                 }
             }
         }
@@ -853,9 +890,7 @@ fn run_pty_probe_loop(
 }
 
 /// Performs `tcgetpgrp`, optional `proc_name`, and optional `proc_pidinfo` for one local PTY Session off the main thread.
-fn probe_single_pty_target(
-    snapshot: &ProbeSnapshot,
-) -> (Option<SessionProcessLiveness>, Option<String>) {
+fn probe_single_pty_target(snapshot: &ProbeSnapshot) -> ProbeResult {
     #[cfg(unix)]
     let foreground_pgid = snapshot
         .master
@@ -863,6 +898,12 @@ fn probe_single_pty_target(
         .ok()
         .and_then(|master| master.process_group_leader())
         .filter(|&pid| pid > 0);
+
+    #[cfg(target_os = "macos")]
+    let foreground_command = foreground_pgid.and_then(macos_proc::process_name);
+
+    #[cfg(not(target_os = "macos"))]
+    let foreground_command: Option<String> = None;
 
     #[cfg(unix)]
     let liveness = {
@@ -872,7 +913,9 @@ fn probe_single_pty_target(
                 if snapshot.shell_pid.is_none_or(|shell_pid| pgid != shell_pid) {
                     return true;
                 }
-                foreground_pid_is_non_shell(pgid)
+                foreground_command
+                    .as_deref()
+                    .is_some_and(|name| !is_idle_shell_command(name))
             })
         } else {
             fg_u32.is_some()
@@ -907,7 +950,12 @@ fn probe_single_pty_target(
     #[cfg(not(target_os = "macos"))]
     let cwd = None;
 
-    (liveness, cwd)
+    ProbeResult {
+        session_id: snapshot.session_id,
+        liveness,
+        cwd,
+        foreground_command,
+    }
 }
 
 fn expand_tilde_with_home(raw: &str, home: Option<&str>) -> Result<String, CoreError> {
@@ -941,7 +989,7 @@ fn expand_tilde_with_home(raw: &str, home: Option<&str>) -> Result<String, CoreE
 /// Returns `true` when `program` is a known shell invoked interactively (including `-i -c` wrappers) where POSIX job control applies.
 fn is_interactive_shell_invocation(program: &str, args: &[String]) -> bool {
     let basename = program.rsplit('/').next().unwrap_or(program);
-    if !INTERACTIVE_SHELL_NAMES.contains(&basename) {
+    if !INTERACTIVE_SHELL_COMMANDS.contains(&basename) {
         return false;
     }
     let mut has_c_flag = false;
@@ -995,22 +1043,6 @@ fn is_interactive_shell_invocation(program: &str, args: &[String]) -> bool {
     // Plain login shells (`zsh -l`) and interactive command/script invocations (`zsh -lic "..."`,
     // `zsh -lc -i "..."`) enable POSIX job control so `tcgetpgrp` tracks foreground jobs accurately.
     has_i_flag || (!has_c_flag && !has_positional_script)
-}
-
-#[cfg(target_os = "macos")]
-fn foreground_pid_is_non_shell(pgid: u32) -> bool {
-    let Ok(pid) = i32::try_from(pgid) else {
-        return false;
-    };
-    let Some(name) = macos_proc::process_name(pid) else {
-        return false;
-    };
-    !is_idle_interactive_shell_command(&name)
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn foreground_pid_is_non_shell(_pgid: u32) -> bool {
-    false
 }
 
 /// Terminates a child process via `killer`, treating `ESRCH` (already exited) as success.

@@ -1,5 +1,6 @@
 //! Pure-Rust domain model, state machine, and port traits for Code Buddy.
 
+mod agent_detect;
 mod ambient;
 mod artifact_discovery;
 mod artifacts;
@@ -19,6 +20,7 @@ mod runtime;
 mod selection;
 mod session_backend;
 mod session_persistence;
+mod settings;
 mod simd;
 mod state_detector;
 mod telemetry;
@@ -27,6 +29,10 @@ mod theme;
 mod tickets;
 mod tmux_control;
 
+pub use agent_detect::{
+    AGENT_BUDDY_FRAME_COUNT, CommandClassification, DetectedAgentKind, INTERACTIVE_SHELL_COMMANDS,
+    SessionAgentDetector, classify_foreground_command, classify_title, is_idle_shell_command,
+};
 pub use ambient::{
     AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_INTERVAL_MS, AMBIENT_FRAME_WIDTH, AMBIENT_PHASE_SPEED,
     AMBIENT_SCHEMA_VERSION, AMBIENT_TARGET_FPS, AmbientPersistenceError, AmbientPreset,
@@ -159,13 +165,20 @@ pub use session_persistence::{
     parse_sessions_state, resolve_restored_working_directory, save_sessions_state_atomic,
     serialize_sessions_state, take_matching_persisted_remote,
 };
+pub use settings::{
+    AppSettings, DEFAULT_SETTINGS_RELATIVE_PATH, DefaultSidebarMode, SETTINGS_SCHEMA_VERSION,
+    SettingsPersistenceError, default_settings_path, load_app_settings,
+    load_app_settings_or_default, parse_app_settings, save_app_settings_atomic,
+    serialize_app_settings,
+};
 pub use state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, MAX_OSC8_HYPERLINK_BYTES, OSC_7501_CAPABILITY_RESPONSE,
     OUTPUT_ACTIVITY_WINDOW_MS, OUTPUT_BURST_THRESHOLD_BYTES, OscSignalScanner, POST_ENTER_GRACE_MS,
     SILENCE_DEBOUNCE_MS, SessionStateDetector,
 };
 pub use telemetry::{
-    FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS, parse_footer_telemetry,
+    FOOTER_TELEMETRY_TAIL_ROWS, FooterScanResult, TELEMETRY_POLL_INTERVAL_MS,
+    parse_footer_telemetry, parse_footer_telemetry_and_agent,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use terminal::SimTerminalBackend;

@@ -1,5 +1,6 @@
 //! GPUI desktop shell and real macOS adapters for Code Buddy.
 
+pub mod agent_sprites;
 pub mod artifact_server;
 pub mod buddy_sprites;
 mod cockpit_shell;
@@ -14,6 +15,7 @@ pub mod macos_qos;
 mod panels;
 pub mod remote_artifact;
 mod remote_tmux;
+pub mod settings_window;
 mod sidebar_rename;
 pub mod standard_pack;
 mod terminal_canvas;
@@ -21,11 +23,14 @@ mod theme;
 pub mod wakeup;
 mod worktree_dispatch;
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
-    App, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
-    WindowOptions, actions, prelude::*, px, size,
+    AnyWindowHandle, App, Application, Bounds, Entity, KeyBinding, Menu, MenuItem, SystemMenuType,
+    TitlebarOptions, WeakEntity, WindowBounds, WindowHandle, WindowOptions, actions, prelude::*,
+    px, size,
 };
 
 pub use cockpit_shell::CockpitShell;
@@ -44,6 +49,7 @@ pub use remote_tmux::{
     RemoteConnectionStatus, RemoteTmuxOptions, RemoteTmuxSessionBackend, TmuxTransport,
     TmuxTransportConnection, parse_tmux_version, probe_local_tmux_binary_from,
 };
+pub use settings_window::SettingsWindow;
 pub use sidebar_rename::{InlineRenameOutcome, InlineSessionRename, MAX_SESSION_TITLE_CHARS};
 pub use wakeup::{WakeupReceiver, WakeupSignal, wakeup_channel};
 pub use worktree_dispatch::{
@@ -58,10 +64,29 @@ actions!(
     [
         QuitApp,
         ResetLayout,
+        OpenSettings,
         ToggleCommandPalette,
         ToggleTicketsKanban
     ]
 );
+
+/// Builds the canonical macOS application menu bar for Code Buddy.
+pub fn build_app_menus() -> Vec<Menu> {
+    vec![Menu {
+        name: "Code Buddy".into(),
+        items: vec![
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Command Palette…", ToggleCommandPalette),
+            MenuItem::action("Tickets Kanban Board", ToggleTicketsKanban),
+            MenuItem::action("Reset Panel Layout", ResetLayout),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Quit Code Buddy", QuitApp),
+        ],
+    }]
+}
 
 /// Runtime launch options controlling the desktop app's `0o600` Unix control socket.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -79,33 +104,21 @@ pub fn launch_app() {
 
 /// Launches the native macOS GPUI Code Buddy desktop window with explicit `LaunchOptions`.
 ///
-/// Binds global menu actions (`Cmd+Q`, `Cmd+K`, `Cmd+Shift+K`, `Cmd+Shift+0`), opens a centered
-/// `CockpitShell` window, hooks `sessions.json` persistence, `tmux -C` client detach, and
+/// Binds global menu actions (`Cmd+,`, `Cmd+Q`, `Cmd+K`, `Cmd+Shift+K`, `Cmd+Shift+0`), opens a centered
+/// `CockpitShell` window, wires the single-instance native Settings window lifecycle, hooks
+/// `sessions.json` persistence, `tmux -C` client detach, remote artifact cache cleanup, and
 /// `control.sock` cleanup on app quit, and exits if window creation fails.
 pub fn launch_app_with_options(options: LaunchOptions) {
     Application::new().run(move |cx: &mut App| {
         cx.bind_keys([
+            KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("cmd-k", ToggleCommandPalette, None),
             KeyBinding::new("cmd-shift-k", ToggleTicketsKanban, None),
             KeyBinding::new("cmd-shift-0", ResetLayout, None),
         ]);
         cx.on_action(|_: &QuitApp, cx| cx.quit());
-        cx.set_menus(vec![Menu {
-            name: "Code Buddy".into(),
-            items: vec![
-                MenuItem::action("Command Palette…", ToggleCommandPalette),
-                MenuItem::action("Tickets Kanban Board", ToggleTicketsKanban),
-                MenuItem::action("Reset Panel Layout", ResetLayout),
-                MenuItem::action("Quit Code Buddy", QuitApp),
-            ],
-        }]);
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+        cx.set_menus(build_app_menus());
 
         let bounds = Bounds::centered(
             None,
@@ -116,6 +129,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             cx,
         );
 
+        let mut cockpit_entity: Option<Entity<CockpitShell>> = None;
         let open_result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -127,12 +141,51 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             },
             |window, cx| {
                 cx.activate(true);
-                cx.new(|cx| CockpitShell::new_with_options(options.clone(), window, cx))
+                let entity =
+                    cx.new(|cx| CockpitShell::new_with_options(options.clone(), window, cx));
+                cockpit_entity = Some(entity.clone());
+                entity
             },
         );
 
         match open_result {
             Ok(window_handle) => {
+                let settings_slot: Rc<Cell<Option<WindowHandle<SettingsWindow>>>> =
+                    Rc::new(Cell::new(None));
+                let cockpit_weak: Option<WeakEntity<CockpitShell>> =
+                    cockpit_entity.take().map(|entity| entity.downgrade());
+                if let Some(weak_for_action) = cockpit_weak.clone() {
+                    let slot_for_action = Rc::clone(&settings_slot);
+                    cx.on_action(move |_: &OpenSettings, cx| {
+                        let weak_for_defer = weak_for_action.clone();
+                        let slot_for_defer = Rc::clone(&slot_for_action);
+                        cx.defer(move |cx| {
+                            if let Some(cockpit) = weak_for_defer.upgrade() {
+                                settings_window::open_or_focus_settings_window(
+                                    &cockpit,
+                                    &slot_for_defer,
+                                    cx,
+                                );
+                            }
+                        });
+                    });
+                }
+                let slot_for_close = Rc::clone(&settings_slot);
+                let quitting = Rc::new(Cell::new(false));
+                cx.on_window_closed(move |cx| {
+                    let windows = cx.windows();
+                    if let Some(settings_handle) = slot_for_close.get()
+                        && !windows.contains(&settings_handle.into())
+                    {
+                        slot_for_close.set(None);
+                    }
+                    let main_handle: AnyWindowHandle = window_handle.into();
+                    if !windows.contains(&main_handle) && !quitting.replace(true) {
+                        settings_window::close_settings_window_if_open(&slot_for_close, cx);
+                        cx.quit();
+                    }
+                })
+                .detach();
                 // App-level fallback ensures Reset Layout fires even if focus is unset.
                 cx.on_action(move |_: &ResetLayout, cx| {
                     let _ = window_handle.update(cx, |shell, window, cx| {
@@ -153,12 +206,24 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                 });
                 // Persist sessions, detach tmux clients, and unlink control.sock before `[NSApp terminate:]` bypasses Rust `Drop` on Cmd+Q.
                 cx.on_app_quit(move |cx| {
-                    let _ = window_handle.update(cx, |shell, _window, _cx| {
-                        shell.persist_sessions_on_quit();
-                        shell.shutdown_sessions();
-                        shell.shutdown_control_socket();
-                        shell.cleanup_remote_artifact_cache();
-                    });
+                    let flushed_via_window = window_handle
+                        .update(cx, |shell, _window, _cx| {
+                            shell.persist_sessions_on_quit();
+                            shell.shutdown_sessions();
+                            shell.shutdown_control_socket();
+                            shell.cleanup_remote_artifact_cache();
+                        })
+                        .is_ok();
+                    if !flushed_via_window
+                        && let Some(cockpit) = cockpit_weak.as_ref().and_then(WeakEntity::upgrade)
+                    {
+                        cockpit.update(cx, |shell, _cx| {
+                            shell.persist_sessions_on_quit();
+                            shell.shutdown_sessions();
+                            shell.shutdown_control_socket();
+                            shell.cleanup_remote_artifact_cache();
+                        });
+                    }
                     async {}
                 })
                 .detach();

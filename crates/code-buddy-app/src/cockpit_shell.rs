@@ -11,15 +11,15 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use code_buddy_core::{
-    ActiveRepoResolution, AmbientSliverState, ArtifactResolver, ArtifactStateSnapshot,
+    ActiveRepoResolution, AmbientSliverState, AppSettings, ArtifactResolver, ArtifactStateSnapshot,
     ArtifactTarget, BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController,
     CockpitRuntime, CockpitStateSnapshot, CodeBuddyConfig, ControlCommand, ControlError, CoreError,
-    CycleDirection, DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot,
-    DispatchPlan, DispatchRequest, FocusTarget, Host, HostConnectionStatus, HostId, HostKind,
-    IconPackId, JsonValue, KeepAliveController, KeyModifiers, LayoutPreset,
-    MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy, PaletteActionKind,
-    PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
-    PalettePrefixFilter, PanelSlot, PersistedSession, PopoverAction, PumpOutcome,
+    CycleDirection, DefaultSidebarMode, DiscoveredArtifact, DiscoveredArtifactTarget,
+    DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget, Host,
+    HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
+    KeyModifiers, LayoutPreset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy,
+    PaletteActionKind, PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind,
+    PaletteKeyAction, PalettePrefixFilter, PanelSlot, PersistedSession, PopoverAction, PumpOutcome,
     RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
     SessionStatus, SidebarMode, SmartCopyTarget, TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend,
     TerminalKeyInput, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent, TerminalScroll,
@@ -27,20 +27,22 @@ use code_buddy_core::{
     TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command,
     apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
     artifact_kind_wire_name, capture_persisted_sessions, decode_working_directory_path,
-    default_ambient_state_path, default_sessions_state_path, encode_primary_screen_cmd_shortcut,
-    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
-    execute_set_theme, extract_logical_line_at, extract_word_at, file_url_to_renderable_path,
-    format_dropped_paths, format_shell_path, group_tickets, is_renderable_artifact_path_candidate,
-    is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command, load_ambient_state,
+    default_ambient_state_path, default_sessions_state_path, default_settings_path,
+    encode_primary_screen_cmd_shortcut, execute_get_session_status, execute_list_sessions,
+    execute_read_terminal, execute_send_keys, execute_set_theme, extract_logical_line_at,
+    extract_word_at, file_url_to_renderable_path, format_dropped_paths, format_shell_path,
+    group_tickets, is_renderable_artifact_path_candidate, is_safe_openable_url,
+    is_ticket_sync_stale, is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
     load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
     normalize_renderable_artifact_path, plan_worktree_dispatch, resolve_active_session_repo,
     resolve_relative_artifact_path, resolve_restored_working_directory, resolve_smart_copy_target,
-    resolve_target_session_id, save_ambient_state_atomic, save_sessions_state_atomic,
-    serialize_attention_result, serialize_close_result, serialize_cockpit_state,
-    serialize_cycle_result, serialize_dispatch_launcher_payload, serialize_dispatch_result,
-    serialize_keep_alive_payload, serialize_layout_payload, serialize_panels_payload,
-    serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
-    should_auto_refresh_visible_tickets, take_matching_persisted_remote, tickets_next_deadline_ms,
+    resolve_target_session_id, save_ambient_state_atomic, save_app_settings_atomic,
+    save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
+    serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
+    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
+    serialize_panels_payload, serialize_tickets_payload, serialize_tickets_state_payload,
+    session_id_to_json, should_auto_refresh_visible_tickets, take_matching_persisted_remote,
+    tickets_next_deadline_ms,
 };
 use gpui::{
     AnyElement, AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
@@ -80,6 +82,7 @@ use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
     RemoteTmuxSessionBackend,
 };
+use crate::settings_window::{SettingsSnapshot, apply_startup_app_settings};
 use crate::sidebar_rename::{InlineRenameOutcome, InlineSessionRename};
 use crate::terminal_canvas::{
     ShapedRowCache, TERMINAL_FONT_SIZE_PX, TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX,
@@ -218,6 +221,10 @@ pub struct CockpitShell {
     ambient_sliver: AmbientSliverHost,
     /// Resolved path to `~/Library/Application Support/code-buddy/ambient.json`, if `$HOME` is set.
     ambient_state_path: Option<PathBuf>,
+    /// Resolved path to `~/Library/Application Support/code-buddy/settings.json`, if `$HOME` is set.
+    settings_path: Option<PathBuf>,
+    /// User-configured application preferences persisted atomically to `settings.json`.
+    app_settings: AppSettings,
     /// Inline URL / local path editing and focus state inside the Artifacts tab header.
     artifact_input: ArtifactInputState,
     /// Scope filter, expandable tray, and optional `Auto-open` toggle state for chat-discovered Artifacts.
@@ -391,6 +398,23 @@ impl CockpitShell {
         let ambient_state_path = home_dir
             .as_deref()
             .map(|home| default_ambient_state_path(Path::new(home)));
+        let settings_path = home_dir
+            .as_deref()
+            .map(|home| default_settings_path(Path::new(home)));
+        let app_settings = restore_startup_settings(settings_path.as_deref());
+        let (theme_preset, theme_colors) = match apply_startup_app_settings(
+            &mut runtime,
+            &mut buddies.controller,
+            &app_settings,
+        ) {
+            Ok(theme) => theme,
+            Err(err) => {
+                if last_error.is_none() {
+                    last_error = Some(err.to_string());
+                }
+                (ThemePreset::Midnight, ThemeColors::default())
+            }
+        };
         let initial_ambient_state = restore_startup_ambient_state(ambient_state_path.as_deref());
         let (pending_remote_sessions, next_session_label_number, sidebar_mode) =
             restore_startup_sessions(
@@ -569,6 +593,8 @@ impl CockpitShell {
             artifact_panel,
             ambient_sliver,
             ambient_state_path,
+            settings_path,
+            app_settings,
             artifact_input: ArtifactInputState::new(),
             artifact_list_view: ArtifactListViewState::default(),
             remote_artifact_cache: None,
@@ -582,8 +608,8 @@ impl CockpitShell {
             tickets_was_visible,
             remote_host_configs,
             last_active_session_cwd: None,
-            theme_preset: ThemePreset::Midnight,
-            theme_colors: ThemeColors::default(),
+            theme_preset,
+            theme_colors,
             registered_wasm_panels: BTreeMap::new(),
             active_wasm_panel_id: None,
             in_flight_dispatches: HashSet::new(),
@@ -2829,13 +2855,144 @@ impl CockpitShell {
 
     /// Switches the workspace-wide active Icon Pack live, immediately re-skinning all non-overridden Sessions.
     pub(crate) fn set_active_icon_pack(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
+        if self.buddies.controller.active_pack() == pack && self.app_settings.icon_pack == pack {
+            return;
+        }
         self.buddies.controller.set_active_pack(pack);
+        self.app_settings.icon_pack = pack;
         if let Some(picker) = self.buddy_picker.as_mut() {
             picker.selected_pack = pack;
         }
+        self.persist_settings_now();
         self.persist_sessions_now();
         self.reschedule_deadline_timer_if_sooner(cx);
         cx.notify();
+    }
+
+    /// Returns a live snapshot of cockpit preferences and Session override counts for `SettingsWindow`.
+    pub(crate) fn settings_snapshot(&self) -> SettingsSnapshot {
+        let controller = self.runtime.controller();
+        let session_override_count = controller
+            .sessions()
+            .iter()
+            .filter(|session| self.buddies.controller.has_sprite_override(session.id))
+            .count();
+        SettingsSnapshot {
+            icon_pack: self.buddies.controller.active_pack(),
+            theme_preset: self.theme_preset,
+            theme_colors: self.theme_colors,
+            show_inline_buddies: controller.is_panel_visible(PanelSlot::BuddiesSliver),
+            default_sidebar_mode: self.app_settings.default_sidebar_mode,
+            session_override_count,
+        }
+    }
+
+    /// Clears every per-Session Buddy sprite override across all live Sessions while preserving custom notes.
+    pub(crate) fn reset_all_buddy_overrides(&mut self, cx: &mut Context<Self>) {
+        self.buddies.controller.clear_all_sprite_overrides();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer_if_sooner(cx);
+        cx.notify();
+    }
+
+    /// Switches the cockpit Theme Preset live across both windows and persists `settings.json` atomically.
+    pub(crate) fn set_theme_preset(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
+        let next_colors = ThemeColors::from_preset(preset);
+        if self.theme_preset == preset
+            && self.theme_colors == next_colors
+            && self.app_settings.theme_preset == preset
+        {
+            return;
+        }
+        self.theme_preset = preset;
+        self.theme_colors = next_colors;
+        self.app_settings.theme_preset = preset;
+        self.persist_settings_now();
+        cx.notify();
+    }
+
+    /// Toggles inline Sidebar Buddy sprites live from current cockpit visibility and persists `settings.json`.
+    pub(crate) fn toggle_show_inline_buddies(&mut self, cx: &mut Context<Self>) {
+        let next_visible = !self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::BuddiesSliver);
+        self.set_show_inline_buddies(next_visible, cx);
+    }
+
+    /// Sets inline Sidebar Buddy sprite visibility live and persists the preference to `settings.json`.
+    pub(crate) fn set_show_inline_buddies(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::BuddiesSliver)
+            == visible
+            && self.app_settings.show_inline_buddies == visible
+        {
+            return;
+        }
+        match self
+            .runtime
+            .set_panel_visible(PanelSlot::BuddiesSliver, visible)
+        {
+            Ok(_) => {
+                self.last_error = None;
+                self.app_settings.show_inline_buddies = visible;
+                if !visible {
+                    self.buddy_picker = None;
+                }
+                self.persist_settings_now();
+                self.reschedule_deadline_timer(cx);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Updates the default Sidebar mode preference, applies its mode live, and persists `settings.json`.
+    pub(crate) fn set_default_sidebar_mode(
+        &mut self,
+        mode: DefaultSidebarMode,
+        cx: &mut Context<Self>,
+    ) {
+        let target_sidebar_mode = match mode {
+            DefaultSidebarMode::Expanded => SidebarMode::Expanded,
+            DefaultSidebarMode::Condensed => SidebarMode::Condensed,
+            DefaultSidebarMode::Hidden => SidebarMode::Hidden,
+        };
+        if self.app_settings.default_sidebar_mode == mode
+            && self.sidebar_mode == target_sidebar_mode
+        {
+            return;
+        }
+        if self.set_sidebar_mode(target_sidebar_mode, cx) {
+            self.app_settings.default_sidebar_mode = mode;
+            self.artifact_input.blur();
+            self.terminal_selection.dismiss_context_menu();
+            self.persist_settings_now();
+        }
+        cx.notify();
+    }
+
+    /// Synchronizes live preferences and persists `self.app_settings` atomically to `settings.json` (`0o600`), logging errors without disrupting UI state.
+    fn persist_settings_now(&mut self) {
+        self.app_settings.icon_pack = self.buddies.controller.active_pack();
+        self.app_settings.theme_preset = self.theme_preset;
+        self.app_settings.show_inline_buddies = self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::BuddiesSliver);
+        let Some(path) = self.settings_path.as_deref() else {
+            return;
+        };
+        if let Err(err) = save_app_settings_atomic(path, &self.app_settings) {
+            eprintln!(
+                "code-buddy failed to save settings ({}): {err}",
+                path.display()
+            );
+        }
     }
 
     /// Dismisses the floating Buddy character picker and returns keyboard focus to the terminal.
@@ -8680,6 +8837,21 @@ fn start_control_socket_listener(
     }
 }
 
+/// Loads persisted `AppSettings` on startup, degrading gracefully to defaults on missing or corrupt files (`PROG-074`).
+fn restore_startup_settings(path: Option<&Path>) -> AppSettings {
+    let Some(path) = path else {
+        return AppSettings::default();
+    };
+    let (settings, err) = load_app_settings_or_default(path);
+    if let Some(err) = err {
+        eprintln!(
+            "code-buddy failed to load persisted settings ({}): {err}; using defaults",
+            path.display()
+        );
+    }
+    settings
+}
+
 /// Loads persisted ambient sliver visibility and preset on startup, defaulting to hidden Aurora Drift.
 fn restore_startup_ambient_state(path: Option<&Path>) -> AmbientSliverState {
     let Some(path) = path else {
@@ -8908,7 +9080,7 @@ const fn should_extend_selection_on_shift_click(shift: bool, mouse_tracking: boo
 }
 
 /// Converts GPUI modifier flags into platform-neutral `KeyModifiers`.
-const fn to_key_modifiers(modifiers: gpui::Modifiers) -> KeyModifiers {
+pub(crate) const fn to_key_modifiers(modifiers: gpui::Modifiers) -> KeyModifiers {
     KeyModifiers {
         control: modifiers.control,
         alt: modifiers.alt,
@@ -9395,6 +9567,7 @@ mod tests {
                     dead_signal: None,
                     pane_pid: Some(100),
                     current_command: Some("zsh".into()),
+                    pane_title: None,
                 },
             }
         };
