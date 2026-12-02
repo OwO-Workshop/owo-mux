@@ -48,6 +48,22 @@ Code Buddy follows the pull-only workflow (`mini` builds and publishes into giti
 ./scripts/test-ship-and-update.sh
 ```
 
+`./scripts/ship.sh` builds with `RUSTFLAGS="-C target-cpu=apple-m1"` by default (preserving any caller `RUSTFLAGS`) so `mini` M4 release builds run safely across all Apple Silicon Macs (`mbp` M1–M4). When Xcode's Metal Toolchain is installed (`xcodebuild -downloadComponent MetalToolchain`), `ship.sh` automatically passes `--no-default-features` to precompile and embed GPUI's `.metallib` shaders; otherwise it warns and falls back to `runtime-shaders` (set `CODE_BUDDY_PRECOMPILED_SHADERS=1` to require precompiled shaders).
+
+## Benchmarks & Runtime Telemetry
+
+- **Run all 4 Cargo microbenchmarks** (`vt_pipeline`, `snapshot_bench`, `multi_session_scaling`, `buddy_sprites_bench`):
+
+```bash
+cargo bench
+```
+
+- **Capture live macOS runtime telemetry** (startup-to-health ms, visible/occluded idle wakeups/sec, 10-session flood CPU/energy):
+
+```bash
+./scripts/bench-runtime-macos.sh guide
+```
+
 ## Opt-In MCP Customization Server
 
 Code Buddy never edits your agent configs or injects system prompts automatically. While running, the desktop app listens on a user-only `0o600` Unix domain socket (`~/Library/Application Support/code-buddy/control.sock`).

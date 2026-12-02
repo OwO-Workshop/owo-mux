@@ -94,11 +94,13 @@ test_bash_syntax_all_scripts() {
     bash -n "${REPO_ROOT}/scripts/ship.sh"
     bash -n "${REPO_ROOT}/scripts/restore-sessions.sh"
     bash -n "${REPO_ROOT}/scripts/update-mbp.sh"
+    bash -n "${REPO_ROOT}/scripts/bench-runtime-macos.sh"
     bash -n "${REPO_ROOT}/scripts/test-ship-and-update.sh"
     if command -v shellcheck >/dev/null 2>&1; then
         shellcheck "${REPO_ROOT}/scripts/ship.sh" \
             "${REPO_ROOT}/scripts/restore-sessions.sh" \
             "${REPO_ROOT}/scripts/update-mbp.sh" \
+            "${REPO_ROOT}/scripts/bench-runtime-macos.sh" \
             "${REPO_ROOT}/scripts/test-ship-and-update.sh"
     fi
 }
@@ -117,7 +119,7 @@ test_ship_resolves_target_directory_symlink_and_tmpdir() {
     cat > "${fake_bin_dir}/cargo" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-printf '%s|TMPDIR=%s\n' "\$*" "\${TMPDIR:-}" >> "${cargo_log}"
+printf '%s|TMPDIR=%s|RUSTFLAGS=%s\n' "\$*" "\${TMPDIR:-}" "\${RUSTFLAGS:-}" >> "${cargo_log}"
 if [[ "\${1:-}" == "build" ]]; then
     cat > "${fake_target}/release/code-buddy" <<'BIN'
 #!/usr/bin/env bash
@@ -135,13 +137,22 @@ exit 1
 EOF
     chmod +x "${fake_bin_dir}/cargo"
 
+    cat > "${fake_bin_dir}/xcrun-missing" <<'EOF'
+#!/usr/bin/env bash
+echo "error: cannot execute tool 'metal' due to missing Metal Toolchain" >&2
+exit 72
+EOF
+    chmod +x "${fake_bin_dir}/xcrun-missing"
+
     # Simulate macOS launchd internal TMPDIR while invoking through documented symlink.
+    env -u RUSTFLAGS \
     TMPDIR="/var/folders/fake/internal" \
     CODE_BUDDY_TMPDIR="${dir}/tabletop-tmp" \
     CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
+    CODE_BUDDY_XCRUN_BIN="${fake_bin_dir}/xcrun-missing" \
     CODE_BUDDY_PLAY_KIT_DIR="${fake_play_kit}" \
     CODE_BUDDY_INSTALL_BIN="${fake_install}" \
-        "${symlink_bin}" >/dev/null
+        "${symlink_bin}" >/dev/null 2>&1
 
     assert_file_exists "${fake_play_kit}/code-buddy"
     assert_file_exists "${fake_play_kit}/VERSION"
@@ -149,8 +160,8 @@ EOF
     assert_eq "$(stat -f '%Lp' "${fake_play_kit}/VERSION")" "644" "VERSION file permissions"
     assert_eq "$("${fake_play_kit}/code-buddy")" "code-buddy-v1" "play-kit binary output"
     assert_eq "$("${fake_install}")" "code-buddy-v1" "installed binary output"
-    grep -Fq "build --release --bin code-buddy|TMPDIR=${dir}/tabletop-tmp" "${cargo_log}"
-    grep -Fq "metadata --no-deps --format-version 1|TMPDIR=${dir}/tabletop-tmp" "${cargo_log}"
+    grep -Fq "build --release --bin code-buddy|TMPDIR=${dir}/tabletop-tmp|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
+    grep -Fq "metadata --no-deps --format-version 1|TMPDIR=${dir}/tabletop-tmp|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
     grep -Eq '^sha=[0-9a-f]{40}$' "${fake_play_kit}/VERSION"
     grep -Eq '^short_sha=[0-9a-f]{7,}$' "${fake_play_kit}/VERSION"
     grep -Eq '^built_at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "${fake_play_kit}/VERSION"
@@ -217,6 +228,101 @@ BIN
     err_msg="$("${REPO_ROOT}/scripts/ship.sh" --unknown-flag 2>&1)" || status=$?
     assert_eq "${status}" "2" "unknown flag exit code"
     grep -Fq "unknown argument: --unknown-flag" <<<"${err_msg}"
+}
+
+test_ship_apple_m1_rustflags_and_precompiled_metal_probe() {
+    local dir="$1"
+    local fake_target="${dir}/target"
+    local fake_bin_dir="${dir}/bin"
+    local cargo_log="${dir}/cargo.log"
+    mkdir -p "${fake_target}/release" "${fake_bin_dir}"
+
+    cat > "${fake_bin_dir}/cargo" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s|RUSTFLAGS=%s\n' "\$*" "\${RUSTFLAGS:-}" >> "${cargo_log}"
+if [[ "\${1:-}" == "build" ]]; then
+    cat > "${fake_target}/release/code-buddy" <<'BIN'
+#!/usr/bin/env bash
+echo "code-buddy-metal"
+BIN
+    chmod +x "${fake_target}/release/code-buddy"
+    exit 0
+fi
+if [[ "\${1:-}" == "metadata" ]]; then
+    printf '{"target_directory":"%s"}\n' "${fake_target}"
+    exit 0
+fi
+exit 1
+EOF
+    chmod +x "${fake_bin_dir}/cargo"
+
+    cat > "${fake_bin_dir}/xcrun-ok" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == "-sdk macosx metal --version" ]]; then
+    echo "Apple metal version 32023.850"
+    exit 0
+fi
+if [[ "$*" == "-sdk macosx -f metallib" ]]; then
+    echo "/Applications/Xcode.app/Contents/Developer/Toolchains/Metal.xctoolchain/usr/bin/metallib"
+    exit 0
+fi
+exit 1
+EOF
+    chmod +x "${fake_bin_dir}/xcrun-ok"
+
+    cat > "${fake_bin_dir}/xcrun-missing" <<'EOF'
+#!/usr/bin/env bash
+echo "error: cannot execute tool 'metal' due to missing Metal Toolchain" >&2
+exit 72
+EOF
+    chmod +x "${fake_bin_dir}/xcrun-missing"
+
+    # 1. With functional Metal Toolchain and unset RUSTFLAGS: uses apple-m1 + --no-default-features.
+    env -u RUSTFLAGS \
+    CODE_BUDDY_TMPDIR="${dir}/tmp" \
+    CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
+    CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
+    CODE_BUDDY_XCRUN_BIN="${fake_bin_dir}/xcrun-ok" \
+    CODE_BUDDY_PLAY_KIT_DIR="${dir}/play-kit-1" \
+    CODE_BUDDY_INSTALL_BIN="${dir}/install-1/code-buddy" \
+        "${REPO_ROOT}/scripts/ship.sh" >/dev/null
+
+    grep -Fq "build --release --no-default-features --bin code-buddy|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
+
+    # 2. Caller RUSTFLAGS override is preserved and missing Metal Toolchain warns & falls back cleanly.
+    local warn_out=""
+    warn_out="$(
+        RUSTFLAGS="-C target-cpu=apple-m2" \
+        CODE_BUDDY_TMPDIR="${dir}/tmp" \
+        CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
+        CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
+        CODE_BUDDY_XCRUN_BIN="${fake_bin_dir}/xcrun-missing" \
+        CODE_BUDDY_PLAY_KIT_DIR="${dir}/play-kit-2" \
+        CODE_BUDDY_INSTALL_BIN="${dir}/install-2/code-buddy" \
+            "${REPO_ROOT}/scripts/ship.sh" 2>&1 >/dev/null
+    )"
+    grep -Fq "MetalToolchain" <<<"${warn_out}"
+    grep -Fq "build --release --bin code-buddy|RUSTFLAGS=-C target-cpu=apple-m2" "${cargo_log}"
+
+    # 3. Strict CODE_BUDDY_PRECOMPILED_SHADERS=1 fails preflight when Metal Toolchain is absent.
+    local status=0 err_out=""
+    err_out="$(
+        CODE_BUDDY_TMPDIR="${dir}/strict-tmp" \
+        CODE_BUDDY_REPO_ROOT="${REPO_ROOT}" \
+        CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
+        CODE_BUDDY_XCRUN_BIN="${fake_bin_dir}/xcrun-missing" \
+        CODE_BUDDY_PRECOMPILED_SHADERS=1 \
+        CODE_BUDDY_PLAY_KIT_DIR="${dir}/strict-play-kit" \
+        CODE_BUDDY_INSTALL_BIN="${dir}/strict-install/code-buddy" \
+            "${REPO_ROOT}/scripts/ship.sh" 2>&1
+    )" || status=$?
+    assert_eq "${status}" "1" "strict precompiled shader missing toolchain exit code"
+    grep -Fq "MetalToolchain" <<<"${err_out}"
+    if [[ -e "${dir}/strict-play-kit" || -e "${dir}/strict-tmp" ]]; then
+        echo "  expected failed strict precompiled shader check to leave dirs untouched" >&2
+        return 1
+    fi
 }
 
 test_restore_sessions_snapshot_merges_and_preserves_parallel_panes() {
@@ -753,6 +859,7 @@ run_test test_gitignore_ignores_play_kit
 run_test test_bash_syntax_all_scripts
 run_test test_ship_resolves_target_directory_symlink_and_tmpdir
 run_test test_ship_no_build_and_error_paths
+run_test test_ship_apple_m1_rustflags_and_precompiled_metal_probe
 run_test test_restore_sessions_snapshot_merges_and_preserves_parallel_panes
 run_test test_restore_sessions_snapshot_fallback_and_corrupt_error
 run_test test_restore_sessions_restore_creates_missing_and_is_idempotent

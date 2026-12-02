@@ -53,6 +53,27 @@ if [[ -d "${INSTALL_BIN}" ]]; then
     exit 1
 fi
 
+# Portable Apple Silicon baseline (M1-M4): unlocks LSE atomics, crc32, dotprod, and FP16
+# without emitting M4-only ARMv9.2/SME instructions (`-C target-cpu=native` would SIGILL on mbp).
+export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=apple-m1}"
+
+XCRUN_BIN="${CODE_BUDDY_XCRUN_BIN:-xcrun}"
+PRECOMPILED_SHADERS_MODE="${CODE_BUDDY_PRECOMPILED_SHADERS:-auto}"
+case "${PRECOMPILED_SHADERS_MODE}" in
+    auto|1|0)
+        ;;
+    *)
+        echo "error: invalid CODE_BUDDY_PRECOMPILED_SHADERS=${PRECOMPILED_SHADERS_MODE} (expected auto, 1, or 0)" >&2
+        exit 2
+        ;;
+esac
+
+has_metal_toolchain() {
+    command -v "${XCRUN_BIN}" >/dev/null 2>&1 \
+        && "${XCRUN_BIN}" -sdk macosx metal --version >/dev/null 2>&1 \
+        && "${XCRUN_BIN}" -sdk macosx -f metallib >/dev/null 2>&1
+}
+
 # macOS launchd always pre-sets TMPDIR to internal SSD (/var/folders/...), so force Tabletop unless explicitly overridden.
 if [[ -n "${CODE_BUDDY_TMPDIR:-}" ]]; then
     export TMPDIR="${CODE_BUDDY_TMPDIR}"
@@ -89,6 +110,25 @@ if [[ "${NO_BUILD}" -eq 0 || -z "${CODE_BUDDY_BIN:-}" ]]; then
     CARGO_BIN="$(resolve_cargo_bin)"
 fi
 
+USE_PRECOMPILED_SHADERS=0
+if [[ "${NO_BUILD}" -eq 0 ]]; then
+    if [[ "${PRECOMPILED_SHADERS_MODE}" == "1" ]]; then
+        if has_metal_toolchain; then
+            USE_PRECOMPILED_SHADERS=1
+        else
+            echo "error: CODE_BUDDY_PRECOMPILED_SHADERS=1 requested, but Xcode Metal Toolchain is unavailable; run: xcodebuild -downloadComponent MetalToolchain" >&2
+            exit 1
+        fi
+    elif [[ "${PRECOMPILED_SHADERS_MODE}" == "auto" ]]; then
+        if has_metal_toolchain; then
+            USE_PRECOMPILED_SHADERS=1
+        else
+            echo "warning: Xcode Metal Toolchain unavailable (run 'xcodebuild -downloadComponent MetalToolchain'); building with GPUI runtime-shaders fallback" >&2
+            USE_PRECOMPILED_SHADERS=0
+        fi
+    fi
+fi
+
 if [[ "${NO_BUILD}" -eq 1 && -n "${CODE_BUDDY_BIN:-}" ]]; then
     if [[ ! -f "${CODE_BUDDY_BIN}" || ! -x "${CODE_BUDDY_BIN}" ]]; then
         echo "error: built code-buddy binary not found or not executable: ${CODE_BUDDY_BIN}" >&2
@@ -99,7 +139,12 @@ fi
 mkdir -p "${TMPDIR}"
 
 if [[ "${NO_BUILD}" -eq 0 ]]; then
-    (cd "${REPO_ROOT}" && "${CARGO_BIN}" build --release --bin code-buddy)
+    build_args=(build --release)
+    if [[ "${USE_PRECOMPILED_SHADERS}" -eq 1 ]]; then
+        build_args+=(--no-default-features)
+    fi
+    build_args+=(--bin code-buddy)
+    (cd "${REPO_ROOT}" && "${CARGO_BIN}" "${build_args[@]}")
 fi
 
 if [[ -n "${CODE_BUDDY_BIN:-}" ]]; then
