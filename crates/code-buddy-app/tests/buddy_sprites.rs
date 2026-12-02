@@ -4,9 +4,10 @@ use std::sync::Arc;
 use code_buddy_app::buddy_sprites::{
     BUDDY_SPRITE_LOGICAL_PX, BUDDY_SPRITE_UPSCALE_FACTOR, BuddySpriteAtlas,
     MAX_CACHED_CUSTOM_SPRITES, MAX_UPSCALED_SPRITE_DIM, ROBOT_BACKGROUND_KEY_RGBA, SpriteError,
-    decode_rgba_png, encode_rgba_png, render_buddy_base_sprite, upscale_nearest_rgba,
+    build_render_image_from_rgba, decode_rgba_png, render_buddy_base_sprite, upscale_nearest_rgba,
 };
 use code_buddy_core::{BUDDY_SPRITE_GRID_SIZE, BuddyPose, BuddySpecies, CustomSpriteGrid};
+use gpui::{DevicePixels, size};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -216,7 +217,7 @@ fn poses_composite_real_misc_markers_and_dim_snoozing_buddies() -> TestResult {
 }
 
 #[test]
-fn png_decoder_rejects_corrupted_or_oversized_bytes_and_round_trips_encoded_rgba() -> TestResult {
+fn png_decoder_rejects_corrupted_and_oversized_bytes() -> TestResult {
     let invalid = decode_rgba_png(b"not a png");
     assert!(matches!(invalid, Err(SpriteError::PngDecode(_))));
 
@@ -249,11 +250,6 @@ fn png_decoder_rejects_corrupted_or_oversized_bytes_and_round_trips_encoded_rgba
             height: 1,
         })
     );
-
-    let base = render_buddy_base_sprite(BuddySpecies::Crypto, BuddyPose::Waving, 3)?;
-    let encoded = encode_rgba_png(&base.rgba, base.width, base.height)?;
-    let decoded = decode_rgba_png(&encoded)?;
-    assert_eq!(decoded, base);
     Ok(())
 }
 
@@ -296,7 +292,8 @@ fn nearest_neighbor_upscaler_preserves_exact_hard_pixel_blocks_without_blur() ->
 }
 
 #[test]
-fn nearest_neighbor_upscaler_and_png_encoder_enforce_both_sides_of_boundaries() -> TestResult {
+fn nearest_neighbor_upscaler_and_bgra_render_image_enforce_both_sides_of_boundaries() -> TestResult
+{
     assert_eq!(
         upscale_nearest_rgba(&[0; 4], 1, 1, 0),
         Err(SpriteError::InvalidScale(0))
@@ -328,68 +325,104 @@ fn nearest_neighbor_upscaler_and_png_encoder_enforce_both_sides_of_boundaries() 
         })
     );
 
-    // PNG encoder error paths and upper boundary.
+    // Direct BGRA RenderImage error paths and upper boundary.
     assert_eq!(
-        encode_rgba_png(&[], 0, 4),
-        Err(SpriteError::InvalidDimensions {
+        build_render_image_from_rgba(&[], 0, 4, 1).err(),
+        Some(SpriteError::InvalidDimensions {
             width: 0,
             height: 4,
         })
     );
     assert_eq!(
-        encode_rgba_png(&[], MAX_UPSCALED_SPRITE_DIM + 1, 1),
-        Err(SpriteError::InvalidDimensions {
+        build_render_image_from_rgba(&[0; 4], 1, 1, 0).err(),
+        Some(SpriteError::InvalidScale(0))
+    );
+    assert_eq!(
+        build_render_image_from_rgba(&[0; 4], 1, 1, MAX_UPSCALED_SPRITE_DIM + 1).err(),
+        Some(SpriteError::InvalidDimensions {
             width: MAX_UPSCALED_SPRITE_DIM + 1,
-            height: 1,
+            height: MAX_UPSCALED_SPRITE_DIM + 1,
         })
     );
     assert_eq!(
-        encode_rgba_png(&[0; 8], 2, 2),
-        Err(SpriteError::BufferLengthMismatch {
+        build_render_image_from_rgba(&[0; 8], 2, 2, 1).err(),
+        Some(SpriteError::BufferLengthMismatch {
             expected: 16,
             actual: 8,
         })
     );
-    let max_row_png = encode_rgba_png(
+    let max_row_image = build_render_image_from_rgba(
         &vec![99u8; MAX_UPSCALED_SPRITE_DIM as usize * 4],
         MAX_UPSCALED_SPRITE_DIM,
         1,
+        1,
     )?;
-    assert_eq!(&max_row_png[0..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(
+        max_row_image.size(0),
+        size(
+            DevicePixels(MAX_UPSCALED_SPRITE_DIM as i32),
+            DevicePixels(1)
+        )
+    );
     Ok(())
 }
 
 #[test]
-fn rgba_png_encoder_round_trips_single_block_and_multi_block_deflate_with_exact_crcs() -> TestResult
-{
-    // 1. Single DEFLATE block (64x64 = 16,448 scanline bytes).
-    let base = render_buddy_base_sprite(BuddySpecies::Shiney, BuddyPose::Waving, 2)?;
-    let upscaled_64 = upscale_nearest_rgba(
-        &base.rgba,
-        base.width,
-        base.height,
-        BUDDY_SPRITE_UPSCALE_FACTOR,
-    )?;
-    assert_eq!(upscaled_64.width, 64);
-    assert_eq!(upscaled_64.height, 64);
-    verify_png_round_trip(&upscaled_64.rgba, upscaled_64.width, upscaled_64.height, 1)?;
+fn direct_bgra_render_image_swizzles_rb_channels_and_upscales_nearest_neighbor() -> TestResult {
+    // 1. Scale=2 R<->B swizzle check on 2x2 RGBA -> 4x4 BGRA.
+    let src_rgba = [
+        0x11, 0x22, 0x33, 0xFF, // top-left
+        0xAA, 0xBB, 0xCC, 0x80, // top-right
+        0x44, 0x55, 0x66, 0xEE, // bottom-left
+        0x77, 0x88, 0x99, 0x00, // bottom-right
+    ];
+    let img = build_render_image_from_rgba(&src_rgba, 2, 2, BUDDY_SPRITE_UPSCALE_FACTOR)?;
+    assert_eq!(img.frame_count(), 1);
+    assert_eq!(img.size(0), size(DevicePixels(4), DevicePixels(4)));
+    let bytes = img.as_bytes(0).ok_or("missing BGRA frame bytes")?;
+    assert_eq!(bytes.len(), 4 * 4 * 4);
+    for y in 0..4usize {
+        for x in 0..4usize {
+            let expected_bgra = match (x < 2, y < 2) {
+                (true, true) => [0x33, 0x22, 0x11, 0xFF],
+                (false, true) => [0xCC, 0xBB, 0xAA, 0x80],
+                (true, false) => [0x66, 0x55, 0x44, 0xEE],
+                (false, false) => [0x99, 0x88, 0x77, 0x00],
+            };
+            let off = (y * 4 + x) * 4;
+            assert_eq!(&bytes[off..off + 4], &expected_bgra);
+        }
+    }
 
-    // 2. Multi-block stored DEFLATE (128x128 = 65,664 scanline bytes > 65,535 -> 2 stored blocks).
-    let width_128 = 128u32;
-    let height_128 = 128u32;
-    let mut pattern = Vec::with_capacity((width_128 * height_128 * 4) as usize);
-    for idx in 0..(width_128 * height_128) {
+    // 2. Scale=1 128x128 custom sprite direct BGRA swizzle parity.
+    let dim = 128u32;
+    let mut pattern = Vec::with_capacity((dim * dim * 4) as usize);
+    for idx in 0..(dim * dim) {
         pattern.push((idx & 0xFF) as u8);
         pattern.push(((idx >> 3) & 0xFF) as u8);
         pattern.push(((idx >> 7) & 0xFF) as u8);
         pattern.push(255);
     }
-    verify_png_round_trip(&pattern, width_128, height_128, 2)?;
+    let img_128 = build_render_image_from_rgba(&pattern, dim, dim, 1)?;
+    assert_eq!(
+        img_128.size(0),
+        size(DevicePixels(dim as i32), DevicePixels(dim as i32))
+    );
+    let bgra_128 = img_128.as_bytes(0).ok_or("missing 128x128 BGRA bytes")?;
+    assert_eq!(bgra_128.len(), pattern.len());
+    for (src_px, dst_px) in pattern
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(bgra_128.as_chunks::<4>().0.iter())
+    {
+        assert_eq!(*dst_px, [src_px[2], src_px[1], src_px[0], src_px[3]]);
+    }
     Ok(())
 }
 
 #[test]
-fn sprite_atlas_caches_lazily_warms_once_and_evicts_custom_sprites_fifo() -> TestResult {
+fn sprite_atlas_caches_lazily_warms_once_and_evicts_custom_sprites_lru() -> TestResult {
     assert_eq!(BUDDY_SPRITE_LOGICAL_PX, 32.0);
     assert_eq!(BUDDY_SPRITE_UPSCALE_FACTOR, 2);
 
@@ -406,8 +439,9 @@ fn sprite_atlas_caches_lazily_warms_once_and_evicts_custom_sprites_fifo() -> Tes
                 let first = atlas.builtin_image(species, pose, frame_index)?;
                 let second = atlas.builtin_image(species, pose, frame_index)?;
                 assert!(Arc::ptr_eq(&first, &second));
-                assert!(!first.bytes.is_empty());
-                assert_eq!(&first.bytes[0..8], b"\x89PNG\r\n\x1a\n");
+                assert_eq!(first.frame_count(), 1);
+                assert_eq!(first.size(0), size(DevicePixels(64), DevicePixels(64)));
+                assert_eq!(first.as_bytes(0).map(<[u8]>::len), Some(64 * 64 * 4));
             }
         }
     }
@@ -429,152 +463,39 @@ fn sprite_atlas_caches_lazily_warms_once_and_evicts_custom_sprites_fifo() -> Tes
     )?;
     assert!(Arc::ptr_eq(&wrapped_pet, &expected_pet));
 
-    // Custom RGBA grid caches by content hash and evicts FIFO past MAX_CACHED_CUSTOM_SPRITES.
+    // Custom RGBA grid caches by content hash, refreshes LRU recency on hit, and defers GPU drop while external Arcs live.
     let first_grid = CustomSpriteGrid::new(4, 4, vec![1u8; 4 * 4 * 4])?;
+    let second_grid = CustomSpriteGrid::new(4, 4, vec![2u8; 4 * 4 * 4])?;
     let first_img = atlas.custom_image(&first_grid)?;
+    let second_img = atlas.custom_image(&second_grid)?;
     let first_img_again = atlas.custom_image(&first_grid)?;
     assert!(Arc::ptr_eq(&first_img, &first_img_again));
-    assert!(atlas.drain_evicted_custom_images().is_empty());
+    drop(first_img_again);
+    assert!(atlas.drain_droppable_custom_images().is_empty());
 
-    for seed in 2..=(MAX_CACHED_CUSTOM_SPRITES as u8 + 1) {
+    for seed in 3..=(MAX_CACHED_CUSTOM_SPRITES as u8 + 1) {
         let grid = CustomSpriteGrid::new(4, 4, vec![seed; 4 * 4 * 4])?;
         let _ = atlas.custom_image(&grid)?;
     }
 
-    let evicted = atlas.drain_evicted_custom_images();
+    assert!(
+        atlas.drain_droppable_custom_images().is_empty(),
+        "evicted custom image must not be drained while an external render-tree Arc still holds it"
+    );
+    let second_ptr = Arc::as_ptr(&second_img);
+    drop(second_img);
+
+    let evicted = atlas.drain_droppable_custom_images();
     assert_eq!(evicted.len(), 1);
-    assert!(Arc::ptr_eq(&evicted[0], &first_img));
-    assert!(atlas.drain_evicted_custom_images().is_empty());
-    Ok(())
-}
-
-fn verify_png_round_trip(
-    expected_rgba: &[u8],
-    expected_width: u32,
-    expected_height: u32,
-    expected_deflate_blocks: usize,
-) -> TestResult {
-    let png = encode_rgba_png(expected_rgba, expected_width, expected_height)?;
-    assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
-
-    let mut cursor = 8usize;
-    let mut seen_ihdr = false;
-    let mut seen_iend = false;
-    let mut idat_bytes = Vec::new();
-
-    while cursor < png.len() {
-        assert!(cursor + 12 <= png.len(), "truncated PNG chunk header");
-        let len = u32::from_be_bytes([
-            png[cursor],
-            png[cursor + 1],
-            png[cursor + 2],
-            png[cursor + 3],
-        ]) as usize;
-        let chunk_type = &png[cursor + 4..cursor + 8];
-        let data_start = cursor + 8;
-        let data_end = data_start + len;
-        assert!(data_end + 4 <= png.len(), "truncated PNG chunk payload");
-
-        let stored_crc = u32::from_be_bytes([
-            png[data_end],
-            png[data_end + 1],
-            png[data_end + 2],
-            png[data_end + 3],
-        ]);
-        assert_eq!(
-            stored_crc,
-            reference_crc32(&png[cursor + 4..data_end]),
-            "PNG chunk CRC-32 mismatch"
-        );
-
-        if chunk_type == b"IHDR" {
-            seen_ihdr = true;
-            assert_eq!(len, 13);
-            let width = u32::from_be_bytes([
-                png[data_start],
-                png[data_start + 1],
-                png[data_start + 2],
-                png[data_start + 3],
-            ]);
-            let height = u32::from_be_bytes([
-                png[data_start + 4],
-                png[data_start + 5],
-                png[data_start + 6],
-                png[data_start + 7],
-            ]);
-            assert_eq!(width, expected_width);
-            assert_eq!(height, expected_height);
-            assert_eq!(png[data_start + 8], 8);
-            assert_eq!(png[data_start + 9], 6);
-        } else if chunk_type == b"IDAT" {
-            idat_bytes.extend_from_slice(&png[data_start..data_end]);
-        } else if chunk_type == b"IEND" {
-            seen_iend = true;
-            assert_eq!(len, 0);
-        }
-
-        cursor = data_end + 4;
-    }
-
-    assert_eq!(cursor, png.len());
-    assert!(seen_ihdr);
-    assert!(seen_iend);
-    assert!(idat_bytes.len() > 6);
     assert_eq!(
-        (u16::from(idat_bytes[0]) * 256 + u16::from(idat_bytes[1])) % 31,
-        0
+        Arc::as_ptr(&evicted[0]),
+        second_ptr,
+        "LRU recency refresh on first_grid must evict second_grid first"
     );
+    assert!(atlas.drain_droppable_custom_images().is_empty());
 
-    let mut pos = 2usize;
-    let payload_end = idat_bytes.len() - 4;
-    let mut raw_scanlines = Vec::new();
-    let mut saw_final = false;
-    let mut block_count = 0usize;
-
-    while pos < payload_end {
-        assert!(!saw_final, "encountered extra DEFLATE block after BFINAL=1");
-        let bfinal_btype = idat_bytes[pos];
-        assert_eq!(bfinal_btype & 0xFE, 0, "expected stored DEFLATE block");
-        saw_final = (bfinal_btype & 0x01) == 1;
-        let len = u16::from_le_bytes([idat_bytes[pos + 1], idat_bytes[pos + 2]]);
-        let nlen = u16::from_le_bytes([idat_bytes[pos + 3], idat_bytes[pos + 4]]);
-        assert_eq!(len, !nlen, "DEFLATE stored block NLEN mismatch");
-        let start = pos + 5;
-        let end = start + usize::from(len);
-        raw_scanlines.extend_from_slice(&idat_bytes[start..end]);
-        pos = end;
-        block_count += 1;
-    }
-
-    assert!(saw_final);
-    assert_eq!(pos, payload_end);
-    assert_eq!(block_count, expected_deflate_blocks);
-
-    let stored_adler = u32::from_be_bytes([
-        idat_bytes[payload_end],
-        idat_bytes[payload_end + 1],
-        idat_bytes[payload_end + 2],
-        idat_bytes[payload_end + 3],
-    ]);
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-    for &b in &raw_scanlines {
-        s1 = (s1 + u32::from(b)) % 65_521;
-        s2 = (s2 + s1) % 65_521;
-    }
-    assert_eq!(stored_adler, (s2 << 16) | s1);
-
-    let row_bytes = expected_width as usize * 4;
-    assert_eq!(
-        raw_scanlines.len(),
-        expected_height as usize * (row_bytes + 1)
-    );
-    let mut reconstructed = Vec::with_capacity(expected_rgba.len());
-    for row in raw_scanlines.chunks_exact(row_bytes + 1) {
-        assert_eq!(row[0], 0);
-        reconstructed.extend_from_slice(&row[1..]);
-    }
-    assert_eq!(reconstructed, expected_rgba);
+    let first_still_cached = atlas.custom_image(&first_grid)?;
+    assert!(Arc::ptr_eq(&first_still_cached, &first_img));
     Ok(())
 }
 

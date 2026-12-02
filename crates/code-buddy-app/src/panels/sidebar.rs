@@ -264,8 +264,7 @@ pub(crate) fn render_sidebar_panel(
             .filter(|buddy| buddy.session_id == session_id);
 
         let leading_indicator = if let Some(buddy) = matching_buddy {
-            let sprite_source =
-                resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites, window, cx);
+            let sprite_source = resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites);
             render_inline_buddy_sprite(
                 session_id,
                 session.status,
@@ -523,10 +522,8 @@ pub(crate) fn render_sidebar_panel(
         session_list = session_list.child(row);
     }
 
-    if buddies_visible {
-        for evicted in buddies_state.sprites.drain_evicted_custom_images() {
-            evicted.remove_asset(cx);
-        }
+    for evicted in buddies_state.sprites.drain_droppable_custom_images() {
+        cx.drop_image(evicted, Some(window));
     }
 
     if sessions.is_empty() {

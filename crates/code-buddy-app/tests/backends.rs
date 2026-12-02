@@ -31,8 +31,11 @@ fn ghostty_terminal_backend_renders_ansi_wide_chars_invisible_modes_and_resize()
     assert_eq!(snapshot.rows, 6);
     assert_eq!(snapshot.cursor.row, 0);
 
-    let row0 = &snapshot.rows_data[0].cells;
-    assert_eq!(row0[0].text, "h");
+    let row0 = snapshot
+        .row_cells(0)
+        .ok_or_else(|| CoreError::backend("test", "missing row 0"))?;
+    let mut buf = [0u8; 4];
+    assert_eq!(snapshot.cell_text(&row0[0], &mut buf), "h");
     assert_eq!(row0[0].display_width, 1);
     assert!(row0[0].style.bold);
     assert_eq!(
@@ -43,10 +46,10 @@ fn ghostty_terminal_backend_renders_ansi_wide_chars_invisible_modes_and_resize()
             b: 64
         })
     );
-    assert_eq!(row0[2].text, "漢");
+    assert_eq!(snapshot.cell_text(&row0[2], &mut buf), "漢");
     assert_eq!(row0[2].display_width, 2);
     assert_eq!(row0[3].display_width, 0);
-    assert_eq!(row0[4].text, "a");
+    assert_eq!(snapshot.cell_text(&row0[4], &mut buf), "a");
     assert_eq!(row0[4].display_width, 1);
     assert!(row0[5].style.invisible);
 
@@ -505,9 +508,9 @@ fn ghostty_terminal_backend_tracks_soft_wrapped_rows_and_extracts_clean_selectio
 
     terminal.feed_bytes(b"0123456789abcd\r\nhard line\r\n")?;
     let snapshot = terminal.snapshot()?;
-    assert!(snapshot.rows_data[0].wrapped);
-    assert!(!snapshot.rows_data[1].wrapped);
-    assert!(!snapshot.rows_data[2].wrapped);
+    assert!(snapshot.row_meta[0].wrapped);
+    assert!(!snapshot.row_meta[1].wrapped);
+    assert!(!snapshot.row_meta[2].wrapped);
 
     let line_sel = TerminalSelection::new(
         TerminalCellPoint { col: 1, row: 1 },

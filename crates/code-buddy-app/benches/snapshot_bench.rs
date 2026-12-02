@@ -204,6 +204,8 @@ fn bench_grid_case(cols: u16, rows: u16, dirty_pct: usize) -> Result<(), Box<dyn
 
     let mut snap_us = Vec::with_capacity(SAMPLE_FRAMES);
     let mut clone_us = Vec::with_capacity(SAMPLE_FRAMES);
+    let mut shared_us = Vec::with_capacity(SAMPLE_FRAMES);
+    let mut arc_clone_us = Vec::with_capacity(SAMPLE_FRAMES);
 
     for frame in 0..(WARMUP_FRAMES + SAMPLE_FRAMES) {
         if dirty_rows > 0 {
@@ -235,6 +237,36 @@ fn bench_grid_case(cols: u16, rows: u16, dirty_pct: usize) -> Result<(), Box<dyn
         drop(snapshot);
     }
 
+    for frame in 0..(WARMUP_FRAMES + SAMPLE_FRAMES) {
+        if dirty_rows > 0 {
+            let patch = if frame.is_multiple_of(2) {
+                &dirty_payload_odd
+            } else {
+                &dirty_payload_even
+            };
+            backend.feed_bytes(patch)?;
+            let _ = backend.drain_events();
+        }
+
+        let shared_start = Instant::now();
+        let shared = backend.snapshot_shared()?;
+        let shared_elapsed_us = shared_start.elapsed().as_secs_f64() * US_PER_SEC;
+        black_box(&shared);
+
+        let arc_start = Instant::now();
+        let shared_clone = std::sync::Arc::clone(&shared);
+        let arc_elapsed_us = arc_start.elapsed().as_secs_f64() * US_PER_SEC;
+        black_box(&shared_clone);
+
+        if frame >= WARMUP_FRAMES {
+            shared_us.push(shared_elapsed_us);
+            arc_clone_us.push(arc_elapsed_us);
+        }
+
+        drop(shared_clone);
+        drop(shared);
+    }
+
     if dirty_rows > 0 {
         backend.feed_bytes(&dirty_payload_odd)?;
         let _ = backend.drain_events();
@@ -246,6 +278,19 @@ fn bench_grid_case(cols: u16, rows: u16, dirty_pct: usize) -> Result<(), Box<dyn
     black_box(&counted_clone);
     drop(counted_clone);
     drop(counted_snapshot);
+
+    if dirty_rows > 0 {
+        backend.feed_bytes(&dirty_payload_even)?;
+        let _ = backend.drain_events();
+    }
+    let (shared_res, shared_allocs) = count_allocs(|| backend.snapshot_shared());
+    let counted_shared = shared_res?;
+    black_box(&counted_shared);
+    let (counted_arc_clone, arc_clone_allocs) =
+        count_allocs(|| std::sync::Arc::clone(&counted_shared));
+    black_box(&counted_arc_clone);
+    drop(counted_arc_clone);
+    drop(counted_shared);
 
     let grid_label = format!("{cols}x{rows}");
     let dirty_label = format!("{dirty_pct}%");
@@ -270,6 +315,28 @@ fn bench_grid_case(cols: u16, rows: u16, dirty_pct: usize) -> Result<(), Box<dyn
         percentile_f64(&clone_us, P99),
         clone_allocs.alloc_count,
         clone_allocs.alloc_bytes,
+    );
+    println!(
+        "{:<10} {:>7} {:>6} {:>10.1} {:>10.1} {:>10.1} {:>10} {:>12}",
+        "snap_arc",
+        grid_label,
+        dirty_label,
+        percentile_f64(&shared_us, P50),
+        percentile_f64(&shared_us, P95),
+        percentile_f64(&shared_us, P99),
+        shared_allocs.alloc_count,
+        shared_allocs.alloc_bytes,
+    );
+    println!(
+        "{:<10} {:>7} {:>6} {:>10.1} {:>10.1} {:>10.1} {:>10} {:>12}",
+        "arc_clone",
+        grid_label,
+        dirty_label,
+        percentile_f64(&arc_clone_us, P50),
+        percentile_f64(&arc_clone_us, P95),
+        percentile_f64(&arc_clone_us, P99),
+        arc_clone_allocs.alloc_count,
+        arc_clone_allocs.alloc_bytes,
     );
 
     Ok(())

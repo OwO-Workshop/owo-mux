@@ -1,44 +1,42 @@
 #![cfg(feature = "sim")]
 
 use code_buddy_core::{
-    CockpitRuntime, CoreError, Host, HostId, MAX_OSC52_CLIPBOARD_BYTES, SimSessionBackend,
-    SimTerminalBackend, TerminalBackend, TerminalCell, TerminalCellPoint, TerminalCellStyle,
-    TerminalCursor, TerminalEvent, TerminalGridGeometry, TerminalPalette, TerminalRow,
-    TerminalSelection, TerminalSelectionMode, TerminalSize, TerminalSnapshot,
+    CellGlyph, CockpitRuntime, CoreError, Host, HostId, MAX_OSC52_CLIPBOARD_BYTES,
+    SimSessionBackend, SimTerminalBackend, TerminalBackend, TerminalCell, TerminalCellPoint,
+    TerminalCellStyle, TerminalCursor, TerminalEvent, TerminalGridGeometry, TerminalPalette,
+    TerminalRowMeta, TerminalSelection, TerminalSelectionMode, TerminalSize, TerminalSnapshot,
     extract_selected_text, hit_test_terminal_cell,
 };
 
 fn make_snapshot_from_rows(rows: Vec<(&str, bool)>, cols: usize) -> TerminalSnapshot {
-    let rows_data = rows
-        .into_iter()
-        .map(|(text, wrapped)| {
-            let mut cells = Vec::with_capacity(cols);
-            for ch in text.chars() {
-                if cells.len() >= cols {
-                    break;
-                }
-                if ch == ' ' {
-                    cells.push(TerminalCell::blank());
-                } else {
-                    cells.push(TerminalCell {
-                        text: ch.to_string(),
-                        style: TerminalCellStyle::default(),
-                        display_width: 1,
-                        ..TerminalCell::blank()
-                    });
-                }
+    let row_count = rows.len();
+    let mut cells = Vec::with_capacity(row_count * cols);
+    let mut row_meta = Vec::with_capacity(row_count);
+    for (text, wrapped) in rows {
+        let mut pushed = 0usize;
+        for ch in text.chars() {
+            if pushed >= cols {
+                break;
             }
-            while cells.len() < cols {
-                cells.push(TerminalCell::blank());
-            }
-            TerminalRow { cells, wrapped }
-        })
-        .collect::<Vec<_>>();
+            cells.push(TerminalCell::from_char(ch, TerminalCellStyle::default(), 1));
+            pushed += 1;
+        }
+        while pushed < cols {
+            cells.push(TerminalCell::blank());
+            pushed += 1;
+        }
+        row_meta.push(TerminalRowMeta {
+            wrapped,
+            ..TerminalRowMeta::default()
+        });
+    }
 
     TerminalSnapshot {
         cols: cols as u16,
-        rows: rows_data.len() as u16,
-        rows_data,
+        rows: row_count as u16,
+        cells,
+        row_meta,
+        graphemes: Vec::new(),
         cursor: TerminalCursor {
             col: 0,
             row: 0,
@@ -289,69 +287,35 @@ fn line_selection_spans_contiguous_soft_wrapped_rows_and_shift_click_extends_bot
 
 #[test]
 fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
-    let row0_cells = vec![
+    let mut cells = vec![
+        TerminalCell::from_char('h', TerminalCellStyle::default(), 1),
+        TerminalCell::from_char('i', TerminalCellStyle::default(), 1),
+        TerminalCell::from_char('漢', TerminalCellStyle::default(), 2),
         TerminalCell {
-            text: "h".into(),
-            style: TerminalCellStyle::default(),
-            display_width: 1,
-            ..TerminalCell::blank()
-        },
-        TerminalCell {
-            text: "i".into(),
-            style: TerminalCellStyle::default(),
-            display_width: 1,
-            ..TerminalCell::blank()
-        },
-        TerminalCell {
-            text: "漢".into(),
-            style: TerminalCellStyle::default(),
-            display_width: 2,
-            ..TerminalCell::blank()
-        },
-        TerminalCell {
-            text: String::new(),
+            glyph: CellGlyph::EMPTY,
             style: TerminalCellStyle::default(),
             display_width: 0,
             ..TerminalCell::blank()
         },
-        TerminalCell {
-            text: "a".into(),
-            style: TerminalCellStyle::default(),
-            display_width: 1,
-            ..TerminalCell::blank()
-        },
-        TerminalCell {
-            text: "s".into(),
-            style: TerminalCellStyle {
+        TerminalCell::from_char('a', TerminalCellStyle::default(), 1),
+        TerminalCell::from_char(
+            's',
+            TerminalCellStyle {
                 invisible: true,
                 ..TerminalCellStyle::default()
             },
-            display_width: 1,
-            ..TerminalCell::blank()
-        },
-        TerminalCell {
-            text: "z".into(),
-            style: TerminalCellStyle::default(),
-            display_width: 1,
-            ..TerminalCell::blank()
-        },
+            1,
+        ),
+        TerminalCell::from_char('z', TerminalCellStyle::default(), 1),
         TerminalCell::blank(),
     ];
-    let blank_row = TerminalRow {
-        cells: (0..8).map(|_| TerminalCell::blank()).collect(),
-        wrapped: false,
-    };
+    cells.extend(std::iter::repeat_n(TerminalCell::blank(), 16));
     let snapshot = TerminalSnapshot {
         cols: 8,
         rows: 3,
-        rows_data: vec![
-            TerminalRow {
-                cells: row0_cells,
-                wrapped: false,
-            },
-            blank_row.clone(),
-            blank_row,
-        ],
+        cells,
+        row_meta: vec![TerminalRowMeta::default(); 3],
+        graphemes: Vec::new(),
         cursor: TerminalCursor {
             col: 0,
             row: 0,
@@ -387,56 +351,34 @@ fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
     let spacer_head_snapshot = TerminalSnapshot {
         cols: 4,
         rows: 2,
-        rows_data: vec![
-            TerminalRow {
-                cells: vec![
-                    TerminalCell {
-                        text: "a".into(),
-                        style: TerminalCellStyle::default(),
-                        display_width: 1,
-                        ..TerminalCell::blank()
-                    },
-                    TerminalCell {
-                        text: "b".into(),
-                        style: TerminalCellStyle::default(),
-                        display_width: 1,
-                        ..TerminalCell::blank()
-                    },
-                    TerminalCell {
-                        text: "c".into(),
-                        style: TerminalCellStyle::default(),
-                        display_width: 1,
-                        ..TerminalCell::blank()
-                    },
-                    TerminalCell {
-                        text: String::new(),
-                        style: TerminalCellStyle::default(),
-                        display_width: 0,
-                        ..TerminalCell::blank()
-                    },
-                ],
-                wrapped: true,
+        cells: vec![
+            TerminalCell::from_char('a', TerminalCellStyle::default(), 1),
+            TerminalCell::from_char('b', TerminalCellStyle::default(), 1),
+            TerminalCell::from_char('c', TerminalCellStyle::default(), 1),
+            TerminalCell {
+                glyph: CellGlyph::EMPTY,
+                style: TerminalCellStyle::default(),
+                display_width: 0,
+                ..TerminalCell::blank()
             },
-            TerminalRow {
-                cells: vec![
-                    TerminalCell {
-                        text: "漢".into(),
-                        style: TerminalCellStyle::default(),
-                        display_width: 2,
-                        ..TerminalCell::blank()
-                    },
-                    TerminalCell {
-                        text: String::new(),
-                        style: TerminalCellStyle::default(),
-                        display_width: 0,
-                        ..TerminalCell::blank()
-                    },
-                    TerminalCell::blank(),
-                    TerminalCell::blank(),
-                ],
-                wrapped: false,
+            TerminalCell::from_char('漢', TerminalCellStyle::default(), 2),
+            TerminalCell {
+                glyph: CellGlyph::EMPTY,
+                style: TerminalCellStyle::default(),
+                display_width: 0,
+                ..TerminalCell::blank()
             },
+            TerminalCell::blank(),
+            TerminalCell::blank(),
         ],
+        row_meta: vec![
+            TerminalRowMeta {
+                wrapped: true,
+                ..TerminalRowMeta::default()
+            },
+            TerminalRowMeta::default(),
+        ],
+        graphemes: Vec::new(),
         cursor: TerminalCursor {
             col: 0,
             row: 0,
@@ -463,9 +405,9 @@ fn sim_terminal_backend_tracks_soft_wrap_and_enforces_write_only_osc52_bounds()
 
     terminal.feed_bytes(b"abcdefghij\r\n123456\r\nok")?;
     let snapshot = terminal.snapshot()?;
-    assert!(snapshot.rows_data[0].wrapped);
-    assert!(!snapshot.rows_data[1].wrapped);
-    assert!(!snapshot.rows_data[2].wrapped);
+    assert!(snapshot.row_meta[0].wrapped);
+    assert!(!snapshot.row_meta[1].wrapped);
+    assert!(!snapshot.row_meta[2].wrapped);
 
     let all = TerminalSelection::select_all(&snapshot);
     assert!(all.is_some());
@@ -499,9 +441,65 @@ fn sim_terminal_backend_tracks_soft_wrap_and_enforces_write_only_osc52_bounds()
     assert!(terminal.drain_events().is_empty());
 
     terminal.resize(TerminalSize::new(6, 1, 8, 16)?)?;
-    assert!(!terminal.snapshot()?.rows_data[0].wrapped);
+    assert!(!terminal.snapshot()?.row_meta[0].wrapped);
 
     Ok(())
+}
+
+#[test]
+fn flat_snapshot_inlines_scalars_interns_clusters_and_compacts_overwritten_graphemes() {
+    let mut snapshot = TerminalSnapshot::blank(4, 2);
+    let ascii = snapshot.intern_grapheme("A");
+    assert_eq!(ascii.inline_char(), Some('A'));
+    assert!(!ascii.is_grapheme_cluster());
+    assert!(snapshot.graphemes.is_empty());
+
+    assert_eq!(snapshot.intern_grapheme(" "), CellGlyph::EMPTY);
+    assert_eq!(snapshot.intern_grapheme(""), CellGlyph::EMPTY);
+
+    let family = "👨\u{200D}👩\u{200D}👧\u{200D}👦";
+    let accent = "e\u{0301}";
+    let g0 = snapshot.intern_grapheme(family);
+    let g1 = snapshot.intern_grapheme(accent);
+    assert!(g0.is_grapheme_cluster());
+    assert!(g1.is_grapheme_cluster());
+    assert_eq!(snapshot.graphemes.len(), 2);
+
+    if let Some(row0) = snapshot.row_cells_mut(0) {
+        row0[0] = TerminalCell {
+            glyph: g0,
+            style: TerminalCellStyle::default(),
+            display_width: 2,
+            ..TerminalCell::blank()
+        };
+        row0[1] = TerminalCell {
+            glyph: CellGlyph::EMPTY,
+            style: TerminalCellStyle::default(),
+            display_width: 0,
+            ..TerminalCell::blank()
+        };
+    }
+    snapshot.row_meta[0].has_graphemes = true;
+    if let Some(row1) = snapshot.row_cells_mut(1) {
+        row1[0] = TerminalCell {
+            glyph: g1,
+            style: TerminalCellStyle::default(),
+            display_width: 1,
+            ..TerminalCell::blank()
+        };
+    }
+    snapshot.row_meta[1].has_graphemes = true;
+    assert_eq!(snapshot.row_text_trimmed(0), family);
+    assert_eq!(snapshot.row_text_trimmed(1), accent);
+
+    if let Some(row0) = snapshot.row_cells_mut(0) {
+        row0.fill(TerminalCell::blank());
+    }
+    snapshot.compact_graphemes();
+    assert!(!snapshot.row_meta[0].has_graphemes);
+    assert!(snapshot.row_meta[1].has_graphemes);
+    assert_eq!(snapshot.graphemes.len(), 1);
+    assert_eq!(snapshot.row_text_trimmed(1), accent);
 }
 
 #[test]

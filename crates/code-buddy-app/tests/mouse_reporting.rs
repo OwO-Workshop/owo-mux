@@ -277,12 +277,12 @@ fn ghostty_terminal_backend_reports_alt_screen_alt_scroll_viewport_pending_wrap_
     assert!(ghostty.cursor_at_prompt()?);
     let snapshot = ghostty.snapshot()?;
     assert_eq!(
-        snapshot.rows_data[0].cells[0].semantic_content,
-        CellSemanticContent::Prompt
+        snapshot.cell(0, 0).map(|cell| cell.semantic_content),
+        Some(CellSemanticContent::Prompt)
     );
     assert_eq!(
-        snapshot.rows_data[0].cells[2].semantic_content,
-        CellSemanticContent::Input
+        snapshot.cell(0, 2).map(|cell| cell.semantic_content),
+        Some(CellSemanticContent::Input)
     );
 
     let ctx = ClickCursorContext {

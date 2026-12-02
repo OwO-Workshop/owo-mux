@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::controller::CockpitController;
 use crate::domain::{
@@ -32,6 +33,29 @@ pub const WORKING_DIRECTORY_POLL_INTERVAL_MS: u64 = 1_000;
 
 /// Factory function creating a `TerminalBackend` sized to the current viewport.
 pub type TerminalFactory<T> = fn(TerminalSize) -> Result<T, CoreError>;
+
+/// Granular change flags reported by `CockpitRuntime::pump_events_detailed_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PumpOutcome {
+    /// `true` when the active Session's terminal viewport received output bytes or exited/errored.
+    pub active_terminal_dirty: bool,
+    /// `true` when any Session's sidebar/chrome state (status, CWD, telemetry, attention, exit) changed.
+    pub chrome_dirty: bool,
+    /// `true` when any non-active background Session received output bytes during this pump.
+    pub background_output: bool,
+}
+
+impl PumpOutcome {
+    /// Returns `true` when the desktop shell needs a GPUI frame repaint (active terminal or chrome changed).
+    pub const fn needs_ui_repaint(self) -> bool {
+        self.active_terminal_dirty || self.chrome_dirty
+    }
+
+    /// Returns `true` when any event was processed or state changed (preserves legacy `pump_events_at` semantics).
+    pub const fn any_event_or_change(self) -> bool {
+        self.active_terminal_dirty || self.chrome_dirty || self.background_output
+    }
+}
 
 /// Orchestrates `CockpitController`, `SessionBackend`, per-Session `TerminalBackend` instances,
 /// and 4-layer zero-prompt-injection `SessionStateDetector` state machines.
@@ -624,22 +648,49 @@ where
     /// Processes the entire polled batch so a failure on one Session never drops events for others.
     /// Returns `Ok(true)` when at least one event or timer transition updated state, or `Err` with the first error.
     pub fn pump_events_at(&mut self, now_ms: u64) -> Result<bool, CoreError> {
+        self.pump_events_detailed_at(now_ms)
+            .map(PumpOutcome::any_event_or_change)
+    }
+
+    /// Drains pending Session events at `now_ms`, separating active-terminal dirtying from chrome/background updates.
+    ///
+    /// Noisy background Sessions that remain in the same status leave `active_terminal_dirty == false` and
+    /// `chrome_dirty == false`, avoiding redundant active-terminal snapshots and GPUI repaints.
+    pub fn pump_events_detailed_at(&mut self, now_ms: u64) -> Result<PumpOutcome, CoreError> {
         let now_ms = self.last_timestamp_ms.max(now_ms);
         self.last_timestamp_ms = now_ms;
 
         let mut first_error: Option<CoreError> = self.deferred_errors.drain(..).next();
         let events = self.session_backend.poll_events();
-        let mut changed = !events.is_empty();
+        let active_session_id = self.controller.active_session_id();
+        let mut outcome = PumpOutcome::default();
 
         for event in events {
             let step_result = match event {
                 SessionOutputEvent::Output { session_id, bytes } => {
-                    self.apply_session_output(session_id, &bytes, now_ms)
+                    let is_active = active_session_id == Some(session_id);
+                    if !bytes.is_empty() {
+                        if is_active {
+                            outcome.active_terminal_dirty = true;
+                        } else {
+                            outcome.background_output = true;
+                        }
+                    }
+                    match self.apply_session_output(session_id, &bytes, now_ms) {
+                        Ok(chrome_changed) => {
+                            outcome.chrome_dirty |= chrome_changed;
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
                 SessionOutputEvent::Exited {
                     session_id,
                     exit_code,
                 } => {
+                    if active_session_id == Some(session_id) {
+                        outcome.active_terminal_dirty = true;
+                    }
                     let status = match self.detectors.get_mut(&session_id) {
                         Some(detector) => detector.on_process_exit(exit_code),
                         None => status_for_exit_code(exit_code),
@@ -647,14 +698,21 @@ where
                     self.reported_focus.remove(&session_id);
                     self.idle_shell_sessions.remove(&session_id);
                     self.last_foreground_job_active.remove(&session_id);
-                    let telemetry_result = self.clear_session_telemetry(session_id).map(|_| ());
-                    let status_result = self.sync_session_status(session_id, status).map(|_| ());
-                    telemetry_result.and(status_result)
+                    let telemetry_result = self.clear_session_telemetry(session_id);
+                    let status_result = self.sync_session_status(session_id, status);
+                    if matches!(telemetry_result, Ok(true)) || matches!(status_result, Ok(true)) {
+                        outcome.chrome_dirty = true;
+                    }
+                    telemetry_result.map(|_| ()).and(status_result.map(|_| ()))
                 }
                 SessionOutputEvent::Error {
                     session_id,
                     message,
                 } => {
+                    if active_session_id == Some(session_id) {
+                        outcome.active_terminal_dirty = true;
+                    }
+                    outcome.chrome_dirty = true;
                     let status = match self.detectors.get_mut(&session_id) {
                         Some(detector) => detector.on_backend_error(),
                         None => SessionStatus::Error,
@@ -674,14 +732,14 @@ where
         }
 
         match self.poll_liveness_and_timers(now_ms) {
-            Ok(timer_changed) => changed |= timer_changed,
+            Ok(timer_changed) => outcome.chrome_dirty |= timer_changed,
             Err(err) if first_error.is_none() => first_error = Some(err),
             Err(_) => {}
         }
 
         match first_error {
             Some(err) => Err(err),
-            None => Ok(changed),
+            None => Ok(outcome),
         }
     }
 
@@ -707,6 +765,14 @@ where
     pub fn active_snapshot(&mut self) -> Result<Option<TerminalSnapshot>, CoreError> {
         match self.active_terminal_mut() {
             Some(terminal) => terminal.snapshot().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Captures a shared immutable `Arc<TerminalSnapshot>` for the currently focused Session, if any.
+    pub fn active_snapshot_shared(&mut self) -> Result<Option<Arc<TerminalSnapshot>>, CoreError> {
+        match self.active_terminal_mut() {
+            Some(terminal) => terminal.snapshot_shared().map(Some),
             None => Ok(None),
         }
     }
@@ -1143,15 +1209,17 @@ where
     }
 
     /// Feeds PTY output bytes into `session_id`'s terminal engine and drains resulting OSC/BEL/reply events into controller and detector state.
+    ///
+    /// Returns `Ok(true)` when sidebar/chrome metadata (status, attention, CWD, or telemetry) changed.
     fn apply_session_output(
         &mut self,
         session_id: SessionId,
         bytes: &[u8],
         now_ms: u64,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
         let Some(terminal) = self.terminals.get_mut(&session_id) else {
             // In-flight bytes for a Session that was already closed can safely be dropped.
-            return Ok(());
+            return Ok(false);
         };
         terminal.feed_bytes(bytes)?;
         let terminal_events = terminal.drain_events();
@@ -1162,38 +1230,39 @@ where
         if !bytes.is_empty() && !is_exited {
             self.telemetry_dirty_sessions.insert(session_id);
         }
+        let mut chrome_changed = false;
         let mut first_error: Option<CoreError> = None;
 
         // Record Layer 3 byte activity before Layer 1 terminal events so completion markers win the chunk.
         if let Some(detector) = self.detectors.get_mut(&session_id) {
             let status = detector.on_output_bytes(bytes.len(), now_ms);
-            if let Err(err) = self.sync_session_status(session_id, status)
-                && first_error.is_none()
-            {
-                first_error = Some(err);
+            match self.sync_session_status(session_id, status) {
+                Ok(updated) => chrome_changed |= updated,
+                Err(err) if first_error.is_none() => first_error = Some(err),
+                Err(_) => {}
             }
         }
 
         for term_event in terminal_events {
             if let Some(detector) = self.detectors.get_mut(&session_id) {
                 let status = detector.on_terminal_event(&term_event, now_ms);
-                if let Err(err) = self.sync_session_status(session_id, status)
-                    && first_error.is_none()
-                {
-                    first_error = Some(err);
+                match self.sync_session_status(session_id, status) {
+                    Ok(updated) => chrome_changed |= updated,
+                    Err(err) if first_error.is_none() => first_error = Some(err),
+                    Err(_) => {}
                 }
             }
 
             let result = match term_event {
                 TerminalEvent::PtyWrite(reply_bytes) => ignore_unknown_session(
                     self.session_backend.write_input(session_id, &reply_bytes),
-                ),
+                )
+                .map(|()| false),
                 TerminalEvent::WorkingDirectoryChanged(pwd) => {
                     if let Some(normalized) = decode_working_directory_path(&pwd) {
                         self.sync_session_working_directory(session_id, normalized)
-                            .map(|_| ())
                     } else {
-                        Ok(())
+                        Ok(false)
                     }
                 }
                 TerminalEvent::ClipboardWrite(text) => {
@@ -1205,25 +1274,25 @@ where
                     {
                         self.pending_clipboard_write = Some(text);
                     }
-                    Ok(())
+                    Ok(false)
                 }
                 TerminalEvent::SessionTelemetry(telemetry) => {
-                    self.apply_osc_telemetry(session_id, telemetry).map(|_| ())
+                    self.apply_osc_telemetry(session_id, telemetry)
                 }
                 TerminalEvent::ProgramStatus(ProgramStatusEvent {
                     state: ProgramStatusState::Clear,
                     ..
-                }) => self.clear_session_telemetry(session_id).map(|_| ()),
+                }) => self.clear_session_telemetry(session_id),
                 TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandFinished {
                     ..
                 }) => {
                     self.shell_integration_sessions.insert(session_id);
                     self.idle_shell_sessions.insert(session_id);
-                    self.clear_session_telemetry(session_id).map(|_| ())
+                    self.clear_session_telemetry(session_id)
                 }
                 TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandExecuted) => {
                     self.shell_integration_sessions.insert(session_id);
-                    let clear_result = self.clear_session_telemetry(session_id).map(|_| ());
+                    let clear_result = self.clear_session_telemetry(session_id);
                     self.idle_shell_sessions.remove(&session_id);
                     if !is_exited {
                         self.telemetry_dirty_sessions.insert(session_id);
@@ -1232,30 +1301,30 @@ where
                 }
                 TerminalEvent::ShellIntegration(_) => {
                     self.shell_integration_sessions.insert(session_id);
-                    Ok(())
+                    Ok(false)
                 }
                 TerminalEvent::TitleChanged(_)
                 | TerminalEvent::Bell
                 | TerminalEvent::DesktopNotification { .. }
                 | TerminalEvent::ProgressReport { .. }
-                | TerminalEvent::ProgramStatus(_) => Ok(()),
+                | TerminalEvent::ProgramStatus(_) => Ok(false),
             };
-            if let Err(err) = result
-                && first_error.is_none()
-            {
-                first_error = Some(err);
+            match result {
+                Ok(updated) => chrome_changed |= updated,
+                Err(err) if first_error.is_none() => first_error = Some(err),
+                Err(_) => {}
             }
         }
 
-        if let Err(err) = self.reconcile_session_focus(session_id)
-            && first_error.is_none()
-        {
-            first_error = Some(err);
+        match self.reconcile_session_focus(session_id) {
+            Ok(updated) => chrome_changed |= updated,
+            Err(err) if first_error.is_none() => first_error = Some(err),
+            Err(_) => {}
         }
 
         match first_error {
             Some(err) => Err(err),
-            None => Ok(()),
+            None => Ok(chrome_changed),
         }
     }
 }

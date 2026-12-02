@@ -771,6 +771,7 @@ dependencies = [
  "code-buddy-core",
  "ghostty-vt",
  "gpui",
+ "image",
  "png 0.18.1",
  "portable-pty",
  "wry",

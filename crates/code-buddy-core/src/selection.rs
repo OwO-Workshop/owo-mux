@@ -88,13 +88,8 @@ impl TerminalSelection {
 
     /// Selects every visible cell in `snapshot` (`Cmd+A`), or `None` if the snapshot is empty.
     pub fn select_all(snapshot: &TerminalSnapshot) -> Option<Self> {
-        let last_row = snapshot.rows_data.len().checked_sub(1)?;
-        let last_col = snapshot
-            .rows_data
-            .get(last_row)?
-            .cells
-            .len()
-            .checked_sub(1)?;
+        let last_row = snapshot.row_count().checked_sub(1)?;
+        let last_col = snapshot.row_cells(last_row)?.len().checked_sub(1)?;
         let last_row_u16 = u16::try_from(last_row).ok()?;
         let last_col_u16 = u16::try_from(last_col).ok()?;
         Some(Self::new(
@@ -136,12 +131,7 @@ impl TerminalSelection {
                 let last_row = usize::from(clamped_anchor.row.max(clamped_focus.row));
                 let (top_row, _) = logical_line_row_bounds(snapshot, first_row);
                 let (_, bottom_row) = logical_line_row_bounds(snapshot, last_row);
-                let bottom_last_col = snapshot
-                    .rows_data
-                    .get(bottom_row)?
-                    .cells
-                    .len()
-                    .checked_sub(1)?;
+                let bottom_last_col = snapshot.row_cells(bottom_row)?.len().checked_sub(1)?;
                 Some((
                     TerminalCellPoint {
                         col: 0,
@@ -193,8 +183,8 @@ fn row_col_range_for_bounds(
         return None;
     }
 
-    let row = snapshot.rows_data.get(row_index)?;
-    let last_col = row.cells.len().checked_sub(1)?;
+    let cells = snapshot.row_cells(row_index)?;
+    let last_col = cells.len().checked_sub(1)?;
     let raw_start = if row_index == start_row {
         usize::from(start.col).min(last_col)
     } else {
@@ -209,16 +199,14 @@ fn row_col_range_for_bounds(
         return None;
     }
 
-    let col_start = snap_spacer_to_lead_col(&row.cells, raw_start);
+    let col_start = snap_spacer_to_lead_col(cells, raw_start);
 
     // Snap end right onto a wide character's spacer cell so the full 2-column glyph highlights cleanly.
-    if row
-        .cells
+    if cells
         .get(col_end)
         .is_some_and(|cell| cell.display_width == 2)
-        && col_end + 1 < row.cells.len()
-        && row
-            .cells
+        && col_end + 1 < cells.len()
+        && cells
             .get(col_end + 1)
             .is_some_and(|spacer| spacer.display_width == 0)
     {
@@ -280,27 +268,26 @@ pub fn extract_selected_text(snapshot: &TerminalSnapshot, selection: &TerminalSe
     let mut current_line = String::new();
 
     for row_index in start_row..=end_row {
-        let Some(row) = snapshot.rows_data.get(row_index) else {
+        let Some(cells) = snapshot.row_cells(row_index) else {
+            break;
+        };
+        let Some(meta) = snapshot.row_meta(row_index) else {
             break;
         };
         if let Some((col_start, col_end)) =
             row_col_range_for_bounds(snapshot, start, end, row_index)
-            && let Some(selected_cells) = row.cells.get(col_start..=col_end)
+            && let Some(selected_cells) = cells.get(col_start..=col_end)
         {
             for cell in selected_cells {
                 if cell.display_width == 0 {
                     continue;
                 }
-                if cell.text.is_empty() || cell.style.invisible {
-                    current_line.push(' ');
-                } else {
-                    current_line.push_str(&cell.text);
-                }
+                snapshot.push_cell_text(cell, &mut current_line);
             }
         }
 
         // Preserve trailing spaces across soft-wrapped row boundaries; trim only when a logical line ends.
-        let joins_next_row = row_index < end_row && row.wrapped;
+        let joins_next_row = row_index < end_row && meta.wrapped;
         if !joins_next_row {
             logical_lines.push(current_line.trim_end_matches(' ').to_string());
             current_line.clear();
@@ -344,14 +331,9 @@ fn clamp_grid_index(raw: f32, max_index: u16) -> u16 {
 
 /// Clamps `point` into `snapshot`'s valid row and column bounds, returning `None` for empty snapshots or empty rows.
 fn clamp_point(snapshot: &TerminalSnapshot, point: TerminalCellPoint) -> Option<TerminalCellPoint> {
-    let last_row = snapshot.rows_data.len().checked_sub(1)?;
+    let last_row = snapshot.row_count().checked_sub(1)?;
     let row_index = usize::from(point.row).min(last_row);
-    let last_col = snapshot
-        .rows_data
-        .get(row_index)?
-        .cells
-        .len()
-        .checked_sub(1)?;
+    let last_col = snapshot.row_cells(row_index)?.len().checked_sub(1)?;
     let col_index = usize::from(point.col).min(last_col);
     Some(TerminalCellPoint {
         col: u16::try_from(col_index).ok()?,
@@ -362,21 +344,13 @@ fn clamp_point(snapshot: &TerminalSnapshot, point: TerminalCellPoint) -> Option<
 /// Returns the inclusive `(top_row, bottom_row)` span of the logical soft-wrapped line containing `row_index`.
 pub fn logical_line_row_bounds(snapshot: &TerminalSnapshot, row_index: usize) -> (usize, usize) {
     let mut top = row_index;
-    while top > 0
-        && snapshot
-            .rows_data
-            .get(top - 1)
-            .is_some_and(|row| row.wrapped)
-    {
+    while top > 0 && snapshot.row_meta(top - 1).is_some_and(|meta| meta.wrapped) {
         top -= 1;
     }
 
     let mut bottom = row_index;
-    while bottom + 1 < snapshot.rows_data.len()
-        && snapshot
-            .rows_data
-            .get(bottom)
-            .is_some_and(|row| row.wrapped)
+    while bottom + 1 < snapshot.row_count()
+        && snapshot.row_meta(bottom).is_some_and(|meta| meta.wrapped)
     {
         bottom += 1;
     }
@@ -392,18 +366,18 @@ pub(crate) fn snap_logical_line_point(
 ) -> Option<TerminalCellPoint> {
     let mut row_idx = usize::from(point.row);
     let mut col_idx = usize::from(point.col);
-    let row = snapshot.rows_data.get(row_idx)?;
-    if col_idx >= row.cells.len() {
+    let cells = snapshot.row_cells(row_idx)?;
+    let meta = snapshot.row_meta(row_idx)?;
+    if col_idx >= cells.len() {
         return None;
     }
-    let snapped_col = snap_spacer_to_lead_col(&row.cells, col_idx);
+    let snapped_col = snap_spacer_to_lead_col(cells, col_idx);
     if snapped_col != col_idx {
         col_idx = snapped_col;
-    } else if row
-        .cells
+    } else if cells
         .get(col_idx)
         .is_some_and(|cell| cell.display_width == 0)
-        && row.wrapped
+        && meta.wrapped
         && row_idx < bottom_row
     {
         row_idx += 1;
@@ -416,8 +390,17 @@ pub(crate) fn snap_logical_line_point(
 }
 
 /// Returns `true` when a terminal cell holds empty, invisible, or whitespace-only text.
-pub(crate) fn is_blank_cell(cell: &TerminalCell) -> bool {
-    cell.text.is_empty() || cell.style.invisible || cell.text.chars().all(char::is_whitespace)
+pub(crate) fn is_blank_cell(snapshot: &TerminalSnapshot, cell: &TerminalCell) -> bool {
+    if cell.glyph.is_empty() || cell.style.invisible {
+        return true;
+    }
+    if let Some(ch) = cell.glyph.inline_char() {
+        return ch.is_whitespace();
+    }
+    match snapshot.cell_grapheme(cell) {
+        None => true,
+        Some(text) => text.chars().all(char::is_whitespace),
+    }
 }
 
 /// Expands a double-click anchor `point` to the inclusive `(start, end)` cell bounds of its word/run across soft wraps.
@@ -433,13 +416,13 @@ fn expand_word_bounds(
     let mut exact_target_index: Option<usize> = None;
 
     for row_idx in top_row..=bottom_row {
-        let Some(row) = snapshot.rows_data.get(row_idx) else {
+        let Some(cells) = snapshot.row_cells(row_idx) else {
             continue;
         };
         let Ok(row_u16) = u16::try_from(row_idx) else {
             continue;
         };
-        for (col_idx, cell) in row.cells.iter().enumerate() {
+        for (col_idx, cell) in cells.iter().enumerate() {
             if cell.display_width == 0 {
                 continue;
             }
@@ -451,7 +434,7 @@ fn expand_word_bounds(
                 row: row_u16,
             };
             let current_index = flat_cells.len();
-            flat_cells.push((cell_point, classify_cell(cell)));
+            flat_cells.push((cell_point, classify_cell(snapshot, cell)));
             if cell_point == target_point {
                 exact_target_index = Some(current_index);
             }
@@ -498,14 +481,25 @@ fn expand_word_bounds(
 }
 
 /// Classifies a terminal cell into `Whitespace`, `Word`, or `Delimiter` for double-click expansion.
-fn classify_cell(cell: &TerminalCell) -> CellWordClass {
-    if is_blank_cell(cell) {
+fn classify_cell(snapshot: &TerminalSnapshot, cell: &TerminalCell) -> CellWordClass {
+    if is_blank_cell(snapshot, cell) {
         return CellWordClass::Whitespace;
     }
-    if cell.text.chars().all(is_word_char) {
-        return CellWordClass::Word;
+    if let Some(ch) = cell.glyph.inline_char() {
+        return if ch.is_whitespace() {
+            CellWordClass::Whitespace
+        } else if is_word_char(ch) {
+            CellWordClass::Word
+        } else {
+            CellWordClass::Delimiter
+        };
     }
-    CellWordClass::Delimiter
+    match snapshot.cell_grapheme(cell) {
+        None => CellWordClass::Whitespace,
+        Some(text) if text.chars().all(char::is_whitespace) => CellWordClass::Whitespace,
+        Some(text) if text.chars().all(is_word_char) => CellWordClass::Word,
+        Some(_) => CellWordClass::Delimiter,
+    }
 }
 
 /// Returns `true` for characters grouped into a single word/path/URL token on double-click.

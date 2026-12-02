@@ -1,11 +1,14 @@
+use std::collections::HashMap;
+
 use code_buddy_core::{
-    SessionId, TerminalCellPoint, TerminalGridGeometry, TerminalMouseButton, TerminalMouseSurface,
-    TerminalRgb, TerminalRow, TerminalSelection, TerminalSelectionMode, TerminalSize,
-    TerminalSnapshot, extract_selected_text, hit_test_terminal_cell,
+    ABSENT_ROW_ID, SessionId, TerminalCell, TerminalCellPoint, TerminalGridGeometry,
+    TerminalMouseButton, TerminalMouseSurface, TerminalRgb, TerminalSelection,
+    TerminalSelectionMode, TerminalSize, TerminalSnapshot, extract_selected_text,
+    hit_test_terminal_cell,
 };
 use gpui::{
     App, Bounds, ContentMask, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point,
-    SharedString, Size, TextRun, UnderlineStyle, Window, fill, outline, px, rgb,
+    ShapedLine, SharedString, Size, TextRun, UnderlineStyle, Window, fill, outline, px, rgb,
 };
 
 use crate::theme::{
@@ -39,6 +42,125 @@ const MAX_MOUSE_SURFACE_DIMENSION_PX: f32 = 65_535.0;
 const FOCUSED_CURSOR_OPACITY: f32 = 0.65;
 /// Underline stroke thickness in logical pixels.
 const UNDERLINE_THICKNESS_PX: f32 = 1.0;
+/// Maximum cached shaped terminal rows retained across frames and Session switches (~8x a 65-row 4K viewport).
+pub const MAX_SHAPED_ROW_CACHE_ENTRIES: usize = 512;
+
+/// One pre-shaped GPUI `ShapedLine` segment anchored at its starting column on a terminal row.
+pub struct CachedShapedSegment {
+    /// Starting column index for horizontal placement (`origin_x + cell_width * start_col`).
+    pub start_col: usize,
+    /// Pre-shaped GPUI `ShapedLine` ready for direct painting without CoreText re-shaping.
+    pub line: ShapedLine,
+}
+
+/// Cache key uniquely identifying one shaped terminal row under its active selection, palette, and font metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShapedRowCacheKey {
+    /// Owning Session ID preventing cross-terminal `RowId` collisions while preserving hits across Session switches.
+    pub session_id: Option<SessionId>,
+    /// Stable `libghostty-vt` row identity (`ABSENT_ROW_ID` bypasses caching).
+    pub row_id: [u64; 2],
+    /// Per-row content generation bumped whenever cells on this row change.
+    pub row_generation: u64,
+    /// Inclusive selected column range on this row, if any.
+    pub selection_range: Option<(usize, usize)>,
+    /// Foreground highlight color applied to `selection_range`, if any.
+    pub selection_fg: Option<TerminalRgb>,
+    /// Terminal default foreground color affecting unstyled cells.
+    pub default_fg: TerminalRgb,
+    /// Terminal default background color affecting inverse cells without explicit bg.
+    pub default_bg: TerminalRgb,
+    /// IEEE-754 bit pattern of measured monospace `cell_width`.
+    pub cell_width_bits: u32,
+    /// IEEE-754 bit pattern of `font_size`.
+    pub font_size_bits: u32,
+    /// IEEE-754 bit pattern of `window.scale_factor()` so Retina/non-Retina monitor moves re-shape cleanly.
+    pub scale_factor_bits: u32,
+}
+
+impl ShapedRowCacheKey {
+    /// Returns `true` when this key carries a non-sentinel `RowId` safe for cross-frame reuse.
+    pub const fn is_cacheable(self) -> bool {
+        self.row_id[0] != ABSENT_ROW_ID[0] || self.row_id[1] != ABSENT_ROW_ID[1]
+    }
+}
+
+/// Bounded per-`RowId` `ShapedLine` cache eliminating full-viewport CoreText re-shaping on scrolls and idle Buddy ticks.
+#[derive(Default)]
+pub struct ShapedRowCache {
+    entries: HashMap<ShapedRowCacheKey, (u64, Vec<CachedShapedSegment>)>,
+    frame_counter: u64,
+}
+
+impl ShapedRowCache {
+    /// Creates an empty shaped-row cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Advances the internal frame clock once per painted terminal frame for LRU-style eviction.
+    pub fn begin_frame(&mut self) {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+    }
+
+    /// Returns the number of currently cached rows.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns cached shaped segments for `key`, or invokes `build` once and caches the result with bounded eviction.
+    pub fn get_or_insert_with(
+        &mut self,
+        key: ShapedRowCacheKey,
+        build: impl FnOnce() -> Vec<CachedShapedSegment>,
+    ) -> &[CachedShapedSegment] {
+        let frame = self.frame_counter;
+        if !self.entries.contains_key(&key) {
+            if self.entries.len() >= MAX_SHAPED_ROW_CACHE_ENTRIES {
+                self.evict_stale(frame);
+            }
+            let segments = build();
+            self.entries.insert(key, (frame, segments));
+        }
+        let Some((last_used, segments)) = self.entries.get_mut(&key) else {
+            return &[];
+        };
+        *last_used = frame;
+        segments.as_slice()
+    }
+
+    /// Evicts oldest entries strictly older than `current_frame - 1` down to half capacity so active
+    /// viewport rows from the previous frame and recent background Sessions survive early-row misses.
+    /// Falls back to removing the single oldest entry if all cached entries are from the last two frames.
+    fn evict_stale(&mut self, current_frame: u64) {
+        let target_len = MAX_SHAPED_ROW_CACHE_ENTRIES / 2;
+        let to_remove = self.entries.len().saturating_sub(target_len);
+        if to_remove > 0 {
+            let mut stale: Vec<(u64, ShapedRowCacheKey)> = self
+                .entries
+                .iter()
+                .filter_map(|(&key, &(last_used, _))| {
+                    let age = current_frame.wrapping_sub(last_used);
+                    (age > 1).then_some((age, key))
+                })
+                .collect();
+            stale.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+            for (_, key) in stale.into_iter().take(to_remove) {
+                self.entries.remove(&key);
+            }
+        }
+        if self.entries.len() >= MAX_SHAPED_ROW_CACHE_ENTRIES
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .max_by_key(|(_, (last_used, _))| current_frame.wrapping_sub(*last_used))
+                .map(|(key, _)| *key)
+        {
+            self.entries.remove(&oldest_key);
+        }
+    }
+}
 
 /// Cached pixel metrics for painting one terminal frame.
 #[derive(Clone, Copy)]
@@ -507,16 +629,21 @@ pub fn clamp_context_menu_origin(
     (clamped_x, clamped_y)
 }
 
-/// Paints a `TerminalSnapshot` directly onto the GPUI Metal scene graph inside a strict clip mask.
+/// Paints a `TerminalSnapshot` directly onto the GPUI Metal scene graph inside a strict clip mask,
+/// reusing per-`RowId` `ShapedLine` segments from `shaped_cache` and skipping unstyled row backgrounds in O(1).
+#[allow(clippy::too_many_arguments)]
 pub fn paint_terminal_snapshot(
     bounds: Bounds<Pixels>,
+    session_id: Option<SessionId>,
     snapshot: &TerminalSnapshot,
     cell_width: Pixels,
     is_focused: bool,
     selection: Option<(TerminalSelection, TerminalSelectionColors)>,
+    shaped_cache: &mut ShapedRowCache,
     window: &mut Window,
     cx: &mut App,
 ) {
+    shaped_cache.begin_frame();
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         let default_bg = to_hsla(snapshot.palette.default_bg);
         let default_fg = to_hsla(snapshot.palette.default_fg);
@@ -531,6 +658,9 @@ pub fn paint_terminal_snapshot(
             font_size: px(TERMINAL_FONT_SIZE_PX),
         };
         let origin_y = bounds.origin.y + px(TERMINAL_PADDING_PX);
+        let cell_width_bits = f32::from(metrics.cell_width).to_bits();
+        let font_size_bits = f32::from(metrics.font_size).to_bits();
+        let scale_factor_bits = window.scale_factor().to_bits();
         // Resolve selection bounds once per frame so Word/Line boundary scans never repeat per row.
         let resolved_selection = selection.and_then(|(active, colors)| {
             active
@@ -538,17 +668,47 @@ pub fn paint_terminal_snapshot(
                 .map(|bounds_pair| (bounds_pair, colors))
         });
 
-        for (row_index, row) in snapshot.rows_data.iter().enumerate() {
+        for row_index in 0..snapshot.row_count() {
             let row_y = origin_y + metrics.line_height * (row_index as f32);
             if row_y >= bounds.origin.y + bounds.size.height {
                 break;
             }
+            let Some(row_cells) = snapshot.row_cells(row_index) else {
+                continue;
+            };
+            let Some(row_meta) = snapshot.row_meta(row_index) else {
+                continue;
+            };
             let row_selection = resolved_selection.and_then(|((start, end), colors)| {
                 TerminalSelection::row_col_range_for_bounds(snapshot, start, end, row_index)
                     .map(|cols| (cols, colors))
             });
-            paint_row_backgrounds(row, row_y, metrics, snapshot, row_selection, window);
-            paint_row_text(row, row_y, metrics, snapshot, row_selection, window, cx);
+            if row_meta.has_bg_or_inverse || row_selection.is_some() {
+                paint_row_backgrounds(row_cells, row_y, metrics, snapshot, row_selection, window);
+            }
+
+            let cache_key = ShapedRowCacheKey {
+                session_id,
+                row_id: row_meta.row_id,
+                row_generation: row_meta.row_generation,
+                selection_range: row_selection.map(|(cols, _)| cols),
+                selection_fg: row_selection.map(|(_, colors)| colors.foreground),
+                default_fg: snapshot.palette.default_fg,
+                default_bg: snapshot.palette.default_bg,
+                cell_width_bits,
+                font_size_bits,
+                scale_factor_bits,
+            };
+            if cache_key.is_cacheable() {
+                let segments = shaped_cache.get_or_insert_with(cache_key, || {
+                    shape_row_segments(row_cells, metrics, snapshot, row_selection, window)
+                });
+                paint_cached_segments(segments, row_y, metrics, window, cx);
+            } else {
+                let segments =
+                    shape_row_segments(row_cells, metrics, snapshot, row_selection, window);
+                paint_cached_segments(&segments, row_y, metrics, window, cx);
+            }
         }
 
         if snapshot.cursor.visible
@@ -580,7 +740,7 @@ pub fn paint_terminal_snapshot(
 
 /// Coalesces adjacent cells sharing a resolved background or selection highlight color into minimal GPU quads.
 fn paint_row_backgrounds(
-    row: &TerminalRow,
+    row_cells: &[TerminalCell],
     row_y: Pixels,
     metrics: GridRenderMetrics,
     snapshot: &TerminalSnapshot,
@@ -590,7 +750,7 @@ fn paint_row_backgrounds(
     let mut run_start_col: Option<usize> = None;
     let mut run_bg: Option<TerminalRgb> = None;
 
-    for (col_index, cell) in row.cells.iter().enumerate() {
+    for (col_index, cell) in row_cells.iter().enumerate() {
         let selected_bg = row_selection.and_then(|((start, end), colors)| {
             (col_index >= start && col_index <= end).then_some(colors.background)
         });
@@ -612,7 +772,7 @@ fn paint_row_backgrounds(
     }
 
     if let (Some(start), Some(bg_rgb)) = (run_start_col, run_bg) {
-        paint_bg_span(start, row.cells.len(), bg_rgb, row_y, metrics, window);
+        paint_bg_span(start, row_cells.len(), bg_rgb, row_y, metrics, window);
     }
 }
 
@@ -640,23 +800,42 @@ fn paint_bg_span(
     window.paint_quad(fill(quad_bounds, to_hsla(bg_rgb)));
 }
 
-/// Shapes and paints a single terminal row's glyphs, isolating wide/complex clusters so monospace columns stay aligned.
-fn paint_row_text(
-    row: &TerminalRow,
+/// Paints pre-shaped `CachedShapedSegment`s onto `row_y` without touching row cells or CoreText shaping.
+fn paint_cached_segments(
+    segments: &[CachedShapedSegment],
     row_y: Pixels,
+    metrics: GridRenderMetrics,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for segment in segments {
+        let origin = Point::new(
+            metrics.origin_x + metrics.cell_width * (segment.start_col as f32),
+            row_y,
+        );
+        if let Err(err) = segment.line.paint(origin, metrics.line_height, window, cx) {
+            eprintln!("code-buddy failed to paint terminal row: {err}");
+        }
+    }
+}
+
+/// Shapes one terminal row's glyphs into cacheable `CachedShapedSegment`s, isolating wide/complex clusters for column alignment.
+fn shape_row_segments(
+    row_cells: &[TerminalCell],
     metrics: GridRenderMetrics,
     snapshot: &TerminalSnapshot,
     row_selection: Option<((usize, usize), TerminalSelectionColors)>,
     window: &mut Window,
-    cx: &mut App,
-) {
+) -> Vec<CachedShapedSegment> {
+    let mut segments: Vec<CachedShapedSegment> = Vec::new();
     let mut segment_start_col: Option<usize> = None;
     let mut segment_text = String::new();
     let mut segment_runs: Vec<TextRun> = Vec::new();
     let mut current_key: Option<TextRunStyleKey> = None;
     let mut segment_has_underline = false;
+    let mut inline_buf = [0u8; 4];
 
-    for (col_index, cell) in row.cells.iter().enumerate() {
+    for (col_index, cell) in row_cells.iter().enumerate() {
         if cell.display_width == 0 {
             continue;
         }
@@ -677,15 +856,17 @@ fn paint_row_text(
             italic: cell.style.italic,
             underline: cell.style.underline,
         };
-        let glyph = if cell.style.invisible || cell.text.is_empty() {
+        let glyph = if cell.style.invisible || cell.glyph.is_empty() {
             " "
         } else {
-            cell.text.as_str()
+            let resolved = snapshot.cell_text(cell, &mut inline_buf);
+            if resolved.is_empty() { " " } else { resolved }
         };
 
         // Paint wide CJK/emoji cells or multi-scalar grapheme clusters individually at their exact
         // column x-offset so GPUI's monospace `force_width` never shifts subsequent columns left.
-        let is_complex_cell = cell.display_width > 1 || glyph.chars().count() > 1;
+        let is_complex_cell =
+            cell.display_width > 1 || (!cell.style.invisible && cell.glyph.is_grapheme_cluster());
         if is_complex_cell {
             flush_narrow_segment(
                 &mut segment_start_col,
@@ -693,10 +874,9 @@ fn paint_row_text(
                 &mut segment_runs,
                 &mut current_key,
                 &mut segment_has_underline,
-                row_y,
                 metrics,
                 window,
-                cx,
+                &mut segments,
             );
             let run = make_text_run(glyph.len(), key);
             let shaped = window.text_system().shape_line(
@@ -705,13 +885,10 @@ fn paint_row_text(
                 &[run],
                 None,
             );
-            let origin = Point::new(
-                metrics.origin_x + metrics.cell_width * (col_index as f32),
-                row_y,
-            );
-            if let Err(err) = shaped.paint(origin, metrics.line_height, window, cx) {
-                eprintln!("code-buddy failed to paint wide terminal cell: {err}");
-            }
+            segments.push(CachedShapedSegment {
+                start_col: col_index,
+                line: shaped,
+            });
             continue;
         }
 
@@ -738,14 +915,14 @@ fn paint_row_text(
         &mut segment_runs,
         &mut current_key,
         &mut segment_has_underline,
-        row_y,
         metrics,
         window,
-        cx,
+        &mut segments,
     );
+    segments
 }
 
-/// Shapes and paints the accumulated narrow-cell text buffer at its starting column, then resets scratch buffers.
+/// Shapes the accumulated narrow-cell text buffer into `out_segments`, then resets scratch buffers.
 #[allow(clippy::too_many_arguments)]
 fn flush_narrow_segment(
     segment_start_col: &mut Option<usize>,
@@ -753,10 +930,9 @@ fn flush_narrow_segment(
     segment_runs: &mut Vec<TextRun>,
     current_key: &mut Option<TextRunStyleKey>,
     segment_has_underline: &mut bool,
-    row_y: Pixels,
     metrics: GridRenderMetrics,
     window: &mut Window,
-    cx: &mut App,
+    out_segments: &mut Vec<CachedShapedSegment>,
 ) {
     if let Some(start_col) = segment_start_col.take()
         && (!segment_text.trim().is_empty() || *segment_has_underline)
@@ -768,13 +944,10 @@ fn flush_narrow_segment(
             segment_runs,
             Some(metrics.cell_width),
         );
-        let origin = Point::new(
-            metrics.origin_x + metrics.cell_width * (start_col as f32),
-            row_y,
-        );
-        if let Err(err) = shaped.paint(origin, metrics.line_height, window, cx) {
-            eprintln!("code-buddy failed to paint terminal row: {err}");
-        }
+        out_segments.push(CachedShapedSegment {
+            start_col,
+            line: shaped,
+        });
     }
     segment_text.clear();
     segment_runs.clear();
@@ -858,36 +1031,28 @@ mod tests {
     }
 
     fn sample_snapshot() -> TerminalSnapshot {
-        use code_buddy_core::{TerminalCell, TerminalCellStyle, TerminalCursor, TerminalPalette};
-        let make_row = |text: &str, wrapped: bool| {
-            let mut cells: Vec<TerminalCell> = text
-                .chars()
-                .map(|ch| {
-                    if ch == ' ' {
-                        TerminalCell::blank()
-                    } else {
-                        TerminalCell {
-                            text: ch.to_string(),
-                            style: TerminalCellStyle::default(),
-                            display_width: 1,
-                            ..TerminalCell::blank()
-                        }
-                    }
-                })
-                .collect();
-            while cells.len() < 12 {
-                cells.push(TerminalCell::blank());
-            }
-            TerminalRow { cells, wrapped }
+        use code_buddy_core::{
+            TerminalCell, TerminalCellStyle, TerminalCursor, TerminalPalette, TerminalRowMeta,
         };
+        let rows_text = ["hello world", "second line", ""];
+        let mut cells = Vec::with_capacity(rows_text.len() * 12);
+        for text in rows_text {
+            let mut count = 0usize;
+            for ch in text.chars() {
+                cells.push(TerminalCell::from_char(ch, TerminalCellStyle::default(), 1));
+                count += 1;
+            }
+            while count < 12 {
+                cells.push(TerminalCell::blank());
+                count += 1;
+            }
+        }
         TerminalSnapshot {
             cols: 12,
             rows: 3,
-            rows_data: vec![
-                make_row("hello world", false),
-                make_row("second line", false),
-                make_row("", false),
-            ],
+            cells,
+            row_meta: vec![TerminalRowMeta::default(); 3],
+            graphemes: Vec::new(),
             cursor: TerminalCursor {
                 col: 0,
                 row: 0,
@@ -895,6 +1060,126 @@ mod tests {
             },
             palette: TerminalPalette::default(),
         }
+    }
+
+    #[test]
+    fn shaped_row_cache_reuses_unchanged_rows_across_scrolls_invalidates_on_changes_and_bounds_size()
+     {
+        let mut cache = ShapedRowCache::new();
+        let make_key = |row_id: [u64; 2], row_generation: u64| ShapedRowCacheKey {
+            session_id: Some(SessionId::new(1)),
+            row_id,
+            row_generation,
+            selection_range: None,
+            selection_fg: None,
+            default_fg: code_buddy_core::DEFAULT_TERMINAL_FG,
+            default_bg: code_buddy_core::DEFAULT_TERMINAL_BG,
+            cell_width_bits: 7.8f32.to_bits(),
+            font_size_bits: TERMINAL_FONT_SIZE_PX.to_bits(),
+            scale_factor_bits: 2.0f32.to_bits(),
+        };
+
+        assert!(!make_key(ABSENT_ROW_ID, 1).is_cacheable());
+        assert!(make_key([1, 42], 1).is_cacheable());
+
+        cache.begin_frame();
+        let mut shaped_count = 0usize;
+        for id in 1u64..=50 {
+            let _ = cache.get_or_insert_with(make_key([1, id], 1), || {
+                shaped_count += 1;
+                vec![CachedShapedSegment {
+                    start_col: 0,
+                    line: ShapedLine::default(),
+                }]
+            });
+        }
+        assert_eq!(shaped_count, 50);
+        assert_eq!(cache.len(), 50);
+
+        cache.begin_frame();
+        for id in 1u64..=50 {
+            let _ = cache.get_or_insert_with(make_key([1, id], 1), || {
+                shaped_count += 1;
+                Vec::new()
+            });
+        }
+        assert_eq!(shaped_count, 50);
+
+        cache.begin_frame();
+        for id in 2u64..=51 {
+            let _ = cache.get_or_insert_with(make_key([1, id], 1), || {
+                shaped_count += 1;
+                Vec::new()
+            });
+        }
+        assert_eq!(shaped_count, 51);
+
+        let _ = cache.get_or_insert_with(make_key([1, 51], 2), || {
+            shaped_count += 1;
+            Vec::new()
+        });
+        let mut selected_key = make_key([1, 51], 2);
+        selected_key.selection_range = Some((0, 5));
+        let _ = cache.get_or_insert_with(selected_key, || {
+            shaped_count += 1;
+            Vec::new()
+        });
+        assert_eq!(shaped_count, 53);
+
+        cache.begin_frame();
+        for id in 1_000u64..(1_000 + MAX_SHAPED_ROW_CACHE_ENTRIES as u64 + 64) {
+            let _ = cache.get_or_insert_with(make_key([2, id], 1), Vec::new);
+        }
+        assert!(cache.len() <= MAX_SHAPED_ROW_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn shaped_row_cache_row_zero_miss_at_capacity_preserves_previous_frame_viewport() {
+        let mut cache = ShapedRowCache::new();
+        let make_key = |session: u64, row_id: u64| ShapedRowCacheKey {
+            session_id: Some(SessionId::new(session)),
+            row_id: [session, row_id],
+            row_generation: 1,
+            selection_range: None,
+            selection_fg: None,
+            default_fg: code_buddy_core::DEFAULT_TERMINAL_FG,
+            default_bg: code_buddy_core::DEFAULT_TERMINAL_BG,
+            cell_width_bits: 7.8f32.to_bits(),
+            font_size_bits: TERMINAL_FONT_SIZE_PX.to_bits(),
+            scale_factor_bits: 2.0f32.to_bits(),
+        };
+
+        let viewport_rows = 65u64;
+        let stale_rows = (MAX_SHAPED_ROW_CACHE_ENTRIES as u64) - viewport_rows;
+        cache.begin_frame();
+        for id in 1..=stale_rows {
+            let _ = cache.get_or_insert_with(make_key(99, id), Vec::new);
+        }
+
+        cache.begin_frame();
+        cache.begin_frame();
+        for id in 1..=viewport_rows {
+            let _ = cache.get_or_insert_with(make_key(1, id), Vec::new);
+        }
+        assert_eq!(cache.len(), MAX_SHAPED_ROW_CACHE_ENTRIES);
+
+        cache.begin_frame();
+        let mut miss_count = 0usize;
+        let _ = cache.get_or_insert_with(make_key(1, 0), || {
+            miss_count += 1;
+            Vec::new()
+        });
+        for id in 1..viewport_rows {
+            let _ = cache.get_or_insert_with(make_key(1, id), || {
+                miss_count += 1;
+                Vec::new()
+            });
+        }
+        assert_eq!(
+            miss_count, 1,
+            "a row-0 miss at capacity must keep all previous-frame viewport rows cached"
+        );
+        assert!(cache.len() <= MAX_SHAPED_ROW_CACHE_ENTRIES);
     }
 
     #[test]

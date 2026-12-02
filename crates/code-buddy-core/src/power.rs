@@ -291,12 +291,20 @@ pub const fn classify_clamshell_behavior(
     }
 }
 
-/// Returns the explicit `"Lid-safe (<host>)"` badge label for remote lid-safe Hosts, or `None` for local Hosts.
+/// Leading literal prefix for remote lid-safe host badges (`RULE-027`).
+pub(crate) const LID_SAFE_BADGE_PREFIX: &str = "Lid-safe (";
+/// Trailing literal suffix for remote lid-safe host badges (`RULE-027`).
+pub(crate) const LID_SAFE_BADGE_SUFFIX: &str = ")";
+
+/// Returns the display name of a lid-safe remote Host without formatting, or `None` for non-lid-safe Hosts.
+pub(crate) fn lid_safe_badge_host_name(host: &Host) -> Option<&str> {
+    host.is_lid_safe.then(|| remote_host_display_name(host))
+}
+
+/// Returns the formatted `Lid-safe (<host>)` badge label for remote lid-safe Hosts, or `None` for local Hosts.
 pub fn lid_safe_badge_label(host: &Host) -> Option<String> {
-    if !host.is_lid_safe {
-        return None;
-    }
-    Some(format!("Lid-safe ({})", remote_host_display_name(host)))
+    lid_safe_badge_host_name(host)
+        .map(|name| format!("{LID_SAFE_BADGE_PREFIX}{name}{LID_SAFE_BADGE_SUFFIX}"))
 }
 
 const fn is_live_session_status(status: SessionStatus) -> bool {
