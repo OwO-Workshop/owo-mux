@@ -20,6 +20,7 @@ mod runtime;
 mod selection;
 mod session_backend;
 mod session_persistence;
+mod settings;
 mod simd;
 mod state_detector;
 mod telemetry;
@@ -163,6 +164,12 @@ pub use session_persistence::{
     capture_persisted_sessions, default_sessions_state_path, load_sessions_state,
     parse_sessions_state, resolve_restored_working_directory, save_sessions_state_atomic,
     serialize_sessions_state, take_matching_persisted_remote,
+};
+pub use settings::{
+    AppSettings, DEFAULT_SETTINGS_RELATIVE_PATH, DefaultSidebarMode, SETTINGS_SCHEMA_VERSION,
+    SettingsPersistenceError, default_settings_path, load_app_settings,
+    load_app_settings_or_default, parse_app_settings, save_app_settings_atomic,
+    serialize_app_settings,
 };
 pub use state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, MAX_OSC8_HYPERLINK_BYTES, OSC_7501_CAPABILITY_RESPONSE,
