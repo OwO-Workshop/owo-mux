@@ -1,10 +1,10 @@
 #![cfg(feature = "sim")]
 
 use code_buddy_core::{
-    BuddyId, ClamshellBehavior, CoreError, DEFAULT_KEEP_ALIVE_REASON, Host, HostId,
-    KeepAliveController, KeepAliveState, PowerAssertion, PowerAssertionHandle, PowerEnvironment,
-    PowerSource, Session, SessionId, SessionStatus, SessionTelemetry, SimPowerAssertion,
-    classify_clamshell_behavior, lid_safe_badge_label,
+    BuddyId, ClamshellBehavior, CoreError, DEFAULT_KEEP_ALIVE_REASON, DetectedAgentKind, Host,
+    HostId, KeepAliveController, KeepAliveState, PowerAssertion, PowerAssertionHandle,
+    PowerEnvironment, PowerSource, Session, SessionId, SessionStatus, SessionTelemetry,
+    SimPowerAssertion, classify_clamshell_behavior, lid_safe_badge_label,
 };
 
 #[test]
@@ -304,6 +304,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             linked_ticket_id: None,
             unread_attention: false,
             telemetry: SessionTelemetry::default(),
+            detected_agent: DetectedAgentKind::Shell,
         },
         Session {
             id: SessionId::new(2),
@@ -315,6 +316,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             linked_ticket_id: None,
             unread_attention: false,
             telemetry: SessionTelemetry::default(),
+            detected_agent: DetectedAgentKind::Shell,
         },
         Session {
             id: SessionId::new(3),
@@ -326,6 +328,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             linked_ticket_id: None,
             unread_attention: false,
             telemetry: SessionTelemetry::default(),
+            detected_agent: DetectedAgentKind::Shell,
         },
         Session {
             id: SessionId::new(4),
@@ -337,6 +340,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             linked_ticket_id: None,
             unread_attention: false,
             telemetry: SessionTelemetry::default(),
+            detected_agent: DetectedAgentKind::Shell,
         },
     ];
 
@@ -367,6 +371,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
         linked_ticket_id: None,
         unread_attention: true,
         telemetry: SessionTelemetry::default(),
+        detected_agent: DetectedAgentKind::Shell,
     });
 
     let plural = controller.summary(&hosts, &two_live);

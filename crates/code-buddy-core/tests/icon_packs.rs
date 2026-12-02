@@ -5,12 +5,13 @@ use std::collections::{BTreeMap, HashSet};
 use code_buddy_core::{
     BUDDY_ANIMATION_FRAME_COUNT, BuddyError, BuddyIconId, BuddyPose, BuddySpecies,
     BuddySpriteCommand, BuddyStateController, CockpitController, CockpitRuntime, ControlCommand,
-    ControlError, CoreError, Host, HostId, IconPackId, JsonValue, McpPolicy, McpServer,
-    PersistedSession, PersistedSessionsState, STANDARD_BUDDY_FRAME_COUNT, SessionIconContext,
-    SessionStatus, SimSessionBackend, SimTerminalBackend, StandardBuddy, TYPING_FRAME_DURATION_MS,
-    TerminalSize, apply_buddy_sprite_command, apply_restored_session_metadata,
-    capture_persisted_sessions, frame_index_for_icon_at, frame_index_for_icon_session,
-    parse_sessions_state, serialize_session_payload, serialize_sessions_state,
+    ControlError, CoreError, DetectedAgentKind, Host, HostId, IconPackId, JsonValue, McpPolicy,
+    McpServer, PersistedSession, PersistedSessionsState, STANDARD_BUDDY_FRAME_COUNT,
+    SessionIconContext, SessionStatus, SimSessionBackend, SimTerminalBackend, StandardBuddy,
+    TYPING_FRAME_DURATION_MS, TerminalSize, apply_buddy_sprite_command,
+    apply_restored_session_metadata, capture_persisted_sessions, frame_index_for_icon_at,
+    frame_index_for_icon_session, parse_sessions_state, serialize_session_payload,
+    serialize_sessions_state,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -39,7 +40,11 @@ fn icon_pack_registry_covers_both_packs_unique_dense_indices_and_wire_id_round_t
     assert_eq!(IconPackId::default(), IconPackId::FitnessFrenzy);
     assert_eq!(
         IconPackId::ALL,
-        [IconPackId::FitnessFrenzy, IconPackId::CodeBuddyStandard]
+        [
+            IconPackId::FitnessFrenzy,
+            IconPackId::CodeBuddyStandard,
+            IconPackId::Agent,
+        ]
     );
     assert_eq!(IconPackId::FitnessFrenzy.slug(), "fitness_frenzy");
     assert_eq!(IconPackId::FitnessFrenzy.label(), "Fitness Frenzy");
@@ -101,7 +106,7 @@ fn icon_pack_registry_covers_both_packs_unique_dense_indices_and_wire_id_round_t
 
     assert_eq!(
         BuddyIconId::TOTAL_COUNT,
-        BuddySpecies::ALL.len() + StandardBuddy::ALL.len()
+        BuddySpecies::ALL.len() + StandardBuddy::ALL.len() + DetectedAgentKind::ALL.len()
     );
     assert_eq!(
         IconPackId::FitnessFrenzy.icons().len(),

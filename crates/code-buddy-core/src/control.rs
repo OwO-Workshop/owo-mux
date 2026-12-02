@@ -3408,6 +3408,10 @@ pub fn serialize_session_payload(
             None => JsonValue::Null,
         },
     );
+    obj.insert(
+        "detected_agent".into(),
+        JsonValue::String(session.detected_agent.slug().into()),
+    );
     if let Some(view) = buddy_view {
         obj.insert(
             "buddy_species".into(),
@@ -4931,7 +4935,7 @@ enum SchemaType {
 /// Shared MCP schema description listing all built-in Fitness Frenzy Buddy species slugs.
 const BUILTIN_SPECIES_SCHEMA_HELP: &str = "Built-in Fitness Frenzy species: mumbo, crypto, lil_coach, jumper, shiney, mr_melts, cake, caky3, mini_coach, bronze, silver, gold, diamond";
 /// Shared MCP schema description for cross-pack `"<pack>:<slug>"` Buddy icon identifiers.
-const BUILTIN_ICON_SCHEMA_HELP: &str = "Cross-pack icon id \"<pack>:<slug>\" (packs: fitness_frenzy, code_buddy_standard; standard slugs: squircle, pill, spark, hex, cloud, cube, orbit, ghost)";
+const BUILTIN_ICON_SCHEMA_HELP: &str = "Cross-pack icon id \"<pack>:<slug>\" (packs: fitness_frenzy, code_buddy_standard, agent; standard slugs: squircle, pill, spark, hex, cloud, cube, orbit, ghost; agent slugs: claude_code, gemini_antigravity, codex, shell)";
 
 /// Extracts and validates the required `species` field against built-in Fitness Frenzy species names and legacy aliases.
 fn require_buddy_species(

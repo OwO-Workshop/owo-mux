@@ -172,6 +172,7 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
       "buddy_icon": "fitness_frenzy:mumbo",
       "buddy_note": null,
       "buddy_species": "mumbo",
+      "detected_agent": "shell",
       "has_custom_sprite": false,
       "host_id": "mbp",
       "linked_ticket_id": null,

@@ -1,5 +1,6 @@
 //! Pure-Rust domain model, state machine, and port traits for Code Buddy.
 
+mod agent_detect;
 mod ambient;
 mod artifact_discovery;
 mod artifacts;
@@ -28,6 +29,10 @@ mod theme;
 mod tickets;
 mod tmux_control;
 
+pub use agent_detect::{
+    AGENT_BUDDY_FRAME_COUNT, CommandClassification, DetectedAgentKind, INTERACTIVE_SHELL_COMMANDS,
+    SessionAgentDetector, classify_foreground_command, classify_title, is_idle_shell_command,
+};
 pub use ambient::{
     AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_INTERVAL_MS, AMBIENT_FRAME_WIDTH, AMBIENT_PHASE_SPEED,
     AMBIENT_SCHEMA_VERSION, AMBIENT_TARGET_FPS, AmbientPersistenceError, AmbientPreset,
@@ -172,7 +177,8 @@ pub use state_detector::{
     SILENCE_DEBOUNCE_MS, SessionStateDetector,
 };
 pub use telemetry::{
-    FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS, parse_footer_telemetry,
+    FOOTER_TELEMETRY_TAIL_ROWS, FooterScanResult, TELEMETRY_POLL_INTERVAL_MS,
+    parse_footer_telemetry, parse_footer_telemetry_and_agent,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use terminal::SimTerminalBackend;

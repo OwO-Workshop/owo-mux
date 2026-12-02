@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::agent_detect::DetectedAgentKind;
+
 /// Unique identifier for a Host (`mbp`, `mini`, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HostId(String);
@@ -184,6 +186,8 @@ pub struct Session {
     pub unread_attention: bool,
     /// Live context window usage % and active subagent count scraped from OSC 7501 or terminal footers.
     pub telemetry: SessionTelemetry,
+    /// Live coding agent detected for this Session via multi-signal classification.
+    pub detected_agent: DetectedAgentKind,
 }
 
 /// Unique identifier for a dockable Panel inside the Code Buddy window.
