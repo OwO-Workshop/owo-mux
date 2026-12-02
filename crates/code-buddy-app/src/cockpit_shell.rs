@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use code_buddy_core::{
     ActiveRepoResolution, AmbientSliverState, ArtifactResolver, ArtifactStateSnapshot,
-    ArtifactTarget, ClickCursorTrigger, CockpitController, CockpitRuntime, CockpitStateSnapshot,
-    CodeBuddyConfig, ControlCommand, ControlError, CoreError, CycleDirection,
+    ArtifactTarget, BuddySpecies, ClickCursorTrigger, CockpitController, CockpitRuntime,
+    CockpitStateSnapshot, CodeBuddyConfig, ControlCommand, ControlError, CoreError, CycleDirection,
     DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget, Host,
     HostConnectionStatus, HostId, HostKind, JsonValue, KeepAliveController, KeyModifiers,
     LayoutPreset, McpConfig, McpPolicy, PanelSlot, PersistedSession, PopoverAction,
@@ -47,9 +47,11 @@ use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_power::MacOsPowerAssertion;
 use crate::panels::{
     AmbientFooterProps, AmbientSliverHost, ArtifactInputAction, ArtifactInputState,
-    ArtifactPanelHost, BuddiesSliverState, KeepAlivePanelProps, RightDrawerProps,
-    SidebarRestoreChipState, TicketsPanelState, render_ambient_sliver, render_keep_alive_popover,
-    render_right_drawer, render_sidebar_panel, render_sidebar_restore_chip,
+    ArtifactPanelHost, BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
+    KeepAlivePanelProps, RightDrawerProps, SidebarRestoreChipState, TicketsPanelState,
+    render_ambient_sliver, render_buddy_character_picker, render_keep_alive_popover,
+    render_right_drawer, render_sidebar_panel, render_sidebar_restore_chip, select_buddy_species,
+    toggle_buddy_character_picker,
 };
 use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
@@ -58,12 +60,12 @@ use crate::remote_tmux::{
 use crate::sidebar_rename::{InlineRenameOutcome, InlineSessionRename};
 use crate::terminal_canvas::{
     TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, TerminalSelectionState,
-    clamp_context_menu_origin, compute_terminal_size_from_pixels, measure_cell_width,
-    paint_terminal_snapshot, resolve_selected_copy_text,
+    clamp_context_menu_origin, clamp_menu_origin, compute_terminal_size_from_pixels,
+    measure_cell_width, paint_terminal_snapshot, resolve_selected_copy_text,
 };
 use crate::theme::{
-    ResizeDividerMouseDownOutcome, RightPanelResizeState, TERMINAL_CONTEXT_MENU_WIDTH_PX,
-    terminal_selection_colors,
+    ResizeDividerMouseDownOutcome, RightPanelResizeState, SIDEBAR_CONTEXT_MENU_HEIGHT_PX,
+    TERMINAL_CONTEXT_MENU_WIDTH_PX, terminal_selection_colors,
 };
 use crate::worktree_dispatch::{
     build_dispatch_spawn_command, discover_git_repo_from_dir, discover_remote_git_repo_from_dir,
@@ -147,6 +149,8 @@ pub struct CockpitShell {
     sidebar_rename: Option<InlineSessionRename>,
     /// Active right-click context menu target and window coordinates for a Sidebar Session row, if any.
     sidebar_context_menu: Option<(SessionId, Point<Pixels>)>,
+    /// Active floating Buddy character picker targeting a Sidebar Session row, if any.
+    buddy_picker: Option<BuddyCharacterPickerState>,
     /// Resolved path to `~/Library/Application Support/code-buddy/sessions.json`, if `$HOME` is set.
     sessions_state_path: Option<PathBuf>,
     /// Persisted local/remote `tmux` Session metadata waiting to re-associate as `drain_discovered_panes()` adopts live panes.
@@ -330,6 +334,7 @@ impl CockpitShell {
             if !is_active {
                 shell.terminal_selection.end_interaction();
                 shell.sidebar_context_menu = None;
+                shell.buddy_picker = None;
                 if shell.right_drawer_resize.end_drag() {
                     shell.artifact_panel.invalidate_bounds();
                 }
@@ -392,6 +397,7 @@ impl CockpitShell {
                     if shell.buddies.poll_frame_changed_if_visible(
                         shell.runtime.controller(),
                         shell.window_is_active,
+                        shell.buddy_picker,
                         now_ms,
                     ) {
                         should_notify = true;
@@ -468,6 +474,7 @@ impl CockpitShell {
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             sidebar_rename: None,
             sidebar_context_menu: None,
+            buddy_picker: None,
             sessions_state_path,
             pending_remote_sessions,
             pruned_remote_hosts: HashSet::new(),
@@ -747,11 +754,12 @@ impl CockpitShell {
         Ok(())
     }
 
-    /// Dismisses transient Sidebar overlays (Keep Alive popover, inline rename, and context menu) (`RULE-027`).
+    /// Dismisses transient Sidebar overlays (Keep Alive popover, Buddy character picker, inline rename, and context menu) (`RULE-027`).
     fn dismiss_sidebar_overlays(&mut self) {
         self.keep_alive_popover_open = false;
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
+        self.buddy_picker = None;
     }
 
     /// Resets Panel visibility to `LayoutPreset::Default`, restores default right-drawer widths, and clears transient overlays and `last_error` (`RULE-027`).
@@ -2169,6 +2177,7 @@ impl CockpitShell {
     ) {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
+        self.buddy_picker = None;
         match result {
             Ok(_) => {
                 if let Some(next_number) = self.next_session_label_number.checked_add(1) {
@@ -2214,6 +2223,7 @@ impl CockpitShell {
     ) -> Result<(), CoreError> {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
+        self.buddy_picker = None;
         let was_active = self.runtime.controller().active_session_id() == Some(session_id);
         let close_result = self.runtime.close_session(session_id);
         let removed_from_controller = self.runtime.controller().session(session_id).is_none();
@@ -2244,6 +2254,15 @@ impl CockpitShell {
         }
     }
 
+    /// Dismisses transient popovers, context menus, and inline rename state across the cockpit (`RULE-027`).
+    fn dismiss_transient_overlays(&mut self) {
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
+        self.buddy_picker = None;
+        self.keep_alive_popover_open = false;
+        self.terminal_selection.dismiss_context_menu();
+    }
+
     /// Closes `session_id`, prunes orphaned Buddy overrides, and refreshes Tickets Panel links and active repo state.
     pub(crate) fn close_session_by_id(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
         let _ = self.close_session_inner(session_id, cx);
@@ -2257,10 +2276,7 @@ impl CockpitShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_rename = None;
-        self.sidebar_context_menu = None;
-        self.keep_alive_popover_open = false;
-        self.terminal_selection.dismiss_context_menu();
+        self.dismiss_transient_overlays();
         self.artifact_input.blur();
         self.last_error = None;
         self.snapshot_dirty = true;
@@ -2286,6 +2302,7 @@ impl CockpitShell {
         if let Err(err) = self.runtime.focus_session(session_id) {
             self.sidebar_rename = None;
             self.sidebar_context_menu = None;
+            self.buddy_picker = None;
             self.last_error = Some(err.to_string());
         } else {
             self.finish_session_focus_change(previous_active != Some(session_id), Some(window), cx);
@@ -2308,9 +2325,7 @@ impl CockpitShell {
         else {
             return;
         };
-        self.sidebar_context_menu = None;
-        self.keep_alive_popover_open = false;
-        self.terminal_selection.dismiss_context_menu();
+        self.dismiss_transient_overlays();
         self.artifact_input.blur();
         self.sidebar_rename = Some(InlineSessionRename::new(session_id, &current_title));
         self.focus_handle.focus(window);
@@ -2333,7 +2348,7 @@ impl CockpitShell {
         }
     }
 
-    /// Opens the floating right-click context menu (`Rename` / `Close`) anchored to `position` for `session_id`.
+    /// Opens the floating right-click context menu (`Rename` / `Change Character…` / `Close`) anchored to `position` for `session_id`.
     pub(crate) fn open_sidebar_context_menu(
         &mut self,
         session_id: SessionId,
@@ -2344,11 +2359,74 @@ impl CockpitShell {
         if self.runtime.controller().session(session_id).is_none() {
             return;
         }
+        self.dismiss_transient_overlays();
+        self.artifact_input.blur();
+        self.sidebar_context_menu = Some((session_id, position));
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Opens or toggles the floating Buddy character picker beside `session_id`'s Sidebar row.
+    ///
+    /// No-ops if `session_id` no longer exists; otherwise dismisses sibling transient overlays
+    /// (inline rename, context menus, Keep Alive popover, Artifact URL focus), focuses the shell
+    /// so `Escape` and keyboard guards intercept input cleanly, and toggles `buddy_picker`.
+    pub(crate) fn toggle_buddy_character_picker(
+        &mut self,
+        session_id: SessionId,
+        anchor_y_px: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime.controller().session(session_id).is_none() {
+            return;
+        }
         self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
         self.keep_alive_popover_open = false;
         self.terminal_selection.dismiss_context_menu();
         self.artifact_input.blur();
-        self.sidebar_context_menu = Some((session_id, position));
+        let _opened =
+            toggle_buddy_character_picker(&mut self.buddy_picker, session_id, anchor_y_px);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Dismisses the floating Buddy character picker and returns keyboard focus to the terminal.
+    pub(crate) fn dismiss_buddy_character_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.buddy_picker = None;
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Applies `species` to `session_id` (clearing any custom sprite override), persists `sessions.json`,
+    /// closes the Buddy character picker, and returns keyboard focus to the terminal.
+    pub(crate) fn set_buddy_species(
+        &mut self,
+        session_id: SessionId,
+        species: BuddySpecies,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match select_buddy_species(
+            self.runtime.controller(),
+            &mut self.buddies.controller,
+            &mut self.buddy_picker,
+            session_id,
+            species,
+        ) {
+            Ok(()) => {
+                self.last_error = None;
+                self.persist_sessions_now();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -2410,6 +2488,7 @@ impl CockpitShell {
     /// Reconciles `WKWebView` visibility, URL input focus, active resize drag, and Dispatch launcher state after right-drawer changes.
     fn sync_right_drawer_side_effects(&mut self) {
         self.right_drawer_resize.end_drag();
+        self.buddy_picker = None;
         let controller = self.runtime.controller();
         let artifact_visible = controller.is_panel_visible(PanelSlot::Artifact);
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
@@ -2433,6 +2512,7 @@ impl CockpitShell {
             &mut self.keep_alive_popover_open,
             &mut self.sidebar_rename,
             &mut self.sidebar_context_menu,
+            &mut self.buddy_picker,
         );
     }
 
@@ -2465,12 +2545,9 @@ impl CockpitShell {
         let Some(active_tab) = self.runtime.controller().active_right_drawer_tab() else {
             return;
         };
-        self.keep_alive_popover_open = false;
+        self.dismiss_transient_overlays();
         self.artifact_input.blur();
-        self.terminal_selection.dismiss_context_menu();
         self.terminal_selection.end_drag();
-        self.sidebar_rename = None;
-        self.sidebar_context_menu = None;
 
         let viewport_width_px = f32::from(window.viewport_size().width);
         let sidebar_visible = self
@@ -2616,6 +2693,7 @@ impl CockpitShell {
             self.focus_ticket_by_id(&ticket.id, window, cx);
             return;
         }
+        self.dismiss_transient_overlays();
         self.tickets
             .open_dispatch_launcher(ticket, self.runtime.controller());
         self.focus_handle.focus(window);
@@ -2678,6 +2756,7 @@ impl CockpitShell {
 
     /// Runs a background discovery + `TicketSource::list_open` sweep across watched and Session-discovered repos, merging non-stale generations.
     pub(crate) fn refresh_tickets(&mut self, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
         let discovery_targets = self.collect_discovery_targets();
         let repo_paths = self.tickets.config.repo_paths.clone();
         let pinned_repos = self.tickets.config.watched_repos.clone();
@@ -3239,6 +3318,7 @@ impl CockpitShell {
             Ok(state) => {
                 self.sidebar_rename = None;
                 self.sidebar_context_menu = None;
+                self.buddy_picker = None;
                 self.last_error = None;
                 self.power_poll_ticks = 0;
                 if state.enabled || self.keep_alive_popover_open {
@@ -3290,6 +3370,7 @@ impl CockpitShell {
             self.terminal_selection.dismiss_context_menu();
             self.sidebar_rename = None;
             self.sidebar_context_menu = None;
+            self.buddy_picker = None;
             self.poll_keep_alive_environment();
         }
         let controller = self.runtime.controller();
@@ -3360,10 +3441,7 @@ impl CockpitShell {
 
     /// Focuses the Artifacts tab inline URL/path input so typing edits it without leaking to the terminal PTY.
     pub(crate) fn focus_artifact_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_rename = None;
-        self.sidebar_context_menu = None;
-        self.keep_alive_popover_open = false;
-        self.terminal_selection.dismiss_context_menu();
+        self.dismiss_transient_overlays();
         self.artifact_input.focus();
         self.focus_handle.focus(window);
         cx.notify();
@@ -3371,6 +3449,7 @@ impl CockpitShell {
 
     /// Submits the current text inside the Artifacts inline URL/path input, unfocusing on success.
     pub(crate) fn submit_artifact_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
         let raw_input = self.artifact_input.value().to_string();
         if self.open_artifact_from_input(&raw_input, cx) {
             self.artifact_input.blur();
@@ -3400,6 +3479,7 @@ impl CockpitShell {
 
     /// Opens macOS's native file/folder picker (`NSOpenPanel`) to select a local HTML file or HTML/WASM directory.
     pub(crate) fn prompt_open_artifact_file(&mut self, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
         if self.artifact_picker_open {
             return;
         }
@@ -3443,6 +3523,7 @@ impl CockpitShell {
         loader: fn(&mut ArtifactPanelHost) -> Result<(), CoreError>,
         cx: &mut Context<Self>,
     ) {
+        self.buddy_picker = None;
         if !self.ensure_artifact_panel_open() {
             cx.notify();
             return;
@@ -3478,6 +3559,7 @@ impl CockpitShell {
 
     /// Resolves and opens an `http(s)` URL or local HTML/WASM path from the macOS clipboard in the Artifacts tab.
     pub(crate) fn open_clipboard_artifact(&mut self, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
         if !self.ensure_artifact_panel_open() {
             cx.notify();
             return;
@@ -3497,6 +3579,7 @@ impl CockpitShell {
 
     /// Reloads the currently mounted Artifact Panel WebView, surfacing any reload error in the panel banner.
     pub(crate) fn reload_artifact_panel(&mut self, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
         if let Err(err) = self.artifact_panel.reload() {
             self.artifact_panel.set_error(err.to_string());
         }
@@ -3505,6 +3588,7 @@ impl CockpitShell {
 
     /// Explicitly tears down the active `WKWebView` and loopback server on demand to free WebKit memory.
     pub(crate) fn close_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
         self.artifact_panel.close();
         self.active_wasm_panel_id = None;
         self.artifact_input.blur();
@@ -3533,6 +3617,7 @@ impl CockpitShell {
                 self.artifact_input.blur();
                 self.sidebar_rename = None;
                 self.sidebar_context_menu = None;
+                self.buddy_picker = None;
                 self.last_error = None;
                 self.focus_handle.focus(window);
             }
@@ -3550,6 +3635,7 @@ impl CockpitShell {
         self.artifact_input.blur();
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
+        self.buddy_picker = None;
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -3561,6 +3647,7 @@ impl CockpitShell {
         self.artifact_input.blur();
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
+        self.buddy_picker = None;
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -4020,6 +4107,7 @@ impl CockpitShell {
     fn has_open_overlay(&self, active_id: Option<SessionId>) -> bool {
         self.keep_alive_popover_open
             || self.sidebar_context_menu.is_some()
+            || self.buddy_picker.is_some()
             || self
                 .terminal_selection
                 .context_menu_for(active_id)
@@ -4049,6 +4137,7 @@ impl CockpitShell {
         self.artifact_input.blur();
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
+        self.buddy_picker = None;
         cx.stop_propagation();
     }
 
@@ -4259,6 +4348,7 @@ impl CockpitShell {
     ) {
         self.focus_handle.focus(window);
         self.keep_alive_popover_open = false;
+        self.buddy_picker = None;
         self.terminal_selection.end_drag();
         self.terminal_selection.dismiss_context_menu();
 
@@ -4451,6 +4541,37 @@ impl CockpitShell {
                 self.apply_inline_rename_outcome(outcome, window, cx);
                 return;
             }
+        }
+
+        let has_live_buddy_picker = self.buddy_picker.is_some_and(|picker| {
+            let controller = self.runtime.controller();
+            controller.is_panel_visible(PanelSlot::Sidebar)
+                && controller.session(picker.session_id).is_some()
+        });
+        if has_live_buddy_picker {
+            match handle_buddy_picker_key(
+                &mut self.buddy_picker,
+                keystroke.key.as_str(),
+                KeyModifiers {
+                    control: modifiers.control,
+                    alt: modifiers.alt,
+                    shift: modifiers.shift,
+                    platform: modifiers.platform,
+                },
+            ) {
+                BuddyPickerKeyOutcome::Dismissed => {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                BuddyPickerKeyOutcome::Consumed => {
+                    cx.stop_propagation();
+                    return;
+                }
+                BuddyPickerKeyOutcome::PassThrough => {}
+            }
+        } else if self.buddy_picker.take().is_some() {
+            cx.notify();
         }
 
         if self.sidebar_context_menu.is_some()
@@ -5049,7 +5170,7 @@ impl CockpitShell {
             )
     }
 
-    /// Renders the floating right-click context menu (`Rename` / `Close`) for a Sidebar Session row.
+    /// Renders the floating right-click context menu (`Rename` / `Change Character…` / `Close`) for a Sidebar Session row.
     fn render_sidebar_context_menu(
         &self,
         session_id: SessionId,
@@ -5058,12 +5179,15 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = self.theme_colors;
-        let (menu_x, menu_y) = clamp_context_menu_origin(
+        let (menu_x, menu_y) = clamp_menu_origin(
             f32::from(click_position.x),
             f32::from(click_position.y),
+            TERMINAL_CONTEXT_MENU_WIDTH_PX,
+            SIDEBAR_CONTEXT_MENU_HEIGHT_PX,
             f32::from(viewport_size.width),
             f32::from(viewport_size.height),
         );
+        let anchor_y_px = f32::from(click_position.y);
 
         div()
             .id("sidebar-context-menu")
@@ -5110,6 +5234,32 @@ impl CockpitShell {
                         }),
                     )
                     .child("Rename"),
+            )
+            .child(
+                div()
+                    .id("sidebar-context-change-character")
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(rgb(colors.text_primary))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, window, cx| {
+                            cx.stop_propagation();
+                            shell.toggle_buddy_character_picker(
+                                session_id,
+                                anchor_y_px,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child("Change Character…"),
             )
             .child(
                 div()
@@ -5178,6 +5328,12 @@ impl Render for CockpitShell {
         } else {
             None
         };
+        let active_buddy_picker = if sidebar_visible {
+            self.buddy_picker
+                .filter(|picker| controller.session(picker.session_id).is_some())
+        } else {
+            None
+        };
         let ambient_visible = self.ambient_sliver.is_visible();
         let ambient_props = AmbientFooterProps {
             visible: ambient_visible,
@@ -5226,12 +5382,39 @@ impl Render for CockpitShell {
                 controller,
                 &mut self.buddies,
                 active_sidebar_rename,
+                active_buddy_picker.map(|picker| picker.session_id),
                 now_ms,
                 KeepAlivePanelProps {
                     summary: &keep_alive_summary,
                     popover_open,
                 },
                 ambient_props,
+                colors,
+                window,
+                cx,
+            )
+        });
+        let artifact_right_inset_px = if active_right_tab == Some(RightDrawerTab::Artifact) {
+            self.right_drawer_resize.resolved_width_px(
+                RightDrawerTab::Artifact,
+                viewport_width_px,
+                sidebar_visible,
+            )
+        } else {
+            0.0
+        };
+        let buddy_picker_overlay = active_buddy_picker.map(|picker| {
+            render_buddy_character_picker(
+                controller,
+                &mut self.buddies,
+                picker,
+                now_ms,
+                BuddyCharacterPickerViewport {
+                    width_px: viewport_width_px,
+                    height_px: f32::from(viewport_size.height),
+                    ambient_visible,
+                    artifact_right_inset_px,
+                },
                 colors,
                 window,
                 cx,
@@ -5266,6 +5449,9 @@ impl Render for CockpitShell {
                     if shell.sidebar_context_menu.take().is_some() {
                         changed = true;
                     }
+                    if shell.buddy_picker.take().is_some() {
+                        changed = true;
+                    }
                     if changed {
                         cx.notify();
                     }
@@ -5282,6 +5468,9 @@ impl Render for CockpitShell {
                         changed = true;
                     }
                     if shell.sidebar_context_menu.take().is_some() {
+                        changed = true;
+                    }
+                    if shell.buddy_picker.take().is_some() {
                         changed = true;
                     }
                     if changed {
@@ -5348,6 +5537,7 @@ impl Render for CockpitShell {
                     cx,
                 ))
             })
+            .when_some(buddy_picker_overlay, |el, picker| el.child(picker))
             .when_some(terminal_context_menu, |el, click_pos| {
                 el.child(self.render_terminal_context_menu(click_pos, viewport_size, cx))
             })
@@ -5800,11 +5990,42 @@ fn dismiss_sidebar_overlays_if_hidden(
     keep_alive_popover_open: &mut bool,
     sidebar_rename: &mut Option<InlineSessionRename>,
     sidebar_context_menu: &mut Option<(SessionId, Point<Pixels>)>,
+    buddy_picker: &mut Option<BuddyCharacterPickerState>,
 ) {
     if !sidebar_visible {
         *keep_alive_popover_open = false;
         *sidebar_rename = None;
         *sidebar_context_menu = None;
+        *buddy_picker = None;
+    }
+}
+
+/// Keyboard routing outcome while the floating Buddy character picker is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuddyPickerKeyOutcome {
+    /// Unmodified `Escape` dismissed the picker and consumed the keystroke.
+    Dismissed,
+    /// A non-`Cmd` keystroke was swallowed so obscured terminal PTYs never receive stray typing.
+    Consumed,
+    /// No picker was open or a `Cmd` shortcut was pressed; continue normal shell shortcut routing.
+    PassThrough,
+}
+
+/// Handles keyboard input while `buddy_picker` is open: dismisses on unmodified `Escape`,
+/// lets `Cmd` shortcuts pass through, and consumes other keystrokes so they never leak to a PTY.
+fn handle_buddy_picker_key(
+    buddy_picker: &mut Option<BuddyCharacterPickerState>,
+    key: &str,
+    modifiers: KeyModifiers,
+) -> BuddyPickerKeyOutcome {
+    if buddy_picker.is_none() || modifiers.platform {
+        return BuddyPickerKeyOutcome::PassThrough;
+    }
+    if !modifiers.control && !modifiers.alt && !modifiers.shift && key == "escape" {
+        *buddy_picker = None;
+        BuddyPickerKeyOutcome::Dismissed
+    } else {
+        BuddyPickerKeyOutcome::Consumed
     }
 }
 
@@ -6086,24 +6307,30 @@ mod tests {
             SidebarRestoreChipState::from_controller(runtime.controller()),
             None
         );
-        assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, 0));
+        assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, None, 0));
 
         let mut keep_alive_popover_open = true;
         let mut sidebar_rename = Some(InlineSessionRename::new(s1, "one"));
         let mut sidebar_context_menu = Some((s1, Point::new(px(24.0), px(48.0))));
+        let mut buddy_picker = Some(BuddyCharacterPickerState {
+            session_id: s1,
+            anchor_y_px: 96.0,
+        });
         let visible_after_collapse = runtime.toggle_panel(PanelSlot::Sidebar)?;
         dismiss_sidebar_overlays_if_hidden(
             visible_after_collapse,
             &mut keep_alive_popover_open,
             &mut sidebar_rename,
             &mut sidebar_context_menu,
+            &mut buddy_picker,
         );
         assert!(!visible_after_collapse);
         assert!(!keep_alive_popover_open);
         assert!(sidebar_rename.is_none());
         assert!(sidebar_context_menu.is_none());
+        assert!(buddy_picker.is_none());
         assert!(!runtime.controller().is_panel_visible(PanelSlot::Sidebar));
-        assert!(!buddies.poll_frame_changed_if_visible(runtime.controller(), true, 500));
+        assert!(!buddies.poll_frame_changed_if_visible(runtime.controller(), true, None, 500));
         assert_eq!(
             SidebarRestoreChipState::from_controller(runtime.controller()),
             Some(SidebarRestoreChipState {
@@ -6142,6 +6369,7 @@ mod tests {
             &mut keep_alive_popover_open,
             &mut sidebar_rename,
             &mut sidebar_context_menu,
+            &mut buddy_picker,
         );
         assert!(visible_after_restore);
         assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
@@ -6149,9 +6377,62 @@ mod tests {
             SidebarRestoreChipState::from_controller(runtime.controller()),
             None
         );
-        assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, 1_000));
+        assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, None, 1_000));
 
         Ok(())
+    }
+
+    #[test]
+    fn buddy_picker_key_handling_dismisses_on_escape_blocks_typing_and_passes_cmd_shortcuts() {
+        let mut buddy_picker = Some(BuddyCharacterPickerState {
+            session_id: SessionId::new(1),
+            anchor_y_px: 120.0,
+        });
+
+        assert_eq!(
+            handle_buddy_picker_key(
+                &mut buddy_picker,
+                "\\",
+                key_modifiers(true, false, false, false),
+            ),
+            BuddyPickerKeyOutcome::PassThrough
+        );
+        assert!(buddy_picker.is_some());
+
+        for (key, modifiers) in [
+            ("a", key_modifiers(false, false, false, false)),
+            ("enter", key_modifiers(false, false, false, false)),
+            ("c", key_modifiers(false, true, false, false)),
+            ("escape", key_modifiers(false, true, false, false)),
+            ("escape", key_modifiers(false, false, true, false)),
+            ("escape", key_modifiers(false, false, false, true)),
+        ] {
+            assert_eq!(
+                handle_buddy_picker_key(&mut buddy_picker, key, modifiers),
+                BuddyPickerKeyOutcome::Consumed,
+                "expected ({key:?}, {modifiers:?}) to be consumed without reaching PTY"
+            );
+            assert!(buddy_picker.is_some());
+        }
+
+        assert_eq!(
+            handle_buddy_picker_key(
+                &mut buddy_picker,
+                "escape",
+                key_modifiers(false, false, false, false),
+            ),
+            BuddyPickerKeyOutcome::Dismissed
+        );
+        assert!(buddy_picker.is_none());
+
+        assert_eq!(
+            handle_buddy_picker_key(
+                &mut buddy_picker,
+                "escape",
+                key_modifiers(false, false, false, false),
+            ),
+            BuddyPickerKeyOutcome::PassThrough
+        );
     }
 
     #[test]
