@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::artifact_discovery::DiscoveredArtifact;
 #[cfg(any(test, feature = "sim"))]
 use crate::artifacts::ArtifactResolver;
 use crate::artifacts::{ArtifactError, ArtifactKind};
@@ -54,6 +55,8 @@ pub const DEFAULT_CONTROL_SOCKET_RELATIVE_PATH: &str =
 pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 /// Maximum byte length of a single newline-delimited JSON-RPC control or MCP message (1 MiB).
 pub const MAX_CONTROL_MESSAGE_BYTES: usize = 1_048_576;
+/// Maximum number of discovered chat artifacts included in a `get_state` response (64 items * 4 KiB stays well below the 1 MiB socket message cap while counts remain exact).
+pub const MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS: usize = 64;
 /// Maximum byte length accepted in a single `send_keys` payload (64 KiB).
 pub const MAX_SEND_KEYS_BYTES: usize = 65_536;
 /// Maximum number of named special/control key events accepted in a single `send_keys` request (`PROG-051`).
@@ -2457,6 +2460,12 @@ pub struct ArtifactStateSnapshot {
     pub active_wasm_panel_id: Option<String>,
     /// Latest user-visible Artifact error banner message, if any.
     pub error: Option<String>,
+    /// Number of discovered chat artifacts tracked for the currently active Session.
+    pub active_session_discovered_count: usize,
+    /// Total number of discovered chat artifacts across all open Sessions.
+    pub total_discovered_count: usize,
+    /// Discovered chat artifacts across all open Sessions ordered newest-first.
+    pub discovered: Vec<DiscoveredArtifact>,
 }
 
 /// Pure-Rust snapshot of the Enter-to-go Ticket Dispatch launcher state serialized in `get_state` and launcher commands.
@@ -2677,6 +2686,53 @@ pub fn serialize_artifact_state_payload(artifact: &ArtifactStateSnapshot) -> Jso
     out.insert(
         "error".into(),
         optional_str_to_json(artifact.error.as_deref()),
+    );
+    out.insert(
+        "active_session_discovered_count".into(),
+        usize_to_json(artifact.active_session_discovered_count),
+    );
+    out.insert(
+        "total_discovered_count".into(),
+        usize_to_json(artifact.total_discovered_count),
+    );
+    let discovered_items: Vec<JsonValue> = artifact
+        .discovered
+        .iter()
+        .take(MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS)
+        .map(serialize_discovered_artifact_payload)
+        .collect();
+    out.insert("discovered".into(), JsonValue::Array(discovered_items));
+    JsonValue::Object(out)
+}
+
+/// Serializes one `DiscoveredArtifact` entry for `get_state` (`RULE-027`).
+fn serialize_discovered_artifact_payload(item: &DiscoveredArtifact) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("session_id".into(), session_id_to_json(item.session_id));
+    out.insert(
+        "host_id".into(),
+        JsonValue::String(item.host_id.as_str().into()),
+    );
+    out.insert(
+        "is_remote_file".into(),
+        JsonValue::Bool(item.is_remote_file),
+    );
+    out.insert(
+        "kind".into(),
+        JsonValue::String(item.kind.wire_name().into()),
+    );
+    out.insert(
+        "source".into(),
+        JsonValue::String(item.source.wire_name().into()),
+    );
+    out.insert("title".into(), JsonValue::String(item.title.clone()));
+    out.insert(
+        "target".into(),
+        JsonValue::String(item.target.display_target()),
+    );
+    out.insert(
+        "last_seen_seq".into(),
+        JsonValue::Integer(i64::try_from(item.last_seen_seq).unwrap_or(i64::MAX)),
     );
     JsonValue::Object(out)
 }
@@ -5254,6 +5310,10 @@ impl SimControlServer {
             .runtime
             .controller()
             .is_panel_visible(PanelSlot::Artifact);
+        let active_session_discovered_count = self.runtime.active_session_artifact_count();
+        let total_discovered_count = self.runtime.total_discovered_artifact_count();
+        let mut discovered = self.runtime.all_discovered_artifacts();
+        discovered.truncate(MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS);
         match &self.active_artifact {
             Some(active) => ArtifactStateSnapshot {
                 open: true,
@@ -5266,6 +5326,9 @@ impl SimControlServer {
                 revision: active.revision,
                 active_wasm_panel_id: self.active_wasm_id.clone(),
                 error: self.artifact_error.clone(),
+                active_session_discovered_count,
+                total_discovered_count,
+                discovered,
             },
             None => ArtifactStateSnapshot {
                 open: false,
@@ -5278,6 +5341,9 @@ impl SimControlServer {
                 revision: None,
                 active_wasm_panel_id: self.active_wasm_id.clone(),
                 error: self.artifact_error.clone(),
+                active_session_discovered_count,
+                total_discovered_count,
+                discovered,
             },
         }
     }
