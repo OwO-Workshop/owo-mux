@@ -27,8 +27,13 @@ const INLINE_RENAME_CARET_WIDTH_PX: f32 = 1.5;
 const INLINE_RENAME_CARET_HEIGHT_PX: f32 = 14.0;
 /// Mouse click count threshold that triggers inline Session rename on a Sidebar row.
 const DOUBLE_CLICK_COUNT: usize = 2;
-/// Maximum Unicode scalar characters kept in a pre-truncated Sidebar Buddy note before appending `…` (fits one 10 px line inside the 264 px Sidebar without GPUI's nowrap-truncate cache bug).
-const MAX_SIDEBAR_BUDDY_NOTE_CHARS: usize = 28;
+/// Maximum number of plain inline status/telemetry segments rendered on one Sidebar Session row (`status`, `%`, `⚡N`, `lid-safe`).
+const MAX_SIDEBAR_SUBTITLE_SEGMENTS: usize = 4;
+/// Middle-dot separator placed between plain Sidebar Session subtitle segments.
+const SIDEBAR_META_SEPARATOR: &str = "·";
+/// Outer logical size in pixels of the inline Sidebar Buddy button, reserving `SIDEBAR_BUDDY_BORDER_PX` per edge so hover accent borders never shift or shrink the 32×32 Retina sprite.
+const SIDEBAR_BUDDY_BUTTON_SIZE_PX: f32 =
+    BUDDY_SPRITE_LOGICAL_PX + 2.0 * theme::SIDEBAR_BUDDY_BORDER_PX;
 /// Transparent RGBA hex value used for the reserved idle border on inline Sidebar Buddy buttons.
 const TRANSPARENT_RGBA: u32 = 0x0000_0000;
 /// Hover tooltip copy explaining that clicking a Session's Buddy sprite opens the character picker.
@@ -83,11 +88,6 @@ const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 3] = [
     },
 ];
 
-/// Returns the outer logical size in pixels of the inline Sidebar Buddy button, reserving 1 px per edge for hover accent borders without shrinking the 32×32 Retina sprite.
-const fn buddy_sprite_button_size_px() -> f32 {
-    BUDDY_SPRITE_LOGICAL_PX + 2.0 * theme::SIDEBAR_BUDDY_BORDER_PX
-}
-
 /// Maps a live `SessionStatus` to its plain lowercase Sidebar subtitle label.
 const fn session_status_label(status: SessionStatus) -> &'static str {
     match status {
@@ -108,31 +108,17 @@ const fn session_status_text_color(status: SessionStatus, colors: ThemeColors) -
     }
 }
 
-/// Normalizes whitespace and pre-truncates a Sidebar Buddy note to at most `max_chars` Unicode scalar values so GPUI renders it cleanly without `.whitespace_nowrap().truncate()`.
-fn truncate_sidebar_note(note: &str, max_chars: usize) -> Option<String> {
-    if max_chars == 0 {
-        return None;
-    }
+/// Flattens whitespace on a pre-truncated `BuddyViewState.note` into a single clean line, returning `None` if blank.
+fn normalize_sidebar_note(note: &str) -> Option<String> {
     let normalized = note.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        return None;
-    }
-    let char_count = normalized.chars().count();
-    if char_count <= max_chars {
-        return Some(normalized);
-    }
-    if max_chars == 1 {
-        return Some("…".to_string());
-    }
-    let prefix: String = normalized.chars().take(max_chars - 1).collect();
-    Some(format!("{}…", prefix.trim_end()))
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 /// Single plain unbordered text segment inside a Sidebar Session row subtitle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarMetaSegment {
     /// Plain lowercase or compact telemetry text rendered without borders.
-    text: String,
+    text: SharedString,
     /// Theme RGB hex color for `text`.
     color: u32,
 }
@@ -142,11 +128,11 @@ struct SidebarMetaSegment {
 struct SidebarRowSubtitle {
     /// Ordered status and `·`-separated inline telemetry segments (`working`, `42%`, `⚡2`, `lid-safe`).
     segments: Vec<SidebarMetaSegment>,
-    /// Optional pre-truncated Buddy status note rendered beneath `segments`.
+    /// Optional single-line pre-truncated Buddy status note rendered beneath `segments`.
     note: Option<String>,
 }
 
-/// Projects plain status text, compact telemetry segments, `lid-safe`, and a pre-truncated Buddy note for one Sidebar Session row.
+/// Projects plain status text, compact telemetry segments, `lid-safe`, and a normalized pre-truncated Buddy note for one Sidebar Session row.
 fn build_sidebar_row_subtitle(
     status: SessionStatus,
     context_used_percent: Option<u8>,
@@ -155,30 +141,30 @@ fn build_sidebar_row_subtitle(
     buddy_note: Option<&str>,
     colors: ThemeColors,
 ) -> SidebarRowSubtitle {
-    let mut segments = Vec::with_capacity(4);
+    let mut segments = Vec::with_capacity(MAX_SIDEBAR_SUBTITLE_SEGMENTS);
     segments.push(SidebarMetaSegment {
-        text: session_status_label(status).to_string(),
+        text: SharedString::new_static(session_status_label(status)),
         color: session_status_text_color(status, colors),
     });
     if let Some(percent) = context_used_percent {
         segments.push(SidebarMetaSegment {
-            text: format!("{percent}%"),
+            text: SharedString::from(format!("{percent}%")),
             color: context_usage_color(ContextUsageLevel::from_percent(percent), colors),
         });
     }
     if let Some(subagent_count) = active_subagents.filter(|&count| count > 0) {
         segments.push(SidebarMetaSegment {
-            text: format!("⚡{subagent_count}"),
+            text: SharedString::from(format!("⚡{subagent_count}")),
             color: colors.border_accent,
         });
     }
     if is_lid_safe {
         segments.push(SidebarMetaSegment {
-            text: "lid-safe".to_string(),
+            text: SharedString::new_static("lid-safe"),
             color: colors.status_running,
         });
     }
-    let note = buddy_note.and_then(|raw| truncate_sidebar_note(raw, MAX_SIDEBAR_BUDDY_NOTE_CHARS));
+    let note = buddy_note.and_then(normalize_sidebar_note);
     SidebarRowSubtitle { segments, note }
 }
 
@@ -310,10 +296,10 @@ fn render_inline_buddy_sprite(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(buddy_sprite_button_size_px()))
+        .size(px(SIDEBAR_BUDDY_BUTTON_SIZE_PX))
         .rounded_md()
         .cursor_pointer()
-        .border_1()
+        .border(px(theme::SIDEBAR_BUDDY_BORDER_PX))
         .border_color(if is_picker_target {
             rgb(colors.border_accent)
         } else {
@@ -354,33 +340,30 @@ fn render_sidebar_row_subtitle(subtitle: SidebarRowSubtitle, colors: ThemeColors
         .gap_x_1()
         .w_full()
         .min_w_0();
-    for (idx, segment) in subtitle.segments.into_iter().enumerate() {
-        if idx > 0 {
+    for (i, segment) in subtitle.segments.into_iter().enumerate() {
+        if i > 0 {
             status_row = status_row.child(
                 div()
-                    .text_size(px(theme::SIDEBAR_META_FONT_PX))
-                    .line_height(px(theme::SIDEBAR_META_LINE_HEIGHT_PX))
                     .text_color(rgb(colors.text_muted))
-                    .child("·"),
+                    .child(SIDEBAR_META_SEPARATOR),
             );
         }
-        status_row = status_row.child(
-            div()
-                .text_size(px(theme::SIDEBAR_META_FONT_PX))
-                .line_height(px(theme::SIDEBAR_META_LINE_HEIGHT_PX))
-                .text_color(rgb(segment.color))
-                .child(segment.text),
-        );
+        status_row = status_row.child(div().text_color(rgb(segment.color)).child(segment.text));
     }
 
-    let mut container = div().flex().flex_col().w_full().min_w_0().child(status_row);
+    let mut container = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .text_size(px(theme::SIDEBAR_META_FONT_PX))
+        .line_height(px(theme::SIDEBAR_META_LINE_HEIGHT_PX))
+        .child(status_row);
     if let Some(note) = subtitle.note {
         container = container.child(
             div()
                 .w_full()
                 .overflow_hidden()
-                .text_size(px(theme::SIDEBAR_META_FONT_PX))
-                .line_height(px(theme::SIDEBAR_META_LINE_HEIGHT_PX))
                 .text_color(rgb(colors.text_secondary))
                 .child(note),
         );
@@ -934,9 +917,9 @@ mod tests {
     use code_buddy_core::{SessionStatus, ThemeColors, ThemePreset};
 
     use super::{
-        BUDDY_SPRITE_TOOLTIP, MAX_SIDEBAR_BUDDY_NOTE_CHARS, SHORTCUT_STRIP_ITEMS,
-        ShortcutStripAction, buddy_sprite_button_size_px, build_sidebar_row_subtitle,
-        format_unread_attention_label, session_status_label, truncate_sidebar_note,
+        BUDDY_SPRITE_TOOLTIP, SHORTCUT_STRIP_ITEMS, SIDEBAR_BUDDY_BUTTON_SIZE_PX,
+        ShortcutStripAction, build_sidebar_row_subtitle, format_unread_attention_label,
+        normalize_sidebar_note, session_status_label,
     };
     use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
     use crate::theme;
@@ -959,7 +942,7 @@ mod tests {
         let local_plain =
             build_sidebar_row_subtitle(SessionStatus::Running, None, None, false, None, colors);
         assert_eq!(local_plain.segments.len(), 1);
-        assert_eq!(local_plain.segments[0].text, "working");
+        assert_eq!(local_plain.segments[0].text.as_ref(), "working");
         assert_eq!(local_plain.segments[0].color, colors.text_secondary);
         assert_eq!(local_plain.note, None);
 
@@ -974,7 +957,7 @@ mod tests {
         let texts: Vec<&str> = remote_full
             .segments
             .iter()
-            .map(|seg| seg.text.as_str())
+            .map(|seg| seg.text.as_ref())
             .collect();
         assert_eq!(texts, vec!["needs input", "42%", "⚡2", "lid-safe"]);
         assert_eq!(remote_full.segments[0].color, colors.status_attention);
@@ -988,7 +971,7 @@ mod tests {
         let low_texts: Vec<&str> = low_context
             .segments
             .iter()
-            .map(|seg| seg.text.as_str())
+            .map(|seg| seg.text.as_ref())
             .collect();
         assert_eq!(low_texts, vec!["stopped", "15%"]);
         assert_eq!(low_context.segments[0].color, colors.text_muted);
@@ -1005,7 +988,7 @@ mod tests {
         let zero_texts: Vec<&str> = zero_subagents
             .segments
             .iter()
-            .map(|seg| seg.text.as_str())
+            .map(|seg| seg.text.as_ref())
             .collect();
         assert_eq!(zero_texts, vec!["error", "92%"]);
         assert_eq!(zero_subagents.segments[0].color, colors.status_error);
@@ -1014,31 +997,12 @@ mod tests {
     }
 
     #[test]
-    fn truncate_sidebar_note_respects_boundaries_and_utf8_scalar_values() {
-        assert_eq!(truncate_sidebar_note("", 10), None);
-        assert_eq!(truncate_sidebar_note("   \t\n  ", 10), None);
-        assert_eq!(truncate_sidebar_note("hello", 0), None);
-        assert_eq!(truncate_sidebar_note("hello", 1).as_deref(), Some("…"));
-
-        let exact = "a".repeat(MAX_SIDEBAR_BUDDY_NOTE_CHARS);
+    fn normalize_sidebar_note_collapses_whitespace_and_rejects_blank_notes() {
+        assert_eq!(normalize_sidebar_note(""), None);
+        assert_eq!(normalize_sidebar_note("   \t\n  "), None);
         assert_eq!(
-            truncate_sidebar_note(&exact, MAX_SIDEBAR_BUDDY_NOTE_CHARS).as_deref(),
-            Some(exact.as_str())
-        );
-
-        let one_over = "a".repeat(MAX_SIDEBAR_BUDDY_NOTE_CHARS + 1);
-        let truncated = truncate_sidebar_note(&one_over, MAX_SIDEBAR_BUDDY_NOTE_CHARS);
-        let expected = format!("{}…", "a".repeat(MAX_SIDEBAR_BUDDY_NOTE_CHARS - 1));
-        assert_eq!(truncated.as_deref(), Some(expected.as_str()));
-
-        let multibyte = "🚀🎉🔥✨💡🎯";
-        assert_eq!(
-            truncate_sidebar_note(multibyte, 6).as_deref(),
-            Some(multibyte)
-        );
-        assert_eq!(
-            truncate_sidebar_note(multibyte, 5).as_deref(),
-            Some("🚀🎉🔥✨…")
+            normalize_sidebar_note("  building\t\ncrate…  ").as_deref(),
+            Some("building crate…")
         );
     }
 
@@ -1091,7 +1055,7 @@ mod tests {
     fn buddy_sprite_hover_container_reserves_border_without_shrinking_retina_sprite() {
         assert_eq!(BUDDY_SPRITE_TOOLTIP, "Click to change icon");
         assert_eq!(
-            buddy_sprite_button_size_px(),
+            SIDEBAR_BUDDY_BUTTON_SIZE_PX,
             BUDDY_SPRITE_LOGICAL_PX + 2.0 * theme::SIDEBAR_BUDDY_BORDER_PX
         );
         const {

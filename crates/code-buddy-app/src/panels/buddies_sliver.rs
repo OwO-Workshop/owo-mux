@@ -1051,7 +1051,6 @@ fn render_lid_safe_badge(label: String, colors: ThemeColors) -> impl IntoElement
     div()
         .min_w_0()
         .max_w(px(KEEP_ALIVE_POPOVER_BADGE_MAX_WIDTH_PX))
-        .whitespace_nowrap()
         .truncate()
         .px_1p5()
         .py_0p5()
