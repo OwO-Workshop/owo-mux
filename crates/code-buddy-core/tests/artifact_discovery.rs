@@ -3,9 +3,10 @@
 use code_buddy_core::{
     ArtifactStreamScanner, CockpitRuntime, ControlCommand, ControlServer, CoreError,
     DiscoveredArtifactKind, DiscoveredArtifactSource, DiscoveredArtifactTarget, Host, HostId,
-    MAX_ARTIFACTS_PER_SESSION, MAX_OSC8_HYPERLINK_BYTES, OscSignalScanner, RawArtifactCandidate,
-    SimControlServer, SimSessionBackend, SimTerminalBackend, TELEMETRY_POLL_INTERVAL_MS,
-    TerminalEvent, TerminalSize, line_may_contain_artifact,
+    MAX_ARTIFACTS_PER_SESSION, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, MAX_OSC8_HYPERLINK_BYTES,
+    OscSignalScanner, RawArtifactCandidate, SILENCE_DEBOUNCE_MS, SimControlServer,
+    SimSessionBackend, SimTerminalBackend, TELEMETRY_POLL_INTERVAL_MS, TerminalEvent, TerminalSize,
+    line_may_contain_artifact, resolve_relative_artifact_path,
 };
 
 type SimRuntime = CockpitRuntime<SimSessionBackend, SimTerminalBackend>;
@@ -78,15 +79,17 @@ fn stream_scanner_fast_rejects_noise_strips_ansi_and_extracts_priority_artifact_
         "\x1b[32m\u{1F4C4} Artifact - Q4 Audit\x1b[0m\r\n",
         "   open ~/context/artifacts/q4-audit.html\r\n",
         "\u{1F4C4} Artifact - Remote Plan\n",
-        "   artifact pull mini\n",
-        "Dev server ready at \x1b[1;36mlocalhost:3000/dashboard\x1b[0m and https://127.0.0.1:8443/live.\n",
-        "Ignore placeholders: https://... http://<host>/x https://example.com/{id} localhost:<port> artifact pull <host>\n",
+        "   `artifact pull mini`\n",
+        "- Artifact - Not an artifact block\n",
+        "Dev server ready at \x1b[1;36mlocalhost:3000/dashboard\x1b[0m and 127.0.0.1:8080/health.\n",
+        "Ignore placeholders: https://... https://example.com/... localhost:3000/... http://[::1]:0 http://<host>/x https://example.com/{id} localhost:<port> artifact pull <host>\n",
         "Ignore code files: src/main.rs docs/notes.md Cargo.toml\n",
-        "Renderable files: /tmp/preview.png ./charts/flow.svg ../spec.PDF\n",
+        "Renderable files: /tmp/preview.png [Flow](./charts/flow.svg) ../spec.PDF\n",
+        "\x1b[1;1Hhttps://example.com/csi-row\x1b[2;1HReady\x1b[1Chttps://example.com/csi-col\n",
     );
     scanner.feed(stream.as_bytes(), &mut found);
 
-    assert_eq!(found.len(), 7, "found: {found:?}");
+    assert_eq!(found.len(), 9, "found: {found:?}");
 
     assert_eq!(found[0].source, DiscoveredArtifactSource::ArtifactBlock);
     assert_eq!(found[0].title.as_deref(), Some("Q4 Audit"));
@@ -106,13 +109,15 @@ fn stream_scanner_fast_rejects_noise_strips_ansi_and_extracts_priority_artifact_
         }
     );
 
+    assert_eq!(found[2].source, DiscoveredArtifactSource::Text);
+    assert_eq!(found[2].title, None);
     assert_eq!(
         found[2].target,
         DiscoveredArtifactTarget::Url("http://localhost:3000/dashboard".into())
     );
     assert_eq!(
         found[3].target,
-        DiscoveredArtifactTarget::Url("https://127.0.0.1:8443/live".into())
+        DiscoveredArtifactTarget::Url("http://127.0.0.1:8080/health".into())
     );
     assert_eq!(
         found[4].target,
@@ -129,6 +134,38 @@ fn stream_scanner_fast_rejects_noise_strips_ansi_and_extracts_priority_artifact_
         DiscoveredArtifactTarget::FilePath("../spec.PDF".into())
     );
     assert_eq!(found[6].kind, DiscoveredArtifactKind::Pdf);
+    assert_eq!(
+        found[7].target,
+        DiscoveredArtifactTarget::Url("https://example.com/csi-row".into())
+    );
+    assert_eq!(
+        found[8].target,
+        DiscoveredArtifactTarget::Url("https://example.com/csi-col".into())
+    );
+}
+
+#[test]
+fn resolves_relative_artifact_paths_against_working_directory_and_preserves_absolute_and_home() {
+    assert_eq!(
+        resolve_relative_artifact_path("./out/report.html", Some("/Users/dev/repo")),
+        "/Users/dev/repo/out/report.html"
+    );
+    assert_eq!(
+        resolve_relative_artifact_path("../shared/diagram.svg", Some("/Users/dev/repo/sub")),
+        "/Users/dev/repo/shared/diagram.svg"
+    );
+    assert_eq!(
+        resolve_relative_artifact_path("~/context/artifacts/a.html", Some("/Users/dev/repo")),
+        "~/context/artifacts/a.html"
+    );
+    assert_eq!(
+        resolve_relative_artifact_path("/tmp/direct.pdf", Some("/Users/dev/repo")),
+        "/tmp/direct.pdf"
+    );
+    assert_eq!(
+        resolve_relative_artifact_path("./out/report.html", None),
+        "./out/report.html"
+    );
 }
 
 #[test]
@@ -139,7 +176,6 @@ fn runtime_discovers_deduplicates_promotes_upgrades_titles_caps_at_64_and_cleans
     let s2 = runtime.spawn_local_session("agent-2".into(), None)?;
     runtime.focus_session(s1)?;
 
-    // First sighting via plain URL text, then another URL, then re-sighting via Artifact block upgrades title & promotes to top.
     runtime.session_backend_mut().push_output(
         s1,
         b"First link https://example.com/report\nSecond link https://example.com/other\n".to_vec(),
@@ -169,7 +205,6 @@ fn runtime_discovers_deduplicates_promotes_upgrades_titles_caps_at_64_and_cleans
         DiscoveredArtifactTarget::Url("https://example.com/report".into())
     );
 
-    // Emit 70 unique URLs on s2 and verify bounded ring buffer enforces MAX_ARTIFACTS_PER_SESSION (64).
     let mut batch = String::new();
     for idx in 0..70 {
         batch.push_str(&format!("https://example.com/item/{idx}\n"));
@@ -200,7 +235,17 @@ fn runtime_discovers_deduplicates_promotes_upgrades_titles_caps_at_64_and_cleans
         2 + MAX_ARTIFACTS_PER_SESSION
     );
 
-    // Closing s2 cleans up its discovered artifacts completely.
+    runtime.session_backend_mut().push_output(
+        s1,
+        b"Re-emit top local URL https://example.com/report\n".to_vec(),
+    )?;
+    let global_promote = runtime.pump_events_detailed_at(400)?;
+    assert!(global_promote.chrome_dirty);
+    assert_eq!(
+        runtime.all_discovered_artifacts()[0].target,
+        DiscoveredArtifactTarget::Url("https://example.com/report".into())
+    );
+
     runtime.close_session(s2)?;
     assert!(runtime.session_artifacts(s2).is_empty());
     assert_eq!(runtime.total_discovered_artifact_count(), 2);
@@ -208,44 +253,76 @@ fn runtime_discovers_deduplicates_promotes_upgrades_titles_caps_at_64_and_cleans
 }
 
 #[test]
-fn runtime_layer2_scans_soft_wrapped_urls_only_when_dirty_and_focused_with_zero_idle_timers()
+fn runtime_layer2_scans_only_active_dirty_focused_session_and_schedules_zero_idle_timers()
 -> Result<(), CoreError> {
-    // Narrow 24-column viewport forces a long URL to soft-wrap across two rows without a newline.
     let mut runtime = build_sim_runtime(24, 8)?;
-    let s1 = runtime.spawn_local_session("narrow".into(), None)?;
+    let s1 = runtime.spawn_local_session("narrow-active".into(), None)?;
+    let s2 = runtime.spawn_local_session("narrow-background".into(), None)?;
+    runtime.focus_session(s1)?;
 
-    // Occluded/unfocused window must never schedule Layer 2 viewport scans or scan snapshots.
     runtime.set_window_focused(false)?;
     runtime.session_backend_mut().push_output(
         s1,
         b"https://example.com/very-long-wrapped-artifact-page".to_vec(),
     )?;
+    runtime.session_backend_mut().push_output(
+        s2,
+        b"https://example.com/background-wrapped-artifact-page".to_vec(),
+    )?;
     runtime.pump_events_detailed_at(100)?;
-    assert_eq!(runtime.active_session_artifact_count(), 0);
+    assert_eq!(runtime.session_artifacts(s1).len(), 0);
+    assert_eq!(runtime.session_artifacts(s2).len(), 0);
     runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS)?;
-    assert_eq!(runtime.active_session_artifact_count(), 0);
+    assert_eq!(runtime.session_artifacts(s1).len(), 0);
+    assert_eq!(runtime.session_artifacts(s2).len(), 0);
 
-    // Focusing the window makes the dirty session eligible for one Layer 2 viewport scan.
     runtime.set_window_focused(true)?;
     let outcome = runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 2)?;
     assert!(outcome.chrome_dirty);
-    assert_eq!(runtime.active_session_artifact_count(), 1);
+    assert_eq!(runtime.session_artifacts(s1).len(), 1);
     assert_eq!(
-        runtime.active_session_artifacts()[0].target,
+        runtime.session_artifacts(s1)[0].target,
         DiscoveredArtifactTarget::Url("https://example.com/very-long-wrapped-artifact-page".into())
     );
+    assert_eq!(runtime.session_artifacts(s2).len(), 0);
 
-    // Once dirty scan runs and silence debounce clears, runtime schedules ZERO idle timers (#69).
-    runtime.session_backend_mut().push_exit(s1, Some(0))?;
-    runtime.pump_events_detailed_at(10_000)?;
-    assert_eq!(runtime.next_timer_deadline_ms(10_000), None);
+    runtime.focus_session(s2)?;
+    let focused_bg = runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 3)?;
+    assert!(focused_bg.chrome_dirty);
+    assert_eq!(runtime.session_artifacts(s2).len(), 1);
+    assert_eq!(
+        runtime.session_artifacts(s2)[0].target,
+        DiscoveredArtifactTarget::Url(
+            "https://example.com/background-wrapped-artifact-page".into()
+        )
+    );
+
+    let after_debounce = 100 + TELEMETRY_POLL_INTERVAL_MS * 3 + SILENCE_DEBOUNCE_MS + 100;
+    runtime.pump_events_detailed_at(after_debounce)?;
+    assert_eq!(runtime.next_timer_deadline_ms(after_debounce), None);
+
+    runtime
+        .session_backend_mut()
+        .push_output(s2, b"\nhttps://example.com/no-newline-before-exit".to_vec())?;
+    runtime.session_backend_mut().push_exit(s2, Some(0))?;
+    runtime.pump_events_detailed_at(after_debounce + 100)?;
+    assert_eq!(
+        runtime.session_artifacts(s2)[0].target,
+        DiscoveredArtifactTarget::Url("https://example.com/no-newline-before-exit".into())
+    );
+    assert_eq!(runtime.next_timer_deadline_ms(after_debounce + 100), None);
     Ok(())
 }
 
 #[test]
-fn runtime_marks_remote_host_files_as_remote_and_exposes_discovered_artifacts_in_control_get_state()
+fn runtime_marks_remote_host_files_as_remote_and_bounds_control_get_state_payload()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut sim = SimControlServer::new_with_local_session()?;
+    let local_session = sim
+        .runtime()
+        .controller()
+        .active_session_id()
+        .ok_or("expected initial local session")?;
     sim.runtime_mut()
         .register_host(Host::remote_ssh(HostId::new("mini"), "Mac mini", "mini"))?;
     let remote_session = sim.runtime_mut().spawn_session(
@@ -260,6 +337,13 @@ fn runtime_marks_remote_host_files_as_remote_and_exposes_discovered_artifacts_in
         remote_session,
         b"Report: /Volumes/Tabletop/Office/report.html\nLive: https://example.com/dash\n".to_vec(),
     )?;
+    let mut many_local = String::new();
+    for idx in 0..70 {
+        many_local.push_str(&format!("https://example.com/local/{idx}\n"));
+    }
+    sim.runtime_mut()
+        .session_backend_mut()
+        .push_output(local_session, many_local.into_bytes())?;
     sim.runtime_mut().pump_events_detailed_at(100)?;
 
     let discovered = sim.runtime().session_artifacts(remote_session);
@@ -276,22 +360,31 @@ fn runtime_marks_remote_host_files_as_remote_and_exposes_discovered_artifacts_in
         DiscoveredArtifactTarget::FilePath("/Volumes/Tabletop/Office/report.html".into())
     );
 
-    let state = sim.execute(ControlCommand::GetState)?.to_json_string();
-    assert!(
-        state.contains("\"active_session_discovered_count\":2"),
-        "state: {state}"
+    let state = sim.execute(ControlCommand::GetState)?;
+    let artifact_obj = state
+        .as_object()
+        .and_then(|root| root.get("artifact"))
+        .and_then(|val| val.as_object())
+        .ok_or("missing artifact object in get_state")?;
+    assert_eq!(
+        artifact_obj
+            .get("active_session_discovered_count")
+            .and_then(|val| val.as_i64()),
+        Some(2)
     );
-    assert!(
-        state.contains("\"total_discovered_count\":2"),
-        "state: {state}"
+    assert_eq!(
+        artifact_obj
+            .get("total_discovered_count")
+            .and_then(|val| val.as_i64()),
+        Some((2 + MAX_ARTIFACTS_PER_SESSION) as i64)
     );
-    assert!(
-        state.contains("\"https://example.com/dash\""),
-        "state: {state}"
-    );
-    assert!(
-        state.contains("\"/Volumes/Tabletop/Office/report.html\""),
-        "state: {state}"
+    let serialized_discovered = artifact_obj
+        .get("discovered")
+        .and_then(|val| val.as_array())
+        .ok_or("missing discovered array in get_state")?;
+    assert_eq!(
+        serialized_discovered.len(),
+        MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS
     );
     Ok(())
 }
@@ -315,15 +408,23 @@ fn handles_chunk_splits_tmux_dcs_osc8_2kib_line_cap_file_url_decoding_and_clear_
     let mut stream_scanner = ArtifactStreamScanner::new();
     let mut candidates = Vec::new();
     let oversized_line = format!("{} https://example.com/truncated\n", "x".repeat(3_000));
+    let cr_progress_line = format!(
+        "{}\rhttps://example.com/after-cr\n",
+        "progress ".repeat(300)
+    );
     let next_line =
         "\x1b[33mfile:///Users/dev/My%20Report.html\x1b[0m and file:///Users/dev/main.rs\n";
-    let combined = format!("{oversized_line}{next_line}");
+    let combined = format!("{oversized_line}{cr_progress_line}{next_line}");
     for chunk in combined.as_bytes().chunks(7) {
         stream_scanner.feed(chunk, &mut candidates);
     }
-    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates.len(), 2);
     assert_eq!(
         candidates[0].target,
+        DiscoveredArtifactTarget::Url("https://example.com/after-cr".into())
+    );
+    assert_eq!(
+        candidates[1].target,
         DiscoveredArtifactTarget::FilePath("/Users/dev/My Report.html".into())
     );
 
@@ -335,6 +436,9 @@ fn handles_chunk_splits_tmux_dcs_osc8_2kib_line_cap_file_url_decoding_and_clear_
     ));
     assert!(!code_buddy_core::is_renderable_artifact_path_candidate(
         "~otheruser/out.html"
+    ));
+    assert!(!code_buddy_core::is_renderable_artifact_path_candidate(
+        "~//etc/out.html"
     ));
 
     let mut runtime = build_sim_runtime(40, 10)?;
@@ -348,7 +452,6 @@ fn handles_chunk_splits_tmux_dcs_osc8_2kib_line_cap_file_url_decoding_and_clear_
         .push_output(s2, b"https://example.com/two\n".to_vec())?;
     runtime.pump_events_detailed_at(100)?;
 
-    // Layer 2 viewport scan on already-known URL must stay idempotent without reordering or churning chrome.
     runtime
         .session_backend_mut()
         .push_output(s2, b"plain log line\n".to_vec())?;

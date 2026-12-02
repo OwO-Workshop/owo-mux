@@ -16,19 +16,19 @@ use code_buddy_core::{
     DiscoveredArtifact, DiscoveredArtifactSource, DiscoveredArtifactTarget,
     DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget, Host,
     HostConnectionStatus, HostId, HostKind, JsonValue, KeepAliveController, KeyModifiers,
-    LayoutPreset, McpConfig, McpPolicy, PanelSlot, PersistedSession, PopoverAction, PumpOutcome,
-    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
-    SessionStatus, SmartCopyTarget, TerminalBackend, TerminalKeyInput, TerminalMouseAction,
-    TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
-    ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketsConfig,
-    TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command,
-    apply_layout_to_runtime, apply_restored_session_metadata, artifact_kind_wire_name,
-    capture_persisted_sessions, decode_working_directory_path, default_ambient_state_path,
-    default_sessions_state_path, execute_get_session_status, execute_list_sessions,
-    execute_read_terminal, execute_send_keys, execute_set_theme, extract_logical_line_at,
-    extract_word_at, file_url_to_renderable_path, format_dropped_paths, group_tickets,
-    is_renderable_artifact_path_candidate, is_safe_openable_url, is_valid_agent_command,
-    load_ambient_state, load_sessions_state, match_configured_repo_for_dir,
+    LayoutPreset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy, PanelSlot,
+    PersistedSession, PopoverAction, PumpOutcome, RegisteredWasmPanel, RemoteHostConfig, RepoSlug,
+    RightDrawerTab, SessionBackend, SessionId, SessionStatus, SmartCopyTarget, TerminalBackend,
+    TerminalKeyInput, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent, TerminalScroll,
+    TerminalSize, TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
+    TicketsConfig, TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command,
+    apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
+    artifact_kind_wire_name, capture_persisted_sessions, decode_working_directory_path,
+    default_ambient_state_path, default_sessions_state_path, execute_get_session_status,
+    execute_list_sessions, execute_read_terminal, execute_send_keys, execute_set_theme,
+    extract_logical_line_at, extract_word_at, file_url_to_renderable_path, format_dropped_paths,
+    group_tickets, is_renderable_artifact_path_candidate, is_safe_openable_url,
+    is_valid_agent_command, load_ambient_state, load_sessions_state, match_configured_repo_for_dir,
     merge_repo_ticket_records, merge_watched_repos, normalize_renderable_artifact_path,
     plan_worktree_dispatch, resolve_active_session_repo, resolve_relative_artifact_path,
     resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
@@ -554,6 +554,10 @@ impl CockpitShell {
     /// Pumps runtime/remote events, debounced session saves, OSC 52 clipboard writes, and active repo sync (`RULE-027`).
     fn pump_runtime_and_side_effects(&mut self, now_ms: u64, cx: &mut Context<Self>) -> bool {
         let mut should_notify = false;
+        if self.runtime.is_active_artifact_viewport_scan_due(now_ms) {
+            self.cached_snapshot = None;
+            self.snapshot_dirty = true;
+        }
         match self.poll_and_adopt_remote_events(now_ms) {
             Ok(outcome) => {
                 if outcome.active_terminal_dirty {
@@ -1219,6 +1223,7 @@ impl CockpitShell {
                     return (Err(ControlError::Core(err)), true);
                 }
                 self.artifact_input.set_value(target.clone());
+                self.artifact_list_view.collapse_tray();
                 self.sync_right_drawer_side_effects();
                 self.active_wasm_panel_id = None;
                 let mut out = BTreeMap::new();
@@ -1271,6 +1276,7 @@ impl CockpitShell {
                         return (Err(ControlError::Core(err)), true);
                     }
                     self.artifact_input.set_value(path.clone());
+                    self.artifact_list_view.collapse_tray();
                     self.sync_right_drawer_side_effects();
                     self.active_wasm_panel_id = Some(id.clone());
                 }
@@ -1319,6 +1325,7 @@ impl CockpitShell {
                         return (Err(ControlError::Core(err)), true);
                     }
                     self.artifact_input.set_value(registered.path);
+                    self.artifact_list_view.collapse_tray();
                     self.sync_right_drawer_side_effects();
                     self.active_wasm_panel_id = Some(target_id.clone());
                 } else if target_id == "artifact" {
@@ -1959,6 +1966,8 @@ impl CockpitShell {
                 .custom_title()
                 .map_or_else(|| artifact.display_label(), ToOwned::to_owned)
         });
+        let mut discovered = self.runtime.all_discovered_artifacts();
+        discovered.truncate(MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS);
         ArtifactStateSnapshot {
             open: active.is_some(),
             panel_visible: self
@@ -1979,7 +1988,7 @@ impl CockpitShell {
             error: self.artifact_panel.error_message().map(ToOwned::to_owned),
             active_session_discovered_count: self.runtime.active_session_artifact_count(),
             total_discovered_count: self.runtime.total_discovered_artifact_count(),
-            discovered: self.runtime.all_discovered_artifacts(),
+            discovered,
         }
     }
 
@@ -3752,6 +3761,8 @@ impl CockpitShell {
         match self.artifact_panel.open_user_input(raw_input) {
             Ok(()) => {
                 self.active_wasm_panel_id = None;
+                self.artifact_list_view.collapse_tray();
+                self.artifact_panel.invalidate_bounds();
                 self.artifact_input.set_value(raw_input.trim());
                 self.sync_artifact_hot_reload_task(cx);
                 true
@@ -3819,6 +3830,8 @@ impl CockpitShell {
         match loader(&mut self.artifact_panel) {
             Ok(()) => {
                 self.active_wasm_panel_id = None;
+                self.artifact_list_view.collapse_tray();
+                self.artifact_panel.invalidate_bounds();
                 if let Some(root) = self
                     .artifact_panel
                     .active_artifact()
@@ -3879,6 +3892,7 @@ impl CockpitShell {
     pub(crate) fn close_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.buddy_picker = None;
         self.artifact_panel.close();
+        self.artifact_list_view.collapse_tray();
         self.sync_artifact_hot_reload_task(cx);
         self.active_wasm_panel_id = None;
         self.artifact_input.blur();
@@ -3948,17 +3962,22 @@ impl CockpitShell {
             cx.notify();
             return;
         }
-        let raw_target = match &item.target {
-            DiscoveredArtifactTarget::Url(url) => url.as_str(),
-            DiscoveredArtifactTarget::FilePath(path) => path.as_str(),
+        let resolved_target = match &item.target {
+            DiscoveredArtifactTarget::Url(url) => url.clone(),
+            DiscoveredArtifactTarget::FilePath(path) => {
+                let cwd = self
+                    .runtime
+                    .controller()
+                    .session(item.session_id)
+                    .and_then(|session| session.working_directory.as_deref());
+                resolve_relative_artifact_path(path, cwd)
+            }
             DiscoveredArtifactTarget::RemotePull { .. } => return,
         };
-        if self.open_artifact_from_input(raw_target, cx) {
+        if self.open_artifact_from_input(&resolved_target, cx) {
             if item.source == DiscoveredArtifactSource::ArtifactBlock {
                 self.artifact_panel.set_custom_title(Some(item.title));
             }
-            self.artifact_list_view.collapse_tray();
-            self.artifact_panel.invalidate_bounds();
             self.artifact_input.blur();
             self.focus_handle.focus(window);
         }
@@ -3980,8 +3999,6 @@ impl CockpitShell {
             SmartCopyTarget::Url(url) => {
                 if is_safe_openable_url(&url) {
                     if self.open_artifact_from_input(&url, cx) {
-                        self.artifact_list_view.collapse_tray();
-                        self.artifact_panel.invalidate_bounds();
                         self.artifact_input.blur();
                     }
                 } else if let Some(path) = file_url_to_renderable_path(&url) {
@@ -4017,8 +4034,6 @@ impl CockpitShell {
             return;
         }
         if self.open_artifact_from_input(&resolved_path, cx) {
-            self.artifact_list_view.collapse_tray();
-            self.artifact_panel.invalidate_bounds();
             self.artifact_input.blur();
         }
     }
@@ -5792,23 +5807,8 @@ impl CockpitShell {
                         cx,
                     ));
                 }
-                if is_safe_openable_url(url) || file_url_to_renderable_path(url).is_some() {
-                    copy_rows.push(self.render_terminal_context_menu_action(
-                        "terminal-context-open-in-artifacts",
-                        "Open in Artifacts",
-                        None,
-                        |shell, cx| {
-                            if let Some(state) = shell.terminal_selection.take_context_menu()
-                                && let Some(target) = state.target
-                            {
-                                shell.open_smart_target_in_artifacts(target, cx);
-                            }
-                        },
-                        cx,
-                    ));
-                }
             }
-            Some(SmartCopyTarget::Path(path)) => {
+            Some(SmartCopyTarget::Path(_)) => {
                 copy_rows.push(self.render_terminal_context_menu_copy_from_state(
                     "terminal-context-copy-path",
                     "Copy Path",
@@ -5818,23 +5818,30 @@ impl CockpitShell {
                     },
                     cx,
                 ));
-                if is_renderable_artifact_path_candidate(path) {
-                    copy_rows.push(self.render_terminal_context_menu_action(
-                        "terminal-context-open-in-artifacts",
-                        "Open in Artifacts",
-                        None,
-                        |shell, cx| {
-                            if let Some(state) = shell.terminal_selection.take_context_menu()
-                                && let Some(target) = state.target
-                            {
-                                shell.open_smart_target_in_artifacts(target, cx);
-                            }
-                        },
-                        cx,
-                    ));
-                }
             }
             None => {}
+        }
+        let can_open_in_artifacts = match &menu.target {
+            Some(SmartCopyTarget::Url(url)) => {
+                is_safe_openable_url(url) || file_url_to_renderable_path(url).is_some()
+            }
+            Some(SmartCopyTarget::Path(path)) => is_renderable_artifact_path_candidate(path),
+            None => false,
+        };
+        if can_open_in_artifacts {
+            copy_rows.push(self.render_terminal_context_menu_action(
+                "terminal-context-open-in-artifacts",
+                "Open in Artifacts",
+                None,
+                |shell, cx| {
+                    if let Some(state) = shell.terminal_selection.take_context_menu()
+                        && let Some(target) = state.target
+                    {
+                        shell.open_smart_target_in_artifacts(target, cx);
+                    }
+                },
+                cx,
+            ));
         }
         if menu.word.is_some() {
             copy_rows.push(self.render_terminal_context_menu_copy_from_state(
@@ -6261,7 +6268,11 @@ impl Render for CockpitShell {
                     viewport_width_px,
                     sidebar_visible,
                 );
-                let all_discovered = if active_tab == RightDrawerTab::Artifact {
+                let needs_all_discovered_list = active_tab == RightDrawerTab::Artifact
+                    && self.artifact_list_view.scope == ArtifactListScope::AllSessions
+                    && (self.artifact_panel.active_artifact().is_none()
+                        || self.artifact_list_view.tray_open);
+                let all_discovered = if needs_all_discovered_list {
                     self.runtime.all_discovered_artifacts()
                 } else {
                     Vec::new()
@@ -6279,6 +6290,7 @@ impl Render for CockpitShell {
                             view_state: self.artifact_list_view,
                             this_session: self.runtime.active_session_artifacts(),
                             all_sessions: &all_discovered,
+                            all_sessions_count: self.runtime.total_discovered_artifact_count(),
                             local_host_id: self.runtime.local_host_id(),
                         },
                     },

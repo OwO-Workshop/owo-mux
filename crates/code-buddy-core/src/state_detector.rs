@@ -69,7 +69,7 @@ enum ScannerState {
     IgnoredDcsEscape,
 }
 
-/// Chunk-safe, stream-ordered parser for BEL, OSC 7501, OSC 133, OSC 9 / 9;4 / 777, and `tmux` DCS passthrough.
+/// Chunk-safe, stream-ordered parser for BEL, OSC 8, OSC 7501, OSC 133, OSC 9 / 9;4 / 777, and `tmux` DCS passthrough.
 ///
 /// Running one shared scanner across both `GhosttyTerminalBackend` and `SimTerminalBackend`
 /// guarantees identical byte-order event delivery in production and sim tests.

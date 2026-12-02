@@ -483,15 +483,25 @@ fn resolves_single_file_renderable_images_svg_and_pdf_with_strict_confinement()
 }
 
 #[test]
-fn expands_leading_home_tilde_and_rejects_other_user_tilde_paths()
+fn expands_leading_home_tilde_and_rejects_other_user_or_double_slash_tilde_paths()
 -> Result<(), Box<dyn std::error::Error>> {
     let home = TempFixtureDir::new("fake-home")?;
     let report = home.write_file("reports/audit.html", b"<h1>ok</h1>")?;
 
+    assert_eq!(
+        code_buddy_core::expand_tilde_path_with_home("~", Some(home.path()))?,
+        home.path()
+    );
     let expanded =
         code_buddy_core::expand_tilde_path_with_home("~/reports/audit.html", Some(home.path()))?;
     assert_eq!(expanded, report);
 
+    assert_eq!(
+        code_buddy_core::expand_tilde_path_with_home("~//etc/passwd", Some(home.path())),
+        Err(ArtifactError::PathTraversal {
+            requested_path: "~//etc/passwd".into()
+        })
+    );
     assert_eq!(
         code_buddy_core::expand_tilde_path_with_home(
             "~otheruser/reports/audit.html",
@@ -501,11 +511,24 @@ fn expands_leading_home_tilde_and_rejects_other_user_tilde_paths()
             requested_path: "~otheruser/reports/audit.html".into()
         })
     );
+    assert_eq!(
+        code_buddy_core::expand_tilde_path_with_home("~/reports/audit.html", None),
+        Err(ArtifactError::Io {
+            context: "expand home directory".into(),
+            message: "HOME environment variable is not set".into()
+        })
+    );
 
     assert_eq!(
         ArtifactResolver::resolve_user_input("~otheruser/secret.html"),
         Err(ArtifactError::PathTraversal {
             requested_path: "~otheruser/secret.html".into()
+        })
+    );
+    assert_eq!(
+        ArtifactResolver::resolve_user_input("~//etc/passwd"),
+        Err(ArtifactError::PathTraversal {
+            requested_path: "~//etc/passwd".into()
         })
     );
     Ok(())

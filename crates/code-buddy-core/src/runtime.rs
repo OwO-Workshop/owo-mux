@@ -97,6 +97,7 @@ where
     last_liveness_poll_ms: Option<u64>,
     last_working_directory_poll_ms: Option<u64>,
     last_telemetry_poll_ms: Option<u64>,
+    last_artifact_scan_ms: Option<u64>,
 }
 
 impl<S, T> CockpitRuntime<S, T>
@@ -139,6 +140,7 @@ where
             last_liveness_poll_ms: None,
             last_working_directory_poll_ms: None,
             last_telemetry_poll_ms: None,
+            last_artifact_scan_ms: None,
         }
     }
 
@@ -733,6 +735,10 @@ where
                     if active_session_id == Some(session_id) {
                         outcome.active_terminal_dirty = true;
                     }
+                    if self.flush_session_artifact_scanner(session_id) {
+                        outcome.chrome_dirty = true;
+                    }
+                    self.artifact_dirty_sessions.remove(&session_id);
                     let status = match self.detectors.get_mut(&session_id) {
                         Some(detector) => detector.on_process_exit(exit_code),
                         None => status_for_exit_code(exit_code),
@@ -767,6 +773,8 @@ where
                         outcome.active_terminal_dirty = true;
                     }
                     outcome.chrome_dirty = true;
+                    let _ = self.flush_session_artifact_scanner(session_id);
+                    self.artifact_dirty_sessions.remove(&session_id);
                     let status = match self.detectors.get_mut(&session_id) {
                         Some(detector) => detector.on_backend_error(),
                         None => SessionStatus::Error,
@@ -847,21 +855,34 @@ where
         })
     }
 
-    /// Returns `true` when at least one dirty non-exited Session is eligible for a focused Layer 2 wrapped-artifact scan.
+    /// Returns `true` when the active visible Session is dirty and eligible for a focused Layer 2 wrapped-artifact scan.
     fn has_actionable_artifact_dirty(&self) -> bool {
         if !self.window_focused {
             return false;
         }
-        self.artifact_dirty_sessions.iter().any(|session_id| {
-            !self
+        let Some(active_id) = self.controller.active_session_id() else {
+            return false;
+        };
+        self.artifact_dirty_sessions.contains(&active_id)
+            && !self
                 .detectors
-                .get(session_id)
+                .get(&active_id)
                 .is_some_and(SessionStateDetector::is_exited)
-                && self.terminals.contains_key(session_id)
-        })
+            && self.terminals.contains_key(&active_id)
     }
 
-    /// Returns the earliest monotonic millisecond timestamp when any silence-debounce or dirty footer telemetry timer becomes due.
+    /// Returns `true` when the active visible Session has a Layer 2 wrapped-artifact viewport scan due at `now_ms`.
+    ///
+    /// Allows `CockpitShell` to release its cached `Arc<TerminalSnapshot>` right before the scan so
+    /// `GhosttyTerminalBackend::snapshot_shared` mutates in place (`Arc::make_mut`, `strong_count == 1`) with zero grid clone (`#67`).
+    pub fn is_active_artifact_viewport_scan_due(&self, now_ms: u64) -> bool {
+        self.has_actionable_artifact_dirty()
+            && self
+                .last_artifact_scan_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= TELEMETRY_POLL_INTERVAL_MS)
+    }
+
+    /// Returns the earliest monotonic millisecond timestamp when any silence-debounce, dirty footer telemetry, or active wrapped-artifact timer becomes due.
     pub fn next_timer_deadline_ms(&self, now_ms: u64) -> Option<u64> {
         let mut earliest: Option<u64> = None;
 
@@ -874,13 +895,23 @@ where
             }
         }
 
-        if self.has_actionable_telemetry_dirty() || self.has_actionable_artifact_dirty() {
+        if self.has_actionable_telemetry_dirty() {
             let telemetry_deadline = self.last_telemetry_poll_ms.map_or(now_ms, |last| {
                 last.saturating_add(TELEMETRY_POLL_INTERVAL_MS)
             });
             earliest = Some(match earliest {
                 Some(current) => current.min(telemetry_deadline),
                 None => telemetry_deadline,
+            });
+        }
+
+        if self.has_actionable_artifact_dirty() {
+            let artifact_deadline = self.last_artifact_scan_ms.map_or(now_ms, |last| {
+                last.saturating_add(TELEMETRY_POLL_INTERVAL_MS)
+            });
+            earliest = Some(match earliest {
+                Some(current) => current.min(artifact_deadline),
+                None => artifact_deadline,
             });
         }
 
@@ -1182,8 +1213,9 @@ where
         let telemetry_interval_elapsed = self
             .last_telemetry_poll_ms
             .is_none_or(|last| now_ms.saturating_sub(last) >= TELEMETRY_POLL_INTERVAL_MS);
-        let should_poll_telemetry = telemetry_interval_elapsed
-            && (self.has_actionable_telemetry_dirty() || self.has_actionable_artifact_dirty());
+        let should_poll_telemetry =
+            telemetry_interval_elapsed && self.has_actionable_telemetry_dirty();
+        let should_poll_artifact_viewport = self.is_active_artifact_viewport_scan_due(now_ms);
         let any_silence_timer_due = self
             .detectors
             .values()
@@ -1192,6 +1224,7 @@ where
         if !should_poll_liveness
             && !should_poll_working_directory
             && !should_poll_telemetry
+            && !should_poll_artifact_viewport
             && !any_silence_timer_due
         {
             return Ok(false);
@@ -1211,8 +1244,10 @@ where
             .map(|session| session.id)
             .collect();
 
+        let active_session_id = self.controller.active_session_id();
         let mut changed = false;
         let mut ran_telemetry_poll = false;
+        let mut ran_artifact_scan = false;
         let mut first_error: Option<CoreError> = None;
         for session_id in session_ids {
             let is_exited = self
@@ -1268,11 +1303,8 @@ where
                 }
             }
 
-            if self.window_focused
-                && telemetry_interval_elapsed
-                && self.artifact_dirty_sessions.contains(&session_id)
-            {
-                ran_telemetry_poll = true;
+            if should_poll_artifact_viewport && active_session_id == Some(session_id) {
+                ran_artifact_scan = true;
                 match self.poll_session_artifact_viewport(session_id) {
                     Ok(updated) => changed |= updated,
                     Err(err) if first_error.is_none() => first_error = Some(err),
@@ -1299,6 +1331,9 @@ where
 
         if ran_telemetry_poll {
             self.last_telemetry_poll_ms = Some(now_ms);
+        }
+        if ran_artifact_scan {
+            self.last_artifact_scan_ms = Some(now_ms);
         }
 
         match first_error {
@@ -1449,9 +1484,12 @@ where
         self.sync_session_telemetry(session_id)
     }
 
-    /// Scans soft-wrapped logical viewport lines of a dirty focused Session for Layer 2 chat artifacts.
+    /// Scans soft-wrapped logical viewport lines of a dirty focused active Session for Layer 2 chat artifacts.
     fn poll_session_artifact_viewport(&mut self, session_id: SessionId) -> Result<bool, CoreError> {
-        if !self.window_focused || !self.artifact_dirty_sessions.remove(&session_id) {
+        if !self.window_focused
+            || self.controller.active_session_id() != Some(session_id)
+            || !self.artifact_dirty_sessions.remove(&session_id)
+        {
             return Ok(false);
         }
         let Some(terminal) = self.terminals.get_mut(&session_id) else {
@@ -1464,6 +1502,19 @@ where
             return Ok(false);
         }
         Ok(self.record_discovered_candidates(session_id, candidates, false))
+    }
+
+    /// Flushes any trailing non-newline-terminated line buffered in `session_id`'s stream scanner before exit.
+    fn flush_session_artifact_scanner(&mut self, session_id: SessionId) -> bool {
+        let Some(scanner) = self.artifact_scanners.get_mut(&session_id) else {
+            return false;
+        };
+        let mut trailing = Vec::new();
+        scanner.flush_pending(&mut trailing);
+        if trailing.is_empty() {
+            return false;
+        }
+        self.record_discovered_candidates(session_id, trailing, true)
     }
 
     /// Records extracted artifact candidates into `session_id`'s bounded deduplicated ring buffer.

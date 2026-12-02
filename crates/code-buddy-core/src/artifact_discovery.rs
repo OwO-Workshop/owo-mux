@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use crate::artifacts::{
-    expand_tilde_path, is_renderable_artifact_file, is_renderable_file_extension,
-    percent_decode_path,
+    RENDERABLE_FILE_EXTENSIONS, RenderableFileCategory, classify_renderable_extension,
+    expand_tilde_path, is_renderable_artifact_file, percent_decode_path,
 };
 use crate::domain::{HostId, SessionId};
 use crate::selection::{
@@ -13,16 +13,18 @@ use crate::selection::{
 use crate::simd;
 use crate::terminal::TerminalSnapshot;
 
-/// Maximum number of deduplicated discovered artifacts retained per Session.
+/// Maximum number of deduplicated discovered artifacts retained per Session (64 covers long agent threads while bounding memory and UI list size).
 pub const MAX_ARTIFACTS_PER_SESSION: usize = 64;
-/// Maximum byte length buffered per line by `ArtifactStreamScanner` before truncating until newline.
-pub const MAX_STREAM_LINE_BYTES: usize = 2_048;
-/// Maximum subsequent non-empty lines checked for a target paired with a `📄 Artifact - <title>` header.
+/// Maximum byte length buffered per line by `ArtifactStreamScanner` before truncating until newline (2 KiB covers long URLs while bounding per-Session memory).
+pub(crate) const MAX_STREAM_LINE_BYTES: usize = 2_048;
+/// Maximum subsequent non-empty lines checked for a target paired with a `📄 Artifact - <title>` header (2 handles immediate and blank-line-separated blocks).
 const PENDING_ARTIFACT_HEADER_MAX_LINES: u8 = 2;
-/// Maximum Unicode scalar count preserved for a discovered artifact's display title.
+/// Maximum Unicode scalar count preserved for a discovered artifact's display title (120 keeps single-line UI rows readable and bounded).
 const MAX_ARTIFACT_TITLE_CHARS: usize = 120;
-/// Maximum byte length accepted for a discovered URL or file path target (4 KiB).
+/// Maximum byte length accepted for a discovered URL or file path target (4 KiB matches `MAX_OSC8_HYPERLINK_BYTES` for long signed URLs).
 const MAX_ARTIFACT_TARGET_BYTES: usize = 4_096;
+/// Maximum byte length accepted for an SSH Host alias in `artifact pull <host>` (128 exceeds realistic DNS/SSH host aliases while rejecting garbage).
+const MAX_PULL_HOST_BYTES: usize = 128;
 /// ASCII Escape byte (`ESC`).
 const ASCII_ESC: u8 = 0x1B;
 /// ASCII Bell byte (`BEL`), terminating OSC sequences.
@@ -64,10 +66,10 @@ impl DiscoveredArtifactKind {
     pub const fn badge_label(self) -> &'static str {
         match self {
             Self::Url => "URL",
-            Self::Html => "HTML",
-            Self::Svg => "SVG",
-            Self::Image => "IMG",
-            Self::Pdf => "PDF",
+            Self::Html => RenderableFileCategory::Html.badge_label(),
+            Self::Svg => RenderableFileCategory::Svg.badge_label(),
+            Self::Image => RenderableFileCategory::Image.badge_label(),
+            Self::Pdf => RenderableFileCategory::Pdf.badge_label(),
             Self::RemotePull => "PULL",
         }
     }
@@ -167,41 +169,37 @@ pub struct RawArtifactCandidate {
 
 /// Session metadata needed to contextualize a `RawArtifactCandidate` into a `DiscoveredArtifact`.
 #[derive(Debug, Clone, Copy)]
-pub struct DiscoveryContext<'a> {
+pub(crate) struct DiscoveryContext<'a> {
     /// Owning Session identifier.
-    pub session_id: SessionId,
+    pub(crate) session_id: SessionId,
     /// Host executing `session_id`.
-    pub session_host_id: &'a HostId,
+    pub(crate) session_host_id: &'a HostId,
     /// Identifier of the local Host running Code Buddy.
-    pub local_host_id: &'a HostId,
+    pub(crate) local_host_id: &'a HostId,
     /// Session's latest known working directory for resolving relative paths, if available.
-    pub working_directory: Option<&'a str>,
+    pub(crate) working_directory: Option<&'a str>,
 }
 
 /// Per-Session deduplicated bounded ring buffer storing up to `MAX_ARTIFACTS_PER_SESSION` items newest-first.
 #[derive(Debug, Clone, Default)]
-pub struct SessionArtifacts {
+pub(crate) struct SessionArtifacts {
+    /// Deduplicated artifacts stored newest-first up to `MAX_ARTIFACTS_PER_SESSION`.
     items: Vec<DiscoveredArtifact>,
 }
 
 impl SessionArtifacts {
     /// Returns discovered artifacts for this Session ordered newest-first.
-    pub fn items(&self) -> &[DiscoveredArtifact] {
+    pub(crate) fn items(&self) -> &[DiscoveredArtifact] {
         &self.items
     }
 
     /// Returns the number of discovered artifacts currently stored for this Session.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.items.len()
     }
 
-    /// Returns `true` when no discovered artifacts are stored for this Session.
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
     /// Clears all discovered artifacts for this Session, returning `true` when any item was removed.
-    pub fn clear(&mut self) -> bool {
+    pub(crate) fn clear(&mut self) -> bool {
         if self.items.is_empty() {
             return false;
         }
@@ -213,7 +211,8 @@ impl SessionArtifacts {
     ///
     /// Layer 1 streaming and OSC 8 pass `promote_existing = true` so re-sightings move to the top;
     /// Layer 2 viewport scans pass `promote_existing = false` so static on-screen URLs never churn order.
-    pub fn record(
+    /// Monotonic sequence numbers saturate at `u64::MAX` on purpose because `u64` headroom exceeds any app lifetime (`PROG-072`).
+    pub(crate) fn record(
         &mut self,
         candidate: RawArtifactCandidate,
         context: DiscoveryContext<'_>,
@@ -246,12 +245,10 @@ impl SessionArtifacts {
         };
 
         let dedup_key = compute_dedup_key(&target, is_remote_file);
-        let derived_title = candidate
-            .title
-            .as_deref()
-            .and_then(sanitize_title)
-            .unwrap_or_else(|| derive_default_title(&target));
         let explicit_title = candidate.title.as_deref().and_then(sanitize_title);
+        let derived_title = explicit_title
+            .clone()
+            .unwrap_or_else(|| derive_default_title(&target));
 
         if let Some(existing_idx) = self
             .items
@@ -262,11 +259,7 @@ impl SessionArtifacts {
             if let Some(existing) = self.items.get_mut(existing_idx) {
                 if candidate.source > existing.source {
                     existing.source = candidate.source;
-                    if let Some(title) = explicit_title {
-                        existing.title = title;
-                    } else {
-                        existing.title = derived_title;
-                    }
+                    existing.title = explicit_title.unwrap_or(derived_title);
                     changed = true;
                 } else if candidate.source == existing.source
                     && let Some(title) = explicit_title
@@ -278,12 +271,18 @@ impl SessionArtifacts {
             }
 
             if promote_existing {
-                *next_seq = next_seq.saturating_add(1);
-                let mut item = self.items.remove(existing_idx);
-                let moved = existing_idx != 0;
-                item.last_seen_seq = *next_seq;
-                self.items.insert(0, item);
-                return changed || moved;
+                let already_global_top = existing_idx == 0
+                    && self
+                        .items
+                        .first()
+                        .is_some_and(|item| item.last_seen_seq == *next_seq && *next_seq > 0);
+                if !already_global_top {
+                    *next_seq = next_seq.saturating_add(1);
+                    let mut item = self.items.remove(existing_idx);
+                    item.last_seen_seq = *next_seq;
+                    self.items.insert(0, item);
+                    return true;
+                }
             }
             return changed;
         }
@@ -311,33 +310,47 @@ impl SessionArtifacts {
 /// ANSI stripping state for `ArtifactStreamScanner` across arbitrary PTY chunk boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum StripState {
+    /// Scanning normal visible UTF-8 bytes until `ESC` or `\n`.
     #[default]
     Ground,
+    /// Saw `ESC`; waiting for control-sequence introducer byte.
     Escape,
+    /// Skipping CSI parameter/intermediate bytes until final byte `0x40..=0x7E`.
     Csi,
+    /// Skipping OSC payload bytes until `BEL`, `ST`, `CAN`/`SUB`, or newline.
     Osc,
+    /// Saw `ESC` inside an OSC sequence; waiting for `\` (`ST`).
     OscEscape,
+    /// Skipping DCS/APC/PM/SOS string control payload until `ST` or `CAN`/`SUB`.
     StringControl,
+    /// Saw `ESC` inside a DCS/APC/PM/SOS payload; waiting for `\` (`ST`).
     StringEscape,
+    /// Skipping one trailing designation byte for G0..G3 charset sequences (`ESC ( X`).
     Charset,
 }
 
 /// Pending `📄 Artifact - <title>` header waiting for its paired target line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingArtifactHeader {
+    /// Sanitized title extracted from the `📄 Artifact - <title>` line.
     title: String,
+    /// Remaining non-empty lines allowed before abandoning pairing.
     remaining_lines: u8,
 }
 
 /// Chunk-safe, NEON-accelerated per-Session streaming scanner for chat Artifacts (`#68`, `#69`).
 ///
-/// Uses `simd::find_any_of_2` to bulk-copy non-escape text into a bounded 2 KiB line buffer and
-/// runs a zero-allocation fast-reject pre-filter before parsing any URL, path, or `artifact.sh` block.
+/// Uses `simd::find_any_of_2` to bulk-copy non-escape text into a reusable bounded 2 KiB line buffer
+/// and runs a zero-allocation fast-reject pre-filter before parsing any URL, path, or `artifact.sh` block.
 #[derive(Debug, Clone, Default)]
 pub struct ArtifactStreamScanner {
+    /// Current ANSI escape stripping state preserved across PTY chunk boundaries.
     strip_state: StripState,
+    /// Reusable per-line plain-text buffer capped at `MAX_STREAM_LINE_BYTES` (2 KiB).
     line_buffer: Vec<u8>,
+    /// `true` once the current line exceeded `MAX_STREAM_LINE_BYTES` until the next delimiter resets it.
     line_truncated: bool,
+    /// Active `📄 Artifact - <title>` header awaiting its target on the next 1–2 lines.
     pending_header: Option<PendingArtifactHeader>,
 }
 
@@ -356,7 +369,7 @@ impl ArtifactStreamScanner {
                     let remaining = &bytes[cursor..];
                     match simd::find_any_of_2(remaining, ASCII_ESC, b'\n') {
                         Some(match_offset) => {
-                            self.append_plain_bytes(&remaining[..match_offset]);
+                            self.append_plain_bytes(&remaining[..match_offset], out);
                             cursor += match_offset;
                             if bytes[cursor] == ASCII_ESC {
                                 self.strip_state = StripState::Escape;
@@ -366,7 +379,7 @@ impl ArtifactStreamScanner {
                             cursor += 1;
                         }
                         None => {
-                            self.append_plain_bytes(remaining);
+                            self.append_plain_bytes(remaining, out);
                             break;
                         }
                     }
@@ -394,8 +407,24 @@ impl ArtifactStreamScanner {
         }
     }
 
-    /// Appends plain visible bytes to the bounded 2 KiB line buffer, dropping overflow safely.
-    fn append_plain_bytes(&mut self, slice: &[u8]) {
+    /// Flushes any buffered partial line (for example when a Session exits without a trailing newline).
+    pub fn flush_pending(&mut self, out: &mut Vec<RawArtifactCandidate>) {
+        self.flush_line(out);
+    }
+
+    /// Appends plain visible bytes to the reusable 2 KiB line buffer, flushing segments on `\r` so
+    /// spinner/progress overwrites never exhaust `MAX_STREAM_LINE_BYTES` and drop trailing URLs.
+    fn append_plain_bytes(&mut self, mut slice: &[u8], out: &mut Vec<RawArtifactCandidate>) {
+        while let Some(cr_pos) = simd::find_byte(slice, b'\r') {
+            self.append_segment_bounded(&slice[..cr_pos]);
+            self.flush_line(out);
+            slice = &slice[cr_pos + 1..];
+        }
+        self.append_segment_bounded(slice);
+    }
+
+    /// Appends a `\r`-free visible byte slice into `self.line_buffer`, bounding growth at `MAX_STREAM_LINE_BYTES`.
+    fn append_segment_bounded(&mut self, slice: &[u8]) {
         if self.line_truncated || slice.is_empty() {
             return;
         }
@@ -411,7 +440,7 @@ impl ArtifactStreamScanner {
         }
     }
 
-    /// Advances the ANSI escape stripper by one control byte.
+    /// Advances the ANSI escape stripper by one control byte, inserting line/space boundaries on CSI cursor moves.
     fn step_control_byte(&mut self, byte: u8, out: &mut Vec<RawArtifactCandidate>) {
         match self.strip_state {
             StripState::Ground => {}
@@ -424,6 +453,18 @@ impl ArtifactStreamScanner {
                 }
                 if (CSI_FINAL_MIN..=CSI_FINAL_MAX).contains(&byte) {
                     self.strip_state = StripState::Ground;
+                    match byte {
+                        b'H' | b'f' | b'A' | b'B' | b'E' | b'F' | b'd' => {
+                            self.flush_line(out);
+                        }
+                        b'C' | b'G'
+                            if !self.line_buffer.is_empty()
+                                && self.line_buffer.last() != Some(&b' ') =>
+                        {
+                            self.append_segment_bounded(b" ");
+                        }
+                        _ => {}
+                    }
                 } else if byte == ASCII_ESC {
                     self.strip_state = StripState::Escape;
                 } else if byte == b'\n' {
@@ -479,42 +520,44 @@ impl ArtifactStreamScanner {
         };
     }
 
-    /// Fast-filters and parses the completed line buffer, resetting it for the next line.
+    /// Fast-filters and parses the completed line in place, clearing `self.line_buffer` while retaining its allocation.
     fn flush_line(&mut self, out: &mut Vec<RawArtifactCandidate>) {
         if self.line_buffer.is_empty() {
             self.line_truncated = false;
             return;
         }
-        let raw_line = std::mem::take(&mut self.line_buffer);
+        let needs_parse =
+            self.pending_header.is_some() || line_may_contain_artifact(&self.line_buffer);
+        if needs_parse {
+            let text = String::from_utf8_lossy(&self.line_buffer);
+            extract_artifacts_from_line(&text, &mut self.pending_header, out);
+        }
+        self.line_buffer.clear();
         self.line_truncated = false;
-
-        let needs_parse = self.pending_header.is_some() || line_may_contain_artifact(&raw_line);
-        if !needs_parse {
-            return;
-        }
-
-        let text = String::from_utf8_lossy(&raw_line);
-        for segment in text.split('\r') {
-            if !segment.is_empty() {
-                extract_artifacts_from_line(segment, &mut self.pending_header, out);
-            }
-        }
     }
 }
 
-/// Zero-allocation pre-filter rejecting terminal lines that cannot contain URLs, `artifact.sh` blocks, or renderable paths.
+/// Zero-allocation NEON-gated pre-filter rejecting terminal lines that cannot contain URLs, `artifact.sh` blocks, or renderable paths.
 pub fn line_may_contain_artifact(line: &[u8]) -> bool {
-    contains_bytes(line, b"://")
-        || contains_ascii_ignore_case(line, b"localhost:")
-        || contains_bytes(line, b"127.0.0.1:")
-        || contains_bytes(line, b"Artifact -")
-        || contains_ascii_ignore_case(line, b"artifact pull")
-        || contains_ascii_ignore_case(line, b"artifact.sh pull")
-        || contains_renderable_extension_hint(line)
+    if simd::find_byte(line, b':').is_some()
+        && (contains_bytes(line, b"://")
+            || contains_ascii_ignore_case(line, b"localhost:")
+            || contains_bytes(line, b"127.0.0.1:"))
+    {
+        return true;
+    }
+    if simd::find_any_of_2(line, b'A', b'a').is_some()
+        && (contains_bytes(line, b"Artifact -")
+            || contains_ascii_ignore_case(line, b"artifact pull")
+            || contains_ascii_ignore_case(line, b"artifact.sh pull"))
+    {
+        return true;
+    }
+    contains_renderable_extension_hint(line)
 }
 
 /// Parses an OSC 8 hyperlink URI into a `RawArtifactCandidate`, filtering placeholders and non-renderable `file://` targets.
-pub fn parse_osc8_artifact_candidate(uri: &str) -> Option<RawArtifactCandidate> {
+pub(crate) fn parse_osc8_artifact_candidate(uri: &str) -> Option<RawArtifactCandidate> {
     let trimmed = uri.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_ARTIFACT_TARGET_BYTES {
         return None;
@@ -540,8 +583,8 @@ pub fn parse_osc8_artifact_candidate(uri: &str) -> Option<RawArtifactCandidate> 
     })
 }
 
-/// Layer 2 viewport scanner extracting soft-wrapped logical-line artifacts from a dirty `TerminalSnapshot`.
-pub fn scan_snapshot_wrapped_artifacts(
+/// Layer 2 viewport scanner extracting soft-wrapped logical-line artifacts from a dirty active `TerminalSnapshot`.
+pub(crate) fn scan_snapshot_wrapped_artifacts(
     snapshot: &TerminalSnapshot,
     out: &mut Vec<RawArtifactCandidate>,
 ) {
@@ -584,9 +627,31 @@ pub fn is_renderable_artifact_path_candidate(raw_path: &str) -> bool {
     normalize_renderable_artifact_path(raw_path).is_some()
 }
 
-/// Normalizes a renderable artifact file path (stripping optional `:line[:col]`), rejecting placeholders, `~otheruser/`, and non-renderable extensions (`RULE-027`).
+/// Normalizes a renderable artifact file path (stripping optional `:line[:col]`), rejecting placeholders, `~otheruser/`, `~//`, and non-renderable extensions (`RULE-027`).
 pub fn normalize_renderable_artifact_path(raw_path: &str) -> Option<String> {
-    normalize_renderable_path_candidate(raw_path)
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ARTIFACT_TARGET_BYTES
+        || trimmed.contains("://")
+        || trimmed.contains("...")
+        || trimmed.contains('\u{2026}')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | '*' | '?' | '"'))
+    {
+        return None;
+    }
+    if trimmed.starts_with('~') && !trimmed.starts_with("~/") {
+        return None;
+    }
+    if trimmed.starts_with("~//") {
+        return None;
+    }
+    let (base_path, _) = split_path_line_col_suffix(trimmed);
+    if base_path.is_empty() || !is_renderable_artifact_file(Path::new(base_path)) {
+        return None;
+    }
+    Some(base_path.to_string())
 }
 
 /// Converts a `file://` URL into a local filesystem path when it targets a renderable artifact extension (`RULE-027`).
@@ -595,15 +660,15 @@ pub fn file_url_to_renderable_path(uri: &str) -> Option<String> {
     let raw_path = if rest.starts_with('/') {
         rest
     } else {
-        let local_rest = strip_ascii_prefix_ignore_case(rest, "localhost/")?;
-        &rest[rest.len() - local_rest.len() - 1..]
+        let _local_rest = strip_ascii_prefix_ignore_case(rest, "localhost/")?;
+        rest.get("localhost".len()..)?
     };
     let path_without_query = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
     let decoded = percent_decode_path(path_without_query, uri).ok()?;
     if decoded.is_empty() || decoded.contains('\0') || decoded.contains('\\') {
         return None;
     }
-    normalize_renderable_path_candidate(&decoded)
+    normalize_renderable_artifact_path(&decoded)
 }
 
 /// Resolves a relative artifact path against `working_directory` without disk I/O, preserving absolute and `~/` paths.
@@ -690,16 +755,26 @@ fn extract_artifacts_from_line(
 }
 
 /// Parses an explicit `📄 Artifact - <title>` header line emitted by `artifact.sh` or an agent reply.
+///
+/// Requires `📄` when preceded by list bullets (`-`, `*`, `•`) so plain markdown items such as
+/// `- Artifact - notes` never hijack the next URL or path.
 fn parse_artifact_block_header(trimmed: &str) -> Option<String> {
     let marker_idx = trimmed.find("Artifact -")?;
     let prefix = &trimmed[..marker_idx];
-    let valid_prefix = prefix.chars().all(|ch| {
-        ch.is_whitespace()
-            || matches!(
-                ch,
-                '\u{1F4C4}' | '\u{FE0F}' | '│' | '|' | '>' | '•' | '-' | '*'
-            )
-    });
+    let has_document_emoji = prefix.contains('\u{1F4C4}');
+    let valid_prefix = if has_document_emoji {
+        prefix.chars().all(|ch| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '\u{1F4C4}' | '\u{FE0F}' | '│' | '|' | '>' | '•' | '-' | '*'
+                )
+        })
+    } else {
+        prefix
+            .chars()
+            .all(|ch| ch.is_whitespace() || matches!(ch, '│' | '|' | '>'))
+    };
     if !valid_prefix {
         return None;
     }
@@ -751,10 +826,10 @@ fn parse_artifact_block_target(trimmed: &str, title: &str) -> Option<RawArtifact
     Some(first)
 }
 
-/// Strips optional leading chat/quote/box prefixes from a target line.
+/// Strips optional leading chat/quote/box/code prefixes from a target line.
 fn strip_leading_quote_chrome(text: &str) -> &str {
     text.trim_start_matches(|ch: char| {
-        ch.is_whitespace() || matches!(ch, '│' | '|' | '>' | '•' | '$')
+        ch.is_whitespace() || matches!(ch, '│' | '|' | '>' | '•' | '$' | '`' | '"' | '\'')
     })
 }
 
@@ -782,10 +857,10 @@ fn parse_opener_path_argument(raw: &str) -> Option<String> {
     } else {
         trimmed.split_whitespace().next()?
     };
-    normalize_renderable_path_candidate(candidate)
+    normalize_renderable_artifact_path(candidate)
 }
 
-/// Parses `artifact pull <host>` or `artifact.sh pull <host>`, rejecting placeholder hosts like `<host>`.
+/// Parses `artifact pull <host>` or `artifact.sh pull <host>` (including backticked snippets), rejecting placeholder hosts like `<host>`.
 fn parse_artifact_pull_command(text: &str) -> Option<String> {
     let cleaned = strip_leading_quote_chrome(text);
     let rest = strip_ascii_prefix_ignore_case(cleaned, "artifact pull ")
@@ -793,7 +868,7 @@ fn parse_artifact_pull_command(text: &str) -> Option<String> {
     let host = rest
         .split_whitespace()
         .next()?
-        .trim_matches(['`', '"', '\'']);
+        .trim_matches(['`', '"', '\'', '.', ',', ';', ')']);
     if is_valid_pull_host(host) {
         Some(host.to_string())
     } else {
@@ -803,7 +878,7 @@ fn parse_artifact_pull_command(text: &str) -> Option<String> {
 
 /// Validates a remote SSH host alias extracted from `artifact pull <host>`.
 fn is_valid_pull_host(host: &str) -> bool {
-    if host.is_empty() || host.len() > 128 || host.contains("...") {
+    if host.is_empty() || host.len() > MAX_PULL_HOST_BYTES || host.contains("...") {
         return false;
     }
     let mut chars = host.chars();
@@ -860,6 +935,8 @@ fn extract_single_http_or_localhost_url(token: &str) -> Option<String> {
 }
 
 /// Extracts all valid `http://`, `https://`, and renderable `file://` URLs embedded in `token` using `selection.rs` helpers (`RULE-027`).
+///
+/// Saturates cursor advancement at `usize::MAX` because the loop condition exits immediately at `token.len()` (`PROG-072`).
 fn extract_urls_from_token(token: &str, out: &mut Vec<RawArtifactCandidate>) {
     let mut search_from = 0usize;
     while search_from < token.len() {
@@ -873,29 +950,31 @@ fn extract_urls_from_token(token: &str, out: &mut Vec<RawArtifactCandidate>) {
         let Some(raw_candidate) = candidate_slice.get(..raw_end_rel) else {
             break;
         };
-        let trimmed_url = trim_trailing_url_punctuation(raw_candidate);
-        if !trimmed_url.is_empty() && trimmed_url.len() <= MAX_ARTIFACT_TARGET_BYTES {
-            if strip_http_scheme_prefix(trimmed_url).is_some() {
-                if is_safe_openable_url(trimmed_url)
-                    && !is_placeholder_url(trimmed_url)
-                    && !has_template_suffix(candidate_slice, raw_end_rel)
+        if !raw_candidate.contains("...") && !raw_candidate.contains('\u{2026}') {
+            let trimmed_url = trim_trailing_url_punctuation(raw_candidate);
+            if !trimmed_url.is_empty() && trimmed_url.len() <= MAX_ARTIFACT_TARGET_BYTES {
+                if strip_http_scheme_prefix(trimmed_url).is_some() {
+                    if is_safe_openable_url(trimmed_url)
+                        && !is_placeholder_url(trimmed_url)
+                        && !has_template_suffix(candidate_slice, raw_end_rel)
+                    {
+                        out.push(RawArtifactCandidate {
+                            kind: DiscoveredArtifactKind::Url,
+                            source: DiscoveredArtifactSource::Text,
+                            title: None,
+                            target: DiscoveredArtifactTarget::Url(trimmed_url.to_string()),
+                        });
+                    }
+                } else if let Some(path) = file_url_to_renderable_path(trimmed_url)
+                    && let Some(kind) = kind_for_renderable_path(&path)
                 {
                     out.push(RawArtifactCandidate {
-                        kind: DiscoveredArtifactKind::Url,
+                        kind,
                         source: DiscoveredArtifactSource::Text,
                         title: None,
-                        target: DiscoveredArtifactTarget::Url(trimmed_url.to_string()),
+                        target: DiscoveredArtifactTarget::FilePath(path),
                     });
                 }
-            } else if let Some(path) = file_url_to_renderable_path(trimmed_url)
-                && let Some(kind) = kind_for_renderable_path(&path)
-            {
-                out.push(RawArtifactCandidate {
-                    kind,
-                    source: DiscoveredArtifactSource::Text,
-                    title: None,
-                    target: DiscoveredArtifactTarget::FilePath(path),
-                });
             }
         }
         let advance = raw_end_rel.max(1);
@@ -905,7 +984,7 @@ fn extract_urls_from_token(token: &str, out: &mut Vec<RawArtifactCandidate>) {
 
 /// Detects bare `localhost:<port>[/...]` or `127.0.0.1:<port>[/...]` tokens and normalizes to `http://`.
 fn extract_bare_localhost_url(token: &str) -> Option<String> {
-    if token.contains("://") {
+    if token.contains("://") || token.contains("...") || token.contains('\u{2026}') {
         return None;
     }
     let (trimmed, _, _) = trim_path_wrappers(token, 0)?;
@@ -917,7 +996,11 @@ fn extract_bare_localhost_url(token: &str) -> Option<String> {
     };
 
     let raw_end = scan_url_end(rest);
-    let tail = trim_trailing_url_punctuation(rest.get(..raw_end)?);
+    let raw_tail = rest.get(..raw_end)?;
+    if raw_tail.contains("...") || raw_tail.contains('\u{2026}') {
+        return None;
+    }
+    let tail = trim_trailing_url_punctuation(raw_tail);
     if has_template_suffix(rest, raw_end) {
         return None;
     }
@@ -941,9 +1024,11 @@ fn extract_bare_localhost_url(token: &str) -> Option<String> {
     }
 }
 
-/// Extracts a renderable local file path from `token`, reusing `selection.rs` wrapper and path classification helpers (`RULE-027`).
+/// Extracts a renderable local file path from `token` (including Markdown `[label](path)` links), reusing `selection.rs` helpers (`RULE-027`).
 fn extract_renderable_path_from_token(token: &str) -> Option<(String, DiscoveredArtifactKind)> {
-    let raw_slice = if let Some((lhs, rhs)) = token.split_once('=')
+    let raw_slice = if let Some((_, markdown_target)) = token.rsplit_once("](") {
+        markdown_target
+    } else if let Some((lhs, rhs)) = token.split_once('=')
         && !lhs.contains('/')
     {
         rhs
@@ -954,50 +1039,21 @@ fn extract_renderable_path_from_token(token: &str) -> Option<(String, Discovered
     if !is_likely_file_path(trimmed) {
         return None;
     }
-    let normalized = normalize_renderable_path_candidate(trimmed)?;
+    let normalized = normalize_renderable_artifact_path(trimmed)?;
     let kind = kind_for_renderable_path(&normalized)?;
     Some((normalized, kind))
 }
 
-/// Normalizes a candidate file path (stripping optional `:line[:col]`), rejecting placeholders, `~otheruser/`, and non-renderable extensions.
-fn normalize_renderable_path_candidate(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_ARTIFACT_TARGET_BYTES
-        || trimmed.contains("://")
-        || trimmed.contains("...")
-        || trimmed.contains('\u{2026}')
-        || trimmed
-            .chars()
-            .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | '*' | '?' | '"'))
-    {
-        return None;
-    }
-    if trimmed.starts_with('~') && !trimmed.starts_with("~/") {
-        return None;
-    }
-    let (base_path, _) = split_path_line_col_suffix(trimmed);
-    if base_path.is_empty() || !is_renderable_artifact_file(Path::new(base_path)) {
-        return None;
-    }
-    Some(base_path.to_string())
-}
-
-/// Maps a renderable file path's extension to its `DiscoveredArtifactKind`.
+/// Maps a renderable file path's extension to its `DiscoveredArtifactKind` via `artifacts::classify_renderable_extension` (`RULE-027`).
 fn kind_for_renderable_path(path: &str) -> Option<DiscoveredArtifactKind> {
     let ext = Path::new(path).extension().and_then(|val| val.to_str())?;
-    if !is_renderable_file_extension(ext) {
-        return None;
-    }
-    if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
-        Some(DiscoveredArtifactKind::Html)
-    } else if ext.eq_ignore_ascii_case("svg") {
-        Some(DiscoveredArtifactKind::Svg)
-    } else if ext.eq_ignore_ascii_case("pdf") {
-        Some(DiscoveredArtifactKind::Pdf)
-    } else {
-        Some(DiscoveredArtifactKind::Image)
-    }
+    let category = classify_renderable_extension(ext)?;
+    Some(match category {
+        RenderableFileCategory::Html => DiscoveredArtifactKind::Html,
+        RenderableFileCategory::Svg => DiscoveredArtifactKind::Svg,
+        RenderableFileCategory::Image => DiscoveredArtifactKind::Image,
+        RenderableFileCategory::Pdf => DiscoveredArtifactKind::Pdf,
+    })
 }
 
 /// Returns `true` when `slice` immediately continues with `<...>` or `{...}` template syntax at `end_idx`.
@@ -1008,7 +1064,7 @@ fn has_template_suffix(slice: &str, end_idx: usize) -> bool {
         .is_some_and(|ch| matches!(ch, '<' | '{'))
 }
 
-/// Rejects placeholder/template URLs such as `https://...`, `https://example.com/{id}`, or `http://localhost:0`.
+/// Rejects placeholder/template URLs such as `https://...`, `https://example.com/{id}`, `http://localhost:0`, or `http://[::1]:0`.
 fn is_placeholder_url(url: &str) -> bool {
     if url.contains("...")
         || url.contains('\u{2026}')
@@ -1024,7 +1080,13 @@ fn is_placeholder_url(url: &str) -> bool {
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    if host_port.starts_with('[') {
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((_, after_close)) = after_open.split_once(']') else {
+            return true;
+        };
+        if let Some(port_str) = after_close.strip_prefix(':') {
+            return port_str.parse::<u16>().ok() == Some(0);
+        }
         return false;
     }
     let (host, port) = match host_port.split_once(':') {
@@ -1067,7 +1129,7 @@ fn normalize_url_dedup_key(url: &str) -> String {
         return url.to_string();
     };
     let scheme = url[..scheme_end].to_ascii_lowercase();
-    let rest = &url[scheme_end + 3..];
+    let rest = &url[scheme_end + "://".len()..];
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = rest[..authority_end].to_ascii_lowercase();
     let tail = &rest[authority_end..];
@@ -1133,22 +1195,19 @@ fn contains_ascii_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
         .any(|window| window.eq_ignore_ascii_case(needle_lower))
 }
 
-/// Allocation-free pre-filter scanning for any renderable file extension dot-suffix in `line`.
+/// Allocation-free NEON pre-filter scanning for any extension in `RENDERABLE_FILE_EXTENSIONS` (`RULE-027`).
 fn contains_renderable_extension_hint(line: &[u8]) -> bool {
-    const EXT_HINTS: &[&[u8]] = &[
-        b".html", b".htm", b".svg", b".png", b".jpg", b".jpeg", b".webp", b".gif", b".pdf",
-    ];
     let mut cursor = 0usize;
     while let Some(rel_dot) = simd::find_byte(&line[cursor..], b'.') {
-        let dot_pos = cursor + rel_dot;
-        let tail = &line[dot_pos..];
-        if EXT_HINTS
-            .iter()
-            .any(|ext| tail.len() >= ext.len() && tail[..ext.len()].eq_ignore_ascii_case(ext))
-        {
+        let ext_start = cursor + rel_dot + 1;
+        let tail = &line[ext_start..];
+        if RENDERABLE_FILE_EXTENSIONS.iter().any(|(ext, _)| {
+            let ext_bytes = ext.as_bytes();
+            tail.len() >= ext_bytes.len() && tail[..ext_bytes.len()].eq_ignore_ascii_case(ext_bytes)
+        }) {
             return true;
         }
-        cursor = dot_pos + 1;
+        cursor = ext_start;
     }
     false
 }

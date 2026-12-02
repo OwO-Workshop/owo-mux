@@ -53,6 +53,8 @@ pub const DEFAULT_CONTROL_SOCKET_RELATIVE_PATH: &str =
 pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 /// Maximum byte length of a single newline-delimited JSON-RPC control or MCP message (1 MiB).
 pub const MAX_CONTROL_MESSAGE_BYTES: usize = 1_048_576;
+/// Maximum number of discovered chat artifacts included in a `get_state` response (64 items * 4 KiB stays well below the 1 MiB socket message cap while counts remain exact).
+pub const MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS: usize = 64;
 /// Maximum byte length accepted in a single `send_keys` payload (64 KiB).
 pub const MAX_SEND_KEYS_BYTES: usize = 65_536;
 /// Maximum number of named special/control key events accepted in a single `send_keys` request (`PROG-051`).
@@ -2679,6 +2681,7 @@ pub fn serialize_artifact_state_payload(artifact: &ArtifactStateSnapshot) -> Jso
     let discovered_items: Vec<JsonValue> = artifact
         .discovered
         .iter()
+        .take(MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS)
         .map(serialize_discovered_artifact_payload)
         .collect();
     out.insert("discovered".into(), JsonValue::Array(discovered_items));
@@ -5243,7 +5246,8 @@ impl SimControlServer {
             .is_panel_visible(PanelSlot::Artifact);
         let active_session_discovered_count = self.runtime.active_session_artifact_count();
         let total_discovered_count = self.runtime.total_discovered_artifact_count();
-        let discovered = self.runtime.all_discovered_artifacts();
+        let mut discovered = self.runtime.all_discovered_artifacts();
+        discovered.truncate(MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS);
         match &self.active_artifact {
             Some(active) => ArtifactStateSnapshot {
                 open: true,

@@ -60,7 +60,7 @@ pub enum ArtifactError {
     InvalidUrl { reason: String },
     /// Referenced local file or directory does not exist on disk.
     PathNotFound { path: PathBuf },
-    /// Referenced local file is not a supported `.html` / `.htm` document.
+    /// Referenced local file is not a supported renderable artifact document (`.html`, `.htm`, `.svg`, image, or `.pdf`).
     UnsupportedFileType { path: PathBuf },
     /// Local directory did not contain its required entry HTML document (`index.html`).
     MissingEntryPoint {
@@ -133,7 +133,7 @@ impl std::error::Error for ArtifactError {}
 pub enum ResolvedArtifact {
     /// Live remote or localhost `http://` / `https://` URL loaded directly in `WKWebView`.
     Url { url: String },
-    /// Single local `.html` / `.htm` file; serves and hot-reloads only that single file.
+    /// Single local renderable file (`.html`, `.htm`, `.svg`, image, or `.pdf`); serves and hot-reloads only that single file.
     LocalFile {
         root_dir: PathBuf,
         entry_relative_path: String,
@@ -340,7 +340,7 @@ impl ArtifactResolver {
     ///
     /// Rejects `..`, URL-encoded dot segments, backslashes, null bytes, and symlinks pointing
     /// outside the Artifact's canonical root directory. For `ResolvedArtifact::LocalFile`, only
-    /// the single opened HTML file itself is accessible (sibling files in the parent folder are
+    /// the single opened file itself is accessible (sibling files in the parent folder are
     /// never exposed).
     pub fn resolve_asset(
         artifact: &ResolvedArtifact,
@@ -534,7 +534,7 @@ pub fn mime_type_for_path(path: &Path) -> &'static str {
 
 /// Computes a deterministic metadata fingerprint across a local/WASM Artifact for hot-reload polling.
 ///
-/// For `ResolvedArtifact::LocalFile`, only the single HTML file is inspected (never its parent folder).
+/// For `ResolvedArtifact::LocalFile`, only the single opened file is inspected (never its parent folder).
 pub fn compute_artifact_fingerprint(
     artifact: &ResolvedArtifact,
 ) -> Result<DirectoryFingerprint, ArtifactError> {
@@ -912,28 +912,77 @@ fn canonicalize_asset(candidate: &Path, request_path: &str) -> Result<PathBuf, A
     })
 }
 
-/// Expands a leading `~/` (or bare `~`) path against `$HOME`, rejecting `~otheruser/` paths (`RULE-027`).
+/// Canonical format category for single-file local Artifacts renderable inside `WKWebView` (`RULE-027`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RenderableFileCategory {
+    /// HTML document (`.html`, `.htm`).
+    Html,
+    /// Scalable Vector Graphics image (`.svg`).
+    Svg,
+    /// Raster image (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`).
+    Image,
+    /// Portable Document Format (`.pdf`).
+    Pdf,
+}
+
+impl RenderableFileCategory {
+    /// Short uppercase badge label displayed in the Artifact Panel header and list.
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Html => "HTML",
+            Self::Svg => "SVG",
+            Self::Image => "IMG",
+            Self::Pdf => "PDF",
+        }
+    }
+}
+
+/// Canonical allowlist of single-file extensions renderable via loopback `ArtifactServer` (`RULE-027`).
+pub const RENDERABLE_FILE_EXTENSIONS: &[(&str, RenderableFileCategory)] = &[
+    ("html", RenderableFileCategory::Html),
+    ("htm", RenderableFileCategory::Html),
+    ("svg", RenderableFileCategory::Svg),
+    ("png", RenderableFileCategory::Image),
+    ("jpg", RenderableFileCategory::Image),
+    ("jpeg", RenderableFileCategory::Image),
+    ("webp", RenderableFileCategory::Image),
+    ("gif", RenderableFileCategory::Image),
+    ("pdf", RenderableFileCategory::Pdf),
+];
+
+/// Expands a leading `~/` (or bare `~`) path against `$HOME`, rejecting `~otheruser/` and `~//` paths (`RULE-027`).
 pub fn expand_tilde_path(raw: &str) -> Result<PathBuf, ArtifactError> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     expand_tilde_path_with_home(raw, home.as_deref())
 }
 
-/// Pure testable seam expanding leading `~/` against `home` while rejecting `~otheruser/` (`PROG-039`).
+/// Pure testable seam expanding leading `~/` against `home` while rejecting `~otheruser/` and `~//` escapes (`PROG-039`).
 pub fn expand_tilde_path_with_home(
     raw: &str,
     home: Option<&Path>,
 ) -> Result<PathBuf, ArtifactError> {
-    if raw == "~" || raw.starts_with("~/") {
+    if raw == "~" {
         let Some(home_dir) = home.filter(|dir| !dir.as_os_str().is_empty()) else {
             return Err(ArtifactError::Io {
                 context: "expand home directory".into(),
                 message: "HOME environment variable is not set".into(),
             });
         };
-        if raw == "~" {
-            return Ok(home_dir.to_path_buf());
+        return Ok(home_dir.to_path_buf());
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if rest.starts_with('/') {
+            return Err(ArtifactError::PathTraversal {
+                requested_path: raw.to_string(),
+            });
         }
-        return Ok(home_dir.join(&raw[2..]));
+        let Some(home_dir) = home.filter(|dir| !dir.as_os_str().is_empty()) else {
+            return Err(ArtifactError::Io {
+                context: "expand home directory".into(),
+                message: "HOME environment variable is not set".into(),
+            });
+        };
+        return Ok(home_dir.join(rest));
     }
     if raw.starts_with('~') {
         return Err(ArtifactError::PathTraversal {
@@ -943,17 +992,17 @@ pub fn expand_tilde_path_with_home(
     Ok(PathBuf::from(raw))
 }
 
+/// Classifies `extension` against `RENDERABLE_FILE_EXTENSIONS` case-insensitively (`RULE-027`).
+pub fn classify_renderable_extension(extension: &str) -> Option<RenderableFileCategory> {
+    RENDERABLE_FILE_EXTENSIONS
+        .iter()
+        .find(|(known, _)| extension.eq_ignore_ascii_case(known))
+        .map(|(_, category)| *category)
+}
+
 /// Returns `true` when `extension` is a single-file format renderable inside the docked Artifact `WKWebView` (`RULE-027`).
 pub fn is_renderable_file_extension(extension: &str) -> bool {
-    extension.eq_ignore_ascii_case("html")
-        || extension.eq_ignore_ascii_case("htm")
-        || extension.eq_ignore_ascii_case("svg")
-        || extension.eq_ignore_ascii_case("png")
-        || extension.eq_ignore_ascii_case("jpg")
-        || extension.eq_ignore_ascii_case("jpeg")
-        || extension.eq_ignore_ascii_case("webp")
-        || extension.eq_ignore_ascii_case("gif")
-        || extension.eq_ignore_ascii_case("pdf")
+    classify_renderable_extension(extension).is_some()
 }
 
 /// Returns `true` when `path` carries a single-file extension renderable via loopback `ArtifactServer`.
@@ -965,26 +1014,11 @@ pub fn is_renderable_artifact_file(path: &Path) -> bool {
 
 /// Maps a local Artifact filename's extension to its short header badge label.
 fn badge_label_for_filename(filename: &str) -> &'static str {
-    let Some(extension) = Path::new(filename)
+    Path::new(filename)
         .extension()
         .and_then(|value| value.to_str())
-    else {
-        return "HTML";
-    };
-    if extension.eq_ignore_ascii_case("svg") {
-        "SVG"
-    } else if extension.eq_ignore_ascii_case("pdf") {
-        "PDF"
-    } else if extension.eq_ignore_ascii_case("png")
-        || extension.eq_ignore_ascii_case("jpg")
-        || extension.eq_ignore_ascii_case("jpeg")
-        || extension.eq_ignore_ascii_case("webp")
-        || extension.eq_ignore_ascii_case("gif")
-    {
-        "IMG"
-    } else {
-        "HTML"
-    }
+        .and_then(classify_renderable_extension)
+        .map_or("HTML", RenderableFileCategory::badge_label)
 }
 
 fn directory_contains_wasm(root_dir: &Path) -> Result<bool, ArtifactError> {

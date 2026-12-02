@@ -73,8 +73,10 @@ pub(crate) struct ArtifactListProps<'a> {
     pub(crate) view_state: ArtifactListViewState,
     /// Discovered artifacts for the currently active Session ordered newest-first.
     pub(crate) this_session: &'a [DiscoveredArtifact],
-    /// Discovered artifacts across all open Sessions ordered newest-first.
+    /// Discovered artifacts across all open Sessions ordered newest-first (populated only when `AllSessions` is visible).
     pub(crate) all_sessions: &'a [DiscoveredArtifact],
+    /// Exact count of discovered artifacts across all open Sessions.
+    pub(crate) all_sessions_count: usize,
     /// Local Host identifier used to show remote Host badges clearly.
     pub(crate) local_host_id: &'a HostId,
 }
@@ -665,7 +667,10 @@ pub(crate) fn render_artifact_tab_content(
     let input_selected_all = input.is_all_selected();
     let input_value = input.value().to_string();
     let input_is_empty = input_value.is_empty();
-    let this_session_count = list.this_session.len();
+    let list_toggle_count = match list.view_state.scope {
+        ArtifactListScope::ThisSession => list.this_session.len(),
+        ArtifactListScope::AllSessions => list.all_sessions_count,
+    };
     let tray_open = has_active_artifact && list.view_state.tray_open;
     let shell_entity = cx.entity().clone();
 
@@ -752,7 +757,7 @@ pub(crate) fn render_artifact_tab_content(
                                 .when(has_active_artifact, |el| {
                                     el.child(artifact_toolbar_button(
                                         "artifact-list-toggle-button",
-                                        format!("List ({this_session_count})"),
+                                        format!("List ({list_toggle_count})"),
                                         tray_open,
                                         colors.text_primary,
                                         colors,
@@ -947,7 +952,7 @@ pub(crate) fn render_artifact_tab_content(
                 }),
         )
         .when(tray_open, |el| {
-            el.child(render_discovered_artifact_tray(list, colors, cx))
+            el.child(render_discovered_artifact_panel(list, true, colors, cx))
         })
         .child(if has_active_artifact {
             div()
@@ -958,77 +963,57 @@ pub(crate) fn render_artifact_tab_content(
                 .child(webview_slot)
                 .into_any_element()
         } else {
-            render_discovered_artifact_full_list(list, colors, cx).into_any_element()
+            render_discovered_artifact_panel(list, false, colors, cx).into_any_element()
         })
 }
 
-/// Renders the bounded scrollable discovered-artifacts tray strictly above an active `WKWebView`.
-fn render_discovered_artifact_tray(
+/// Renders either the bounded `max_h(160px)` tray above an open `WKWebView` or the full-height unmounted list (`RULE-027`).
+fn render_discovered_artifact_panel(
     list: ArtifactListProps<'_>,
+    compact_tray: bool,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let visible_items = visible_artifacts_for_scope(list);
     let show_host_badge = list.view_state.scope == ArtifactListScope::AllSessions;
-    div()
-        .id("artifact-discovered-tray")
-        .flex_shrink_0()
-        .w_full()
-        .max_h(px(ARTIFACT_LIST_TRAY_MAX_HEIGHT_PX))
-        .bg(rgb(colors.bg_window))
-        .border_b_1()
-        .border_color(rgb(colors.border_subtle))
-        .flex()
-        .flex_col()
-        .child(render_discovered_scope_bar(
-            list.view_state.scope,
-            list.this_session.len(),
-            list.all_sessions.len(),
-            !visible_items.is_empty(),
-            colors,
-            cx,
-        ))
-        .child(render_discovered_items_scroll_region(
-            "artifact-discovered-tray-scroll",
-            visible_items,
-            show_host_badge,
-            list.local_host_id,
-            true,
-            colors,
-            cx,
-        ))
-}
+    let panel_id = if compact_tray {
+        "artifact-discovered-tray"
+    } else {
+        "artifact-discovered-full-list"
+    };
+    let scroll_id = if compact_tray {
+        "artifact-discovered-tray-scroll"
+    } else {
+        "artifact-discovered-full-scroll"
+    };
 
-/// Renders the full-height Discovered Artifacts list when `WKWebView` is unmounted.
-fn render_discovered_artifact_full_list(
-    list: ArtifactListProps<'_>,
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
-    let visible_items = visible_artifacts_for_scope(list);
-    let show_host_badge = list.view_state.scope == ArtifactListScope::AllSessions;
     div()
-        .id("artifact-discovered-full-list")
-        .flex_1()
+        .id(panel_id)
         .w_full()
-        .min_h_0()
         .bg(rgb(colors.bg_window))
         .flex()
         .flex_col()
+        .when(compact_tray, |el| {
+            el.flex_shrink_0()
+                .max_h(px(ARTIFACT_LIST_TRAY_MAX_HEIGHT_PX))
+                .border_b_1()
+                .border_color(rgb(colors.border_subtle))
+        })
+        .when(!compact_tray, |el| el.flex_1().min_h_0())
         .child(render_discovered_scope_bar(
             list.view_state.scope,
             list.this_session.len(),
-            list.all_sessions.len(),
+            list.all_sessions_count,
             !visible_items.is_empty(),
             colors,
             cx,
         ))
         .child(render_discovered_items_scroll_region(
-            "artifact-discovered-full-scroll",
+            scroll_id,
             visible_items,
             show_host_badge,
             list.local_host_id,
-            false,
+            compact_tray,
             colors,
             cx,
         ))
