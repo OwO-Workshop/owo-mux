@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
@@ -12,12 +12,12 @@ use code_buddy_core::{
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
+use crate::macos_qos::{ThreadQosClass, apply_thread_qos, sync_thread_qos_for_active};
 use crate::wakeup::WakeupSignal;
 
 /// Read buffer size (64 KiB) reducing read syscalls and lifting multi-session PTY throughput.
 const PTY_READ_BUFFER_BYTES: usize = 65_536;
-/// Bounded per-Session PTY output queue depth preventing noisy background tabs from blocking the active tab.
+/// Bounded per-Session PTY output queue depth preventing noisy background Sessions from blocking the active Session.
 const MAX_QUEUED_CHUNKS_PER_SESSION: usize = 128;
 /// Maximum active-Session chunks coalesced per poll tick so bursts never starve input.
 const MAX_ACTIVE_CHUNKS_PER_POLL: usize = 64;
@@ -71,22 +71,33 @@ type SharedMasterPty = Arc<Mutex<Box<dyn MasterPty + Send>>>;
 
 /// Probe metadata for one live local PTY Session inspected by the background utility probe thread.
 struct ProbeTarget {
+    /// Session identifier whose OS process state is being probed.
     session_id: SessionId,
+    /// Shared master PTY handle used for `tcgetpgrp` foreground-group queries.
     master: SharedMasterPty,
+    /// Login shell or child PID returned when spawning the PTY process.
     shell_pid: Option<u32>,
+    /// Whether POSIX interactive shell job-control heuristics apply to `shell_pid`.
     is_interactive_shell: bool,
+    /// Deadline until which authoritative OSC 7 cwd updates suppress `proc_pidinfo` probes.
     osc7_fresh_until: Option<Instant>,
-    warmup_until: Instant,
+    /// Deadline until which recently spawned or submitted Sessions stay on the fast probe cadence.
+    warmup_until: Option<Instant>,
 }
 
 /// Shared registry and cached OS probe results updated exclusively by the background `QOS_CLASS_UTILITY` probe thread.
 #[derive(Default)]
 struct PtyProbeState {
+    /// Live local PTY targets checked by the background probe loop.
     targets: Vec<ProbeTarget>,
+    /// Latest probed Layer 2 process liveness keyed by `SessionId`.
     cached_liveness: HashMap<SessionId, SessionProcessLiveness>,
+    /// Latest probed or OSC 7-refreshed working directory keyed by `SessionId`.
     cached_cwds: HashMap<SessionId, String>,
+    /// Flag instructing the background probe thread to exit cleanly on backend `Drop`.
     shutdown: bool,
-    immediate_sweep_requested: bool,
+    /// Session requesting an immediate priority probe after spawn or Enter submission.
+    priority_session: Option<SessionId>,
 }
 
 /// Live handles and metadata for one local PTY Session owned by `LocalPtySessionBackend`.
@@ -108,8 +119,8 @@ struct LiveLocalPtySession {
 /// Spawns the user's real login shell or command with zero prompt injection and zero
 /// modifications to agent CLI configs so native CLI OAuth matches iTerm2 identically.
 pub struct LocalPtySessionBackend {
-    /// Active local PTY Sessions keyed by `SessionId`.
-    sessions: HashMap<SessionId, LiveLocalPtySession>,
+    /// Active local PTY Sessions keyed deterministically by `SessionId`.
+    sessions: BTreeMap<SessionId, LiveLocalPtySession>,
     /// Unbounded lifecycle channel carrying writer-thread errors without blocking on output backpressure.
     lifecycle_tx: Sender<SessionOutputEvent>,
     /// Receiving end for writer-thread error events.
@@ -143,10 +154,11 @@ impl LocalPtySessionBackend {
         Self::create(Some(wakeup_signal))
     }
 
+    /// Constructs a `LocalPtySessionBackend` with an optional coalescing wakeup signal.
     fn create(wakeup_signal: Option<WakeupSignal>) -> Self {
         let (lifecycle_tx, lifecycle_rx) = mpsc::channel();
         Self {
-            sessions: HashMap::new(),
+            sessions: BTreeMap::new(),
             lifecycle_tx,
             lifecycle_rx,
             wakeup_signal,
@@ -165,12 +177,14 @@ impl LocalPtySessionBackend {
             .unwrap_or_else(|| DEFAULT_FALLBACK_LOGIN_SHELL.to_string())
     }
 
+    /// Triggers the optional wakeup signal so the UI drains remaining queued Session events.
     fn signal_wakeup(&self) {
         if let Some(signal) = &self.wakeup_signal {
             signal.signal();
         }
     }
 
+    /// Lazily starts the background `QOS_CLASS_UTILITY` probe thread once at least one Session exists.
     fn ensure_probe_thread_started(&mut self) {
         if self.probe_thread.is_some() {
             return;
@@ -191,6 +205,7 @@ impl LocalPtySessionBackend {
         }
     }
 
+    /// Drains up to `max_chunks` or `MAX_COALESCED_BYTES_PER_SESSION_TICK` from one Session channel, preserving inline ordering for non-output events.
     fn drain_session_channel(
         session_id: SessionId,
         rx: &Receiver<SessionOutputEvent>,
@@ -199,7 +214,6 @@ impl LocalPtySessionBackend {
     ) -> (usize, bool) {
         let mut drained_chunks = 0usize;
         let mut coalesced_bytes: Option<Vec<u8>> = None;
-        let mut trailing_event: Option<SessionOutputEvent> = None;
         let mut hit_cap = false;
 
         while drained_chunks < max_chunks {
@@ -220,8 +234,10 @@ impl LocalPtySessionBackend {
                 }
                 Ok(other) => {
                     drained_chunks += 1;
-                    trailing_event = Some(other);
-                    break;
+                    if let Some(bytes) = coalesced_bytes.take() {
+                        out_events.push(SessionOutputEvent::Output { session_id, bytes });
+                    }
+                    out_events.push(other);
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
@@ -233,9 +249,6 @@ impl LocalPtySessionBackend {
 
         if let Some(bytes) = coalesced_bytes {
             out_events.push(SessionOutputEvent::Output { session_id, bytes });
-        }
-        if let Some(event) = trailing_event {
-            out_events.push(event);
         }
         (drained_chunks, hit_cap)
     }
@@ -369,22 +382,11 @@ impl SessionBackend for LocalPtySessionBackend {
             .name(format!("code-buddy-pty-out-{}", session_id.raw()))
             .spawn(move || {
                 let mut current_active = reader_is_active.load(Ordering::Relaxed);
-                apply_thread_qos(if current_active {
-                    ThreadQosClass::UserInitiated
-                } else {
-                    ThreadQosClass::Utility
-                });
+                apply_thread_qos(ThreadQosClass::for_active(current_active));
                 let mut buffer = vec![0u8; PTY_READ_BUFFER_BYTES];
                 loop {
                     let desired_active = reader_is_active.load(Ordering::Relaxed);
-                    if desired_active != current_active {
-                        current_active = desired_active;
-                        apply_thread_qos(if current_active {
-                            ThreadQosClass::UserInitiated
-                        } else {
-                            ThreadQosClass::Utility
-                        });
-                    }
+                    sync_thread_qos_for_active(desired_active, &mut current_active);
                     match reader.read(&mut buffer) {
                         Ok(0) => break,
                         Ok(count) => {
@@ -458,9 +460,9 @@ impl SessionBackend for LocalPtySessionBackend {
                     shell_pid,
                     is_interactive_shell,
                     osc7_fresh_until: None,
-                    warmup_until: Instant::now() + PROBE_WARMUP_DURATION,
+                    warmup_until: Instant::now().checked_add(PROBE_WARMUP_DURATION),
                 });
-                guard.immediate_sweep_requested = true;
+                guard.priority_session = Some(session_id);
                 cvar.notify_one();
             }
         }
@@ -495,9 +497,9 @@ impl SessionBackend for LocalPtySessionBackend {
                             .iter_mut()
                             .find(|target| target.session_id == session_id)
                         {
-                            target.warmup_until = Instant::now() + PROBE_WARMUP_DURATION;
+                            target.warmup_until = Instant::now().checked_add(PROBE_WARMUP_DURATION);
                         }
-                        guard.immediate_sweep_requested = true;
+                        guard.priority_session = Some(session_id);
                         cvar.notify_one();
                     }
                 }
@@ -582,37 +584,32 @@ impl SessionBackend for LocalPtySessionBackend {
             hit_any_cap |= capped;
         }
 
-        let mut bg_ids: Vec<SessionId> = self
-            .sessions
-            .keys()
-            .copied()
-            .filter(|id| Some(*id) != active_session)
-            .collect();
-        if !bg_ids.is_empty() {
-            bg_ids.sort();
-            let count = bg_ids.len();
-            let start = self.bg_poll_cursor % count;
+        let has_active = active_session.is_some_and(|id| self.sessions.contains_key(&id));
+        let bg_count = self.sessions.len().saturating_sub(usize::from(has_active));
+        if let Some(per_session_raw) = MAX_BACKGROUND_CHUNKS_PER_POLL.checked_div(bg_count) {
+            let start = self.bg_poll_cursor % bg_count;
             self.bg_poll_cursor = self.bg_poll_cursor.wrapping_add(1);
             let mut remaining = MAX_BACKGROUND_CHUNKS_PER_POLL;
-            let per_session_budget = (MAX_BACKGROUND_CHUNKS_PER_POLL / count).max(1);
+            let per_session_budget = per_session_raw.max(1);
 
-            for offset in 0..count {
+            let bg_iter = self
+                .sessions
+                .iter()
+                .filter(|&(&id, _)| Some(id) != active_session);
+            for (&session_id, session) in bg_iter.clone().skip(start).chain(bg_iter.take(start)) {
                 if remaining == 0 {
                     hit_any_cap = true;
                     break;
                 }
-                let session_id = bg_ids[(start + offset) % count];
-                if let Some(session) = self.sessions.get(&session_id) {
-                    let budget = remaining.min(per_session_budget);
-                    let (drained, capped) = Self::drain_session_channel(
-                        session_id,
-                        &session.output_rx,
-                        budget,
-                        &mut events,
-                    );
-                    remaining = remaining.saturating_sub(drained);
-                    hit_any_cap |= capped;
-                }
+                let budget = remaining.min(per_session_budget);
+                let (drained, capped) = Self::drain_session_channel(
+                    session_id,
+                    &session.output_rx,
+                    budget,
+                    &mut events,
+                );
+                remaining = remaining.saturating_sub(drained);
+                hit_any_cap |= capped;
             }
         }
 
@@ -626,7 +623,12 @@ impl SessionBackend for LocalPtySessionBackend {
         events
     }
 
-    fn notify_osc7_working_directory(&mut self, session_id: SessionId, _now_ms: u64) {
+    fn notify_osc7_working_directory(
+        &mut self,
+        session_id: SessionId,
+        working_directory: &str,
+        _now_ms: u64,
+    ) {
         let (lock, _) = &*self.probe_state;
         if let Ok(mut guard) = lock.lock()
             && let Some(target) = guard
@@ -634,7 +636,10 @@ impl SessionBackend for LocalPtySessionBackend {
                 .iter_mut()
                 .find(|target| target.session_id == session_id)
         {
-            target.osc7_fresh_until = Some(Instant::now() + OSC7_CWD_FRESHNESS_WINDOW);
+            target.osc7_fresh_until = Instant::now().checked_add(OSC7_CWD_FRESHNESS_WINDOW);
+            guard
+                .cached_cwds
+                .insert(session_id, working_directory.to_string());
         }
     }
 
@@ -663,18 +668,21 @@ impl Drop for LocalPtySessionBackend {
     fn drop(&mut self) {
         {
             let (lock, cvar) = &*self.probe_state;
-            if let Ok(mut guard) = lock.lock() {
-                guard.shutdown = true;
-                guard.targets.clear();
-                cvar.notify_all();
-            }
+            let mut guard = match lock.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.shutdown = true;
+            guard.targets.clear();
+            guard.priority_session = None;
+            cvar.notify_all();
         }
         if let Some(handle) = self.probe_thread.take()
             && handle.join().is_err()
         {
             eprintln!("code-buddy local pty probe thread panicked on shutdown");
         }
-        for (session_id, mut session) in self.sessions.drain() {
+        for (session_id, mut session) in std::mem::take(&mut self.sessions) {
             drop(session.write_tx);
             drop(session.output_rx);
             if let Err(err) = terminate_child(&mut *session.killer) {
@@ -686,14 +694,36 @@ impl Drop for LocalPtySessionBackend {
 
 /// Snapshot of one local PTY probe target cloned outside `PtyProbeState` so OS syscalls never hold the registry mutex.
 struct ProbeSnapshot {
+    /// Session identifier being probed.
     session_id: SessionId,
+    /// Shared master PTY handle queried with `tcgetpgrp`.
     master: SharedMasterPty,
+    /// Login shell or child PID used as fallback for cwd and interactive shell checks.
     shell_pid: Option<u32>,
+    /// Whether interactive shell job-control heuristics apply.
     is_interactive_shell: bool,
+    /// When `true`, skips `proc_pidinfo` cwd lookup because a recent OSC 7 update is authoritative.
     skip_cwd: bool,
 }
 
-/// Background `QOS_CLASS_UTILITY` loop running staggered `tcgetpgrp`, `proc_name`, and `proc_pidinfo` probes off the GPUI main thread.
+/// Builds a lock-free `ProbeSnapshot` for `target` at `now` given `cached_cwds`.
+fn snapshot_probe_target(
+    target: &ProbeTarget,
+    cached_cwds: &HashMap<SessionId, String>,
+    now: Instant,
+) -> ProbeSnapshot {
+    let has_cached_cwd = cached_cwds.contains_key(&target.session_id);
+    let skip_cwd = has_cached_cwd && target.osc7_fresh_until.is_some_and(|until| now < until);
+    ProbeSnapshot {
+        session_id: target.session_id,
+        master: Arc::clone(&target.master),
+        shell_pid: target.shell_pid,
+        is_interactive_shell: target.is_interactive_shell,
+        skip_cwd,
+    }
+}
+
+/// Background `QOS_CLASS_UTILITY` loop running staggered active probes and 1 Hz batched idle sweeps off the GPUI main thread.
 fn run_pty_probe_loop(
     probe_state: Arc<(Mutex<PtyProbeState>, Condvar)>,
     metadata_dirty: Arc<AtomicBool>,
@@ -704,7 +734,7 @@ fn run_pty_probe_loop(
     let mut round_robin_cursor = 0usize;
 
     loop {
-        let (snapshot, sleep_after) = {
+        let (batch, sleep_after) = {
             let mut guard = match lock.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
@@ -720,45 +750,56 @@ fn run_pty_probe_loop(
             }
 
             let now = Instant::now();
-            let sweep_now = guard.immediate_sweep_requested;
-            guard.immediate_sweep_requested = false;
+            let priority_session = guard.priority_session.take();
             let count = guard.targets.len();
-            let index = round_robin_cursor % count;
-            round_robin_cursor = round_robin_cursor.wrapping_add(1);
-            let target = &guard.targets[index];
-            let has_cached_cwd = guard.cached_cwds.contains_key(&target.session_id);
-            let skip_cwd =
-                has_cached_cwd && target.osc7_fresh_until.is_some_and(|until| now < until);
-            let snapshot = ProbeSnapshot {
-                session_id: target.session_id,
-                master: Arc::clone(&target.master),
-                shell_pid: target.shell_pid,
-                is_interactive_shell: target.is_interactive_shell,
-                skip_cwd,
-            };
-
             let any_active_or_warming = guard.targets.iter().any(|entry| {
-                now < entry.warmup_until
+                entry.warmup_until.is_some_and(|until| now < until)
                     || guard
                         .cached_liveness
                         .get(&entry.session_id)
                         .is_some_and(|liveness| liveness.foreground_job_active)
             });
-            let base_interval = if any_active_or_warming {
-                PROBE_ACTIVE_INTERVAL
-            } else {
-                PROBE_IDLE_INTERVAL
-            };
-            let sleep_after = if sweep_now {
-                Duration::ZERO
-            } else {
+
+            if let Some(priority_id) = priority_session
+                && let Some(target) = guard
+                    .targets
+                    .iter()
+                    .find(|entry| entry.session_id == priority_id)
+            {
+                let snapshot = snapshot_probe_target(target, &guard.cached_cwds, now);
                 let divisor = u32::try_from(count).unwrap_or(u32::MAX).max(1);
-                (base_interval / divisor).max(PROBE_MIN_STAGGER_SLICE)
-            };
-            (snapshot, sleep_after)
+                let sleep_after = if any_active_or_warming {
+                    (PROBE_ACTIVE_INTERVAL / divisor).max(PROBE_MIN_STAGGER_SLICE)
+                } else {
+                    PROBE_IDLE_INTERVAL
+                };
+                (vec![snapshot], sleep_after)
+            } else if any_active_or_warming {
+                let index = round_robin_cursor % count;
+                round_robin_cursor = round_robin_cursor.wrapping_add(1);
+                let snapshot =
+                    snapshot_probe_target(&guard.targets[index], &guard.cached_cwds, now);
+                let divisor = u32::try_from(count).unwrap_or(u32::MAX).max(1);
+                let sleep_after = (PROBE_ACTIVE_INTERVAL / divisor).max(PROBE_MIN_STAGGER_SLICE);
+                (vec![snapshot], sleep_after)
+            } else {
+                // Probe all idle Sessions in a single 1 Hz wakeup so N idle Sessions never multiply timer wakeups.
+                let batch: Vec<ProbeSnapshot> = guard
+                    .targets
+                    .iter()
+                    .map(|target| snapshot_probe_target(target, &guard.cached_cwds, now))
+                    .collect();
+                (batch, PROBE_IDLE_INTERVAL)
+            }
         };
 
-        let (probed_liveness, probed_cwd) = probe_single_pty_target(&snapshot);
+        let results: Vec<(SessionId, Option<SessionProcessLiveness>, Option<String>)> = batch
+            .iter()
+            .map(|snapshot| {
+                let (liveness, cwd) = probe_single_pty_target(snapshot);
+                (snapshot.session_id, liveness, cwd)
+            })
+            .collect();
 
         let mut changed = false;
         {
@@ -769,25 +810,24 @@ fn run_pty_probe_loop(
             if guard.shutdown {
                 return;
             }
-            if guard
-                .targets
-                .iter()
-                .any(|entry| entry.session_id == snapshot.session_id)
-            {
-                if let Some(liveness) = probed_liveness
-                    && guard.cached_liveness.get(&snapshot.session_id).copied() != Some(liveness)
+            for (session_id, probed_liveness, probed_cwd) in results {
+                if !guard
+                    .targets
+                    .iter()
+                    .any(|entry| entry.session_id == session_id)
                 {
-                    guard.cached_liveness.insert(snapshot.session_id, liveness);
+                    continue;
+                }
+                if let Some(liveness) = probed_liveness
+                    && guard.cached_liveness.get(&session_id).copied() != Some(liveness)
+                {
+                    guard.cached_liveness.insert(session_id, liveness);
                     changed = true;
                 }
                 if let Some(dir) = probed_cwd
-                    && guard
-                        .cached_cwds
-                        .get(&snapshot.session_id)
-                        .map(String::as_str)
-                        != Some(dir.as_str())
+                    && guard.cached_cwds.get(&session_id).map(String::as_str) != Some(dir.as_str())
                 {
-                    guard.cached_cwds.insert(snapshot.session_id, dir);
+                    guard.cached_cwds.insert(session_id, dir);
                     changed = true;
                 }
             }
@@ -805,7 +845,7 @@ fn run_pty_probe_loop(
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            if !guard.immediate_sweep_requested && !guard.shutdown {
+            if guard.priority_session.is_none() && !guard.shutdown {
                 let _ = cvar.wait_timeout(guard, sleep_after);
             }
         }
@@ -1148,8 +1188,87 @@ mod macos_proc {
 
 #[cfg(test)]
 mod tests {
-    use super::{expand_tilde_with_home, is_interactive_shell_invocation};
-    use code_buddy_core::CoreError;
+    use std::sync::mpsc;
+
+    use super::{LocalPtySessionBackend, expand_tilde_with_home, is_interactive_shell_invocation};
+    use code_buddy_core::{CoreError, SessionBackend, SessionId, SessionOutputEvent};
+
+    #[test]
+    fn drain_session_channel_preserves_order_and_never_strands_exited_after_error()
+    -> Result<(), CoreError> {
+        let session_id = SessionId::new(7);
+        let (tx, rx) = mpsc::sync_channel::<SessionOutputEvent>(8);
+        tx.send(SessionOutputEvent::Output {
+            session_id,
+            bytes: b"hello ".to_vec(),
+        })
+        .map_err(|err| CoreError::backend("send output 1", err.to_string()))?;
+        tx.send(SessionOutputEvent::Output {
+            session_id,
+            bytes: b"world".to_vec(),
+        })
+        .map_err(|err| CoreError::backend("send output 2", err.to_string()))?;
+        tx.send(SessionOutputEvent::Error {
+            session_id,
+            message: "transient read failure".into(),
+        })
+        .map_err(|err| CoreError::backend("send error", err.to_string()))?;
+        tx.send(SessionOutputEvent::Exited {
+            session_id,
+            exit_code: Some(1),
+        })
+        .map_err(|err| CoreError::backend("send exit", err.to_string()))?;
+
+        let mut events = Vec::new();
+        let (drained, hit_cap) =
+            LocalPtySessionBackend::drain_session_channel(session_id, &rx, 16, &mut events);
+        assert_eq!(drained, 4);
+        assert!(!hit_cap);
+        assert_eq!(
+            events,
+            vec![
+                SessionOutputEvent::Output {
+                    session_id,
+                    bytes: b"hello world".to_vec(),
+                },
+                SessionOutputEvent::Error {
+                    session_id,
+                    message: "transient read failure".into(),
+                },
+                SessionOutputEvent::Exited {
+                    session_id,
+                    exit_code: Some(1),
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn notify_osc7_working_directory_updates_cached_cwd_immediately() -> Result<(), CoreError> {
+        let mut backend = LocalPtySessionBackend::new();
+        let session_id = SessionId::new(42);
+        let config = code_buddy_core::SessionSpawnConfig {
+            session_id,
+            host_id: code_buddy_core::HostId::new("local"),
+            title: None,
+            program: Some("/bin/sleep".into()),
+            args: vec!["5".into()],
+            working_directory: None,
+            initial_size: code_buddy_core::TerminalSize::new(80, 24, 8, 16)?,
+        };
+        backend.spawn_session(config)?;
+
+        backend.notify_osc7_working_directory(session_id, "/tmp/osc7-authoritative", 1_000);
+        assert_eq!(
+            backend.session_working_directory(session_id).as_deref(),
+            Some("/tmp/osc7-authoritative")
+        );
+
+        backend.close_session(session_id)?;
+        Ok(())
+    }
 
     #[test]
     fn expand_tilde_with_home_handles_bare_subpath_named_user_and_missing_home()

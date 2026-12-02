@@ -450,7 +450,15 @@ impl ArtifactServer {
 impl Drop for ArtifactServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect_timeout(&self.listen_address, SHUTDOWN_WAKE_CONNECT_TIMEOUT);
+        if let Err(err) =
+            TcpStream::connect_timeout(&self.listen_address, SHUTDOWN_WAKE_CONNECT_TIMEOUT)
+            && !matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotConnected
+            )
+        {
+            eprintln!("code-buddy artifact server shutdown wake failed: {err}");
+        }
         if let Some(handle) = self.worker.take()
             && let Err(err) = handle.join()
         {

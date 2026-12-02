@@ -76,7 +76,13 @@ pub trait SessionBackend {
     }
 
     /// Records that `session_id` emitted an authoritative OSC 7 working directory update at `now_ms`.
-    fn notify_osc7_working_directory(&mut self, _session_id: SessionId, _now_ms: u64) {}
+    fn notify_osc7_working_directory(
+        &mut self,
+        _session_id: SessionId,
+        _working_directory: &str,
+        _now_ms: u64,
+    ) {
+    }
 
     /// Returns `true` when background probes refreshed cached liveness or cwd metadata since the last poll.
     fn take_metadata_dirty(&mut self) -> bool {

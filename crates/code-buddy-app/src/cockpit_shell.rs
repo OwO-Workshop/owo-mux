@@ -73,6 +73,10 @@ const UI_HEARTBEAT_IDLE_INTERVAL_MS: u64 = 2_000;
 const POWER_ENV_PROBE_INTERVAL_MS: u64 = 2_000;
 /// Minimum non-zero sleep duration in milliseconds when scheduling the deadline timer task.
 const MIN_DEADLINE_SLEEP_MS: u64 = 1;
+/// Coalescing yield interval (~30 Hz) between occluded/background PTY burst drains so AppKit and `control.sock` stay responsive.
+const OCCLUDED_BURST_COALESCE_INTERVAL: Duration = Duration::from_millis(33);
+/// Maximum age of an armed `on_next_frame` drain before treating `CVDisplayLink` as paused (occluded/lid-closed/headless).
+const FRAME_DRAIN_STALE_TIMEOUT: Duration = Duration::from_millis(25);
 /// Initial terminal grid columns before the first GPUI layout measurement arrives.
 const INITIAL_TERMINAL_COLS: u16 = 100;
 /// Initial terminal grid rows before the first GPUI layout measurement arrives.
@@ -181,7 +185,7 @@ pub struct CockpitShell {
     tickets: TicketsPanelState,
     /// Parsed `[[hosts]]` SSH configs indexed by `HostId` for remote git probes and worktree dispatch.
     remote_host_configs: HashMap<HostId, RemoteHostConfig>,
-    /// Last observed `(active_session_id, host_id, normalized_cwd)` used to short-circuit idle 60 Hz repo syncs.
+    /// Last observed `(active_session_id, host_id, normalized_cwd)` used to short-circuit redundant repo syncs.
     last_active_session_cwd: Option<(SessionId, HostId, Option<String>)>,
     /// Currently active named `ThemePreset` (`Midnight`, `Dusk`, etc.) exposed to MCP customization.
     theme_preset: ThemePreset,
@@ -213,8 +217,10 @@ pub struct CockpitShell {
     _activation_subscription: Subscription,
     /// Shared coalescing wakeup signal passed to PTY and `tmux -C` reader/worker threads.
     pty_wakeup_signal: WakeupSignal,
-    /// `true` while a `CVDisplayLink`-aligned `window.on_next_frame` drain callback is armed.
-    frame_drain_scheduled: bool,
+    /// Monotonic generation bumped on window deactivation so stale `on_next_frame` callbacks become no-ops.
+    frame_drain_generation: u64,
+    /// Generation and arming timestamp of the currently armed `CVDisplayLink` `on_next_frame` drain, if any.
+    active_frame_drain: Option<(u64, Instant)>,
     /// `true` when additional PTY/tmux wakeups arrived while a frame drain was already armed.
     pty_drain_pending_for_frame: bool,
     /// Currently scheduled monotonic millisecond target of `deadline_timer_task`, if any.
@@ -351,7 +357,8 @@ impl CockpitShell {
                 if shell.right_drawer_resize.end_drag() {
                     shell.artifact_panel.invalidate_bounds();
                 }
-                shell.frame_drain_scheduled = false;
+                shell.frame_drain_generation = shell.frame_drain_generation.wrapping_add(1);
+                shell.active_frame_drain = None;
                 if shell.pty_drain_pending_for_frame {
                     shell.pty_drain_pending_for_frame = false;
                     shell.pty_wakeup_signal.signal();
@@ -370,27 +377,48 @@ impl CockpitShell {
                 pty_wakeup_rx.wait().await;
                 let step = this.update(cx, |shell, cx| {
                     shell.ui_heartbeat.record_now();
-                    if shell.window_is_active && shell.frame_drain_scheduled {
+                    let frame_drain_fresh =
+                        shell.active_frame_drain.is_some_and(|(_, armed_at)| {
+                            armed_at.elapsed() < FRAME_DRAIN_STALE_TIMEOUT
+                        });
+                    if shell.window_is_active && frame_drain_fresh {
                         shell.pty_drain_pending_for_frame = true;
-                        return false;
+                        return None;
                     }
-                    shell.drain_pty_events_and_side_effects(cx);
-                    if shell.window_is_active {
-                        shell.frame_drain_scheduled = true;
-                        true
+                    shell.active_frame_drain = None;
+                    let drained_any = shell.drain_pty_events_and_side_effects(cx);
+                    if shell.window_is_active && drained_any {
+                        let generation = shell.frame_drain_generation;
+                        shell.active_frame_drain = Some((generation, Instant::now()));
+                        Some(generation)
                     } else {
-                        false
+                        None
                     }
                 });
-                let Ok(should_arm_frame) = step else {
+                let Ok(frame_to_arm) = step else {
                     break;
                 };
-                if should_arm_frame {
+                if let Some(generation) = frame_to_arm {
                     let frame_entity = this.clone();
                     let frame_wakeup = pty_wakeup_for_task.clone();
-                    let _ = window_handle.update(cx, |_root, window, _cx| {
-                        arm_next_frame_drain(window, frame_entity, frame_wakeup);
-                    });
+                    if let Err(err) = window_handle.update(cx, |_root, window, _cx| {
+                        arm_next_frame_drain(window, frame_entity, frame_wakeup, generation);
+                    }) {
+                        eprintln!("code-buddy failed to arm next-frame PTY drain: {err}");
+                        let _ = this.update(cx, |shell, _cx| {
+                            if shell
+                                .active_frame_drain
+                                .is_some_and(|(active_gen, _)| active_gen == generation)
+                            {
+                                shell.active_frame_drain = None;
+                            }
+                        });
+                    }
+                } else if pty_wakeup_for_task.is_pending() {
+                    // Yield between occluded/background PTY burst drains so AppKit and `control.sock` stay responsive.
+                    cx.background_executor()
+                        .timer(OCCLUDED_BURST_COALESCE_INTERVAL)
+                        .await;
                 }
             }
         });
@@ -475,7 +503,8 @@ impl CockpitShell {
             started_at: Instant::now(),
             _activation_subscription: activation_subscription,
             pty_wakeup_signal,
-            frame_drain_scheduled: false,
+            frame_drain_generation: 0,
+            active_frame_drain: None,
             pty_drain_pending_for_frame: false,
             scheduled_deadline_ms: None,
             _pty_wakeup_task: pty_wakeup_task,
@@ -489,10 +518,9 @@ impl CockpitShell {
         shell
     }
 
-    /// Drains live PTY/tmux output, clipboard writes, repo sync, and debounced session saves in one coalesced pass.
-    fn drain_pty_events_and_side_effects(&mut self, cx: &mut Context<Self>) {
+    /// Pumps runtime/remote events, debounced session saves, OSC 52 clipboard writes, and active repo sync (`RULE-027`).
+    fn pump_runtime_and_side_effects(&mut self, now_ms: u64, cx: &mut Context<Self>) -> bool {
         let mut should_notify = false;
-        let now_ms = self.elapsed_ms();
         match self.poll_and_adopt_remote_events(now_ms) {
             Ok(true) => {
                 self.snapshot_dirty = true;
@@ -518,11 +546,18 @@ impl CockpitShell {
             should_notify = true;
         }
 
-        self.reschedule_deadline_timer_if_sooner(cx);
+        should_notify
+    }
 
+    /// Drains live PTY/tmux output, clipboard writes, repo sync, and debounced session saves in one coalesced pass.
+    fn drain_pty_events_and_side_effects(&mut self, cx: &mut Context<Self>) -> bool {
+        let now_ms = self.elapsed_ms();
+        let should_notify = self.pump_runtime_and_side_effects(now_ms, cx);
+        self.reschedule_deadline_timer_if_sooner(cx);
         if should_notify {
             cx.notify();
         }
+        should_notify
     }
 
     /// Computes the earliest upcoming monotonic millisecond deadline for Buddy frames, runtime timers, debounced saves, power probes, or idle heartbeat.
@@ -590,33 +625,14 @@ impl CockpitShell {
     /// Executes due timer work (Buddy frame boundary, silence/telemetry timers, debounced saves, off-thread power probes, heartbeat) and schedules the next exact deadline.
     fn run_deadline_tick(&mut self, cx: &mut Context<Self>) {
         self.ui_heartbeat.record_now();
-        let mut should_notify = false;
+        if self
+            .active_frame_drain
+            .is_some_and(|(_, armed_at)| armed_at.elapsed() >= FRAME_DRAIN_STALE_TIMEOUT)
+        {
+            self.active_frame_drain = None;
+        }
         let now_ms = self.elapsed_ms();
-
-        match self.poll_and_adopt_remote_events(now_ms) {
-            Ok(true) => {
-                self.snapshot_dirty = true;
-                should_notify = true;
-                self.check_sessions_cwd_dirty(now_ms);
-            }
-            Ok(false) => {}
-            Err(err) => {
-                self.snapshot_dirty = true;
-                self.last_error = Some(err.to_string());
-                should_notify = true;
-                self.check_sessions_cwd_dirty(now_ms);
-            }
-        }
-
-        self.flush_debounced_sessions_if_due(now_ms);
-
-        if let Some(clipboard_text) = self.runtime.take_pending_clipboard_write() {
-            cx.write_to_clipboard(ClipboardItem::new_string(clipboard_text));
-        }
-
-        if self.sync_active_session_repo_if_cwd_changed(cx) {
-            should_notify = true;
-        }
+        let mut should_notify = self.pump_runtime_and_side_effects(now_ms, cx);
 
         if self.keep_alive.is_enabled() || self.keep_alive_popover_open {
             if self
@@ -910,7 +926,7 @@ impl CockpitShell {
     ///
     /// Defers `cx.activate(true)` (`[NSApp activateIgnoringOtherApps:YES]`) onto the next foreground
     /// turn after `window_handle.update` returns so synchronous AppKit `windowDidBecomeKey:` callbacks
-    /// never re-enter GPUI while `AppCell` is mutably borrowed by `poll_task`.
+    /// never re-enter GPUI while `AppCell` is mutably borrowed by the event loop.
     fn activate_foreground_window(&mut self, cx: &mut Context<Self>) -> Result<(), ControlError> {
         self.ensure_window_activatable(cx)?;
         let focus_handle = self.focus_handle.clone();
@@ -983,6 +999,9 @@ impl CockpitShell {
             }
             ui_changed |=
                 self.execute_control_command(request.command, request.reply, request.timed_out, cx);
+        }
+        if ui_changed {
+            self.reschedule_deadline_timer_if_sooner(cx);
         }
         ui_changed
     }
@@ -1064,13 +1083,13 @@ impl CockpitShell {
                     self.artifact_panel.set_error(err.to_string());
                     return (Err(ControlError::Core(err)), true);
                 }
+                self.sync_artifact_hot_reload_task(cx);
                 self.artifact_panel.set_custom_title(title);
                 if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
                     return (Err(ControlError::Core(err)), true);
                 }
                 self.artifact_input.set_value(target.clone());
                 self.sync_right_drawer_side_effects();
-                self.sync_artifact_hot_reload_task(cx);
                 self.active_wasm_panel_id = None;
                 let mut out = BTreeMap::new();
                 out.insert("opened".into(), JsonValue::Bool(true));
@@ -1115,6 +1134,7 @@ impl CockpitShell {
                         self.artifact_panel.set_error(err.to_string());
                         return (Err(ControlError::Core(err)), true);
                     }
+                    self.sync_artifact_hot_reload_task(cx);
                     self.artifact_panel
                         .set_custom_title(Some(display_title.clone()));
                     if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
@@ -1122,7 +1142,6 @@ impl CockpitShell {
                     }
                     self.artifact_input.set_value(path.clone());
                     self.sync_right_drawer_side_effects();
-                    self.sync_artifact_hot_reload_task(cx);
                     self.active_wasm_panel_id = Some(id.clone());
                 }
                 self.registered_wasm_panels.insert(
@@ -1164,13 +1183,13 @@ impl CockpitShell {
                         self.artifact_panel.set_error(err.to_string());
                         return (Err(ControlError::Core(err)), true);
                     }
+                    self.sync_artifact_hot_reload_task(cx);
                     self.artifact_panel.set_custom_title(Some(registered.title));
                     if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
                         return (Err(ControlError::Core(err)), true);
                     }
                     self.artifact_input.set_value(registered.path);
                     self.sync_right_drawer_side_effects();
-                    self.sync_artifact_hot_reload_task(cx);
                     self.active_wasm_panel_id = Some(target_id.clone());
                 } else if target_id == "artifact" {
                     if let Err(err) = self.artifact_panel.reload() {
@@ -1515,6 +1534,7 @@ impl CockpitShell {
                 enter,
                 bracketed_paste,
             } => {
+                self.runtime.set_timestamp_ms(self.elapsed_ms());
                 let target_was_active = session_id.is_none()
                     || self.runtime.controller().active_session_id() == session_id;
                 match execute_send_keys(
@@ -1609,6 +1629,7 @@ impl CockpitShell {
         self.pending_terminal_focus = true;
         self.user_switched_session = true;
         self.persist_sessions_now();
+        self.reschedule_deadline_timer_if_sooner(cx);
 
         // Claim the GitHub Issue asynchronously in a detached task so parallel dispatches never cancel each other.
         let source = self.tickets.source.clone();
@@ -2094,6 +2115,7 @@ impl CockpitShell {
                 self.terminal_selection.dismiss_context_menu();
                 self.artifact_panel.invalidate_bounds();
                 self.focus_handle.focus(window);
+                self.reschedule_deadline_timer_if_sooner(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2632,7 +2654,7 @@ impl CockpitShell {
 
     /// Re-runs `sync_active_session_repo` only when the active Session or its working directory has changed; returns `true` if synced.
     fn sync_active_session_repo_if_cwd_changed(&mut self, cx: &mut Context<Self>) -> bool {
-        // Fast borrowed comparison avoids per-tick heap allocations during idle 60 Hz polling.
+        // Fast borrowed comparison avoids per-tick heap allocations during burst polling.
         let controller = self.runtime.controller();
         let active_borrowed = controller
             .active_session_id()
@@ -2665,6 +2687,7 @@ impl CockpitShell {
         }
         self.check_sessions_cwd_dirty(self.elapsed_ms());
         self.sync_active_session_repo(cx);
+        self.reschedule_deadline_timer_if_sooner(cx);
     }
 
     /// Resolves the active Session's repository, launching background git/SSH discovery or ticket auto-fetch when needed.
@@ -2937,10 +2960,14 @@ impl CockpitShell {
                         shell.keep_alive.apply_probed_environment(env) || cleared_error
                     }
                     Err(err) => {
-                        let next_error = Some(err.to_string());
-                        let changed = shell.keep_alive_error != next_error;
-                        shell.keep_alive_error = next_error;
-                        changed
+                        if !shell.keep_alive.is_enabled() && !shell.keep_alive_popover_open {
+                            false
+                        } else {
+                            let next_error = Some(err.to_string());
+                            let changed = shell.keep_alive_error != next_error;
+                            shell.keep_alive_error = next_error;
+                            changed
+                        }
                     }
                 };
                 if changed {
@@ -3328,11 +3355,13 @@ impl CockpitShell {
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
+            self.runtime.set_timestamp_ms(self.elapsed_ms());
             match self.runtime.send_paste_to_active(&text) {
                 Ok(_) => {
                     self.last_error = None;
                     self.snapshot_dirty = true;
                     self.terminal_selection.clear();
+                    self.reschedule_deadline_timer_if_sooner(cx);
                     cx.notify();
                 }
                 Err(err) => {
@@ -3690,6 +3719,7 @@ impl CockpitShell {
         formatted_paths: &str,
         clear_error_on_success: bool,
     ) {
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
         match self
             .runtime
             .send_paste_to_session(target_session_id, formatted_paths)
@@ -3871,11 +3901,13 @@ impl CockpitShell {
             },
         };
 
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
         match self.runtime.send_key_to_active(&input) {
             Ok(true) => {
                 let cleared_error = self.last_error.take().is_some();
                 self.snapshot_dirty = true;
                 let cleared_selection = self.terminal_selection.clear();
+                self.reschedule_deadline_timer_if_sooner(cx);
                 cx.stop_propagation();
                 if cleared_error || cleared_selection {
                     cx.notify();
@@ -4074,6 +4106,7 @@ impl CockpitShell {
                 self.last_error = None;
                 self.snapshot_dirty = true;
                 self.terminal_selection.clear();
+                self.reschedule_deadline_timer_if_sooner(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -4878,11 +4911,12 @@ struct RepoDiscoveryTarget {
     normalized_dir: String,
 }
 
-/// Resolves a single local or remote directory target consistently (`[repos]` config before git/SSH).
+/// Resolves a single local or remote directory target consistently (`[repos]` config before git/SSH) at `Utility` QoS.
 fn probe_repo_for_target(
     target: &RepoDiscoveryTarget,
     repo_paths: &BTreeMap<RepoSlug, String>,
 ) -> Result<Option<(RepoSlug, Option<String>)>, CoreError> {
+    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
     if let Some(configured) = match_configured_repo_for_dir(&target.normalized_dir, repo_paths) {
         let local_root = match target.host_kind {
             HostKind::Local => discover_git_repo_from_dir(&target.normalized_dir)
@@ -4951,29 +4985,36 @@ fn arm_next_frame_drain(
     window: &mut Window,
     entity: gpui::WeakEntity<CockpitShell>,
     pty_wakeup: WakeupSignal,
+    expected_generation: u64,
 ) {
     window.on_next_frame(move |window, cx| {
-        let should_rearm = entity.update(cx, |shell, cx| {
-            shell.frame_drain_scheduled = false;
+        let next_generation = entity.update(cx, |shell, cx| {
+            if shell.frame_drain_generation != expected_generation {
+                return None;
+            }
+            shell.active_frame_drain = None;
+            let wakeup_pending = pty_wakeup.take_pending();
+            let has_pending = shell.pty_drain_pending_for_frame || wakeup_pending;
+            shell.pty_drain_pending_for_frame = false;
             if !shell.window_is_active {
-                if shell.pty_drain_pending_for_frame || pty_wakeup.is_pending() {
-                    shell.pty_drain_pending_for_frame = false;
+                if has_pending {
                     pty_wakeup.signal();
                 }
-                return false;
+                return None;
             }
-            if shell.pty_drain_pending_for_frame || pty_wakeup.is_pending() {
-                shell.pty_drain_pending_for_frame = false;
+            if has_pending {
                 shell.ui_heartbeat.record_now();
-                shell.drain_pty_events_and_side_effects(cx);
-                shell.frame_drain_scheduled = true;
-                true
-            } else {
-                false
+                let drained_any = shell.drain_pty_events_and_side_effects(cx);
+                if drained_any || shell.pty_drain_pending_for_frame || pty_wakeup.is_pending() {
+                    let generation = shell.frame_drain_generation;
+                    shell.active_frame_drain = Some((generation, Instant::now()));
+                    return Some(generation);
+                }
             }
+            None
         });
-        if let Ok(true) = should_rearm {
-            arm_next_frame_drain(window, entity, pty_wakeup);
+        if let Ok(Some(generation)) = next_generation {
+            arm_next_frame_drain(window, entity, pty_wakeup, generation);
         }
     });
 }

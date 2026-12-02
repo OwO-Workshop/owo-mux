@@ -27,7 +27,7 @@ use crate::local_pty::{
     DEFAULT_COLORTERM, DEFAULT_TERM_PROGRAM, DEFAULT_UTF8_LANG, LocalPtySessionBackend,
     SCRUBBED_PARENT_ENV_VARS, is_idle_interactive_shell_command,
 };
-use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
+use crate::macos_qos::{ThreadQosClass, apply_thread_qos, sync_thread_qos_for_active};
 use crate::wakeup::WakeupSignal;
 
 /// Read buffer size (64 KiB) for streaming `tmux -C` stdout over local sockets or SSH.
@@ -141,15 +141,13 @@ pub trait TmuxTransport: Send + 'static {
 }
 
 /// Behavior policy configuring a `RemoteTmuxSessionBackend` for shared remote servers vs dedicated local `tmux`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RemoteTmuxOptions {
     /// When `true`, `close_session` sends `kill-pane` even for panes adopted at startup (`code-buddy-local`).
     /// When `false`, closing an adopted pane detaches locally so shared remote `mini` panes remain alive.
     pub kill_adopted_on_close: bool,
     /// When `true`, configures isolated server/session options on connect and sets `remain-on-exit on` on adopted panes.
     pub configure_isolated_server: bool,
-    /// Optional coalescing wakeup signal triggered when output, lifecycle, discovery, or metadata updates arrive.
-    pub wakeup_signal: Option<WakeupSignal>,
 }
 
 impl RemoteTmuxOptions {
@@ -158,14 +156,7 @@ impl RemoteTmuxOptions {
         Self {
             kill_adopted_on_close: true,
             configure_isolated_server: true,
-            wakeup_signal: None,
         }
-    }
-
-    /// Attaches an event-driven `WakeupSignal` to this `RemoteTmuxOptions` configuration.
-    pub fn with_wakeup_signal(mut self, wakeup_signal: WakeupSignal) -> Self {
-        self.wakeup_signal = Some(wakeup_signal);
-        self
     }
 }
 
@@ -787,7 +778,7 @@ impl Drop for ActiveConnection {
 pub struct RemoteTmuxSessionBackend {
     host_id: HostId,
     command_tx: SyncSender<WorkerCommand>,
-    output_rxs: HashMap<SessionId, Receiver<Vec<u8>>>,
+    output_rxs: BTreeMap<SessionId, Receiver<Vec<u8>>>,
     bg_poll_cursor: usize,
     lifecycle_rx: Receiver<SessionOutputEvent>,
     discovered_rx: Receiver<DiscoveredRemotePane>,
@@ -806,10 +797,22 @@ pub struct RemoteTmuxSessionBackend {
     worker_handle: Option<JoinHandle<()>>,
 }
 
+/// Builds a synthetic `RemoteHostConfig` carrier representing an isolated local persistent `tmux` Host (`RULE-027`).
+fn build_local_tmux_carrier(local_config: &LocalHostConfig) -> Result<RemoteHostConfig, CoreError> {
+    local_config.validate().map_err(CoreError::from)?;
+    let mut carrier =
+        RemoteHostConfig::new(local_config.id.clone(), local_config.label.clone(), "local")
+            .map_err(CoreError::from)?;
+    carrier.tmux_socket = Some(local_config.tmux_socket.clone());
+    carrier.tmux_session = local_config.tmux_session.clone();
+    carrier.adopt_existing_sessions = true;
+    Ok(carrier)
+}
+
 impl RemoteTmuxSessionBackend {
     /// Creates a remote `tmux` backend connected over OpenSSH `ControlMaster`/`ControlPersist`.
     pub fn new(host_config: RemoteHostConfig) -> Result<Self, CoreError> {
-        Self::new_with_options(host_config, RemoteTmuxOptions::default())
+        Self::new_inner(host_config, None)
     }
 
     /// Creates a remote `tmux` backend wired to an event-driven `WakeupSignal`.
@@ -817,30 +820,29 @@ impl RemoteTmuxSessionBackend {
         host_config: RemoteHostConfig,
         wakeup_signal: WakeupSignal,
     ) -> Result<Self, CoreError> {
-        Self::new_with_options(
-            host_config,
-            RemoteTmuxOptions::default().with_wakeup_signal(wakeup_signal),
-        )
+        Self::new_inner(host_config, Some(wakeup_signal))
     }
 
-    fn new_with_options(
+    /// Validates `host_config`, constructs the SSH transport, and launches the remote `tmux` worker.
+    fn new_inner(
         host_config: RemoteHostConfig,
-        options: RemoteTmuxOptions,
+        wakeup_signal: Option<WakeupSignal>,
     ) -> Result<Self, CoreError> {
         host_config.validate().map_err(CoreError::from)?;
         let transport = SshTmuxTransport::new(host_config.clone());
-        Self::with_transport_and_options(
+        Self::with_transport_options_and_wakeup(
             host_config,
             transport,
             DEFAULT_RECONNECT_INITIAL_BACKOFF,
             DEFAULT_PANE_LIVENESS_POLL_INTERVAL,
-            options,
+            RemoteTmuxOptions::default(),
+            wakeup_signal,
         )
     }
 
     /// Creates a dedicated persistent local `tmux -C` backend (`code-buddy-local`, zero SSH).
     pub fn new_local(local_config: &LocalHostConfig) -> Result<Self, CoreError> {
-        Self::new_local_with_options(local_config, RemoteTmuxOptions::local_persistent())
+        Self::new_local_inner(local_config, None)
     }
 
     /// Creates a dedicated persistent local `tmux -C` backend wired to an event-driven `WakeupSignal`.
@@ -848,33 +850,26 @@ impl RemoteTmuxSessionBackend {
         local_config: &LocalHostConfig,
         wakeup_signal: WakeupSignal,
     ) -> Result<Self, CoreError> {
-        Self::new_local_with_options(
-            local_config,
-            RemoteTmuxOptions::local_persistent().with_wakeup_signal(wakeup_signal),
-        )
+        Self::new_local_inner(local_config, Some(wakeup_signal))
     }
 
-    fn new_local_with_options(
+    /// Probes local `tmux >= 3.2`, connects the isolated local server, and launches the local `tmux` worker.
+    fn new_local_inner(
         local_config: &LocalHostConfig,
-        options: RemoteTmuxOptions,
+        wakeup_signal: Option<WakeupSignal>,
     ) -> Result<Self, CoreError> {
-        local_config.validate().map_err(CoreError::from)?;
+        let carrier = build_local_tmux_carrier(local_config)?;
         let transport = LocalTmuxTransport::probe_and_connect(
             &local_config.tmux_socket,
             &local_config.tmux_session,
         )?;
-        let mut carrier =
-            RemoteHostConfig::new(local_config.id.clone(), local_config.label.clone(), "local")
-                .map_err(CoreError::from)?;
-        carrier.tmux_socket = Some(local_config.tmux_socket.clone());
-        carrier.tmux_session = local_config.tmux_session.clone();
-        carrier.adopt_existing_sessions = true;
-        Self::with_transport_and_options(
+        Self::with_transport_options_and_wakeup(
             carrier,
             transport,
             DEFAULT_RECONNECT_INITIAL_BACKOFF,
             DEFAULT_PANE_LIVENESS_POLL_INTERVAL,
-            options,
+            RemoteTmuxOptions::local_persistent(),
+            wakeup_signal,
         )
     }
 
@@ -885,19 +880,14 @@ impl RemoteTmuxSessionBackend {
         initial_reconnect_backoff: Duration,
         liveness_poll_interval: Duration,
     ) -> Result<Self, CoreError> {
-        local_config.validate().map_err(CoreError::from)?;
-        let mut carrier =
-            RemoteHostConfig::new(local_config.id.clone(), local_config.label.clone(), "local")
-                .map_err(CoreError::from)?;
-        carrier.tmux_socket = Some(local_config.tmux_socket.clone());
-        carrier.tmux_session = local_config.tmux_session.clone();
-        carrier.adopt_existing_sessions = true;
-        Self::with_transport_and_options(
+        let carrier = build_local_tmux_carrier(local_config)?;
+        Self::with_transport_options_and_wakeup(
             carrier,
             transport,
             initial_reconnect_backoff,
             liveness_poll_interval,
             RemoteTmuxOptions::local_persistent(),
+            None,
         )
     }
 
@@ -908,12 +898,13 @@ impl RemoteTmuxSessionBackend {
         initial_reconnect_backoff: Duration,
         liveness_poll_interval: Duration,
     ) -> Result<Self, CoreError> {
-        Self::with_transport_and_options(
+        Self::with_transport_options_and_wakeup(
             host_config,
             transport,
             initial_reconnect_backoff,
             liveness_poll_interval,
             RemoteTmuxOptions::default(),
+            None,
         )
     }
 
@@ -924,6 +915,25 @@ impl RemoteTmuxSessionBackend {
         initial_reconnect_backoff: Duration,
         liveness_poll_interval: Duration,
         options: RemoteTmuxOptions,
+    ) -> Result<Self, CoreError> {
+        Self::with_transport_options_and_wakeup(
+            host_config,
+            transport,
+            initial_reconnect_backoff,
+            liveness_poll_interval,
+            options,
+            None,
+        )
+    }
+
+    /// Creates a `tmux -C` backend with an injected `TmuxTransport` seam, explicit `options`, and optional `wakeup_signal`.
+    pub fn with_transport_options_and_wakeup<T: TmuxTransport>(
+        host_config: RemoteHostConfig,
+        transport: T,
+        initial_reconnect_backoff: Duration,
+        liveness_poll_interval: Duration,
+        options: RemoteTmuxOptions,
+        wakeup_signal: Option<WakeupSignal>,
     ) -> Result<Self, CoreError> {
         host_config.validate().map_err(CoreError::from)?;
 
@@ -941,7 +951,7 @@ impl RemoteTmuxSessionBackend {
         let initial_list_synced = Arc::new(AtomicBool::new(false));
         let metadata_dirty = Arc::new(AtomicBool::new(false));
         let host_is_active = Arc::new(AtomicBool::new(true));
-        let wakeup_signal = options.wakeup_signal.clone();
+        let worker_wakeup = wakeup_signal.clone();
         let status = Arc::new(Mutex::new(RemoteConnectionStatus::Connecting));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let worker_exited = Arc::new(AtomicBool::new(false));
@@ -967,6 +977,7 @@ impl RemoteTmuxSessionBackend {
         let worker_state = RemoteWorker {
             host_config: host_config.clone(),
             options,
+            wakeup_signal: worker_wakeup,
             transport,
             worker_tx,
             worker_rx,
@@ -1009,7 +1020,7 @@ impl RemoteTmuxSessionBackend {
         Ok(Self {
             host_id,
             command_tx,
-            output_rxs: HashMap::new(),
+            output_rxs: BTreeMap::new(),
             bg_poll_cursor: 0,
             lifecycle_rx,
             discovered_rx,
@@ -1164,12 +1175,14 @@ impl RemoteTmuxSessionBackend {
         Ok(())
     }
 
+    /// Triggers the optional wakeup signal when additional queued `tmux` output remains.
     fn signal_wakeup(&self) {
         if let Some(signal) = &self.wakeup_signal {
             signal.signal();
         }
     }
 
+    /// Drains and coalesces up to `max_chunks` or `MAX_COALESCED_REMOTE_BYTES_PER_SESSION_TICK` from one `tmux` pane receiver.
     fn drain_remote_channel(
         session_id: SessionId,
         rx: &Receiver<Vec<u8>>,
@@ -1339,33 +1352,30 @@ impl SessionBackend for RemoteTmuxSessionBackend {
             hit_any_cap |= capped;
         }
 
-        let mut bg_ids: Vec<SessionId> = self
+        let bg_count = self
             .output_rxs
-            .keys()
-            .copied()
-            .filter(|id| Some(*id) != active_session)
-            .collect();
-        if !bg_ids.is_empty() {
-            bg_ids.sort();
-            let count = bg_ids.len();
-            let start = self.bg_poll_cursor % count;
+            .len()
+            .saturating_sub(usize::from(owns_active));
+        if let Some(per_session_raw) = MAX_BACKGROUND_REMOTE_CHUNKS_PER_POLL.checked_div(bg_count) {
+            let start = self.bg_poll_cursor % bg_count;
             self.bg_poll_cursor = self.bg_poll_cursor.wrapping_add(1);
             let mut remaining = MAX_BACKGROUND_REMOTE_CHUNKS_PER_POLL;
-            let per_session_budget = (MAX_BACKGROUND_REMOTE_CHUNKS_PER_POLL / count).max(1);
+            let per_session_budget = per_session_raw.max(1);
 
-            for offset in 0..count {
+            let bg_iter = self
+                .output_rxs
+                .iter()
+                .filter(|&(&id, _)| Some(id) != active_session);
+            for (&session_id, rx) in bg_iter.clone().skip(start).chain(bg_iter.take(start)) {
                 if remaining == 0 {
                     hit_any_cap = true;
                     break;
                 }
-                let session_id = bg_ids[(start + offset) % count];
-                if let Some(rx) = self.output_rxs.get(&session_id) {
-                    let budget = remaining.min(per_session_budget);
-                    let (drained, capped) =
-                        Self::drain_remote_channel(session_id, rx, budget, &mut events);
-                    remaining = remaining.saturating_sub(drained);
-                    hit_any_cap |= capped;
-                }
+                let budget = remaining.min(per_session_budget);
+                let (drained, capped) =
+                    Self::drain_remote_channel(session_id, rx, budget, &mut events);
+                remaining = remaining.saturating_sub(drained);
+                hit_any_cap |= capped;
             }
         }
 
@@ -1408,6 +1418,7 @@ impl Drop for RemoteTmuxSessionBackend {
 struct RemoteWorker<T: TmuxTransport> {
     host_config: RemoteHostConfig,
     options: RemoteTmuxOptions,
+    wakeup_signal: Option<WakeupSignal>,
     transport: T,
     worker_tx: Sender<WorkerInput>,
     worker_rx: Receiver<WorkerInput>,
@@ -1442,31 +1453,22 @@ struct RemoteWorker<T: TmuxTransport> {
 }
 
 impl<T: TmuxTransport> RemoteWorker<T> {
+    /// Synchronizes this worker thread's P/E-core QoS class with whether its Host owns the active Session.
     fn sync_worker_qos(&self, current_active: &mut bool) {
         let desired = self.host_is_active.load(Ordering::Relaxed);
-        if desired != *current_active {
-            *current_active = desired;
-            apply_thread_qos(if desired {
-                ThreadQosClass::UserInitiated
-            } else {
-                ThreadQosClass::Utility
-            });
-        }
+        sync_thread_qos_for_active(desired, current_active);
     }
 
+    /// Triggers the optional coalescing wakeup signal so the UI drains new output, discovery, or metadata.
     fn signal_wakeup(&self) {
-        if let Some(signal) = &self.options.wakeup_signal {
+        if let Some(signal) = &self.wakeup_signal {
             signal.signal();
         }
     }
 
     fn run(mut self) {
         let mut current_active = self.host_is_active.load(Ordering::Relaxed);
-        apply_thread_qos(if current_active {
-            ThreadQosClass::UserInitiated
-        } else {
-            ThreadQosClass::Utility
-        });
+        apply_thread_qos(ThreadQosClass::for_active(current_active));
 
         while !self.shutdown_flag.load(Ordering::SeqCst) {
             self.sync_worker_qos(&mut current_active);
@@ -1674,24 +1676,13 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             .name(thread_name)
             .spawn(move || {
                 let mut current_active = reader_active.load(Ordering::Relaxed);
-                apply_thread_qos(if current_active {
-                    ThreadQosClass::UserInitiated
-                } else {
-                    ThreadQosClass::Utility
-                });
+                apply_thread_qos(ThreadQosClass::for_active(current_active));
                 let _ = ready_tx.send(());
                 let mut parser = TmuxControlParser::new();
 
                 loop {
                     let desired_active = reader_active.load(Ordering::Relaxed);
-                    if desired_active != current_active {
-                        current_active = desired_active;
-                        apply_thread_qos(if current_active {
-                            ThreadQosClass::UserInitiated
-                        } else {
-                            ThreadQosClass::Utility
-                        });
-                    }
+                    sync_thread_qos_for_active(desired_active, &mut current_active);
                     match stdout.read(&mut buffer) {
                         Ok(0) => {
                             match parser.finish() {
@@ -2475,6 +2466,7 @@ impl LocalSessionBackend {
         Self::from_config_inner(config, Some(wakeup_signal))
     }
 
+    /// Resolves persistent local `tmux -C` when configured and available, falling back to ephemeral local PTY otherwise.
     fn from_config_inner(config: &LocalHostConfig, wakeup_signal: Option<WakeupSignal>) -> Self {
         if !config.persistent_tmux {
             return Self::Pty(match wakeup_signal {
@@ -2578,10 +2570,19 @@ impl SessionBackend for LocalSessionBackend {
         }
     }
 
-    fn notify_osc7_working_directory(&mut self, session_id: SessionId, now_ms: u64) {
+    fn notify_osc7_working_directory(
+        &mut self,
+        session_id: SessionId,
+        working_directory: &str,
+        now_ms: u64,
+    ) {
         match self {
-            Self::Tmux(backend) => backend.notify_osc7_working_directory(session_id, now_ms),
-            Self::Pty(backend) => backend.notify_osc7_working_directory(session_id, now_ms),
+            Self::Tmux(backend) => {
+                backend.notify_osc7_working_directory(session_id, working_directory, now_ms)
+            }
+            Self::Pty(backend) => {
+                backend.notify_osc7_working_directory(session_id, working_directory, now_ms)
+            }
         }
     }
 
@@ -2848,11 +2849,16 @@ impl SessionBackend for MultiHostSessionBackend {
         events
     }
 
-    fn notify_osc7_working_directory(&mut self, session_id: SessionId, now_ms: u64) {
+    fn notify_osc7_working_directory(
+        &mut self,
+        session_id: SessionId,
+        working_directory: &str,
+        now_ms: u64,
+    ) {
         if let Some(host_id) = self.session_hosts.get(&session_id).cloned()
             && let Ok(backend) = self.backend_for_host_mut(&host_id)
         {
-            backend.notify_osc7_working_directory(session_id, now_ms);
+            backend.notify_osc7_working_directory(session_id, working_directory, now_ms);
         }
     }
 

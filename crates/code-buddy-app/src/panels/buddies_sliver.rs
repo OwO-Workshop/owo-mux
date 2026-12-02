@@ -995,4 +995,37 @@ mod tests {
             "Show Panel (Artifacts)"
         );
     }
+
+    #[test]
+    fn next_frame_deadline_returns_none_when_occluded_hidden_or_empty_and_exact_boundary_when_active()
+    -> TestResult {
+        let mut controller = build_controller_with_local_and_remote_hosts()?;
+        let buddies = BuddiesSliverState::new();
+
+        assert_eq!(buddies.next_frame_deadline_ms(&controller, true, 100), None);
+
+        let running_id =
+            controller.create_session(&HostId::new("mbp"), "active run".to_string(), None)?;
+        controller.set_session_status(running_id, SessionStatus::Running)?;
+
+        assert_eq!(
+            buddies.next_frame_deadline_ms(&controller, false, 100),
+            None
+        );
+
+        let visible_deadline = buddies.next_frame_deadline_ms(&controller, true, 100);
+        assert_eq!(
+            visible_deadline,
+            buddies.controller.next_frame_deadline_ms(&controller, 100)
+        );
+        assert!(visible_deadline.is_some());
+
+        controller.set_panel_visible(PanelSlot::Sidebar, false)?;
+        assert_eq!(buddies.next_frame_deadline_ms(&controller, true, 100), None);
+
+        controller.set_panel_visible(PanelSlot::Sidebar, true)?;
+        controller.set_panel_visible(PanelSlot::BuddiesSliver, false)?;
+        assert_eq!(buddies.next_frame_deadline_ms(&controller, true, 100), None);
+        Ok(())
+    }
 }

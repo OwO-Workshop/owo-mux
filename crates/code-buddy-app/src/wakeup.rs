@@ -43,6 +43,11 @@ impl WakeupSignal {
     pub fn is_pending(&self) -> bool {
         self.inner.pending.load(Ordering::Acquire)
     }
+
+    /// Clears and returns whether a signal was latched before this call.
+    pub fn take_pending(&self) -> bool {
+        self.inner.pending.swap(false, Ordering::AcqRel)
+    }
 }
 
 /// Async consumer counterpart to `WakeupSignal` awaited inside a GPUI main-thread task.
@@ -178,5 +183,11 @@ mod tests {
         assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(()));
         assert_eq!(counter.wakes.load(Ordering::Acquire), 0);
         assert!(!receiver.take_pending());
+        assert!(!signal.take_pending());
+
+        signal.signal();
+        assert!(signal.take_pending());
+        assert!(!signal.is_pending());
+        assert!(!signal.take_pending());
     }
 }

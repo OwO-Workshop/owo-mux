@@ -1780,13 +1780,13 @@ fn remote_tmux_per_session_channels_prevent_background_flood_from_blocking_activ
     let (transport, _connects) = ScriptedTransport::new();
     let conn = transport.push_connection()?;
     let (wakeup_signal, wakeup_rx) = code_buddy_app::wakeup_channel();
-    let options = code_buddy_app::RemoteTmuxOptions::default().with_wakeup_signal(wakeup_signal);
-    let mut backend = RemoteTmuxSessionBackend::with_transport_and_options(
+    let mut backend = RemoteTmuxSessionBackend::with_transport_options_and_wakeup(
         make_test_host_config()?,
         transport,
         Duration::from_millis(50),
         Duration::from_secs(30),
-        options,
+        code_buddy_app::RemoteTmuxOptions::default(),
+        Some(wakeup_signal),
     )?;
 
     let _pause_cmd = conn.recv_command(Duration::from_secs(2))?;

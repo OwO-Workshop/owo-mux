@@ -4,6 +4,8 @@
 //! and background readers, socket listeners, stderr drains, and telemetry/power/ticket probes
 //! to Efficiency cores (`QOS_CLASS_UTILITY`).
 
+use std::marker::PhantomData;
+
 use code_buddy_core::CoreError;
 
 /// Apple Silicon thread Quality-of-Service tier for Code Buddy worker threads.
@@ -13,6 +15,17 @@ pub enum ThreadQosClass {
     UserInitiated,
     /// Energy-efficient background work scheduled onto Apple Silicon Efficiency cores (`QOS_CLASS_UTILITY`).
     Utility,
+}
+
+impl ThreadQosClass {
+    /// Returns `UserInitiated` (P-core) when `is_active` is `true`, otherwise `Utility` (E-core).
+    pub const fn for_active(is_active: bool) -> Self {
+        if is_active {
+            Self::UserInitiated
+        } else {
+            Self::Utility
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -35,6 +48,8 @@ mod macos_ffi {
     pub(super) const QOS_CLASS_BACKGROUND: c_uint = 0x09;
     /// Default zero relative priority offset within a QoS band (`<pthread/qos.h>`).
     const QOS_RELATIVE_PRIORITY_ZERO: c_int = 0;
+    /// POSIX `pthread_*` return code indicating success (`0`).
+    const POSIX_SUCCESS: c_int = 0;
 
     // SAFETY: Signatures match Apple's macOS SDK headers `<pthread/qos.h>` and `<sys/qos.h>`.
     unsafe extern "C" {
@@ -42,6 +57,7 @@ mod macos_ffi {
         fn qos_class_self() -> c_uint;
     }
 
+    /// Converts a typed `ThreadQosClass` into its raw macOS `qos_class_t` integer constant.
     pub(super) const fn to_raw_qos(qos: ThreadQosClass) -> c_uint {
         match qos {
             ThreadQosClass::UserInitiated => QOS_CLASS_USER_INITIATED,
@@ -49,6 +65,7 @@ mod macos_ffi {
         }
     }
 
+    /// Maps a raw macOS `qos_class_t` back into a `ThreadQosClass` when it matches a managed tier.
     pub(super) const fn from_raw_qos(raw: c_uint) -> Option<ThreadQosClass> {
         match raw {
             QOS_CLASS_USER_INITIATED => Some(ThreadQosClass::UserInitiated),
@@ -57,6 +74,7 @@ mod macos_ffi {
         }
     }
 
+    /// Returns `true` when `raw` is a valid macOS QoS class that can be restored via `pthread_set_qos_class_self_np`.
     pub(super) const fn is_restorable_qos(raw: c_uint) -> bool {
         matches!(
             raw,
@@ -68,10 +86,11 @@ mod macos_ffi {
         )
     }
 
+    /// Applies `raw` QoS class to the calling thread via `pthread_set_qos_class_self_np`.
     pub(super) fn set_raw_qos(raw: c_uint) -> Result<(), CoreError> {
         // SAFETY: `pthread_set_qos_class_self_np` operates only on the calling thread and validates arguments, returning an errno code on failure.
         let status = unsafe { pthread_set_qos_class_self_np(raw, QOS_RELATIVE_PRIORITY_ZERO) };
-        if status == 0 {
+        if status == POSIX_SUCCESS {
             Ok(())
         } else {
             Err(CoreError::backend(
@@ -81,6 +100,7 @@ mod macos_ffi {
         }
     }
 
+    /// Queries the calling thread's current raw macOS `qos_class_t`.
     pub(super) fn current_raw_qos() -> c_uint {
         // SAFETY: `qos_class_self` takes no arguments and reads the calling thread's requested QoS class.
         unsafe { qos_class_self() }
@@ -110,6 +130,14 @@ pub fn apply_thread_qos(qos: ThreadQosClass) {
     }
 }
 
+/// Re-applies the calling thread's P/E-core QoS class only when `desired_active` differs from `current_active`.
+pub fn sync_thread_qos_for_active(desired_active: bool, current_active: &mut bool) {
+    if desired_active != *current_active {
+        *current_active = desired_active;
+        apply_thread_qos(ThreadQosClass::for_active(desired_active));
+    }
+}
+
 /// Returns the calling thread's mapped `ThreadQosClass` on macOS, or `None` for other QoS classes / platforms.
 pub fn current_thread_qos() -> Option<ThreadQosClass> {
     #[cfg(target_os = "macos")]
@@ -123,10 +151,15 @@ pub fn current_thread_qos() -> Option<ThreadQosClass> {
     }
 }
 
-/// RAII guard temporarily applying a `ThreadQosClass` on a pooled executor thread and restoring its prior QoS on drop.
+/// RAII guard temporarily applying a `ThreadQosClass` on the current thread and restoring its prior QoS on drop.
+///
+/// Intentionally `!Send + !Sync` so the drop restoration always executes on the thread that acquired the guard.
 pub struct ScopedThreadQos {
+    /// Raw prior macOS QoS class to restore on drop, or `None` when unchanged or non-restorable.
     #[cfg(target_os = "macos")]
     previous_raw: Option<u32>,
+    /// Opts out of `Send` and `Sync` because QoS restoration is strictly thread-affine.
+    _not_send_sync: PhantomData<*const ()>,
 }
 
 impl ScopedThreadQos {
@@ -137,20 +170,31 @@ impl ScopedThreadQos {
             let previous = macos_ffi::current_raw_qos();
             let target = macos_ffi::to_raw_qos(qos);
             if previous == target {
-                return Self { previous_raw: None };
+                return Self {
+                    previous_raw: None,
+                    _not_send_sync: PhantomData,
+                };
             }
             if let Err(err) = macos_ffi::set_raw_qos(target) {
                 eprintln!("code-buddy failed to set scoped thread QoS ({qos:?}): {err}");
-                return Self { previous_raw: None };
+                return Self {
+                    previous_raw: None,
+                    _not_send_sync: PhantomData,
+                };
             }
             let previous_raw = macos_ffi::is_restorable_qos(previous).then_some(previous);
-            Self { previous_raw }
+            Self {
+                previous_raw,
+                _not_send_sync: PhantomData,
+            }
         }
 
         #[cfg(not(target_os = "macos"))]
         {
             let _ = qos;
-            Self {}
+            Self {
+                _not_send_sync: PhantomData,
+            }
         }
     }
 }

@@ -148,11 +148,7 @@ fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dy
         let thread_stop = Arc::clone(&stop);
         let thread_barrier = Arc::clone(&start_barrier);
         let template = build_chunk_template(session_idx);
-        let qos = if session_idx == ACTIVE_SESSION_IDX {
-            ThreadQosClass::UserInitiated
-        } else {
-            ThreadQosClass::Utility
-        };
+        let qos = ThreadQosClass::for_active(session_idx == ACTIVE_SESSION_IDX);
 
         let spawn_res = thread::Builder::new()
             .name(format!("bench-pty-{session_idx}"))
@@ -363,8 +359,9 @@ fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dy
 
 /// Runs both 60 Hz and 120 Hz multi-session scaling scenarios.
 fn run() -> Result<(), Box<dyn Error>> {
+    let chunk_kib = CHUNK_BYTES / BYTES_PER_KIB_USIZE;
     println!(
-        "=== multi_session_scaling ({SESSION_COUNT} producers @ 10 MB/s, chunk=64KiB, per_session_queue={CHANNEL_CAPACITY_PER_SESSION}, window={RUN_DURATION_MS}ms) ==="
+        "=== multi_session_scaling ({SESSION_COUNT} producers @ 10 MB/s, chunk={chunk_kib}KiB, per_session_queue={CHANNEL_CAPACITY_PER_SESSION}, window={RUN_DURATION_MS}ms) ==="
     );
     println!(
         "{:<16} {:>9} {:>9} {:>10} {:>10} {:>10} {:>10} {:>12}",

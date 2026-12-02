@@ -462,6 +462,11 @@ where
         }
     }
 
+    /// Advances the runtime's monotonic timestamp without draining events so user input sees current time.
+    pub fn set_timestamp_ms(&mut self, now_ms: u64) {
+        self.last_timestamp_ms = self.last_timestamp_ms.max(now_ms);
+    }
+
     /// Drains pending Session events using the last recorded monotonic timestamp.
     pub fn pump_events(&mut self) -> Result<bool, CoreError> {
         self.pump_events_at(self.last_timestamp_ms)
@@ -489,82 +494,76 @@ where
                         buffer.extend_from_slice(&bytes);
                     }
                     Some(_) => {
-                        if let Some((prev_id, prev_bytes)) =
-                            pending_output.replace((session_id, bytes))
-                        {
-                            record_modified_session(&mut modified_sessions, prev_id);
-                            if let Err(err) =
-                                self.apply_session_output(prev_id, &prev_bytes, now_ms)
-                                && first_error.is_none()
-                            {
-                                first_error = Some(err);
-                            }
-                        }
+                        let flushed = pending_output.replace((session_id, bytes));
+                        self.flush_pending_output(
+                            flushed,
+                            &mut modified_sessions,
+                            now_ms,
+                            &mut first_error,
+                        );
                     }
                     None => {
                         pending_output = Some((session_id, bytes));
                     }
                 },
-                other => {
-                    if let Some((prev_id, prev_bytes)) = pending_output.take() {
-                        record_modified_session(&mut modified_sessions, prev_id);
-                        if let Err(err) = self.apply_session_output(prev_id, &prev_bytes, now_ms)
-                            && first_error.is_none()
-                        {
-                            first_error = Some(err);
-                        }
-                    }
-                    let step_result = match other {
-                        SessionOutputEvent::Exited {
-                            session_id,
-                            exit_code,
-                        } => {
-                            let status = match self.detectors.get_mut(&session_id) {
-                                Some(detector) => detector.on_process_exit(exit_code),
-                                None => status_for_exit_code(exit_code),
-                            };
-                            self.reported_focus.remove(&session_id);
-                            self.idle_shell_sessions.remove(&session_id);
-                            self.last_foreground_job_active.remove(&session_id);
-                            let telemetry_result =
-                                self.clear_session_telemetry(session_id).map(|_| ());
-                            let status_result =
-                                self.sync_session_status(session_id, status).map(|_| ());
-                            telemetry_result.and(status_result)
-                        }
-                        SessionOutputEvent::Error {
-                            session_id,
-                            message,
-                        } => {
-                            let status = match self.detectors.get_mut(&session_id) {
-                                Some(detector) => detector.on_backend_error(),
-                                None => SessionStatus::Error,
-                            };
-                            self.idle_shell_sessions.remove(&session_id);
-                            let _ = self.clear_session_telemetry(session_id);
-                            let _ = self.sync_session_status(session_id, status);
-                            Err(CoreError::backend(format!("session {session_id}"), message))
-                        }
-                        SessionOutputEvent::Output { .. } => Ok(()),
+                SessionOutputEvent::Exited {
+                    session_id,
+                    exit_code,
+                } => {
+                    let flushed = pending_output.take();
+                    self.flush_pending_output(
+                        flushed,
+                        &mut modified_sessions,
+                        now_ms,
+                        &mut first_error,
+                    );
+                    let status = match self.detectors.get_mut(&session_id) {
+                        Some(detector) => detector.on_process_exit(exit_code),
+                        None => status_for_exit_code(exit_code),
                     };
-
-                    if let Err(err) = step_result
+                    self.reported_focus.remove(&session_id);
+                    self.idle_shell_sessions.remove(&session_id);
+                    self.last_foreground_job_active.remove(&session_id);
+                    let telemetry_result = self.clear_session_telemetry(session_id).map(|_| ());
+                    let status_result = self.sync_session_status(session_id, status).map(|_| ());
+                    if let Err(err) = telemetry_result.and(status_result)
                         && first_error.is_none()
                     {
                         first_error = Some(err);
                     }
                 }
+                SessionOutputEvent::Error {
+                    session_id,
+                    message,
+                } => {
+                    let flushed = pending_output.take();
+                    self.flush_pending_output(
+                        flushed,
+                        &mut modified_sessions,
+                        now_ms,
+                        &mut first_error,
+                    );
+                    let status = match self.detectors.get_mut(&session_id) {
+                        Some(detector) => detector.on_backend_error(),
+                        None => SessionStatus::Error,
+                    };
+                    self.idle_shell_sessions.remove(&session_id);
+                    let _ = self.clear_session_telemetry(session_id);
+                    let _ = self.sync_session_status(session_id, status);
+                    if first_error.is_none() {
+                        first_error =
+                            Some(CoreError::backend(format!("session {session_id}"), message));
+                    }
+                }
             }
         }
 
-        if let Some((prev_id, prev_bytes)) = pending_output.take() {
-            record_modified_session(&mut modified_sessions, prev_id);
-            if let Err(err) = self.apply_session_output(prev_id, &prev_bytes, now_ms)
-                && first_error.is_none()
-            {
-                first_error = Some(err);
-            }
-        }
+        self.flush_pending_output(
+            pending_output.take(),
+            &mut modified_sessions,
+            now_ms,
+            &mut first_error,
+        );
 
         for session_id in modified_sessions {
             if let Err(err) = self.reconcile_session_focus(session_id)
@@ -586,6 +585,42 @@ where
         }
     }
 
+    /// Flushes a coalesced per-Session output batch into its terminal engine and records its modification.
+    fn flush_pending_output(
+        &mut self,
+        pending: Option<(SessionId, Vec<u8>)>,
+        modified_sessions: &mut Vec<SessionId>,
+        now_ms: u64,
+        first_error: &mut Option<CoreError>,
+    ) {
+        if let Some((session_id, bytes)) = pending {
+            record_modified_session(modified_sessions, session_id);
+            if let Err(err) = self.apply_session_output(session_id, &bytes, now_ms)
+                && first_error.is_none()
+            {
+                *first_error = Some(err);
+            }
+        }
+    }
+
+    /// Returns `true` when at least one dirty Session is actually eligible for a Layer 2 footer telemetry scan.
+    fn has_actionable_telemetry_dirty(&self) -> bool {
+        self.telemetry_dirty_sessions.iter().any(|session_id| {
+            !self.idle_shell_sessions.contains(session_id)
+                && !self
+                    .detectors
+                    .get(session_id)
+                    .is_some_and(SessionStateDetector::is_exited)
+                && !self.osc_telemetry.get(session_id).is_some_and(|osc| {
+                    osc.context_used_percent.is_some() && osc.active_subagents.is_some()
+                })
+                && self
+                    .terminals
+                    .get(session_id)
+                    .is_some_and(|terminal| matches!(terminal.is_viewport_at_bottom(), Ok(true)))
+        })
+    }
+
     /// Returns the earliest monotonic millisecond timestamp when any silence-debounce or dirty footer telemetry timer becomes due.
     pub fn next_timer_deadline_ms(&self, now_ms: u64) -> Option<u64> {
         let mut earliest: Option<u64> = None;
@@ -599,14 +634,7 @@ where
             }
         }
 
-        let has_pending_footer_telemetry = self.telemetry_dirty_sessions.iter().any(|session_id| {
-            !self.idle_shell_sessions.contains(session_id)
-                && !self
-                    .detectors
-                    .get(session_id)
-                    .is_some_and(SessionStateDetector::is_exited)
-        });
-        if has_pending_footer_telemetry {
+        if self.has_actionable_telemetry_dirty() {
             let telemetry_deadline = self.last_telemetry_poll_ms.map_or(now_ms, |last| {
                 last.saturating_add(TELEMETRY_POLL_INTERVAL_MS)
             });
@@ -822,7 +850,7 @@ where
             .last_telemetry_poll_ms
             .is_none_or(|last| now_ms.saturating_sub(last) >= TELEMETRY_POLL_INTERVAL_MS);
         let should_poll_telemetry =
-            telemetry_interval_elapsed && !self.telemetry_dirty_sessions.is_empty();
+            telemetry_interval_elapsed && self.has_actionable_telemetry_dirty();
         let any_silence_timer_due = self
             .detectors
             .values()
@@ -1109,7 +1137,7 @@ where
             .detectors
             .get(&session_id)
             .is_some_and(SessionStateDetector::is_exited);
-        if !bytes.is_empty() && !is_exited {
+        if !bytes.is_empty() && !is_exited && !self.idle_shell_sessions.contains(&session_id) {
             self.telemetry_dirty_sessions.insert(session_id);
         }
         let mut first_error: Option<CoreError> = None;
@@ -1140,8 +1168,11 @@ where
                 ),
                 TerminalEvent::WorkingDirectoryChanged(pwd) => {
                     if let Some(normalized) = decode_working_directory_path(&pwd) {
-                        self.session_backend
-                            .notify_osc7_working_directory(session_id, now_ms);
+                        self.session_backend.notify_osc7_working_directory(
+                            session_id,
+                            &normalized,
+                            now_ms,
+                        );
                         self.sync_session_working_directory(session_id, normalized)
                             .map(|_| ())
                     } else {

@@ -586,7 +586,7 @@ fn pump_events_coalesces_consecutive_output_chunks_reconciles_focus_once_and_com
     struct SpySessionBackend {
         inner: SimSessionBackend,
         last_prioritized_active: Option<SessionId>,
-        last_osc7_notified: Option<(SessionId, u64)>,
+        last_osc7_notified: Option<(SessionId, String, u64)>,
         metadata_dirty: bool,
     }
 
@@ -626,8 +626,13 @@ fn pump_events_coalesces_consecutive_output_chunks_reconciles_focus_once_and_com
             self.inner.poll_events()
         }
 
-        fn notify_osc7_working_directory(&mut self, session_id: SessionId, now_ms: u64) {
-            self.last_osc7_notified = Some((session_id, now_ms));
+        fn notify_osc7_working_directory(
+            &mut self,
+            session_id: SessionId,
+            working_directory: &str,
+            now_ms: u64,
+        ) {
+            self.last_osc7_notified = Some((session_id, working_directory.to_string(), now_ms));
         }
 
         fn take_metadata_dirty(&mut self) -> bool {
@@ -693,7 +698,11 @@ fn pump_events_coalesces_consecutive_output_chunks_reconciles_focus_once_and_com
     );
     assert_eq!(
         runtime.session_backend().last_osc7_notified,
-        Some((session_id, 1_000))
+        Some((
+            session_id,
+            "/Volumes/Tabletop/Office/code-buddy".to_string(),
+            1_000
+        ))
     );
     assert_eq!(FEED_CALLS.with(|c| c.get()), 1);
     assert_eq!(FOCUS_CHECKS.with(|c| c.get()), 1);
@@ -718,5 +727,48 @@ fn pump_events_coalesces_consecutive_output_chunks_reconciles_focus_once_and_com
         Some(code_buddy_core::SessionStatus::Stopped)
     );
     assert_eq!(runtime.next_timer_deadline_ms(1_050), None);
+    Ok(())
+}
+
+#[test]
+fn set_timestamp_ms_anchors_user_input_and_scrolled_up_telemetry_skips_timer_deadline()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let session_id = runtime.spawn_local_session("Main".into(), None)?;
+    let _ = runtime.pump_events_at(1_000)?;
+
+    runtime.set_timestamp_ms(20_000);
+    runtime.send_raw_input(session_id, b"cargo test\r")?;
+    let deadline_after_enter = runtime.next_timer_deadline_ms(20_000);
+    assert!(
+        deadline_after_enter.is_some_and(|deadline| deadline > 20_000),
+        "expected Enter debounce deadline anchored at set_timestamp_ms(20_000), got {deadline_after_enter:?}"
+    );
+
+    let _ = runtime.pump_events_at(40_000)?;
+    runtime.session_backend_mut().set_liveness(
+        session_id,
+        Some(code_buddy_core::SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+    let _ = runtime.pump_events_at(45_000)?;
+    runtime.scroll_active_viewport(code_buddy_core::TerminalScroll::Delta(-5))?;
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"streaming footer line\r\n".to_vec())?;
+    let _ = runtime.pump_events_at(45_100)?;
+    let _ = runtime.pump_events_at(60_000)?;
+    assert_eq!(
+        runtime.next_timer_deadline_ms(60_000),
+        None,
+        "scrolled-up dirty telemetry must not keep re-arming timer deadlines"
+    );
+
+    runtime.scroll_active_viewport(code_buddy_core::TerminalScroll::Bottom)?;
+    assert!(
+        runtime.next_timer_deadline_ms(60_000).is_some(),
+        "scrolling back to bottom must re-enable the pending dirty footer telemetry deadline"
+    );
     Ok(())
 }
