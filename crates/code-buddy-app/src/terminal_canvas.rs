@@ -833,18 +833,28 @@ mod tests {
 
     #[test]
     fn clamp_menu_origin_respects_custom_menu_height_for_sidebar_context_menu() {
-        let (x, y) = clamp_menu_origin(
+        let max_y =
+            860.0 - crate::theme::SIDEBAR_CONTEXT_MENU_HEIGHT_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX;
+        let (x_at_boundary, y_at_boundary) = clamp_menu_origin(
             240.0,
-            840.0,
+            max_y,
             TERMINAL_CONTEXT_MENU_WIDTH_PX,
             crate::theme::SIDEBAR_CONTEXT_MENU_HEIGHT_PX,
             1360.0,
             860.0,
         );
-        assert_eq!(x, 240.0);
-        assert_eq!(
-            y,
-            860.0 - crate::theme::SIDEBAR_CONTEXT_MENU_HEIGHT_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX
+        assert_eq!(x_at_boundary, 240.0);
+        assert_eq!(y_at_boundary, max_y);
+
+        let (x_past_boundary, y_past_boundary) = clamp_menu_origin(
+            240.0,
+            max_y + 1.0,
+            TERMINAL_CONTEXT_MENU_WIDTH_PX,
+            crate::theme::SIDEBAR_CONTEXT_MENU_HEIGHT_PX,
+            1360.0,
+            860.0,
         );
+        assert_eq!(x_past_boundary, 240.0);
+        assert_eq!(y_past_boundary, max_y);
     }
 }

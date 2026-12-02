@@ -20,8 +20,8 @@ pub(crate) use artifact_webview::{
     ArtifactInputAction, ArtifactInputState, ArtifactPanelHost, render_artifact_tab_content,
 };
 pub(crate) use buddies_sliver::{
-    BuddiesSliverState, BuddyCharacterPickerState, KeepAlivePanelProps,
-    open_buddy_character_picker, render_buddy_character_picker, render_keep_alive_popover,
+    BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
+    KeepAlivePanelProps, render_buddy_character_picker, render_keep_alive_popover,
     select_buddy_species, toggle_buddy_character_picker,
 };
 pub(crate) use sidebar::render_sidebar_panel;

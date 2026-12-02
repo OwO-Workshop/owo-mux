@@ -155,11 +155,7 @@ fn render_inline_buddy_sprite(
         .size(px(BUDDY_SPRITE_LOGICAL_PX))
         .rounded_md()
         .cursor_pointer()
-        .when(is_picker_target, |el| {
-            el.bg(rgb(colors.bg_surface_active))
-                .border_1()
-                .border_color(rgb(colors.border_accent))
-        })
+        .when(is_picker_target, |el| el.bg(rgb(colors.bg_surface_active)))
         .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
         .on_mouse_down(
             MouseButton::Left,
