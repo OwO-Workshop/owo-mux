@@ -1,7 +1,11 @@
-use code_buddy_core::{RightDrawerTab, TerminalRgb, ThemeColors};
+use code_buddy_core::{RightDrawerTab, SidebarMode, TerminalRgb, ThemeColors};
 
 /// Fixed Sidebar Panel width in logical pixels (264 px fits 34 px inline Buddy button, title, host badge, and close button without cramping).
 pub const SIDEBAR_WIDTH_PX: f32 = 264.0;
+/// Fixed Condensed icon-only Sessions rail width in logical pixels (60 px centers 44 px Buddy tiles with 8 px horizontal breathing room).
+pub const SIDEBAR_CONDENSED_WIDTH_PX: f32 = 60.0;
+/// Fixed width/size in logical pixels of centered Session tiles and stacked footer controls inside the 60 px Condensed rail (44 px fits a 32×32 Retina sprite plus 2 px status border with 8 px side gutters).
+pub const SIDEBAR_CONDENSED_TILE_SIZE_PX: f32 = 44.0;
 /// Maximum logical width in pixels of floating GPUI hover tooltips (240 px wraps descriptive copy into compact 1–2 line bubbles).
 pub const TOOLTIP_MAX_WIDTH_PX: f32 = 240.0;
 /// Font size in logical pixels for plain unbordered Sidebar Session status and inline telemetry text (10 px stays crisp at 2× Retina beneath 14 px titles).
@@ -94,6 +98,24 @@ const BT601_BLUE_WEIGHT: u32 = 114;
 /// Denominator scaling BT.601 channel weights back into the `0..=255` luma range.
 const BT601_WEIGHT_DENOMINATOR: u32 = 1_000;
 
+/// Returns the logical pixel width occupied by the Left Sessions Sidebar in `mode`.
+pub const fn sidebar_width_px(mode: SidebarMode) -> f32 {
+    match mode {
+        SidebarMode::Expanded => SIDEBAR_WIDTH_PX,
+        SidebarMode::Condensed => SIDEBAR_CONDENSED_WIDTH_PX,
+        SidebarMode::Hidden => 0.0,
+    }
+}
+
+/// Sanitizes a logical Sidebar width in pixels, returning `sidebar_width_px` when finite and `> 0.0`, or `0.0` otherwise (`RULE-027`).
+pub fn sanitize_sidebar_width_px(sidebar_width_px: f32) -> f32 {
+    if sidebar_width_px.is_finite() && sidebar_width_px > 0.0 {
+        sidebar_width_px
+    } else {
+        0.0
+    }
+}
+
 /// Returns the default logical width in pixels for a unified Right Drawer `tab`.
 pub const fn default_right_drawer_width_px(tab: RightDrawerTab) -> f32 {
     match tab {
@@ -106,12 +128,13 @@ pub const fn default_right_drawer_width_px(tab: RightDrawerTab) -> f32 {
 /// nor the center Terminal (`MIN_TERMINAL_WIDTH_PX`) is crushed below usable bounds.
 ///
 /// Falls back to `default_right_drawer_width_px(fallback_tab)` when `desired_width_px` is non-finite.
+/// Non-finite or negative `sidebar_width_px` values are treated as `0.0`.
 /// On narrow windows where available space falls below `MIN_RIGHT_DRAWER_WIDTH_PX`, preserves `MIN_TERMINAL_WIDTH_PX`.
 pub fn clamp_right_drawer_width_px(
     desired_width_px: f32,
     fallback_tab: RightDrawerTab,
     viewport_width_px: f32,
-    sidebar_visible: bool,
+    sidebar_width_px: f32,
 ) -> f32 {
     let desired = if desired_width_px.is_finite() {
         desired_width_px
@@ -121,11 +144,7 @@ pub fn clamp_right_drawer_width_px(
     if !viewport_width_px.is_finite() || viewport_width_px <= 0.0 {
         return desired.max(MIN_RIGHT_DRAWER_WIDTH_PX);
     }
-    let sidebar_span = if sidebar_visible {
-        SIDEBAR_WIDTH_PX
-    } else {
-        0.0
-    };
+    let sidebar_span = sanitize_sidebar_width_px(sidebar_width_px);
     let max_drawer = (viewport_width_px - sidebar_span - MIN_TERMINAL_WIDTH_PX).max(0.0);
     let min_drawer = MIN_RIGHT_DRAWER_WIDTH_PX.min(max_drawer);
     desired.clamp(min_drawer, max_drawer)
@@ -187,14 +206,14 @@ impl RightPanelResizeState {
         &self,
         tab: RightDrawerTab,
         viewport_width_px: f32,
-        sidebar_visible: bool,
+        sidebar_width_px: f32,
     ) -> f32 {
         let desired = match tab {
             RightDrawerTab::Tickets => self.tickets_width_override_px,
             RightDrawerTab::Artifact => self.artifact_width_override_px,
         }
         .unwrap_or_else(|| default_right_drawer_width_px(tab));
-        clamp_right_drawer_width_px(desired, tab, viewport_width_px, sidebar_visible)
+        clamp_right_drawer_width_px(desired, tab, viewport_width_px, sidebar_width_px)
     }
 
     /// Handles a left mouse-down on the resize divider: double-clicks reset `tab` to its default
@@ -205,7 +224,7 @@ impl RightPanelResizeState {
         pointer_x_px: f32,
         click_count: usize,
         viewport_width_px: f32,
-        sidebar_visible: bool,
+        sidebar_width_px: f32,
     ) -> ResizeDividerMouseDownOutcome {
         if click_count >= RIGHT_DRAWER_RESET_CLICK_COUNT {
             self.active_drag = None;
@@ -216,7 +235,7 @@ impl RightPanelResizeState {
             self.active_drag = None;
             return ResizeDividerMouseDownOutcome::Ignored;
         }
-        let start_width_px = self.resolved_width_px(tab, viewport_width_px, sidebar_visible);
+        let start_width_px = self.resolved_width_px(tab, viewport_width_px, sidebar_width_px);
         self.active_drag = Some(ActiveRightPanelDrag {
             tab,
             start_pointer_x_px: pointer_x_px,
@@ -235,7 +254,7 @@ impl RightPanelResizeState {
         pointer_x_px: f32,
         is_dragging: bool,
         viewport_width_px: f32,
-        sidebar_visible: bool,
+        sidebar_width_px: f32,
     ) -> bool {
         let Some(drag) = self.active_drag else {
             return false;
@@ -248,13 +267,13 @@ impl RightPanelResizeState {
             return false;
         }
         let previous_effective =
-            self.resolved_width_px(drag.tab, viewport_width_px, sidebar_visible);
+            self.resolved_width_px(drag.tab, viewport_width_px, sidebar_width_px);
         let delta_px = drag.start_pointer_x_px - pointer_x_px;
         let next_width_px = clamp_right_drawer_width_px(
             drag.start_width_px + delta_px,
             drag.tab,
             viewport_width_px,
-            sidebar_visible,
+            sidebar_width_px,
         );
         let changed = (next_width_px - previous_effective).abs() > 0.0;
         if changed {
@@ -318,7 +337,7 @@ const fn rgb_from_u32(packed: u32) -> TerminalRgb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use code_buddy_core::{RightDrawerTab, ThemePreset};
+    use code_buddy_core::{RightDrawerTab, SidebarMode, ThemePreset};
 
     fn relative_luminance(rgb: TerminalRgb) -> f64 {
         fn linear(channel: u8) -> f64 {
@@ -360,13 +379,28 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_width_px_maps_all_three_sidebar_modes() {
+        assert_eq!(SIDEBAR_WIDTH_PX, 264.0);
+        assert_eq!(SIDEBAR_CONDENSED_WIDTH_PX, 60.0);
+        assert_eq!(SIDEBAR_CONDENSED_TILE_SIZE_PX, 44.0);
+        assert_eq!(sidebar_width_px(SidebarMode::Expanded), 264.0);
+        assert_eq!(sidebar_width_px(SidebarMode::Condensed), 60.0);
+        assert_eq!(sidebar_width_px(SidebarMode::Hidden), 0.0);
+        assert_eq!(sanitize_sidebar_width_px(SIDEBAR_WIDTH_PX), 264.0);
+        assert_eq!(sanitize_sidebar_width_px(SIDEBAR_CONDENSED_WIDTH_PX), 60.0);
+        for invalid in [0.0, -0.0, -10.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(sanitize_sidebar_width_px(invalid), 0.0);
+        }
+    }
+
+    #[test]
     fn right_drawer_width_sizes_per_tab_and_clamps_on_narrow_windows() {
         let default_resize = RightPanelResizeState::new();
         assert_eq!(
             default_resize.resolved_width_px(
                 RightDrawerTab::Tickets,
                 DEFAULT_WINDOW_WIDTH_PX,
-                true
+                SIDEBAR_WIDTH_PX,
             ),
             TICKETS_PANEL_WIDTH_PX
         );
@@ -374,30 +408,50 @@ mod tests {
             default_resize.resolved_width_px(
                 RightDrawerTab::Artifact,
                 DEFAULT_WINDOW_WIDTH_PX,
-                true,
+                SIDEBAR_WIDTH_PX,
             ),
             ARTIFACT_PANEL_WIDTH_PX
         );
         const { assert!(ARTIFACT_PANEL_WIDTH_PX >= 440.0 && ARTIFACT_PANEL_WIDTH_PX <= 460.0) };
 
         let narrow_viewport = 640.0;
-        let clamped_artifact =
-            default_resize.resolved_width_px(RightDrawerTab::Artifact, narrow_viewport, true);
+        let clamped_artifact = default_resize.resolved_width_px(
+            RightDrawerTab::Artifact,
+            narrow_viewport,
+            SIDEBAR_WIDTH_PX,
+        );
         assert_eq!(
             clamped_artifact,
             narrow_viewport - SIDEBAR_WIDTH_PX - MIN_TERMINAL_WIDTH_PX
         );
+        let condensed_clamped_artifact = default_resize.resolved_width_px(
+            RightDrawerTab::Artifact,
+            narrow_viewport,
+            SIDEBAR_CONDENSED_WIDTH_PX,
+        );
+        assert_eq!(
+            condensed_clamped_artifact,
+            narrow_viewport - SIDEBAR_CONDENSED_WIDTH_PX - MIN_TERMINAL_WIDTH_PX
+        );
+        assert_eq!(
+            condensed_clamped_artifact - clamped_artifact,
+            SIDEBAR_WIDTH_PX - SIDEBAR_CONDENSED_WIDTH_PX
+        );
 
         let clamp_zero_boundary = SIDEBAR_WIDTH_PX + MIN_TERMINAL_WIDTH_PX;
         assert_eq!(
-            default_resize.resolved_width_px(RightDrawerTab::Artifact, clamp_zero_boundary, true),
+            default_resize.resolved_width_px(
+                RightDrawerTab::Artifact,
+                clamp_zero_boundary,
+                SIDEBAR_WIDTH_PX,
+            ),
             0.0
         );
         assert_eq!(
             default_resize.resolved_width_px(
                 RightDrawerTab::Artifact,
                 clamp_zero_boundary + 1.0,
-                true,
+                SIDEBAR_WIDTH_PX,
             ),
             1.0
         );
@@ -405,27 +459,23 @@ mod tests {
             default_resize.resolved_width_px(
                 RightDrawerTab::Artifact,
                 clamp_zero_boundary - 50.0,
-                true,
+                SIDEBAR_WIDTH_PX,
             ),
             0.0
         );
 
         let no_sidebar_exact = ARTIFACT_PANEL_WIDTH_PX + MIN_TERMINAL_WIDTH_PX;
         assert_eq!(
-            default_resize.resolved_width_px(RightDrawerTab::Artifact, no_sidebar_exact, false),
+            default_resize.resolved_width_px(RightDrawerTab::Artifact, no_sidebar_exact, 0.0),
             ARTIFACT_PANEL_WIDTH_PX
         );
         assert_eq!(
-            default_resize.resolved_width_px(
-                RightDrawerTab::Artifact,
-                no_sidebar_exact - 1.0,
-                false,
-            ),
+            default_resize.resolved_width_px(RightDrawerTab::Artifact, no_sidebar_exact - 1.0, 0.0),
             ARTIFACT_PANEL_WIDTH_PX - 1.0
         );
 
         assert_eq!(
-            default_resize.resolved_width_px(RightDrawerTab::Artifact, 0.0, true),
+            default_resize.resolved_width_px(RightDrawerTab::Artifact, 0.0, SIDEBAR_WIDTH_PX),
             ARTIFACT_PANEL_WIDTH_PX
         );
     }
@@ -437,8 +487,11 @@ mod tests {
 
         let wide_max_with_sidebar =
             DEFAULT_WINDOW_WIDTH_PX - SIDEBAR_WIDTH_PX - MIN_TERMINAL_WIDTH_PX;
+        let wide_max_condensed =
+            DEFAULT_WINDOW_WIDTH_PX - SIDEBAR_CONDENSED_WIDTH_PX - MIN_TERMINAL_WIDTH_PX;
         let wide_max_no_sidebar = DEFAULT_WINDOW_WIDTH_PX - MIN_TERMINAL_WIDTH_PX;
         assert!(wide_max_with_sidebar >= DEFAULT_WINDOW_WIDTH_PX * 0.5);
+        assert!(wide_max_condensed > wide_max_with_sidebar);
         assert!(wide_max_no_sidebar >= DEFAULT_WINDOW_WIDTH_PX * 0.5);
 
         assert_eq!(
@@ -446,7 +499,7 @@ mod tests {
                 MIN_RIGHT_DRAWER_WIDTH_PX - 1.0,
                 RightDrawerTab::Tickets,
                 DEFAULT_WINDOW_WIDTH_PX,
-                true,
+                SIDEBAR_WIDTH_PX,
             ),
             MIN_RIGHT_DRAWER_WIDTH_PX
         );
@@ -455,7 +508,7 @@ mod tests {
                 MIN_RIGHT_DRAWER_WIDTH_PX,
                 RightDrawerTab::Tickets,
                 DEFAULT_WINDOW_WIDTH_PX,
-                true,
+                SIDEBAR_WIDTH_PX,
             ),
             MIN_RIGHT_DRAWER_WIDTH_PX
         );
@@ -464,7 +517,7 @@ mod tests {
                 MIN_RIGHT_DRAWER_WIDTH_PX + 1.0,
                 RightDrawerTab::Tickets,
                 DEFAULT_WINDOW_WIDTH_PX,
-                true,
+                SIDEBAR_WIDTH_PX,
             ),
             MIN_RIGHT_DRAWER_WIDTH_PX + 1.0
         );
@@ -473,7 +526,7 @@ mod tests {
                 wide_max_with_sidebar - 1.0,
                 RightDrawerTab::Artifact,
                 DEFAULT_WINDOW_WIDTH_PX,
-                true,
+                SIDEBAR_WIDTH_PX,
             ),
             wide_max_with_sidebar - 1.0
         );
@@ -482,7 +535,7 @@ mod tests {
                 wide_max_with_sidebar,
                 RightDrawerTab::Artifact,
                 DEFAULT_WINDOW_WIDTH_PX,
-                true,
+                SIDEBAR_WIDTH_PX,
             ),
             wide_max_with_sidebar
         );
@@ -491,16 +544,52 @@ mod tests {
                 wide_max_with_sidebar + 1.0,
                 RightDrawerTab::Artifact,
                 DEFAULT_WINDOW_WIDTH_PX,
-                true,
+                SIDEBAR_WIDTH_PX,
             ),
             wide_max_with_sidebar
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                wide_max_condensed - 1.0,
+                RightDrawerTab::Artifact,
+                DEFAULT_WINDOW_WIDTH_PX,
+                SIDEBAR_CONDENSED_WIDTH_PX,
+            ),
+            wide_max_condensed - 1.0
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                wide_max_condensed,
+                RightDrawerTab::Artifact,
+                DEFAULT_WINDOW_WIDTH_PX,
+                SIDEBAR_CONDENSED_WIDTH_PX,
+            ),
+            wide_max_condensed
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                wide_max_condensed + 1.0,
+                RightDrawerTab::Artifact,
+                DEFAULT_WINDOW_WIDTH_PX,
+                SIDEBAR_CONDENSED_WIDTH_PX,
+            ),
+            wide_max_condensed
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                wide_max_condensed + 50.0,
+                RightDrawerTab::Artifact,
+                DEFAULT_WINDOW_WIDTH_PX,
+                SIDEBAR_CONDENSED_WIDTH_PX,
+            ),
+            wide_max_condensed
         );
         assert_eq!(
             clamp_right_drawer_width_px(
                 DEFAULT_WINDOW_WIDTH_PX * 0.5,
                 RightDrawerTab::Artifact,
                 DEFAULT_WINDOW_WIDTH_PX,
-                false,
+                0.0,
             ),
             DEFAULT_WINDOW_WIDTH_PX * 0.5
         );
@@ -513,12 +602,17 @@ mod tests {
                 ARTIFACT_PANEL_WIDTH_PX,
                 RightDrawerTab::Artifact,
                 narrow_viewport,
-                true,
+                SIDEBAR_WIDTH_PX,
             ),
             narrow_max
         );
         assert_eq!(
-            clamp_right_drawer_width_px(100.0, RightDrawerTab::Tickets, narrow_viewport, true),
+            clamp_right_drawer_width_px(
+                100.0,
+                RightDrawerTab::Tickets,
+                narrow_viewport,
+                SIDEBAR_WIDTH_PX,
+            ),
             narrow_max
         );
 
@@ -527,7 +621,7 @@ mod tests {
                 -50.0,
                 RightDrawerTab::Artifact,
                 DEFAULT_WINDOW_WIDTH_PX,
-                false
+                0.0,
             ),
             MIN_RIGHT_DRAWER_WIDTH_PX
         );
@@ -536,7 +630,7 @@ mod tests {
                 0.0,
                 RightDrawerTab::Tickets,
                 DEFAULT_WINDOW_WIDTH_PX,
-                true
+                SIDEBAR_WIDTH_PX,
             ),
             MIN_RIGHT_DRAWER_WIDTH_PX
         );
@@ -545,18 +639,29 @@ mod tests {
                 f32::NAN,
                 RightDrawerTab::Artifact,
                 DEFAULT_WINDOW_WIDTH_PX,
-                true,
+                SIDEBAR_WIDTH_PX,
             ),
             ARTIFACT_PANEL_WIDTH_PX
         );
         assert_eq!(
-            clamp_right_drawer_width_px(600.0, RightDrawerTab::Artifact, f32::NAN, false),
+            clamp_right_drawer_width_px(600.0, RightDrawerTab::Artifact, f32::NAN, 0.0),
             600.0
         );
         assert_eq!(
-            clamp_right_drawer_width_px(100.0, RightDrawerTab::Tickets, 0.0, true),
+            clamp_right_drawer_width_px(100.0, RightDrawerTab::Tickets, 0.0, SIDEBAR_WIDTH_PX),
             MIN_RIGHT_DRAWER_WIDTH_PX
         );
+        for invalid_sidebar in [-20.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                clamp_right_drawer_width_px(
+                    DEFAULT_WINDOW_WIDTH_PX,
+                    RightDrawerTab::Artifact,
+                    DEFAULT_WINDOW_WIDTH_PX,
+                    invalid_sidebar,
+                ),
+                wide_max_no_sidebar
+            );
+        }
     }
 
     #[test]
@@ -564,7 +669,7 @@ mod tests {
         let mut resize = RightPanelResizeState::new();
         assert!(!resize.is_dragging());
         assert_eq!(
-            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, false),
+            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, 0.0),
             ARTIFACT_PANEL_WIDTH_PX
         );
 
@@ -574,7 +679,7 @@ mod tests {
                 904.0,
                 1,
                 DEFAULT_WINDOW_WIDTH_PX,
-                false,
+                0.0,
             ),
             ResizeDividerMouseDownOutcome::StartedDrag
         );
@@ -586,26 +691,30 @@ mod tests {
             904.0 - drag_left_delta,
             true,
             DEFAULT_WINDOW_WIDTH_PX,
-            false,
+            0.0,
         ));
         assert_eq!(
-            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, false),
+            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, 0.0),
             half_split_width
         );
         assert_eq!(
-            resize.resolved_width_px(RightDrawerTab::Tickets, DEFAULT_WINDOW_WIDTH_PX, true),
+            resize.resolved_width_px(
+                RightDrawerTab::Tickets,
+                DEFAULT_WINDOW_WIDTH_PX,
+                SIDEBAR_WIDTH_PX,
+            ),
             TICKETS_PANEL_WIDTH_PX
         );
 
-        assert!(resize.handle_mouse_move(0.0, true, DEFAULT_WINDOW_WIDTH_PX, false));
+        assert!(resize.handle_mouse_move(0.0, true, DEFAULT_WINDOW_WIDTH_PX, 0.0));
         assert_eq!(
-            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, false),
+            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, 0.0),
             DEFAULT_WINDOW_WIDTH_PX - MIN_TERMINAL_WIDTH_PX
         );
 
-        assert!(resize.handle_mouse_move(1400.0, true, DEFAULT_WINDOW_WIDTH_PX, false));
+        assert!(resize.handle_mouse_move(1400.0, true, DEFAULT_WINDOW_WIDTH_PX, 0.0));
         assert_eq!(
-            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, false),
+            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, 0.0),
             MIN_RIGHT_DRAWER_WIDTH_PX
         );
 
@@ -613,7 +722,7 @@ mod tests {
             904.0 - drag_left_delta,
             true,
             DEFAULT_WINDOW_WIDTH_PX,
-            false,
+            0.0,
         ));
         assert!(resize.end_drag());
         assert!(!resize.is_dragging());
@@ -621,7 +730,7 @@ mod tests {
 
         let shrunken_viewport = 800.0;
         assert_eq!(
-            resize.resolved_width_px(RightDrawerTab::Artifact, shrunken_viewport, false),
+            resize.resolved_width_px(RightDrawerTab::Artifact, shrunken_viewport, 0.0),
             shrunken_viewport - MIN_TERMINAL_WIDTH_PX
         );
         assert_eq!(
@@ -630,27 +739,27 @@ mod tests {
                 320.0,
                 1,
                 shrunken_viewport,
-                false,
+                0.0,
             ),
             ResizeDividerMouseDownOutcome::StartedDrag
         );
-        assert!(!resize.handle_mouse_move(280.0, true, shrunken_viewport, false));
-        assert!(!resize.handle_mouse_move(f32::NAN, true, shrunken_viewport, false));
-        assert!(!resize.handle_mouse_move(280.0, true, 0.0, false));
+        assert!(!resize.handle_mouse_move(280.0, true, shrunken_viewport, 0.0));
+        assert!(!resize.handle_mouse_move(f32::NAN, true, shrunken_viewport, 0.0));
+        assert!(!resize.handle_mouse_move(280.0, true, 0.0, 0.0));
         assert!(resize.end_drag());
         assert_eq!(
-            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, false),
+            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, 0.0),
             half_split_width
         );
 
-        assert!(!resize.handle_mouse_move(500.0, true, DEFAULT_WINDOW_WIDTH_PX, false));
+        assert!(!resize.handle_mouse_move(500.0, true, DEFAULT_WINDOW_WIDTH_PX, 0.0));
         assert_eq!(
             resize.handle_divider_mouse_down(
                 RightDrawerTab::Artifact,
                 f32::NAN,
                 1,
                 DEFAULT_WINDOW_WIDTH_PX,
-                false,
+                0.0,
             ),
             ResizeDividerMouseDownOutcome::Ignored
         );
@@ -662,13 +771,13 @@ mod tests {
                 680.0,
                 2,
                 DEFAULT_WINDOW_WIDTH_PX,
-                false,
+                0.0,
             ),
             ResizeDividerMouseDownOutcome::ResetToDefault
         );
         assert!(!resize.is_dragging());
         assert_eq!(
-            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, false),
+            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, 0.0),
             ARTIFACT_PANEL_WIDTH_PX
         );
 
@@ -678,25 +787,37 @@ mod tests {
                 1064.0,
                 1,
                 DEFAULT_WINDOW_WIDTH_PX,
-                true,
+                SIDEBAR_WIDTH_PX,
             ),
             ResizeDividerMouseDownOutcome::StartedDrag
         );
-        assert!(resize.handle_mouse_move(1000.0, true, DEFAULT_WINDOW_WIDTH_PX, true));
+        assert!(resize.handle_mouse_move(1000.0, true, DEFAULT_WINDOW_WIDTH_PX, SIDEBAR_WIDTH_PX,));
         assert_eq!(
-            resize.resolved_width_px(RightDrawerTab::Tickets, DEFAULT_WINDOW_WIDTH_PX, true),
+            resize.resolved_width_px(
+                RightDrawerTab::Tickets,
+                DEFAULT_WINDOW_WIDTH_PX,
+                SIDEBAR_WIDTH_PX,
+            ),
             TICKETS_PANEL_WIDTH_PX + 64.0
         );
-        assert!(resize.handle_mouse_move(950.0, false, DEFAULT_WINDOW_WIDTH_PX, true));
+        assert!(resize.handle_mouse_move(950.0, false, DEFAULT_WINDOW_WIDTH_PX, SIDEBAR_WIDTH_PX,));
         assert!(!resize.is_dragging());
         assert_eq!(
-            resize.resolved_width_px(RightDrawerTab::Tickets, DEFAULT_WINDOW_WIDTH_PX, true),
+            resize.resolved_width_px(
+                RightDrawerTab::Tickets,
+                DEFAULT_WINDOW_WIDTH_PX,
+                SIDEBAR_WIDTH_PX,
+            ),
             TICKETS_PANEL_WIDTH_PX + 64.0
         );
 
         resize.reset_all();
         assert_eq!(
-            resize.resolved_width_px(RightDrawerTab::Tickets, DEFAULT_WINDOW_WIDTH_PX, true),
+            resize.resolved_width_px(
+                RightDrawerTab::Tickets,
+                DEFAULT_WINDOW_WIDTH_PX,
+                SIDEBAR_WIDTH_PX,
+            ),
             TICKETS_PANEL_WIDTH_PX
         );
     }

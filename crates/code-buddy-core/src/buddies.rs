@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::controller::CockpitController;
 use crate::domain::{BuddySpecies, Session, SessionId, SessionStatus};
+use crate::icon_packs::{BuddyIconId, IconPackId, SessionIconContext, normalize_identifier};
 use crate::power::{
     LID_SAFE_BADGE_PREFIX, LID_SAFE_BADGE_SUFFIX, lid_safe_badge_host_name, lid_safe_badge_label,
 };
@@ -83,6 +84,10 @@ impl BuddyPose {
 pub enum BuddyError {
     /// Supplied species string did not match any supported `BuddySpecies`.
     UnknownSpeciesName(String),
+    /// Supplied icon pack string did not match any registered `IconPackId`.
+    UnknownIconPack(String),
+    /// Supplied `"<pack>:<slug>"` or companion name did not match any registered `BuddyIconId`.
+    UnknownIconId(String),
     /// Custom sprite dimensions must be strictly positive and within `MAX_CUSTOM_SPRITE_DIM`.
     InvalidSpriteDimensions { width: u32, height: u32 },
     /// Custom RGBA byte slice length did not equal `width * height * 4`.
@@ -97,6 +102,8 @@ impl fmt::Display for BuddyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownSpeciesName(name) => write!(f, "unknown buddy species: {name}"),
+            Self::UnknownIconPack(pack) => write!(f, "unknown buddy icon pack: {pack}"),
+            Self::UnknownIconId(icon) => write!(f, "unknown buddy icon: {icon}"),
             Self::InvalidSpriteDimensions { width, height } => write!(
                 f,
                 "invalid custom buddy sprite dimensions {width}x{height} (must be 1..={MAX_CUSTOM_SPRITE_DIM})"
@@ -193,19 +200,19 @@ impl CustomSpriteGrid {
     }
 }
 
-/// Optional sprite override stored per Session for MCP customization.
+/// Optional sprite override stored per Session for MCP or Character Picker customization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuddySpriteOverride {
-    /// Render a different built-in Fitness Frenzy species instead of the default rotation.
-    Species(BuddySpecies),
-    /// Render a validated custom RGBA pixel-art grid instead of the built-in species sheet.
+    /// Render a specific built-in icon from any registered Icon Pack instead of the active pack default.
+    Icon(BuddyIconId),
+    /// Render a validated custom RGBA pixel-art grid instead of any built-in pack icon.
     CustomGrid(CustomSpriteGrid),
 }
 
-/// Per-Session sprite and note overrides set via MCP or restored from `sessions.json`.
+/// Per-Session sprite and note overrides set via MCP, picker, or restored from `sessions.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct BuddyCustomization {
-    /// Optional built-in species or custom pixel grid replacing the Session's default Buddy species.
+    /// Optional built-in icon or custom pixel grid replacing the Session's active-pack default.
     sprite_override: Option<BuddySpriteOverride>,
     /// Optional short status note overriding any Ticket-derived Buddy note.
     note_override: Option<String>,
@@ -216,8 +223,10 @@ struct BuddyCustomization {
 pub struct BuddyViewState {
     /// Owning Session identifier for this projected Buddy.
     pub session_id: SessionId,
-    /// Effective built-in Fitness Frenzy species used when `custom_sprite` is `None`.
+    /// Effective Fitness Frenzy species (matches `icon` for Pack 1, or the Session's assigned species for Pack 2+).
     pub species: BuddySpecies,
+    /// Effective built-in icon across all registered Icon Packs used when `custom_sprite` is `None`.
+    pub icon: BuddyIconId,
     /// Validated custom RGBA pixel grid when an agent overrode the Buddy sprite via MCP.
     pub custom_sprite: Option<CustomSpriteGrid>,
     /// Live lifecycle status of the owning Session.
@@ -240,24 +249,41 @@ pub struct BuddyViewState {
 
 /// Pure-Rust Buddy animation and customization controller.
 ///
-/// Consumes `CockpitController` snapshots plus a monotonic `now_ms` value seam (`PROG-039`)
-/// and holds optional per-Session sprite/note overrides for MCP customization.
+/// Consumes `CockpitController` snapshots plus a monotonic `now_ms` value seam (`PROG-039`),
+/// tracks the active workspace `IconPackId`, and holds optional per-Session sprite/note overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuddyStateController {
+    /// Workspace-wide active Icon Pack applied live to all Sessions without an explicit sprite override.
+    active_pack: IconPackId,
     /// Active sprite and note overrides keyed by `SessionId` and pruned when Sessions close.
     customizations: BTreeMap<SessionId, BuddyCustomization>,
 }
 
 impl BuddyStateController {
-    /// Creates a Buddy controller with no overrides.
+    /// Creates a Buddy controller with default `IconPackId::FitnessFrenzy` and no overrides.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Overrides the built-in species displayed for a Session's Buddy.
-    pub fn set_species_override(&mut self, session_id: SessionId, species: BuddySpecies) {
+    /// Returns the currently active workspace Icon Pack applied to non-overridden Sessions.
+    pub const fn active_pack(&self) -> IconPackId {
+        self.active_pack
+    }
+
+    /// Switches the workspace Icon Pack live, immediately re-skinning all non-overridden Sessions.
+    pub fn set_active_pack(&mut self, pack: IconPackId) {
+        self.active_pack = pack;
+    }
+
+    /// Overrides the built-in icon displayed for a Session's Buddy with any registered pack icon.
+    pub fn set_icon_override(&mut self, session_id: SessionId, icon: BuddyIconId) {
         let entry = self.customizations.entry(session_id).or_default();
-        entry.sprite_override = Some(BuddySpriteOverride::Species(species));
+        entry.sprite_override = Some(BuddySpriteOverride::Icon(icon));
+    }
+
+    /// Overrides the built-in species displayed for a Session's Buddy (Pack 1 backward-compatible wrapper).
+    pub fn set_species_override(&mut self, session_id: SessionId, species: BuddySpecies) {
+        self.set_icon_override(session_id, BuddyIconId::FitnessFrenzy(species));
     }
 
     /// Validates and attaches a custom RGBA pixel-art grid for a Session's Buddy.
@@ -274,7 +300,7 @@ impl BuddyStateController {
         Ok(())
     }
 
-    /// Clears any species or custom RGBA sprite override for a Session.
+    /// Clears any built-in icon or custom RGBA sprite override for a Session.
     pub fn clear_sprite_override(&mut self, session_id: SessionId) {
         if let Some(entry) = self.customizations.get_mut(&session_id) {
             entry.sprite_override = None;
@@ -282,6 +308,14 @@ impl BuddyStateController {
                 self.customizations.remove(&session_id);
             }
         }
+    }
+
+    /// Clears every per-Session sprite override across all Sessions while preserving custom notes.
+    pub fn clear_all_sprite_overrides(&mut self) {
+        self.customizations.retain(|_, entry| {
+            entry.sprite_override = None;
+            entry.note_override.is_some()
+        });
     }
 
     /// Sets or clears a compact custom note displayed alongside a Session's Buddy.
@@ -324,16 +358,29 @@ impl BuddyStateController {
         self.customizations.contains_key(&session_id)
     }
 
-    /// Returns the explicit built-in species override stored for `session_id`, if any.
-    pub fn species_override(&self, session_id: SessionId) -> Option<BuddySpecies> {
+    /// Returns whether an explicit icon or custom RGBA sprite override is active for `session_id`.
+    pub fn has_sprite_override(&self, session_id: SessionId) -> bool {
+        self.customizations
+            .get(&session_id)
+            .is_some_and(|entry| entry.sprite_override.is_some())
+    }
+
+    /// Returns the explicit built-in icon override stored for `session_id`, if any.
+    pub fn icon_override(&self, session_id: SessionId) -> Option<BuddyIconId> {
         match self
             .customizations
             .get(&session_id)
             .and_then(|entry| entry.sprite_override.as_ref())
         {
-            Some(BuddySpriteOverride::Species(species)) => Some(*species),
+            Some(BuddySpriteOverride::Icon(icon)) => Some(*icon),
             _ => None,
         }
+    }
+
+    /// Returns the explicit Fitness Frenzy species override stored for `session_id`, if any.
+    pub fn species_override(&self, session_id: SessionId) -> Option<BuddySpecies> {
+        self.icon_override(session_id)
+            .and_then(BuddyIconId::as_fitness_frenzy)
     }
 
     /// Returns the explicit custom Buddy note override stored for `session_id`, if any.
@@ -372,12 +419,12 @@ impl BuddyStateController {
         let mut hash = fnv1a_u64(FNV1A_OFFSET_BASIS, controller.sessions().len() as u64);
         for session in controller.sessions() {
             let buddy = controller.buddy_for_session(session.id);
-            let (species, custom_grid) = self.resolve_species_and_custom_grid(buddy, session.id);
+            let (icon, _species, custom_grid) = self.resolve_icon_and_custom_grid(session, buddy);
             let pose = pose_for_status(session.status);
             let effective_frame = if custom_grid.is_some() {
                 0
             } else {
-                frame_index_for_session(species, session.id, pose, now_ms) as u64
+                frame_index_for_icon_session(icon, session.id, pose, now_ms) as u64
             };
             let pill_source = resolve_pill_label_source(session);
             let note_source = self.resolve_note_source(buddy, session.id, pill_source);
@@ -390,7 +437,7 @@ impl BuddyStateController {
             hash = fnv1a_u64(hash, session.id.raw());
             hash = fnv1a_u64(hash, pose.index() as u64);
             hash = fnv1a_u64(hash, effective_frame);
-            hash = fnv1a_u64(hash, species_index(species) as u64);
+            hash = fnv1a_u64(hash, icon.dense_index() as u64);
             match custom_grid {
                 None => {
                     hash = fnv1a_bytes(hash, &[0]);
@@ -409,21 +456,42 @@ impl BuddyStateController {
         hash
     }
 
-    /// Resolves the effective built-in species and optional borrowed custom sprite grid for `session_id`.
-    fn resolve_species_and_custom_grid(
+    /// Resolves effective built-in icon, backward-compatible species, and optional custom sprite grid
+    /// under priority `CustomGrid > BuddyIconId override > active_pack.resolve_default_icon(...)`.
+    ///
+    /// Clamps raw `SessionId(0)` via `saturating_sub(1)` to slot `0` so synthetic zero IDs never underflow (`PROG-072`).
+    fn resolve_icon_and_custom_grid(
         &self,
+        session: &Session,
         buddy: Option<&crate::domain::Buddy>,
-        session_id: SessionId,
-    ) -> (BuddySpecies, Option<&CustomSpriteGrid>) {
+    ) -> (BuddyIconId, BuddySpecies, Option<&CustomSpriteGrid>) {
         let assigned_species = buddy.map_or(BuddySpecies::Mumbo, |b| b.species);
+        let slot_index = usize::try_from(session.id.raw().saturating_sub(1)).unwrap_or(0);
+        let context = SessionIconContext::from_session(session);
+        let default_icon = self.active_pack.resolve_default_icon(slot_index, &context);
+
         match self
             .customizations
-            .get(&session_id)
+            .get(&session.id)
             .and_then(|c| c.sprite_override.as_ref())
         {
-            Some(BuddySpriteOverride::Species(override_species)) => (*override_species, None),
-            Some(BuddySpriteOverride::CustomGrid(grid)) => (assigned_species, Some(grid)),
-            None => (assigned_species, None),
+            Some(BuddySpriteOverride::CustomGrid(grid)) => (
+                default_icon,
+                default_icon.as_fitness_frenzy().unwrap_or(assigned_species),
+                Some(grid),
+            ),
+            Some(BuddySpriteOverride::Icon(override_icon)) => (
+                *override_icon,
+                override_icon
+                    .as_fitness_frenzy()
+                    .unwrap_or(assigned_species),
+                None,
+            ),
+            None => (
+                default_icon,
+                default_icon.as_fitness_frenzy().unwrap_or(assigned_species),
+                None,
+            ),
         }
     }
 
@@ -486,7 +554,7 @@ impl BuddyStateController {
         now_ms: u64,
     ) -> BuddyViewState {
         let buddy = controller.buddy_for_session(session.id);
-        let (species, custom_grid) = self.resolve_species_and_custom_grid(buddy, session.id);
+        let (icon, species, custom_grid) = self.resolve_icon_and_custom_grid(session, buddy);
         let custom_sprite = custom_grid.cloned();
 
         let pill_source = resolve_pill_label_source(session);
@@ -496,7 +564,7 @@ impl BuddyStateController {
             .map(|src| truncate_with_ellipsis(src, MAX_BUDDY_NOTE_DISPLAY_CHARS));
 
         let pose = pose_for_status(session.status);
-        let frame_index = frame_index_for_session(species, session.id, pose, now_ms);
+        let frame_index = frame_index_for_icon_session(icon, session.id, pose, now_ms);
         let lid_safe_badge = controller
             .hosts()
             .iter()
@@ -506,6 +574,7 @@ impl BuddyStateController {
         BuddyViewState {
             session_id: session.id,
             species,
+            icon,
             custom_sprite,
             status: session.status,
             pose,
@@ -529,29 +598,49 @@ pub const fn pose_for_status(status: SessionStatus) -> BuddyPose {
     }
 }
 
-/// Returns the deterministic animation frame index (`0..species.frame_count()`) at `now_ms`.
-pub const fn frame_index_at(species: BuddySpecies, pose: BuddyPose, now_ms: u64) -> usize {
+/// Returns the deterministic animation frame index (`0..icon.frame_count()`) at `now_ms`.
+pub const fn frame_index_for_icon_at(icon: BuddyIconId, pose: BuddyPose, now_ms: u64) -> usize {
     let duration_ms = pose.frame_duration_ms();
     let step = now_ms / duration_ms;
-    (step % species.frame_count() as u64) as usize
+    (step % icon.frame_count() as u64) as usize
 }
 
-/// Returns the deterministic animation frame index for a specific Session with whole-frame stagger.
+/// Returns the deterministic animation frame index (`0..species.frame_count()`) at `now_ms`.
+pub const fn frame_index_at(species: BuddySpecies, pose: BuddyPose, now_ms: u64) -> usize {
+    frame_index_for_icon_at(BuddyIconId::FitnessFrenzy(species), pose, now_ms)
+}
+
+/// Returns the deterministic animation frame index for a specific Session and `BuddyIconId` with whole-frame stagger.
 ///
 /// Staggering by whole frames instead of milliseconds keeps parallel Buddies on distinct frames
 /// while advancing all sessions in the same pose on shared tick boundaries (avoiding ~60 FPS repaints).
+pub const fn frame_index_for_icon_session(
+    icon: BuddyIconId,
+    session_id: SessionId,
+    pose: BuddyPose,
+    now_ms: u64,
+) -> usize {
+    let frame_count = icon.frame_count() as u64;
+    // Session 1 has zero offset; clamp raw id 0 to slot 0 so stagger never underflows.
+    let stagger_slot = session_id.raw().saturating_sub(1) % frame_count;
+    let step = now_ms / pose.frame_duration_ms();
+    // Wrapping add preserves total monotonicity even near u64::MAX without panicking.
+    (step.wrapping_add(stagger_slot) % frame_count) as usize
+}
+
+/// Returns the deterministic animation frame index for a specific Session with whole-frame stagger.
 pub const fn frame_index_for_session(
     species: BuddySpecies,
     session_id: SessionId,
     pose: BuddyPose,
     now_ms: u64,
 ) -> usize {
-    let frame_count = species.frame_count() as u64;
-    // Session 1 has zero offset; clamp raw id 0 to slot 0 so stagger never underflows.
-    let stagger_slot = session_id.raw().saturating_sub(1) % frame_count;
-    let step = now_ms / pose.frame_duration_ms();
-    // Wrapping add preserves total monotonicity even near u64::MAX without panicking.
-    (step.wrapping_add(stagger_slot) % frame_count) as usize
+    frame_index_for_icon_session(
+        BuddyIconId::FitnessFrenzy(species),
+        session_id,
+        pose,
+        now_ms,
+    )
 }
 
 /// Returns the zero-based index of a `BuddySpecies` matching `BuddySpecies::ALL`.
@@ -575,12 +664,7 @@ pub const fn species_index(species: BuddySpecies) -> usize {
 
 /// Parses a case-insensitive Fitness Frenzy pet name, internal sheet alias, or legacy species alias.
 pub fn parse_species_name(raw_name: &str) -> Result<BuddySpecies, BuddyError> {
-    let normalized: String = raw_name
-        .trim()
-        .chars()
-        .filter(|ch| !matches!(ch, '-' | '_' | ' ' | '.'))
-        .map(|ch| ch.to_ascii_lowercase())
-        .collect();
+    let normalized = normalize_identifier(raw_name);
 
     match normalized.as_str() {
         "mumbo" | "penguin" | "redpanda" => Ok(BuddySpecies::Mumbo),

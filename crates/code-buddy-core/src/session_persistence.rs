@@ -11,6 +11,7 @@ use crate::buddies::{BuddyStateController, parse_species_name};
 use crate::controller::CockpitController;
 use crate::domain::{BuddySpecies, HostId, SessionId, TicketId};
 use crate::error::CoreError;
+use crate::icon_packs::{BuddyIconId, IconPackId};
 use crate::json::{JsonValue, parse_json};
 use crate::runtime::CockpitRuntime;
 use crate::session_backend::SessionBackend;
@@ -40,8 +41,10 @@ pub struct PersistedSession {
     pub working_directory: Option<String>,
     /// Canonical Ticket identifier linked to this Session, if any.
     pub linked_ticket_id: Option<TicketId>,
-    /// Optional built-in Buddy species override saved for this Session.
+    /// Optional built-in Buddy species override saved for this Session (legacy Pack 1 field).
     pub buddy_species: Option<BuddySpecies>,
+    /// Optional cross-pack Buddy icon override (`"<pack>:<slug>"`) saved for this Session.
+    pub buddy_icon: Option<BuddyIconId>,
     /// Optional Buddy status note saved for this Session.
     pub buddy_note: Option<String>,
     /// Whether this Session was the active focused Session when `sessions.json` was written.
@@ -50,11 +53,67 @@ pub struct PersistedSession {
     pub tmux_pane_id: Option<String>,
 }
 
-/// Ordered collection of persisted open Sessions stored in `sessions.json`.
+/// Display mode of the Left Sessions Sidebar (`Expanded` 264 px, `Condensed` 60 px icon rail, or `Hidden` 0 px).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarMode {
+    /// Full 264 px Sessions Sidebar displaying titles, subtitles, hosts, and full footer controls.
+    #[default]
+    Expanded,
+    /// Compact 60 px icon-only Sessions rail displaying Buddy tiles and compact icon footer controls.
+    Condensed,
+    /// Collapsed 0 px Sidebar leaving only the floating top-left restore chip (`»`).
+    Hidden,
+}
+
+impl SidebarMode {
+    /// Returns the stable wire string persisted under `"sidebar_mode"` in `sessions.json`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Expanded => "expanded",
+            Self::Condensed => "condensed",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    /// Parses a trimmed wire string from `sessions.json` into a `SidebarMode`, returning `None` for unknown values.
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "expanded" => Some(Self::Expanded),
+            "condensed" => Some(Self::Condensed),
+            "hidden" => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when the Left Sessions Sidebar is visible on screen (`Expanded` or `Condensed`).
+    pub const fn is_visible(self) -> bool {
+        !matches!(self, Self::Hidden)
+    }
+
+    /// Toggles between `Expanded` and `Condensed`, expanding to `Expanded` if currently `Hidden`.
+    pub const fn toggle_condensed(self) -> Self {
+        match self {
+            Self::Expanded => Self::Condensed,
+            Self::Condensed | Self::Hidden => Self::Expanded,
+        }
+    }
+}
+
+/// Ordered collection of persisted open Sessions and Sidebar display mode stored in `sessions.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PersistedSessionsState {
     /// Persisted Sessions in Sidebar display order.
     pub sessions: Vec<PersistedSession>,
+    /// Persisted Left Sessions Sidebar display mode (`Expanded`, `Condensed`, or `Hidden`).
+    pub sidebar_mode: SidebarMode,
+}
+
+impl PersistedSessionsState {
+    /// Returns `self` with `sidebar_mode` set for fluent builder chaining alongside `capture_persisted_sessions`.
+    pub const fn with_sidebar_mode(mut self, sidebar_mode: SidebarMode) -> Self {
+        self.sidebar_mode = sidebar_mode;
+        self
+    }
 }
 
 /// Typed errors returned when loading, parsing, or atomically saving `sessions.json`.
@@ -117,6 +176,10 @@ pub fn serialize_sessions_state(state: &PersistedSessionsState) -> String {
         "version".into(),
         JsonValue::Integer(i64::from(SESSIONS_SCHEMA_VERSION)),
     );
+    root.insert(
+        "sidebar_mode".into(),
+        JsonValue::String(state.sidebar_mode.as_str().into()),
+    );
     root.insert("sessions".into(), JsonValue::Array(sessions_json));
 
     let mut serialized = JsonValue::Object(root).to_json_string();
@@ -146,6 +209,18 @@ pub fn parse_sessions_state(
         return Err(SessionPersistenceError::UnsupportedVersion(version));
     }
 
+    let sidebar_mode = match root.get("sidebar_mode") {
+        None | Some(JsonValue::Null) => SidebarMode::Expanded,
+        Some(JsonValue::String(raw)) => {
+            SidebarMode::from_wire_str(raw).unwrap_or(SidebarMode::Expanded)
+        }
+        Some(_) => {
+            return Err(SessionPersistenceError::Parse(
+                "sidebar_mode must be a string or null".into(),
+            ));
+        }
+    };
+
     let raw_sessions = root
         .get("sessions")
         .and_then(JsonValue::as_array)
@@ -167,7 +242,10 @@ pub fn parse_sessions_state(
         sessions.push(session);
     }
 
-    Ok(PersistedSessionsState { sessions })
+    Ok(PersistedSessionsState {
+        sessions,
+        sidebar_mode,
+    })
 }
 
 /// Loads and parses `sessions.json`, returning `Ok(None)` when the file does not exist (`PROG-074`).
@@ -303,9 +381,14 @@ where
             live_remote_panes.insert((session.host_id.clone(), pane_id.clone()));
         }
         let buddy = controller.buddy_for_session(session.id);
-        let buddy_species = buddies
-            .species_override(session.id)
-            .or_else(|| buddy.map(|entry| entry.species));
+        let buddy_icon = buddies.icon_override(session.id);
+        let buddy_species = buddies.species_override(session.id).or_else(|| {
+            if buddy_icon.is_none() && buddies.active_pack() == IconPackId::FitnessFrenzy {
+                buddy.map(|entry| entry.species)
+            } else {
+                None
+            }
+        });
         let buddy_note = buddies
             .note_override(session.id)
             .map(ToString::to_string)
@@ -317,6 +400,7 @@ where
             working_directory: session.working_directory.clone(),
             linked_ticket_id: session.linked_ticket_id.clone(),
             buddy_species,
+            buddy_icon,
             buddy_note,
             active: is_active,
             tmux_pane_id,
@@ -342,7 +426,10 @@ where
         sessions.push(preserved);
     }
 
-    PersistedSessionsState { sessions }
+    PersistedSessionsState {
+        sessions,
+        sidebar_mode: SidebarMode::Expanded,
+    }
 }
 
 /// Removes and returns the persisted remote metadata matching `(host_id, tmux_pane_id)`, if present.
@@ -357,7 +444,8 @@ pub fn take_matching_persisted_remote(
     Some(pending_remote.remove(position))
 }
 
-/// Restores saved Buddy species, linked Ticket, and Buddy note metadata onto a newly spawned or adopted Session.
+/// Restores saved cross-pack Buddy icon (taking priority over legacy `buddy_species`), linked Ticket,
+/// and Buddy note metadata onto a newly spawned or adopted Session.
 pub fn apply_restored_session_metadata<S, T>(
     runtime: &mut CockpitRuntime<S, T>,
     buddies: &mut BuddyStateController,
@@ -372,7 +460,9 @@ where
         return Err(CoreError::UnknownSession(session_id));
     }
 
-    if let Some(species) = persisted.buddy_species {
+    if let Some(icon) = persisted.buddy_icon {
+        buddies.set_icon_override(session_id, icon);
+    } else if let Some(species) = persisted.buddy_species {
         let default_species = runtime
             .controller()
             .buddy_for_session(session_id)
@@ -413,6 +503,11 @@ fn persisted_session_to_json(session: &PersistedSession) -> JsonValue {
         "buddy_species".into(),
         optional_string_to_json(session.buddy_species.map(BuddySpecies::slug)),
     );
+    let buddy_icon_wire = session.buddy_icon.map(BuddyIconId::wire_id);
+    map.insert(
+        "buddy_icon".into(),
+        optional_string_to_json(buddy_icon_wire.as_deref()),
+    );
     map.insert(
         "buddy_note".into(),
         optional_string_to_json(session.buddy_note.as_deref()),
@@ -449,8 +544,17 @@ fn parse_persisted_session(
     let working_directory = parse_optional_string(map, "working_directory", index)?;
     let linked_ticket_id =
         parse_optional_string(map, "linked_ticket_id", index)?.map(TicketId::new);
-    let buddy_species = parse_optional_string(map, "buddy_species", index)?
-        .and_then(|raw| parse_species_name(&raw).ok());
+    let raw_buddy_icon = parse_optional_string(map, "buddy_icon", index)?;
+    let buddy_icon = raw_buddy_icon
+        .as_deref()
+        .and_then(|raw| BuddyIconId::parse_wire_id(raw).ok());
+    let has_unrecognized_icon = raw_buddy_icon.is_some() && buddy_icon.is_none();
+    let buddy_species = if has_unrecognized_icon {
+        None
+    } else {
+        parse_optional_string(map, "buddy_species", index)?
+            .and_then(|raw| parse_species_name(&raw).ok())
+    };
     let buddy_note = parse_optional_string(map, "buddy_note", index)?;
     let tmux_pane_id = parse_optional_string(map, "tmux_pane_id", index)?;
     let active = match map.get("active") {
@@ -469,6 +573,7 @@ fn parse_persisted_session(
         working_directory,
         linked_ticket_id,
         buddy_species,
+        buddy_icon,
         buddy_note,
         active,
         tmux_pane_id,

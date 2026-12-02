@@ -14,6 +14,7 @@ pub mod macos_qos;
 mod panels;
 mod remote_tmux;
 mod sidebar_rename;
+pub mod standard_pack;
 mod terminal_canvas;
 mod theme;
 pub mod wakeup;

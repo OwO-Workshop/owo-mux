@@ -1,6 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::artifact_discovery::{
+    ArtifactStreamScanner, DiscoveredArtifact, DiscoveryContext, RawArtifactCandidate,
+    SessionArtifacts, parse_osc8_artifact_candidate, scan_snapshot_wrapped_artifacts,
+};
 use crate::controller::CockpitController;
 use crate::domain::{
     Host, HostId, PanelSlot, RightDrawerTab, SessionId, SessionStatus, SessionTelemetry, Ticket,
@@ -10,7 +14,11 @@ use crate::error::CoreError;
 use crate::input::{
     ClickCursorContext, ClickCursorTrigger, TerminalKeyInput, TerminalMouseEvent,
     TerminalMouseSurface, encode_alt_scroll_bytes, encode_key_input, encode_paste_bytes,
-    plan_click_to_cursor_bytes,
+    encode_primary_screen_cmd_shortcut,
+};
+use crate::prompt_edit::{
+    ClickCursorPlan, PendingCursorMove, PendingCursorResolution, PromptShellState,
+    evaluate_pending_cursor_move, plan_click_cursor_move,
 };
 use crate::selection::TerminalCellPoint;
 use crate::session_backend::{SessionBackend, SessionOutputEvent, SessionSpawnConfig};
@@ -78,8 +86,13 @@ where
     osc_telemetry: HashMap<SessionId, SessionTelemetry>,
     footer_telemetry: HashMap<SessionId, SessionTelemetry>,
     telemetry_dirty_sessions: HashSet<SessionId>,
+    artifact_scanners: HashMap<SessionId, ArtifactStreamScanner>,
+    discovered_artifacts: HashMap<SessionId, SessionArtifacts>,
+    artifact_dirty_sessions: HashSet<SessionId>,
+    next_artifact_seq: u64,
     idle_shell_sessions: HashSet<SessionId>,
     last_foreground_job_active: HashMap<SessionId, bool>,
+    pending_cursor_move: Option<PendingCursorMove>,
     pending_clipboard_write: Option<String>,
     deferred_errors: Vec<CoreError>,
     terminal_factory: TerminalFactory<T>,
@@ -89,6 +102,7 @@ where
     last_liveness_poll_ms: Option<u64>,
     last_working_directory_poll_ms: Option<u64>,
     last_telemetry_poll_ms: Option<u64>,
+    last_artifact_scan_ms: Option<u64>,
 }
 
 impl<S, T> CockpitRuntime<S, T>
@@ -116,8 +130,13 @@ where
             osc_telemetry: HashMap::new(),
             footer_telemetry: HashMap::new(),
             telemetry_dirty_sessions: HashSet::new(),
+            artifact_scanners: HashMap::new(),
+            discovered_artifacts: HashMap::new(),
+            artifact_dirty_sessions: HashSet::new(),
+            next_artifact_seq: 0,
             idle_shell_sessions: HashSet::new(),
             last_foreground_job_active: HashMap::new(),
+            pending_cursor_move: None,
             pending_clipboard_write: None,
             deferred_errors: Vec::new(),
             terminal_factory,
@@ -127,6 +146,7 @@ where
             last_liveness_poll_ms: None,
             last_working_directory_poll_ms: None,
             last_telemetry_poll_ms: None,
+            last_artifact_scan_ms: None,
         }
     }
 
@@ -239,6 +259,7 @@ where
         self.terminals.insert(session_id, terminal);
         self.detectors
             .insert(session_id, SessionStateDetector::new(self.window_focused));
+        self.cancel_pending_cursor_move();
         // Isolate background focus-write failures so an unrelated dying PTY never aborts spawn.
         self.reconcile_all_focus_deferred();
         Ok(session_id)
@@ -265,8 +286,12 @@ where
         self.osc_telemetry.remove(&session_id);
         self.footer_telemetry.remove(&session_id);
         self.telemetry_dirty_sessions.remove(&session_id);
+        self.artifact_scanners.remove(&session_id);
+        self.discovered_artifacts.remove(&session_id);
+        self.artifact_dirty_sessions.remove(&session_id);
         self.idle_shell_sessions.remove(&session_id);
         self.last_foreground_job_active.remove(&session_id);
+        self.cancel_pending_cursor_move();
         let close_result = match self.session_backend.close_session(session_id) {
             Ok(()) | Err(CoreError::UnknownSession(_)) => Ok(()),
             Err(err) => Err(err),
@@ -278,6 +303,7 @@ where
     /// Focuses the given Session and emits DECSET 1004 focus transitions where enabled.
     pub fn focus_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
         self.controller.focus_session(session_id)?;
+        self.cancel_pending_cursor_move();
         self.reconcile_all_focus_deferred();
         Ok(())
     }
@@ -297,6 +323,7 @@ where
         one_based_index: usize,
     ) -> Result<SessionId, CoreError> {
         let target_id = self.controller.focus_session_by_number(one_based_index)?;
+        self.cancel_pending_cursor_move();
         self.reconcile_all_focus_deferred();
         Ok(target_id)
     }
@@ -304,6 +331,7 @@ where
     /// Advances focus to the next Session (`Cmd+Option+Down`).
     pub fn focus_next_session(&mut self) -> Option<SessionId> {
         let target_id = self.controller.focus_next_session()?;
+        self.cancel_pending_cursor_move();
         self.reconcile_all_focus_deferred();
         Some(target_id)
     }
@@ -311,6 +339,7 @@ where
     /// Moves focus to the previous Session (`Cmd+Option+Up`).
     pub fn focus_previous_session(&mut self) -> Option<SessionId> {
         let target_id = self.controller.focus_previous_session()?;
+        self.cancel_pending_cursor_move();
         self.reconcile_all_focus_deferred();
         Some(target_id)
     }
@@ -318,6 +347,7 @@ where
     /// Cycles focus to the next Session needing attention (`Cmd+Shift+U`).
     pub fn focus_next_attention_session(&mut self) -> Option<SessionId> {
         let target_id = self.controller.focus_next_attention_session()?;
+        self.cancel_pending_cursor_move();
         self.reconcile_all_focus_deferred();
         Some(target_id)
     }
@@ -326,6 +356,9 @@ where
     pub fn set_window_focused(&mut self, focused: bool) -> Result<(), CoreError> {
         if self.window_focused == focused {
             return Ok(());
+        }
+        if !focused {
+            self.cancel_pending_cursor_move();
         }
         self.window_focused = focused;
         self.reconcile_all_focus().map(|_| ())
@@ -369,7 +402,9 @@ where
 
     /// Focuses the Session linked to `ticket_id`.
     pub fn focus_ticket_session(&mut self, ticket_id: &TicketId) -> Result<SessionId, CoreError> {
-        self.controller.focus_ticket_session(ticket_id)
+        let target_id = self.controller.focus_ticket_session(ticket_id)?;
+        self.cancel_pending_cursor_move();
+        Ok(target_id)
     }
 
     /// Encodes a keyboard press for the active Session and writes the VT bytes to its PTY.
@@ -380,7 +415,7 @@ where
         Ok(self.send_key_to_session(active_id, input)? > 0)
     }
 
-    /// Encodes a keyboard press for `session_id` (respecting DECCKM application cursor mode) and writes it to its PTY.
+    /// Encodes a keyboard press for `session_id` (respecting DECCKM application cursor mode and primary-screen Cmd line edits) and writes it to its PTY.
     pub fn send_key_to_session(
         &mut self,
         session_id: SessionId,
@@ -389,11 +424,17 @@ where
         if self.controller.session(session_id).is_none() {
             return Err(CoreError::UnknownSession(session_id));
         }
-        let app_cursor = match self.terminals.get(&session_id) {
-            Some(terminal) => terminal.application_cursor_keys_enabled()?,
-            None => false,
+        self.cancel_pending_cursor_move();
+        let (app_cursor, active_screen_is_alternate) = match self.terminals.get(&session_id) {
+            Some(terminal) => (
+                terminal.application_cursor_keys_enabled()?,
+                terminal.active_screen_is_alternate()?,
+            ),
+            None => (false, false),
         };
-        let Some(bytes) = encode_key_input(input, app_cursor) else {
+        let Some(bytes) = encode_key_input(input, app_cursor)
+            .or_else(|| encode_primary_screen_cmd_shortcut(input, active_screen_is_alternate))
+        else {
             return Ok(0);
         };
         self.write_user_input(session_id, &bytes)?;
@@ -437,6 +478,7 @@ where
 
     /// Scrolls the active Session's terminal viewport.
     pub fn scroll_active_viewport(&mut self, scroll: TerminalScroll) -> Result<(), CoreError> {
+        self.cancel_pending_cursor_move();
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(());
         };
@@ -492,6 +534,7 @@ where
         event: &TerminalMouseEvent,
         surface: TerminalMouseSurface,
     ) -> Result<bool, CoreError> {
+        self.cancel_pending_cursor_move();
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(false);
         };
@@ -515,6 +558,7 @@ where
         surface: TerminalMouseSurface,
         steps: usize,
     ) -> Result<bool, CoreError> {
+        self.cancel_pending_cursor_move();
         if steps == 0 {
             return Ok(false);
         }
@@ -537,6 +581,7 @@ where
     ///
     /// Returns `Ok(true)` when `ALT_SCROLL` handled the scroll and wrote arrow bytes to the active PTY.
     pub fn send_alt_scroll_to_active(&mut self, delta_lines: isize) -> Result<bool, CoreError> {
+        self.cancel_pending_cursor_move();
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(false);
         };
@@ -558,41 +603,72 @@ where
         Ok(true)
     }
 
-    /// Synthesizes safe Left/Right cursor-movement arrows for a click on the active Session's prompt line.
+    /// Returns `true` when a 2-phase click-to-cursor move is awaiting the next PTY redraw.
+    pub const fn has_pending_cursor_move(&self) -> bool {
+        self.pending_cursor_move.is_some()
+    }
+
+    /// Cancels any in-flight 2-phase click-to-cursor move immediately without writing to the PTY.
+    pub fn cancel_pending_cursor_move(&mut self) {
+        self.pending_cursor_move = None;
+    }
+
+    /// Synthesizes safe immediate or 2-phase cursor-movement arrows for a click inside the active Session's prompt region.
     ///
-    /// When the Session emits OSC 133 shell integration, `PlainClick` additionally requires
-    /// `cursor_at_prompt() == true` so clicking during a running command never injects arrows into stdin;
-    /// `OptionClick` acts as an explicit override while still enforcing all hard safety gates.
+    /// Supports Layer 1 (OSC 133), Layer 2 (verified TUI prompt box with located hardware or unique
+    /// single-grapheme inverse software cursor, even after parent-shell `OSC 133;C`), and Layer 3
+    /// (`Option+Click` or non-OSC-133 same-logical-line fallback) while blocking `PlainClick` on
+    /// non-prompt running commands.
     pub fn click_to_position_active_cursor(
         &mut self,
         target: TerminalCellPoint,
         snapshot: &TerminalSnapshot,
         trigger: ClickCursorTrigger,
     ) -> Result<bool, CoreError> {
+        self.cancel_pending_cursor_move();
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(false);
         };
         let Some(terminal) = self.terminals.get(&active_id) else {
             return Ok(false);
         };
-        if trigger == ClickCursorTrigger::PlainClick
-            && self.shell_integration_sessions.contains(&active_id)
-            && !terminal.cursor_at_prompt()?
-        {
+        let shell_state = PromptShellState {
+            shell_integration_active: self.shell_integration_sessions.contains(&active_id),
+            cursor_at_prompt: terminal.cursor_at_prompt()?,
+        };
+        let context = build_click_cursor_context(terminal)?;
+        let Some(plan) = plan_click_cursor_move(
+            active_id,
+            snapshot,
+            target,
+            trigger,
+            context,
+            shell_state,
+            self.last_timestamp_ms,
+        ) else {
             return Ok(false);
+        };
+        match plan {
+            ClickCursorPlan::Immediate(bytes) => {
+                if bytes.is_empty() {
+                    return Ok(false);
+                }
+                self.session_backend.write_input(active_id, &bytes)?;
+                Ok(true)
+            }
+            ClickCursorPlan::TwoPhase {
+                initial_bytes,
+                pending,
+            } => {
+                if initial_bytes.is_empty() {
+                    return Ok(false);
+                }
+                self.session_backend
+                    .write_input(active_id, &initial_bytes)?;
+                self.pending_cursor_move = Some(pending);
+                Ok(true)
+            }
         }
-        let context = ClickCursorContext {
-            mouse_tracking_enabled: terminal.mouse_tracking_enabled()?,
-            active_screen_is_alternate: terminal.active_screen_is_alternate()?,
-            viewport_is_active: terminal.viewport_is_active()?,
-            application_cursor_keys: terminal.application_cursor_keys_enabled()?,
-            cursor_pending_wrap: terminal.cursor_pending_wrap()?,
-        };
-        let Some(bytes) = plan_click_to_cursor_bytes(snapshot, target, context) else {
-            return Ok(false);
-        };
-        self.session_backend.write_input(active_id, &bytes)?;
-        Ok(true)
     }
 
     /// Updates viewport dimensions across every active terminal engine and live PTY backend.
@@ -600,6 +676,7 @@ where
         if self.viewport_size == new_size {
             return Ok(());
         }
+        self.cancel_pending_cursor_move();
 
         let session_ids: Vec<SessionId> = self
             .controller
@@ -718,6 +795,10 @@ where
                     if active_session_id == Some(session_id) {
                         outcome.active_terminal_dirty = true;
                     }
+                    if self.flush_session_artifact_scanner(session_id) {
+                        outcome.chrome_dirty = true;
+                    }
+                    self.artifact_dirty_sessions.remove(&session_id);
                     let status = match self.detectors.get_mut(&session_id) {
                         Some(detector) => detector.on_process_exit(exit_code),
                         None => status_for_exit_code(exit_code),
@@ -725,6 +806,13 @@ where
                     self.reported_focus.remove(&session_id);
                     self.idle_shell_sessions.remove(&session_id);
                     self.last_foreground_job_active.remove(&session_id);
+                    if self
+                        .pending_cursor_move
+                        .as_ref()
+                        .is_some_and(|pending| pending.session_id == session_id)
+                    {
+                        self.cancel_pending_cursor_move();
+                    }
                     let telemetry_result = self.clear_session_telemetry(session_id);
                     let status_result = self.sync_session_status(session_id, status);
                     if matches!(telemetry_result, Ok(true)) || matches!(status_result, Ok(true)) {
@@ -752,11 +840,20 @@ where
                         outcome.active_terminal_dirty = true;
                     }
                     outcome.chrome_dirty = true;
+                    let _ = self.flush_session_artifact_scanner(session_id);
+                    self.artifact_dirty_sessions.remove(&session_id);
                     let status = match self.detectors.get_mut(&session_id) {
                         Some(detector) => detector.on_backend_error(),
                         None => SessionStatus::Error,
                     };
                     self.idle_shell_sessions.remove(&session_id);
+                    if self
+                        .pending_cursor_move
+                        .as_ref()
+                        .is_some_and(|pending| pending.session_id == session_id)
+                    {
+                        self.cancel_pending_cursor_move();
+                    }
                     let _ = self.clear_session_telemetry(session_id);
                     let _ = self.sync_session_status(session_id, status);
                     if first_error.is_none() {
@@ -774,6 +871,12 @@ where
             &mut outcome,
             &mut first_error,
         );
+
+        match self.advance_pending_cursor_move(&modified_sessions, now_ms) {
+            Ok(wrote_phase2) => outcome.active_terminal_dirty |= wrote_phase2,
+            Err(err) if first_error.is_none() => first_error = Some(err),
+            Err(_) => {}
+        }
 
         for session_id in modified_sessions {
             match self.reconcile_session_focus(session_id) {
@@ -805,7 +908,9 @@ where
         first_error: &mut Option<CoreError>,
     ) {
         if let Some((session_id, bytes)) = pending {
-            record_modified_session(modified_sessions, session_id);
+            if !bytes.is_empty() {
+                record_modified_session(modified_sessions, session_id);
+            }
             match self.apply_session_output(session_id, &bytes, now_ms) {
                 Ok(chrome_changed) => outcome.chrome_dirty |= chrome_changed,
                 Err(err) if first_error.is_none() => *first_error = Some(err),
@@ -832,7 +937,35 @@ where
         })
     }
 
-    /// Returns the earliest monotonic millisecond timestamp when any silence-debounce or dirty footer telemetry timer becomes due.
+    /// Returns `true` when the active visible Session is dirty and eligible for a focused Layer 2 wrapped-artifact scan.
+    fn has_actionable_artifact_dirty(&self) -> bool {
+        if !self.window_focused {
+            return false;
+        }
+        let Some(active_id) = self.controller.active_session_id() else {
+            return false;
+        };
+        self.artifact_dirty_sessions.contains(&active_id)
+            && !self
+                .detectors
+                .get(&active_id)
+                .is_some_and(SessionStateDetector::is_exited)
+            && self.terminals.contains_key(&active_id)
+    }
+
+    /// Returns `true` when the active visible Session has a Layer 2 wrapped-artifact viewport scan due at `now_ms`.
+    ///
+    /// Allows `CockpitShell` to release its cached `Arc<TerminalSnapshot>` right before the scan so
+    /// `GhosttyTerminalBackend::snapshot_shared` mutates in place (`Arc::make_mut`, `strong_count == 1`) with zero grid clone (`#67`).
+    pub fn is_active_artifact_viewport_scan_due(&self, now_ms: u64) -> bool {
+        self.has_actionable_artifact_dirty()
+            && self
+                .last_artifact_scan_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= TELEMETRY_POLL_INTERVAL_MS)
+    }
+
+    /// Returns the earliest monotonic millisecond timestamp when any silence-debounce, dirty footer telemetry,
+    /// active wrapped-artifact, or pending cursor-move timer becomes due.
     pub fn next_timer_deadline_ms(&self, now_ms: u64) -> Option<u64> {
         let mut earliest: Option<u64> = None;
 
@@ -855,7 +988,70 @@ where
             });
         }
 
+        if self.has_actionable_artifact_dirty() {
+            let artifact_deadline = self.last_artifact_scan_ms.map_or(now_ms, |last| {
+                last.saturating_add(TELEMETRY_POLL_INTERVAL_MS)
+            });
+            earliest = Some(match earliest {
+                Some(current) => current.min(artifact_deadline),
+                None => artifact_deadline,
+            });
+        }
+
+        if let Some(pending) = &self.pending_cursor_move {
+            earliest = Some(match earliest {
+                Some(current) => current.min(pending.deadline_ms),
+                None => pending.deadline_ms,
+            });
+        }
+
         earliest
+    }
+
+    /// Completes, waits through unrelated redraws, expires, or cleanly aborts an in-flight Phase 2 cursor move once its Session redraws.
+    fn advance_pending_cursor_move(
+        &mut self,
+        modified_sessions: &[SessionId],
+        now_ms: u64,
+    ) -> Result<bool, CoreError> {
+        let Some(pending_ref) = self.pending_cursor_move.as_ref() else {
+            return Ok(false);
+        };
+        if now_ms >= pending_ref.deadline_ms
+            || self.controller.active_session_id() != Some(pending_ref.session_id)
+        {
+            self.cancel_pending_cursor_move();
+            return Ok(false);
+        }
+        if !modified_sessions.contains(&pending_ref.session_id) {
+            return Ok(false);
+        }
+
+        let Some(pending) = self.pending_cursor_move.clone() else {
+            return Ok(false);
+        };
+        let Some(terminal) = self.terminals.get_mut(&pending.session_id) else {
+            self.cancel_pending_cursor_move();
+            return Ok(false);
+        };
+        let context = build_click_cursor_context(terminal)?;
+        let snapshot = terminal.snapshot_shared()?;
+        match evaluate_pending_cursor_move(&pending, &snapshot, context, now_ms) {
+            PendingCursorResolution::Complete(bytes) => {
+                self.cancel_pending_cursor_move();
+                if bytes.is_empty() {
+                    return Ok(false);
+                }
+                self.session_backend
+                    .write_input(pending.session_id, &bytes)?;
+                Ok(true)
+            }
+            PendingCursorResolution::Waiting => Ok(false),
+            PendingCursorResolution::Abort => {
+                self.cancel_pending_cursor_move();
+                Ok(false)
+            }
+        }
     }
 
     /// Immediately probes the active Session's OS/transport working directory without waiting for the poll interval.
@@ -961,6 +1157,69 @@ where
     /// Takes the latest pending write-only OSC 52 clipboard payload emitted by the active Session.
     pub fn take_pending_clipboard_write(&mut self) -> Option<String> {
         self.pending_clipboard_write.take()
+    }
+
+    /// Returns discovered chat artifacts for `session_id` ordered newest-first.
+    pub fn session_artifacts(&self, session_id: SessionId) -> &[DiscoveredArtifact] {
+        self.discovered_artifacts
+            .get(&session_id)
+            .map_or(&[], SessionArtifacts::items)
+    }
+
+    /// Returns discovered chat artifacts for the currently active Session ordered newest-first.
+    pub fn active_session_artifacts(&self) -> &[DiscoveredArtifact] {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return &[];
+        };
+        self.session_artifacts(active_id)
+    }
+
+    /// Returns the number of discovered chat artifacts tracked for the currently active Session.
+    pub fn active_session_artifact_count(&self) -> usize {
+        self.active_session_artifacts().len()
+    }
+
+    /// Returns discovered chat artifacts across all open Sessions ordered newest-first by sequence number.
+    pub fn all_discovered_artifacts(&self) -> Vec<DiscoveredArtifact> {
+        let mut all: Vec<DiscoveredArtifact> = self
+            .discovered_artifacts
+            .values()
+            .flat_map(|store| store.items().iter().cloned())
+            .collect();
+        all.sort_by_key(|item| std::cmp::Reverse(item.last_seen_seq));
+        all
+    }
+
+    /// Returns the total count of discovered chat artifacts across all open Sessions.
+    pub fn total_discovered_artifact_count(&self) -> usize {
+        self.discovered_artifacts
+            .values()
+            .map(SessionArtifacts::len)
+            .sum()
+    }
+
+    /// Clears all discovered chat artifacts for `session_id`, returning `true` when any item was removed.
+    pub fn clear_session_artifacts(&mut self, session_id: SessionId) -> bool {
+        self.discovered_artifacts
+            .get_mut(&session_id)
+            .is_some_and(SessionArtifacts::clear)
+    }
+
+    /// Clears all discovered chat artifacts for the currently active Session.
+    pub fn clear_active_session_artifacts(&mut self) -> bool {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return false;
+        };
+        self.clear_session_artifacts(active_id)
+    }
+
+    /// Clears all discovered chat artifacts across every open Session.
+    pub fn clear_all_discovered_artifacts(&mut self) -> bool {
+        let mut cleared_any = false;
+        for store in self.discovered_artifacts.values_mut() {
+            cleared_any |= store.clear();
+        }
+        cleared_any
     }
 
     /// Returns a mutable reference to the active Session's terminal backend, if any Session is focused.
@@ -1092,6 +1351,7 @@ where
             .is_none_or(|last| now_ms.saturating_sub(last) >= TELEMETRY_POLL_INTERVAL_MS);
         let should_poll_telemetry =
             telemetry_interval_elapsed && self.has_actionable_telemetry_dirty();
+        let should_poll_artifact_viewport = self.is_active_artifact_viewport_scan_due(now_ms);
         let any_silence_timer_due = self
             .detectors
             .values()
@@ -1100,6 +1360,7 @@ where
         if !should_poll_liveness
             && !should_poll_working_directory
             && !should_poll_telemetry
+            && !should_poll_artifact_viewport
             && !any_silence_timer_due
         {
             return Ok(false);
@@ -1119,8 +1380,10 @@ where
             .map(|session| session.id)
             .collect();
 
+        let active_session_id = self.controller.active_session_id();
         let mut changed = false;
         let mut ran_telemetry_poll = false;
+        let mut ran_artifact_scan = false;
         let mut first_error: Option<CoreError> = None;
         for session_id in session_ids {
             let is_exited = self
@@ -1176,6 +1439,15 @@ where
                 }
             }
 
+            if should_poll_artifact_viewport && active_session_id == Some(session_id) {
+                ran_artifact_scan = true;
+                match self.poll_session_artifact_viewport(session_id) {
+                    Ok(updated) => changed |= updated,
+                    Err(err) if first_error.is_none() => first_error = Some(err),
+                    Err(_) => {}
+                }
+            }
+
             let next_status = {
                 let Some(detector) = self.detectors.get_mut(&session_id) else {
                     continue;
@@ -1195,6 +1467,9 @@ where
 
         if ran_telemetry_poll {
             self.last_telemetry_poll_ms = Some(now_ms);
+        }
+        if ran_artifact_scan {
+            self.last_artifact_scan_ms = Some(now_ms);
         }
 
         match first_error {
@@ -1345,8 +1620,75 @@ where
         self.sync_session_telemetry(session_id)
     }
 
+    /// Scans soft-wrapped logical viewport lines of a dirty focused active Session for Layer 2 chat artifacts.
+    fn poll_session_artifact_viewport(&mut self, session_id: SessionId) -> Result<bool, CoreError> {
+        if !self.window_focused
+            || self.controller.active_session_id() != Some(session_id)
+            || !self.artifact_dirty_sessions.remove(&session_id)
+        {
+            return Ok(false);
+        }
+        let Some(terminal) = self.terminals.get_mut(&session_id) else {
+            return Ok(false);
+        };
+        let snapshot = terminal.snapshot_shared()?;
+        let mut candidates = Vec::new();
+        scan_snapshot_wrapped_artifacts(&snapshot, &mut candidates);
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.record_discovered_candidates(session_id, candidates, false))
+    }
+
+    /// Flushes any trailing non-newline-terminated line buffered in `session_id`'s stream scanner before exit.
+    fn flush_session_artifact_scanner(&mut self, session_id: SessionId) -> bool {
+        let Some(scanner) = self.artifact_scanners.get_mut(&session_id) else {
+            return false;
+        };
+        let mut trailing = Vec::new();
+        scanner.flush_pending(&mut trailing);
+        if trailing.is_empty() {
+            return false;
+        }
+        self.record_discovered_candidates(session_id, trailing, true)
+    }
+
+    /// Records extracted artifact candidates into `session_id`'s bounded deduplicated ring buffer.
+    fn record_discovered_candidates(
+        &mut self,
+        session_id: SessionId,
+        candidates: Vec<RawArtifactCandidate>,
+        promote_existing: bool,
+    ) -> bool {
+        let Some((session_host_id, working_directory)) = self
+            .controller
+            .session(session_id)
+            .map(|session| (session.host_id.clone(), session.working_directory.clone()))
+        else {
+            return false;
+        };
+        let store = self.discovered_artifacts.entry(session_id).or_default();
+        let context = DiscoveryContext {
+            session_id,
+            session_host_id: &session_host_id,
+            local_host_id: &self.local_host_id,
+            working_directory: working_directory.as_deref(),
+        };
+        let mut changed = false;
+        for candidate in candidates {
+            changed |= store.record(
+                candidate,
+                context,
+                &mut self.next_artifact_seq,
+                promote_existing,
+            );
+        }
+        changed
+    }
+
     /// Writes raw user bytes to `session_id`, snapping scrollback to the live prompt and clearing `NeedsAttention`.
     fn write_user_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
+        self.cancel_pending_cursor_move();
         self.session_backend.write_input(session_id, bytes)?;
         if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
             self.idle_shell_sessions.remove(&session_id);
@@ -1380,11 +1722,26 @@ where
             .detectors
             .get(&session_id)
             .is_some_and(SessionStateDetector::is_exited);
-        if !bytes.is_empty() && !is_exited && !self.idle_shell_sessions.contains(&session_id) {
-            self.telemetry_dirty_sessions.insert(session_id);
+        if !bytes.is_empty() && !is_exited {
+            self.artifact_dirty_sessions.insert(session_id);
+            if !self.idle_shell_sessions.contains(&session_id) {
+                self.telemetry_dirty_sessions.insert(session_id);
+            }
         }
         let mut chrome_changed = false;
         let mut first_error: Option<CoreError> = None;
+
+        if !bytes.is_empty() {
+            let mut stream_candidates = Vec::new();
+            self.artifact_scanners
+                .entry(session_id)
+                .or_default()
+                .feed(bytes, &mut stream_candidates);
+            if !stream_candidates.is_empty() {
+                chrome_changed |=
+                    self.record_discovered_candidates(session_id, stream_candidates, true);
+            }
+        }
 
         // Record Layer 3 byte activity before Layer 1 terminal events so completion markers win the chunk.
         if let Some(detector) = self.detectors.get_mut(&session_id) {
@@ -1461,6 +1818,13 @@ where
                     self.shell_integration_sessions.insert(session_id);
                     Ok(false)
                 }
+                TerminalEvent::HyperlinkDiscovered(uri) => {
+                    if let Some(candidate) = parse_osc8_artifact_candidate(&uri) {
+                        Ok(self.record_discovered_candidates(session_id, vec![candidate], true))
+                    } else {
+                        Ok(false)
+                    }
+                }
                 TerminalEvent::TitleChanged(_)
                 | TerminalEvent::Bell
                 | TerminalEvent::DesktopNotification { .. }
@@ -1479,6 +1843,19 @@ where
             None => Ok(chrome_changed),
         }
     }
+}
+
+/// Queries live terminal safety-gate flags into a `ClickCursorContext` (`RULE-027`).
+fn build_click_cursor_context<T: TerminalBackend>(
+    terminal: &T,
+) -> Result<ClickCursorContext, CoreError> {
+    Ok(ClickCursorContext {
+        mouse_tracking_enabled: terminal.mouse_tracking_enabled()?,
+        active_screen_is_alternate: terminal.active_screen_is_alternate()?,
+        viewport_is_active: terminal.viewport_is_active()?,
+        application_cursor_keys: terminal.application_cursor_keys_enabled()?,
+        cursor_pending_wrap: terminal.cursor_pending_wrap()?,
+    })
 }
 
 /// Inserts `session_id` into `modified` at most once per pump tick without hashing overhead.

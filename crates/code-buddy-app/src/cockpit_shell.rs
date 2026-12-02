@@ -12,26 +12,29 @@ use std::time::{Duration, Instant};
 
 use code_buddy_core::{
     ActiveRepoResolution, AmbientSliverState, ArtifactResolver, ArtifactStateSnapshot,
-    ArtifactTarget, BuddySpecies, ClickCursorTrigger, CockpitController, CockpitRuntime,
-    CockpitStateSnapshot, CodeBuddyConfig, ControlCommand, ControlError, CoreError, CycleDirection,
+    ArtifactTarget, BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController,
+    CockpitRuntime, CockpitStateSnapshot, CodeBuddyConfig, ControlCommand, ControlError, CoreError,
+    CycleDirection, DiscoveredArtifact, DiscoveredArtifactSource, DiscoveredArtifactTarget,
     DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget, Host,
-    HostConnectionStatus, HostId, HostKind, JsonValue, KeepAliveController, KeyModifiers,
-    LayoutPreset, McpConfig, McpPolicy, PaletteActionKind, PaletteArtifactAction, PaletteCategory,
-    PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter, PanelSlot,
-    PersistedSession, PopoverAction, PumpOutcome, RegisteredWasmPanel, RemoteHostConfig, RepoSlug,
-    RightDrawerTab, SessionBackend, SessionId, SessionStatus, SmartCopyTarget,
-    TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalKeyInput, TerminalMouseAction,
-    TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
-    ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase, TicketsConfig,
-    TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command,
-    apply_layout_to_runtime, apply_restored_session_metadata, artifact_kind_wire_name,
-    capture_persisted_sessions, decode_working_directory_path, default_ambient_state_path,
-    default_sessions_state_path, execute_get_session_status, execute_list_sessions,
-    execute_read_terminal, execute_send_keys, execute_set_theme, extract_logical_line_at,
-    extract_word_at, format_dropped_paths, format_shell_path, group_tickets, is_safe_openable_url,
-    is_ticket_sync_stale, is_valid_agent_command, load_ambient_state, load_sessions_state,
-    match_configured_repo_for_dir, merge_repo_ticket_records, plan_worktree_dispatch,
-    resolve_active_session_repo, resolve_restored_working_directory, resolve_smart_copy_target,
+    HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
+    KeyModifiers, LayoutPreset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy,
+    PaletteActionKind, PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind,
+    PaletteKeyAction, PalettePrefixFilter, PanelSlot, PersistedSession, PopoverAction, PumpOutcome,
+    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
+    SessionStatus, SidebarMode, SmartCopyTarget, TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend,
+    TerminalKeyInput, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent, TerminalScroll,
+    TerminalSize, TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
+    TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command,
+    apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
+    artifact_kind_wire_name, capture_persisted_sessions, decode_working_directory_path,
+    default_ambient_state_path, default_sessions_state_path, encode_primary_screen_cmd_shortcut,
+    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
+    execute_set_theme, extract_logical_line_at, extract_word_at, file_url_to_renderable_path,
+    format_dropped_paths, format_shell_path, group_tickets, is_renderable_artifact_path_candidate,
+    is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command, load_ambient_state,
+    load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
+    normalize_renderable_artifact_path, plan_worktree_dispatch, resolve_active_session_repo,
+    resolve_relative_artifact_path, resolve_restored_working_directory, resolve_smart_copy_target,
     resolve_target_session_id, save_ambient_state_atomic, save_sessions_state_atomic,
     serialize_attention_result, serialize_close_result, serialize_cockpit_state,
     serialize_cycle_result, serialize_dispatch_launcher_payload, serialize_dispatch_result,
@@ -59,11 +62,13 @@ use crate::macos_power::{MacOsPowerAssertion, probe_macos_power_environment};
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
 use crate::panels::{
     AmbientFooterProps, AmbientSliverHost, ArtifactInputAction, ArtifactInputState,
-    ArtifactPanelHost, BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
+    ArtifactListProps, ArtifactListScope, ArtifactListViewState, ArtifactPanelHost,
+    BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
     CommandPaletteState, KeepAlivePanelProps, RightDrawerProps, SidebarRestoreChipState,
-    TicketsPanelState, render_ambient_sliver, render_buddy_character_picker,
+    TicketsPanelState, active_builtin_icon_for_session, apply_buddy_picker_sprite,
+    format_remote_artifact_notice, render_ambient_sliver, render_buddy_character_picker,
     render_command_palette, render_keep_alive_popover, render_right_drawer, render_sidebar_panel,
-    render_sidebar_restore_chip, select_buddy_species, toggle_buddy_character_picker,
+    render_sidebar_restore_chip, select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
@@ -79,7 +84,7 @@ use crate::terminal_canvas::{
 };
 use crate::theme::{
     ResizeDividerMouseDownOutcome, RightPanelResizeState, SIDEBAR_CONTEXT_MENU_HEIGHT_PX,
-    TERMINAL_CONTEXT_MENU_WIDTH_PX, TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX,
+    TERMINAL_CONTEXT_MENU_WIDTH_PX, TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX, sidebar_width_px,
     terminal_selection_colors,
 };
 use crate::wakeup::{WakeupSignal, wakeup_channel};
@@ -175,6 +180,10 @@ pub struct CockpitShell {
     terminal_selection: TerminalSelectionState,
     /// Active inline rename editor state for a Sidebar Session row, if any.
     sidebar_rename: Option<InlineSessionRename>,
+    /// Current 3-state display mode of the Left Sessions Sidebar (`Expanded`, `Condensed`, or `Hidden`).
+    sidebar_mode: SidebarMode,
+    /// Last non-hidden Left Sessions Sidebar mode restored when toggling back from `Hidden` (`Cmd+\` or `»`).
+    last_visible_sidebar_mode: SidebarMode,
     /// Active right-click context menu target and window coordinates for a Sidebar Session row, if any.
     sidebar_context_menu: Option<(SessionId, Point<Pixels>)>,
     /// Active floating Buddy character picker targeting a Sidebar Session row, if any.
@@ -205,6 +214,8 @@ pub struct CockpitShell {
     ambient_state_path: Option<PathBuf>,
     /// Inline URL / local path editing and focus state inside the Artifacts tab header.
     artifact_input: ArtifactInputState,
+    /// Scope filter and expandable tray state for chat-discovered Artifacts.
+    artifact_list_view: ArtifactListViewState,
     /// Per-tab user-resized width overrides and active drag session for the unified right drawer.
     right_drawer_resize: RightPanelResizeState,
     /// Guards against opening overlapping native macOS file pickers while one is active.
@@ -365,13 +376,19 @@ impl CockpitShell {
             .as_deref()
             .map(|home| default_ambient_state_path(Path::new(home)));
         let initial_ambient_state = restore_startup_ambient_state(ambient_state_path.as_deref());
-        let (pending_remote_sessions, next_session_label_number) = restore_startup_sessions(
-            &mut runtime,
-            &mut buddies,
-            sessions_state_path.as_deref(),
-            home_dir.as_deref(),
-            &mut last_error,
-        );
+        let (pending_remote_sessions, next_session_label_number, sidebar_mode) =
+            restore_startup_sessions(
+                &mut runtime,
+                &mut buddies,
+                sessions_state_path.as_deref(),
+                home_dir.as_deref(),
+                &mut last_error,
+            );
+        let last_visible_sidebar_mode = if sidebar_mode.is_visible() {
+            sidebar_mode
+        } else {
+            SidebarMode::Expanded
+        };
         let last_sessions_cwd_hash = compute_sessions_cwd_hash(runtime.controller());
         let window_is_active = window.is_window_active();
         if let Err(err) = runtime.set_window_focused(window_is_active)
@@ -517,6 +534,8 @@ impl CockpitShell {
             shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             sidebar_rename: None,
+            sidebar_mode,
+            last_visible_sidebar_mode,
             sidebar_context_menu: None,
             buddy_picker: None,
             sessions_state_path,
@@ -532,6 +551,7 @@ impl CockpitShell {
             ambient_sliver,
             ambient_state_path,
             artifact_input: ArtifactInputState::new(),
+            artifact_list_view: ArtifactListViewState::default(),
             right_drawer_resize: RightPanelResizeState::new(),
             artifact_picker_open: false,
             last_error,
@@ -576,6 +596,10 @@ impl CockpitShell {
     /// Pumps runtime/remote events, debounced session saves, OSC 52 clipboard writes, and active repo sync (`RULE-027`).
     fn pump_runtime_and_side_effects(&mut self, now_ms: u64, cx: &mut Context<Self>) -> bool {
         let mut should_notify = false;
+        if self.runtime.is_active_artifact_viewport_scan_due(now_ms) {
+            self.cached_snapshot = None;
+            self.snapshot_dirty = true;
+        }
         match self.poll_and_adopt_remote_events(now_ms) {
             Ok(outcome) => {
                 if outcome.active_terminal_dirty {
@@ -965,7 +989,8 @@ impl CockpitShell {
             &self.buddies.controller,
             &self.pending_remote_sessions,
             |session_id| backend.session_tmux_pane_id(session_id),
-        );
+        )
+        .with_sidebar_mode(self.sidebar_mode);
         if let Err(err) = save_sessions_state_atomic(path, &state) {
             eprintln!(
                 "code-buddy failed to persist sessions ({}): {err}",
@@ -1050,27 +1075,21 @@ impl CockpitShell {
         Ok(())
     }
 
-    /// Dismisses transient Sidebar overlays (Keep Alive popover, Buddy character picker, inline rename, and context menu) (`RULE-027`).
-    fn dismiss_sidebar_overlays(&mut self) {
-        self.keep_alive_popover_open = false;
-        self.sidebar_rename = None;
-        self.sidebar_context_menu = None;
-        self.buddy_picker = None;
-    }
-
-    /// Resets Panel visibility to `LayoutPreset::Default`, restores default right-drawer widths, and clears transient overlays and `last_error` (`RULE-027`).
+    /// Resets Panel visibility to `LayoutPreset::Default`, expands the Left Sidebar, restores default right-drawer widths,
+    /// invalidates both docked `WKWebView` hosts, persists `sessions.json`, and clears transient overlays and `last_error` (`RULE-027`).
     fn apply_reset_layout(&mut self, cx: &mut Context<Self>) -> Result<JsonValue, ControlError> {
-        let layout = apply_layout_to_runtime(
+        let layout = apply_default_layout_reset(
             &mut self.runtime,
-            Some(LayoutPreset::Default),
-            None,
-            None,
-            None,
-            None,
+            &mut self.sidebar_mode,
+            &mut self.last_visible_sidebar_mode,
         )?;
         self.right_drawer_resize.reset_all();
+        self.artifact_panel.invalidate_bounds();
+        self.ambient_sliver.invalidate_bounds();
         self.sync_right_drawer_side_effects(cx);
-        self.dismiss_sidebar_overlays();
+        self.dismiss_transient_overlays();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer(cx);
         self.last_error = None;
         Ok(layout)
     }
@@ -1081,7 +1100,6 @@ impl CockpitShell {
             self.last_error = Some(err.to_string());
         } else {
             self.focus_handle.focus(window);
-            self.reschedule_deadline_timer_if_sooner(cx);
         }
         cx.notify();
     }
@@ -1222,13 +1240,7 @@ impl CockpitShell {
             ControlCommand::TogglePanel { slot } => match self.runtime.toggle_panel(slot) {
                 Ok(visible) => {
                     self.sync_right_drawer_side_effects(cx);
-                    if !self
-                        .runtime
-                        .controller()
-                        .is_panel_visible(PanelSlot::Sidebar)
-                    {
-                        self.dismiss_sidebar_overlays();
-                    }
+                    self.sync_sidebar_side_effects(cx);
                     self.last_error = None;
                     let mut out = BTreeMap::new();
                     out.insert("slot".into(), JsonValue::String(slot.as_str().into()));
@@ -1280,6 +1292,7 @@ impl CockpitShell {
                     return (Err(ControlError::Core(err)), true);
                 }
                 self.artifact_input.set_value(target.clone());
+                self.artifact_list_view.collapse_tray();
                 self.sync_right_drawer_side_effects(cx);
                 self.active_wasm_panel_id = None;
                 let mut out = BTreeMap::new();
@@ -1332,6 +1345,7 @@ impl CockpitShell {
                         return (Err(ControlError::Core(err)), true);
                     }
                     self.artifact_input.set_value(path.clone());
+                    self.artifact_list_view.collapse_tray();
                     self.sync_right_drawer_side_effects(cx);
                     self.active_wasm_panel_id = Some(id.clone());
                 }
@@ -1380,6 +1394,7 @@ impl CockpitShell {
                         return (Err(ControlError::Core(err)), true);
                     }
                     self.artifact_input.set_value(registered.path);
+                    self.artifact_list_view.collapse_tray();
                     self.sync_right_drawer_side_effects(cx);
                     self.active_wasm_panel_id = Some(target_id.clone());
                 } else if target_id == "artifact" {
@@ -1424,7 +1439,7 @@ impl CockpitShell {
                 );
                 if result.is_ok() {
                     self.sync_right_drawer_side_effects(cx);
-                    self.sync_sidebar_side_effects();
+                    self.sync_sidebar_side_effects(cx);
                 }
                 let changed = result.is_ok();
                 (result, changed)
@@ -2020,6 +2035,8 @@ impl CockpitShell {
                 .custom_title()
                 .map_or_else(|| artifact.display_label(), ToOwned::to_owned)
         });
+        let mut discovered = self.runtime.all_discovered_artifacts();
+        discovered.truncate(MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS);
         ArtifactStateSnapshot {
             open: active.is_some(),
             panel_visible: self
@@ -2038,6 +2055,9 @@ impl CockpitShell {
             revision: self.artifact_panel.revision(),
             active_wasm_panel_id: self.active_wasm_panel_id.clone(),
             error: self.artifact_panel.error_message().map(ToOwned::to_owned),
+            active_session_discovered_count: self.runtime.active_session_artifact_count(),
+            total_discovered_count: self.runtime.total_discovered_artifact_count(),
+            discovered,
         }
     }
 
@@ -2626,7 +2646,8 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Enters inline rename mode on `session_id`'s Sidebar row, focusing the shell so all keystrokes stay out of the PTY.
+    /// Enters inline rename mode on `session_id`'s Sidebar row, auto-expanding a Condensed or Hidden Sidebar first
+    /// so the inline editor is visible and focusing the shell so all keystrokes stay out of the PTY.
     pub(crate) fn start_session_rename(
         &mut self,
         session_id: SessionId,
@@ -2641,6 +2662,12 @@ impl CockpitShell {
         else {
             return;
         };
+        if self.sidebar_mode != SidebarMode::Expanded
+            && !self.set_sidebar_mode(SidebarMode::Expanded, cx)
+        {
+            cx.notify();
+            return;
+        }
         self.dismiss_transient_overlays();
         self.artifact_input.blur();
         self.sidebar_rename = Some(InlineSessionRename::new(session_id, &current_title));
@@ -2702,10 +2729,39 @@ impl CockpitShell {
         self.keep_alive_popover_open = false;
         self.terminal_selection.dismiss_context_menu();
         self.artifact_input.blur();
-        let _opened =
-            toggle_buddy_character_picker(&mut self.buddy_picker, session_id, anchor_y_px);
+        let initial_pack = active_builtin_icon_for_session(
+            self.runtime.controller(),
+            &self.buddies.controller,
+            session_id,
+        )
+        .map_or_else(|| self.buddies.controller.active_pack(), BuddyIconId::pack);
+        let _opened = toggle_buddy_character_picker(
+            &mut self.buddy_picker,
+            session_id,
+            anchor_y_px,
+            initial_pack,
+        );
         self.reschedule_deadline_timer_if_sooner(cx);
         self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Switches the preview pack tab inside the open Buddy character picker without closing it.
+    pub(crate) fn select_buddy_picker_pack(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
+        if select_buddy_picker_pack(&mut self.buddy_picker, pack) {
+            self.reschedule_deadline_timer_if_sooner(cx);
+            cx.notify();
+        }
+    }
+
+    /// Switches the workspace-wide active Icon Pack live, immediately re-skinning all non-overridden Sessions.
+    pub(crate) fn set_active_icon_pack(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
+        self.buddies.controller.set_active_pack(pack);
+        if let Some(picker) = self.buddy_picker.as_mut() {
+            picker.selected_pack = pack;
+        }
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer_if_sooner(cx);
         cx.notify();
     }
 
@@ -2720,25 +2776,26 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Applies `species` to `session_id` (clearing any custom sprite override), persists `sessions.json`,
-    /// closes the Buddy character picker, and returns keyboard focus to the terminal.
-    pub(crate) fn set_buddy_species(
+    /// Applies a Buddy character picker sprite selection or `"Pack Default"` reset to `session_id`,
+    /// persists `sessions.json`, closes the picker, and returns keyboard focus to the terminal.
+    pub(crate) fn apply_buddy_picker_sprite(
         &mut self,
         session_id: SessionId,
-        species: BuddySpecies,
+        sprite: BuddySpriteCommand,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match select_buddy_species(
+        match apply_buddy_picker_sprite(
             self.runtime.controller(),
             &mut self.buddies.controller,
             &mut self.buddy_picker,
             session_id,
-            species,
+            sprite,
         ) {
             Ok(()) => {
                 self.last_error = None;
                 self.persist_sessions_now();
+                self.reschedule_deadline_timer_if_sooner(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2817,37 +2874,92 @@ impl CockpitShell {
         }
     }
 
-    /// Dismisses Sidebar-anchored overlays whenever `PanelSlot::Sidebar` is hidden (`RULE-027`).
-    fn sync_sidebar_side_effects(&mut self) {
-        let sidebar_visible = self
+    /// Returns the current logical pixel width occupied by the Left Sessions Sidebar (`264.0`, `60.0`, or `0.0`).
+    fn current_sidebar_width_px(&self) -> f32 {
+        if self
             .runtime
             .controller()
-            .is_panel_visible(PanelSlot::Sidebar);
-        dismiss_sidebar_overlays_if_hidden(
-            sidebar_visible,
+            .is_panel_visible(PanelSlot::Sidebar)
+        {
+            sidebar_width_px(self.sidebar_mode)
+        } else {
+            0.0
+        }
+    }
+
+    /// Runs shared side effects after any `SidebarMode` change: dismisses incompatible overlays, blurs Artifact URL input,
+    /// invalidates both docked `WKWebView` hosts, persists `sessions.json`, and reschedules the deadline timer (`RULE-027`).
+    fn finish_sidebar_mode_change(&mut self, cx: &mut Context<Self>) {
+        dismiss_sidebar_overlays_for_mode(
+            self.sidebar_mode,
             &mut self.keep_alive_popover_open,
             &mut self.sidebar_rename,
             &mut self.sidebar_context_menu,
             &mut self.buddy_picker,
         );
+        self.artifact_input.blur();
+        self.terminal_selection.dismiss_context_menu();
+        self.artifact_panel.invalidate_bounds();
+        self.ambient_sliver.invalidate_bounds();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer(cx);
     }
 
-    /// Toggles Left Sessions Sidebar visibility (`«` / `»` controls and `Cmd+\`), closing Sidebar overlays cleanly,
-    /// blurring the Artifact URL input, dismissing stale terminal context menus, and re-syncing `WKWebView` bounds.
-    pub(crate) fn toggle_sidebar_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.runtime.toggle_panel(PanelSlot::Sidebar) {
-            Ok(_) => {
+    /// Applies `next_mode` via `apply_sidebar_mode_transition`, running shared side effects when the mode changed
+    /// and recording any backend error in `last_error` (`RULE-027`). Returns `true` on success.
+    fn set_sidebar_mode(&mut self, next_mode: SidebarMode, cx: &mut Context<Self>) -> bool {
+        match apply_sidebar_mode_transition(
+            &mut self.runtime,
+            &mut self.sidebar_mode,
+            &mut self.last_visible_sidebar_mode,
+            next_mode,
+        ) {
+            Ok(changed) => {
                 self.last_error = None;
-                self.sync_sidebar_side_effects();
-                self.artifact_input.blur();
-                self.terminal_selection.dismiss_context_menu();
-                self.artifact_panel.invalidate_bounds();
-                self.focus_handle.focus(window);
-                self.reschedule_deadline_timer_if_sooner(cx);
+                if changed {
+                    self.finish_sidebar_mode_change(cx);
+                }
+                true
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
+                false
             }
+        }
+    }
+
+    /// Reconciles `sidebar_mode` and transient overlays after MCP `toggle_panel` or `set_layout` updates `PanelSlot::Sidebar` (`RULE-027`).
+    fn sync_sidebar_side_effects(&mut self, cx: &mut Context<Self>) {
+        let sidebar_visible = self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::Sidebar);
+        if sync_sidebar_mode_from_panel_visibility(
+            sidebar_visible,
+            &mut self.sidebar_mode,
+            &mut self.last_visible_sidebar_mode,
+        ) {
+            self.finish_sidebar_mode_change(cx);
+        }
+    }
+
+    /// Toggles the Left Sessions Sidebar between `Expanded` (`264 px`) and `Condensed` (`60 px` icon rail),
+    /// expanding from `Hidden` if invoked while hidden.
+    pub(crate) fn toggle_sidebar_condensed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_mode = self.sidebar_mode.toggle_condensed();
+        if self.set_sidebar_mode(next_mode, cx) {
+            self.focus_handle.focus(window);
+        }
+        cx.notify();
+    }
+
+    /// Toggles Left Sessions Sidebar visibility (`«` / `»` controls and `Cmd+\`), remembering whether the Sidebar
+    /// was `Expanded` or `Condensed` before hiding so restoring returns to the user's previous visible width.
+    pub(crate) fn toggle_sidebar_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_mode =
+            toggle_sidebar_visibility_target(self.sidebar_mode, self.last_visible_sidebar_mode);
+        if self.set_sidebar_mode(next_mode, cx) {
+            self.focus_handle.focus(window);
         }
         cx.notify();
     }
@@ -2867,16 +2979,13 @@ impl CockpitShell {
         self.terminal_selection.end_drag();
 
         let viewport_width_px = f32::from(window.viewport_size().width);
-        let sidebar_visible = self
-            .runtime
-            .controller()
-            .is_panel_visible(PanelSlot::Sidebar);
+        let sidebar_width_px = self.current_sidebar_width_px();
         match self.right_drawer_resize.handle_divider_mouse_down(
             active_tab,
             f32::from(event.position.x),
             event.click_count,
             viewport_width_px,
-            sidebar_visible,
+            sidebar_width_px,
         ) {
             ResizeDividerMouseDownOutcome::StartedDrag => {}
             ResizeDividerMouseDownOutcome::ResetToDefault => {
@@ -3952,6 +4061,8 @@ impl CockpitShell {
         match self.artifact_panel.open_user_input(raw_input) {
             Ok(()) => {
                 self.active_wasm_panel_id = None;
+                self.artifact_list_view.collapse_tray();
+                self.artifact_panel.invalidate_bounds();
                 self.artifact_input.set_value(raw_input.trim());
                 self.sync_artifact_hot_reload_task(cx);
                 true
@@ -4019,6 +4130,8 @@ impl CockpitShell {
         match loader(&mut self.artifact_panel) {
             Ok(()) => {
                 self.active_wasm_panel_id = None;
+                self.artifact_list_view.collapse_tray();
+                self.artifact_panel.invalidate_bounds();
                 if let Some(root) = self
                     .artifact_panel
                     .active_artifact()
@@ -4079,6 +4192,7 @@ impl CockpitShell {
     pub(crate) fn close_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.buddy_picker = None;
         self.artifact_panel.close();
+        self.artifact_list_view.collapse_tray();
         self.sync_artifact_hot_reload_task(cx);
         self.active_wasm_panel_id = None;
         self.artifact_input.blur();
@@ -4095,6 +4209,132 @@ impl CockpitShell {
     ) {
         if self.artifact_panel.sync_bounds(bounds, window) {
             cx.notify();
+        }
+    }
+
+    /// Switches the Discovered Artifacts list between `This Session` and `All Sessions`.
+    pub(crate) fn set_artifact_list_scope(
+        &mut self,
+        scope: ArtifactListScope,
+        cx: &mut Context<Self>,
+    ) {
+        if self.artifact_list_view.scope != scope {
+            self.artifact_list_view.set_scope(scope);
+            cx.notify();
+        }
+    }
+
+    /// Expands or collapses the compact `List (N)` tray above an open `WKWebView`, invalidating bounds cleanly.
+    pub(crate) fn toggle_artifact_list_tray(&mut self, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
+        self.artifact_list_view.toggle_tray();
+        self.artifact_panel.invalidate_bounds();
+        cx.notify();
+    }
+
+    /// Clears discovered artifacts in the currently selected scope (`This Session` or `All Sessions`).
+    pub(crate) fn clear_discovered_artifacts(&mut self, cx: &mut Context<Self>) {
+        let cleared = match self.artifact_list_view.scope {
+            ArtifactListScope::ThisSession => self.runtime.clear_active_session_artifacts(),
+            ArtifactListScope::AllSessions => self.runtime.clear_all_discovered_artifacts(),
+        };
+        if cleared {
+            cx.notify();
+        }
+    }
+
+    /// Opens a chat-discovered Artifact inside the docked `WKWebView`, or surfaces a remote-SSH-pull notice for remote-Host files.
+    pub(crate) fn open_discovered_artifact(
+        &mut self,
+        item: DiscoveredArtifact,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.buddy_picker = None;
+        if !self.ensure_artifact_panel_open(cx) {
+            cx.notify();
+            return;
+        }
+        if item.is_remote_file || matches!(item.target, DiscoveredArtifactTarget::RemotePull { .. })
+        {
+            self.artifact_panel
+                .set_error(format_remote_artifact_notice(&item.host_id, &item.target));
+            cx.notify();
+            return;
+        }
+        let resolved_target = match &item.target {
+            DiscoveredArtifactTarget::Url(url) => url.clone(),
+            DiscoveredArtifactTarget::FilePath(path) => {
+                let cwd = self
+                    .runtime
+                    .controller()
+                    .session(item.session_id)
+                    .and_then(|session| session.working_directory.as_deref());
+                resolve_relative_artifact_path(path, cwd)
+            }
+            DiscoveredArtifactTarget::RemotePull { .. } => return,
+        };
+        if self.open_artifact_from_input(&resolved_target, cx) {
+            if item.source == DiscoveredArtifactSource::ArtifactBlock {
+                self.artifact_panel.set_custom_title(Some(item.title));
+            }
+            self.artifact_input.blur();
+            self.focus_handle.focus(window);
+        }
+        cx.notify();
+    }
+
+    /// Opens a terminal right-click smart URL or renderable file path inside the docked Artifacts tab.
+    pub(crate) fn open_smart_target_in_artifacts(
+        &mut self,
+        target: SmartCopyTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.buddy_picker = None;
+        if !self.ensure_artifact_panel_open(cx) {
+            cx.notify();
+            return;
+        }
+        match target {
+            SmartCopyTarget::Url(url) => {
+                if is_safe_openable_url(&url) {
+                    if self.open_artifact_from_input(&url, cx) {
+                        self.artifact_input.blur();
+                    }
+                } else if let Some(path) = file_url_to_renderable_path(&url) {
+                    self.open_terminal_path_in_artifacts(&path, cx);
+                }
+            }
+            SmartCopyTarget::Path(raw_path) => {
+                self.open_terminal_path_in_artifacts(&raw_path, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Resolves a terminal-selected file path against the active Session's Host and working directory before opening in Artifacts.
+    fn open_terminal_path_in_artifacts(&mut self, raw_path: &str, cx: &mut Context<Self>) {
+        let local_host_id = self.runtime.local_host_id().clone();
+        let active_session = self
+            .runtime
+            .controller()
+            .active_session_id()
+            .and_then(|id| self.runtime.controller().session(id))
+            .map(|session| (session.host_id.clone(), session.working_directory.clone()));
+        let (session_host_id, cwd) =
+            active_session.unwrap_or_else(|| (local_host_id.clone(), None));
+        let normalized = normalize_renderable_artifact_path(raw_path)
+            .unwrap_or_else(|| raw_path.trim().to_string());
+        let resolved_path = resolve_relative_artifact_path(&normalized, cwd.as_deref());
+        if session_host_id != local_host_id {
+            self.artifact_panel.set_error(format_remote_artifact_notice(
+                &session_host_id,
+                &DiscoveredArtifactTarget::FilePath(resolved_path),
+            ));
+            return;
+        }
+        if self.open_artifact_from_input(&resolved_path, cx) {
+            self.artifact_input.blur();
         }
     }
 
@@ -4374,6 +4614,7 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
+        self.runtime.cancel_pending_cursor_move();
         let active_id = self.runtime.controller().active_session_id();
         let had_open_overlay = self.has_open_overlay(active_id);
         let had_dismissible_state = had_open_overlay
@@ -4480,6 +4721,7 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
+        self.runtime.cancel_pending_cursor_move();
         let active_id = self.runtime.controller().active_session_id();
         let had_open_overlay = self.has_open_overlay(active_id);
         self.focus_terminal_from_pointer(window, cx);
@@ -4504,6 +4746,7 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
+        self.runtime.cancel_pending_cursor_move();
         let active_id = self.runtime.controller().active_session_id();
         let had_open_overlay = self.has_open_overlay(active_id);
         self.focus_terminal_from_pointer(window, cx);
@@ -4579,15 +4822,12 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         let viewport_width_px = f32::from(window.viewport_size().width);
-        let sidebar_visible = self
-            .runtime
-            .controller()
-            .is_panel_visible(PanelSlot::Sidebar);
+        let sidebar_width_px = self.current_sidebar_width_px();
         let changed = self.right_drawer_resize.handle_mouse_move(
             f32::from(event.position.x),
             event.dragging(),
             viewport_width_px,
-            sidebar_visible,
+            sidebar_width_px,
         );
         if !self.right_drawer_resize.is_dragging() {
             self.artifact_panel.invalidate_bounds();
@@ -4843,15 +5083,19 @@ impl CockpitShell {
         }
     }
 
-    /// Refreshes the active snapshot and dispatches safe click-to-position cursor arrows for `cell`.
+    /// Refreshes the active snapshot and dispatches safe immediate or 2-phase click-to-position cursor arrows for `cell`.
     fn dispatch_click_to_cursor(
         &mut self,
         cell: code_buddy_core::TerminalCellPoint,
         trigger: ClickCursorTrigger,
         cx: &mut Context<Self>,
     ) {
-        self.ensure_fresh_snapshot();
+        if !self.ensure_fresh_snapshot() {
+            cx.notify();
+            return;
+        }
         if let Some(snapshot) = self.cached_snapshot.as_deref() {
+            self.runtime.set_timestamp_ms(self.elapsed_ms());
             match self
                 .runtime
                 .click_to_position_active_cursor(cell, snapshot, trigger)
@@ -4859,6 +5103,9 @@ impl CockpitShell {
                 Ok(true) => {
                     self.last_error = None;
                     self.snapshot_dirty = true;
+                    if self.runtime.has_pending_cursor_move() {
+                        self.reschedule_deadline_timer_if_sooner(cx);
+                    }
                     cx.notify();
                 }
                 Ok(false) => {}
@@ -5094,19 +5341,20 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.runtime.cancel_pending_cursor_move();
         if self.command_palette.is_some() {
             self.handle_command_palette_key_down(event, window, cx);
             return;
         }
-
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
 
         if let Some(rename) = self.sidebar_rename.as_mut() {
-            let rename_still_valid = self
-                .runtime
-                .controller()
-                .is_panel_visible(PanelSlot::Sidebar)
+            let rename_still_valid = self.sidebar_mode == SidebarMode::Expanded
+                && self
+                    .runtime
+                    .controller()
+                    .is_panel_visible(PanelSlot::Sidebar)
                 && self
                     .runtime
                     .controller()
@@ -5246,6 +5494,12 @@ impl CockpitShell {
             return;
         }
 
+        let dispatch_launcher_open = self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::Tickets)
+            && self.tickets.has_open_dispatch_launcher();
+
         if modifiers.platform {
             if self.handle_command_shortcut(
                 keystroke.key.as_str(),
@@ -5256,16 +5510,24 @@ impl CockpitShell {
                 cx,
             ) {
                 cx.stop_propagation();
+            } else if !self.is_artifact_input_focused()
+                && !dispatch_launcher_open
+                && !has_live_buddy_picker
+                && !self.has_open_overlay(self.runtime.controller().active_session_id())
+            {
+                let input = TerminalKeyInput {
+                    key: keystroke.key.clone(),
+                    key_char: keystroke.key_char.clone(),
+                    modifiers: to_key_modifiers(modifiers),
+                };
+                if encode_primary_screen_cmd_shortcut(&input, false).is_some() {
+                    self.send_terminal_key_input(&input, cx);
+                }
             }
             return;
         }
 
-        if self
-            .runtime
-            .controller()
-            .is_panel_visible(PanelSlot::Tickets)
-            && self.tickets.has_open_dispatch_launcher()
-        {
+        if dispatch_launcher_open {
             if !modifiers.control && !modifiers.alt && !modifiers.shift {
                 match keystroke.key.as_str() {
                     "enter" => {
@@ -5291,16 +5553,15 @@ impl CockpitShell {
         let input = TerminalKeyInput {
             key: keystroke.key.clone(),
             key_char: keystroke.key_char.clone(),
-            modifiers: KeyModifiers {
-                control: modifiers.control,
-                alt: modifiers.alt,
-                shift: modifiers.shift,
-                platform: modifiers.platform,
-            },
+            modifiers: to_key_modifiers(modifiers),
         };
+        self.send_terminal_key_input(&input, cx);
+    }
 
+    /// Writes a validated terminal keyboard input to the active Session, clearing selection and refreshing timers (`RULE-027`).
+    fn send_terminal_key_input(&mut self, input: &TerminalKeyInput, cx: &mut Context<Self>) {
         self.runtime.set_timestamp_ms(self.elapsed_ms());
-        match self.runtime.send_key_to_active(&input) {
+        match self.runtime.send_key_to_active(input) {
             Ok(true) => {
                 let cleared_error = self.last_error.take().is_some();
                 self.snapshot_dirty = true;
@@ -5465,6 +5726,7 @@ impl CockpitShell {
     /// Routes discrete line or smooth pixel scroll-wheel events to TUI wheel reporting (`64`/`65`),
     /// `DECSET 1007` (`ALT_SCROLL`) Up/Down arrows on the alternate screen, or local viewport scrollback.
     fn handle_scroll_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        self.runtime.cancel_pending_cursor_move();
         let delta_lines = match event.delta {
             ScrollDelta::Lines(point) => {
                 self.scroll_pixel_remainder = 0.0;
@@ -5877,6 +6139,28 @@ impl CockpitShell {
                 ));
             }
             None => {}
+        }
+        let can_open_in_artifacts = match &menu.target {
+            Some(SmartCopyTarget::Url(url)) => {
+                is_safe_openable_url(url) || file_url_to_renderable_path(url).is_some()
+            }
+            Some(SmartCopyTarget::Path(path)) => is_renderable_artifact_path_candidate(path),
+            None => false,
+        };
+        if can_open_in_artifacts {
+            copy_rows.push(self.render_terminal_context_menu_action(
+                "terminal-context-open-in-artifacts",
+                "Open in Artifacts",
+                None,
+                |shell, cx| {
+                    if let Some(state) = shell.terminal_selection.take_context_menu()
+                        && let Some(target) = state.target
+                    {
+                        shell.open_smart_target_in_artifacts(target, cx);
+                    }
+                },
+                cx,
+            ));
         }
         if menu.word.is_some() {
             copy_rows.push(self.render_terminal_context_menu_copy_from_state(
@@ -6946,6 +7230,8 @@ impl CockpitShell {
         match self.artifact_panel.open_artifact(resolved) {
             Ok(()) => {
                 self.active_wasm_panel_id = None;
+                self.artifact_list_view.collapse_tray();
+                self.artifact_panel.invalidate_bounds();
                 self.artifact_input.set_value(input_display);
                 self.sync_artifact_hot_reload_task(cx);
             }
@@ -7022,6 +7308,8 @@ impl CockpitShell {
         match self.artifact_panel.open_artifact(resolved) {
             Ok(()) => {
                 self.artifact_panel.set_custom_title(Some(registered.title));
+                self.artifact_list_view.collapse_tray();
+                self.artifact_panel.invalidate_bounds();
                 self.artifact_input.set_value(registered.path);
                 self.active_wasm_panel_id = Some(panel_id.to_string());
                 self.sync_artifact_hot_reload_task(cx);
@@ -7071,6 +7359,8 @@ impl Render for CockpitShell {
         self.sync_modal_webview_occlusion();
         let controller = self.runtime.controller();
         let sidebar_visible = controller.is_panel_visible(PanelSlot::Sidebar);
+        let sidebar_mode = self.sidebar_mode;
+        let sidebar_width_px = self.current_sidebar_width_px();
         let active_right_tab = controller.active_right_drawer_tab();
         let keep_alive_summary = self
             .keep_alive
@@ -7086,7 +7376,7 @@ impl Render for CockpitShell {
         } else {
             None
         };
-        let active_sidebar_rename = if sidebar_visible {
+        let active_sidebar_rename = if sidebar_visible && sidebar_mode == SidebarMode::Expanded {
             self.sidebar_rename
                 .as_ref()
                 .filter(|rename| controller.session(rename.session_id()).is_some())
@@ -7146,6 +7436,7 @@ impl Render for CockpitShell {
             render_sidebar_panel(
                 controller,
                 &mut self.buddies,
+                sidebar_mode,
                 active_sidebar_rename,
                 active_buddy_picker.map(|picker| picker.session_id),
                 now_ms,
@@ -7163,7 +7454,7 @@ impl Render for CockpitShell {
             self.right_drawer_resize.resolved_width_px(
                 RightDrawerTab::Artifact,
                 viewport_width_px,
-                sidebar_visible,
+                sidebar_width_px,
             )
         } else {
             0.0
@@ -7177,6 +7468,7 @@ impl Render for CockpitShell {
                 BuddyCharacterPickerViewport {
                     width_px: viewport_width_px,
                     height_px: f32::from(viewport_size.height),
+                    sidebar_width_px,
                     ambient_visible,
                     artifact_right_inset_px,
                 },
@@ -7195,6 +7487,7 @@ impl Render for CockpitShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, _window, cx| {
+                    shell.runtime.cancel_pending_cursor_move();
                     let mut changed = false;
                     if shell.keep_alive_popover_open {
                         shell.keep_alive_popover_open = false;
@@ -7224,6 +7517,7 @@ impl Render for CockpitShell {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|shell, _, _window, cx| {
+                    shell.runtime.cancel_pending_cursor_move();
                     let mut changed = false;
                     if shell.terminal_selection.dismiss_context_menu() {
                         changed = true;
@@ -7273,8 +7567,17 @@ impl Render for CockpitShell {
                 let drawer_width_px = self.right_drawer_resize.resolved_width_px(
                     active_tab,
                     viewport_width_px,
-                    sidebar_visible,
+                    sidebar_width_px,
                 );
+                let needs_all_discovered_list = active_tab == RightDrawerTab::Artifact
+                    && self.artifact_list_view.scope == ArtifactListScope::AllSessions
+                    && (self.artifact_panel.active_artifact().is_none()
+                        || self.artifact_list_view.tray_open);
+                let all_discovered = if needs_all_discovered_list {
+                    self.runtime.all_discovered_artifacts()
+                } else {
+                    Vec::new()
+                };
                 el.child(render_right_drawer(
                     controller,
                     RightDrawerProps {
@@ -7285,6 +7588,13 @@ impl Render for CockpitShell {
                         now_ms,
                         artifact_host: &self.artifact_panel,
                         artifact_input: &self.artifact_input,
+                        artifact_list: ArtifactListProps {
+                            view_state: self.artifact_list_view,
+                            this_session: self.runtime.active_session_artifacts(),
+                            all_sessions: &all_discovered,
+                            all_sessions_count: self.runtime.total_discovered_artifact_count(),
+                            local_host_id: self.runtime.local_host_id(),
+                        },
                     },
                     colors,
                     cx,
@@ -7298,6 +7608,7 @@ impl Render for CockpitShell {
                     &keep_alive_summary,
                     keep_alive_error.as_deref(),
                     viewport_width_px,
+                    sidebar_width_px,
                     colors,
                     cx,
                 ))
@@ -7415,19 +7726,21 @@ where
     }
 }
 
-/// Restores persisted local Sessions in order on startup (or queues tmux metadata for adoption) and returns unmatched metadata plus next label counter.
+/// Restores persisted local Sessions in order on startup (or queues tmux metadata for adoption),
+/// restores persisted `SidebarMode` while syncing `PanelSlot::Sidebar` visibility, and returns unmatched metadata, next label counter, and mode.
 fn restore_startup_sessions(
     runtime: &mut LiveRuntime,
     buddies: &mut BuddiesSliverState,
     sessions_state_path: Option<&Path>,
     home_dir: Option<&str>,
     last_error: &mut Option<String>,
-) -> (Vec<PersistedSession>, u64) {
+) -> (Vec<PersistedSession>, u64, SidebarMode) {
     let uses_local_tmux = runtime.session_backend().uses_local_tmux();
     let mut pending_remote_sessions = Vec::new();
     let mut restored_local_count: u64 = 0;
     let mut pending_local_count: u64 = 0;
     let mut max_seen_label_number: u64 = 0;
+    let mut restored_sidebar_mode = SidebarMode::Expanded;
 
     let loaded_state = match sessions_state_path {
         Some(path) => match load_sessions_state(path) {
@@ -7447,6 +7760,15 @@ fn restore_startup_sessions(
     };
 
     if let Some(state) = loaded_state {
+        restored_sidebar_mode = state.sidebar_mode;
+        if !restored_sidebar_mode.is_visible()
+            && let Err(err) = runtime.set_panel_visible(PanelSlot::Sidebar, false)
+        {
+            if last_error.is_none() {
+                *last_error = Some(err.to_string());
+            }
+            restored_sidebar_mode = SidebarMode::Expanded;
+        }
         let local_host_id = runtime.local_host_id().clone();
         let registered_host_ids: HashSet<HostId> = runtime
             .controller()
@@ -7549,7 +7871,11 @@ fn restore_startup_sessions(
         .checked_add(1)
         .unwrap_or(highest_index)
         .max(INITIAL_SESSION_LABEL_NUMBER);
-    (pending_remote_sessions, next_label_number)
+    (
+        pending_remote_sessions,
+        next_label_number,
+        restored_sidebar_mode,
+    )
 }
 
 /// Extracts a trailing `#N` label suffix (for example `"zsh #4"` -> `Some(4)`) to prevent duplicate numbers after restore.
@@ -7885,19 +8211,110 @@ const fn is_cmd_click_open_url_gesture(click_count: usize, modifiers: KeyModifie
         && !modifiers.shift
 }
 
-/// Clears Sidebar-anchored overlays whenever `sidebar_visible` is `false` (`RULE-027`).
-fn dismiss_sidebar_overlays_if_hidden(
+/// Computes the target `SidebarMode` when toggling visibility (`«` / `»` / `Cmd+\`): hides when visible,
+/// or restores `last_visible_sidebar_mode` (defaulting to `Expanded`) when hidden.
+const fn toggle_sidebar_visibility_target(
+    current: SidebarMode,
+    last_visible: SidebarMode,
+) -> SidebarMode {
+    if current.is_visible() {
+        SidebarMode::Hidden
+    } else if last_visible.is_visible() {
+        last_visible
+    } else {
+        SidebarMode::Expanded
+    }
+}
+
+/// Applies `next_mode` to `runtime` and updates `(sidebar_mode, last_visible_sidebar_mode)` atomically (`PROG-064`, `RULE-027`).
+///
+/// Updates `PanelSlot::Sidebar` visibility before mutating local mode fields so backend errors leave UI state consistent.
+/// Returns `Ok(true)` when `sidebar_mode` changed.
+fn apply_sidebar_mode_transition<S: SessionBackend, T: TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>,
+    sidebar_mode: &mut SidebarMode,
+    last_visible_sidebar_mode: &mut SidebarMode,
+    next_mode: SidebarMode,
+) -> Result<bool, CoreError> {
+    let previous = *sidebar_mode;
+    let target_visible = next_mode.is_visible();
+    if runtime.controller().is_panel_visible(PanelSlot::Sidebar) != target_visible {
+        runtime.set_panel_visible(PanelSlot::Sidebar, target_visible)?;
+    }
+    if next_mode.is_visible() {
+        *last_visible_sidebar_mode = next_mode;
+    } else if previous.is_visible() {
+        *last_visible_sidebar_mode = previous;
+    }
+    *sidebar_mode = next_mode;
+    Ok(previous != next_mode)
+}
+
+/// Reconciles `(sidebar_mode, last_visible_sidebar_mode)` from external `PanelSlot::Sidebar` visibility changes (MCP `toggle_panel` / `set_layout`).
+/// Returns `true` when `sidebar_mode` changed.
+fn sync_sidebar_mode_from_panel_visibility(
     sidebar_visible: bool,
+    sidebar_mode: &mut SidebarMode,
+    last_visible_sidebar_mode: &mut SidebarMode,
+) -> bool {
+    if sidebar_visible {
+        if *sidebar_mode == SidebarMode::Hidden {
+            *sidebar_mode = if last_visible_sidebar_mode.is_visible() {
+                *last_visible_sidebar_mode
+            } else {
+                SidebarMode::Expanded
+            };
+            true
+        } else {
+            false
+        }
+    } else if sidebar_mode.is_visible() {
+        *last_visible_sidebar_mode = *sidebar_mode;
+        *sidebar_mode = SidebarMode::Hidden;
+        true
+    } else {
+        false
+    }
+}
+
+/// Resets runtime panel visibility to `LayoutPreset::Default` and expands `(sidebar_mode, last_visible_sidebar_mode)` (`RULE-027`).
+fn apply_default_layout_reset<S: SessionBackend, T: TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>,
+    sidebar_mode: &mut SidebarMode,
+    last_visible_sidebar_mode: &mut SidebarMode,
+) -> Result<JsonValue, ControlError> {
+    let layout =
+        apply_layout_to_runtime(runtime, Some(LayoutPreset::Default), None, None, None, None)?;
+    apply_sidebar_mode_transition(
+        runtime,
+        sidebar_mode,
+        last_visible_sidebar_mode,
+        SidebarMode::Expanded,
+    )?;
+    Ok(layout)
+}
+
+/// Dismisses incompatible Sidebar overlays after a `SidebarMode` transition (`RULE-027`):
+/// always clears `sidebar_context_menu` (anchored to stale pixel coordinates), closes `sidebar_rename`
+/// outside `Expanded`, and closes `keep_alive_popover_open` and `buddy_picker` when `Hidden`.
+fn dismiss_sidebar_overlays_for_mode(
+    mode: SidebarMode,
     keep_alive_popover_open: &mut bool,
     sidebar_rename: &mut Option<InlineSessionRename>,
     sidebar_context_menu: &mut Option<(SessionId, Point<Pixels>)>,
     buddy_picker: &mut Option<BuddyCharacterPickerState>,
 ) {
-    if !sidebar_visible {
-        *keep_alive_popover_open = false;
-        *sidebar_rename = None;
-        *sidebar_context_menu = None;
-        *buddy_picker = None;
+    *sidebar_context_menu = None;
+    match mode {
+        SidebarMode::Hidden => {
+            *keep_alive_popover_open = false;
+            *sidebar_rename = None;
+            *buddy_picker = None;
+        }
+        SidebarMode::Condensed => {
+            *sidebar_rename = None;
+        }
+        SidebarMode::Expanded => {}
     }
 }
 
@@ -8260,10 +8677,15 @@ mod tests {
         let mut buddy_picker = Some(BuddyCharacterPickerState {
             session_id: s1,
             anchor_y_px: 96.0,
+            selected_pack: IconPackId::FitnessFrenzy,
         });
         let visible_after_collapse = runtime.toggle_panel(PanelSlot::Sidebar)?;
-        dismiss_sidebar_overlays_if_hidden(
-            visible_after_collapse,
+        dismiss_sidebar_overlays_for_mode(
+            if visible_after_collapse {
+                SidebarMode::Expanded
+            } else {
+                SidebarMode::Hidden
+            },
             &mut keep_alive_popover_open,
             &mut sidebar_rename,
             &mut sidebar_context_menu,
@@ -8309,8 +8731,12 @@ mod tests {
         );
 
         let visible_after_restore = runtime.toggle_panel(PanelSlot::Sidebar)?;
-        dismiss_sidebar_overlays_if_hidden(
-            visible_after_restore,
+        dismiss_sidebar_overlays_for_mode(
+            if visible_after_restore {
+                SidebarMode::Expanded
+            } else {
+                SidebarMode::Hidden
+            },
             &mut keep_alive_popover_open,
             &mut sidebar_rename,
             &mut sidebar_context_menu,
@@ -8332,6 +8758,7 @@ mod tests {
         let mut buddy_picker = Some(BuddyCharacterPickerState {
             session_id: SessionId::new(1),
             anchor_y_px: 120.0,
+            selected_pack: IconPackId::FitnessFrenzy,
         });
 
         assert_eq!(
@@ -8391,6 +8818,7 @@ mod tests {
                 working_directory: None,
                 linked_ticket_id: None,
                 buddy_species: None,
+                buddy_icon: None,
                 buddy_note: None,
                 active: false,
                 tmux_pane_id: Some("%5".into()),
@@ -8401,6 +8829,7 @@ mod tests {
                 working_directory: None,
                 linked_ticket_id: None,
                 buddy_species: None,
+                buddy_icon: None,
                 buddy_note: None,
                 active: true,
                 tmux_pane_id: Some("%0".into()),
@@ -8551,6 +8980,7 @@ mod tests {
                     working_directory: Some("/tmp".into()),
                     linked_ticket_id: None,
                     buddy_species: None,
+                    buddy_icon: None,
                     buddy_note: None,
                     active: true,
                     tmux_pane_id: Some("%0".into()),
@@ -8561,16 +8991,18 @@ mod tests {
                     working_directory: Some("/tmp".into()),
                     linked_ticket_id: None,
                     buddy_species: None,
+                    buddy_icon: None,
                     buddy_note: None,
                     active: false,
                     tmux_pane_id: None,
                 },
             ],
+            sidebar_mode: SidebarMode::Condensed,
         };
         save_sessions_state_atomic(&temp_path, &saved_state)
             .map_err(|err| CoreError::backend("save test sessions", err.to_string()))?;
 
-        let (mut pending, next_label) = restore_startup_sessions(
+        let (mut pending, next_label, restored_sidebar_mode) = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
             Some(&temp_path),
@@ -8579,6 +9011,8 @@ mod tests {
         );
 
         assert_eq!(last_error, None);
+        assert_eq!(restored_sidebar_mode, SidebarMode::Condensed);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
         assert!(runtime.controller().sessions().is_empty());
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[0].tmux_pane_id.as_deref(), Some("%0"));
@@ -8589,6 +9023,21 @@ mod tests {
             Some("Legacy PTY")
         );
         assert_eq!(next_label, 5);
+
+        let hidden_state = code_buddy_core::PersistedSessionsState::default()
+            .with_sidebar_mode(SidebarMode::Hidden);
+        save_sessions_state_atomic(&temp_path, &hidden_state)
+            .map_err(|err| CoreError::backend("save hidden sessions", err.to_string()))?;
+        let (_pending_hidden, _next_hidden, restored_hidden_mode) = restore_startup_sessions(
+            &mut runtime,
+            &mut buddies,
+            Some(&temp_path),
+            Some("/tmp"),
+            &mut last_error,
+        );
+        assert_eq!(last_error, None);
+        assert_eq!(restored_hidden_mode, SidebarMode::Hidden);
+        assert!(!runtime.controller().is_panel_visible(PanelSlot::Sidebar));
         Ok(())
     }
 
@@ -8834,6 +9283,225 @@ mod tests {
         assert!(!ambient.is_occluded());
         assert!(ambient.is_visible());
         assert!(artifact.is_visible());
+        Ok(())
+    }
+
+    #[test]
+    fn condensed_sessions_rail_mode_transitions_overlays_and_persistence_round_trip()
+    -> Result<(), CoreError> {
+        let mut runtime = build_sim_runtime()?;
+        let s1 = runtime.spawn_local_session("one".into(), None)?;
+        let mut sidebar_mode = SidebarMode::Expanded;
+        let mut last_visible_sidebar_mode = SidebarMode::Expanded;
+
+        let condensed_target = sidebar_mode.toggle_condensed();
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            condensed_target,
+        )?);
+        assert_eq!(sidebar_mode, SidebarMode::Condensed);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Condensed);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+        assert_eq!(
+            crate::theme::sidebar_width_px(sidebar_mode),
+            crate::theme::SIDEBAR_CONDENSED_WIDTH_PX
+        );
+
+        let mut keep_alive_popover_open = true;
+        let mut sidebar_rename = Some(InlineSessionRename::new(s1, "one"));
+        let mut sidebar_context_menu = Some((s1, Point::new(px(24.0), px(48.0))));
+        let mut buddy_picker = Some(BuddyCharacterPickerState {
+            session_id: s1,
+            anchor_y_px: 96.0,
+            selected_pack: IconPackId::default(),
+        });
+        dismiss_sidebar_overlays_for_mode(
+            SidebarMode::Condensed,
+            &mut keep_alive_popover_open,
+            &mut sidebar_rename,
+            &mut sidebar_context_menu,
+            &mut buddy_picker,
+        );
+        assert!(keep_alive_popover_open);
+        assert!(sidebar_rename.is_none());
+        assert!(sidebar_context_menu.is_none());
+        assert!(buddy_picker.is_some());
+
+        let hide_target = toggle_sidebar_visibility_target(sidebar_mode, last_visible_sidebar_mode);
+        assert_eq!(hide_target, SidebarMode::Hidden);
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            hide_target,
+        )?);
+        assert_eq!(sidebar_mode, SidebarMode::Hidden);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Condensed);
+        assert!(!runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+        dismiss_sidebar_overlays_for_mode(
+            sidebar_mode,
+            &mut keep_alive_popover_open,
+            &mut sidebar_rename,
+            &mut sidebar_context_menu,
+            &mut buddy_picker,
+        );
+        assert!(!keep_alive_popover_open);
+        assert!(buddy_picker.is_none());
+
+        let restore_target =
+            toggle_sidebar_visibility_target(sidebar_mode, last_visible_sidebar_mode);
+        assert_eq!(restore_target, SidebarMode::Condensed);
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            restore_target,
+        )?);
+        assert_eq!(sidebar_mode, SidebarMode::Condensed);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+        assert!(sync_sidebar_mode_from_panel_visibility(
+            false,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+        ));
+        assert_eq!(sidebar_mode, SidebarMode::Hidden);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Condensed);
+        assert!(!sync_sidebar_mode_from_panel_visibility(
+            false,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+        ));
+        assert!(sync_sidebar_mode_from_panel_visibility(
+            true,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+        ));
+        assert_eq!(sidebar_mode, SidebarMode::Condensed);
+
+        let expanded_target = sidebar_mode.toggle_condensed();
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            expanded_target,
+        )?);
+        assert_eq!(sidebar_mode, SidebarMode::Expanded);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+        let mut expanded_keep_alive = true;
+        let mut expanded_rename = None;
+        let mut expanded_context_menu = Some((s1, Point::new(px(30.0), px(72.0))));
+        let mut expanded_buddy_picker = Some(BuddyCharacterPickerState {
+            session_id: s1,
+            anchor_y_px: 120.0,
+            selected_pack: IconPackId::default(),
+        });
+        dismiss_sidebar_overlays_for_mode(
+            SidebarMode::Expanded,
+            &mut expanded_keep_alive,
+            &mut expanded_rename,
+            &mut expanded_context_menu,
+            &mut expanded_buddy_picker,
+        );
+        assert!(expanded_keep_alive);
+        assert!(expanded_context_menu.is_none());
+        assert!(expanded_buddy_picker.is_some());
+
+        assert!(!apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Expanded,
+        )?);
+        assert_eq!(sidebar_mode, SidebarMode::Expanded);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
+
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Condensed,
+        )?);
+        assert!(!apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Condensed,
+        )?);
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Hidden,
+        )?);
+        assert!(!apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Hidden,
+        )?);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Condensed);
+
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Expanded,
+        )?);
+        assert_eq!(sidebar_mode, SidebarMode::Expanded);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Condensed,
+        )?);
+        apply_default_layout_reset(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+        )
+        .map_err(|err| CoreError::backend("reset layout from condensed", err.to_string()))?;
+        assert_eq!(sidebar_mode, SidebarMode::Expanded);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Condensed,
+        )?);
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Hidden,
+        )?);
+        apply_default_layout_reset(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+        )
+        .map_err(|err| CoreError::backend("reset layout from hidden", err.to_string()))?;
+        assert_eq!(sidebar_mode, SidebarMode::Expanded);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+        let buddies = code_buddy_core::BuddyStateController::new();
+        let persisted = capture_persisted_sessions(runtime.controller(), &buddies, &[], |_| None)
+            .with_sidebar_mode(SidebarMode::Condensed);
+        let encoded = code_buddy_core::serialize_sessions_state(&persisted);
+        let decoded = code_buddy_core::parse_sessions_state(&encoded)
+            .map_err(|err| CoreError::backend("parse sessions", err.to_string()))?;
+        assert_eq!(decoded.sidebar_mode, SidebarMode::Condensed);
+
         Ok(())
     }
 }

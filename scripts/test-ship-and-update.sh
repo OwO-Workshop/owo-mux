@@ -98,6 +98,8 @@ test_bash_syntax_all_scripts() {
     bash -n "${REPO_ROOT}/scripts/test-ship-and-update.sh"
     bash -n "${REPO_ROOT}/scripts/package-dmg.sh"
     bash -n "${REPO_ROOT}/scripts/test-package-dmg.sh"
+    bash -n "${REPO_ROOT}/scripts/setup-signing-wizard.sh"
+    bash -n "${REPO_ROOT}/scripts/test-release-workflow-and-wizard.sh"
     if command -v shellcheck >/dev/null 2>&1; then
         shellcheck "${REPO_ROOT}/scripts/ship.sh" \
             "${REPO_ROOT}/scripts/restore-sessions.sh" \
@@ -105,7 +107,9 @@ test_bash_syntax_all_scripts() {
             "${REPO_ROOT}/scripts/bench-runtime-macos.sh" \
             "${REPO_ROOT}/scripts/test-ship-and-update.sh" \
             "${REPO_ROOT}/scripts/package-dmg.sh" \
-            "${REPO_ROOT}/scripts/test-package-dmg.sh"
+            "${REPO_ROOT}/scripts/test-package-dmg.sh" \
+            "${REPO_ROOT}/scripts/setup-signing-wizard.sh" \
+            "${REPO_ROOT}/scripts/test-release-workflow-and-wizard.sh"
     fi
 }
 
