@@ -2896,6 +2896,24 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Switches the workspace-wide active Icon Pack and clears every per-Session sprite override
+    /// so all open Sessions immediately display `pack` while preserving custom Buddy notes.
+    pub(crate) fn apply_icon_pack_to_all(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
+        if !apply_icon_pack_to_all_state(
+            &mut self.buddies.controller,
+            &mut self.app_settings,
+            &mut self.buddy_picker,
+            &mut self.pending_remote_sessions,
+            pack,
+        ) {
+            return;
+        }
+        self.persist_settings_now();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer_if_sooner(cx);
+        cx.notify();
+    }
+
     /// Returns a live snapshot of cockpit preferences and Session override counts for `SettingsWindow`.
     pub(crate) fn settings_snapshot(&self) -> SettingsSnapshot {
         let controller = self.runtime.controller();
@@ -9216,6 +9234,41 @@ fn handle_buddy_picker_key(
     }
 }
 
+/// Switches the active workspace Icon Pack to `pack`, clears all live and pending-remote Buddy sprite
+/// overrides so every Session flips to `pack` immediately, and keeps `app_settings` and `buddy_picker` in sync.
+///
+/// Returns `true` when any pack, settings, or override state changed.
+fn apply_icon_pack_to_all_state(
+    buddies: &mut code_buddy_core::BuddyStateController,
+    app_settings: &mut AppSettings,
+    buddy_picker: &mut Option<BuddyCharacterPickerState>,
+    pending_remote_sessions: &mut [PersistedSession],
+    pack: IconPackId,
+) -> bool {
+    let has_live_overrides = buddies.has_any_sprite_overrides();
+    let has_pending_overrides = pending_remote_sessions
+        .iter()
+        .any(|session| session.buddy_icon.is_some() || session.buddy_species.is_some());
+    if buddies.active_pack() == pack
+        && app_settings.icon_pack == pack
+        && !has_live_overrides
+        && !has_pending_overrides
+    {
+        return false;
+    }
+    buddies.set_active_pack(pack);
+    buddies.clear_all_sprite_overrides();
+    app_settings.icon_pack = pack;
+    if let Some(picker) = buddy_picker.as_mut() {
+        picker.selected_pack = pack;
+    }
+    for pending in pending_remote_sessions {
+        pending.buddy_icon = None;
+        pending.buddy_species = None;
+    }
+    true
+}
+
 /// Applies `direction` to `runtime`, focusing the previous or next Session with wraparound.
 fn apply_session_switch_direction<S: SessionBackend, T: TerminalBackend>(
     runtime: &mut CockpitRuntime<S, T>,
@@ -10529,5 +10582,96 @@ mod tests {
             key_modifiers(false, false, false, false)
         ));
         assert!(!should_pass_through_kanban_platform_key("w", cmd_only));
+    }
+
+    #[test]
+    fn apply_icon_pack_to_all_state_clears_pinned_custom_and_pending_overrides_and_preserves_notes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
+        let s1 = controller.create_session(&HostId::new("mbp"), "one".into(), None)?;
+        let s2 = controller.create_session(&HostId::new("mbp"), "two".into(), None)?;
+        let s3 = controller.create_session(&HostId::new("mbp"), "three".into(), None)?;
+
+        let mut buddies = code_buddy_core::BuddyStateController::new();
+        buddies.set_species_override(s1, code_buddy_core::BuddySpecies::Diamond);
+        buddies.set_custom_sprite(s2, 4, 4, vec![255u8; 4 * 4 * 4])?;
+        buddies.set_note(s2, Some("keep note".into()))?;
+        buddies.set_icon_override(
+            s3,
+            BuddyIconId::CodeBuddyStandard(code_buddy_core::StandardBuddy::Orbit),
+        );
+
+        let mut app_settings = AppSettings::default();
+        let mut picker = Some(BuddyCharacterPickerState {
+            session_id: s1,
+            anchor_y_px: 120.0,
+            selected_pack: IconPackId::FitnessFrenzy,
+        });
+        let mut pending_remote = vec![PersistedSession {
+            host_id: HostId::new("mini"),
+            title: "Remote".into(),
+            working_directory: None,
+            linked_ticket_id: None,
+            buddy_species: Some(code_buddy_core::BuddySpecies::Gold),
+            buddy_icon: Some(BuddyIconId::FitnessFrenzy(
+                code_buddy_core::BuddySpecies::Gold,
+            )),
+            buddy_note: Some("remote note".into()),
+            active: false,
+            tmux_pane_id: Some("%4".into()),
+        }];
+
+        assert!(apply_icon_pack_to_all_state(
+            &mut buddies,
+            &mut app_settings,
+            &mut picker,
+            &mut pending_remote,
+            IconPackId::CodeBuddyStandard,
+        ));
+        assert_eq!(buddies.active_pack(), IconPackId::CodeBuddyStandard);
+        assert_eq!(app_settings.icon_pack, IconPackId::CodeBuddyStandard);
+        assert_eq!(
+            picker.map(|state| state.selected_pack),
+            Some(IconPackId::CodeBuddyStandard)
+        );
+        assert!(!buddies.has_any_sprite_overrides());
+        assert_eq!(buddies.note_override(s2), Some("keep note"));
+        assert_eq!(pending_remote[0].buddy_icon, None);
+        assert_eq!(pending_remote[0].buddy_species, None);
+        assert_eq!(pending_remote[0].buddy_note.as_deref(), Some("remote note"));
+
+        let projected = buddies.project_buddies(&controller, 0);
+        assert_eq!(
+            projected[0].icon,
+            BuddyIconId::CodeBuddyStandard(code_buddy_core::StandardBuddy::Squircle)
+        );
+        assert_eq!(
+            projected[1].icon,
+            BuddyIconId::CodeBuddyStandard(code_buddy_core::StandardBuddy::Pill)
+        );
+        assert!(projected[1].custom_sprite.is_none());
+        assert_eq!(
+            projected[2].icon,
+            BuddyIconId::CodeBuddyStandard(code_buddy_core::StandardBuddy::Spark)
+        );
+
+        assert!(!apply_icon_pack_to_all_state(
+            &mut buddies,
+            &mut app_settings,
+            &mut picker,
+            &mut pending_remote,
+            IconPackId::CodeBuddyStandard,
+        ));
+
+        buddies.set_species_override(s1, code_buddy_core::BuddySpecies::Cake);
+        assert!(apply_icon_pack_to_all_state(
+            &mut buddies,
+            &mut app_settings,
+            &mut picker,
+            &mut pending_remote,
+            IconPackId::CodeBuddyStandard,
+        ));
+        assert!(!buddies.has_any_sprite_overrides());
+        Ok(())
     }
 }

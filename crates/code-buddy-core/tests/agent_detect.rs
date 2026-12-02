@@ -66,17 +66,34 @@ fn pack3_agent_registry_wire_ids_dense_indices_and_context_resolution() -> TestR
         DetectedAgentKind::ALL.len()
     );
 
-    let mut seen_dense = HashSet::new();
+    let mut seen_picker_dense = HashSet::new();
     for pack in IconPackId::ALL {
         for &icon in pack.icons() {
             assert_eq!(icon.pack(), pack);
             assert!(icon.dense_index() < BuddyIconId::TOTAL_COUNT);
-            assert!(seen_dense.insert(icon.dense_index()));
+            assert!(seen_picker_dense.insert(icon.dense_index()));
             let wire = icon.wire_id();
             assert_eq!(BuddyIconId::parse_wire_id(&wire), Ok(icon));
         }
     }
-    assert_eq!(seen_dense.len(), BuddyIconId::TOTAL_COUNT);
+    assert_eq!(
+        seen_picker_dense.len(),
+        BuddySpecies::DEFAULT_ROTATION.len()
+            + StandardBuddy::ALL.len()
+            + DetectedAgentKind::ALL.len()
+    );
+
+    let mut seen_atlas_dense = HashSet::new();
+    for &species in &BuddySpecies::ALL {
+        assert!(seen_atlas_dense.insert(BuddyIconId::FitnessFrenzy(species).dense_index()));
+    }
+    for &buddy in &StandardBuddy::ALL {
+        assert!(seen_atlas_dense.insert(BuddyIconId::CodeBuddyStandard(buddy).dense_index()));
+    }
+    for &agent in &DetectedAgentKind::ALL {
+        assert!(seen_atlas_dense.insert(BuddyIconId::Agent(agent).dense_index()));
+    }
+    assert_eq!(seen_atlas_dense.len(), BuddyIconId::TOTAL_COUNT);
 
     assert_eq!(
         BuddyIconId::Agent(DetectedAgentKind::ClaudeCode).wire_id(),
