@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 use crate::controller::CockpitController;
-use crate::domain::{HostId, SessionId, Ticket, TicketId, TicketState};
+use crate::domain::{HostId, SessionId, SessionStatus, Ticket, TicketId, TicketState};
 use crate::error::CoreError;
 
 /// Default Host alias used by the 1-click worktree Dispatch launcher when config omits one.
@@ -24,6 +24,15 @@ pub const WORKTREE_SETUP_HOOK_RELATIVE_PATH: &str = ".code-buddy/setup.sh";
 
 /// Canonical label marking a Frontier Ticket as ready for autonomous agent dispatch.
 pub const READY_FOR_AGENT_LABEL: &str = "ready-for-agent";
+
+/// Canonical label marking a Ticket as requiring human implementation or sign-off (`docs/agents/triage-labels.md`).
+pub const READY_FOR_HUMAN_LABEL: &str = "ready-for-human";
+
+/// Canonical label marking a Ticket awaiting maintainer triage (`docs/agents/triage-labels.md`).
+pub const NEEDS_TRIAGE_LABEL: &str = "needs-triage";
+
+/// Canonical label marking a Ticket waiting on reporter clarification (`docs/agents/triage-labels.md`).
+pub const NEEDS_INFO_LABEL: &str = "needs-info";
 
 /// Maximum length of the slugified title suffix in `cb/<n>-<slug>` worktree branches.
 pub const MAX_BRANCH_SLUG_LEN: usize = 48;
@@ -575,6 +584,13 @@ impl TicketRecord {
         self.has_label(READY_FOR_AGENT_LABEL)
     }
 
+    /// Returns whether the Ticket carries any human-triage label (`ready-for-human`, `needs-triage`, or `needs-info`).
+    pub fn needs_human_triage(&self) -> bool {
+        self.has_label(READY_FOR_HUMAN_LABEL)
+            || self.has_label(NEEDS_TRIAGE_LABEL)
+            || self.has_label(NEEDS_INFO_LABEL)
+    }
+
     /// Projects this record into the lightweight `Ticket` summary tracked by `CockpitController`.
     pub fn to_domain_ticket(
         &self,
@@ -679,6 +695,51 @@ impl GroupedTickets {
     }
 }
 
+/// Builds a per-repository index of open issue numbers for fallback blocker resolution (`RULE-027`).
+fn collect_open_numbers_by_repo(records: &[TicketRecord]) -> HashMap<&RepoSlug, HashSet<u64>> {
+    let mut open_numbers_by_repo: HashMap<&RepoSlug, HashSet<u64>> = HashMap::new();
+    for record in records {
+        if record.is_open {
+            open_numbers_by_repo
+                .entry(&record.repository)
+                .or_default()
+                .insert(record.number);
+        }
+    }
+    open_numbers_by_repo
+}
+
+/// Returns sorted, deduplicated open upstream blocker issue numbers in the same repository, excluding self-references (`RULE-027`).
+fn collect_open_blocker_numbers(
+    record: &TicketRecord,
+    open_numbers_by_repo: &HashMap<&RepoSlug, HashSet<u64>>,
+) -> Vec<u64> {
+    let Some(open_in_repo) = open_numbers_by_repo.get(&record.repository) else {
+        return Vec::new();
+    };
+    let mut blockers: Vec<u64> = record
+        .blocked_by_numbers
+        .iter()
+        .copied()
+        .filter(|&blocker_number| {
+            blocker_number != record.number && open_in_repo.contains(&blocker_number)
+        })
+        .collect();
+    blockers.sort_unstable();
+    blockers.dedup();
+    blockers
+}
+
+/// Computes effective active blocker count from native GitHub count or open fallback references (`RULE-027`).
+fn effective_active_blocker_count(record: &TicketRecord, open_fallback_count: usize) -> u32 {
+    let fallback_count_u32 = u32::try_from(open_fallback_count).unwrap_or(u32::MAX);
+    if record.open_blocker_count > 0 {
+        record.open_blocker_count
+    } else {
+        fallback_count_u32
+    }
+}
+
 /// Groups open Tickets into Active (linked to a live Session), Blocked, and Frontier sections.
 ///
 /// Closed Tickets are omitted. Within Frontier, `ready-for-agent` Tickets sort first, followed by
@@ -689,15 +750,7 @@ pub fn group_tickets(
     filter: TicketFilter,
     current_repo: Option<&RepoSlug>,
 ) -> GroupedTickets {
-    let mut open_numbers_by_repo: HashMap<&RepoSlug, HashSet<u64>> = HashMap::new();
-    for record in records {
-        if record.is_open {
-            open_numbers_by_repo
-                .entry(&record.repository)
-                .or_default()
-                .insert(record.number);
-        }
-    }
+    let open_numbers_by_repo = collect_open_numbers_by_repo(records);
 
     let mut grouped = GroupedTickets::default();
 
@@ -714,21 +767,8 @@ pub fn group_tickets(
             }
         }
 
-        let open_in_repo = open_numbers_by_repo.get(&record.repository);
-        let open_fallback_count = record
-            .blocked_by_numbers
-            .iter()
-            .filter(|&&blocker_number| {
-                blocker_number != record.number
-                    && open_in_repo.is_some_and(|open_set| open_set.contains(&blocker_number))
-            })
-            .count();
-        let fallback_count_u32 = u32::try_from(open_fallback_count).unwrap_or(u32::MAX);
-        let active_blocker_count = if record.open_blocker_count > 0 {
-            record.open_blocker_count
-        } else {
-            fallback_count_u32
-        };
+        let open_blockers = collect_open_blocker_numbers(record, &open_numbers_by_repo);
+        let active_blocker_count = effective_active_blocker_count(record, open_blockers.len());
 
         if let Some(&session_id) = linked_sessions.get(&record.id) {
             grouped.active.push(GroupedTicket {
@@ -797,6 +837,173 @@ pub fn group_tickets(
     }
 
     grouped
+}
+
+/// A Ticket card projected into a 4-column Kanban board alongside sorted open upstream `#n` blockers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KanbanTicket {
+    /// Core grouped Ticket metadata, state, linked Session id, and effective active blocker count.
+    pub grouped: GroupedTicket,
+    /// Sorted, deduplicated open upstream blocker issue numbers in the same repository for `#n` chips.
+    pub open_blocker_numbers: Vec<u64>,
+}
+
+/// Open Tickets projected into the four Kanban board columns (`Frontier`, `Active`, `Needs Human`, `Blocked`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KanbanBoardColumns {
+    /// Unblocked, unlinked Tickets free of human-triage labels (`ready-for-agent` sorted first).
+    pub frontier: Vec<KanbanTicket>,
+    /// Tickets linked to a live `Running` or `Stopped` Session.
+    pub active: Vec<KanbanTicket>,
+    /// Tickets linked to a `NeedsAttention`/`Error` Session first, then unblocked unlinked human-triage Tickets.
+    pub needs_human: Vec<KanbanTicket>,
+    /// Unlinked Tickets with `active_blocker_count > 0` and upstream `#n` blocker numbers.
+    pub blocked: Vec<KanbanTicket>,
+}
+
+impl KanbanBoardColumns {
+    /// Total count of visible open Tickets across all four Kanban columns.
+    pub fn total_count(&self) -> usize {
+        self.frontier.len() + self.active.len() + self.needs_human.len() + self.blocked.len()
+    }
+}
+
+/// Projects open Tickets into four Kanban columns (`Frontier`, `Active`, `Needs Human`, `Blocked`) while leaving `group_tickets` intact.
+///
+/// Closed Tickets are omitted. `TicketFilter::CurrentRepo` scopes cards to `current_repo`; all other filter
+/// variants show all watched repositories so every Kanban column stays populated.
+pub fn project_kanban_columns(
+    records: &[TicketRecord],
+    linked_sessions: &HashMap<TicketId, SessionId>,
+    session_statuses: &HashMap<SessionId, SessionStatus>,
+    filter: TicketFilter,
+    current_repo: Option<&RepoSlug>,
+) -> KanbanBoardColumns {
+    let open_numbers_by_repo = collect_open_numbers_by_repo(records);
+    let mut columns = KanbanBoardColumns::default();
+
+    for record in records {
+        if !record.is_open {
+            continue;
+        }
+        if filter == TicketFilter::CurrentRepo {
+            let Some(active_repo) = current_repo else {
+                continue;
+            };
+            if &record.repository != active_repo {
+                continue;
+            }
+        }
+
+        let open_blocker_numbers = collect_open_blocker_numbers(record, &open_numbers_by_repo);
+        let active_blocker_count =
+            effective_active_blocker_count(record, open_blocker_numbers.len());
+
+        if let Some(&session_id) = linked_sessions.get(&record.id) {
+            let status = session_statuses.get(&session_id).copied();
+            let card = KanbanTicket {
+                grouped: GroupedTicket {
+                    record: record.clone(),
+                    state: TicketState::Active,
+                    linked_session_id: Some(session_id),
+                    active_blocker_count,
+                },
+                open_blocker_numbers,
+            };
+            if matches!(
+                status,
+                Some(SessionStatus::NeedsAttention | SessionStatus::Error)
+            ) {
+                columns.needs_human.push(card);
+            } else {
+                columns.active.push(card);
+            }
+            continue;
+        }
+
+        if active_blocker_count > 0 {
+            columns.blocked.push(KanbanTicket {
+                grouped: GroupedTicket {
+                    record: record.clone(),
+                    state: TicketState::Blocked,
+                    linked_session_id: None,
+                    active_blocker_count,
+                },
+                open_blocker_numbers,
+            });
+            continue;
+        }
+
+        if record.needs_human_triage() {
+            columns.needs_human.push(KanbanTicket {
+                grouped: GroupedTicket {
+                    record: record.clone(),
+                    state: TicketState::Frontier,
+                    linked_session_id: None,
+                    active_blocker_count: 0,
+                },
+                open_blocker_numbers: Vec::new(),
+            });
+        } else {
+            columns.frontier.push(KanbanTicket {
+                grouped: GroupedTicket {
+                    record: record.clone(),
+                    state: TicketState::Frontier,
+                    linked_session_id: None,
+                    active_blocker_count: 0,
+                },
+                open_blocker_numbers: Vec::new(),
+            });
+        }
+    }
+
+    columns.frontier.sort_by(|left, right| {
+        right
+            .grouped
+            .record
+            .is_ready_for_agent()
+            .cmp(&left.grouped.record.is_ready_for_agent())
+            .then_with(|| {
+                left.grouped
+                    .record
+                    .repository
+                    .cmp(&right.grouped.record.repository)
+            })
+            .then_with(|| left.grouped.record.number.cmp(&right.grouped.record.number))
+    });
+
+    columns.active.sort_by(|left, right| {
+        left.grouped
+            .record
+            .repository
+            .cmp(&right.grouped.record.repository)
+            .then_with(|| left.grouped.record.number.cmp(&right.grouped.record.number))
+    });
+
+    columns.needs_human.sort_by(|left, right| {
+        right
+            .grouped
+            .linked_session_id
+            .is_some()
+            .cmp(&left.grouped.linked_session_id.is_some())
+            .then_with(|| {
+                left.grouped
+                    .record
+                    .repository
+                    .cmp(&right.grouped.record.repository)
+            })
+            .then_with(|| left.grouped.record.number.cmp(&right.grouped.record.number))
+    });
+
+    columns.blocked.sort_by(|left, right| {
+        left.grouped
+            .record
+            .repository
+            .cmp(&right.grouped.record.repository)
+            .then_with(|| left.grouped.record.number.cmp(&right.grouped.record.number))
+    });
+
+    columns
 }
 
 /// Parses fallback `Blocked by: #12, #15` lines from an issue body when native dependencies are unavailable.

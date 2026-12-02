@@ -64,11 +64,12 @@ use crate::panels::{
     AmbientFooterProps, AmbientSliverHost, ArtifactInputAction, ArtifactInputState,
     ArtifactListProps, ArtifactListScope, ArtifactListViewState, ArtifactPanelHost,
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
-    CommandPaletteState, KeepAlivePanelProps, RightDrawerProps, SidebarRestoreChipState,
-    TicketsPanelState, active_builtin_icon_for_session, apply_buddy_picker_sprite,
-    render_ambient_sliver, render_buddy_character_picker, render_command_palette,
-    render_keep_alive_popover, render_right_drawer, render_sidebar_panel,
-    render_sidebar_restore_chip, select_buddy_picker_pack, toggle_buddy_character_picker,
+    CommandPaletteState, KanbanModalState, KanbanModalViewport, KeepAlivePanelProps,
+    RightDrawerProps, SidebarRestoreChipState, TicketsPanelState, active_builtin_icon_for_session,
+    apply_buddy_picker_sprite, render_ambient_sliver, render_buddy_character_picker,
+    render_command_palette, render_keep_alive_popover, render_right_drawer, render_sidebar_panel,
+    render_sidebar_restore_chip, render_tickets_kanban_modal, select_buddy_picker_pack,
+    toggle_buddy_character_picker,
 };
 use crate::remote_artifact::{
     RemoteArtifactCache, RemoteArtifactFetchTracker, RemoteArtifactRequest,
@@ -97,7 +98,7 @@ use crate::worktree_dispatch::{
     build_dispatch_spawn_command, discover_git_repo_from_dir, discover_remote_git_repo_from_dir,
     prepare_worktree_for_host,
 };
-use crate::{LaunchOptions, ResetLayout, ToggleCommandPalette};
+use crate::{LaunchOptions, ResetLayout, ToggleCommandPalette, ToggleTicketsKanban};
 
 /// Maximum idle sleep between `UiHeartbeat` refreshes (0.5 Hz, well inside `health`'s 5 s stall threshold).
 const UI_HEARTBEAT_IDLE_INTERVAL_MS: u64 = 2_000;
@@ -291,6 +292,8 @@ pub struct CockpitShell {
     hot_reload_task: Option<Task<()>>,
     /// Active Cmd+K fuzzy search & command palette modal state, present only while open.
     command_palette: Option<CommandPaletteState>,
+    /// Lifecycle and zoom animation state for the 4-column Tickets Kanban board pop-up modal.
+    kanban_modal: KanbanModalState,
     /// 30-second per-`(HostId, root_dir)` cache and generation tracker for off-thread workspace file indexing.
     file_index_cache: FileIndexCache,
     /// `(HostId, root_dir)` currently being scanned by `file_index_task` to deduplicate overlapping scans.
@@ -424,6 +427,9 @@ impl CockpitShell {
             shell.ambient_sliver.set_window_active(is_active);
             if !is_active {
                 shell.close_command_palette_on_blur();
+                if shell.kanban_modal.snap_on_blur() {
+                    shell.sync_modal_webview_occlusion();
+                }
                 shell.terminal_selection.end_interaction();
                 shell.sidebar_context_menu = None;
                 shell.buddy_picker = None;
@@ -600,6 +606,7 @@ impl CockpitShell {
             deadline_timer_task: None,
             hot_reload_task: None,
             command_palette: None,
+            kanban_modal: KanbanModalState::Closed,
             file_index_cache: FileIndexCache::new(),
             in_flight_file_index_key: None,
             file_index_task: None,
@@ -663,11 +670,12 @@ impl CockpitShell {
         should_notify
     }
 
-    /// Returns `true` while the right-hand drawer is open on the `Tickets` tab.
+    /// Returns `true` while the right-hand drawer is open on the `Tickets` tab or the Kanban board modal is visible.
     fn is_tickets_visible(&self) -> bool {
         self.runtime
             .controller()
             .is_panel_visible(PanelSlot::Tickets)
+            || self.kanban_modal.is_visible()
     }
 
     /// Computes the earliest upcoming monotonic millisecond deadline for Buddy frames, runtime timers, debounced saves, power probes, Tickets status/auto-refresh, or idle heartbeat.
@@ -2372,6 +2380,10 @@ impl CockpitShell {
             self.tickets.dispatch_launcher = None;
             self.tickets.dispatch_task = None;
         }
+        if self.kanban_modal.is_interactive() {
+            self.kanban_modal.start_close(self.elapsed_ms());
+            self.sync_modal_webview_occlusion();
+        }
         self.sync_active_session_repo(cx);
         self.sync_tickets_to_controller();
         self.last_error = None;
@@ -2924,7 +2936,7 @@ impl CockpitShell {
         if !artifact_visible {
             self.artifact_input.blur();
         }
-        if !tickets_visible {
+        if !tickets_visible && !self.kanban_modal.is_visible() {
             self.tickets.cancel_dispatch();
         }
         if !was_tickets_visible && tickets_visible {
@@ -5636,6 +5648,10 @@ impl CockpitShell {
             self.handle_command_palette_key_down(event, window, cx);
             return;
         }
+        if self.kanban_modal.is_visible() {
+            self.handle_tickets_kanban_key_down(event, window, cx);
+            return;
+        }
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
 
@@ -5966,6 +5982,19 @@ impl CockpitShell {
             self.is_artifact_input_focused() || self.tickets.has_open_dispatch_launcher(),
         ) {
             self.refresh_tickets(cx);
+            return true;
+        }
+
+        if is_toggle_tickets_kanban_shortcut(
+            key,
+            KeyModifiers {
+                control,
+                alt,
+                shift,
+                platform: true,
+            },
+        ) {
+            self.toggle_tickets_kanban(window, cx);
             return true;
         }
 
@@ -6656,7 +6685,7 @@ impl CockpitShell {
 
     /// Returns `true` while any full-window modal overlay is open and native `WKWebView`s must stay occluded.
     pub(crate) fn has_open_modal_overlay(&self) -> bool {
-        self.command_palette.is_some()
+        self.command_palette.is_some() || self.kanban_modal.is_visible()
     }
 
     /// Hides or restores docked native `WKWebView`s (`AmbientSliverHost` and `ArtifactPanelHost`)
@@ -6674,6 +6703,146 @@ impl CockpitShell {
         if self.artifact_panel.is_visible() != artifact_visible {
             self.artifact_panel.set_visible(artifact_visible);
         }
+    }
+
+    /// GPUI action handler toggling the 4-column Tickets Kanban board pop-up modal (`Cmd+Shift+K` / menu).
+    fn handle_toggle_tickets_kanban(
+        &mut self,
+        _: &ToggleTicketsKanban,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_tickets_kanban(window, cx);
+    }
+
+    /// Toggles the Tickets Kanban board modal open or smoothly zooms it back down into the Tickets drawer.
+    pub(crate) fn toggle_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kanban_modal.is_interactive() {
+            self.close_tickets_kanban(window, cx);
+        } else {
+            self.open_tickets_kanban(window, cx);
+        }
+    }
+
+    /// Smoothly zooms the 4-column Tickets Kanban board out from the Tickets drawer, occluding both native `WKWebView`s.
+    pub(crate) fn open_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_palette = None;
+        self.dismiss_transient_overlays();
+        self.artifact_input.blur();
+        self.terminal_selection.end_interaction();
+        if self.right_drawer_resize.end_drag() {
+            self.artifact_panel.invalidate_bounds();
+        }
+        let now_ms = self.elapsed_ms();
+        self.kanban_modal.start_open(now_ms);
+        if !self.window_is_active {
+            self.kanban_modal.snap_on_blur();
+        }
+        self.sync_modal_webview_occlusion();
+        self.maybe_auto_refresh_stale_tickets(cx);
+        self.reschedule_deadline_timer(cx);
+        self.focus_handle.focus(window);
+        if self.kanban_modal.is_animating() && self.window_is_active {
+            window.request_animation_frame();
+        }
+        cx.notify();
+    }
+
+    /// Smoothly zooms the Tickets Kanban board back down toward the Tickets drawer, keeping native `WKWebView`s occluded until `Closed`.
+    pub(crate) fn close_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.kanban_modal.is_visible() {
+            return;
+        }
+        self.tickets.cancel_dispatch();
+        let now_ms = self.elapsed_ms();
+        self.kanban_modal.start_close(now_ms);
+        if !self.window_is_active {
+            self.kanban_modal.snap_on_blur();
+        }
+        self.sync_modal_webview_occlusion();
+        self.reschedule_deadline_timer(cx);
+        self.focus_handle.focus(window);
+        if self.kanban_modal.is_animating() && self.window_is_active {
+            window.request_animation_frame();
+        }
+        cx.notify();
+    }
+
+    /// Focuses the live Session linked to `ticket_id` and smoothly zooms the Tickets Kanban board back down.
+    pub(crate) fn focus_ticket_from_kanban(
+        &mut self,
+        ticket_id: &TicketId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_ticket_by_id(ticket_id, window, cx);
+        self.close_tickets_kanban(window, cx);
+    }
+
+    /// Opens a validated `http://` or `https://` GitHub Ticket URL in the default macOS browser (`PROG-064`).
+    pub(crate) fn open_safe_ticket_url(&self, url: &str, cx: &mut Context<Self>) {
+        if is_safe_openable_url(url) {
+            cx.open_url(url);
+        }
+    }
+
+    /// Handles keyboard input while the Tickets Kanban board modal is open, keeping keys from leaking into the terminal behind it.
+    fn handle_tickets_kanban_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let modifiers = to_key_modifiers(keystroke.modifiers);
+
+        if modifiers.platform {
+            if is_toggle_tickets_kanban_shortcut(keystroke.key.as_str(), modifiers) {
+                self.toggle_tickets_kanban(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if is_refresh_tickets_shortcut(
+                keystroke.key.as_str(),
+                modifiers,
+                true,
+                self.tickets.has_open_dispatch_launcher(),
+            ) {
+                self.refresh_tickets(cx);
+                cx.stop_propagation();
+                return;
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if !modifiers.control && !modifiers.alt && !modifiers.shift {
+            match keystroke.key.as_str() {
+                "escape" => {
+                    match resolve_kanban_escape_action(
+                        self.tickets.has_open_dispatch_launcher(),
+                        self.kanban_modal.is_interactive(),
+                    ) {
+                        KanbanEscapeAction::CancelDispatchLauncher => {
+                            self.cancel_ticket_dispatch(cx);
+                        }
+                        KanbanEscapeAction::CloseBoard => {
+                            self.close_tickets_kanban(window, cx);
+                        }
+                        KanbanEscapeAction::Ignore => {}
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" if self.tickets.has_open_dispatch_launcher() => {
+                    self.confirm_ticket_dispatch(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        cx.stop_propagation();
     }
 
     /// GPUI action handler toggling the Cmd+K fuzzy search & command palette (`Cmd+K` / menu).
@@ -7165,6 +7334,15 @@ impl CockpitShell {
                 kind: PaletteActionKind::ToggleTicketsPanel,
             },
             QuickActionSpec {
+                id: "action:open-tickets-kanban",
+                title: "Open Tickets Kanban Board",
+                subtitle: "Zoom into the 4-column Frontier, Active, Needs Human, and Blocked board"
+                    .into(),
+                keywords: "tickets kanban board columns frontier active blocked needs human",
+                shortcut: Some("⌘⇧K"),
+                kind: PaletteActionKind::OpenTicketsKanban,
+            },
+            QuickActionSpec {
                 id: "action:toggle-artifacts",
                 title: "Toggle Artifacts Panel",
                 subtitle: "Open or close the Artifacts tab in the right drawer".into(),
@@ -7454,6 +7632,7 @@ impl CockpitShell {
                 PaletteActionKind::ToggleSidebar => self.toggle_sidebar_panel(window, cx),
                 PaletteActionKind::ToggleRightDrawer => self.toggle_right_drawer(window, cx),
                 PaletteActionKind::ToggleTicketsPanel => self.toggle_tickets_panel(window, cx),
+                PaletteActionKind::OpenTicketsKanban => self.open_tickets_kanban(window, cx),
                 PaletteActionKind::ToggleArtifactsPanel => self.toggle_artifact_panel(window, cx),
                 PaletteActionKind::ToggleBuddies => self.toggle_buddies_panel(window, cx),
                 PaletteActionKind::ToggleAmbientSliver => self.toggle_ambient_sliver(window, cx),
@@ -7648,6 +7827,20 @@ impl Render for CockpitShell {
         }
         let colors = self.theme_colors;
         let is_focused = self.focus_handle.is_focused(window);
+        let now_ms = self.elapsed_ms();
+        if self.kanban_modal.is_animating() {
+            let transitioned = if self.window_is_active {
+                self.kanban_modal.advance(now_ms)
+            } else {
+                self.kanban_modal.snap_on_blur()
+            };
+            if self.kanban_modal.is_animating() && self.window_is_active {
+                window.request_animation_frame();
+            }
+            if transitioned && !self.kanban_modal.is_visible() {
+                self.reschedule_deadline_timer(cx);
+            }
+        }
         self.sync_modal_webview_occlusion();
         let controller = self.runtime.controller();
         let sidebar_visible = controller.is_panel_visible(PanelSlot::Sidebar);
@@ -7723,7 +7916,6 @@ impl Render for CockpitShell {
             .absolute()
             .size_0()
         });
-        let now_ms = self.elapsed_ms();
         let sidebar_panel = sidebar_visible.then(|| {
             render_sidebar_panel(
                 controller,
@@ -7769,12 +7961,35 @@ impl Render for CockpitShell {
             )
         });
 
+        let right_drawer_width_px = active_right_tab.map(|tab| {
+            self.right_drawer_resize
+                .resolved_width_px(tab, viewport_width_px, sidebar_width_px)
+        });
+        let kanban_modal_overlay = self.kanban_modal.is_visible().then(|| {
+            render_tickets_kanban_modal(
+                controller,
+                &self.tickets,
+                &mut self.buddies,
+                self.kanban_modal,
+                KanbanModalViewport {
+                    width_px: viewport_width_px,
+                    height_px: f32::from(viewport_size.height),
+                    right_drawer_width_px,
+                },
+                now_ms,
+                colors,
+                window,
+                cx,
+            )
+        });
+
         div()
             .id("code-buddy-root")
             .relative()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::handle_reset_layout))
             .on_action(cx.listener(Self::handle_toggle_command_palette))
+            .on_action(cx.listener(Self::handle_toggle_tickets_kanban))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(
                 MouseButton::Left,
@@ -7916,6 +8131,7 @@ impl Render for CockpitShell {
             .when_some(sidebar_context_menu, |el, (session_id, click_pos)| {
                 el.child(self.render_sidebar_context_menu(session_id, click_pos, viewport_size, cx))
             })
+            .when_some(kanban_modal_overlay, |el, modal| el.child(modal))
             .when_some(self.command_palette.as_ref(), |el, palette| {
                 el.child(render_command_palette(
                     palette,
@@ -8276,6 +8492,40 @@ fn resolve_plain_command_shortcut(
         "c" => Some(PlainCommandShortcut::Copy),
         "v" => Some(PlainCommandShortcut::Paste),
         _ => None,
+    }
+}
+
+/// Returns `true` when `key` + `modifiers` matches `Cmd+Shift+K` (without Ctrl or Option) to toggle the Tickets Kanban board.
+fn is_toggle_tickets_kanban_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
+    modifiers.platform
+        && modifiers.shift
+        && !modifiers.control
+        && !modifiers.alt
+        && key.eq_ignore_ascii_case("k")
+}
+
+/// Precedence outcome when pressing `Escape` while the Tickets Kanban board modal is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KanbanEscapeAction {
+    /// First `Escape` closes the inline Dispatch launcher while keeping the Kanban board open.
+    CancelDispatchLauncher,
+    /// Second `Escape` (or `Escape` with no launcher open) zooms the Kanban board closed.
+    CloseBoard,
+    /// No-op when the Kanban board is already closing or closed.
+    Ignore,
+}
+
+/// Resolves `Escape` precedence inside the Tickets Kanban modal: cancel Dispatch launcher first, close board second.
+const fn resolve_kanban_escape_action(
+    has_dispatch_launcher: bool,
+    kanban_interactive: bool,
+) -> KanbanEscapeAction {
+    if !kanban_interactive {
+        KanbanEscapeAction::Ignore
+    } else if has_dispatch_launcher {
+        KanbanEscapeAction::CancelDispatchLauncher
+    } else {
+        KanbanEscapeAction::CloseBoard
     }
 }
 
@@ -9797,5 +10047,48 @@ mod tests {
         assert_eq!(decoded.sidebar_mode, SidebarMode::Condensed);
 
         Ok(())
+    }
+
+    #[test]
+    fn toggle_tickets_kanban_shortcut_requires_cmd_shift_k_only() {
+        let cmd_shift = key_modifiers(true, false, false, true);
+        let cmd_only = key_modifiers(true, false, false, false);
+        assert!(is_toggle_tickets_kanban_shortcut("k", cmd_shift));
+        assert!(is_toggle_tickets_kanban_shortcut("K", cmd_shift));
+
+        assert!(!is_toggle_tickets_kanban_shortcut("k", cmd_only));
+        assert!(!is_toggle_tickets_kanban_shortcut(
+            "k",
+            key_modifiers(true, true, false, true)
+        ));
+        assert!(!is_toggle_tickets_kanban_shortcut(
+            "k",
+            key_modifiers(true, false, true, true)
+        ));
+        assert!(!is_toggle_tickets_kanban_shortcut(
+            "k",
+            key_modifiers(false, false, false, true)
+        ));
+        assert!(!is_toggle_tickets_kanban_shortcut("t", cmd_shift));
+    }
+
+    #[test]
+    fn kanban_escape_action_cancels_dispatch_launcher_before_closing_board() {
+        assert_eq!(
+            resolve_kanban_escape_action(true, true),
+            KanbanEscapeAction::CancelDispatchLauncher
+        );
+        assert_eq!(
+            resolve_kanban_escape_action(false, true),
+            KanbanEscapeAction::CloseBoard
+        );
+        assert_eq!(
+            resolve_kanban_escape_action(true, false),
+            KanbanEscapeAction::Ignore
+        );
+        assert_eq!(
+            resolve_kanban_escape_action(false, false),
+            KanbanEscapeAction::Ignore
+        );
     }
 }

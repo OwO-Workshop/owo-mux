@@ -584,6 +584,8 @@ pub enum PaletteActionKind {
     ToggleRightDrawer,
     /// Toggles the Tickets tab inside the right drawer (`Cmd+Shift+T`).
     ToggleTicketsPanel,
+    /// Opens the 4-column Tickets Kanban board pop-up modal (`Cmd+Shift+K`).
+    OpenTicketsKanban,
     /// Toggles the Artifacts tab inside the right drawer (`Cmd+Shift+A`).
     ToggleArtifactsPanel,
     /// Toggles inline animated Buddy sprites in the Left Sidebar.
