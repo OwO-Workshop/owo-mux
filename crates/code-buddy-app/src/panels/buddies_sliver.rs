@@ -1,8 +1,8 @@
 use code_buddy_core::{
-    BuddyPose, BuddySpecies, BuddySpriteCommand, BuddyStateController, BuddyViewState,
-    ClamshellBehavior, CockpitController, ControlError, KeepAliveSummary, PanelSlot,
+    BuddyIconId, BuddyPose, BuddySpriteCommand, BuddyStateController, BuddyViewState,
+    ClamshellBehavior, CockpitController, ControlError, IconPackId, KeepAliveSummary, PanelSlot,
     RightDrawerTab, SessionId, TYPING_FRAME_DURATION_MS, ThemeColors, apply_buddy_sprite_command,
-    frame_index_at,
+    frame_index_for_icon_at,
 };
 use gpui::{
     Context, FontWeight, ImageSource, MouseButton, SharedString, div, img, prelude::*, px, rgb,
@@ -19,8 +19,8 @@ const KEEP_ALIVE_POPOVER_WIDTH_PX: f32 = 344.0;
 const BUDDY_PICKER_COLUMNS: usize = 4;
 /// Width in logical pixels of the floating Buddy character picker (matches the Keep Alive popover and fits 4 animated Buddy columns comfortably).
 const BUDDY_PICKER_WIDTH_PX: f32 = 344.0;
-/// Conservative logical height in pixels of the 4-row Buddy character picker (~332 px actual: 26 px padding/border + ~36 px header + 8 px gap + 4 rows x 61 px + 18 px row gaps, rounded up to 340 px for font metric headroom).
-const BUDDY_PICKER_ESTIMATED_HEIGHT_PX: f32 = 340.0;
+/// Conservative logical height in pixels of the multi-pack Buddy character picker (~384 px actual: 26 px padding/border + ~36 px header + ~34 px pack tabs + 16 px gaps + 4 rows x 61 px + 18 px row gaps, rounded up to 392 px for font metric headroom).
+const BUDDY_PICKER_ESTIMATED_HEIGHT_PX: f32 = 392.0;
 /// Vertical alignment offset in logical pixels lifting the Buddy character picker header beside the clicked Sidebar row (24 px centers the header against a ~44 px Sidebar Session row).
 const BUDDY_PICKER_VERTICAL_ALIGN_OFFSET_PX: f32 = 24.0;
 /// Horizontal gap in logical pixels separating Sidebar-anchored popovers from the Left Sidebar right border (8 px matches panel gutter spacing).
@@ -170,20 +170,23 @@ fn buddy_character_picker_anchor(
     }
 }
 
-/// Transient UI state for the floating Sidebar Buddy character picker popover.
+/// Transient UI state for the floating multi-pack Sidebar Buddy character picker popover.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BuddyCharacterPickerState {
     /// Target Session whose Buddy character will be updated on selection.
     pub(crate) session_id: SessionId,
     /// Window-relative vertical click coordinate in logical pixels used to align the popover beside the clicked row.
     pub(crate) anchor_y_px: f32,
+    /// Currently browsed Icon Pack tab inside the picker popover.
+    pub(crate) selected_pack: IconPackId,
 }
 
-/// Toggles the Buddy character picker for `session_id`: closes if already targeting `session_id`, otherwise opens or switches target.
+/// Toggles the Buddy character picker for `session_id`: closes if already targeting `session_id`, otherwise opens or switches target on `initial_pack`.
 pub(crate) fn toggle_buddy_character_picker(
     picker: &mut Option<BuddyCharacterPickerState>,
     session_id: SessionId,
     anchor_y_px: f32,
+    initial_pack: IconPackId,
 ) -> bool {
     if picker.is_some_and(|state| state.session_id == session_id) {
         *picker = None;
@@ -192,44 +195,55 @@ pub(crate) fn toggle_buddy_character_picker(
         *picker = Some(BuddyCharacterPickerState {
             session_id,
             anchor_y_px,
+            selected_pack: initial_pack,
         });
         true
     }
 }
 
-/// Selects a built-in `BuddySpecies` for `session_id` via the shared MCP/GUI command path (`RULE-027`),
-/// clearing any custom RGBA sprite override.
+/// Switches the active pack preview tab inside an open Buddy character picker, returning `true` if changed.
+pub(crate) fn select_buddy_picker_pack(
+    picker: &mut Option<BuddyCharacterPickerState>,
+    pack: IconPackId,
+) -> bool {
+    let Some(state) = picker.as_mut() else {
+        return false;
+    };
+    if state.selected_pack == pack {
+        return false;
+    }
+    state.selected_pack = pack;
+    true
+}
+
+/// Applies a picker sprite action (`BuddySpriteCommand::Icon` or `BuddySpriteCommand::Clear`)
+/// to `session_id` via the shared MCP/GUI command path (`RULE-027`).
 ///
 /// Unconditionally dismisses `*picker` (even when `session_id` is stale) and returns
-/// `ControlError::Core(CoreError::UnknownSession(session_id))` if the target Session no longer exists.
-pub(crate) fn select_buddy_species(
+/// `Err(ControlError::Core(CoreError::UnknownSession(session_id)))` if the target Session no longer exists.
+pub(crate) fn apply_buddy_picker_sprite(
     controller: &CockpitController,
     buddies: &mut BuddyStateController,
     picker: &mut Option<BuddyCharacterPickerState>,
     session_id: SessionId,
-    species: BuddySpecies,
+    sprite: BuddySpriteCommand,
 ) -> Result<(), ControlError> {
     *picker = None;
-    apply_buddy_sprite_command(
-        controller,
-        buddies,
-        session_id,
-        BuddySpriteCommand::Species(species),
-    )?;
+    apply_buddy_sprite_command(controller, buddies, session_id, sprite)?;
     Ok(())
 }
 
-/// Returns the Session's currently rendered built-in `BuddySpecies`, or `None` when a custom RGBA sprite override is active or the Session does not exist.
-pub(crate) fn active_builtin_species_for_session(
+/// Returns the Session's currently rendered built-in `BuddyIconId`, or `None` when a custom RGBA sprite override is active or the Session does not exist.
+pub(crate) fn active_builtin_icon_for_session(
     controller: &CockpitController,
     buddies: &BuddyStateController,
     session_id: SessionId,
-) -> Option<BuddySpecies> {
+) -> Option<BuddyIconId> {
     buddies
         .project_buddies(controller, 0)
         .into_iter()
         .find(|view| view.session_id == session_id)
-        .and_then(|view| view.custom_sprite.is_none().then_some(view.species))
+        .and_then(|view| view.custom_sprite.is_none().then_some(view.icon))
 }
 
 /// ASCII `"PICKER\0\x01"` domain-separation seed mixed into `BuddiesSliverState::last_frame_signature` while the Buddy character picker is open so picker hashes stay disjoint from inline-only hashes.
@@ -251,7 +265,7 @@ fn should_poll_inline_buddies(
 
 /// UI state backing inline Sidebar Buddy sprites and animation frame polling.
 pub(crate) struct BuddiesSliverState {
-    /// Domain controller holding per-Session Buddy species, notes, custom sprites, and animation phase.
+    /// Domain controller holding the active workspace Icon Pack, per-Session overrides, notes, and animation phase.
     pub(crate) controller: BuddyStateController,
     /// Lazy BGRA8 `RenderImage` sprite atlas caching built-in frames and LRU-evicted custom RGBA images.
     pub(crate) sprites: BuddySpriteAtlas,
@@ -296,6 +310,9 @@ impl BuddiesSliverState {
             signature = signature
                 .wrapping_mul(BUDDY_PICKER_SIGNATURE_MIX)
                 .wrapping_add(active_picker.session_id.raw());
+            signature = signature
+                .wrapping_mul(BUDDY_PICKER_SIGNATURE_MIX)
+                .wrapping_add(active_picker.selected_pack.index() as u64);
             signature = signature
                 .wrapping_mul(BUDDY_PICKER_SIGNATURE_MIX)
                 .wrapping_add(picker_step);
@@ -346,26 +363,26 @@ pub(crate) struct KeepAlivePanelProps<'a> {
     pub(crate) popover_open: bool,
 }
 
-/// Resolves and pre-warms a built-in Fitness Frenzy BGRA8 `RenderImage` frame into a synchronous GPUI `ImageSource::Render` (`RULE-027`).
-fn resolve_builtin_sprite_source(
-    species: BuddySpecies,
+/// Resolves and pre-warms any registered pack's BGRA8 `RenderImage` frame into a synchronous GPUI `ImageSource::Render` (`RULE-027`).
+fn resolve_icon_sprite_source(
+    icon: BuddyIconId,
     pose: BuddyPose,
     frame_index: usize,
     sprite_atlas: &mut BuddySpriteAtlas,
 ) -> Option<ImageSource> {
-    if let Err(err) = sprite_atlas.take_pose_frames_to_warm(species, pose) {
+    if let Err(err) = sprite_atlas.take_icon_pose_frames_to_warm(icon, pose) {
         eprintln!(
-            "code-buddy failed to decode built-in buddy sprite for {}: {err}",
-            species.slug()
+            "code-buddy failed to build built-in buddy sprite for {}: {err}",
+            icon.wire_id()
         );
         return None;
     }
-    match sprite_atlas.builtin_image(species, pose, frame_index) {
+    match sprite_atlas.icon_image(icon, pose, frame_index) {
         Ok(render_image) => Some(ImageSource::Render(render_image)),
         Err(err) => {
             eprintln!(
-                "code-buddy failed to decode built-in buddy sprite for {}: {err}",
-                species.slug()
+                "code-buddy failed to build built-in buddy sprite for {}: {err}",
+                icon.wire_id()
             );
             None
         }
@@ -388,10 +405,11 @@ pub(super) fn resolve_buddy_sprite_source(
             }
         }
     }
-    resolve_builtin_sprite_source(buddy.species, buddy.pose, buddy.frame_index, sprite_atlas)
+    resolve_icon_sprite_source(buddy.icon, buddy.pose, buddy.frame_index, sprite_atlas)
 }
 
-/// Renders the compact floating Buddy character picker displaying all 13 live animated Fitness Frenzy characters beside the Sidebar.
+/// Renders the compact floating multi-pack Buddy character picker beside the Sidebar with pack tabs,
+/// live animated previews, workspace pack switching, and a `"Pack Default"` reset action when overridden.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_buddy_character_picker(
     controller: &CockpitController,
@@ -404,21 +422,120 @@ pub(crate) fn render_buddy_character_picker(
 ) -> impl IntoElement + use<> {
     let anchor = buddy_character_picker_anchor(picker.anchor_y_px, viewport);
     let session_id = picker.session_id;
+    let selected_pack = picker.selected_pack;
+    let active_pack = buddies_state.controller.active_pack();
+    let has_override = buddies_state.controller.has_sprite_override(session_id);
     let session_title = controller
         .session(session_id)
         .map_or_else(|| session_id.to_string(), |session| session.title.clone());
-    let active_species =
-        active_builtin_species_for_session(controller, &buddies_state.controller, session_id);
-    let has_custom_sprite = active_species.is_none();
+    let active_icon =
+        active_builtin_icon_for_session(controller, &buddies_state.controller, session_id);
+    let has_custom_sprite = active_icon.is_none();
+
+    let mut pack_tabs = div()
+        .flex()
+        .items_center()
+        .p_0p5()
+        .gap_0p5()
+        .rounded_md()
+        .bg(rgb(colors.bg_window))
+        .border_1()
+        .border_color(rgb(colors.border_subtle));
+    for pack in IconPackId::ALL {
+        let is_tab_active = pack == selected_pack;
+        pack_tabs = pack_tabs.child(
+            div()
+                .id(SharedString::from(format!(
+                    "buddy-picker-pack-tab-{}",
+                    pack.slug()
+                )))
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(if is_tab_active {
+                    rgb(colors.bg_surface_active)
+                } else {
+                    rgb(colors.bg_window)
+                })
+                .when(!is_tab_active, |el| {
+                    el.hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                })
+                .text_xs()
+                .font_weight(if is_tab_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if is_tab_active {
+                    rgb(colors.text_primary)
+                } else {
+                    rgb(colors.text_secondary)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |shell, _, _window, cx| {
+                        cx.stop_propagation();
+                        shell.select_buddy_picker_pack(pack, cx);
+                    }),
+                )
+                .child(pack.label()),
+        );
+    }
+
+    let pack_bar = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .child(pack_tabs)
+        .child(if selected_pack == active_pack {
+            div()
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .text_size(px(BUDDY_META_FONT_PX))
+                .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+                .text_color(rgb(colors.text_muted))
+                .child("Active pack")
+                .into_any_element()
+        } else {
+            div()
+                .id("buddy-picker-set-active-pack")
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(rgb(colors.bg_surface))
+                .border_1()
+                .border_color(rgb(colors.border_accent))
+                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                .text_size(px(BUDDY_META_FONT_PX))
+                .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colors.text_primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |shell, _, _window, cx| {
+                        cx.stop_propagation();
+                        shell.set_active_icon_pack(selected_pack, cx);
+                    }),
+                )
+                .child("Use for All")
+                .into_any_element()
+        });
 
     let mut grid = div().flex().flex_col().gap_1p5();
-    for chunk in BuddySpecies::ALL.chunks(BUDDY_PICKER_COLUMNS) {
+    for chunk in selected_pack.icons().chunks(BUDDY_PICKER_COLUMNS) {
         let mut row = div().w_full().flex().gap_1p5();
-        for &species in chunk {
-            let is_selected = active_species == Some(species);
-            let frame_index = frame_index_at(species, BuddyPose::Typing, now_ms);
-            let sprite_source = resolve_builtin_sprite_source(
-                species,
+        for &icon in chunk {
+            let is_selected = active_icon == Some(icon);
+            let frame_index = frame_index_for_icon_at(icon, BuddyPose::Typing, now_ms);
+            let sprite_source = resolve_icon_sprite_source(
+                icon,
                 BuddyPose::Typing,
                 frame_index,
                 &mut buddies_state.sprites,
@@ -432,8 +549,9 @@ pub(crate) fn render_buddy_character_picker(
             row = row.child(
                 div()
                     .id(SharedString::from(format!(
-                        "buddy-picker-option-{}",
-                        species.slug()
+                        "buddy-picker-option-{}-{}",
+                        icon.pack().slug(),
+                        icon.slug()
                     )))
                     .flex_1()
                     .min_w_0()
@@ -461,7 +579,12 @@ pub(crate) fn render_buddy_character_picker(
                         MouseButton::Left,
                         cx.listener(move |shell, _, window, cx| {
                             cx.stop_propagation();
-                            shell.set_buddy_species(session_id, species, window, cx);
+                            shell.apply_buddy_picker_sprite(
+                                session_id,
+                                BuddySpriteCommand::Icon(icon),
+                                window,
+                                cx,
+                            );
                         }),
                     )
                     .child(sprite_element)
@@ -481,7 +604,7 @@ pub(crate) fn render_buddy_character_picker(
                             } else {
                                 rgb(colors.text_secondary)
                             })
-                            .child(species.label()),
+                            .child(icon.label()),
                     ),
             );
         }
@@ -548,29 +671,72 @@ pub(crate) fn render_buddy_character_picker(
                 )
                 .child(
                     div()
-                        .id("close-buddy-character-picker")
+                        .flex()
+                        .items_center()
+                        .gap_1()
                         .flex_shrink_0()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
-                        .hover(|style| {
-                            style
-                                .bg(rgb(colors.bg_surface))
-                                .text_color(rgb(colors.text_primary))
+                        .when(has_override, |el| {
+                            el.child(
+                                div()
+                                    .id("reset-buddy-pack-default")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .bg(rgb(colors.bg_surface))
+                                    .border_1()
+                                    .border_color(rgb(colors.border_subtle))
+                                    .hover(|style| {
+                                        style
+                                            .bg(rgb(colors.bg_surface_hover))
+                                            .border_color(rgb(colors.border_accent))
+                                    })
+                                    .text_size(px(BUDDY_META_FONT_PX))
+                                    .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.text_secondary))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |shell, _, window, cx| {
+                                            cx.stop_propagation();
+                                            shell.apply_buddy_picker_sprite(
+                                                session_id,
+                                                BuddySpriteCommand::Clear,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child("Pack Default"),
+                            )
                         })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, window, cx| {
-                                cx.stop_propagation();
-                                shell.dismiss_buddy_character_picker(window, cx);
-                            }),
-                        )
-                        .child("×"),
+                        .child(
+                            div()
+                                .id("close-buddy-character-picker")
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(colors.text_muted))
+                                .hover(|style| {
+                                    style
+                                        .bg(rgb(colors.bg_surface))
+                                        .text_color(rgb(colors.text_primary))
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.dismiss_buddy_character_picker(window, cx);
+                                    }),
+                                )
+                                .child("×"),
+                        ),
                 ),
         )
+        .child(pack_bar)
         .child(grid)
 }
 
@@ -1104,17 +1270,19 @@ const fn clamshell_accent_color(behavior: ClamshellBehavior, colors: ThemeColors
 #[cfg(test)]
 mod tests {
     use code_buddy_core::{
-        BuddyPose, BuddySpecies, CockpitController, Host, HostId, PanelSlot, RightDrawerTab,
-        SessionStatus, TYPING_FRAME_DURATION_MS,
+        BuddyIconId, BuddyPose, BuddySpecies, BuddySpriteCommand, CockpitController, Host, HostId,
+        IconPackId, PanelSlot, RightDrawerTab, SessionStatus, StandardBuddy,
+        TYPING_FRAME_DURATION_MS,
     };
 
     use super::{
         BUDDY_PICKER_ESTIMATED_HEIGHT_PX, BUDDY_PICKER_VERTICAL_ALIGN_OFFSET_PX,
         BUDDY_PICKER_WIDTH_PX, BuddiesSliverState, BuddyCharacterPickerState,
         BuddyCharacterPickerViewport, KEEP_ALIVE_POPOVER_WIDTH_PX, SIDEBAR_POPOVER_EDGE_MARGIN_PX,
-        SIDEBAR_POPOVER_HORIZONTAL_GAP_PX, active_builtin_species_for_session,
-        buddy_character_picker_anchor, keep_alive_popover_anchor, right_drawer_footer_label,
-        select_buddy_species, should_poll_inline_buddies, toggle_buddy_character_picker,
+        SIDEBAR_POPOVER_HORIZONTAL_GAP_PX, active_builtin_icon_for_session,
+        apply_buddy_picker_sprite, buddy_character_picker_anchor, keep_alive_popover_anchor,
+        right_drawer_footer_label, select_buddy_picker_pack, should_poll_inline_buddies,
+        toggle_buddy_character_picker,
     };
     use crate::theme;
 
@@ -1435,6 +1603,7 @@ mod tests {
         let picker = Some(BuddyCharacterPickerState {
             session_id: running_id,
             anchor_y_px: 120.0,
+            selected_pack: IconPackId::FitnessFrenzy,
         });
         assert_eq!(
             buddies.next_frame_deadline_ms(&controller, true, picker, 100),
@@ -1588,53 +1757,81 @@ mod tests {
         assert_eq!(BuddySpecies::ALL.len(), 13);
         let mut picker: Option<BuddyCharacterPickerState> = None;
 
-        assert!(toggle_buddy_character_picker(&mut picker, s1, 140.0));
+        assert!(toggle_buddy_character_picker(
+            &mut picker,
+            s1,
+            140.0,
+            IconPackId::FitnessFrenzy
+        ));
         assert_eq!(
             picker,
             Some(BuddyCharacterPickerState {
                 session_id: s1,
                 anchor_y_px: 140.0,
+                selected_pack: IconPackId::FitnessFrenzy,
             })
         );
 
-        assert!(!toggle_buddy_character_picker(&mut picker, s1, 140.0));
+        assert!(!toggle_buddy_character_picker(
+            &mut picker,
+            s1,
+            140.0,
+            IconPackId::FitnessFrenzy
+        ));
         assert_eq!(picker, None);
 
-        assert!(toggle_buddy_character_picker(&mut picker, s1, 120.0));
-        assert!(toggle_buddy_character_picker(&mut picker, s2, 220.0));
+        assert!(toggle_buddy_character_picker(
+            &mut picker,
+            s1,
+            120.0,
+            IconPackId::FitnessFrenzy
+        ));
+        assert!(toggle_buddy_character_picker(
+            &mut picker,
+            s2,
+            220.0,
+            IconPackId::CodeBuddyStandard
+        ));
         assert_eq!(
             picker,
             Some(BuddyCharacterPickerState {
                 session_id: s2,
                 anchor_y_px: 220.0,
+                selected_pack: IconPackId::CodeBuddyStandard,
             })
         );
 
         assert_eq!(
-            active_builtin_species_for_session(&controller, &buddies.controller, s1),
-            Some(BuddySpecies::Mumbo)
+            active_builtin_icon_for_session(&controller, &buddies.controller, s1),
+            Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo))
         );
         buddies
             .controller
             .set_custom_sprite(s1, 4, 4, vec![255u8; 4 * 4 * 4])?;
         assert_eq!(
-            active_builtin_species_for_session(&controller, &buddies.controller, s1),
+            active_builtin_icon_for_session(&controller, &buddies.controller, s1),
             None
         );
 
         for &species in &BuddySpecies::ALL {
-            assert!(toggle_buddy_character_picker(&mut picker, s1, 160.0));
-            select_buddy_species(
+            let icon = BuddyIconId::FitnessFrenzy(species);
+            assert!(toggle_buddy_character_picker(
+                &mut picker,
+                s1,
+                160.0,
+                IconPackId::FitnessFrenzy
+            ));
+            apply_buddy_picker_sprite(
                 &controller,
                 &mut buddies.controller,
                 &mut picker,
                 s1,
-                species,
+                BuddySpriteCommand::Icon(icon),
             )?;
             assert_eq!(picker, None);
             assert_eq!(
-                active_builtin_species_for_session(&controller, &buddies.controller, s1),
-                Some(species)
+                active_builtin_icon_for_session(&controller, &buddies.controller, s1),
+                Some(icon)
             );
             let projected = buddies.controller.project_buddies(&controller, 0);
             assert_eq!(projected[0].species, species);
@@ -1653,16 +1850,21 @@ mod tests {
             assert_eq!(image.as_bytes(0).map(<[u8]>::len), Some(64 * 64 * 4));
         }
 
-        let species_before_error =
-            active_builtin_species_for_session(&controller, &buddies.controller, s1);
-        assert!(toggle_buddy_character_picker(&mut picker, s1, 160.0));
+        let icon_before_error =
+            active_builtin_icon_for_session(&controller, &buddies.controller, s1);
+        assert!(toggle_buddy_character_picker(
+            &mut picker,
+            s1,
+            160.0,
+            IconPackId::FitnessFrenzy
+        ));
         let missing_id = code_buddy_core::SessionId::new(999);
-        let err = select_buddy_species(
+        let err = apply_buddy_picker_sprite(
             &controller,
             &mut buddies.controller,
             &mut picker,
             missing_id,
-            BuddySpecies::Diamond,
+            BuddySpriteCommand::Icon(BuddyIconId::FitnessFrenzy(BuddySpecies::Diamond)),
         );
         assert_eq!(
             err.err(),
@@ -1673,8 +1875,8 @@ mod tests {
         assert_eq!(picker, None);
         assert!(!buddies.controller.has_customization(missing_id));
         assert_eq!(
-            active_builtin_species_for_session(&controller, &buddies.controller, s1),
-            species_before_error
+            active_builtin_icon_for_session(&controller, &buddies.controller, s1),
+            icon_before_error
         );
         Ok(())
     }
@@ -1694,13 +1896,14 @@ mod tests {
             let mut picker = Some(BuddyCharacterPickerState {
                 session_id: s1,
                 anchor_y_px: 100.0,
+                selected_pack: IconPackId::FitnessFrenzy,
             });
-            select_buddy_species(
+            apply_buddy_picker_sprite(
                 runtime.controller(),
                 &mut buddies.controller,
                 &mut picker,
                 s1,
-                species,
+                BuddySpriteCommand::Icon(BuddyIconId::FitnessFrenzy(species)),
             )?;
 
             let persisted = code_buddy_core::capture_persisted_sessions(
@@ -1729,12 +1932,12 @@ mod tests {
                 &decoded.sessions[0],
             )?;
             assert_eq!(
-                active_builtin_species_for_session(
+                active_builtin_icon_for_session(
                     restored_runtime.controller(),
                     &restored_buddies.controller,
                     restored_id
                 ),
-                Some(species)
+                Some(BuddyIconId::FitnessFrenzy(species))
             );
         }
         Ok(())
@@ -1749,6 +1952,7 @@ mod tests {
         let picker = Some(BuddyCharacterPickerState {
             session_id,
             anchor_y_px: 120.0,
+            selected_pack: IconPackId::FitnessFrenzy,
         });
 
         controller.set_panel_visible(PanelSlot::BuddiesSliver, false)?;
@@ -1818,6 +2022,7 @@ mod tests {
         let stale_picker = Some(BuddyCharacterPickerState {
             session_id: code_buddy_core::SessionId::new(999),
             anchor_y_px: 120.0,
+            selected_pack: IconPackId::FitnessFrenzy,
         });
         assert!(!buddies.poll_frame_changed_if_visible(
             &controller,
@@ -1825,6 +2030,191 @@ mod tests {
             stale_picker,
             TYPING_FRAME_DURATION_MS * 7
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn multi_pack_picker_switches_tabs_selects_standard_companions_resets_pack_default_and_persists()
+    -> TestResult {
+        let terminal_size = code_buddy_core::TerminalSize::new(80, 24, 8, 16)?;
+        let mut runtime = code_buddy_core::CockpitRuntime::new(
+            Host::local(HostId::new("mbp"), "MacBook Pro"),
+            code_buddy_core::SimSessionBackend::new(),
+            terminal_size,
+            |size| Ok(code_buddy_core::SimTerminalBackend::new(size)),
+        );
+        let mut buddies = BuddiesSliverState::new();
+        let s1 = runtime.spawn_local_session("dev-1".into(), None)?;
+        let s2 = runtime.spawn_local_session("dev-2".into(), None)?;
+
+        let mut picker: Option<BuddyCharacterPickerState> = None;
+        assert!(!select_buddy_picker_pack(
+            &mut picker,
+            IconPackId::CodeBuddyStandard
+        ));
+
+        assert!(toggle_buddy_character_picker(
+            &mut picker,
+            s1,
+            100.0,
+            IconPackId::FitnessFrenzy
+        ));
+        assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, picker, 0));
+        assert!(!select_buddy_picker_pack(
+            &mut picker,
+            IconPackId::FitnessFrenzy
+        ));
+        assert!(select_buddy_picker_pack(
+            &mut picker,
+            IconPackId::CodeBuddyStandard
+        ));
+        assert_eq!(
+            picker.map(|p| p.selected_pack),
+            Some(IconPackId::CodeBuddyStandard)
+        );
+        assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, picker, 0));
+        picker = None;
+
+        for &companion in &StandardBuddy::ALL {
+            let icon = BuddyIconId::CodeBuddyStandard(companion);
+            assert!(toggle_buddy_character_picker(
+                &mut picker,
+                s1,
+                100.0,
+                IconPackId::CodeBuddyStandard
+            ));
+            apply_buddy_picker_sprite(
+                runtime.controller(),
+                &mut buddies.controller,
+                &mut picker,
+                s1,
+                BuddySpriteCommand::Icon(icon),
+            )?;
+            assert_eq!(picker, None);
+            assert!(buddies.controller.has_sprite_override(s1));
+            assert_eq!(
+                active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s1),
+                Some(icon)
+            );
+            assert_eq!(
+                active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s1)
+                    .and_then(BuddyIconId::as_fitness_frenzy),
+                None
+            );
+            let frame_index =
+                code_buddy_core::frame_index_for_icon_at(icon, BuddyPose::Typing, 250);
+            let image = buddies
+                .sprites
+                .icon_image(icon, BuddyPose::Typing, frame_index)?;
+            assert_eq!(
+                image.size(0),
+                gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64))
+            );
+        }
+
+        let persisted = code_buddy_core::capture_persisted_sessions(
+            runtime.controller(),
+            &buddies.controller,
+            &[],
+            |_| None,
+        );
+        let decoded = code_buddy_core::parse_sessions_state(
+            &code_buddy_core::serialize_sessions_state(&persisted),
+        )?;
+        assert_eq!(
+            decoded.sessions[0].buddy_icon,
+            Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Ghost))
+        );
+        assert_eq!(decoded.sessions[0].buddy_species, None);
+
+        let mut restored_runtime = code_buddy_core::CockpitRuntime::new(
+            Host::local(HostId::new("mbp"), "MacBook Pro"),
+            code_buddy_core::SimSessionBackend::new(),
+            terminal_size,
+            |size| Ok(code_buddy_core::SimTerminalBackend::new(size)),
+        );
+        let mut restored_buddies = BuddiesSliverState::new();
+        let restored_s1 = restored_runtime.spawn_local_session("dev-1".into(), None)?;
+        code_buddy_core::apply_restored_session_metadata(
+            &mut restored_runtime,
+            &mut restored_buddies.controller,
+            restored_s1,
+            &decoded.sessions[0],
+        )?;
+        assert_eq!(
+            active_builtin_icon_for_session(
+                restored_runtime.controller(),
+                &restored_buddies.controller,
+                restored_s1
+            ),
+            Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Ghost))
+        );
+
+        buddies
+            .controller
+            .set_active_pack(IconPackId::CodeBuddyStandard);
+        assert_eq!(
+            active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s2),
+            Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Pill))
+        );
+        assert_eq!(
+            active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s1),
+            Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Ghost))
+        );
+
+        assert!(toggle_buddy_character_picker(
+            &mut picker,
+            s1,
+            100.0,
+            IconPackId::CodeBuddyStandard
+        ));
+        apply_buddy_picker_sprite(
+            runtime.controller(),
+            &mut buddies.controller,
+            &mut picker,
+            s1,
+            BuddySpriteCommand::Clear,
+        )?;
+        assert_eq!(picker, None);
+        assert!(!buddies.controller.has_sprite_override(s1));
+        assert_eq!(
+            active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s1),
+            Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Squircle))
+        );
+
+        let missing_id = code_buddy_core::SessionId::new(999);
+        assert!(toggle_buddy_character_picker(
+            &mut picker,
+            s1,
+            100.0,
+            IconPackId::CodeBuddyStandard
+        ));
+        assert_eq!(
+            apply_buddy_picker_sprite(
+                runtime.controller(),
+                &mut buddies.controller,
+                &mut picker,
+                missing_id,
+                BuddySpriteCommand::Clear,
+            )
+            .err(),
+            Some(code_buddy_core::ControlError::Core(
+                code_buddy_core::CoreError::UnknownSession(missing_id)
+            ))
+        );
+        assert_eq!(picker, None);
+
+        buddies
+            .controller
+            .set_active_pack(IconPackId::FitnessFrenzy);
+        assert_eq!(
+            active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s1),
+            Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo))
+        );
+        assert_eq!(
+            active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s2),
+            Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Crypto))
+        );
         Ok(())
     }
 }

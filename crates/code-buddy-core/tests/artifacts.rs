@@ -426,10 +426,112 @@ fn navigation_allowlist_and_mime_types_match_spec() {
         "application/json; charset=utf-8"
     );
     assert_eq!(mime_type_for_path(Path::new("a.png")), "image/png");
+    assert_eq!(mime_type_for_path(Path::new("a.pdf")), "application/pdf");
+    assert_eq!(mime_type_for_path(Path::new("a.PDF")), "application/pdf");
     assert_eq!(
         mime_type_for_path(Path::new("a.bin")),
         "application/octet-stream"
     );
+}
+
+#[test]
+fn resolves_single_file_renderable_images_svg_and_pdf_with_strict_confinement()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = TempFixtureDir::new("single-renderable")?;
+    let sibling_secret = fixture.write_file("secret.txt", b"do not leak")?;
+    assert!(sibling_secret.is_file());
+
+    let cases = [
+        ("diagram.svg", "image/svg+xml", "SVG"),
+        ("chart.png", "image/png", "IMG"),
+        ("photo.jpg", "image/jpeg", "IMG"),
+        ("photo.jpeg", "image/jpeg", "IMG"),
+        ("hero.webp", "image/webp", "IMG"),
+        ("anim.gif", "image/gif", "IMG"),
+        ("spec.pdf", "application/pdf", "PDF"),
+    ];
+
+    for (filename, expected_mime, expected_badge) in cases {
+        let path = fixture.write_file(filename, b"test-payload")?;
+        let resolved = ArtifactResolver::resolve_user_input(&path.to_string_lossy())?;
+        assert_eq!(resolved.kind(), ArtifactKind::LocalHtmlFile);
+        assert_eq!(resolved.badge_label(), expected_badge);
+        assert_eq!(resolved.entry_relative_path(), Some(filename));
+
+        let asset = ArtifactResolver::resolve_asset(&resolved, "/")?;
+        assert_eq!(asset.path, fs::canonicalize(&path)?);
+        assert_eq!(asset.content_type, expected_mime);
+
+        assert_eq!(
+            ArtifactResolver::resolve_asset(&resolved, "/secret.txt"),
+            Err(ArtifactError::AssetNotFound {
+                requested_path: "/secret.txt".into()
+            })
+        );
+    }
+
+    for rejected in ["notes.md", "main.rs", "data.json"] {
+        let path = fixture.write_file(rejected, b"nope")?;
+        let canonical = fs::canonicalize(&path)?;
+        assert_eq!(
+            ArtifactResolver::resolve_user_input(&path.to_string_lossy()),
+            Err(ArtifactError::UnsupportedFileType { path: canonical })
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn expands_leading_home_tilde_and_rejects_other_user_or_double_slash_tilde_paths()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempFixtureDir::new("fake-home")?;
+    let report = home.write_file("reports/audit.html", b"<h1>ok</h1>")?;
+
+    assert_eq!(
+        code_buddy_core::expand_tilde_path_with_home("~", Some(home.path()))?,
+        home.path()
+    );
+    let expanded =
+        code_buddy_core::expand_tilde_path_with_home("~/reports/audit.html", Some(home.path()))?;
+    assert_eq!(expanded, report);
+
+    assert_eq!(
+        code_buddy_core::expand_tilde_path_with_home("~//etc/passwd", Some(home.path())),
+        Err(ArtifactError::PathTraversal {
+            requested_path: "~//etc/passwd".into()
+        })
+    );
+    assert_eq!(
+        code_buddy_core::expand_tilde_path_with_home(
+            "~otheruser/reports/audit.html",
+            Some(home.path())
+        ),
+        Err(ArtifactError::PathTraversal {
+            requested_path: "~otheruser/reports/audit.html".into()
+        })
+    );
+    assert_eq!(
+        code_buddy_core::expand_tilde_path_with_home("~/reports/audit.html", None),
+        Err(ArtifactError::Io {
+            context: "expand home directory".into(),
+            message: "HOME environment variable is not set".into()
+        })
+    );
+
+    assert_eq!(
+        ArtifactResolver::resolve_user_input("~otheruser/secret.html"),
+        Err(ArtifactError::PathTraversal {
+            requested_path: "~otheruser/secret.html".into()
+        })
+    );
+    assert_eq!(
+        ArtifactResolver::resolve_user_input("~//etc/passwd"),
+        Err(ArtifactError::PathTraversal {
+            requested_path: "~//etc/passwd".into()
+        })
+    );
+    Ok(())
 }
 
 #[test]

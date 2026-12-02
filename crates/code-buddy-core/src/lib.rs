@@ -1,6 +1,7 @@
 //! Pure-Rust domain model, state machine, and port traits for Code Buddy.
 
 mod ambient;
+mod artifact_discovery;
 mod artifacts;
 mod buddies;
 mod control;
@@ -8,6 +9,7 @@ mod controller;
 mod domain;
 mod error;
 mod host_config;
+mod icon_packs;
 mod input;
 mod json;
 mod power;
@@ -31,18 +33,28 @@ pub use ambient::{
     default_ambient_state_path, fast_sin, load_ambient_state, parse_ambient_state,
     render_ambient_frame, render_ambient_pixel, save_ambient_state_atomic, serialize_ambient_state,
 };
+pub use artifact_discovery::{
+    ArtifactStreamScanner, DiscoveredArtifact, DiscoveredArtifactKind, DiscoveredArtifactSource,
+    DiscoveredArtifactTarget, MAX_ARTIFACTS_PER_SESSION, RawArtifactCandidate,
+    file_url_to_renderable_path, is_renderable_artifact_path_candidate, line_may_contain_artifact,
+    normalize_renderable_artifact_path, resolve_relative_artifact_path,
+};
 pub use artifacts::{
     ArtifactError, ArtifactKind, ArtifactResolver, DEFAULT_ENTRY_FILENAME, DirectoryFingerprint,
-    ResolvedArtifact, ResolvedAsset, WebViewBounds, compute_artifact_fingerprint,
-    encode_url_path_segments, is_allowed_navigation_url, mime_type_for_path,
+    RENDERABLE_FILE_EXTENSIONS, RenderableFileCategory, ResolvedArtifact, ResolvedAsset,
+    WebViewBounds, classify_renderable_extension, compute_artifact_fingerprint,
+    encode_url_path_segments, expand_tilde_path, expand_tilde_path_with_home,
+    is_allowed_navigation_url, is_renderable_artifact_file, is_renderable_file_extension,
+    mime_type_for_path,
 };
 pub use buddies::{
     ALARMED_FRAME_DURATION_MS, BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyError,
     BuddyPose, BuddySpriteOverride, BuddyStateController, BuddyViewState, CustomSpriteGrid,
     MAX_BUDDY_NOTE_DISPLAY_CHARS, MAX_CUSTOM_NOTE_CHARS, MAX_CUSTOM_SPRITE_DIM,
     MAX_PILL_LABEL_CHARS, SNOOZING_FRAME_DURATION_MS, TYPING_FRAME_DURATION_MS,
-    WAVING_FRAME_DURATION_MS, compact_pill_label, frame_index_at, frame_index_for_session,
-    parse_species_name, pose_for_status, species_index,
+    WAVING_FRAME_DURATION_MS, compact_pill_label, frame_index_at, frame_index_for_icon_at,
+    frame_index_for_icon_session, frame_index_for_session, parse_species_name, pose_for_status,
+    species_index,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use control::SimControlServer;
@@ -53,24 +65,24 @@ pub use control::{
     DispatchLauncherSnapshot, FocusTarget, HealthReport, HealthStatus, HostConnectionStatus,
     JSONRPC_CAPABILITY_DENIED, JSONRPC_EXECUTION_ERROR, JSONRPC_INTERNAL_ERROR,
     JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
-    LayoutPreset, MAX_CONTROL_MESSAGE_BYTES, MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES,
-    MAX_UNIX_SOCKET_PATH_BYTES, MAX_WASM_PANEL_ID_LEN, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME,
-    McpConfig, McpPolicy, McpServer, PopoverAction, RegisteredWasmPanel, TicketsStateSnapshot,
-    UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
-    artifact_kind_wire_name, current_epoch_ms, decode_control_health_response,
-    decode_control_socket_response, default_app_control_socket_path, detect_layout_preset,
-    encode_control_ctl_request, encode_control_health_request, encode_control_socket_request,
-    evaluate_ui_heartbeat, execute_get_session_status, execute_list_sessions,
-    execute_read_terminal, execute_send_keys, execute_set_theme, handle_control_socket_line,
-    handle_control_socket_line_with_health, jsonrpc_error_line, parse_mcp_config,
-    parse_one_based_index_str, parse_panel_slot, parse_session_id_str, parse_session_status,
-    parse_terminal_key_name, parse_ticket_filter, parse_ticket_state, resolve_target_session_id,
-    serialize_artifact_state_payload, serialize_attention_result, serialize_close_result,
-    serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
-    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
-    serialize_panels_payload, serialize_session_payload, serialize_tickets_payload,
-    serialize_tickets_state_payload, session_id_to_json, tool_tier_by_name,
-    validate_unix_socket_path, validate_wasm_panel_id,
+    LayoutPreset, MAX_CONTROL_MESSAGE_BYTES, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
+    MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES, MAX_WASM_PANEL_ID_LEN,
+    MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer, PopoverAction,
+    RegisteredWasmPanel, TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command,
+    apply_buddy_sprite_command, apply_layout_to_runtime, artifact_kind_wire_name, current_epoch_ms,
+    decode_control_health_response, decode_control_socket_response,
+    default_app_control_socket_path, detect_layout_preset, encode_control_ctl_request,
+    encode_control_health_request, encode_control_socket_request, evaluate_ui_heartbeat,
+    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
+    execute_set_theme, handle_control_socket_line, handle_control_socket_line_with_health,
+    jsonrpc_error_line, parse_mcp_config, parse_one_based_index_str, parse_panel_slot,
+    parse_session_id_str, parse_session_status, parse_terminal_key_name, parse_ticket_filter,
+    parse_ticket_state, resolve_target_session_id, serialize_artifact_state_payload,
+    serialize_attention_result, serialize_close_result, serialize_cockpit_state,
+    serialize_cycle_result, serialize_dispatch_launcher_payload, serialize_dispatch_result,
+    serialize_keep_alive_payload, serialize_layout_payload, serialize_panels_payload,
+    serialize_session_payload, serialize_tickets_payload, serialize_tickets_state_payload,
+    session_id_to_json, tool_tier_by_name, validate_unix_socket_path, validate_wasm_panel_id,
 };
 pub use controller::CockpitController;
 pub use domain::{
@@ -89,6 +101,9 @@ pub use host_config::{
     REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig, build_remote_tmux_command,
     build_ssh_control_args, build_ssh_multiplexed_command_args, default_control_socket_path,
     is_valid_absolute_remote_dir,
+};
+pub use icon_packs::{
+    BuddyIconId, IconPackId, STANDARD_BUDDY_FRAME_COUNT, SessionIconContext, StandardBuddy,
 };
 pub use input::{
     ClickCursorContext, ClickCursorTrigger, DropPathError, KeyModifiers, MAX_ALT_SCROLL_STEPS,
@@ -137,9 +152,9 @@ pub use session_persistence::{
     serialize_sessions_state, take_matching_persisted_remote,
 };
 pub use state_detector::{
-    FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, OSC_7501_CAPABILITY_RESPONSE, OUTPUT_ACTIVITY_WINDOW_MS,
-    OUTPUT_BURST_THRESHOLD_BYTES, OscSignalScanner, POST_ENTER_GRACE_MS, SILENCE_DEBOUNCE_MS,
-    SessionStateDetector,
+    FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, MAX_OSC8_HYPERLINK_BYTES, OSC_7501_CAPABILITY_RESPONSE,
+    OUTPUT_ACTIVITY_WINDOW_MS, OUTPUT_BURST_THRESHOLD_BYTES, OscSignalScanner, POST_ENTER_GRACE_MS,
+    SILENCE_DEBOUNCE_MS, SessionStateDetector,
 };
 pub use telemetry::{
     FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS, parse_footer_telemetry,

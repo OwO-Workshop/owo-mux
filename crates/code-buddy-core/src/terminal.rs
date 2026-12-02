@@ -570,6 +570,8 @@ pub enum TerminalEvent {
     ClipboardWrite(String),
     /// Live context window usage % and/or active subagent count reported via OSC 7501.
     SessionTelemetry(SessionTelemetry),
+    /// Native OSC 8 hyperlink URI (`http(s)://` or `file://`, capped at `MAX_OSC8_HYPERLINK_BYTES`).
+    HyperlinkDiscovered(String),
 }
 
 /// Headless virtual terminal emulation seam (`libghostty-vt 1.0`, `alacritty_terminal`, or sim).

@@ -21,6 +21,8 @@ pub const POST_ENTER_GRACE_MS: u64 = 20_000;
 pub const OUTPUT_ACTIVITY_WINDOW_MS: u64 = 1_000;
 /// Minimum output bytes inside `OUTPUT_ACTIVITY_WINDOW_MS` to mark a Session as actively working.
 pub const OUTPUT_BURST_THRESHOLD_BYTES: usize = 16;
+/// Maximum byte length accepted for a discovered OSC 8 hyperlink URI (4 KiB covers long signed URLs while bounding untrusted payloads).
+pub const MAX_OSC8_HYPERLINK_BYTES: usize = 4_096;
 
 /// Maximum bytes buffered for a single OSC or DCS control sequence before discarding it safely.
 const MAX_CONTROL_SEQUENCE_BYTES: usize = 8_192;
@@ -67,7 +69,7 @@ enum ScannerState {
     IgnoredDcsEscape,
 }
 
-/// Chunk-safe, stream-ordered parser for BEL, OSC 7501, OSC 133, OSC 9 / 9;4 / 777, and `tmux` DCS passthrough.
+/// Chunk-safe, stream-ordered parser for BEL, OSC 8, OSC 7501, OSC 133, OSC 9 / 9;4 / 777, and `tmux` DCS passthrough.
 ///
 /// Running one shared scanner across both `GhosttyTerminalBackend` and `SimTerminalBackend`
 /// guarantees identical byte-order event delivery in production and sim tests.
@@ -324,6 +326,11 @@ impl OscSignalScanner {
             "777" => {
                 if let Some(event) = parse_osc_777(payload) {
                     out_events.push(event);
+                }
+            }
+            "8" => {
+                if let Some(uri) = parse_osc_8_hyperlink(payload) {
+                    out_events.push(TerminalEvent::HyperlinkDiscovered(uri));
                 }
             }
             _ => {}
@@ -585,6 +592,19 @@ fn parse_osc_777(payload: &str) -> Option<TerminalEvent> {
     })
 }
 
+/// Parses an OSC 8 hyperlink (`ESC ] 8 ; params ; uri ST`), accepting bounded `http(s)://` or `file://` URIs.
+fn parse_osc_8_hyperlink(payload: &str) -> Option<String> {
+    let (_params, raw_uri) = payload.split_once(';')?;
+    let uri = raw_uri.trim();
+    if uri.is_empty() || uri.len() > MAX_OSC8_HYPERLINK_BYTES {
+        return None;
+    }
+    if !crate::selection::is_valid_extracted_url(uri) {
+        return None;
+    }
+    Some(uri.to_string())
+}
+
 /// Maps a process exit code into the canonical terminal Session status (`0` / `None` -> `Stopped`, non-zero -> `Error`).
 pub const fn status_for_exit_code(exit_code: Option<i32>) -> SessionStatus {
     match exit_code {
@@ -681,7 +701,8 @@ impl SessionStateDetector {
             | TerminalEvent::PtyWrite(_)
             | TerminalEvent::WorkingDirectoryChanged(_)
             | TerminalEvent::ClipboardWrite(_)
-            | TerminalEvent::SessionTelemetry(_) => {}
+            | TerminalEvent::SessionTelemetry(_)
+            | TerminalEvent::HyperlinkDiscovered(_) => {}
         }
 
         self.status
