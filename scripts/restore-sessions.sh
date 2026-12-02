@@ -11,6 +11,7 @@ exec python3 -I - "$@" <<'PY'
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime
 import json
 import os
@@ -24,12 +25,12 @@ from typing import Any
 SCHEMA_VERSION = 1
 EXIT_USAGE = 2
 EXIT_CTL_UNSUPPORTED = 3
-DEFAULT_LOCAL_HOST = os.environ.get("CODE_BUDDY_LOCAL_HOST", "mbp")
-DEFAULT_SHARED_TMUX_HOST = os.environ.get("CODE_BUDDY_SHARED_TMUX_HOST", "")
-DEFAULT_LOCAL_TMUX_SOCKET = os.environ.get("CODE_BUDDY_LOCAL_TMUX_SOCKET", "code-buddy-local")
-DEFAULT_LOCAL_TMUX_SESSION = os.environ.get("CODE_BUDDY_LOCAL_TMUX_SESSION", "code-buddy-local")
-DEFAULT_SHARED_TMUX_SOCKET = os.environ.get("CODE_BUDDY_TMUX_SOCKET", "")
-DEFAULT_SHARED_TMUX_SESSION = os.environ.get("CODE_BUDDY_TMUX_SESSION", "code-buddy")
+FALLBACK_LOCAL_HOST_ID = "mbp"
+FALLBACK_LOCAL_TMUX_SOCKET = "code-buddy-local"
+FALLBACK_LOCAL_TMUX_SESSION = "code-buddy-local"
+ENV_LOCAL_HOST = os.environ.get("CODE_BUDDY_LOCAL_HOST", "").strip()
+ENV_LOCAL_TMUX_SOCKET = os.environ.get("CODE_BUDDY_LOCAL_TMUX_SOCKET", "").strip()
+ENV_LOCAL_TMUX_SESSION = os.environ.get("CODE_BUDDY_LOCAL_TMUX_SESSION", "").strip()
 APP_SUPPORT_DIR = pathlib.Path.home() / "Library" / "Application Support" / "code-buddy"
 DEFAULT_SESSIONS_FILE = os.environ.get(
     "CODE_BUDDY_SESSIONS_FILE",
@@ -39,7 +40,7 @@ DEFAULT_SNAPSHOT_FILE = os.environ.get(
     "CODE_BUDDY_SNAPSHOT_FILE",
     str(APP_SUPPORT_DIR / "last-update-sessions.json"),
 )
-TMUX_PANE_FORMAT = "#{pane_id}\t#{window_name}\t#{pane_current_path}\t#{pane_current_command}"
+TMUX_PANE_FORMAT = "#{pane_id}\t#{window_name}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_dead}"
 CODE_BUDDY_FALLBACKS = (
     str(pathlib.Path.home() / ".local" / "bin" / "code-buddy"),
     str(pathlib.Path.home() / ".cargo" / "bin" / "code-buddy"),
@@ -161,6 +162,70 @@ def query_ctl_sessions(
     return None, f"code-buddy ctl sessions list exited {proc.returncode}: {stderr}", False
 
 
+def resolve_config_path() -> pathlib.Path | None:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return pathlib.Path(xdg) / "code-buddy" / "config.toml"
+    home = os.environ.get("HOME", "").strip()
+    if not home:
+        return None
+    return pathlib.Path(home) / ".config" / "code-buddy" / "config.toml"
+
+
+def parse_local_section_fallback(toml_text: str) -> dict[str, Any]:
+    """Minimal stdlib fallback parser for the `[local]` table on Python < 3.11."""
+    local: dict[str, Any] = {}
+    in_local = False
+    for raw_line in toml_text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_local = line[1:-1].strip() == "local"
+            continue
+        if not in_local or "=" not in line:
+            continue
+        key, val = (part.strip() for part in line.split("=", 1))
+        if val in ("true", "false"):
+            local[key] = val == "true"
+        elif len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            local[key] = val[1:-1]
+    return local
+
+
+def load_local_tmux_config(
+    cli_local_host: str | None,
+) -> tuple[str, bool, str, str, str | None]:
+    """Resolves (local_host_id, persistent_tmux, tmux_socket, tmux_session, warning)."""
+    cfg_local: dict[str, Any] = {}
+    warning: str | None = None
+    cfg_path = resolve_config_path()
+    if cfg_path is not None and cfg_path.is_file():
+        try:
+            raw_text = cfg_path.read_text(encoding="utf-8")
+            try:
+                import tomllib  # type: ignore[import-not-found]
+
+                parsed = tomllib.loads(raw_text)
+                if isinstance(parsed, dict) and isinstance(parsed.get("local"), dict):
+                    cfg_local = parsed["local"]
+            except ImportError:
+                cfg_local = parse_local_section_fallback(raw_text)
+        except (OSError, ValueError) as err:
+            warning = f"failed to read `{cfg_path}` for [local] config: {err}"
+
+    cfg_host_id = clean_str(cfg_local.get("id"))
+    cfg_socket = clean_str(cfg_local.get("tmux_socket"))
+    cfg_session = clean_str(cfg_local.get("tmux_session"))
+    persistent_raw = cfg_local.get("persistent_tmux")
+    persistent_tmux = persistent_raw if isinstance(persistent_raw, bool) else True
+
+    local_host_id = clean_str(cli_local_host) or ENV_LOCAL_HOST or cfg_host_id or FALLBACK_LOCAL_HOST_ID
+    tmux_socket = ENV_LOCAL_TMUX_SOCKET or cfg_socket or FALLBACK_LOCAL_TMUX_SOCKET
+    tmux_session = ENV_LOCAL_TMUX_SESSION or cfg_session or FALLBACK_LOCAL_TMUX_SESSION
+    return local_host_id, persistent_tmux, tmux_socket, tmux_session, warning
+
+
 def query_tmux_panes(
     tmux_bin: str | None,
     socket_name: str,
@@ -198,9 +263,11 @@ def query_tmux_panes(
         if not line.strip():
             continue
         parts = line.split("\t")
-        while len(parts) < 4:
+        while len(parts) < 5:
             parts.append("")
-        pane_id, window_name, pane_path, pane_cmd = parts[:4]
+        pane_id, window_name, pane_path, pane_cmd, pane_dead = parts[:5]
+        if pane_dead.strip() == "1":
+            continue
         panes.append(
             normalize_session_record(
                 {
@@ -220,8 +287,6 @@ def records_conflict_on_identity(a: dict[str, Any], b: dict[str, Any]) -> bool:
     if a.get("host_id") and b.get("host_id") and a["host_id"] != b["host_id"]:
         return True
     if a.get("tmux_pane_id") and b.get("tmux_pane_id") and a["tmux_pane_id"] != b["tmux_pane_id"]:
-        return True
-    if a.get("session_id") and b.get("session_id") and a["session_id"] != b["session_id"]:
         return True
     return False
 
@@ -245,6 +310,8 @@ def find_merge_target(rec: dict[str, Any], merged: list[dict[str, Any]]) -> int 
 
     for idx, existing in enumerate(merged):
         if records_conflict_on_identity(existing, rec):
+            continue
+        if existing.get("session_id") and session_id and existing["session_id"] != session_id:
             continue
         # Only fall back to (host, title, cwd) when records don't carry distinct pane/session IDs.
         if (
@@ -308,57 +375,50 @@ def run_snapshot(ns: argparse.Namespace) -> int:
     if ctl_sessions is not None:
         sources.append("ctl")
         collected.extend(ctl_sessions)
-    elif ctl_warn:
-        warnings.append(ctl_warn)
+    else:
+        if ctl_warn:
+            warnings.append(ctl_warn)
 
-    sessions_path = pathlib.Path(ns.sessions_file or DEFAULT_SESSIONS_FILE)
-    if sessions_path.exists():
-        try:
-            raw_json = json.loads(sessions_path.read_text(encoding="utf-8"))
-            file_items = extract_session_list(raw_json, str(sessions_path))
-        except (OSError, json.JSONDecodeError, ValueError) as err:
+        sessions_path = pathlib.Path(ns.sessions_file or DEFAULT_SESSIONS_FILE)
+        if sessions_path.exists():
+            try:
+                raw_json = json.loads(sessions_path.read_text(encoding="utf-8"))
+                file_items = extract_session_list(raw_json, str(sessions_path))
+            except (OSError, json.JSONDecodeError, ValueError) as err:
+                return emit_error(
+                    "invalid_sessions_file",
+                    f"failed to read sessions file `{sessions_path}`: {err}",
+                    1,
+                )
+            sources.append("sessions_file")
+            collected.extend(normalize_session_record(item, "sessions_file") for item in file_items)
+        elif ns.sessions_file is not None:
             return emit_error(
-                "invalid_sessions_file",
-                f"failed to read sessions file `{sessions_path}`: {err}",
+                "sessions_file_not_found",
+                f"sessions file not found: `{sessions_path}`",
                 1,
             )
-        sources.append("sessions_file")
-        collected.extend(normalize_session_record(item, "sessions_file") for item in file_items)
-    elif ns.sessions_file is not None:
-        return emit_error(
-            "sessions_file_not_found",
-            f"sessions file not found: `{sessions_path}`",
-            1,
-        )
 
-    tmux_bin = resolve_binary(ns.tmux, TMUX_FALLBACKS)
-    if tmux_bin:
-        local_panes, local_warn = query_tmux_panes(
-            tmux_bin,
-            DEFAULT_LOCAL_TMUX_SOCKET,
-            DEFAULT_LOCAL_TMUX_SESSION,
-            ns.local_host,
-            f"tmux:{DEFAULT_LOCAL_TMUX_SESSION}",
+        local_host_id, persistent_tmux, local_tmux_socket, local_tmux_session, cfg_warn = (
+            load_local_tmux_config(ns.local_host)
         )
-        if local_panes:
-            sources.append(f"tmux:{DEFAULT_LOCAL_TMUX_SESSION}")
-            collected.extend(local_panes)
-        if local_warn:
-            warnings.append(local_warn)
+        if cfg_warn:
+            warnings.append(cfg_warn)
 
-        shared_host = DEFAULT_SHARED_TMUX_HOST or None
-        shared_panes, shared_warn = query_tmux_panes(
-            tmux_bin,
-            DEFAULT_SHARED_TMUX_SOCKET,
-            DEFAULT_SHARED_TMUX_SESSION,
-            shared_host,
-            f"tmux:{DEFAULT_SHARED_TMUX_SESSION}",
-        )
-        if shared_panes:
-            sources.append(f"tmux:{DEFAULT_SHARED_TMUX_SESSION}")
-            collected.extend(shared_panes)
-        if shared_warn:
-            warnings.append(shared_warn)
+        tmux_bin = resolve_binary(ns.tmux, TMUX_FALLBACKS)
+        if tmux_bin and persistent_tmux:
+            local_panes, local_warn = query_tmux_panes(
+                tmux_bin,
+                local_tmux_socket,
+                local_tmux_session,
+                local_host_id,
+                f"tmux:{local_tmux_session}",
+            )
+            if local_panes:
+                sources.append(f"tmux:{local_tmux_session}")
+                collected.extend(local_panes)
+            if local_warn:
+                warnings.append(local_warn)
 
     snapshot = {
         "schema_version": SCHEMA_VERSION,
@@ -378,35 +438,92 @@ def run_snapshot(ns: argparse.Namespace) -> int:
     return 0
 
 
-def find_live_match(
-    candidate: dict[str, Any],
-    live_sessions: list[dict[str, Any]],
-    used_indices: set[int],
-) -> int | None:
-    cand_host = candidate.get("host_id")
-    cand_pane = candidate.get("tmux_pane_id")
-    cand_title = candidate.get("title")
-    cand_cwd = candidate.get("working_directory")
+def has_identity(item: dict[str, Any]) -> bool:
+    return any((item.get("host_id"), item.get("title"), item.get("working_directory")))
 
-    if cand_pane is not None:
-        for idx, live in enumerate(live_sessions):
-            if idx in used_indices:
+
+def match_live_sessions(
+    discovered: list[dict[str, Any]],
+    live_sessions: list[dict[str, Any]],
+) -> dict[int, int]:
+    """Matches pre-restart snapshot items to post-restart live sessions in priority order:
+    1. Canonical persistent tmux identity: `(host_id, tmux_pane_id)` (ignoring ephemeral `session_id`).
+    2. Exact `(host_id, title, working_directory)` with non-conflicting durable identity.
+    3. Relaxed ephemeral PTY fallback: `(host_id, working_directory)` when live ephemeral count >= snapshot count.
+    """
+    matched: dict[int, int] = {}
+    used_live: set[int] = set()
+
+    # Pass 1: canonical (host_id, tmux_pane_id) match.
+    for disc_idx, candidate in enumerate(discovered):
+        if not has_identity(candidate):
+            continue
+        cand_pane = candidate.get("tmux_pane_id")
+        if cand_pane is None:
+            continue
+        for live_idx, live in enumerate(live_sessions):
+            if live_idx in used_live:
                 continue
             if live.get("tmux_pane_id") == cand_pane and not records_conflict_on_identity(live, candidate):
-                return idx
+                matched[disc_idx] = live_idx
+                used_live.add(live_idx)
+                break
 
-    for idx, live in enumerate(live_sessions):
-        if idx in used_indices:
+    # Pass 2: exact (host_id, title, working_directory) match.
+    for disc_idx, candidate in enumerate(discovered):
+        if disc_idx in matched or not has_identity(candidate):
             continue
-        if records_conflict_on_identity(live, candidate):
+        cand_host = candidate.get("host_id")
+        cand_title = candidate.get("title")
+        cand_cwd = candidate.get("working_directory")
+        for live_idx, live in enumerate(live_sessions):
+            if live_idx in used_live:
+                continue
+            if records_conflict_on_identity(live, candidate):
+                continue
+            if (
+                live.get("host_id") == cand_host
+                and live.get("title") == cand_title
+                and live.get("working_directory") == cand_cwd
+            ):
+                matched[disc_idx] = live_idx
+                used_live.add(live_idx)
+                break
+
+    # Pass 3: relaxed ephemeral PTY fallback on (host_id, working_directory) when remaining pane counts match.
+    def ephemeral_key(record: dict[str, Any]) -> tuple[str, str] | None:
+        if record.get("tmux_pane_id") is not None:
+            return None
+        host = record.get("host_id")
+        cwd = record.get("working_directory")
+        return (host, cwd) if host is not None and cwd is not None else None
+
+    snap_ephemeral_counts = collections.Counter(
+        key
+        for disc_idx, candidate in enumerate(discovered)
+        if disc_idx not in matched and (key := ephemeral_key(candidate)) is not None
+    )
+    live_ephemeral_counts = collections.Counter(
+        key
+        for live_idx, live in enumerate(live_sessions)
+        if live_idx not in used_live and (key := ephemeral_key(live)) is not None
+    )
+
+    for disc_idx, candidate in enumerate(discovered):
+        if disc_idx in matched:
             continue
-        if (
-            live.get("host_id") == cand_host
-            and live.get("title") == cand_title
-            and live.get("working_directory") == cand_cwd
-        ):
-            return idx
-    return None
+        key = ephemeral_key(candidate)
+        if key is None or live_ephemeral_counts[key] < snap_ephemeral_counts[key]:
+            continue
+        for live_idx, live in enumerate(live_sessions):
+            if live_idx in used_live:
+                continue
+            if ephemeral_key(live) == key:
+                matched[disc_idx] = live_idx
+                used_live.add(live_idx)
+                break
+
+    return matched
 
 
 def run_restore(ns: argparse.Namespace) -> int:
@@ -443,16 +560,15 @@ def run_restore(ns: argparse.Namespace) -> int:
     restored: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
-    used_live_indices: set[int] = set()
+    matched_indices = match_live_sessions(discovered, live_sessions)
 
-    for item in discovered:
-        if not any((item.get("host_id"), item.get("title"), item.get("working_directory"))):
+    for disc_idx, item in enumerate(discovered):
+        if not has_identity(item):
             skipped.append({"session": item, "reason": "missing_identity"})
             continue
 
-        match_idx = find_live_match(item, live_sessions, used_live_indices)
+        match_idx = matched_indices.get(disc_idx)
         if match_idx is not None:
-            used_live_indices.add(match_idx)
             matched = live_sessions[match_idx]
             already_running.append(
                 {
@@ -510,20 +626,6 @@ def run_restore(ns: argparse.Namespace) -> int:
                 "working_directory": item.get("working_directory"),
             }
         )
-        new_idx = len(live_sessions)
-        live_sessions.append(
-            normalize_session_record(
-                {
-                    "session_id": created_id,
-                    "host_id": item.get("host_id"),
-                    "title": item.get("title"),
-                    "working_directory": item.get("working_directory"),
-                    "tmux_pane_id": item.get("tmux_pane_id"),
-                },
-                "restored",
-            )
-        )
-        used_live_indices.add(new_idx)
 
     result = {
         "discovered": discovered,
@@ -546,7 +648,7 @@ def build_parser() -> JsonArgumentParser:
     snap.add_argument("--code-buddy", default=os.environ.get("CODE_BUDDY_BIN", "code-buddy"))
     snap.add_argument("--socket", default=os.environ.get("CODE_BUDDY_SOCKET") or None)
     snap.add_argument("--tmux", default=os.environ.get("CODE_BUDDY_TMUX_BIN", "tmux"))
-    snap.add_argument("--local-host", default=DEFAULT_LOCAL_HOST)
+    snap.add_argument("--local-host", default=None)
 
     rest = sub.add_parser("restore", help="Restore missing sessions from a snapshot JSON")
     rest.add_argument("--from", dest="from_path", default=DEFAULT_SNAPSHOT_FILE)
