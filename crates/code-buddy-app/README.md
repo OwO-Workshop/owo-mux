@@ -16,7 +16,7 @@ Native macOS Apple Silicon GPUI desktop shell (full-height Terminal, Left Sideba
 ## Build Notes
 
 - `gpui = "=0.2.2"` depends only on `features = ["font-kit"]`, with `gpui/runtime_shaders` gated behind this crate's `runtime-shaders` feature (enabled by default so local dev/CI builds work without Xcode's downloadable `MetalToolchain`). Building with `cargo build --release -p code-buddy-app --no-default-features --bin code-buddy` (used automatically by `./scripts/ship.sh` when `xcodebuild -downloadComponent MetalToolchain` is installed) compiles and embeds precompiled `.metallib` shaders.
-- Terminal selection supports click-drag, double-click word, triple-click logical line (across soft wraps), Shift+click extension, right-click Copy/Paste, `Cmd+A` / `Cmd+C`, and write-only OSC 52 (capped at 256 KiB, active focused Session only).
+- Terminal mouse & selection: TUI apps requesting DECSET mouse reporting (`9/1000/1002/1003` + `1005/1006/1015/1016`) receive Left/Middle/Right press/drag/release and wheel (`64`/`65`) events (hold `Shift` to bypass for local selection/context menu); `DECSET 1007` (`ALT_SCROLL`) maps alternate-screen scroll wheel to Up/Down arrows; on the primary screen with mouse tracking off, `Option+Click` and plain zero-drag single click safely move the cursor along the active logical line via Left/Right arrows (`DECCKM`, wide glyphs, OSC 133 `Input` bounds); local selection supports click-drag, double-click word, triple-click logical line (across soft wraps), Shift+click extension, right-click Copy/Paste, `Cmd+A` / `Cmd+C`, and write-only OSC 52 (capped at 256 KiB, active focused Session only).
 
 ## Keyboard Shortcuts
 

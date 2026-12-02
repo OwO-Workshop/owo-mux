@@ -83,8 +83,11 @@ pub use host_config::{
     is_valid_absolute_remote_dir,
 };
 pub use input::{
-    DropPathError, KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes,
-    format_dropped_paths, format_shell_path, shell_single_quote,
+    ClickCursorContext, ClickCursorTrigger, DropPathError, KeyModifiers, MAX_ALT_SCROLL_STEPS,
+    MAX_CLICK_CURSOR_ARROW_STEPS, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
+    TerminalMouseEvent, TerminalMouseFormat, TerminalMouseSurface, TerminalMouseTrackingMode,
+    encode_alt_scroll_bytes, encode_key_input, encode_mouse_event_pure, encode_paste_bytes,
+    format_dropped_paths, format_shell_path, plan_click_to_cursor_bytes, shell_single_quote,
 };
 pub use json::{
     JsonValue, MAX_CUSTOM_SPRITE_RGBA_BYTES, MAX_JSON_DEPTH, decode_base64, parse_json,
@@ -99,7 +102,7 @@ pub use power::{
 pub use runtime::{CockpitRuntime, TerminalFactory, WORKING_DIRECTORY_POLL_INTERVAL_MS};
 pub use selection::{
     TerminalCellPoint, TerminalGridGeometry, TerminalSelection, TerminalSelectionMode,
-    extract_selected_text, hit_test_terminal_cell,
+    extract_selected_text, hit_test_terminal_cell, logical_line_row_bounds,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use session_backend::SimSessionBackend;
@@ -124,10 +127,11 @@ pub use telemetry::{
 #[cfg(any(test, feature = "sim"))]
 pub use terminal::SimTerminalBackend;
 pub use terminal::{
-    DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, MAX_OSC52_CLIPBOARD_BYTES,
-    ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent, TerminalBackend, TerminalCell,
-    TerminalCellStyle, TerminalCursor, TerminalEvent, TerminalPalette, TerminalProgressState,
-    TerminalRgb, TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot,
+    CellSemanticContent, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG,
+    MAX_OSC52_CLIPBOARD_BYTES, ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent,
+    TerminalBackend, TerminalCell, TerminalCellStyle, TerminalCursor, TerminalEvent,
+    TerminalPalette, TerminalProgressState, TerminalRgb, TerminalRow, TerminalScroll, TerminalSize,
+    TerminalSnapshot,
 };
 pub use theme::{ThemeColors, ThemeOverrides, ThemePreset};
 #[cfg(any(test, feature = "sim"))]
