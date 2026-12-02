@@ -9,11 +9,16 @@ use std::task::{Context, Poll, Waker};
 use code_buddy_core::{
     ActiveRepoResolution, CockpitController, CoreError, DEFAULT_DISPATCH_AGENT,
     DEFAULT_DISPATCH_HOST, DispatchRequest, Host, HostId, READY_FOR_AGENT_LABEL, RepoSlug,
-    SessionId, TicketFilter, TicketId, TicketRecord, TicketState, build_agent_invocation,
+    SessionId, TICKET_SPINNER_FRAME_DURATION_MS, TICKET_SPINNER_FRAMES,
+    TICKET_SYNC_STALE_THRESHOLD_MS, TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS, TicketFilter,
+    TicketId, TicketRecord, TicketState, TicketSyncErrorKind, TicketSyncPhase,
+    TicketsStatusBarInput, TicketsStatusTone, build_agent_invocation, classify_ticket_sync_error,
     decode_working_directory_path, extract_fallback_blockers, extract_fallback_parent,
-    group_tickets, match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
+    format_relative_sync_age, group_tickets, is_ticket_sync_stale, match_configured_repo_for_dir,
+    merge_repo_ticket_records, merge_watched_repos, next_relative_age_boundary_ms,
     parse_github_remote_url, parse_tickets_config, plan_worktree_dispatch,
-    resolve_active_session_repo, slugify_issue_title,
+    project_tickets_status_bar, resolve_active_session_repo, should_auto_refresh_visible_tickets,
+    slugify_issue_title, tickets_next_deadline_ms,
 };
 #[cfg(feature = "sim")]
 use code_buddy_core::{SimTicketSource, TicketSource};
@@ -808,6 +813,429 @@ fn ticket_filter_parses_all_five_modes_and_filters_grouped_sections() -> Result<
     assert!(blocked_only.frontier.is_empty());
     assert!(blocked_only.active.is_empty());
     assert_eq!(blocked_only.blocked.len(), 1);
+
+    Ok(())
+}
+
+#[test]
+fn relative_sync_age_uses_coarse_buckets_and_exact_next_boundaries() {
+    let synced_at = 10_000;
+
+    assert_eq!(
+        format_relative_sync_age(synced_at, 5_000),
+        "Updated just now"
+    );
+    assert_eq!(
+        format_relative_sync_age(synced_at, synced_at),
+        "Updated just now"
+    );
+    assert_eq!(
+        format_relative_sync_age(synced_at, synced_at + 14_999),
+        "Updated just now"
+    );
+    assert_eq!(
+        next_relative_age_boundary_ms(synced_at, synced_at + 14_999),
+        synced_at + 15_000
+    );
+
+    assert_eq!(
+        format_relative_sync_age(synced_at, synced_at + 15_000),
+        "Updated <1m ago"
+    );
+    assert_eq!(
+        format_relative_sync_age(synced_at, synced_at + 59_999),
+        "Updated <1m ago"
+    );
+    assert_eq!(
+        next_relative_age_boundary_ms(synced_at, synced_at + 15_000),
+        synced_at + 60_000
+    );
+
+    assert_eq!(
+        format_relative_sync_age(synced_at, synced_at + 60_000),
+        "Updated 1m ago"
+    );
+    assert_eq!(
+        format_relative_sync_age(synced_at, synced_at + 119_999),
+        "Updated 1m ago"
+    );
+    assert_eq!(
+        next_relative_age_boundary_ms(synced_at, synced_at + 60_000),
+        synced_at + 120_000
+    );
+
+    assert_eq!(
+        format_relative_sync_age(synced_at, synced_at + 59 * 60_000),
+        "Updated 59m ago"
+    );
+    assert_eq!(
+        next_relative_age_boundary_ms(synced_at, synced_at + 59 * 60_000),
+        synced_at + 3_600_000
+    );
+
+    assert_eq!(
+        format_relative_sync_age(synced_at, synced_at + 3_600_000),
+        "Updated 1h ago"
+    );
+    assert_eq!(
+        format_relative_sync_age(synced_at, synced_at + 2 * 3_600_000 + 5_000),
+        "Updated 2h ago"
+    );
+    assert_eq!(
+        next_relative_age_boundary_ms(synced_at, synced_at + 2 * 3_600_000 + 5_000),
+        synced_at + 3 * 3_600_000
+    );
+
+    for offset in [0, 14_999, 15_000, 59_999, 60_000, 3_540_000, 3_600_000] {
+        let now = synced_at + offset;
+        let boundary = next_relative_age_boundary_ms(synced_at, now);
+        assert!(boundary > now);
+        assert_eq!(
+            format_relative_sync_age(synced_at, boundary - 1),
+            format_relative_sync_age(synced_at, now)
+        );
+        assert_ne!(
+            format_relative_sync_age(synced_at, boundary),
+            format_relative_sync_age(synced_at, now)
+        );
+    }
+}
+
+#[test]
+fn ticket_sync_staleness_checks_both_sides_of_threshold() {
+    assert!(is_ticket_sync_stale(
+        None,
+        0,
+        TICKET_SYNC_STALE_THRESHOLD_MS
+    ));
+    assert!(!is_ticket_sync_stale(
+        Some(1_000),
+        1_000,
+        TICKET_SYNC_STALE_THRESHOLD_MS
+    ));
+    assert!(!is_ticket_sync_stale(
+        Some(1_000),
+        1_000 + TICKET_SYNC_STALE_THRESHOLD_MS - 1,
+        TICKET_SYNC_STALE_THRESHOLD_MS
+    ));
+    assert!(is_ticket_sync_stale(
+        Some(1_000),
+        1_000 + TICKET_SYNC_STALE_THRESHOLD_MS,
+        TICKET_SYNC_STALE_THRESHOLD_MS
+    ));
+    assert!(!is_ticket_sync_stale(
+        Some(5_000),
+        4_000,
+        TICKET_SYNC_STALE_THRESHOLD_MS
+    ));
+}
+
+#[test]
+fn classify_ticket_sync_error_distinguishes_rate_limit_auth_network_and_other() {
+    assert_eq!(
+        classify_ticket_sync_error("gh: API rate limit exceeded for user (HTTP 403)"),
+        TicketSyncErrorKind::RateLimited
+    );
+    assert_eq!(
+        classify_ticket_sync_error("HTTP 429 Too Many Requests"),
+        TicketSyncErrorKind::RateLimited
+    );
+    assert_eq!(
+        classify_ticket_sync_error("gh: You have exceeded a secondary rate limit"),
+        TicketSyncErrorKind::RateLimited
+    );
+
+    assert_eq!(
+        classify_ticket_sync_error("HTTP 401: Bad credentials"),
+        TicketSyncErrorKind::AuthRequired
+    );
+    assert_eq!(
+        classify_ticket_sync_error("To get started with GitHub CLI, please run: gh auth login"),
+        TicketSyncErrorKind::AuthRequired
+    );
+    assert_eq!(
+        classify_ticket_sync_error("You are not logged into any GitHub hosts"),
+        TicketSyncErrorKind::AuthRequired
+    );
+
+    assert_eq!(
+        classify_ticket_sync_error(
+            "Post https://api.github.com: dial tcp: lookup api.github.com: no such host"
+        ),
+        TicketSyncErrorKind::Network
+    );
+    assert_eq!(
+        classify_ticket_sync_error("ssh: connect to host mini port 22: Operation timed out"),
+        TicketSyncErrorKind::Network
+    );
+    assert_eq!(
+        classify_ticket_sync_error("fatal: unable to access: Could not resolve host: github.com"),
+        TicketSyncErrorKind::Network
+    );
+
+    assert_eq!(
+        classify_ticket_sync_error("HTTP 500: Internal Server Error"),
+        TicketSyncErrorKind::Other
+    );
+    assert_eq!(
+        TicketSyncErrorKind::RateLimited.short_label(),
+        "Rate limited"
+    );
+    assert_eq!(
+        TicketSyncErrorKind::AuthRequired.short_label(),
+        "Auth required"
+    );
+    assert_eq!(TicketSyncErrorKind::Network.short_label(), "Network error");
+    assert_eq!(TicketSyncErrorKind::Other.short_label(), "Sync failed");
+}
+
+#[test]
+fn project_tickets_status_bar_covers_syncing_healthy_idle_and_error_states() -> Result<(), CoreError>
+{
+    let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+
+    let discovering = project_tickets_status_bar(&TicketsStatusBarInput {
+        phase: &TicketSyncPhase::DiscoveringRepos { target_count: 3 },
+        last_synced_at_ms: Some(1_000),
+        now_ms: 0,
+        status_error: None,
+        filter: TicketFilter::AllWatchedRepos,
+        current_repo: Some(&repo),
+        watched_repo_count: 3,
+    });
+    assert_eq!(discovering.tone, TicketsStatusTone::Syncing);
+    assert_eq!(discovering.spinner_glyph, Some(TICKET_SPINNER_FRAMES[0]));
+    assert_eq!(discovering.label, "Discovering repos…");
+    assert!(!discovering.show_retry);
+
+    let syncing_multi = project_tickets_status_bar(&TicketsStatusBarInput {
+        phase: &TicketSyncPhase::SyncingRepos {
+            completed: 1,
+            total: 4,
+            current_repo: Some(repo.clone()),
+        },
+        last_synced_at_ms: None,
+        now_ms: TICKET_SPINNER_FRAME_DURATION_MS,
+        status_error: Some("old error ignored while syncing"),
+        filter: TicketFilter::AllWatchedRepos,
+        current_repo: Some(&repo),
+        watched_repo_count: 4,
+    });
+    assert_eq!(syncing_multi.tone, TicketsStatusTone::Syncing);
+    assert_eq!(syncing_multi.spinner_glyph, Some(TICKET_SPINNER_FRAMES[1]));
+    assert_eq!(syncing_multi.label, "Syncing 2/4 · code-buddy…");
+    assert!(!syncing_multi.show_retry);
+
+    let syncing_single = project_tickets_status_bar(&TicketsStatusBarInput {
+        phase: &TicketSyncPhase::SyncingRepo { repo: repo.clone() },
+        last_synced_at_ms: Some(1_000),
+        now_ms: 2 * TICKET_SPINNER_FRAME_DURATION_MS,
+        status_error: None,
+        filter: TicketFilter::CurrentRepo,
+        current_repo: Some(&repo),
+        watched_repo_count: 2,
+    });
+    assert_eq!(syncing_single.tone, TicketsStatusTone::Syncing);
+    assert_eq!(syncing_single.spinner_glyph, Some(TICKET_SPINNER_FRAMES[2]));
+    assert_eq!(syncing_single.label, "Syncing code-buddy…");
+    assert!(!syncing_single.show_retry);
+
+    let healthy_all = project_tickets_status_bar(&TicketsStatusBarInput {
+        phase: &TicketSyncPhase::Idle,
+        last_synced_at_ms: Some(1_000),
+        now_ms: 5_000,
+        status_error: None,
+        filter: TicketFilter::AllWatchedRepos,
+        current_repo: Some(&repo),
+        watched_repo_count: 3,
+    });
+    assert_eq!(healthy_all.tone, TicketsStatusTone::Healthy);
+    assert_eq!(healthy_all.spinner_glyph, None);
+    assert_eq!(healthy_all.label, "Updated just now · 3 repos");
+    assert!(!healthy_all.show_retry);
+
+    let healthy_single = project_tickets_status_bar(&TicketsStatusBarInput {
+        phase: &TicketSyncPhase::Idle,
+        last_synced_at_ms: Some(1_000),
+        now_ms: 121_000,
+        status_error: None,
+        filter: TicketFilter::CurrentRepo,
+        current_repo: Some(&repo),
+        watched_repo_count: 3,
+    });
+    assert_eq!(healthy_single.tone, TicketsStatusTone::Healthy);
+    assert_eq!(healthy_single.label, "Updated 2m ago · code-buddy");
+    assert!(!healthy_single.show_retry);
+
+    let failed = project_tickets_status_bar(&TicketsStatusBarInput {
+        phase: &TicketSyncPhase::Idle,
+        last_synced_at_ms: Some(1_000),
+        now_ms: 5_000,
+        status_error: Some("gh: API rate limit exceeded"),
+        filter: TicketFilter::AllWatchedRepos,
+        current_repo: Some(&repo),
+        watched_repo_count: 3,
+    });
+    assert_eq!(
+        failed.tone,
+        TicketsStatusTone::Error(TicketSyncErrorKind::RateLimited)
+    );
+    assert_eq!(failed.spinner_glyph, None);
+    assert_eq!(failed.label, "Rate limited");
+    assert!(failed.show_retry);
+
+    let never_synced = project_tickets_status_bar(&TicketsStatusBarInput {
+        phase: &TicketSyncPhase::Idle,
+        last_synced_at_ms: None,
+        now_ms: 5_000,
+        status_error: None,
+        filter: TicketFilter::AllWatchedRepos,
+        current_repo: None,
+        watched_repo_count: 0,
+    });
+    assert_eq!(never_synced.tone, TicketsStatusTone::Idle);
+    assert_eq!(never_synced.label, "No repos watched");
+    assert!(!never_synced.show_retry);
+
+    Ok(())
+}
+
+#[test]
+fn tickets_next_deadline_ms_enforces_zero_occluded_wakeups_and_exact_cadences()
+-> Result<(), CoreError> {
+    let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+    let syncing_phase = TicketSyncPhase::SyncingRepos {
+        completed: 1,
+        total: 3,
+        current_repo: Some(repo),
+    };
+
+    assert_eq!(
+        tickets_next_deadline_ms(false, true, &syncing_phase, Some(1_000), false, true, 1_100),
+        None
+    );
+    assert_eq!(
+        tickets_next_deadline_ms(true, false, &syncing_phase, Some(1_000), false, true, 1_100),
+        None
+    );
+    assert_eq!(
+        tickets_next_deadline_ms(
+            false,
+            false,
+            &TicketSyncPhase::Idle,
+            Some(1_000),
+            false,
+            true,
+            1_100
+        ),
+        None
+    );
+
+    assert_eq!(
+        tickets_next_deadline_ms(true, true, &syncing_phase, Some(1_000), false, true, 1_100),
+        Some(1_250)
+    );
+    assert_eq!(
+        tickets_next_deadline_ms(true, true, &syncing_phase, Some(1_000), false, true, 1_250),
+        Some(1_500)
+    );
+
+    assert_eq!(
+        tickets_next_deadline_ms(
+            true,
+            true,
+            &TicketSyncPhase::Idle,
+            Some(1_000),
+            false,
+            true,
+            5_000
+        ),
+        Some(16_000)
+    );
+    assert_eq!(
+        tickets_next_deadline_ms(
+            true,
+            true,
+            &TicketSyncPhase::Idle,
+            Some(1_000),
+            false,
+            true,
+            245_000
+        ),
+        Some(1_000 + TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS)
+    );
+
+    assert_eq!(
+        tickets_next_deadline_ms(
+            true,
+            true,
+            &TicketSyncPhase::Idle,
+            Some(1_000),
+            true,
+            true,
+            5_000
+        ),
+        None
+    );
+    assert_eq!(
+        tickets_next_deadline_ms(true, true, &TicketSyncPhase::Idle, None, false, true, 5_000),
+        None
+    );
+
+    assert!(!should_auto_refresh_visible_tickets(
+        false,
+        true,
+        &TicketSyncPhase::Idle,
+        Some(1_000),
+        false,
+        true,
+        1_000 + TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS,
+    ));
+    assert!(!should_auto_refresh_visible_tickets(
+        true,
+        false,
+        &TicketSyncPhase::Idle,
+        Some(1_000),
+        false,
+        true,
+        1_000 + TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS,
+    ));
+    assert!(!should_auto_refresh_visible_tickets(
+        true,
+        true,
+        &TicketSyncPhase::Idle,
+        Some(1_000),
+        true,
+        true,
+        1_000 + TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS,
+    ));
+    assert!(!should_auto_refresh_visible_tickets(
+        true,
+        true,
+        &TicketSyncPhase::Idle,
+        Some(1_000),
+        false,
+        true,
+        1_000 + TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS - 1,
+    ));
+    assert!(should_auto_refresh_visible_tickets(
+        true,
+        true,
+        &TicketSyncPhase::Idle,
+        Some(1_000),
+        false,
+        true,
+        1_000 + TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS,
+    ));
+    assert!(!should_auto_refresh_visible_tickets(
+        true,
+        true,
+        &TicketSyncPhase::Idle,
+        None,
+        false,
+        true,
+        1_000 + TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS,
+    ));
 
     Ok(())
 }

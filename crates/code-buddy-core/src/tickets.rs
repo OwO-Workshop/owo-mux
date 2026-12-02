@@ -34,8 +34,417 @@ pub const FALLBACK_BRANCH_SLUG: &str = "ticket";
 /// Maximum display length of a Session title derived from a dispatched Ticket.
 const MAX_DISPATCH_SESSION_TITLE_LEN: usize = 44;
 
+/// Maximum elapsed milliseconds during which a completed Ticket sync displays `"Updated just now"` (15 seconds avoids noisy 1 Hz timer repaints).
+pub const TICKET_SYNC_JUST_NOW_MAX_MS: u64 = 15_000;
+
+/// Maximum elapsed milliseconds during which a completed Ticket sync displays `"Updated <1m ago"` (60 seconds).
+pub const TICKET_SYNC_UNDER_MINUTE_MAX_MS: u64 = 60_000;
+
+/// Milliseconds per minute used for coarse Ticket sync age buckets (`Updated Nm ago`).
+pub const TICKET_SYNC_MINUTE_MS: u64 = 60_000;
+
+/// Milliseconds per hour used for coarse Ticket sync age buckets (`Updated Nh ago`).
+pub const TICKET_SYNC_HOUR_MS: u64 = 3_600_000;
+
+/// Staleness threshold in milliseconds (>60 seconds) triggering one-shot Ticket auto-refresh on panel open, window focus, or stale `CurrentRepo` switch.
+pub const TICKET_SYNC_STALE_THRESHOLD_MS: u64 = 60_000;
+
+/// Periodic auto-refresh interval in milliseconds (5 minutes) while the Tickets Panel is visibly open, focused, and healthy.
+pub const TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS: u64 = 300_000;
+
+/// Frame duration in milliseconds for the 4 Hz Ticket sync spinner shown in the pinned status bar while syncing (`1000 / 4 = 250 ms`).
+pub const TICKET_SPINNER_FRAME_DURATION_MS: u64 = 250;
+
+/// Braille spinner frames cycled at 4 Hz in the pinned Tickets status bar while syncing.
+pub const TICKET_SPINNER_FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+
 /// Boxed `Send` future returned by async `TicketSource` trait methods so the trait stays object-safe.
 pub type TicketFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, CoreError>> + Send + 'a>>;
+
+/// Lifecycle phase of Tickets repository discovery and GitHub issue synchronization.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TicketSyncPhase {
+    /// No background repo discovery or issue fetch is currently running.
+    #[default]
+    Idle,
+    /// Probing local/remote Session working directories to discover GitHub repositories.
+    DiscoveringRepos { target_count: usize },
+    /// Progressively fetching open issues across multiple watched repositories.
+    SyncingRepos {
+        completed: usize,
+        total: usize,
+        current_repo: Option<RepoSlug>,
+    },
+    /// Fetching open issues for a single active repository (for example on `CurrentRepo` switch).
+    SyncingRepo { repo: RepoSlug },
+}
+
+impl TicketSyncPhase {
+    /// Returns `true` while any discovery or repository fetch phase is active.
+    pub const fn is_syncing(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    /// Lowercase wire identifier serialized in `TicketsStateSnapshot` (`PROG-012`).
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::DiscoveringRepos { .. } => "discovering_repos",
+            Self::SyncingRepos { .. } => "syncing_repos",
+            Self::SyncingRepo { .. } => "syncing_repo",
+        }
+    }
+
+    /// Projects `(completed, total, current_repo)` progress fields for `TicketsStateSnapshot`.
+    pub fn progress(&self) -> (usize, usize, Option<&RepoSlug>) {
+        match self {
+            Self::Idle => (0, 0, None),
+            Self::DiscoveringRepos { target_count } => (0, *target_count, None),
+            Self::SyncingRepos {
+                completed,
+                total,
+                current_repo,
+            } => (*completed, *total, current_repo.as_ref()),
+            Self::SyncingRepo { repo } => (0, 1, Some(repo)),
+        }
+    }
+}
+
+/// High-level failure category displayed in the compact pinned Tickets status bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketSyncErrorKind {
+    /// GitHub API primary or secondary rate limit (HTTP 429 or rate-limit HTTP 403).
+    RateLimited,
+    /// Missing, expired, or unauthorized GitHub CLI credentials (HTTP 401 or `gh auth login`).
+    AuthRequired,
+    /// DNS, TLS, SSH, socket, or timeout failure reaching GitHub or a remote Host.
+    Network,
+    /// Any other unexpected `gh` CLI, parse, or server error.
+    Other,
+}
+
+impl TicketSyncErrorKind {
+    /// Concise user-facing label rendered in the pinned Tickets status bar alongside `Retry`.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::RateLimited => "Rate limited",
+            Self::AuthRequired => "Auth required",
+            Self::Network => "Network error",
+            Self::Other => "Sync failed",
+        }
+    }
+
+    /// Lowercase wire identifier for machine-readable reporting (`PROG-012`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimited => "rate_limited",
+            Self::AuthRequired => "auth_required",
+            Self::Network => "network",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Classifies a raw Ticket sync error message into a concise `TicketSyncErrorKind`.
+pub fn classify_ticket_sync_error(error_message: &str) -> TicketSyncErrorKind {
+    let lower = error_message.to_ascii_lowercase();
+    if lower.contains("rate limit")
+        || lower.contains("http 429")
+        || lower.contains("429 too many")
+        || lower.contains("abuse detection")
+    {
+        return TicketSyncErrorKind::RateLimited;
+    }
+    if lower.contains("http 401")
+        || lower.contains("401 unauthorized")
+        || lower.contains("bad credentials")
+        || lower.contains("not logged into")
+        || lower.contains("gh auth login")
+        || lower.contains("requires authentication")
+        || lower.contains("token expired")
+        || lower.contains("saml enforcement")
+    {
+        return TicketSyncErrorKind::AuthRequired;
+    }
+    if lower.contains("could not resolve host")
+        || lower.contains("no such host")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("network is unreachable")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("dial tcp")
+        || lower.contains("failed to connect")
+        || lower.contains("tls handshake")
+        || lower.contains("broken pipe")
+        || lower.contains("offline")
+    {
+        return TicketSyncErrorKind::Network;
+    }
+    TicketSyncErrorKind::Other
+}
+
+/// Coarse relative-age bucket avoiding 1 Hz repaints on the pinned Tickets status bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelativeSyncAgeBucket {
+    /// Strictly less than `TICKET_SYNC_JUST_NOW_MAX_MS` (`<15s`).
+    JustNow,
+    /// Between `15s` and `<60s`.
+    UnderMinute,
+    /// Whole minutes between `1m` and `59m`.
+    Minutes(u64),
+    /// Whole hours (`>=1h`).
+    Hours(u64),
+}
+
+/// Computes the coarse relative sync age bucket from monotonic timestamps (`last_synced_at_ms`, `now_ms`).
+pub const fn relative_sync_age_bucket(
+    last_synced_at_ms: u64,
+    now_ms: u64,
+) -> RelativeSyncAgeBucket {
+    let elapsed_ms = now_ms.saturating_sub(last_synced_at_ms);
+    if elapsed_ms < TICKET_SYNC_JUST_NOW_MAX_MS {
+        RelativeSyncAgeBucket::JustNow
+    } else if elapsed_ms < TICKET_SYNC_UNDER_MINUTE_MAX_MS {
+        RelativeSyncAgeBucket::UnderMinute
+    } else if elapsed_ms < TICKET_SYNC_HOUR_MS {
+        RelativeSyncAgeBucket::Minutes(elapsed_ms / TICKET_SYNC_MINUTE_MS)
+    } else {
+        RelativeSyncAgeBucket::Hours(elapsed_ms / TICKET_SYNC_HOUR_MS)
+    }
+}
+
+/// Formats a coarse, zero-1Hz relative timestamp string (`Updated just now`, `Updated <1m ago`, `Updated Nm ago`, `Updated Nh ago`).
+pub fn format_relative_sync_age(last_synced_at_ms: u64, now_ms: u64) -> String {
+    match relative_sync_age_bucket(last_synced_at_ms, now_ms) {
+        RelativeSyncAgeBucket::JustNow => "Updated just now".to_string(),
+        RelativeSyncAgeBucket::UnderMinute => "Updated <1m ago".to_string(),
+        RelativeSyncAgeBucket::Minutes(minutes) => format!("Updated {minutes}m ago"),
+        RelativeSyncAgeBucket::Hours(hours) => format!("Updated {hours}h ago"),
+    }
+}
+
+/// Returns the next monotonic millisecond timestamp when `format_relative_sync_age(last_synced_at_ms, t)` will change buckets.
+pub const fn next_relative_age_boundary_ms(last_synced_at_ms: u64, now_ms: u64) -> u64 {
+    let elapsed_ms = now_ms.saturating_sub(last_synced_at_ms);
+    let next_offset_ms = if elapsed_ms < TICKET_SYNC_JUST_NOW_MAX_MS {
+        TICKET_SYNC_JUST_NOW_MAX_MS
+    } else if elapsed_ms < TICKET_SYNC_UNDER_MINUTE_MAX_MS {
+        TICKET_SYNC_UNDER_MINUTE_MAX_MS
+    } else if elapsed_ms < TICKET_SYNC_HOUR_MS {
+        let next_minute = (elapsed_ms / TICKET_SYNC_MINUTE_MS).saturating_add(1);
+        next_minute.saturating_mul(TICKET_SYNC_MINUTE_MS)
+    } else {
+        let next_hour = (elapsed_ms / TICKET_SYNC_HOUR_MS).saturating_add(1);
+        next_hour.saturating_mul(TICKET_SYNC_HOUR_MS)
+    };
+    last_synced_at_ms.saturating_add(next_offset_ms)
+}
+
+/// Returns `true` when `last_synced_at_ms` is absent or at least `threshold_ms` older than `now_ms`.
+pub const fn is_ticket_sync_stale(
+    last_synced_at_ms: Option<u64>,
+    now_ms: u64,
+    threshold_ms: u64,
+) -> bool {
+    match last_synced_at_ms {
+        None => true,
+        Some(synced_at_ms) => now_ms.saturating_sub(synced_at_ms) >= threshold_ms,
+    }
+}
+
+/// Visual tone driving indicator styling in the pinned Tickets status bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketsStatusTone {
+    /// Actively discovering repositories or fetching issues with a 4 Hz spinner.
+    Syncing,
+    /// Idle with a completed sync timestamp and no active error.
+    Healthy,
+    /// Idle before any sync has completed.
+    Idle,
+    /// Idle with a classified sync error and clickable `Retry` control.
+    Error(TicketSyncErrorKind),
+}
+
+/// Pure inputs required to project the compact pinned Tickets status bar.
+#[derive(Debug, Clone, Copy)]
+pub struct TicketsStatusBarInput<'a> {
+    /// Current sync phase (`Idle`, `DiscoveringRepos`, `SyncingRepos`, or `SyncingRepo`).
+    pub phase: &'a TicketSyncPhase,
+    /// Monotonic millisecond timestamp of the effective last completed sync, if any.
+    pub last_synced_at_ms: Option<u64>,
+    /// Current monotonic millisecond clock reading.
+    pub now_ms: u64,
+    /// Latest transient sync error message, if any.
+    pub status_error: Option<&'a str>,
+    /// Active Tickets Panel scope filter.
+    pub filter: TicketFilter,
+    /// Active Session's resolved repository, if any.
+    pub current_repo: Option<&'a RepoSlug>,
+    /// Total count of deduplicated watched repositories.
+    pub watched_repo_count: usize,
+}
+
+/// Pure projected view model rendered in the pinned Tickets footer status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketsStatusBarView {
+    /// Visual tone controlling dot vs spinner and text/border colors.
+    pub tone: TicketsStatusTone,
+    /// Current 4 Hz spinner glyph while syncing, or `None` when idle.
+    pub spinner_glyph: Option<&'static str>,
+    /// Compact status text (`Discovering repos…`, `Syncing 2/4 · code-buddy…`, `Updated just now · 3 repos`, or error label).
+    pub label: String,
+    /// `true` when the inline clickable `Retry` button should be displayed.
+    pub show_retry: bool,
+}
+
+/// Projects live Tickets sync phase, age, scope, and errors into a pure `TicketsStatusBarView`.
+pub fn project_tickets_status_bar(input: &TicketsStatusBarInput<'_>) -> TicketsStatusBarView {
+    if input.phase.is_syncing() {
+        let frame_step = (input.now_ms / TICKET_SPINNER_FRAME_DURATION_MS) as usize;
+        let spinner_glyph = TICKET_SPINNER_FRAMES[frame_step % TICKET_SPINNER_FRAMES.len()];
+        let label = match input.phase {
+            TicketSyncPhase::Idle => String::new(),
+            TicketSyncPhase::DiscoveringRepos { .. } => "Discovering repos…".to_string(),
+            TicketSyncPhase::SyncingRepos {
+                completed,
+                total,
+                current_repo,
+            } => match (total, current_repo) {
+                (0, _) => "Syncing repos…".to_string(),
+                (total, Some(repo)) => {
+                    let current_step = completed.saturating_add(1).min(*total);
+                    format!("Syncing {current_step}/{total} · {}…", repo.name())
+                }
+                (total, None) => format!("Syncing {completed}/{total}…"),
+            },
+            TicketSyncPhase::SyncingRepo { repo } => format!("Syncing {}…", repo.name()),
+        };
+        return TicketsStatusBarView {
+            tone: TicketsStatusTone::Syncing,
+            spinner_glyph: Some(spinner_glyph),
+            label,
+            show_retry: false,
+        };
+    }
+
+    if let Some(error_message) = input.status_error {
+        let kind = classify_ticket_sync_error(error_message);
+        return TicketsStatusBarView {
+            tone: TicketsStatusTone::Error(kind),
+            spinner_glyph: None,
+            label: kind.short_label().to_string(),
+            show_retry: true,
+        };
+    }
+
+    if let Some(synced_at_ms) = input.last_synced_at_ms {
+        let age = format_relative_sync_age(synced_at_ms, input.now_ms);
+        let label = if input.filter == TicketFilter::CurrentRepo {
+            match input.current_repo {
+                Some(repo) => format!("{age} · {}", repo.name()),
+                None => age,
+            }
+        } else {
+            match input.watched_repo_count {
+                0 => age,
+                1 => format!("{age} · 1 repo"),
+                count => format!("{age} · {count} repos"),
+            }
+        };
+        return TicketsStatusBarView {
+            tone: TicketsStatusTone::Healthy,
+            spinner_glyph: None,
+            label,
+            show_retry: false,
+        };
+    }
+
+    let label = if input.watched_repo_count == 0 {
+        "No repos watched".to_string()
+    } else {
+        "Not synced yet".to_string()
+    };
+    TicketsStatusBarView {
+        tone: TicketsStatusTone::Idle,
+        spinner_glyph: None,
+        label,
+        show_retry: false,
+    }
+}
+
+/// Computes the next monotonic millisecond wakeup deadline for the Tickets status bar and 5-minute visible auto-refresh.
+///
+/// Strictly returns `None` whenever `!window_is_active || !tickets_visible` so occluded or hidden Tickets
+/// cause zero background wakeups (`#69`).
+pub const fn tickets_next_deadline_ms(
+    window_is_active: bool,
+    tickets_visible: bool,
+    phase: &TicketSyncPhase,
+    last_synced_at_ms: Option<u64>,
+    has_status_error: bool,
+    has_watched_repos: bool,
+    now_ms: u64,
+) -> Option<u64> {
+    if !window_is_active || !tickets_visible {
+        return None;
+    }
+
+    if phase.is_syncing() {
+        let next_step = (now_ms / TICKET_SPINNER_FRAME_DURATION_MS).saturating_add(1);
+        return Some(next_step.saturating_mul(TICKET_SPINNER_FRAME_DURATION_MS));
+    }
+
+    if has_status_error {
+        return None;
+    }
+
+    let Some(synced_at_ms) = last_synced_at_ms else {
+        return None;
+    };
+
+    let age_deadline = next_relative_age_boundary_ms(synced_at_ms, now_ms);
+    if has_watched_repos {
+        let auto_refresh_deadline =
+            synced_at_ms.saturating_add(TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS);
+        if auto_refresh_deadline < age_deadline {
+            Some(auto_refresh_deadline)
+        } else {
+            Some(age_deadline)
+        }
+    } else {
+        Some(age_deadline)
+    }
+}
+
+/// Returns `true` when visibly open, active, healthy Tickets have reached the 5-minute periodic auto-refresh TTL.
+pub const fn should_auto_refresh_visible_tickets(
+    window_is_active: bool,
+    tickets_visible: bool,
+    phase: &TicketSyncPhase,
+    last_synced_at_ms: Option<u64>,
+    has_status_error: bool,
+    has_watched_repos: bool,
+    now_ms: u64,
+) -> bool {
+    if !window_is_active
+        || !tickets_visible
+        || phase.is_syncing()
+        || has_status_error
+        || !has_watched_repos
+    {
+        return false;
+    }
+    match last_synced_at_ms {
+        Some(synced_at_ms) => is_ticket_sync_stale(
+            Some(synced_at_ms),
+            now_ms,
+            TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS,
+        ),
+        None => false,
+    }
+}
 
 /// Validated, ASCII-lowercased `owner/repo` GitHub repository slug.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
