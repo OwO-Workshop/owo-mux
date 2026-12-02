@@ -1773,3 +1773,114 @@ fn real_local_tmux_survives_detach_reattach_kills_on_close_tracks_liveness_and_a
     );
     Ok(())
 }
+
+#[test]
+fn remote_tmux_per_session_channels_prevent_background_flood_from_blocking_active_session()
+-> Result<(), CoreError> {
+    let (transport, _connects) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+    let (wakeup_signal, wakeup_rx) = code_buddy_app::wakeup_channel();
+    let options = code_buddy_app::RemoteTmuxOptions::default().with_wakeup_signal(wakeup_signal);
+    let mut backend = RemoteTmuxSessionBackend::with_transport_and_options(
+        make_test_host_config()?,
+        transport,
+        Duration::from_millis(50),
+        Duration::from_secs(30),
+        options,
+    )?;
+
+    let _pause_cmd = conn.recv_command(Duration::from_secs(2))?;
+    let _list_cmd = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire(
+        "%begin 1 1 1\n%end 1 1 1\n\
+         %begin 2 2 1\n\
+         $0\twork\t@0\tactive\t%0\t/tmp\t0\t\t\t100\tzsh\n\
+         $0\twork\t@1\tnoisy\t%1\t/tmp\t0\t\t\t101\tpython\n\
+         %end 2 2 1\n",
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut discovered = Vec::new();
+    while discovered.len() < 2 && Instant::now() < deadline {
+        discovered.extend(backend.drain_discovered_panes());
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(discovered.len(), 2);
+
+    let active_id = SessionId::new(10);
+    let noisy_id = SessionId::new(11);
+    let size = TerminalSize::new(80, 24, 8, 16)?;
+    for pane in &discovered {
+        if pane.pane.pane_id == "%0" {
+            backend.adopt_pane(active_id, pane, size)?;
+        } else {
+            backend.adopt_pane(noisy_id, pane, size)?;
+        }
+    }
+
+    for cmd_idx in 0..4 {
+        let _cmd = conn.recv_command(Duration::from_secs(2))?;
+        let seq = cmd_idx + 10;
+        conn.send_wire(&format!("%begin {seq} {seq} 1\n%end {seq} {seq} 1\n"));
+    }
+
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < drain_deadline {
+        if backend.poll_events_prioritized(Some(active_id)).is_empty() {
+            thread::sleep(Duration::from_millis(20));
+            if backend.poll_events_prioritized(Some(active_id)).is_empty() {
+                break;
+            }
+        }
+    }
+    let _ = wakeup_rx.take_pending();
+
+    let mut flood_wire = String::new();
+    for idx in 0..600 {
+        flood_wire.push_str(&format!("%output %1 bg_line_{idx:04}\\015\\012\n"));
+    }
+    flood_wire.push_str("%output %0 ACTIVE_AFTER_FLOOD\\015\\012\n");
+    conn.send_wire(&flood_wire);
+
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    let mut active_out = Vec::new();
+    let mut active_was_first = false;
+    let mut saw_wakeup = false;
+    while Instant::now() < wait_deadline {
+        if wakeup_rx.take_pending() {
+            saw_wakeup = true;
+        }
+        let events = backend.poll_events_prioritized(Some(active_id));
+        if let Some(SessionOutputEvent::Output { session_id, bytes }) = events.first()
+            && *session_id == active_id
+            && String::from_utf8_lossy(bytes).contains("ACTIVE_AFTER_FLOOD")
+        {
+            active_was_first = true;
+        }
+        for event in events {
+            if let SessionOutputEvent::Output { session_id, bytes } = event
+                && session_id == active_id
+            {
+                active_out.extend_from_slice(&bytes);
+            }
+        }
+        if String::from_utf8_lossy(&active_out).contains("ACTIVE_AFTER_FLOOD") && saw_wakeup {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(
+        saw_wakeup,
+        "expected remote tmux output to trigger WakeupSignal"
+    );
+    assert!(
+        active_was_first,
+        "expected active session %0 to drain first ahead of flooded background pane %1"
+    );
+    assert!(
+        String::from_utf8_lossy(&active_out).contains("ACTIVE_AFTER_FLOOD"),
+        "expected active session output not to be dropped by background flood"
+    );
+    Ok(())
+}

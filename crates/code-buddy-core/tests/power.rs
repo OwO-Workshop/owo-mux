@@ -379,3 +379,18 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
 
     Ok(())
 }
+
+#[test]
+fn apply_probed_environment_updates_state_and_reports_changes() {
+    let sim = SimPowerAssertion::new(PowerEnvironment::default());
+    let mut controller = KeepAliveController::new(sim);
+    assert!(!controller.apply_probed_environment(PowerEnvironment::default()));
+
+    let ac_with_display = PowerEnvironment {
+        source: PowerSource::Ac,
+        external_display_connected: true,
+    };
+    assert!(controller.apply_probed_environment(ac_with_display));
+    assert_eq!(controller.environment(), ac_with_display);
+    assert!(!controller.apply_probed_environment(ac_with_display));
+}

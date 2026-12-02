@@ -392,6 +392,37 @@ impl BuddyStateController {
         hash
     }
 
+    /// Returns the earliest monotonic millisecond timestamp at which any built-in Buddy advances its animation frame.
+    ///
+    /// Returns `None` when there are no Sessions or every Session displays a static custom RGBA sprite.
+    pub fn next_frame_deadline_ms(
+        &self,
+        controller: &CockpitController,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        for session in controller.sessions() {
+            let is_static_custom = matches!(
+                self.customizations
+                    .get(&session.id)
+                    .and_then(|c| c.sprite_override.as_ref()),
+                Some(BuddySpriteOverride::CustomGrid(_))
+            );
+            if is_static_custom {
+                continue;
+            }
+            let duration_ms = pose_for_status(session.status).frame_duration_ms();
+            let next_boundary = (now_ms / duration_ms)
+                .saturating_add(1)
+                .saturating_mul(duration_ms);
+            earliest = Some(match earliest {
+                Some(current) => current.min(next_boundary),
+                None => next_boundary,
+            });
+        }
+        earliest
+    }
+
     /// Projects a single `Session` and any active overrides into its deterministic `BuddyViewState` at `now_ms`.
     fn project_single_buddy(
         &self,

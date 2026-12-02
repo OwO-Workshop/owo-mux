@@ -469,52 +469,105 @@ where
 
     /// Drains pending Session output/exit/error events and advances liveness & debounce timers at `now_ms`.
     ///
-    /// Processes the entire polled batch so a failure on one Session never drops events for others.
-    /// Returns `Ok(true)` when at least one event or timer transition updated state, or `Err` with the first error.
+    /// Coalesces consecutive `Output` chunks per Session, reconciles focus once per modified Session
+    /// per tick, and processes the entire polled batch so one Session's error never drops siblings.
     pub fn pump_events_at(&mut self, now_ms: u64) -> Result<bool, CoreError> {
         let now_ms = self.last_timestamp_ms.max(now_ms);
         self.last_timestamp_ms = now_ms;
 
         let mut first_error: Option<CoreError> = self.deferred_errors.drain(..).next();
-        let events = self.session_backend.poll_events();
+        let active_session = self.controller.active_session_id();
+        let events = self.session_backend.poll_events_prioritized(active_session);
         let mut changed = !events.is_empty();
+        let mut modified_sessions: Vec<SessionId> = Vec::new();
+        let mut pending_output: Option<(SessionId, Vec<u8>)> = None;
 
         for event in events {
-            let step_result = match event {
-                SessionOutputEvent::Output { session_id, bytes } => {
-                    self.apply_session_output(session_id, &bytes, now_ms)
-                }
-                SessionOutputEvent::Exited {
-                    session_id,
-                    exit_code,
-                } => {
-                    let status = match self.detectors.get_mut(&session_id) {
-                        Some(detector) => detector.on_process_exit(exit_code),
-                        None => status_for_exit_code(exit_code),
+            match event {
+                SessionOutputEvent::Output { session_id, bytes } => match &mut pending_output {
+                    Some((pending_id, buffer)) if *pending_id == session_id => {
+                        buffer.extend_from_slice(&bytes);
+                    }
+                    Some(_) => {
+                        if let Some((prev_id, prev_bytes)) =
+                            pending_output.replace((session_id, bytes))
+                        {
+                            record_modified_session(&mut modified_sessions, prev_id);
+                            if let Err(err) =
+                                self.apply_session_output(prev_id, &prev_bytes, now_ms)
+                                && first_error.is_none()
+                            {
+                                first_error = Some(err);
+                            }
+                        }
+                    }
+                    None => {
+                        pending_output = Some((session_id, bytes));
+                    }
+                },
+                other => {
+                    if let Some((prev_id, prev_bytes)) = pending_output.take() {
+                        record_modified_session(&mut modified_sessions, prev_id);
+                        if let Err(err) = self.apply_session_output(prev_id, &prev_bytes, now_ms)
+                            && first_error.is_none()
+                        {
+                            first_error = Some(err);
+                        }
+                    }
+                    let step_result = match other {
+                        SessionOutputEvent::Exited {
+                            session_id,
+                            exit_code,
+                        } => {
+                            let status = match self.detectors.get_mut(&session_id) {
+                                Some(detector) => detector.on_process_exit(exit_code),
+                                None => status_for_exit_code(exit_code),
+                            };
+                            self.reported_focus.remove(&session_id);
+                            self.idle_shell_sessions.remove(&session_id);
+                            self.last_foreground_job_active.remove(&session_id);
+                            let telemetry_result =
+                                self.clear_session_telemetry(session_id).map(|_| ());
+                            let status_result =
+                                self.sync_session_status(session_id, status).map(|_| ());
+                            telemetry_result.and(status_result)
+                        }
+                        SessionOutputEvent::Error {
+                            session_id,
+                            message,
+                        } => {
+                            let status = match self.detectors.get_mut(&session_id) {
+                                Some(detector) => detector.on_backend_error(),
+                                None => SessionStatus::Error,
+                            };
+                            self.idle_shell_sessions.remove(&session_id);
+                            let _ = self.clear_session_telemetry(session_id);
+                            let _ = self.sync_session_status(session_id, status);
+                            Err(CoreError::backend(format!("session {session_id}"), message))
+                        }
+                        SessionOutputEvent::Output { .. } => Ok(()),
                     };
-                    self.reported_focus.remove(&session_id);
-                    self.idle_shell_sessions.remove(&session_id);
-                    self.last_foreground_job_active.remove(&session_id);
-                    let telemetry_result = self.clear_session_telemetry(session_id).map(|_| ());
-                    let status_result = self.sync_session_status(session_id, status).map(|_| ());
-                    telemetry_result.and(status_result)
-                }
-                SessionOutputEvent::Error {
-                    session_id,
-                    message,
-                } => {
-                    let status = match self.detectors.get_mut(&session_id) {
-                        Some(detector) => detector.on_backend_error(),
-                        None => SessionStatus::Error,
-                    };
-                    self.idle_shell_sessions.remove(&session_id);
-                    let _ = self.clear_session_telemetry(session_id);
-                    let _ = self.sync_session_status(session_id, status);
-                    Err(CoreError::backend(format!("session {session_id}"), message))
-                }
-            };
 
-            if let Err(err) = step_result
+                    if let Err(err) = step_result
+                        && first_error.is_none()
+                    {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some((prev_id, prev_bytes)) = pending_output.take() {
+            record_modified_session(&mut modified_sessions, prev_id);
+            if let Err(err) = self.apply_session_output(prev_id, &prev_bytes, now_ms)
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
+        }
+
+        for session_id in modified_sessions {
+            if let Err(err) = self.reconcile_session_focus(session_id)
                 && first_error.is_none()
             {
                 first_error = Some(err);
@@ -531,6 +584,39 @@ where
             Some(err) => Err(err),
             None => Ok(changed),
         }
+    }
+
+    /// Returns the earliest monotonic millisecond timestamp when any silence-debounce or dirty footer telemetry timer becomes due.
+    pub fn next_timer_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+
+        for detector in self.detectors.values() {
+            if let Some(deadline) = detector.next_tick_deadline_ms() {
+                earliest = Some(match earliest {
+                    Some(current) => current.min(deadline),
+                    None => deadline,
+                });
+            }
+        }
+
+        let has_pending_footer_telemetry = self.telemetry_dirty_sessions.iter().any(|session_id| {
+            !self.idle_shell_sessions.contains(session_id)
+                && !self
+                    .detectors
+                    .get(session_id)
+                    .is_some_and(SessionStateDetector::is_exited)
+        });
+        if has_pending_footer_telemetry {
+            let telemetry_deadline = self.last_telemetry_poll_ms.map_or(now_ms, |last| {
+                last.saturating_add(TELEMETRY_POLL_INTERVAL_MS)
+            });
+            earliest = Some(match earliest {
+                Some(current) => current.min(telemetry_deadline),
+                None => telemetry_deadline,
+            });
+        }
+
+        earliest
     }
 
     /// Immediately probes the active Session's OS/transport working directory without waiting for the poll interval.
@@ -722,24 +808,40 @@ where
             return Ok(false);
         }
 
+        let metadata_dirty = self.session_backend.take_metadata_dirty();
         // Clamp elapsed interval at zero if callers pass a non-advancing timestamp.
-        let should_poll_liveness = self
-            .last_liveness_poll_ms
-            .is_none_or(|last| now_ms.saturating_sub(last) >= LIVENESS_POLL_INTERVAL_MS);
-        if should_poll_liveness {
-            self.last_liveness_poll_ms = Some(now_ms);
-        }
-
-        let should_poll_working_directory = self
-            .last_working_directory_poll_ms
-            .is_none_or(|last| now_ms.saturating_sub(last) >= WORKING_DIRECTORY_POLL_INTERVAL_MS);
-        if should_poll_working_directory {
-            self.last_working_directory_poll_ms = Some(now_ms);
-        }
-
+        let should_poll_liveness = metadata_dirty
+            || self
+                .last_liveness_poll_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= LIVENESS_POLL_INTERVAL_MS);
+        let should_poll_working_directory = metadata_dirty
+            || self.last_working_directory_poll_ms.is_none_or(|last| {
+                now_ms.saturating_sub(last) >= WORKING_DIRECTORY_POLL_INTERVAL_MS
+            });
         let telemetry_interval_elapsed = self
             .last_telemetry_poll_ms
             .is_none_or(|last| now_ms.saturating_sub(last) >= TELEMETRY_POLL_INTERVAL_MS);
+        let should_poll_telemetry =
+            telemetry_interval_elapsed && !self.telemetry_dirty_sessions.is_empty();
+        let any_silence_timer_due = self
+            .detectors
+            .values()
+            .any(|detector| detector.is_tick_due(now_ms));
+
+        if !should_poll_liveness
+            && !should_poll_working_directory
+            && !should_poll_telemetry
+            && !any_silence_timer_due
+        {
+            return Ok(false);
+        }
+
+        if should_poll_liveness {
+            self.last_liveness_poll_ms = Some(now_ms);
+        }
+        if should_poll_working_directory {
+            self.last_working_directory_poll_ms = Some(now_ms);
+        }
 
         let session_ids: Vec<SessionId> = self
             .controller
@@ -1038,6 +1140,8 @@ where
                 ),
                 TerminalEvent::WorkingDirectoryChanged(pwd) => {
                     if let Some(normalized) = decode_working_directory_path(&pwd) {
+                        self.session_backend
+                            .notify_osc7_working_directory(session_id, now_ms);
                         self.sync_session_working_directory(session_id, normalized)
                             .map(|_| ())
                     } else {
@@ -1090,16 +1194,17 @@ where
             }
         }
 
-        if let Err(err) = self.reconcile_session_focus(session_id)
-            && first_error.is_none()
-        {
-            first_error = Some(err);
-        }
-
         match first_error {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+}
+
+/// Inserts `session_id` into `modified` at most once per pump tick without hashing overhead.
+fn record_modified_session(modified: &mut Vec<SessionId>, session_id: SessionId) {
+    if !modified.contains(&session_id) {
+        modified.push(session_id);
     }
 }
 

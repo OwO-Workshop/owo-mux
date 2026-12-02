@@ -12,6 +12,8 @@ use code_buddy_core::{
     ResolvedArtifact, compute_artifact_fingerprint, encode_url_path_segments,
 };
 
+use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
+
 /// Internal loopback endpoint returning the current hot-reload revision counter.
 pub const REVISION_ENDPOINT_PATH: &str = "/__code_buddy_revision";
 /// Ephemeral IPv4 loopback address keeping served Artifacts strictly local to this Host.
@@ -28,8 +30,10 @@ const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 /// Total deadline for reading and responding to one local HTTP request.
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(2);
-/// Poll interval for the non-blocking accept loop so `Drop` always exits within 20 ms without deadlocking.
-const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Timeout on the loopback self-connect used by `Drop` to unblock the blocking `accept()` loop cleanly.
+const SHUTDOWN_WAKE_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Backoff applied after unexpected transient `accept()` errors so broken sockets never tight-spin.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 /// Starting revision assigned to the first mounted Artifact.
 const INITIAL_REVISION: u64 = 1;
 
@@ -343,9 +347,6 @@ impl ArtifactServer {
     pub fn start() -> Result<Self, CoreError> {
         let listener = TcpListener::bind(LOOPBACK_BIND_ADDRESS)
             .map_err(|err| CoreError::backend("bind artifact loopback server", err.to_string()))?;
-        listener.set_nonblocking(true).map_err(|err| {
-            CoreError::backend("configure nonblocking artifact listener", err.to_string())
-        })?;
         let listen_address = listener
             .local_addr()
             .map_err(|err| CoreError::backend("read artifact server address", err.to_string()))?;
@@ -449,6 +450,7 @@ impl ArtifactServer {
 impl Drop for ArtifactServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.listen_address, SHUTDOWN_WAKE_CONNECT_TIMEOUT);
         if let Some(handle) = self.worker.take()
             && let Err(err) = handle.join()
         {
@@ -566,7 +568,7 @@ impl Drop for ActiveConnectionGuard {
     }
 }
 
-/// Non-blocking accept loop dispatching loopback HTTP connections onto bounded worker threads until `shutdown`.
+/// Blocking accept loop dispatching loopback HTTP connections onto E-core utility worker threads until `shutdown`.
 fn serve_loop(
     listener: TcpListener,
     listen_port: u16,
@@ -574,9 +576,13 @@ fn serve_loop(
     shutdown: Arc<AtomicBool>,
     active_connections: Arc<AtomicUsize>,
 ) {
+    apply_thread_qos(ThreadQosClass::Utility);
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((mut stream, _peer)) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
                 let Some(connection_guard) =
                     ActiveConnectionGuard::try_acquire(&active_connections)
                 else {
@@ -595,6 +601,7 @@ fn serve_loop(
                 let spawn_result = thread::Builder::new()
                     .name("code-buddy-artifact-conn".into())
                     .spawn(move || {
+                        apply_thread_qos(ThreadQosClass::Utility);
                         let _guard = connection_guard;
                         handle_connection(&mut stream, listen_port, &connection_state);
                     });
@@ -602,13 +609,13 @@ fn serve_loop(
                     eprintln!("code-buddy failed to spawn artifact connection thread: {err}");
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(ACCEPT_POLL_INTERVAL);
-            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
                 eprintln!("code-buddy artifact server accept error: {err}");
-                thread::sleep(ACCEPT_POLL_INTERVAL);
+                thread::sleep(ACCEPT_ERROR_BACKOFF);
             }
         }
     }

@@ -631,3 +631,34 @@ fn runtime_isolates_focus_write_failures_and_tracks_window_blur_unread_count()
     assert_eq!(runtime.controller().active_session_id(), Some(codex));
     Ok(())
 }
+
+#[test]
+fn detector_next_tick_deadline_ms_tracks_silence_and_post_enter_grace_exact_boundaries() {
+    let mut detector = SessionStateDetector::new(true);
+    assert_eq!(detector.next_tick_deadline_ms(), None);
+    assert!(!detector.is_tick_due(10_000));
+
+    detector.on_process_liveness(
+        SessionProcessLiveness {
+            foreground_job_active: true,
+        },
+        1_000,
+    );
+    assert_eq!(
+        detector.next_tick_deadline_ms(),
+        Some(1_000 + SILENCE_DEBOUNCE_MS)
+    );
+    assert!(!detector.is_tick_due(1_000 + SILENCE_DEBOUNCE_MS - 1));
+    assert!(detector.is_tick_due(1_000 + SILENCE_DEBOUNCE_MS));
+
+    detector.on_user_input(b"\r", 2_000);
+    assert_eq!(
+        detector.next_tick_deadline_ms(),
+        Some(2_000 + POST_ENTER_GRACE_MS)
+    );
+    assert!(!detector.is_tick_due(2_000 + POST_ENTER_GRACE_MS - 1));
+    assert!(detector.is_tick_due(2_000 + POST_ENTER_GRACE_MS));
+
+    detector.on_process_exit(Some(0));
+    assert_eq!(detector.next_tick_deadline_ms(), None);
+}

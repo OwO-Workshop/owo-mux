@@ -508,3 +508,215 @@ fn dropped_path_paste_targets_captured_session_across_session_switches_and_handl
     );
     Ok(())
 }
+
+#[test]
+fn pump_events_coalesces_consecutive_output_chunks_reconciles_focus_once_and_computes_deadlines()
+-> Result<(), CoreError> {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct CountingTerminal {
+        inner: code_buddy_core::SimTerminalBackend,
+        feed_calls: Rc<Cell<usize>>,
+        focus_checks: Rc<Cell<usize>>,
+    }
+
+    impl code_buddy_core::TerminalBackend for CountingTerminal {
+        fn feed_bytes(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
+            self.feed_calls.set(self.feed_calls.get() + 1);
+            self.inner.feed_bytes(bytes)
+        }
+
+        fn resize(&mut self, size: TerminalSize) -> Result<(), CoreError> {
+            self.inner.resize(size)
+        }
+
+        fn size(&self) -> TerminalSize {
+            self.inner.size()
+        }
+
+        fn snapshot(&mut self) -> Result<code_buddy_core::TerminalSnapshot, CoreError> {
+            self.inner.snapshot()
+        }
+
+        fn visible_text(&mut self) -> Result<String, CoreError> {
+            self.inner.visible_text()
+        }
+
+        fn drain_events(&mut self) -> Vec<code_buddy_core::TerminalEvent> {
+            self.inner.drain_events()
+        }
+
+        fn scroll_viewport(
+            &mut self,
+            scroll: code_buddy_core::TerminalScroll,
+        ) -> Result<(), CoreError> {
+            self.inner.scroll_viewport(scroll)
+        }
+
+        fn bracketed_paste_enabled(&self) -> Result<bool, CoreError> {
+            self.inner.bracketed_paste_enabled()
+        }
+
+        fn application_cursor_keys_enabled(&self) -> Result<bool, CoreError> {
+            self.inner.application_cursor_keys_enabled()
+        }
+
+        fn focus_reporting_enabled(&self) -> Result<bool, CoreError> {
+            self.focus_checks.set(self.focus_checks.get() + 1);
+            self.inner.focus_reporting_enabled()
+        }
+    }
+
+    thread_local! {
+        static FEED_CALLS: Rc<Cell<usize>> = Rc::new(Cell::new(0));
+        static FOCUS_CHECKS: Rc<Cell<usize>> = Rc::new(Cell::new(0));
+    }
+
+    fn build_counting_terminal(size: TerminalSize) -> Result<CountingTerminal, CoreError> {
+        let feed_calls = FEED_CALLS.with(Rc::clone);
+        let focus_checks = FOCUS_CHECKS.with(Rc::clone);
+        Ok(CountingTerminal {
+            inner: code_buddy_core::SimTerminalBackend::new(size),
+            feed_calls,
+            focus_checks,
+        })
+    }
+
+    struct SpySessionBackend {
+        inner: SimSessionBackend,
+        last_prioritized_active: Option<SessionId>,
+        last_osc7_notified: Option<(SessionId, u64)>,
+        metadata_dirty: bool,
+    }
+
+    impl code_buddy_core::SessionBackend for SpySessionBackend {
+        fn spawn_session(
+            &mut self,
+            config: code_buddy_core::SessionSpawnConfig,
+        ) -> Result<(), CoreError> {
+            self.inner.spawn_session(config)
+        }
+
+        fn write_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
+            self.inner.write_input(session_id, bytes)
+        }
+
+        fn resize_session(
+            &mut self,
+            session_id: SessionId,
+            size: TerminalSize,
+        ) -> Result<(), CoreError> {
+            self.inner.resize_session(session_id, size)
+        }
+
+        fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
+            self.inner.close_session(session_id)
+        }
+
+        fn poll_events(&mut self) -> Vec<code_buddy_core::SessionOutputEvent> {
+            self.inner.poll_events()
+        }
+
+        fn poll_events_prioritized(
+            &mut self,
+            active_session: Option<SessionId>,
+        ) -> Vec<code_buddy_core::SessionOutputEvent> {
+            self.last_prioritized_active = active_session;
+            self.inner.poll_events()
+        }
+
+        fn notify_osc7_working_directory(&mut self, session_id: SessionId, now_ms: u64) {
+            self.last_osc7_notified = Some((session_id, now_ms));
+        }
+
+        fn take_metadata_dirty(&mut self) -> bool {
+            std::mem::replace(&mut self.metadata_dirty, false)
+        }
+
+        fn session_liveness(
+            &self,
+            session_id: SessionId,
+        ) -> Option<code_buddy_core::SessionProcessLiveness> {
+            self.inner.session_liveness(session_id)
+        }
+
+        fn session_working_directory(&self, session_id: SessionId) -> Option<String> {
+            self.inner.session_working_directory(session_id)
+        }
+    }
+
+    FEED_CALLS.with(|c| c.set(0));
+    FOCUS_CHECKS.with(|c| c.set(0));
+
+    let initial_size = TerminalSize::new(40, 10, 8, 16)?;
+    let mut runtime = CockpitRuntime::new(
+        Host::local(HostId::new("mbp"), "MacBook Pro"),
+        SpySessionBackend {
+            inner: SimSessionBackend::new(),
+            last_prioritized_active: None,
+            last_osc7_notified: None,
+            metadata_dirty: false,
+        },
+        initial_size,
+        build_counting_terminal,
+    );
+
+    let session_id = runtime.spawn_local_session("burst".into(), None)?;
+    assert_eq!(runtime.next_timer_deadline_ms(0), None);
+
+    FEED_CALLS.with(|c| c.set(0));
+    FOCUS_CHECKS.with(|c| c.set(0));
+
+    runtime.session_backend_mut().inner.set_liveness(
+        session_id,
+        Some(code_buddy_core::SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+
+    for idx in 0..5 {
+        runtime
+            .session_backend_mut()
+            .inner
+            .push_output(session_id, format!("chunk-{idx} ").into_bytes())?;
+    }
+    runtime.session_backend_mut().inner.push_output(
+        session_id,
+        b"\x1b]7;file://mbp/Volumes/Tabletop/Office/code-buddy\x07".to_vec(),
+    )?;
+
+    assert!(runtime.pump_events_at(1_000)?);
+    assert_eq!(
+        runtime.session_backend().last_prioritized_active,
+        Some(session_id)
+    );
+    assert_eq!(
+        runtime.session_backend().last_osc7_notified,
+        Some((session_id, 1_000))
+    );
+    assert_eq!(FEED_CALLS.with(|c| c.get()), 1);
+    assert_eq!(FOCUS_CHECKS.with(|c| c.get()), 1);
+    assert!(
+        runtime
+            .session_visible_text(session_id)?
+            .contains("chunk-0 chunk-1 chunk-2 chunk-3 chunk-4")
+    );
+
+    assert!(runtime.next_timer_deadline_ms(1_000).is_some());
+
+    runtime.session_backend_mut().inner.set_liveness(
+        session_id,
+        Some(code_buddy_core::SessionProcessLiveness {
+            foreground_job_active: false,
+        }),
+    )?;
+    runtime.session_backend_mut().metadata_dirty = true;
+    assert!(runtime.pump_events_at(1_050)?);
+    assert_eq!(
+        runtime.controller().session(session_id).map(|s| s.status),
+        Some(code_buddy_core::SessionStatus::Stopped)
+    );
+    assert_eq!(runtime.next_timer_deadline_ms(1_050), None);
+    Ok(())
+}

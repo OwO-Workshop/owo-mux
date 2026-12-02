@@ -457,3 +457,55 @@ fn frame_signature_tracks_animation_and_rendered_attributes_and_stays_quiet_for_
     assert_eq!(sig_custom_t0, sig_custom_t2);
     Ok(())
 }
+
+#[test]
+fn next_frame_deadline_ms_returns_exact_pose_boundaries_and_none_for_empty_or_custom_only()
+-> TestResult {
+    let mut controller = build_controller_with_local_and_remote_hosts()?;
+    let local_id = HostId::new("mbp");
+    let mut buddy_controller = BuddyStateController::new();
+
+    assert_eq!(
+        buddy_controller.next_frame_deadline_ms(&controller, 0),
+        None
+    );
+
+    let s1 = controller.create_session(&local_id, "idle".into(), None)?;
+    controller.set_session_status(s1, SessionStatus::Stopped)?;
+    assert_eq!(
+        buddy_controller.next_frame_deadline_ms(&controller, 0),
+        Some(SNOOZING_FRAME_DURATION_MS)
+    );
+    assert_eq!(
+        buddy_controller.next_frame_deadline_ms(&controller, 499),
+        Some(SNOOZING_FRAME_DURATION_MS)
+    );
+    assert_eq!(
+        buddy_controller.next_frame_deadline_ms(&controller, 500),
+        Some(SNOOZING_FRAME_DURATION_MS * 2)
+    );
+
+    let s2 = controller.create_session(&local_id, "running".into(), None)?;
+    controller.set_session_status(s2, SessionStatus::Running)?;
+    assert_eq!(
+        buddy_controller.next_frame_deadline_ms(&controller, 100),
+        Some(TYPING_FRAME_DURATION_MS)
+    );
+
+    let s3 = controller.create_session(&local_id, "err".into(), None)?;
+    controller.set_session_status(s3, SessionStatus::Error)?;
+    assert_eq!(
+        buddy_controller.next_frame_deadline_ms(&controller, 100),
+        Some(ALARMED_FRAME_DURATION_MS)
+    );
+
+    let custom_rgba = vec![255u8; 4 * 4 * 4];
+    buddy_controller.set_custom_sprite(s1, 4, 4, custom_rgba.clone())?;
+    buddy_controller.set_custom_sprite(s2, 4, 4, custom_rgba.clone())?;
+    buddy_controller.set_custom_sprite(s3, 4, 4, custom_rgba)?;
+    assert_eq!(
+        buddy_controller.next_frame_deadline_ms(&controller, 100),
+        None
+    );
+    Ok(())
+}

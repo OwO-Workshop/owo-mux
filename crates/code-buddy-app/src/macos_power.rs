@@ -138,23 +138,30 @@ impl PowerAssertion for MacOsPowerAssertion {
     }
 
     fn probe_environment(&self) -> Result<PowerEnvironment, CoreError> {
-        #[cfg(target_os = "macos")]
-        {
-            let source = macos_ffi::probe_power_source()?;
-            let external_display_connected = macos_ffi::probe_external_display_connected()?;
-            Ok(PowerEnvironment {
-                source,
-                external_display_connected,
-            })
-        }
+        probe_macos_power_environment()
+    }
+}
 
-        #[cfg(not(target_os = "macos"))]
-        {
-            Err(CoreError::backend(
-                "probe_environment",
-                "MacOsPowerAssertion is only supported on macOS",
-            ))
-        }
+/// Probes live macOS AC/battery power source and external display status via IOKit and CoreGraphics.
+///
+/// Safe to invoke from a background `QOS_CLASS_UTILITY` worker thread so Mach IPC never blocks GPUI frames.
+pub fn probe_macos_power_environment() -> Result<PowerEnvironment, CoreError> {
+    #[cfg(target_os = "macos")]
+    {
+        let source = macos_ffi::probe_power_source()?;
+        let external_display_connected = macos_ffi::probe_external_display_connected()?;
+        Ok(PowerEnvironment {
+            source,
+            external_display_connected,
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(CoreError::backend(
+            "probe_environment",
+            "MacOsPowerAssertion is only supported on macOS",
+        ))
     }
 }
 

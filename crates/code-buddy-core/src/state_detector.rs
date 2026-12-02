@@ -757,6 +757,28 @@ impl SessionStateDetector {
         self.status
     }
 
+    /// Returns the exact monotonic millisecond timestamp when `on_tick` can next transition state, or `None` when idle.
+    pub fn next_tick_deadline_ms(&self) -> Option<u64> {
+        if self.exited || self.osc7501_active || self.progress_active {
+            return None;
+        }
+        if self.status != SessionStatus::Running || !self.had_work {
+            return None;
+        }
+        let last_output = self.last_output_ms?;
+        let silence_deadline = last_output.saturating_add(SILENCE_DEBOUNCE_MS);
+        Some(match self.enter_grace_until_ms {
+            Some(grace_until) => silence_deadline.max(grace_until),
+            None => silence_deadline,
+        })
+    }
+
+    /// Returns `true` when `on_tick(now_ms)` has reached its pending silence-debounce deadline.
+    pub fn is_tick_due(&self, now_ms: u64) -> bool {
+        self.next_tick_deadline_ms()
+            .is_some_and(|deadline| now_ms >= deadline)
+    }
+
     /// Advances Layer 3 silence-debounce fallback timers at monotonic timestamp `now_ms`.
     pub fn on_tick(&mut self, now_ms: u64) -> SessionStatus {
         if self.exited || self.osc7501_active || self.progress_active {

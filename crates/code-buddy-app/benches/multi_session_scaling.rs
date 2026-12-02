@@ -1,5 +1,6 @@
 //! Microbenchmark modeling 10 concurrent PTY producer threads (1 active + 9 background)
-//! at 10 MB/s each feeding a shared bounded queue drained at 60 Hz (16 ms) vs 120 Hz (8.33 ms).
+//! at 10 MB/s each feeding per-session 64 KiB bounded queues with active-session priority
+//! drain and chunk coalescing at 60 Hz (16 ms) vs 120 Hz (8.33 ms).
 
 mod common;
 
@@ -8,12 +9,12 @@ use std::hint::black_box;
 use std::io;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, TrySendError};
+use std::sync::mpsc::{self, Receiver, TrySendError};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use code_buddy_app::GhosttyTerminalBackend;
+use code_buddy_app::{GhosttyTerminalBackend, ThreadQosClass, apply_thread_qos};
 use code_buddy_core::{TerminalBackend, TerminalSize};
 use common::{
     BYTES_PER_KIB_USIZE, BYTES_PER_MIB, DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX,
@@ -26,12 +27,14 @@ const SESSION_COUNT: usize = 10;
 const ACTIVE_SESSION_IDX: usize = 0;
 /// Target offered output rate per producer thread in bytes per second (10 MB/s).
 const PRODUCER_BYTES_PER_SEC: u64 = 10_000_000;
-/// Read chunk size per emitted event (8 KiB, matching `LocalPtySessionBackend::PTY_READ_BUFFER_BYTES`).
-const CHUNK_BYTES: usize = 8 * BYTES_PER_KIB_USIZE;
-/// Shared bounded event queue depth (matching `LocalPtySessionBackend::MAX_QUEUED_PTY_EVENTS`).
-const CHANNEL_CAPACITY: usize = 512;
-/// Maximum queued chunks drained per UI poll tick (matching `LocalPtySessionBackend::MAX_EVENTS_PER_POLL`).
-const MAX_EVENTS_PER_POLL: usize = 128;
+/// Read chunk size per emitted event (64 KiB, matching `LocalPtySessionBackend::PTY_READ_BUFFER_BYTES`).
+const CHUNK_BYTES: usize = 64 * BYTES_PER_KIB_USIZE;
+/// Per-session bounded event queue depth (matching `LocalPtySessionBackend::MAX_QUEUED_CHUNKS_PER_SESSION`).
+const CHANNEL_CAPACITY_PER_SESSION: usize = 128;
+/// Maximum active-session chunks drained and coalesced per UI poll tick.
+const MAX_ACTIVE_CHUNKS_PER_POLL: usize = 64;
+/// Maximum combined background-session chunks drained per UI poll tick.
+const MAX_BG_CHUNKS_PER_POLL: usize = 64;
 /// Measurement window duration in milliseconds per consumer cadence.
 const RUN_DURATION_MS: u64 = 1_500;
 /// Minimum remaining producer wait in microseconds worth sleeping rather than yielding.
@@ -42,14 +45,12 @@ const LATENCY_SAMPLE_CAPACITY: usize = 4_096;
 const P50: usize = 50;
 /// 99th percentile rank reported for active delivery latency.
 const P99: usize = 99;
-/// Consumer polling cadences compared: current 60 Hz (`16 ms`) vs ProMotion 120 Hz (`8.33 ms`).
+/// Consumer polling cadences compared: 60 Hz (`16 ms`) vs ProMotion 120 Hz (`8.33 ms`).
 const CONSUMER_CADENCES: [(&str, u64); 2] = [("60Hz (16.00ms)", 16_000), ("120Hz (8.33ms)", 8_333)];
 
 /// Queued output chunk emitted by a producer thread with its emission timestamp.
 struct TimedChunk {
-    /// Zero-based session index (`0` = active, `1..SESSION_COUNT` = background).
-    session_idx: usize,
-    /// Monotonic timestamp recorded immediately before enqueueing into the shared channel.
+    /// Monotonic timestamp recorded immediately before enqueueing into the per-session channel.
     produced_at: Instant,
     /// Complete ANSI-aligned payload bytes emitted by the producer.
     payload: Vec<u8>,
@@ -59,13 +60,13 @@ struct TimedChunk {
 struct ProducerStats {
     /// Zero-based session index owned by this producer thread.
     session_idx: usize,
-    /// Chunks successfully accepted by the shared bounded channel.
+    /// Chunks successfully accepted by the per-session bounded channel.
     sent_chunks: u64,
-    /// Chunks dropped because the shared bounded channel was full.
+    /// Chunks dropped because the per-session bounded channel was full.
     dropped_chunks: u64,
 }
 
-/// Builds a reusable 8 KiB ANSI build-log chunk without slicing any escape sequence across the boundary.
+/// Builds a reusable 64 KiB ANSI build-log chunk without slicing any escape sequence across the boundary.
 fn build_chunk_template(session_idx: usize) -> Vec<u8> {
     let line = format!(
         "\x1b[38;2;122;184;255m[s{session_idx:02}]\x1b[0m compiling module_target_{session_idx:02} ok (elapsed 12ms)\r\n"
@@ -85,6 +86,40 @@ fn build_chunk_template(session_idx: usize) -> Vec<u8> {
     out
 }
 
+/// Drains up to `max_chunks` from one per-session receiver, coalescing consecutive payloads before VT ingestion.
+fn drain_coalesced_channel(
+    rx: &Receiver<TimedChunk>,
+    max_chunks: usize,
+    latencies_out: Option<&mut Vec<f64>>,
+) -> (usize, Vec<u8>) {
+    let mut drained = 0usize;
+    let mut coalesced = Vec::new();
+    let mut latencies = latencies_out;
+
+    while drained < max_chunks {
+        match rx.try_recv() {
+            Ok(chunk) => {
+                drained += 1;
+                if let Some(samples) = latencies.as_deref_mut() {
+                    // Clamp latency at zero if two threads observe identical ticks.
+                    let latency_ms = Instant::now()
+                        .saturating_duration_since(chunk.produced_at)
+                        .as_secs_f64()
+                        * MS_PER_SEC;
+                    samples.push(latency_ms);
+                }
+                if coalesced.is_empty() {
+                    coalesced = chunk.payload;
+                } else {
+                    coalesced.extend_from_slice(&chunk.payload);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (drained, coalesced)
+}
+
 /// Runs one 10-producer multi-session scaling scenario at `tick_interval_us`.
 fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dyn Error>> {
     let size = TerminalSize::new(
@@ -98,7 +133,7 @@ fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dy
         terminals.push(GhosttyTerminalBackend::new(size)?);
     }
 
-    let (tx, rx) = mpsc::sync_channel::<TimedChunk>(CHANNEL_CAPACITY);
+    let mut receivers: Vec<Receiver<TimedChunk>> = Vec::with_capacity(SESSION_COUNT);
     let stop = Arc::new(AtomicBool::new(false));
     let start_barrier = Arc::new(Barrier::new(SESSION_COUNT + 1));
     let chunk_interval_ns =
@@ -108,14 +143,21 @@ fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dy
 
     let mut handles = Vec::with_capacity(SESSION_COUNT);
     for session_idx in 0..SESSION_COUNT {
-        let thread_tx = tx.clone();
+        let (thread_tx, rx) = mpsc::sync_channel::<TimedChunk>(CHANNEL_CAPACITY_PER_SESSION);
+        receivers.push(rx);
         let thread_stop = Arc::clone(&stop);
         let thread_barrier = Arc::clone(&start_barrier);
         let template = build_chunk_template(session_idx);
+        let qos = if session_idx == ACTIVE_SESSION_IDX {
+            ThreadQosClass::UserInitiated
+        } else {
+            ThreadQosClass::Utility
+        };
 
         let spawn_res = thread::Builder::new()
             .name(format!("bench-pty-{session_idx}"))
             .spawn(move || {
+                apply_thread_qos(qos);
                 thread_barrier.wait();
                 let start = Instant::now();
                 let mut sent_chunks = 0u64;
@@ -139,7 +181,6 @@ fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dy
                     }
 
                     let chunk = TimedChunk {
-                        session_idx,
                         produced_at: Instant::now(),
                         payload: template.clone(),
                     };
@@ -175,7 +216,6 @@ fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dy
             }
         }
     }
-    drop(tx);
 
     let tick_interval = Duration::from_micros(tick_interval_us);
     let run_duration = Duration::from_millis(RUN_DURATION_MS);
@@ -188,35 +228,63 @@ fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dy
     let mut processed_bytes = 0u64;
     let mut ticks = 0u64;
     let mut active_snapshots = 0u64;
+    let mut bg_cursor = 0usize;
     let mut consumer_error: Option<Box<dyn Error>> = None;
 
     while Instant::now() < deadline {
         let tick_start = Instant::now();
         let mut active_dirty = false;
 
-        for _ in 0..MAX_EVENTS_PER_POLL {
-            match rx.try_recv() {
-                Ok(chunk) => {
-                    if let Some(terminal) = terminals.get_mut(chunk.session_idx) {
-                        if let Err(err) = terminal.feed_bytes(&chunk.payload) {
-                            consumer_error = Some(Box::new(err));
-                            break;
-                        }
+        if let Some(active_rx) = receivers.get(ACTIVE_SESSION_IDX) {
+            let (_, coalesced) = drain_coalesced_channel(
+                active_rx,
+                MAX_ACTIVE_CHUNKS_PER_POLL,
+                Some(&mut active_latencies_ms),
+            );
+            if !coalesced.is_empty() {
+                if let Some(terminal) = terminals.get_mut(ACTIVE_SESSION_IDX) {
+                    if let Err(err) = terminal.feed_bytes(&coalesced) {
+                        consumer_error = Some(Box::new(err));
+                    } else {
                         let _ = terminal.drain_events();
                     }
-                    // Saturate byte totals to avoid wrapping under sustained floods.
-                    processed_bytes = processed_bytes.saturating_add(chunk.payload.len() as u64);
-                    if chunk.session_idx == ACTIVE_SESSION_IDX {
-                        // Clamp latency at zero if two threads observe identical ticks.
-                        let latency_ms = Instant::now()
-                            .saturating_duration_since(chunk.produced_at)
-                            .as_secs_f64()
-                            * MS_PER_SEC;
-                        active_latencies_ms.push(latency_ms);
-                        active_dirty = true;
+                }
+                // Saturate byte totals to avoid wrapping under sustained floods.
+                processed_bytes = processed_bytes.saturating_add(coalesced.len() as u64);
+                active_dirty = true;
+            }
+        }
+
+        if consumer_error.is_some() {
+            break;
+        }
+
+        let bg_count = SESSION_COUNT.saturating_sub(1);
+        if let Some(per_bg_raw) = MAX_BG_CHUNKS_PER_POLL.checked_div(bg_count) {
+            let mut remaining = MAX_BG_CHUNKS_PER_POLL;
+            let per_bg_budget = per_bg_raw.max(1);
+            let start = bg_cursor % bg_count;
+            bg_cursor = bg_cursor.wrapping_add(1);
+            for offset in 0..bg_count {
+                if remaining == 0 {
+                    break;
+                }
+                let session_idx = 1 + ((start + offset) % bg_count);
+                if let Some(rx) = receivers.get(session_idx) {
+                    let (drained, coalesced) =
+                        drain_coalesced_channel(rx, remaining.min(per_bg_budget), None);
+                    remaining = remaining.saturating_sub(drained);
+                    if !coalesced.is_empty() {
+                        if let Some(terminal) = terminals.get_mut(session_idx) {
+                            if let Err(err) = terminal.feed_bytes(&coalesced) {
+                                consumer_error = Some(Box::new(err));
+                                break;
+                            }
+                            let _ = terminal.drain_events();
+                        }
+                        processed_bytes = processed_bytes.saturating_add(coalesced.len() as u64);
                     }
                 }
-                Err(_) => break,
             }
         }
 
@@ -296,7 +364,7 @@ fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dy
 /// Runs both 60 Hz and 120 Hz multi-session scaling scenarios.
 fn run() -> Result<(), Box<dyn Error>> {
     println!(
-        "=== multi_session_scaling ({SESSION_COUNT} producers @ 10 MB/s, queue={CHANNEL_CAPACITY}, batch={MAX_EVENTS_PER_POLL}, window={RUN_DURATION_MS}ms) ==="
+        "=== multi_session_scaling ({SESSION_COUNT} producers @ 10 MB/s, chunk=64KiB, per_session_queue={CHANNEL_CAPACITY_PER_SESSION}, window={RUN_DURATION_MS}ms) ==="
     );
     println!(
         "{:<16} {:>9} {:>9} {:>10} {:>10} {:>10} {:>10} {:>12}",

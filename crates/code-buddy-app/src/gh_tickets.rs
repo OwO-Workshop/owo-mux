@@ -9,6 +9,8 @@ use code_buddy_core::{
     default_config_path, extract_fallback_blockers, extract_fallback_parent, parse_tickets_config,
 };
 
+use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
+
 /// Maximum JSON nesting depth allowed while parsing `gh` output so untrusted payloads cannot overflow the stack.
 const MAX_JSON_DEPTH: usize = 64;
 
@@ -62,6 +64,7 @@ impl SystemGhRunner {
 
 impl GhCommandRunner for SystemGhRunner {
     fn run(&self, args: &[String], stdin: Option<&str>) -> Result<CommandOutput, CoreError> {
+        let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
         let mut command = Command::new(&self.binary_path);
         command
             .args(args)

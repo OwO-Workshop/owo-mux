@@ -209,6 +209,15 @@ impl<P: PowerAssertion> KeepAliveController<P> {
         Ok(probed)
     }
 
+    /// Applies an off-thread `PowerEnvironment` probe result, returning `true` when state changed.
+    pub fn apply_probed_environment(&mut self, probed: PowerEnvironment) -> bool {
+        if self.environment == probed {
+            return false;
+        }
+        self.environment = probed;
+        true
+    }
+
     /// Builds an honest Keep Alive status summary for the UI, including live remote lid-safe Sessions.
     pub fn summary(&self, hosts: &[Host], sessions: &[Session]) -> KeepAliveSummary {
         let (remote_lid_safe_sessions, remote_lid_safe_hosts) = sessions

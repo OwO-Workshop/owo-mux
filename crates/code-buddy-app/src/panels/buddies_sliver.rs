@@ -105,6 +105,19 @@ impl BuddiesSliverState {
             false
         }
     }
+
+    /// Returns the exact next Buddy animation frame boundary when visible and active, or `None` when idle/occluded.
+    pub(crate) fn next_frame_deadline_ms(
+        &self,
+        cockpit: &CockpitController,
+        window_is_active: bool,
+        now_ms: u64,
+    ) -> Option<u64> {
+        if !should_poll_inline_buddies(cockpit, window_is_active) {
+            return None;
+        }
+        self.controller.next_frame_deadline_ms(cockpit, now_ms)
+    }
 }
 
 /// Bundled Keep Alive state passed into the Left Sidebar footer controls.
