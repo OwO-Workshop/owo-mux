@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::artifact_discovery::DiscoveredArtifact;
 #[cfg(any(test, feature = "sim"))]
 use crate::artifacts::ArtifactResolver;
 use crate::artifacts::{ArtifactError, ArtifactKind};
@@ -21,6 +22,7 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::host_config::{CodeBuddyConfig, parse_toml_string, strip_toml_comment};
+use crate::icon_packs::BuddyIconId;
 use crate::input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
 use crate::json::{JsonValue, decode_base64, parse_json};
 use crate::power::KeepAliveSummary;
@@ -54,6 +56,8 @@ pub const DEFAULT_CONTROL_SOCKET_RELATIVE_PATH: &str =
 pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 /// Maximum byte length of a single newline-delimited JSON-RPC control or MCP message (1 MiB).
 pub const MAX_CONTROL_MESSAGE_BYTES: usize = 1_048_576;
+/// Maximum number of discovered chat artifacts included in a `get_state` response (64 items * 4 KiB stays well below the 1 MiB socket message cap while counts remain exact).
+pub const MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS: usize = 64;
 /// Maximum byte length accepted in a single `send_keys` payload (64 KiB).
 pub const MAX_SEND_KEYS_BYTES: usize = 65_536;
 /// Maximum number of named special/control key events accepted in a single `send_keys` request (`PROG-051`).
@@ -669,8 +673,10 @@ pub struct RegisteredWasmPanel {
 /// Sprite customization payload validated for `set_buddy_sprite`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuddySpriteCommand {
-    /// Switches the Session's Buddy to a built-in species sprite.
+    /// Switches the Session's Buddy to a built-in Fitness Frenzy species sprite.
     Species(crate::domain::BuddySpecies),
+    /// Switches the Session's Buddy to any built-in icon across registered Icon Packs (`"<pack>:<slug>"`).
+    Icon(BuddyIconId),
     /// Replaces the Session's Buddy sprite with a validated custom RGBA bitmap.
     CustomRgba {
         /// Sprite width in pixels.
@@ -1410,21 +1416,24 @@ impl ControlCommand {
                 reject_unknown_keys(
                     name,
                     args,
-                    &["session_id", "species", "custom_rgba", "clear"],
+                    &["session_id", "species", "icon", "custom_rgba", "clear"],
                 )?;
                 let session_id = require_session_id(name, args)?;
                 let has_species =
                     matches!(args.get("species"), Some(v) if !matches!(v, JsonValue::Null));
+                let has_icon = matches!(args.get("icon"), Some(v) if !matches!(v, JsonValue::Null));
                 let has_custom =
                     matches!(args.get("custom_rgba"), Some(v) if !matches!(v, JsonValue::Null));
                 let clear = optional_bool(name, args, "clear")?.unwrap_or(false);
-                let chosen =
-                    usize::from(has_species) + usize::from(has_custom) + usize::from(clear);
+                let chosen = usize::from(has_species)
+                    + usize::from(has_icon)
+                    + usize::from(has_custom)
+                    + usize::from(clear);
                 if chosen != 1 {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
                         message:
-                            "specify exactly one of `species`, `custom_rgba`, or `clear: true`"
+                            "specify exactly one of `species`, `icon`, `custom_rgba`, or `clear: true`"
                                 .into(),
                     });
                 }
@@ -1432,6 +1441,8 @@ impl ControlCommand {
                     BuddySpriteCommand::Clear
                 } else if has_species {
                     BuddySpriteCommand::Species(require_buddy_species(name, args)?)
+                } else if has_icon {
+                    BuddySpriteCommand::Icon(require_buddy_icon(name, args)?)
                 } else {
                     let Some(custom_map) = args.get("custom_rgba").and_then(JsonValue::as_object)
                     else {
@@ -1857,6 +1868,9 @@ impl ControlCommand {
                 match sprite {
                     BuddySpriteCommand::Species(species) => {
                         map.insert("species".into(), JsonValue::String(species.slug().into()));
+                    }
+                    BuddySpriteCommand::Icon(icon) => {
+                        map.insert("icon".into(), JsonValue::String(icon.wire_id()));
                     }
                     BuddySpriteCommand::CustomRgba {
                         width,
@@ -2457,6 +2471,12 @@ pub struct ArtifactStateSnapshot {
     pub active_wasm_panel_id: Option<String>,
     /// Latest user-visible Artifact error banner message, if any.
     pub error: Option<String>,
+    /// Number of discovered chat artifacts tracked for the currently active Session.
+    pub active_session_discovered_count: usize,
+    /// Total number of discovered chat artifacts across all open Sessions.
+    pub total_discovered_count: usize,
+    /// Discovered chat artifacts across all open Sessions ordered newest-first.
+    pub discovered: Vec<DiscoveredArtifact>,
 }
 
 /// Pure-Rust snapshot of the Enter-to-go Ticket Dispatch launcher state serialized in `get_state` and launcher commands.
@@ -2677,6 +2697,53 @@ pub fn serialize_artifact_state_payload(artifact: &ArtifactStateSnapshot) -> Jso
     out.insert(
         "error".into(),
         optional_str_to_json(artifact.error.as_deref()),
+    );
+    out.insert(
+        "active_session_discovered_count".into(),
+        usize_to_json(artifact.active_session_discovered_count),
+    );
+    out.insert(
+        "total_discovered_count".into(),
+        usize_to_json(artifact.total_discovered_count),
+    );
+    let discovered_items: Vec<JsonValue> = artifact
+        .discovered
+        .iter()
+        .take(MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS)
+        .map(serialize_discovered_artifact_payload)
+        .collect();
+    out.insert("discovered".into(), JsonValue::Array(discovered_items));
+    JsonValue::Object(out)
+}
+
+/// Serializes one `DiscoveredArtifact` entry for `get_state` (`RULE-027`).
+fn serialize_discovered_artifact_payload(item: &DiscoveredArtifact) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("session_id".into(), session_id_to_json(item.session_id));
+    out.insert(
+        "host_id".into(),
+        JsonValue::String(item.host_id.as_str().into()),
+    );
+    out.insert(
+        "is_remote_file".into(),
+        JsonValue::Bool(item.is_remote_file),
+    );
+    out.insert(
+        "kind".into(),
+        JsonValue::String(item.kind.wire_name().into()),
+    );
+    out.insert(
+        "source".into(),
+        JsonValue::String(item.source.wire_name().into()),
+    );
+    out.insert("title".into(), JsonValue::String(item.title.clone()));
+    out.insert(
+        "target".into(),
+        JsonValue::String(item.target.display_target()),
+    );
+    out.insert(
+        "last_seen_seq".into(),
+        JsonValue::Integer(i64::try_from(item.last_seen_seq).unwrap_or(i64::MAX)),
     );
     JsonValue::Object(out)
 }
@@ -3346,6 +3413,7 @@ pub fn serialize_session_payload(
             "buddy_species".into(),
             JsonValue::String(view.species.slug().into()),
         );
+        obj.insert("buddy_icon".into(), JsonValue::String(view.icon.wire_id()));
         obj.insert(
             "buddy_note".into(),
             match &view.note {
@@ -3398,6 +3466,12 @@ pub fn apply_buddy_sprite_command(
             buddies.set_species_override(session_id, species);
             out.insert("mode".into(), JsonValue::String("species".into()));
             out.insert("species".into(), JsonValue::String(species.slug().into()));
+        }
+        BuddySpriteCommand::Icon(icon) => {
+            buddies.set_icon_override(session_id, icon);
+            out.insert("mode".into(), JsonValue::String("icon".into()));
+            out.insert("icon".into(), JsonValue::String(icon.wire_id()));
+            out.insert("pack".into(), JsonValue::String(icon.pack().slug().into()));
         }
         BuddySpriteCommand::CustomRgba {
             width,
@@ -4476,7 +4550,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "set_buddy_sprite",
-            "Customize a Session's Buddy with a built-in Fitness Frenzy species, a custom RGBA base64 pixel grid, or clear: true.",
+            "Customize a Session's Buddy with a built-in species, cross-pack icon (\"<pack>:<slug>\"), custom RGBA base64 pixel grid, or clear: true.",
             json_object_schema(
                 &[
                     (
@@ -4490,6 +4564,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         BUILTIN_SPECIES_SCHEMA_HELP,
                     ),
                     (
+                        "icon",
+                        SchemaType::Scalar("string"),
+                        BUILTIN_ICON_SCHEMA_HELP,
+                    ),
+                    (
                         "custom_rgba",
                         SchemaType::Scalar("object"),
                         "Custom RGBA sprite {width, height, rgba_base64}",
@@ -4497,7 +4576,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "clear",
                         SchemaType::Scalar("boolean"),
-                        "Clear sprite override back to default rotation",
+                        "Clear sprite override back to active pack default",
                     ),
                 ],
                 &["session_id"],
@@ -4851,6 +4930,8 @@ enum SchemaType {
 
 /// Shared MCP schema description listing all built-in Fitness Frenzy Buddy species slugs.
 const BUILTIN_SPECIES_SCHEMA_HELP: &str = "Built-in Fitness Frenzy species: mumbo, crypto, lil_coach, jumper, shiney, mr_melts, cake, caky3, mini_coach, bronze, silver, gold, diamond";
+/// Shared MCP schema description for cross-pack `"<pack>:<slug>"` Buddy icon identifiers.
+const BUILTIN_ICON_SCHEMA_HELP: &str = "Cross-pack icon id \"<pack>:<slug>\" (packs: fitness_frenzy, code_buddy_standard; standard slugs: squircle, pill, spark, hex, cloud, cube, orbit, ghost)";
 
 /// Extracts and validates the required `species` field against built-in Fitness Frenzy species names and legacy aliases.
 fn require_buddy_species(
@@ -4859,6 +4940,18 @@ fn require_buddy_species(
 ) -> Result<crate::domain::BuddySpecies, ControlError> {
     let raw_species = require_non_empty_string(tool, args, "species")?;
     parse_species_name(&raw_species).map_err(|err| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: err.to_string(),
+    })
+}
+
+/// Extracts and validates the required `icon` field (`"<pack>:<slug>"`) against registered Buddy icon packs.
+fn require_buddy_icon(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+) -> Result<BuddyIconId, ControlError> {
+    let raw_icon = require_non_empty_string(tool, args, "icon")?;
+    BuddyIconId::parse_wire_id(&raw_icon).map_err(|err| ControlError::InvalidParams {
         tool: tool.into(),
         message: err.to_string(),
     })
@@ -5254,6 +5347,10 @@ impl SimControlServer {
             .runtime
             .controller()
             .is_panel_visible(PanelSlot::Artifact);
+        let active_session_discovered_count = self.runtime.active_session_artifact_count();
+        let total_discovered_count = self.runtime.total_discovered_artifact_count();
+        let mut discovered = self.runtime.all_discovered_artifacts();
+        discovered.truncate(MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS);
         match &self.active_artifact {
             Some(active) => ArtifactStateSnapshot {
                 open: true,
@@ -5266,6 +5363,9 @@ impl SimControlServer {
                 revision: active.revision,
                 active_wasm_panel_id: self.active_wasm_id.clone(),
                 error: self.artifact_error.clone(),
+                active_session_discovered_count,
+                total_discovered_count,
+                discovered,
             },
             None => ArtifactStateSnapshot {
                 open: false,
@@ -5278,6 +5378,9 @@ impl SimControlServer {
                 revision: None,
                 active_wasm_panel_id: self.active_wasm_id.clone(),
                 error: self.artifact_error.clone(),
+                active_session_discovered_count,
+                total_discovered_count,
+                discovered,
             },
         }
     }

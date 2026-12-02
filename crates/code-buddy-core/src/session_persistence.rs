@@ -11,6 +11,7 @@ use crate::buddies::{BuddyStateController, parse_species_name};
 use crate::controller::CockpitController;
 use crate::domain::{BuddySpecies, HostId, SessionId, TicketId};
 use crate::error::CoreError;
+use crate::icon_packs::{BuddyIconId, IconPackId};
 use crate::json::{JsonValue, parse_json};
 use crate::runtime::CockpitRuntime;
 use crate::session_backend::SessionBackend;
@@ -40,8 +41,10 @@ pub struct PersistedSession {
     pub working_directory: Option<String>,
     /// Canonical Ticket identifier linked to this Session, if any.
     pub linked_ticket_id: Option<TicketId>,
-    /// Optional built-in Buddy species override saved for this Session.
+    /// Optional built-in Buddy species override saved for this Session (legacy Pack 1 field).
     pub buddy_species: Option<BuddySpecies>,
+    /// Optional cross-pack Buddy icon override (`"<pack>:<slug>"`) saved for this Session.
+    pub buddy_icon: Option<BuddyIconId>,
     /// Optional Buddy status note saved for this Session.
     pub buddy_note: Option<String>,
     /// Whether this Session was the active focused Session when `sessions.json` was written.
@@ -378,9 +381,14 @@ where
             live_remote_panes.insert((session.host_id.clone(), pane_id.clone()));
         }
         let buddy = controller.buddy_for_session(session.id);
-        let buddy_species = buddies
-            .species_override(session.id)
-            .or_else(|| buddy.map(|entry| entry.species));
+        let buddy_icon = buddies.icon_override(session.id);
+        let buddy_species = buddies.species_override(session.id).or_else(|| {
+            if buddy_icon.is_none() && buddies.active_pack() == IconPackId::FitnessFrenzy {
+                buddy.map(|entry| entry.species)
+            } else {
+                None
+            }
+        });
         let buddy_note = buddies
             .note_override(session.id)
             .map(ToString::to_string)
@@ -392,6 +400,7 @@ where
             working_directory: session.working_directory.clone(),
             linked_ticket_id: session.linked_ticket_id.clone(),
             buddy_species,
+            buddy_icon,
             buddy_note,
             active: is_active,
             tmux_pane_id,
@@ -435,7 +444,8 @@ pub fn take_matching_persisted_remote(
     Some(pending_remote.remove(position))
 }
 
-/// Restores saved Buddy species, linked Ticket, and Buddy note metadata onto a newly spawned or adopted Session.
+/// Restores saved cross-pack Buddy icon (taking priority over legacy `buddy_species`), linked Ticket,
+/// and Buddy note metadata onto a newly spawned or adopted Session.
 pub fn apply_restored_session_metadata<S, T>(
     runtime: &mut CockpitRuntime<S, T>,
     buddies: &mut BuddyStateController,
@@ -450,7 +460,9 @@ where
         return Err(CoreError::UnknownSession(session_id));
     }
 
-    if let Some(species) = persisted.buddy_species {
+    if let Some(icon) = persisted.buddy_icon {
+        buddies.set_icon_override(session_id, icon);
+    } else if let Some(species) = persisted.buddy_species {
         let default_species = runtime
             .controller()
             .buddy_for_session(session_id)
@@ -491,6 +503,11 @@ fn persisted_session_to_json(session: &PersistedSession) -> JsonValue {
         "buddy_species".into(),
         optional_string_to_json(session.buddy_species.map(BuddySpecies::slug)),
     );
+    let buddy_icon_wire = session.buddy_icon.map(BuddyIconId::wire_id);
+    map.insert(
+        "buddy_icon".into(),
+        optional_string_to_json(buddy_icon_wire.as_deref()),
+    );
     map.insert(
         "buddy_note".into(),
         optional_string_to_json(session.buddy_note.as_deref()),
@@ -527,8 +544,17 @@ fn parse_persisted_session(
     let working_directory = parse_optional_string(map, "working_directory", index)?;
     let linked_ticket_id =
         parse_optional_string(map, "linked_ticket_id", index)?.map(TicketId::new);
-    let buddy_species = parse_optional_string(map, "buddy_species", index)?
-        .and_then(|raw| parse_species_name(&raw).ok());
+    let raw_buddy_icon = parse_optional_string(map, "buddy_icon", index)?;
+    let buddy_icon = raw_buddy_icon
+        .as_deref()
+        .and_then(|raw| BuddyIconId::parse_wire_id(raw).ok());
+    let has_unrecognized_icon = raw_buddy_icon.is_some() && buddy_icon.is_none();
+    let buddy_species = if has_unrecognized_icon {
+        None
+    } else {
+        parse_optional_string(map, "buddy_species", index)?
+            .and_then(|raw| parse_species_name(&raw).ok())
+    };
     let buddy_note = parse_optional_string(map, "buddy_note", index)?;
     let tmux_pane_id = parse_optional_string(map, "tmux_pane_id", index)?;
     let active = match map.get("active") {
@@ -547,6 +573,7 @@ fn parse_persisted_session(
         working_directory,
         linked_ticket_id,
         buddy_species,
+        buddy_icon,
         buddy_note,
         active,
         tmux_pane_id,
