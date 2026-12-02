@@ -15,7 +15,7 @@ Native macOS Apple Silicon GPUI desktop shell (full-height Terminal, Left Sideba
 
 ## Build Notes
 
-- `gpui = "=0.2.2"` is built with `features = ["font-kit", "runtime_shaders"]` so Metal shaders compile at launch through macOS's built-in Metal framework without requiring Xcode's optional `MetalToolchain` download.
+- `gpui = "=0.2.2"` depends only on `features = ["font-kit"]`, with `gpui/runtime_shaders` gated behind this crate's `runtime-shaders` feature (enabled by default so local dev/CI builds work without Xcode's downloadable `MetalToolchain`). Building with `cargo build --release -p code-buddy-app --no-default-features --bin code-buddy` (used automatically by `./scripts/ship.sh` when `xcodebuild -downloadComponent MetalToolchain` is installed) compiles and embeds precompiled `.metallib` shaders.
 - Terminal selection supports click-drag, double-click word, triple-click logical line (across soft wraps), Shift+click extension, right-click Copy/Paste, `Cmd+A` / `Cmd+C`, and write-only OSC 52 (capped at 256 KiB, active focused Session only).
 
 ## Keyboard Shortcuts

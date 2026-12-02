@@ -9,9 +9,30 @@ publish.workspace = true
 name = "code-buddy"
 path = "src/main.rs"
 
+[[bench]]
+name = "vt_pipeline"
+harness = false
+
+[[bench]]
+name = "snapshot_bench"
+harness = false
+
+[[bench]]
+name = "multi_session_scaling"
+harness = false
+
+[[bench]]
+name = "buddy_sprites_bench"
+harness = false
+
+[features]
+default = ["runtime-shaders"]
+# Fallback to runtime MSL shader compilation when Xcode's downloadable Metal Toolchain is absent.
+runtime-shaders = ["gpui/runtime_shaders"]
+
 [dependencies]
 code-buddy-core = { path = "../code-buddy-core" }
-gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+gpui = { version = "=0.2.2", default-features = false, features = ["font-kit"] }
 ghostty-vt = "=0.9.0"
 png = { version = "=0.18.1", default-features = false }
 portable-pty = "=0.9.0"
