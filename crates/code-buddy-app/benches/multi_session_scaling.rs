@@ -289,7 +289,7 @@ fn run_cadence_scenario(label: &str, tick_interval_us: u64) -> Result<(), Box<dy
         }
 
         if active_dirty && let Some(active_term) = terminals.get_mut(ACTIVE_SESSION_IDX) {
-            match active_term.snapshot() {
+            match active_term.snapshot_shared() {
                 Ok(snap) => {
                     black_box(snap);
                     // Saturate snapshot count across long runs.

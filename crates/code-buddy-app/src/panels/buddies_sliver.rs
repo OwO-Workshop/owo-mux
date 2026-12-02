@@ -5,8 +5,7 @@ use code_buddy_core::{
     frame_index_at,
 };
 use gpui::{
-    Context, FontWeight, ImageSource, MouseButton, SharedString, Window, div, img, prelude::*, px,
-    rgb,
+    Context, FontWeight, ImageSource, MouseButton, SharedString, div, img, prelude::*, px, rgb,
 };
 
 use crate::buddy_sprites::{BUDDY_SPRITE_LOGICAL_PX, BuddySpriteAtlas};
@@ -254,7 +253,7 @@ fn should_poll_inline_buddies(
 pub(crate) struct BuddiesSliverState {
     /// Domain controller holding per-Session Buddy species, notes, custom sprites, and animation phase.
     pub(crate) controller: BuddyStateController,
-    /// Lazy PNG sprite atlas caching decoded built-in frames and FIFO-evicted custom RGBA images.
+    /// Lazy BGRA8 `RenderImage` sprite atlas caching built-in frames and LRU-evicted custom RGBA images.
     pub(crate) sprites: BuddySpriteAtlas,
     /// Hash of the last rendered Buddy frame state, stored so idle ticks skip redundant GPUI repaints.
     last_frame_signature: u64,
@@ -347,65 +346,40 @@ pub(crate) struct KeepAlivePanelProps<'a> {
     pub(crate) popover_open: bool,
 }
 
-/// Converts a cached `gpui::Image` into a Metal-backed `ImageSource` (`RULE-027`).
-fn image_to_source(
-    target_image: std::sync::Arc<gpui::Image>,
-    window: &mut Window,
-    cx: &mut Context<CockpitShell>,
-) -> ImageSource {
-    match target_image.clone().use_render_image(window, cx) {
-        Some(render_image) => ImageSource::Render(render_image),
-        None => ImageSource::Image(target_image),
-    }
-}
-
-/// Resolves and pre-warms a built-in Fitness Frenzy sprite frame into a GPUI Metal `ImageSource` (`RULE-027`).
+/// Resolves and pre-warms a built-in Fitness Frenzy BGRA8 `RenderImage` frame into a synchronous GPUI `ImageSource::Render` (`RULE-027`).
 fn resolve_builtin_sprite_source(
     species: BuddySpecies,
     pose: BuddyPose,
     frame_index: usize,
     sprite_atlas: &mut BuddySpriteAtlas,
-    window: &mut Window,
-    cx: &mut Context<CockpitShell>,
 ) -> Option<ImageSource> {
-    match sprite_atlas.take_pose_frames_to_warm(species, pose) {
-        Ok(Some(frames_to_warm)) => {
-            for frame_image in frames_to_warm {
-                let _ = frame_image.use_render_image(window, cx);
-            }
-        }
-        Ok(None) => {}
+    if let Err(err) = sprite_atlas.take_pose_frames_to_warm(species, pose) {
+        eprintln!(
+            "code-buddy failed to decode built-in buddy sprite for {}: {err}",
+            species.slug()
+        );
+        return None;
+    }
+    match sprite_atlas.builtin_image(species, pose, frame_index) {
+        Ok(render_image) => Some(ImageSource::Render(render_image)),
         Err(err) => {
             eprintln!(
                 "code-buddy failed to decode built-in buddy sprite for {}: {err}",
                 species.slug()
             );
-            return None;
+            None
         }
     }
-    let target_image = match sprite_atlas.builtin_image(species, pose, frame_index) {
-        Ok(image) => image,
-        Err(err) => {
-            eprintln!(
-                "code-buddy failed to decode built-in buddy sprite for {}: {err}",
-                species.slug()
-            );
-            return None;
-        }
-    };
-    Some(image_to_source(target_image, window, cx))
 }
 
-/// Resolves the GPUI Metal `ImageSource` for a Session's built-in or custom Buddy sprite, pre-warming pose frames once.
+/// Resolves the synchronous BGRA8 GPUI `ImageSource::Render` for a Session's built-in or custom Buddy sprite.
 pub(super) fn resolve_buddy_sprite_source(
     buddy: &BuddyViewState,
     sprite_atlas: &mut BuddySpriteAtlas,
-    window: &mut Window,
-    cx: &mut Context<CockpitShell>,
 ) -> Option<ImageSource> {
     if let Some(custom_grid) = buddy.custom_sprite.as_ref() {
         match sprite_atlas.custom_image(custom_grid) {
-            Ok(target_image) => return Some(image_to_source(target_image, window, cx)),
+            Ok(render_image) => return Some(ImageSource::Render(render_image)),
             Err(err) => {
                 eprintln!(
                     "code-buddy failed to build custom buddy sprite for {}: {err}",
@@ -414,14 +388,7 @@ pub(super) fn resolve_buddy_sprite_source(
             }
         }
     }
-    resolve_builtin_sprite_source(
-        buddy.species,
-        buddy.pose,
-        buddy.frame_index,
-        sprite_atlas,
-        window,
-        cx,
-    )
+    resolve_builtin_sprite_source(buddy.species, buddy.pose, buddy.frame_index, sprite_atlas)
 }
 
 /// Renders the compact floating Buddy character picker displaying all 13 live animated Fitness Frenzy characters beside the Sidebar.
@@ -433,7 +400,6 @@ pub(crate) fn render_buddy_character_picker(
     now_ms: u64,
     viewport: BuddyCharacterPickerViewport,
     colors: ThemeColors,
-    window: &mut Window,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
     let anchor = buddy_character_picker_anchor(picker.anchor_y_px, viewport);
@@ -456,8 +422,6 @@ pub(crate) fn render_buddy_character_picker(
                 BuddyPose::Typing,
                 frame_index,
                 &mut buddies_state.sprites,
-                window,
-                cx,
             );
             let sprite_element = match sprite_source {
                 Some(source) => img(source)
@@ -1414,7 +1378,12 @@ mod tests {
             let image = buddies
                 .sprites
                 .builtin_image(view.species, view.pose, view.frame_index)?;
-            assert!(image.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(image.frame_count(), 1);
+            assert_eq!(
+                image.size(0),
+                gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64))
+            );
+            assert_eq!(image.as_bytes(0).map(<[u8]>::len), Some(64 * 64 * 4));
         }
         Ok(())
     }
@@ -1691,7 +1660,12 @@ mod tests {
             let image = buddies
                 .sprites
                 .builtin_image(species, BuddyPose::Typing, frame_index)?;
-            assert!(image.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(image.frame_count(), 1);
+            assert_eq!(
+                image.size(0),
+                gpui::size(gpui::DevicePixels(64), gpui::DevicePixels(64))
+            );
+            assert_eq!(image.as_bytes(0).map(<[u8]>::len), Some(64 * 64 * 4));
         }
 
         let species_before_error =

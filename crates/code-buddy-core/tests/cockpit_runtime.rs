@@ -510,6 +510,56 @@ fn dropped_path_paste_targets_captured_session_across_session_switches_and_handl
 }
 
 #[test]
+fn pump_events_detailed_separates_active_terminal_dirty_from_background_and_chrome_updates()
+-> Result<(), CoreError> {
+    let initial_size = TerminalSize::new(40, 10, 8, 16)?;
+    let mut runtime = CockpitRuntime::new(
+        Host::local(HostId::new("mbp"), "MacBook Pro"),
+        SimSessionBackend::new(),
+        initial_size,
+        build_sim_terminal,
+    );
+
+    let background = runtime.spawn_local_session("bg".into(), None)?;
+    let active = runtime.spawn_local_session("active".into(), None)?;
+    assert_eq!(runtime.controller().active_session_id(), Some(active));
+
+    let _ = runtime.pump_events_detailed_at(100)?;
+
+    runtime
+        .session_backend_mut()
+        .push_output(background, b"streaming build log line\r\n".to_vec())?;
+    let bg_plain = runtime.pump_events_detailed_at(150)?;
+    assert!(!bg_plain.active_terminal_dirty);
+    assert!(!bg_plain.chrome_dirty);
+    assert!(bg_plain.background_output);
+    assert!(!bg_plain.needs_ui_repaint());
+
+    runtime
+        .session_backend_mut()
+        .push_output(background, b"\x07".to_vec())?;
+    let bg_bell = runtime.pump_events_detailed_at(200)?;
+    assert!(!bg_bell.active_terminal_dirty);
+    assert!(bg_bell.chrome_dirty);
+    assert!(bg_bell.needs_ui_repaint());
+
+    runtime
+        .session_backend_mut()
+        .push_output(active, b"hello active\r\n".to_vec())?;
+    let active_out = runtime.pump_events_detailed_at(250)?;
+    assert!(active_out.active_terminal_dirty);
+    assert!(!active_out.background_output);
+    assert!(active_out.needs_ui_repaint());
+
+    let idle = runtime.pump_events_detailed_at(260)?;
+    assert!(!idle.active_terminal_dirty);
+    assert!(!idle.chrome_dirty);
+    assert!(!idle.background_output);
+    assert!(!idle.needs_ui_repaint());
+    Ok(())
+}
+
+#[test]
 fn pump_events_coalesces_consecutive_output_chunks_reconciles_focus_once_and_computes_deadlines()
 -> Result<(), CoreError> {
     use std::cell::Cell;

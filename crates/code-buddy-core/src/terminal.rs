@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::domain::SessionTelemetry;
 use crate::error::CoreError;
 #[cfg(any(test, feature = "sim"))]
@@ -10,6 +12,11 @@ use crate::input::{TerminalMouseEvent, TerminalMouseSurface};
 use crate::selection::TerminalCellPoint;
 #[cfg(any(test, feature = "sim"))]
 use crate::state_detector::OscSignalScanner;
+
+/// High-bit sentinel tag distinguishing a `TerminalSnapshot::graphemes` table index from an inline Unicode scalar (`<= 0x10FFFF`).
+const GRAPHEME_INDEX_TAG: u32 = 0x8000_0000;
+/// Maximum index representable inside the 31-bit grapheme-table offset space of `CellGlyph`.
+const MAX_GRAPHEME_TABLE_INDEX: usize = (GRAPHEME_INDEX_TAG - 1) as usize;
 
 /// Default foreground color for unstyled terminal cells (soft off-white).
 pub const DEFAULT_TERMINAL_FG: TerminalRgb = TerminalRgb {
@@ -47,7 +54,7 @@ const ASCII_ESC: u8 = 0x1B;
 const ASCII_BEL: u8 = 0x07;
 
 /// 24-bit sRGB color for terminal cell foregrounds, backgrounds, and cursors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TerminalRgb {
     pub r: u8,
     pub g: u8,
@@ -132,7 +139,7 @@ impl TerminalSize {
 }
 
 /// Visual styling attributes for a single rendered terminal cell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct TerminalCellStyle {
     pub fg: Option<TerminalRgb>,
     pub bg: Option<TerminalRgb>,
@@ -141,6 +148,13 @@ pub struct TerminalCellStyle {
     pub underline: bool,
     pub inverse: bool,
     pub invisible: bool,
+}
+
+impl TerminalCellStyle {
+    /// Returns `true` when this cell paints an explicit or inverse background quad.
+    pub const fn has_bg_or_inverse(self) -> bool {
+        self.bg.is_some() || self.inverse
+    }
 }
 
 /// Semantic content classification of a terminal cell from OSC 133 shell integration.
@@ -155,11 +169,70 @@ pub enum CellSemanticContent {
     Prompt,
 }
 
-/// A single cell in a terminal viewport snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Compact 4-byte `Copy` representation of a terminal cell's grapheme cluster.
+///
+/// Encodes blank/space cells as `0`, single Unicode scalars inline (`1..=0x10FFFF`), and
+/// rare multi-scalar grapheme clusters as a tagged index into `TerminalSnapshot::graphemes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct CellGlyph(u32);
+
+impl CellGlyph {
+    /// Blank or space cell with zero heap storage.
+    pub const EMPTY: Self = Self(0);
+
+    /// Encodes a single Unicode scalar inline, folding `'\0'` and `' '` into `CellGlyph::EMPTY`.
+    pub const fn from_char(ch: char) -> Self {
+        if ch == '\0' || ch == ' ' {
+            Self::EMPTY
+        } else {
+            Self(ch as u32)
+        }
+    }
+
+    /// Encodes an index into `TerminalSnapshot::graphemes`, returning `None` if it exceeds the 31-bit index cap.
+    pub fn from_grapheme_index(index: usize) -> Option<Self> {
+        if index > MAX_GRAPHEME_TABLE_INDEX {
+            return None;
+        }
+        u32::try_from(index)
+            .ok()
+            .map(|idx| Self(GRAPHEME_INDEX_TAG | idx))
+    }
+
+    /// Returns `true` when this glyph is empty/blank.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` when this glyph indexes a multi-scalar cluster in `TerminalSnapshot::graphemes`.
+    pub const fn is_grapheme_cluster(self) -> bool {
+        (self.0 & GRAPHEME_INDEX_TAG) != 0
+    }
+
+    /// Returns the inline Unicode scalar if this cell stores a single non-empty character.
+    pub const fn inline_char(self) -> Option<char> {
+        if self.0 == 0 || self.is_grapheme_cluster() {
+            None
+        } else {
+            char::from_u32(self.0)
+        }
+    }
+
+    /// Returns the overflow table index if this cell references `TerminalSnapshot::graphemes`.
+    pub const fn grapheme_index(self) -> Option<usize> {
+        if self.is_grapheme_cluster() {
+            Some((self.0 & !GRAPHEME_INDEX_TAG) as usize)
+        } else {
+            None
+        }
+    }
+}
+
+/// A single `Copy` cell in a flat terminal viewport snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalCell {
-    /// UTF-8 grapheme cluster for this cell. Empty string represents a blank space without heap allocation.
-    pub text: String,
+    /// Compact inline scalar or grapheme-table reference; `CellGlyph::EMPTY` represents a blank space.
+    pub glyph: CellGlyph,
     pub style: TerminalCellStyle,
     /// Display column width: `1` for narrow, `2` for wide CJK/emoji lead cell, `0` for spacer continuation.
     pub display_width: u8,
@@ -171,7 +244,7 @@ impl TerminalCell {
     /// Creates an empty blank cell with zero heap allocation and default styling.
     pub const fn blank() -> Self {
         Self {
-            text: String::new(),
+            glyph: CellGlyph::EMPTY,
             style: TerminalCellStyle {
                 fg: None,
                 bg: None,
@@ -185,14 +258,34 @@ impl TerminalCell {
             semantic_content: CellSemanticContent::Output,
         }
     }
+
+    /// Creates a styled cell from a single Unicode scalar and display column width.
+    pub const fn from_char(ch: char, style: TerminalCellStyle, display_width: u8) -> Self {
+        Self {
+            glyph: CellGlyph::from_char(ch),
+            style,
+            display_width,
+            semantic_content: CellSemanticContent::Output,
+        }
+    }
 }
 
-/// One visual row inside a terminal viewport snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TerminalRow {
-    pub cells: Vec<TerminalCell>,
+/// Sentinel `TerminalRowMeta::row_id` when a backend does not assign a stable row identity (`RULE-027`).
+pub const ABSENT_ROW_ID: [u64; 2] = [0, 0];
+
+/// Per-row metadata stored alongside the flat contiguous cell grid in `TerminalSnapshot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TerminalRowMeta {
+    /// Opaque stable row identity from `libghostty-vt` (`RowId::0`) that tracks rows across scrolls; `ABSENT_ROW_ID` if absent.
+    pub row_id: [u64; 2],
+    /// Monotonic revision bumped when this row's visible cell contents change.
+    pub row_generation: u64,
     /// `true` when this row soft-wraps into the immediately following row without a hard newline.
     pub wrapped: bool,
+    /// `true` when any cell in this row has an explicit `bg` color or `inverse` attribute.
+    pub has_bg_or_inverse: bool,
+    /// `true` when any cell in this row references `TerminalSnapshot::graphemes`.
+    pub has_graphemes: bool,
 }
 
 /// Viewport-relative cursor position and visibility.
@@ -221,14 +314,192 @@ impl Default for TerminalPalette {
     }
 }
 
-/// Immutable snapshot of the visible terminal grid ready for GPU rendering.
+/// Immutable flat snapshot of the visible terminal grid ready for zero-copy `Arc` GPU rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalSnapshot {
     pub cols: u16,
     pub rows: u16,
-    pub rows_data: Vec<TerminalRow>,
+    /// Row-major contiguous grid of `usize::from(rows) * usize::from(cols)` cells.
+    pub cells: Vec<TerminalCell>,
+    /// Per-row metadata slice of length `usize::from(rows)`.
+    pub row_meta: Vec<TerminalRowMeta>,
+    /// Overflow table for rare multi-scalar grapheme clusters (remains empty with 0 heap allocs on normal grids).
+    pub graphemes: Vec<String>,
     pub cursor: TerminalCursor,
     pub palette: TerminalPalette,
+}
+
+impl TerminalSnapshot {
+    /// Allocates a blank `cols x rows` flat terminal snapshot with default palette and hidden cursor at `(0, 0)`.
+    ///
+    /// Clamps `cols * rows` with `saturating_mul` so `u16` grid construction stays infallible on narrow platforms.
+    pub fn blank(cols: u16, rows: u16) -> Self {
+        let cell_count = usize::from(cols).saturating_mul(usize::from(rows));
+        Self {
+            cols,
+            rows,
+            cells: vec![TerminalCell::blank(); cell_count],
+            row_meta: vec![TerminalRowMeta::default(); usize::from(rows)],
+            graphemes: Vec::new(),
+            cursor: TerminalCursor {
+                col: 0,
+                row: 0,
+                visible: false,
+            },
+            palette: TerminalPalette::default(),
+        }
+    }
+
+    /// Returns the number of rows present in this snapshot.
+    pub fn row_count(&self) -> usize {
+        self.row_meta.len()
+    }
+
+    /// Returns the contiguous slice of cells belonging to `row_index`, or `None` if out of bounds.
+    pub fn row_cells(&self, row_index: usize) -> Option<&[TerminalCell]> {
+        if row_index >= self.row_meta.len() {
+            return None;
+        }
+        let cols = usize::from(self.cols);
+        let start = row_index.checked_mul(cols)?;
+        let end = start.checked_add(cols)?;
+        self.cells.get(start..end)
+    }
+
+    /// Returns the mutable contiguous slice of cells belonging to `row_index`, or `None` if out of bounds.
+    pub fn row_cells_mut(&mut self, row_index: usize) -> Option<&mut [TerminalCell]> {
+        if row_index >= self.row_meta.len() {
+            return None;
+        }
+        let cols = usize::from(self.cols);
+        let start = row_index.checked_mul(cols)?;
+        let end = start.checked_add(cols)?;
+        self.cells.get_mut(start..end)
+    }
+
+    /// Returns the per-row metadata for `row_index`, or `None` if out of bounds.
+    pub fn row_meta(&self, row_index: usize) -> Option<&TerminalRowMeta> {
+        self.row_meta.get(row_index)
+    }
+
+    /// Returns the cell at `(row_index, col_index)`, or `None` if out of bounds.
+    pub fn cell(&self, row_index: usize, col_index: usize) -> Option<&TerminalCell> {
+        self.row_cells(row_index)?.get(col_index)
+    }
+
+    /// Resolves a multi-scalar grapheme cluster from the overflow table for `cell`, if any.
+    pub fn cell_grapheme(&self, cell: &TerminalCell) -> Option<&str> {
+        cell.glyph
+            .grapheme_index()
+            .and_then(|idx| self.graphemes.get(idx).map(String::as_str))
+    }
+
+    /// Returns a zero-alloc `&str` view of `cell`'s visible glyph using caller stack storage `inline_buf`.
+    ///
+    /// Returns `""` for blank cells (ignoring `invisible` so callers decide whether to substitute `' '`).
+    pub fn cell_text<'a>(&'a self, cell: &TerminalCell, inline_buf: &'a mut [u8; 4]) -> &'a str {
+        if let Some(ch) = cell.glyph.inline_char() {
+            ch.encode_utf8(inline_buf)
+        } else {
+            self.cell_grapheme(cell).unwrap_or_default()
+        }
+    }
+
+    /// Appends `cell`'s rendered text to `out`, substituting `' '` for empty or concealed (`invisible`) cells.
+    pub fn push_cell_text(&self, cell: &TerminalCell, out: &mut String) {
+        if cell.style.invisible || cell.glyph.is_empty() {
+            out.push(' ');
+        } else if let Some(ch) = cell.glyph.inline_char() {
+            out.push(ch);
+        } else if let Some(cluster) = self.cell_grapheme(cell) {
+            out.push_str(cluster);
+        } else {
+            out.push(' ');
+        }
+    }
+
+    /// Encodes `text` as an inline `CellGlyph` when it has 0–1 scalars, or interns it into `self.graphemes`.
+    pub fn intern_grapheme(&mut self, text: &str) -> CellGlyph {
+        if text.is_empty() || text == " " {
+            return CellGlyph::EMPTY;
+        }
+        let mut chars = text.chars();
+        let Some(first) = chars.next() else {
+            return CellGlyph::EMPTY;
+        };
+        if chars.next().is_none() {
+            return CellGlyph::from_char(first);
+        }
+        let index = self.graphemes.len();
+        match CellGlyph::from_grapheme_index(index) {
+            Some(glyph) => {
+                self.graphemes.push(text.to_string());
+                glyph
+            }
+            None => CellGlyph::from_char(first),
+        }
+    }
+
+    /// Re-packs `self.graphemes` so overwritten multi-scalar rows never leak unbounded side-table entries.
+    ///
+    /// Invariant: every row containing a `CellGlyph::is_grapheme_cluster()` cell must have
+    /// `row_meta[row_index].has_graphemes == true` before calling this method. Cells referencing
+    /// out-of-bounds or overflowing indices are cleared to `CellGlyph::EMPTY`.
+    pub fn compact_graphemes(&mut self) {
+        if self.graphemes.is_empty() {
+            return;
+        }
+        let cols = usize::from(self.cols);
+        let mut new_graphemes: Vec<String> = Vec::new();
+        for row_index in 0..self.row_meta.len() {
+            if !self.row_meta[row_index].has_graphemes {
+                continue;
+            }
+            let Some(start) = row_index.checked_mul(cols) else {
+                continue;
+            };
+            let Some(end) = start.checked_add(cols) else {
+                continue;
+            };
+            let Some(row_cells) = self.cells.get_mut(start..end) else {
+                continue;
+            };
+            let mut row_still_has_graphemes = false;
+            for cell in row_cells {
+                if let Some(old_idx) = cell.glyph.grapheme_index() {
+                    if let Some(existing) = self.graphemes.get(old_idx) {
+                        let new_idx = new_graphemes.len();
+                        if let Some(reindexed) = CellGlyph::from_grapheme_index(new_idx) {
+                            new_graphemes.push(existing.clone());
+                            cell.glyph = reindexed;
+                            row_still_has_graphemes = true;
+                        } else {
+                            cell.glyph = CellGlyph::EMPTY;
+                        }
+                    } else {
+                        cell.glyph = CellGlyph::EMPTY;
+                    }
+                }
+            }
+            self.row_meta[row_index].has_graphemes = row_still_has_graphemes;
+        }
+        self.graphemes = new_graphemes;
+    }
+
+    /// Renders `row_index` into a right-trimmed plain UTF-8 text line (`RULE-027`).
+    pub fn row_text_trimmed(&self, row_index: usize) -> String {
+        let Some(cells) = self.row_cells(row_index) else {
+            return String::new();
+        };
+        let mut line = String::new();
+        for cell in cells {
+            if cell.display_width == 0 {
+                continue;
+            }
+            self.push_cell_text(cell, &mut line);
+        }
+        line.trim_end_matches(' ').to_string()
+    }
 }
 
 /// Viewport scroll command applied to a terminal engine.
@@ -318,6 +589,11 @@ pub trait TerminalBackend {
     /// Captures a renderable snapshot of the active viewport.
     fn snapshot(&mut self) -> Result<TerminalSnapshot, CoreError>;
 
+    /// Captures an immutable shared snapshot of the active viewport, avoiding deep clones on reuse.
+    fn snapshot_shared(&mut self) -> Result<Arc<TerminalSnapshot>, CoreError> {
+        self.snapshot().map(Arc::new)
+    }
+
     /// Scrolls the viewport relative to scrollback.
     fn scroll_viewport(&mut self, scroll: TerminalScroll) -> Result<(), CoreError>;
 
@@ -376,11 +652,9 @@ pub trait TerminalBackend {
 
     /// Extracts trimmed visible text lines from the current viewport snapshot.
     fn visible_text(&mut self) -> Result<String, CoreError> {
-        let snapshot = self.snapshot()?;
-        let lines: Vec<String> = snapshot
-            .rows_data
-            .iter()
-            .map(extract_trimmed_row_text)
+        let snapshot = self.snapshot_shared()?;
+        let lines: Vec<String> = (0..snapshot.row_count())
+            .map(|row_idx| snapshot.row_text_trimmed(row_idx))
             .collect();
 
         let last_non_empty = lines.iter().rposition(|line| !line.is_empty());
@@ -400,11 +674,9 @@ pub trait TerminalBackend {
         if max_rows == 0 {
             return Ok(Vec::new());
         }
-        let snapshot = self.snapshot()?;
-        let lines: Vec<String> = snapshot
-            .rows_data
-            .iter()
-            .map(extract_trimmed_row_text)
+        let snapshot = self.snapshot_shared()?;
+        let lines: Vec<String> = (0..snapshot.row_count())
+            .map(|row_idx| snapshot.row_text_trimmed(row_idx))
             .collect();
         let Some(last_non_empty) = lines.iter().rposition(|line| !line.is_empty()) else {
             return Ok(Vec::new());
@@ -427,28 +699,15 @@ pub trait TerminalBackend {
     }
 }
 
-/// Renders one `TerminalRow` into a right-trimmed plain UTF-8 text line (`RULE-027`).
-fn extract_trimmed_row_text(row: &TerminalRow) -> String {
-    let mut line = String::new();
-    for cell in &row.cells {
-        if cell.display_width == 0 {
-            continue;
-        }
-        if cell.text.is_empty() || cell.style.invisible {
-            line.push(' ');
-        } else {
-            line.push_str(&cell.text);
-        }
-    }
-    line.trim_end_matches(' ').to_string()
-}
-
 /// Minimal pure-Rust in-memory `TerminalBackend` sim shipped behind `test` / `feature = "sim"` (PROG-039, PROG-045).
 #[cfg(any(test, feature = "sim"))]
 #[derive(Debug, Clone)]
 pub struct SimTerminalBackend {
     size: TerminalSize,
-    grid: Vec<TerminalRow>,
+    cells: Vec<TerminalCell>,
+    row_meta: Vec<TerminalRowMeta>,
+    next_row_id: u64,
+    next_row_generation: u64,
     cursor_col: u16,
     cursor_row: u16,
     cursor_visible: bool,
@@ -477,10 +736,14 @@ pub struct SimTerminalBackend {
 impl SimTerminalBackend {
     /// Creates an empty in-memory simulated terminal with the given grid dimensions.
     pub fn new(size: TerminalSize) -> Self {
-        let grid = Self::blank_grid(size.cols(), size.rows());
+        let mut next_row_id = 1u64;
+        let (cells, row_meta) = Self::blank_grid(size.cols(), size.rows(), &mut next_row_id);
         Self {
             size,
-            grid,
+            cells,
+            row_meta,
+            next_row_id,
+            next_row_generation: 2,
             cursor_col: 0,
             cursor_row: 0,
             cursor_visible: true,
@@ -500,44 +763,78 @@ impl SimTerminalBackend {
         }
     }
 
-    /// Allocates a single blank, non-wrapped `TerminalRow` with `cols` cells.
-    fn blank_row(cols: u16) -> TerminalRow {
-        TerminalRow {
-            cells: (0..cols).map(|_| TerminalCell::blank()).collect(),
+    /// Allocates a fresh `TerminalRowMeta` with a unique synthetic `row_id`.
+    fn fresh_row_meta(next_row_id: &mut u64) -> TerminalRowMeta {
+        let id = *next_row_id;
+        *next_row_id = next_row_id.wrapping_add(1).max(1);
+        TerminalRowMeta {
+            row_id: [1, id],
+            row_generation: 1,
             wrapped: false,
+            has_bg_or_inverse: false,
+            has_graphemes: false,
         }
     }
 
-    /// Allocates `rows` blank `TerminalRow`s of width `cols`.
-    fn blank_grid(cols: u16, rows: u16) -> Vec<TerminalRow> {
-        (0..rows).map(|_| Self::blank_row(cols)).collect()
+    /// Allocates flat blank `cells` and per-row metadata for a `cols x rows` viewport, clamping `cols * rows` on overflow.
+    fn blank_grid(
+        cols: u16,
+        rows: u16,
+        next_row_id: &mut u64,
+    ) -> (Vec<TerminalCell>, Vec<TerminalRowMeta>) {
+        let cell_count = usize::from(cols).saturating_mul(usize::from(rows));
+        let cells = vec![TerminalCell::blank(); cell_count];
+        let row_meta = (0..rows)
+            .map(|_| Self::fresh_row_meta(next_row_id))
+            .collect();
+        (cells, row_meta)
+    }
+
+    /// Bumps and returns the next monotonic row generation counter.
+    fn bump_generation(&mut self) -> u64 {
+        let generation = self.next_row_generation;
+        self.next_row_generation = self.next_row_generation.wrapping_add(1).max(1);
+        generation
     }
 
     /// Resets the viewport grid to blank rows and homes the cursor to `(0, 0)`.
     fn clear_grid(&mut self) {
-        self.grid = Self::blank_grid(self.size.cols(), self.size.rows());
+        let (cells, row_meta) =
+            Self::blank_grid(self.size.cols(), self.size.rows(), &mut self.next_row_id);
+        self.cells = cells;
+        self.row_meta = row_meta;
         self.cursor_col = 0;
         self.cursor_row = 0;
         self.pending_wrap = false;
     }
 
     /// Advances the cursor down one row, scrolling the top row off if already on the last row.
+    ///
+    /// Clamps row and tail-slice arithmetic at `0` so even a 1-row grid scrolls safely without underflow.
     fn newline(&mut self) {
-        // Clamp against 0 so even a 1-row grid stays valid.
         let last_row = self.size.rows().saturating_sub(1);
         if self.cursor_row < last_row {
             self.cursor_row += 1;
-        } else if !self.grid.is_empty() {
-            self.grid.remove(0);
-            self.grid.push(Self::blank_row(self.size.cols()));
+        } else if !self.row_meta.is_empty() {
+            let cols = usize::from(self.size.cols());
+            let total = self.cells.len();
+            if cols < total {
+                self.cells.copy_within(cols..total, 0);
+            }
+            if let Some(tail) = self.cells.get_mut(total.saturating_sub(cols)..total) {
+                tail.fill(TerminalCell::blank());
+            }
+            self.row_meta.remove(0);
+            self.row_meta
+                .push(Self::fresh_row_meta(&mut self.next_row_id));
         }
     }
 
     /// Writes `ch` at the cursor, soft-wrapping the current row when `pending_wrap` is armed.
     fn write_char(&mut self, ch: char) {
         if self.pending_wrap {
-            if let Some(row) = self.grid.get_mut(usize::from(self.cursor_row)) {
-                row.wrapped = true;
+            if let Some(meta) = self.row_meta.get_mut(usize::from(self.cursor_row)) {
+                meta.wrapped = true;
             }
             self.cursor_col = 0;
             self.newline();
@@ -546,15 +843,18 @@ impl SimTerminalBackend {
 
         let row_index = usize::from(self.cursor_row);
         let col_index = usize::from(self.cursor_col);
-        if let Some(row) = self.grid.get_mut(row_index)
-            && let Some(cell) = row.cells.get_mut(col_index)
+        let cols = usize::from(self.size.cols());
+        if let Some(cell_idx) = row_index
+            .checked_mul(cols)
+            .and_then(|start| start.checked_add(col_index))
+            && let Some(cell) = self.cells.get_mut(cell_idx)
         {
-            cell.text = if ch == ' ' {
-                String::new()
-            } else {
-                ch.to_string()
-            };
+            cell.glyph = CellGlyph::from_char(ch);
             cell.semantic_content = self.current_semantic_content;
+            let next_gen = self.bump_generation();
+            if let Some(meta) = self.row_meta.get_mut(row_index) {
+                meta.row_generation = next_gen;
+            }
         }
         // Saturate at u16::MAX before comparing against self.size.cols().
         let next_col = self.cursor_col.saturating_add(1);
@@ -807,26 +1107,41 @@ impl TerminalBackend for SimTerminalBackend {
     }
 
     fn resize(&mut self, size: TerminalSize) -> Result<(), CoreError> {
-        let mut new_grid = Self::blank_grid(size.cols(), size.rows());
-        let same_width = self.size.cols() == size.cols();
-        for (row_idx, new_row) in new_grid.iter_mut().enumerate() {
-            if let Some(old_row) = self.grid.get(row_idx) {
-                for (col_idx, new_cell) in new_row.cells.iter_mut().enumerate() {
-                    if let Some(old_cell) = old_row.cells.get(col_idx) {
-                        *new_cell = old_cell.clone();
-                    }
-                }
-                new_row.wrapped = same_width && old_row.wrapped;
+        let (mut new_cells, mut new_meta) =
+            Self::blank_grid(size.cols(), size.rows(), &mut self.next_row_id);
+        let old_cols = usize::from(self.size.cols());
+        let new_cols = usize::from(size.cols());
+        let copy_cols = old_cols.min(new_cols);
+        let copy_rows = self.row_meta.len().min(new_meta.len());
+        let same_width = old_cols == new_cols;
+
+        for row_idx in 0..copy_rows {
+            let old_start = row_idx * old_cols;
+            let new_start = row_idx * new_cols;
+            if let (Some(src), Some(dst)) = (
+                self.cells.get(old_start..old_start + copy_cols),
+                new_cells.get_mut(new_start..new_start + copy_cols),
+            ) {
+                dst.copy_from_slice(src);
+            }
+            if let (Some(&old_meta), Some(new_meta_entry)) =
+                (self.row_meta.get(row_idx), new_meta.get_mut(row_idx))
+            {
+                new_meta_entry.row_id = old_meta.row_id;
+                new_meta_entry.row_generation = self.bump_generation();
+                new_meta_entry.wrapped = same_width && old_meta.wrapped;
+                new_meta_entry.has_bg_or_inverse = old_meta.has_bg_or_inverse;
             }
         }
         if size.rows() < self.size.rows()
-            && let Some(last_row) = new_grid.last_mut()
+            && let Some(last_meta) = new_meta.last_mut()
         {
             // Clear any dangling soft-wrap flag on the truncated bottom row.
-            last_row.wrapped = false;
+            last_meta.wrapped = false;
         }
         self.size = size;
-        self.grid = new_grid;
+        self.cells = new_cells;
+        self.row_meta = new_meta;
         self.pending_wrap = false;
         self.last_mouse_motion_report = None;
         // Clamp cursor into the resized viewport bounds.
@@ -843,7 +1158,9 @@ impl TerminalBackend for SimTerminalBackend {
         Ok(TerminalSnapshot {
             cols: self.size.cols(),
             rows: self.size.rows(),
-            rows_data: self.grid.clone(),
+            cells: self.cells.clone(),
+            row_meta: self.row_meta.clone(),
+            graphemes: Vec::new(),
             cursor: TerminalCursor {
                 col: self.cursor_col,
                 row: self.cursor_row,

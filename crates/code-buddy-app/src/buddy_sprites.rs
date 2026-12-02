@@ -7,7 +7,8 @@ use code_buddy_core::{
     BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyPose, BuddySpecies, CustomSpriteGrid,
     PETS_SHEET_FRAME_COUNT, ROBOT_SHEET_FRAME_COUNT, species_index,
 };
-use gpui::{Image, ImageFormat};
+use gpui::RenderImage;
+use image::{Frame, RgbaImage};
 
 /// Logical display width and height of a Buddy pixel-art sprite in GPUI logical pixels.
 pub const BUDDY_SPRITE_LOGICAL_PX: f32 = 32.0;
@@ -26,34 +27,8 @@ const TRANSPARENT_RGBA: [u8; 4] = [0, 0, 0, 0];
 /// Native 1:1 integer blit scale used for `LilCoach` and `misc_sprite_sheet.png` markers on the 32x32 canvas.
 const NATIVE_BLIT_SCALE: usize = 1;
 
-/// Number of bytes per RGBA pixel.
+/// Number of bytes per RGBA/BGRA pixel.
 const RGBA_BYTES_PER_PIXEL: usize = 4;
-/// Maximum raw bytes carried by a single uncompressed DEFLATE stored block (RFC 1951).
-const MAX_DEFLATE_STORED_BLOCK_LEN: usize = u16::MAX as usize;
-/// Standard 8-byte PNG file signature (RFC 2083).
-const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-/// Fixed byte length of a PNG IHDR chunk payload (width, height, bit depth, color type, compression, filter, interlace).
-const PNG_IHDR_PAYLOAD_LEN: usize = 13;
-/// Byte overhead for PNG headers and IHDR/IDAT/IEND framing when pre-sizing output vectors.
-const PNG_FRAMING_OVERHEAD_BYTES: usize = 64;
-/// PNG bit depth (8 bits per RGBA channel).
-const PNG_BIT_DEPTH_8: u8 = 8;
-/// PNG color type 6 (Truecolour with alpha — RGBA).
-const PNG_COLOR_TYPE_RGBA: u8 = 6;
-/// PNG compression method 0 (standard zlib/deflate).
-const PNG_COMPRESSION_DEFLATE: u8 = 0;
-/// PNG filter method 0 (adaptive 5-filter scheme).
-const PNG_FILTER_METHOD_ADAPTIVE: u8 = 0;
-/// PNG interlace method 0 (non-interlaced scanlines).
-const PNG_INTERLACE_NONE: u8 = 0;
-/// PNG scanline filter type 0 (None) prepended to each row.
-const PNG_SCANLINE_FILTER_NONE: u8 = 0;
-/// Zlib header bytes (`CMF=0x78` deflate/32K window, `FLG=0x01` valid FCHECK).
-const ZLIB_HEADER_UNCOMPRESSED: [u8; 2] = [0x78, 0x01];
-/// IEEE 802.3 reflected CRC-32 polynomial used by PNG chunks.
-const CRC32_POLYNOMIAL: u32 = 0xEDB8_8320;
-/// Prime modulus for zlib Adler-32 checksums (RFC 1950).
-const ADLER32_MODULO: u32 = 65_521;
 /// Total number of built-in animation slots across all species, poses, and frames.
 const BUILTIN_SLOT_COUNT: usize =
     BuddySpecies::ALL.len() * BuddyPose::ALL.len() * BUDDY_ANIMATION_FRAME_COUNT;
@@ -156,7 +131,7 @@ pub struct RgbaSpriteBuffer {
     pub rgba: Vec<u8>,
 }
 
-/// Typed errors returned by PNG decoding, sprite compositing, upscaling, and PNG encoding helpers.
+/// Typed errors returned by PNG decoding, sprite compositing, upscaling, and BGRA8 `RenderImage` construction helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpriteError {
     /// Width or height was zero or exceeded `MAX_UPSCALED_SPRITE_DIM`.
@@ -312,13 +287,13 @@ pub fn decode_rgba_png(png_bytes: &[u8]) -> Result<RgbaSpriteBuffer, SpriteError
     })
 }
 
-/// Lazy, pre-upscaled GPUI image cache for built-in Fitness Frenzy Buddy sprites plus custom sprites.
+/// Lazy, pre-upscaled GPUI `RenderImage` cache for built-in Fitness Frenzy Buddy sprites plus custom sprites.
 pub struct BuddySpriteAtlas {
-    builtin_frames: Vec<Option<Arc<Image>>>,
+    builtin_frames: Vec<Option<Arc<RenderImage>>>,
     warmed_poses: [[bool; BuddyPose::ALL.len()]; BuddySpecies::ALL.len()],
-    custom_cache: HashMap<u64, Arc<Image>>,
+    custom_cache: HashMap<u64, Arc<RenderImage>>,
     custom_order: VecDeque<u64>,
-    evicted_custom_images: Vec<Arc<Image>>,
+    evicted_custom_images: Vec<Arc<RenderImage>>,
 }
 
 impl Default for BuddySpriteAtlas {
@@ -328,7 +303,7 @@ impl Default for BuddySpriteAtlas {
 }
 
 impl BuddySpriteAtlas {
-    /// Creates an empty sprite atlas that decodes and caches built-in frames lazily on demand.
+    /// Creates an empty sprite atlas that builds and caches built-in BGRA8 `RenderImage` frames lazily on demand.
     pub fn new() -> Self {
         Self {
             builtin_frames: vec![None; BUILTIN_SLOT_COUNT],
@@ -339,13 +314,13 @@ impl BuddySpriteAtlas {
         }
     }
 
-    /// Returns the cached pre-upscaled GPUI image for a built-in species, pose, and animation frame.
+    /// Returns the cached pre-upscaled BGRA8 GPUI `RenderImage` for a built-in species, pose, and animation frame.
     pub fn builtin_image(
         &mut self,
         species: BuddySpecies,
         pose: BuddyPose,
         frame_index: usize,
-    ) -> Result<Arc<Image>, SpriteError> {
+    ) -> Result<Arc<RenderImage>, SpriteError> {
         let wrapped_frame = frame_index % species.frame_count();
         let slot = (species_index(species) * BuddyPose::ALL.len() + pose.index())
             * BUDDY_ANIMATION_FRAME_COUNT
@@ -355,7 +330,7 @@ impl BuddySpriteAtlas {
             return Ok(Arc::clone(cached));
         }
 
-        let built = build_builtin_gpui_image(species, pose, wrapped_frame)?;
+        let built = build_builtin_render_image(species, pose, wrapped_frame)?;
         if let Some(entry) = self.builtin_frames.get_mut(slot) {
             *entry = Some(Arc::clone(&built));
         }
@@ -363,12 +338,12 @@ impl BuddySpriteAtlas {
     }
 
     /// Returns all animation frames for `(species, pose)` on the first call for that pair so callers
-    /// can pre-warm GPUI's Metal atlas once without redundant per-render asset lookups.
+    /// can eagerly populate the atlas once without redundant per-render lookups.
     pub fn take_pose_frames_to_warm(
         &mut self,
         species: BuddySpecies,
         pose: BuddyPose,
-    ) -> Result<Option<Vec<Arc<Image>>>, SpriteError> {
+    ) -> Result<Option<Vec<Arc<RenderImage>>>, SpriteError> {
         let s_idx = species_index(species);
         let p_idx = pose.index();
         if self.warmed_poses[s_idx][p_idx] {
@@ -384,20 +359,32 @@ impl BuddySpriteAtlas {
         Ok(Some(frames))
     }
 
-    /// Returns a cached integer-upscaled GPUI image for a validated custom RGBA sprite grid.
+    /// Returns a cached integer-upscaled BGRA8 GPUI `RenderImage` for a validated custom RGBA sprite grid.
+    ///
+    /// Uses LRU eviction capped at `MAX_CACHED_CUSTOM_SPRITES`; evicted entries are held until
+    /// `drain_droppable_custom_images` observes `Arc::strong_count == 1` so in-flight GPUI paints
+    /// cannot re-upload a dropped `ImageId`.
     ///
     /// Note: power-of-two pixel-art dimensions (4, 8, 16, 32, 64) map to exact 1:1 Retina 64x64 pixels;
     /// arbitrary non-divisor sizes pick the largest integer factor fitting inside 64 px.
-    pub fn custom_image(&mut self, grid: &CustomSpriteGrid) -> Result<Arc<Image>, SpriteError> {
+    pub fn custom_image(
+        &mut self,
+        grid: &CustomSpriteGrid,
+    ) -> Result<Arc<RenderImage>, SpriteError> {
         let content_hash = grid.content_hash();
         if let Some(cached) = self.custom_cache.get(&content_hash) {
-            return Ok(Arc::clone(cached));
+            let image = Arc::clone(cached);
+            if let Some(pos) = self.custom_order.iter().position(|h| *h == content_hash) {
+                self.custom_order.remove(pos);
+            }
+            self.custom_order.push_back(content_hash);
+            return Ok(image);
         }
 
         let max_side = grid.width().max(grid.height()).max(1);
         let integer_scale = (TARGET_RETINA_SPRITE_PX / max_side).max(1);
         let image =
-            build_gpui_image_from_rgba(grid.rgba(), grid.width(), grid.height(), integer_scale)?;
+            build_render_image_from_rgba(grid.rgba(), grid.width(), grid.height(), integer_scale)?;
 
         while self.custom_cache.len() >= MAX_CACHED_CUSTOM_SPRITES {
             if let Some(oldest_hash) = self.custom_order.pop_front() {
@@ -413,51 +400,74 @@ impl BuddySpriteAtlas {
         Ok(image)
     }
 
-    /// Drains any evicted custom sprite images so the GPUI view can release them from the asset cache.
-    pub fn drain_evicted_custom_images(&mut self) -> Vec<Arc<Image>> {
-        std::mem::take(&mut self.evicted_custom_images)
+    /// Drains evicted custom sprite `RenderImage`s that have no remaining external holders (`Arc::strong_count == 1`).
+    ///
+    /// Deferring drops while a render tree still holds a clone guarantees `cx.drop_image` never races
+    /// ahead of GPUI's `paint()` phase and leaks a Metal atlas tile.
+    pub fn drain_droppable_custom_images(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut droppable = Vec::new();
+        let mut still_in_use = Vec::new();
+        for image in self.evicted_custom_images.drain(..) {
+            if Arc::strong_count(&image) == 1 {
+                droppable.push(image);
+            } else {
+                still_in_use.push(image);
+            }
+        }
+        self.evicted_custom_images = still_in_use;
+        droppable
     }
 }
 
-/// Composes a built-in 32x32 Fitness Frenzy sprite and upscales it 2x nearest-neighbor to 64x64 Retina PNG.
-fn build_builtin_gpui_image(
+/// Composes a built-in 32x32 Fitness Frenzy sprite and upscales it 2x nearest-neighbor directly to a 64x64 BGRA8 `RenderImage`.
+fn build_builtin_render_image(
     species: BuddySpecies,
     pose: BuddyPose,
     frame_index: usize,
-) -> Result<Arc<Image>, SpriteError> {
+) -> Result<Arc<RenderImage>, SpriteError> {
     let base = render_buddy_base_sprite(species, pose, frame_index)?;
-    let upscaled = upscale_nearest_rgba_unchecked(
+    let bgra = upscale_nearest_impl(
         &base.rgba,
         BUDDY_SPRITE_GRID_SIZE,
         BUDDY_SPRITE_GRID_SIZE,
         BUDDY_SPRITE_UPSCALE_FACTOR as usize,
+        true,
     );
-    let png_bytes =
-        encode_rgba_png_unchecked(&upscaled, TARGET_RETINA_SPRITE_PX, TARGET_RETINA_SPRITE_PX);
-    Ok(Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes)))
+    wrap_bgra_render_image(TARGET_RETINA_SPRITE_PX, TARGET_RETINA_SPRITE_PX, bgra)
 }
 
-fn build_gpui_image_from_rgba(
+/// Validates, nearest-neighbor upscales, and R↔B swizzles an RGBA buffer directly into a GPUI BGRA8 `RenderImage`.
+pub fn build_render_image_from_rgba(
     rgba: &[u8],
     width: u32,
     height: u32,
     scale: u32,
-) -> Result<Arc<Image>, SpriteError> {
-    let upscaled = upscale_nearest_rgba(rgba, width, height, scale)?;
-    let png_bytes = encode_rgba_png(&upscaled.rgba, upscaled.width, upscaled.height)?;
-    Ok(Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes)))
+) -> Result<Arc<RenderImage>, SpriteError> {
+    let (dst_width, dst_height) = validate_upscale_inputs(rgba, width, height, scale)?;
+    let bgra = upscale_nearest_impl(rgba, width as usize, height as usize, scale as usize, true);
+    wrap_bgra_render_image(dst_width, dst_height, bgra)
 }
 
-/// Upsamples an RGBA pixel buffer by an exact integer factor using nearest-neighbor replication.
-///
-/// Pre-upscaling pixel art to exact Retina physical pixels keeps edges razor-sharp on GPUI's
-/// bilinear Metal atlas sampler without needing a custom shader fork.
-pub fn upscale_nearest_rgba(
+/// Wraps a validated BGRA8 byte buffer into a single-frame GPUI `RenderImage` without PNG encoding or async decode.
+fn wrap_bgra_render_image(
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+) -> Result<Arc<RenderImage>, SpriteError> {
+    let expected = checked_rgba_byte_len(width, height)?;
+    let actual = bgra.len();
+    let buffer = RgbaImage::from_raw(width, height, bgra)
+        .ok_or(SpriteError::BufferLengthMismatch { expected, actual })?;
+    Ok(Arc::new(RenderImage::new(vec![Frame::new(buffer)])))
+}
+
+/// Validates source dimensions, byte length, scale factor, and output dimension caps (`PROG-064`).
+fn validate_upscale_inputs(
     src_rgba: &[u8],
     src_width: u32,
     src_height: u32,
     scale: u32,
-) -> Result<RgbaSpriteBuffer, SpriteError> {
+) -> Result<(u32, u32), SpriteError> {
     if scale == 0 {
         return Err(SpriteError::InvalidScale(scale));
     }
@@ -490,11 +500,26 @@ pub fn upscale_nearest_rgba(
     }
 
     let _dst_len = checked_rgba_byte_len(dst_width, dst_height)?;
-    let dst_rgba = upscale_nearest_rgba_unchecked(
+    Ok((dst_width, dst_height))
+}
+
+/// Upsamples an RGBA pixel buffer by an exact integer factor using nearest-neighbor replication.
+///
+/// Pre-upscaling pixel art to exact Retina physical pixels keeps edges razor-sharp on GPUI's
+/// bilinear Metal atlas sampler without needing a custom shader fork.
+pub fn upscale_nearest_rgba(
+    src_rgba: &[u8],
+    src_width: u32,
+    src_height: u32,
+    scale: u32,
+) -> Result<RgbaSpriteBuffer, SpriteError> {
+    let (dst_width, dst_height) = validate_upscale_inputs(src_rgba, src_width, src_height, scale)?;
+    let dst_rgba = upscale_nearest_impl(
         src_rgba,
         src_width as usize,
         src_height as usize,
         scale as usize,
+        false,
     );
 
     Ok(RgbaSpriteBuffer {
@@ -504,86 +529,57 @@ pub fn upscale_nearest_rgba(
     })
 }
 
-fn upscale_nearest_rgba_unchecked(
+/// Returns one pixel with optional R↔B channel swizzle for BGRA8 GPU upload.
+#[inline]
+const fn pack_pixel_bytes(src_px: [u8; 4], swap_rb: bool) -> [u8; 4] {
+    if swap_rb {
+        [src_px[2], src_px[1], src_px[0], src_px[3]]
+    } else {
+        src_px
+    }
+}
+
+fn upscale_nearest_impl(
     src_rgba: &[u8],
     src_w: usize,
     src_h: usize,
     scale: usize,
+    swap_rb: bool,
 ) -> Vec<u8> {
     let dst_w = src_w * scale;
     let dst_h = src_h * scale;
-    let mut dst_rgba = vec![0u8; dst_w * dst_h * RGBA_BYTES_PER_PIXEL];
+    let dst_row_bytes = dst_w * RGBA_BYTES_PER_PIXEL;
+    let mut dst = vec![0u8; dst_row_bytes * dst_h];
+    let src_pixels = src_rgba.as_chunks::<RGBA_BYTES_PER_PIXEL>().0;
 
     for sy in 0..src_h {
-        let src_row_offset = sy * src_w * RGBA_BYTES_PER_PIXEL;
-        let dst_block_y = sy * scale;
-
-        for sx in 0..src_w {
-            let src_px_offset = src_row_offset + sx * RGBA_BYTES_PER_PIXEL;
-            let pixel = &src_rgba[src_px_offset..src_px_offset + RGBA_BYTES_PER_PIXEL];
-            let dst_block_x = sx * scale;
-
-            for dy in 0..scale {
-                let row_start = (dst_block_y + dy) * dst_w * RGBA_BYTES_PER_PIXEL;
-                for dx in 0..scale {
-                    let dst_px_offset = row_start + (dst_block_x + dx) * RGBA_BYTES_PER_PIXEL;
-                    dst_rgba[dst_px_offset..dst_px_offset + RGBA_BYTES_PER_PIXEL]
-                        .copy_from_slice(pixel);
+        let src_row = &src_pixels[sy * src_w..(sy + 1) * src_w];
+        let first_dst_row_start = sy * scale * dst_row_bytes;
+        {
+            let first_row_pixels = dst[first_dst_row_start..first_dst_row_start + dst_row_bytes]
+                .as_chunks_mut::<RGBA_BYTES_PER_PIXEL>()
+                .0;
+            if scale == 1 {
+                for (dst_px, src_px) in first_row_pixels.iter_mut().zip(src_row.iter()) {
+                    *dst_px = pack_pixel_bytes(*src_px, swap_rb);
+                }
+            } else {
+                for (sx, src_px) in src_row.iter().enumerate() {
+                    let packed = pack_pixel_bytes(*src_px, swap_rb);
+                    first_row_pixels[sx * scale..(sx + 1) * scale].fill(packed);
                 }
             }
         }
+        for dy in 1..scale {
+            let target_start = first_dst_row_start + dy * dst_row_bytes;
+            dst.copy_within(
+                first_dst_row_start..first_dst_row_start + dst_row_bytes,
+                target_start,
+            );
+        }
     }
 
-    dst_rgba
-}
-
-/// Encodes an RGBA pixel buffer into a standard 8-bit RGBA PNG using uncompressed DEFLATE blocks.
-pub fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, SpriteError> {
-    if width == 0
-        || height == 0
-        || width > MAX_UPSCALED_SPRITE_DIM
-        || height > MAX_UPSCALED_SPRITE_DIM
-    {
-        return Err(SpriteError::InvalidDimensions { width, height });
-    }
-    let expected_len = checked_rgba_byte_len(width, height)?;
-    if rgba.len() != expected_len {
-        return Err(SpriteError::BufferLengthMismatch {
-            expected: expected_len,
-            actual: rgba.len(),
-        });
-    }
-
-    Ok(encode_rgba_png_unchecked(rgba, width, height))
-}
-
-fn encode_rgba_png_unchecked(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
-    let row_bytes = width as usize * RGBA_BYTES_PER_PIXEL;
-    let raw_scanlines_len = height as usize * (row_bytes + 1);
-    let mut scanlines = Vec::with_capacity(raw_scanlines_len);
-    for row in rgba.chunks_exact(row_bytes) {
-        scanlines.push(PNG_SCANLINE_FILTER_NONE);
-        scanlines.extend_from_slice(row);
-    }
-
-    let zlib_payload = wrap_zlib_uncompressed(&scanlines);
-
-    let mut ihdr = Vec::with_capacity(PNG_IHDR_PAYLOAD_LEN);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(PNG_BIT_DEPTH_8);
-    ihdr.push(PNG_COLOR_TYPE_RGBA);
-    ihdr.push(PNG_COMPRESSION_DEFLATE);
-    ihdr.push(PNG_FILTER_METHOD_ADAPTIVE);
-    ihdr.push(PNG_INTERLACE_NONE);
-
-    let mut png =
-        Vec::with_capacity(PNG_SIGNATURE.len() + PNG_FRAMING_OVERHEAD_BYTES + zlib_payload.len());
-    png.extend_from_slice(&PNG_SIGNATURE);
-    append_png_chunk(&mut png, *b"IHDR", &ihdr);
-    append_png_chunk(&mut png, *b"IDAT", &zlib_payload);
-    append_png_chunk(&mut png, *b"IEND", &[]);
-    png
+    dst
 }
 
 fn checked_rgba_byte_len(width: u32, height: u32) -> Result<usize, SpriteError> {
@@ -592,65 +588,6 @@ fn checked_rgba_byte_len(width: u32, height: u32) -> Result<usize, SpriteError> 
     w.checked_mul(h)
         .and_then(|pixels| pixels.checked_mul(RGBA_BYTES_PER_PIXEL))
         .ok_or(SpriteError::ArithmeticOverflow)
-}
-
-fn wrap_zlib_uncompressed(data: &[u8]) -> Vec<u8> {
-    let block_count = data.len().div_ceil(MAX_DEFLATE_STORED_BLOCK_LEN).max(1);
-    let mut out = Vec::with_capacity(2 + data.len() + block_count * 5 + 4);
-    out.extend_from_slice(&ZLIB_HEADER_UNCOMPRESSED);
-
-    if data.is_empty() {
-        out.push(0x01);
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&(!0u16).to_le_bytes());
-    } else {
-        let mut chunks = data.chunks(MAX_DEFLATE_STORED_BLOCK_LEN).peekable();
-        while let Some(chunk) = chunks.next() {
-            let is_final = chunks.peek().is_none();
-            // Chunk length is bounded by MAX_DEFLATE_STORED_BLOCK_LEN == u16::MAX.
-            let block_len = u16::try_from(chunk.len()).unwrap_or(u16::MAX);
-            out.push(u8::from(is_final));
-            out.extend_from_slice(&block_len.to_le_bytes());
-            out.extend_from_slice(&(!block_len).to_le_bytes());
-            out.extend_from_slice(chunk);
-        }
-    }
-
-    let adler = adler32(data);
-    out.extend_from_slice(&adler.to_be_bytes());
-    out
-}
-
-fn append_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
-    // Validated sprite PNG chunks (<= 512x512 RGBA ~ 1 MiB) always fit comfortably inside u32::MAX.
-    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(&chunk_type);
-    out.extend_from_slice(data);
-    let crc = crc32_png(&chunk_type, data);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn adler32(bytes: &[u8]) -> u32 {
-    let mut s1: u32 = 1;
-    let mut s2: u32 = 0;
-    for &byte in bytes {
-        s1 = (s1 + u32::from(byte)) % ADLER32_MODULO;
-        s2 = (s2 + s1) % ADLER32_MODULO;
-    }
-    (s2 << 16) | s1
-}
-
-fn crc32_png(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in chunk_type.iter().chain(data.iter()) {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (CRC32_POLYNOMIAL & mask);
-        }
-    }
-    !crc
 }
 
 // ---------------------------------------------------------------------------

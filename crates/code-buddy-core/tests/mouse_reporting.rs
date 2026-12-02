@@ -1,18 +1,22 @@
 #![cfg(feature = "sim")]
 
 use code_buddy_core::{
-    CellSemanticContent, ClickCursorContext, ClickCursorTrigger, CockpitRuntime, CoreError, Host,
-    HostId, KeyModifiers, MAX_ALT_SCROLL_STEPS, MAX_CLICK_CURSOR_ARROW_STEPS, SimSessionBackend,
-    SimTerminalBackend, TerminalBackend, TerminalCell, TerminalCellPoint, TerminalCellStyle,
-    TerminalCursor, TerminalEvent, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent,
-    TerminalMouseFormat, TerminalMouseSurface, TerminalMouseTrackingMode, TerminalPalette,
-    TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot, encode_alt_scroll_bytes,
-    encode_mouse_event_pure, plan_click_to_cursor_bytes,
+    CellGlyph, CellSemanticContent, ClickCursorContext, ClickCursorTrigger, CockpitRuntime,
+    CoreError, Host, HostId, KeyModifiers, MAX_ALT_SCROLL_STEPS, MAX_CLICK_CURSOR_ARROW_STEPS,
+    SimSessionBackend, SimTerminalBackend, TerminalBackend, TerminalCell, TerminalCellPoint,
+    TerminalCellStyle, TerminalCursor, TerminalEvent, TerminalMouseAction, TerminalMouseButton,
+    TerminalMouseEvent, TerminalMouseFormat, TerminalMouseSurface, TerminalMouseTrackingMode,
+    TerminalPalette, TerminalRowMeta, TerminalScroll, TerminalSize, TerminalSnapshot,
+    encode_alt_scroll_bytes, encode_mouse_event_pure, plan_click_to_cursor_bytes,
 };
 
 fn make_cell(text: &str, display_width: u8, semantic_content: CellSemanticContent) -> TerminalCell {
+    let glyph = text
+        .chars()
+        .next()
+        .map_or(CellGlyph::EMPTY, CellGlyph::from_char);
     TerminalCell {
-        text: text.to_string(),
+        glyph,
         style: TerminalCellStyle::default(),
         display_width,
         semantic_content,
@@ -24,31 +28,38 @@ fn make_snapshot_from_rows(
     cols: usize,
     cursor: TerminalCursor,
 ) -> TerminalSnapshot {
-    let rows_data = rows
-        .into_iter()
-        .map(|(text, wrapped)| {
-            let mut cells = Vec::with_capacity(cols);
-            for ch in text.chars() {
-                if cells.len() >= cols {
-                    break;
-                }
-                if ch == ' ' {
-                    cells.push(TerminalCell::blank());
-                } else {
-                    cells.push(make_cell(&ch.to_string(), 1, CellSemanticContent::Output));
-                }
+    let row_count = rows.len();
+    let mut cells = Vec::with_capacity(row_count * cols);
+    let mut row_meta = Vec::with_capacity(row_count);
+    for (text, wrapped) in rows {
+        let mut pushed = 0usize;
+        for ch in text.chars() {
+            if pushed >= cols {
+                break;
             }
-            while cells.len() < cols {
+            if ch == ' ' {
                 cells.push(TerminalCell::blank());
+            } else {
+                cells.push(TerminalCell::from_char(ch, TerminalCellStyle::default(), 1));
             }
-            TerminalRow { cells, wrapped }
-        })
-        .collect::<Vec<_>>();
+            pushed += 1;
+        }
+        while pushed < cols {
+            cells.push(TerminalCell::blank());
+            pushed += 1;
+        }
+        row_meta.push(TerminalRowMeta {
+            wrapped,
+            ..TerminalRowMeta::default()
+        });
+    }
 
     TerminalSnapshot {
         cols: cols as u16,
-        rows: rows_data.len() as u16,
-        rows_data,
+        rows: row_count as u16,
+        cells,
+        row_meta,
+        graphemes: Vec::new(),
         cursor,
         palette: TerminalPalette::default(),
     }
@@ -92,17 +103,7 @@ impl TerminalBackend for MinimalMockTerminal {
     }
 
     fn snapshot(&mut self) -> Result<TerminalSnapshot, CoreError> {
-        Ok(TerminalSnapshot {
-            cols: self.size.cols(),
-            rows: self.size.rows(),
-            rows_data: Vec::new(),
-            cursor: TerminalCursor {
-                col: 0,
-                row: 0,
-                visible: false,
-            },
-            palette: TerminalPalette::default(),
-        })
+        Ok(TerminalSnapshot::blank(self.size.cols(), self.size.rows()))
     }
 
     fn scroll_viewport(&mut self, _scroll: TerminalScroll) -> Result<(), CoreError> {
@@ -583,21 +584,20 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
     let wide_snapshot = TerminalSnapshot {
         cols: 10,
         rows: 1,
-        rows_data: vec![TerminalRow {
-            cells: vec![
-                make_cell("$", 1, CellSemanticContent::Output),
-                TerminalCell::blank(),
-                make_cell("漢", 2, CellSemanticContent::Output),
-                make_cell("", 0, CellSemanticContent::Output),
-                make_cell("字", 2, CellSemanticContent::Output),
-                make_cell("", 0, CellSemanticContent::Output),
-                make_cell("a", 1, CellSemanticContent::Output),
-                TerminalCell::blank(),
-                TerminalCell::blank(),
-                TerminalCell::blank(),
-            ],
-            wrapped: false,
-        }],
+        cells: vec![
+            make_cell("$", 1, CellSemanticContent::Output),
+            TerminalCell::blank(),
+            make_cell("漢", 2, CellSemanticContent::Output),
+            make_cell("", 0, CellSemanticContent::Output),
+            make_cell("字", 2, CellSemanticContent::Output),
+            make_cell("", 0, CellSemanticContent::Output),
+            make_cell("a", 1, CellSemanticContent::Output),
+            TerminalCell::blank(),
+            TerminalCell::blank(),
+            TerminalCell::blank(),
+        ],
+        row_meta: vec![TerminalRowMeta::default()],
+        graphemes: Vec::new(),
         cursor: TerminalCursor {
             col: 7,
             row: 0,
@@ -633,26 +633,24 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
     let spacer_head_snapshot = TerminalSnapshot {
         cols: 4,
         rows: 2,
-        rows_data: vec![
-            TerminalRow {
-                cells: vec![
-                    make_cell("a", 1, CellSemanticContent::Output),
-                    make_cell("b", 1, CellSemanticContent::Output),
-                    make_cell("c", 1, CellSemanticContent::Output),
-                    make_cell("", 0, CellSemanticContent::Output),
-                ],
-                wrapped: true,
-            },
-            TerminalRow {
-                cells: vec![
-                    make_cell("漢", 2, CellSemanticContent::Output),
-                    make_cell("", 0, CellSemanticContent::Output),
-                    make_cell("z", 1, CellSemanticContent::Output),
-                    TerminalCell::blank(),
-                ],
-                wrapped: false,
-            },
+        cells: vec![
+            make_cell("a", 1, CellSemanticContent::Output),
+            make_cell("b", 1, CellSemanticContent::Output),
+            make_cell("c", 1, CellSemanticContent::Output),
+            make_cell("", 0, CellSemanticContent::Output),
+            make_cell("漢", 2, CellSemanticContent::Output),
+            make_cell("", 0, CellSemanticContent::Output),
+            make_cell("z", 1, CellSemanticContent::Output),
+            TerminalCell::blank(),
         ],
+        row_meta: vec![
+            TerminalRowMeta {
+                wrapped: true,
+                ..TerminalRowMeta::default()
+            },
+            TerminalRowMeta::default(),
+        ],
+        graphemes: Vec::new(),
         cursor: TerminalCursor {
             col: 3,
             row: 1,
@@ -672,31 +670,30 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
     let osc133_snapshot = TerminalSnapshot {
         cols: 20,
         rows: 1,
-        rows_data: vec![TerminalRow {
-            cells: vec![
-                make_cell("$", 1, CellSemanticContent::Prompt),
-                make_cell("", 1, CellSemanticContent::Prompt),
-                make_cell("e", 1, CellSemanticContent::Input),
-                make_cell("c", 1, CellSemanticContent::Input),
-                make_cell("h", 1, CellSemanticContent::Input),
-                make_cell("o", 1, CellSemanticContent::Input),
-                TerminalCell::blank(),
-                TerminalCell::blank(),
-                TerminalCell::blank(),
-                TerminalCell::blank(),
-                TerminalCell::blank(),
-                TerminalCell::blank(),
-                TerminalCell::blank(),
-                TerminalCell::blank(),
-                TerminalCell::blank(),
-                make_cell("1", 1, CellSemanticContent::Prompt),
-                make_cell("2", 1, CellSemanticContent::Prompt),
-                make_cell(":", 1, CellSemanticContent::Prompt),
-                make_cell("0", 1, CellSemanticContent::Prompt),
-                make_cell("0", 1, CellSemanticContent::Prompt),
-            ],
-            wrapped: false,
-        }],
+        cells: vec![
+            make_cell("$", 1, CellSemanticContent::Prompt),
+            make_cell("", 1, CellSemanticContent::Prompt),
+            make_cell("e", 1, CellSemanticContent::Input),
+            make_cell("c", 1, CellSemanticContent::Input),
+            make_cell("h", 1, CellSemanticContent::Input),
+            make_cell("o", 1, CellSemanticContent::Input),
+            TerminalCell::blank(),
+            TerminalCell::blank(),
+            TerminalCell::blank(),
+            TerminalCell::blank(),
+            TerminalCell::blank(),
+            TerminalCell::blank(),
+            TerminalCell::blank(),
+            TerminalCell::blank(),
+            TerminalCell::blank(),
+            make_cell("1", 1, CellSemanticContent::Prompt),
+            make_cell("2", 1, CellSemanticContent::Prompt),
+            make_cell(":", 1, CellSemanticContent::Prompt),
+            make_cell("0", 1, CellSemanticContent::Prompt),
+            make_cell("0", 1, CellSemanticContent::Prompt),
+        ],
+        row_meta: vec![TerminalRowMeta::default()],
+        graphemes: Vec::new(),
         cursor: TerminalCursor {
             col: 4,
             row: 0,
@@ -724,23 +721,22 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decck
     let empty_prompt_with_rprompt = TerminalSnapshot {
         cols: 12,
         rows: 1,
-        rows_data: vec![TerminalRow {
-            cells: vec![
-                make_cell("$", 1, CellSemanticContent::Prompt),
-                make_cell("", 1, CellSemanticContent::Prompt),
-                TerminalCell::blank(),
-                TerminalCell::blank(),
-                TerminalCell::blank(),
-                TerminalCell::blank(),
-                TerminalCell::blank(),
-                make_cell("1", 1, CellSemanticContent::Prompt),
-                make_cell("2", 1, CellSemanticContent::Prompt),
-                make_cell(":", 1, CellSemanticContent::Prompt),
-                make_cell("0", 1, CellSemanticContent::Prompt),
-                make_cell("0", 1, CellSemanticContent::Prompt),
-            ],
-            wrapped: false,
-        }],
+        cells: vec![
+            make_cell("$", 1, CellSemanticContent::Prompt),
+            make_cell("", 1, CellSemanticContent::Prompt),
+            TerminalCell::blank(),
+            TerminalCell::blank(),
+            TerminalCell::blank(),
+            TerminalCell::blank(),
+            TerminalCell::blank(),
+            make_cell("1", 1, CellSemanticContent::Prompt),
+            make_cell("2", 1, CellSemanticContent::Prompt),
+            make_cell(":", 1, CellSemanticContent::Prompt),
+            make_cell("0", 1, CellSemanticContent::Prompt),
+            make_cell("0", 1, CellSemanticContent::Prompt),
+        ],
+        row_meta: vec![TerminalRowMeta::default()],
+        graphemes: Vec::new(),
         cursor: TerminalCursor {
             col: 2,
             row: 0,

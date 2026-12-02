@@ -445,6 +445,100 @@ fn frame_signature_tracks_animation_and_rendered_attributes_and_stays_quiet_for_
 }
 
 #[test]
+fn frame_signature_matches_full_projection_for_custom_sprites_tickets_truncation_and_remote_badges()
+-> TestResult {
+    let mut controller = build_controller_with_local_and_remote_hosts()?;
+    let local_id = HostId::new("mbp");
+    let remote_id = HostId::new("mini");
+
+    let s_ticket = controller.create_session(&local_id, "ticket-work".into(), None)?;
+    let ticket_id = TicketId::new("constdecimalserrno/code-buddy#27");
+    controller.sync_tickets(vec![Ticket {
+        id: ticket_id.clone(),
+        number: 27,
+        repository: "constdecimalserrno/code-buddy".into(),
+        title: "Long multi-byte ticket title — café 🚀".into(),
+        state: TicketState::Active,
+        linked_session_id: None,
+    }]);
+    controller.link_session_to_ticket(
+        s_ticket,
+        ticket_id,
+        Some("#27 — Long multi-byte ticket title — café 🚀".into()),
+    )?;
+
+    let s_remote_custom = controller.create_session(
+        &remote_id,
+        "remote-custom".into(),
+        Some("/Volumes/Tabletop/Office/very-long-project-name-exceeding-pill".into()),
+    )?;
+    controller.set_session_status(s_remote_custom, SessionStatus::NeedsAttention)?;
+
+    let mut buddy_controller = BuddyStateController::new();
+    buddy_controller.set_custom_sprite(
+        s_remote_custom,
+        MAX_CUSTOM_SPRITE_DIM,
+        MAX_CUSTOM_SPRITE_DIM,
+        vec![0x5Au8; (MAX_CUSTOM_SPRITE_DIM * MAX_CUSTOM_SPRITE_DIM * 4) as usize],
+    )?;
+    buddy_controller.set_note(
+        s_remote_custom,
+        Some("Custom override note with café 🚀".into()),
+    )?;
+
+    let reference_signature = |now_ms: u64| -> u64 {
+        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0100_0000_01b3;
+        let fold_bytes = |mut h: u64, bytes: &[u8]| -> u64 {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(PRIME);
+            }
+            h
+        };
+        let fold_u64 = |h: u64, v: u64| fold_bytes(h, &v.to_le_bytes());
+        let fold_str = |h: u64, s: &str| fold_bytes(fold_u64(h, s.len() as u64), s.as_bytes());
+        let fold_opt = |h: u64, opt: Option<&str>| match opt {
+            None => fold_bytes(h, &[0]),
+            Some(s) => fold_str(fold_bytes(h, &[1]), s),
+        };
+
+        let views = buddy_controller.project_buddies(&controller, now_ms);
+        let mut h = fold_u64(OFFSET, views.len() as u64);
+        for view in &views {
+            h = fold_u64(h, view.session_id.raw());
+            h = fold_u64(h, view.pose.index() as u64);
+            let frame = if view.custom_sprite.is_some() {
+                0
+            } else {
+                view.frame_index as u64
+            };
+            h = fold_u64(h, frame);
+            h = fold_u64(h, species_index(view.species) as u64);
+            match view.custom_sprite.as_ref() {
+                None => h = fold_bytes(h, &[0]),
+                Some(grid) => h = fold_u64(fold_bytes(h, &[1]), grid.content_hash()),
+            }
+            h = fold_u64(h, u64::from(view.is_active));
+            h = fold_u64(h, u64::from(view.unread_attention));
+            h = fold_str(h, &view.pill_label);
+            h = fold_opt(h, view.note.as_deref());
+            h = fold_opt(h, view.lid_safe_badge.as_deref());
+        }
+        h
+    };
+
+    for now_ms in [0, 125, 250, 500, 1_000] {
+        assert_eq!(
+            buddy_controller.frame_signature(&controller, now_ms),
+            reference_signature(now_ms),
+            "zero-alloc frame_signature diverged from full projection at {now_ms}ms"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn next_frame_deadline_ms_returns_exact_pose_boundaries_and_none_for_empty_or_custom_only()
 -> TestResult {
     let mut controller = build_controller_with_local_and_remote_hosts()?;

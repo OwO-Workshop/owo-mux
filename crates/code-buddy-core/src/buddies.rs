@@ -1,9 +1,17 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use crate::controller::CockpitController;
 use crate::domain::{BuddySpecies, Session, SessionId, SessionStatus};
-use crate::power::lid_safe_badge_label;
+use crate::power::{
+    LID_SAFE_BADGE_PREFIX, LID_SAFE_BADGE_SUFFIX, lid_safe_badge_host_name, lid_safe_badge_label,
+};
+
+/// Single Unicode horizontal ellipsis appended when Buddy labels or notes exceed their character cap.
+const ELLIPSIS_CHAR: char = '\u{2026}';
+/// UTF-8 string slice matching `ELLIPSIS_CHAR` (`RULE-027`).
+const ELLIPSIS_UTF8: &str = "\u{2026}";
 
 /// Maximum number of deterministic animation frames cycled per built-in Buddy pose (`pets.png` has 8 frames; `LilCoach` has 7).
 pub const BUDDY_ANIMATION_FRAME_COUNT: usize = 8;
@@ -120,8 +128,8 @@ pub struct CustomSpriteGrid {
     width: u32,
     /// Validated vertical pixel count (`1..=MAX_CUSTOM_SPRITE_DIM`).
     height: u32,
-    /// Tightly packed RGBA8 pixel bytes (`width * height * 4` bytes).
-    rgba: Vec<u8>,
+    /// Tightly packed RGBA8 pixel bytes (`width * height * 4` bytes) shared cheaply across Buddy frame projections.
+    rgba: Arc<[u8]>,
     /// Precomputed 64-bit FNV-1a hash of `(width, height, rgba)` for renderer texture cache keys.
     content_hash: u64,
 }
@@ -159,7 +167,7 @@ impl CustomSpriteGrid {
         Ok(Self {
             width,
             height,
-            rgba,
+            rgba: Arc::from(rgba),
             content_hash: hash,
         })
     }
@@ -357,24 +365,33 @@ impl BuddyStateController {
 
     /// Computes a deterministic hash of every visible Buddy attribute and animation frame at `now_ms`.
     ///
-    /// Shares projection logic with `project_buddies` (`RULE-027`) so GPUI repaints whenever any
-    /// rendered field changes, while staying silent between animation frames and for static custom sprites.
+    /// Shares projection logic with `project_buddies` (`RULE-027`) without cloning `CustomSpriteGrid`
+    /// RGBA buffers or allocating per-Session strings, so 60 Hz polling stays zero-alloc.
     pub fn frame_signature(&self, controller: &CockpitController, now_ms: u64) -> u64 {
         let active_id = controller.active_session_id();
         let mut hash = fnv1a_u64(FNV1A_OFFSET_BASIS, controller.sessions().len() as u64);
         for session in controller.sessions() {
-            let view = self.project_single_buddy(controller, session, active_id, now_ms);
-            hash = fnv1a_u64(hash, view.session_id.raw());
-            hash = fnv1a_u64(hash, view.pose.index() as u64);
-            // Static custom sprites do not animate across frames, so pin frame to 0 to avoid idle repaints.
-            let effective_frame = if view.custom_sprite.is_some() {
+            let buddy = controller.buddy_for_session(session.id);
+            let (species, custom_grid) = self.resolve_species_and_custom_grid(buddy, session.id);
+            let pose = pose_for_status(session.status);
+            let effective_frame = if custom_grid.is_some() {
                 0
             } else {
-                view.frame_index as u64
+                frame_index_for_session(species, session.id, pose, now_ms) as u64
             };
+            let pill_source = resolve_pill_label_source(session);
+            let note_source = self.resolve_note_source(buddy, session.id, pill_source);
+            let lid_safe_host = controller
+                .hosts()
+                .iter()
+                .find(|host| host.id == session.host_id)
+                .and_then(lid_safe_badge_host_name);
+
+            hash = fnv1a_u64(hash, session.id.raw());
+            hash = fnv1a_u64(hash, pose.index() as u64);
             hash = fnv1a_u64(hash, effective_frame);
-            hash = fnv1a_u64(hash, species_index(view.species) as u64);
-            match view.custom_sprite.as_ref() {
+            hash = fnv1a_u64(hash, species_index(species) as u64);
+            match custom_grid {
                 None => {
                     hash = fnv1a_bytes(hash, &[0]);
                 }
@@ -383,13 +400,50 @@ impl BuddyStateController {
                     hash = fnv1a_u64(hash, grid.content_hash());
                 }
             }
-            hash = fnv1a_u64(hash, u64::from(view.is_active));
-            hash = fnv1a_u64(hash, u64::from(view.unread_attention));
-            hash = fnv1a_str(hash, &view.pill_label);
-            hash = fnv1a_opt_str(hash, view.note.as_deref());
-            hash = fnv1a_opt_str(hash, view.lid_safe_badge.as_deref());
+            hash = fnv1a_u64(hash, u64::from(active_id == Some(session.id)));
+            hash = fnv1a_u64(hash, u64::from(session.unread_attention));
+            hash = fnv1a_truncated_str(hash, pill_source, MAX_PILL_LABEL_CHARS);
+            hash = fnv1a_opt_truncated_str(hash, note_source, MAX_BUDDY_NOTE_DISPLAY_CHARS);
+            hash = fnv1a_lid_safe_badge(hash, lid_safe_host);
         }
         hash
+    }
+
+    /// Resolves the effective built-in species and optional borrowed custom sprite grid for `session_id`.
+    fn resolve_species_and_custom_grid(
+        &self,
+        buddy: Option<&crate::domain::Buddy>,
+        session_id: SessionId,
+    ) -> (BuddySpecies, Option<&CustomSpriteGrid>) {
+        let assigned_species = buddy.map_or(BuddySpecies::Mumbo, |b| b.species);
+        match self
+            .customizations
+            .get(&session_id)
+            .and_then(|c| c.sprite_override.as_ref())
+        {
+            Some(BuddySpriteOverride::Species(override_species)) => (*override_species, None),
+            Some(BuddySpriteOverride::CustomGrid(grid)) => (assigned_species, Some(grid)),
+            None => (assigned_species, None),
+        }
+    }
+
+    /// Resolves the trimmed, redundant-ticket-stripped display note slice before truncation.
+    fn resolve_note_source<'a>(
+        &'a self,
+        buddy: Option<&'a crate::domain::Buddy>,
+        session_id: SessionId,
+        pill_source: &str,
+    ) -> Option<&'a str> {
+        match self
+            .customizations
+            .get(&session_id)
+            .and_then(|customization| customization.note_override.as_deref())
+        {
+            Some(override_note) => resolve_display_note_source(override_note, None),
+            None => buddy
+                .and_then(|buddy_state| buddy_state.note.as_deref())
+                .and_then(|raw_note| resolve_display_note_source(raw_note, Some(pill_source))),
+        }
     }
 
     /// Returns the earliest monotonic millisecond timestamp at which any built-in Buddy advances its animation frame.
@@ -432,23 +486,14 @@ impl BuddyStateController {
         now_ms: u64,
     ) -> BuddyViewState {
         let buddy = controller.buddy_for_session(session.id);
-        let assigned_species = buddy.map_or(BuddySpecies::Mumbo, |b| b.species);
-        let customization = self.customizations.get(&session.id);
+        let (species, custom_grid) = self.resolve_species_and_custom_grid(buddy, session.id);
+        let custom_sprite = custom_grid.cloned();
 
-        let (species, custom_sprite) = match customization.and_then(|c| c.sprite_override.as_ref())
-        {
-            Some(BuddySpriteOverride::Species(override_species)) => (*override_species, None),
-            Some(BuddySpriteOverride::CustomGrid(grid)) => (assigned_species, Some(grid.clone())),
-            None => (assigned_species, None),
-        };
-
-        let pill_label = compact_pill_label(session);
-        let note = match customization.and_then(|c| c.note_override.as_deref()) {
-            Some(override_note) => compact_display_note(override_note, None),
-            None => buddy
-                .and_then(|b| b.note.as_deref())
-                .and_then(|raw_note| compact_display_note(raw_note, Some(&pill_label))),
-        };
+        let pill_source = resolve_pill_label_source(session);
+        let pill_label = truncate_with_ellipsis(pill_source, MAX_PILL_LABEL_CHARS);
+        let note = self
+            .resolve_note_source(buddy, session.id, pill_source)
+            .map(|src| truncate_with_ellipsis(src, MAX_BUDDY_NOTE_DISPLAY_CHARS));
 
         let pose = pose_for_status(session.status);
         let frame_index = frame_index_for_session(species, session.id, pose, now_ms);
@@ -562,32 +607,37 @@ pub fn parse_species_name(raw_name: &str) -> Result<BuddySpecies, BuddyError> {
 /// 2. Final directory component of `Session::working_directory` (project folder basename).
 /// 3. Fallback to `Session::title`.
 pub fn compact_pill_label(session: &Session) -> String {
+    truncate_with_ellipsis(resolve_pill_label_source(session), MAX_PILL_LABEL_CHARS)
+}
+
+/// Resolves the un-truncated borrowed label slice underlying `compact_pill_label` without allocating.
+fn resolve_pill_label_source(session: &Session) -> &str {
     if let Some(ticket_id) = session.linked_ticket_id.as_ref() {
         let compact_ticket = compact_ticket_tag(ticket_id.as_str());
         if !compact_ticket.is_empty() {
-            return truncate_with_ellipsis(&compact_ticket, MAX_PILL_LABEL_CHARS);
+            return compact_ticket;
         }
     }
 
     if let Some(working_dir) = session.working_directory.as_deref()
         && let Some(project_name) = extract_project_basename(working_dir)
     {
-        return truncate_with_ellipsis(project_name, MAX_PILL_LABEL_CHARS);
+        return project_name;
     }
 
-    truncate_with_ellipsis(session.title.trim(), MAX_PILL_LABEL_CHARS)
+    session.title.trim()
 }
 
-/// Extracts the `#number` suffix from a canonical Ticket identifier (`owner/repo#13` -> `#13`), falling back to the trimmed raw string.
-fn compact_ticket_tag(raw_ticket_id: &str) -> String {
+/// Extracts the `#number` suffix from a canonical Ticket identifier (`owner/repo#13` -> `#13`), falling back to the trimmed raw slice.
+fn compact_ticket_tag(raw_ticket_id: &str) -> &str {
     let trimmed = raw_ticket_id.trim();
     if let Some(hash_index) = trimmed.rfind('#') {
         let suffix = &trimmed[hash_index..];
         if suffix.len() > 1 {
-            return suffix.to_string();
+            return suffix;
         }
     }
-    trimmed.to_string()
+    trimmed
 }
 
 /// Returns the final non-empty path component of `path` across Unix (`/`) and Windows (`\`) separators.
@@ -599,34 +649,61 @@ fn extract_project_basename(path: &str) -> Option<&str> {
         .filter(|segment| !segment.is_empty())
 }
 
-/// Trims `raw_note`, strips a redundant leading `#ticket` prefix if present, and truncates to `MAX_BUDDY_NOTE_DISPLAY_CHARS`.
-fn compact_display_note(raw_note: &str, redundant_ticket_prefix: Option<&str>) -> Option<String> {
+/// Trims `raw_note` and strips a redundant leading `#ticket` prefix matching the rendered pill label without allocating.
+fn resolve_display_note_source<'a>(
+    raw_note: &'a str,
+    redundant_pill_source: Option<&str>,
+) -> Option<&'a str> {
     let mut trimmed = raw_note.trim();
-    if let Some(prefix) = redundant_ticket_prefix
-        && prefix.starts_with('#')
-        && let Some(rest) = trimmed.strip_prefix(prefix)
+    if let Some(pill_source) = redundant_pill_source
+        && pill_source.starts_with('#')
     {
-        trimmed = rest.trim_start_matches([' ', ':', '-', '\u{2014}', '\u{2013}']);
+        let (prefix_slice, truncated) = truncate_parts(pill_source, MAX_PILL_LABEL_CHARS);
+        let stripped = if truncated {
+            trimmed
+                .strip_prefix(prefix_slice)
+                .and_then(|rest| rest.strip_prefix(ELLIPSIS_CHAR))
+        } else {
+            trimmed.strip_prefix(prefix_slice)
+        };
+        if let Some(rest) = stripped {
+            trimmed = rest.trim_start_matches([' ', ':', '-', '\u{2014}', '\u{2013}']);
+        }
     }
     if trimmed.is_empty() {
         return None;
     }
-    Some(truncate_with_ellipsis(
-        trimmed,
-        MAX_BUDDY_NOTE_DISPLAY_CHARS,
-    ))
+    Some(trimmed)
+}
+
+/// Computes the kept UTF-8 prefix slice and whether a trailing `…` ellipsis is required for `max_chars`.
+///
+/// Clamps `keep_chars` to `0` when `max_chars == 0` so non-empty labels degrade cleanly to an ellipsis without underflow.
+fn truncate_parts(label: &str, max_chars: usize) -> (&str, bool) {
+    let keep_chars = max_chars.saturating_sub(1);
+    let mut keep_end_byte = label.len();
+    let mut count = 0usize;
+    for (byte_idx, _) in label.char_indices() {
+        if count == keep_chars {
+            keep_end_byte = byte_idx;
+        }
+        count += 1;
+        if count > max_chars {
+            return (&label[..keep_end_byte], true);
+        }
+    }
+    (label, false)
 }
 
 /// Truncates `label` to at most `max_chars` Unicode scalar values, appending `…` when characters were dropped.
 fn truncate_with_ellipsis(label: &str, max_chars: usize) -> String {
-    let char_count = label.chars().count();
-    if char_count <= max_chars {
-        return label.to_string();
+    let (prefix, needs_ellipsis) = truncate_parts(label, max_chars);
+    if !needs_ellipsis {
+        return prefix.to_string();
     }
-    // Reserve 1 char for the trailing ellipsis, clamping at 0 if max_chars is 0.
-    let keep_chars = max_chars.saturating_sub(1);
-    let mut truncated: String = label.chars().take(keep_chars).collect();
-    truncated.push('\u{2026}');
+    let mut truncated = String::with_capacity(prefix.len() + ELLIPSIS_UTF8.len());
+    truncated.push_str(prefix);
+    truncated.push(ELLIPSIS_CHAR);
     truncated
 }
 
@@ -635,19 +712,46 @@ fn fnv1a_u64(hash: u64, value: u64) -> u64 {
     fnv1a_bytes(hash, &value.to_le_bytes())
 }
 
-/// Folds a length-prefixed UTF-8 string into a running FNV-1a frame signature hash.
-fn fnv1a_str(hash: u64, text: &str) -> u64 {
-    let hash = fnv1a_u64(hash, text.len() as u64);
-    fnv1a_bytes(hash, text.as_bytes())
+/// Folds a truncated UTF-8 label into FNV-1a identically to `fnv1a_str(&truncate_with_ellipsis(...))` with zero allocations.
+fn fnv1a_truncated_str(hash: u64, label: &str, max_chars: usize) -> u64 {
+    let (prefix, needs_ellipsis) = truncate_parts(label, max_chars);
+    let total_len = prefix.len()
+        + if needs_ellipsis {
+            ELLIPSIS_UTF8.len()
+        } else {
+            0
+        };
+    let hash = fnv1a_u64(hash, total_len as u64);
+    let hash = fnv1a_bytes(hash, prefix.as_bytes());
+    if needs_ellipsis {
+        fnv1a_bytes(hash, ELLIPSIS_UTF8.as_bytes())
+    } else {
+        hash
+    }
 }
 
-/// Folds an optional string with a presence tag byte (`0` or `1`) into a running FNV-1a hash.
-fn fnv1a_opt_str(hash: u64, text: Option<&str>) -> u64 {
+/// Folds an optional truncated UTF-8 string with a presence tag byte (`0` or `1`) into FNV-1a with zero allocations.
+fn fnv1a_opt_truncated_str(hash: u64, text: Option<&str>, max_chars: usize) -> u64 {
     match text {
         None => fnv1a_bytes(hash, &[0]),
         Some(value) => {
             let hash = fnv1a_bytes(hash, &[1]);
-            fnv1a_str(hash, value)
+            fnv1a_truncated_str(hash, value, max_chars)
+        }
+    }
+}
+
+/// Folds an optional `Lid-safe (<host>)` badge into FNV-1a identically to `lid_safe_badge_label` with zero allocations.
+fn fnv1a_lid_safe_badge(hash: u64, host_name: Option<&str>) -> u64 {
+    match host_name {
+        None => fnv1a_bytes(hash, &[0]),
+        Some(name) => {
+            let total_len = LID_SAFE_BADGE_PREFIX.len() + name.len() + LID_SAFE_BADGE_SUFFIX.len();
+            let hash = fnv1a_bytes(hash, &[1]);
+            let hash = fnv1a_u64(hash, total_len as u64);
+            let hash = fnv1a_bytes(hash, LID_SAFE_BADGE_PREFIX.as_bytes());
+            let hash = fnv1a_bytes(hash, name.as_bytes());
+            fnv1a_bytes(hash, LID_SAFE_BADGE_SUFFIX.as_bytes())
         }
     }
 }

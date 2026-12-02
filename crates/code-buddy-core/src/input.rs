@@ -632,10 +632,10 @@ pub fn plan_click_to_cursor_bytes(
 
     let cursor_row = usize::from(snapshot.cursor.row);
     let target_row = usize::from(target.row);
-    let cursor_row_data = snapshot.rows_data.get(cursor_row)?;
-    let target_row_data = snapshot.rows_data.get(target_row)?;
-    if usize::from(snapshot.cursor.col) >= cursor_row_data.cells.len()
-        || usize::from(target.col) >= target_row_data.cells.len()
+    let cursor_row_cells = snapshot.row_cells(cursor_row)?;
+    let target_row_cells = snapshot.row_cells(target_row)?;
+    if usize::from(snapshot.cursor.col) >= cursor_row_cells.len()
+        || usize::from(target.col) >= target_row_cells.len()
     {
         return None;
     }
@@ -660,13 +660,13 @@ pub fn plan_click_to_cursor_bytes(
     let mut exact_target_index: Option<usize> = None;
 
     for row_idx in top_row..=bottom_row {
-        let Some(row) = snapshot.rows_data.get(row_idx) else {
+        let Some(row_cells) = snapshot.row_cells(row_idx) else {
             continue;
         };
         let Ok(row_u16) = u16::try_from(row_idx) else {
             continue;
         };
-        for (col_idx, cell) in row.cells.iter().enumerate() {
+        for (col_idx, cell) in row_cells.iter().enumerate() {
             if cell.display_width == 0 {
                 continue;
             }
@@ -680,7 +680,7 @@ pub fn plan_click_to_cursor_bytes(
             let current_index = flat_cells.len();
             flat_cells.push(LogicalLineCell {
                 point: cell_point,
-                is_blank: is_blank_cell(cell),
+                is_blank: is_blank_cell(snapshot, cell),
                 semantic: cell.semantic_content,
             });
             if cell_point == cursor_point {

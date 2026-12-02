@@ -1,7 +1,9 @@
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -13,7 +15,7 @@ use code_buddy_core::{
     CockpitStateSnapshot, CodeBuddyConfig, ControlCommand, ControlError, CoreError, CycleDirection,
     DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget, Host,
     HostConnectionStatus, HostId, HostKind, JsonValue, KeepAliveController, KeyModifiers,
-    LayoutPreset, McpConfig, McpPolicy, PanelSlot, PersistedSession, PopoverAction,
+    LayoutPreset, McpConfig, McpPolicy, PanelSlot, PersistedSession, PopoverAction, PumpOutcome,
     RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
     SessionStatus, SmartCopyTarget, TerminalBackend, TerminalKeyInput, TerminalMouseAction,
     TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
@@ -62,10 +64,11 @@ use crate::remote_tmux::{
 };
 use crate::sidebar_rename::{InlineRenameOutcome, InlineSessionRename};
 use crate::terminal_canvas::{
-    TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, TerminalContextMenuState, TerminalSelectionState,
-    clamp_menu_origin, compute_terminal_size_from_pixels, estimate_terminal_context_menu_height,
-    measure_cell_width, paint_terminal_snapshot, resolve_cmd_click_open_url,
-    resolve_cmd_shift_c_copy_text, resolve_selected_copy_text,
+    ShapedRowCache, TERMINAL_FONT_SIZE_PX, TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX,
+    TerminalContextMenuState, TerminalSelectionState, clamp_menu_origin,
+    compute_terminal_size_from_pixels, estimate_terminal_context_menu_height, measure_cell_width,
+    paint_terminal_snapshot, resolve_cmd_click_open_url, resolve_cmd_shift_c_copy_text,
+    resolve_selected_copy_text,
 };
 use crate::theme::{
     ResizeDividerMouseDownOutcome, RightPanelResizeState, SIDEBAR_CONTEXT_MENU_HEIGHT_PX,
@@ -153,10 +156,14 @@ pub struct CockpitShell {
     power_probe_in_flight: bool,
     /// GPUI focus handle kept on the shell root so terminal keystrokes and shortcuts route reliably.
     focus_handle: FocusHandle,
-    /// Cached `TerminalSnapshot` for the active Session, refreshed only when `snapshot_dirty` or resized.
-    cached_snapshot: Option<TerminalSnapshot>,
-    /// Marks `cached_snapshot` stale after PTY output, resize, input, scroll, or Session switches.
+    /// Cached shared `Arc<TerminalSnapshot>` for the active Session, refreshed only when `snapshot_dirty` or resized.
+    cached_snapshot: Option<Arc<TerminalSnapshot>>,
+    /// Marks `cached_snapshot` stale after active-Session PTY output, resize, input, scroll, or Session switches.
     snapshot_dirty: bool,
+    /// Cached `(scale_factor_bits, font_size_bits, measured_cell_width)` avoiding per-frame CoreText `"M"` shaping.
+    cached_cell_width: Option<(u32, u32, Pixels)>,
+    /// Bounded per-`RowId` GPUI `ShapedLine` cache shared with the terminal canvas paint closure.
+    shaped_row_cache: Rc<RefCell<ShapedRowCache>>,
     /// Cached terminal geometry, drag/click selection state, and right-click context menu anchor.
     terminal_selection: TerminalSelectionState,
     /// Active inline rename editor state for a Sidebar Session row, if any.
@@ -483,6 +490,8 @@ impl CockpitShell {
             focus_handle,
             cached_snapshot: None,
             snapshot_dirty: true,
+            cached_cell_width: None,
+            shaped_row_cache: Rc::new(RefCell::new(ShapedRowCache::new())),
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             sidebar_rename: None,
             sidebar_context_menu: None,
@@ -540,12 +549,15 @@ impl CockpitShell {
     fn pump_runtime_and_side_effects(&mut self, now_ms: u64, cx: &mut Context<Self>) -> bool {
         let mut should_notify = false;
         match self.poll_and_adopt_remote_events(now_ms) {
-            Ok(true) => {
-                self.snapshot_dirty = true;
-                should_notify = true;
-                self.check_sessions_cwd_dirty(now_ms);
+            Ok(outcome) => {
+                if outcome.active_terminal_dirty {
+                    self.snapshot_dirty = true;
+                }
+                if outcome.needs_ui_repaint() {
+                    should_notify = true;
+                    self.check_sessions_cwd_dirty(now_ms);
+                }
             }
-            Ok(false) => {}
             Err(err) => {
                 self.snapshot_dirty = true;
                 self.last_error = Some(err.to_string());
@@ -730,8 +742,9 @@ impl CockpitShell {
     }
 
     /// Adopts newly discovered local/remote `tmux` panes in saved order (rolling back on bind failure) and pumps all Session events at `now_ms`.
-    fn poll_and_adopt_remote_events(&mut self, now_ms: u64) -> Result<bool, CoreError> {
-        let mut changed = false;
+    fn poll_and_adopt_remote_events(&mut self, now_ms: u64) -> Result<PumpOutcome, CoreError> {
+        let active_before = self.runtime.controller().active_session_id();
+        let mut outcome = PumpOutcome::default();
         let mut adopted_any = false;
         let mut adopted_linked_ticket = false;
         let mut first_error: Option<CoreError> = None;
@@ -806,7 +819,7 @@ impl CockpitShell {
                             }
                         }
                         adopted_any = true;
-                        changed = true;
+                        outcome.chrome_dirty = true;
                     }
                 }
                 Err(err) => {
@@ -843,15 +856,20 @@ impl CockpitShell {
             self.sync_tickets_to_controller();
         }
         if adopted_any || pruned_any {
+            outcome.chrome_dirty = true;
             self.persist_sessions_now();
         }
+        if self.runtime.controller().active_session_id() != active_before {
+            outcome.active_terminal_dirty = true;
+        }
 
-        match self.runtime.pump_events_at(now_ms) {
+        match self.runtime.pump_events_detailed_at(now_ms) {
             Ok(pumped) => {
-                changed |= pumped;
+                outcome.active_terminal_dirty |= pumped.active_terminal_dirty;
+                outcome.chrome_dirty |= pumped.chrome_dirty;
+                outcome.background_output |= pumped.background_output;
             }
             Err(err) => {
-                changed = true;
                 if first_error.is_none() {
                     first_error = Some(err);
                 }
@@ -860,7 +878,7 @@ impl CockpitShell {
 
         match first_error {
             Some(err) => Err(err),
-            None => Ok(changed),
+            None => Ok(outcome),
         }
     }
 
@@ -3955,14 +3973,30 @@ impl CockpitShell {
         true
     }
 
-    /// Resizes the active PTY viewport to `bounds` when non-degenerate and returns the latest cached `TerminalSnapshot`.
+    /// Returns the cached monospace cell advance width, re-measuring via CoreText only on scale-factor or font-size changes.
+    fn cached_or_measure_cell_width(&mut self, window: &mut Window) -> Pixels {
+        let scale_bits = window.scale_factor().to_bits();
+        let font_bits = TERMINAL_FONT_SIZE_PX.to_bits();
+        if let Some((cached_scale, cached_font, width)) = self.cached_cell_width
+            && cached_scale == scale_bits
+            && cached_font == font_bits
+        {
+            return width;
+        }
+        let measured = measure_cell_width(window);
+        self.cached_cell_width = Some((scale_bits, font_bits, measured));
+        measured
+    }
+
+    /// Resizes the active PTY viewport to `bounds` when non-degenerate and returns the latest shared `Arc<TerminalSnapshot>`.
     fn resize_and_snapshot(
         &mut self,
         bounds: Bounds<gpui::Pixels>,
         cell_width_px: f32,
         cx: &mut Context<Self>,
     ) -> (
-        Option<TerminalSnapshot>,
+        Option<SessionId>,
+        Option<Arc<TerminalSnapshot>>,
         Option<code_buddy_core::TerminalSelection>,
     ) {
         let previous_error = self.last_error.clone();
@@ -3987,7 +4021,7 @@ impl CockpitShell {
                 if self.terminal_selection.clear() {
                     cx.notify();
                 }
-                return (None, None);
+                return (None, None, None);
             }
             let previous_size = self.runtime.viewport_size();
             match self.runtime.resize_viewport(target_size) {
@@ -4012,7 +4046,8 @@ impl CockpitShell {
         }
 
         if self.snapshot_dirty || self.cached_snapshot.is_none() {
-            match self.runtime.active_snapshot() {
+            self.cached_snapshot = None;
+            match self.runtime.active_snapshot_shared() {
                 Ok(snapshot) => {
                     self.cached_snapshot = snapshot;
                     self.snapshot_dirty = false;
@@ -4027,10 +4062,13 @@ impl CockpitShell {
         if needs_notify || self.last_error != previous_error {
             cx.notify();
         }
-        let active_selection = self
-            .terminal_selection
-            .selection_for(self.runtime.controller().active_session_id());
-        (self.cached_snapshot.clone(), active_selection)
+        let active_session_id = self.runtime.controller().active_session_id();
+        let active_selection = self.terminal_selection.selection_for(active_session_id);
+        (
+            active_session_id,
+            self.cached_snapshot.clone(),
+            active_selection,
+        )
     }
 
     /// Extracts the currently selected text from the cached active terminal snapshot, or `None` if no selection is active.
@@ -4038,7 +4076,7 @@ impl CockpitShell {
         let active_selection = self
             .terminal_selection
             .selection_for(self.runtime.controller().active_session_id());
-        resolve_selected_copy_text(self.cached_snapshot.as_ref(), active_selection)
+        resolve_selected_copy_text(self.cached_snapshot.as_deref(), active_selection)
     }
 
     /// Writes `text` to the system clipboard when non-empty and clears any visible error banner.
@@ -4063,9 +4101,11 @@ impl CockpitShell {
         let active_selection = self
             .terminal_selection
             .selection_for(self.runtime.controller().active_session_id());
-        match resolve_cmd_shift_c_copy_text(self.cached_snapshot.as_ref(), active_selection, || {
-            self.runtime.active_visible_text()
-        }) {
+        match resolve_cmd_shift_c_copy_text(
+            self.cached_snapshot.as_deref(),
+            active_selection,
+            || self.runtime.active_visible_text(),
+        ) {
             Ok(Some(text)) => self.copy_text_to_clipboard(text, cx),
             Ok(None) => {}
             Err(err) => {
@@ -4121,7 +4161,7 @@ impl CockpitShell {
             cx.notify();
             return;
         }
-        if let Some(snapshot) = self.cached_snapshot.as_ref() {
+        if let Some(snapshot) = self.cached_snapshot.as_deref() {
             self.terminal_selection.select_all(active_id, snapshot);
             cx.notify();
         }
@@ -4194,7 +4234,7 @@ impl CockpitShell {
         }
         let Some(cell) = self
             .cached_snapshot
-            .as_ref()
+            .as_deref()
             .and_then(|snapshot| self.terminal_selection.hit_test(event.position, snapshot))
         else {
             self.terminal_selection.clear();
@@ -4382,7 +4422,7 @@ impl CockpitShell {
                 active_id,
                 event.position,
                 event.dragging(),
-                self.cached_snapshot.as_ref(),
+                self.cached_snapshot.as_deref(),
             ) {
                 cx.notify();
             }
@@ -4473,7 +4513,7 @@ impl CockpitShell {
         if let Some(target_cell) = self.terminal_selection.take_click_to_cursor_target(
             active_id,
             event.position,
-            self.cached_snapshot.as_ref(),
+            self.cached_snapshot.as_deref(),
         ) {
             self.dispatch_click_to_cursor(target_cell, ClickCursorTrigger::PlainClick, cx);
         }
@@ -4495,7 +4535,8 @@ impl CockpitShell {
         if !self.snapshot_dirty && self.cached_snapshot.is_some() {
             return true;
         }
-        match self.runtime.active_snapshot() {
+        self.cached_snapshot = None;
+        match self.runtime.active_snapshot_shared() {
             Ok(snapshot) => {
                 self.cached_snapshot = snapshot;
                 self.snapshot_dirty = false;
@@ -4568,7 +4609,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some((surface, surface_x_px, surface_y_px, cell)) =
-            self.cached_snapshot.as_ref().and_then(|snapshot| {
+            self.cached_snapshot.as_deref().and_then(|snapshot| {
                 self.terminal_selection
                     .mouse_surface_and_position(position, snapshot)
             })
@@ -4613,7 +4654,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.ensure_fresh_snapshot();
-        if let Some(snapshot) = self.cached_snapshot.as_ref() {
+        if let Some(snapshot) = self.cached_snapshot.as_deref() {
             match self
                 .runtime
                 .click_to_position_active_cursor(cell, snapshot, trigger)
@@ -5260,7 +5301,7 @@ impl CockpitShell {
         if mouse_tracking && !event.modifiers.shift {
             if self.terminal_selection.contains_point(event.position)
                 && let Some((surface, surface_x_px, surface_y_px, cell)) =
-                    self.cached_snapshot.as_ref().and_then(|snapshot| {
+                    self.cached_snapshot.as_deref().and_then(|snapshot| {
                         self.terminal_selection
                             .mouse_surface_and_position(event.position, snapshot)
                     })
@@ -5349,22 +5390,29 @@ impl CockpitShell {
             .collect();
         let drop_status_banner = format_staging_status_banner(&active_drop_hosts);
 
+        let shaped_row_cache = Rc::clone(&self.shaped_row_cache);
         let terminal_surface = canvas(
             move |bounds, window, cx| {
-                let cell_width = measure_cell_width(window);
-                let (snapshot, selection) = shell_entity.update(cx, |shell, cx| {
-                    shell.resize_and_snapshot(bounds, f32::from(cell_width), cx)
-                });
-                (cell_width, snapshot, selection)
+                shell_entity.update(cx, |shell, cx| {
+                    let cell_width = shell.cached_or_measure_cell_width(window);
+                    let (session_id, snapshot, selection) =
+                        shell.resize_and_snapshot(bounds, f32::from(cell_width), cx);
+                    (cell_width, session_id, snapshot, selection)
+                })
             },
-            move |bounds, (cell_width, snapshot, selection), window, cx| {
+            move |bounds, (cell_width, session_id, snapshot, selection), window, cx| {
                 if let Some(snapshot) = snapshot {
+                    let mut fallback_cache = ShapedRowCache::new();
+                    let mut borrowed_cache = shaped_row_cache.try_borrow_mut().ok();
+                    let active_cache = borrowed_cache.as_deref_mut().unwrap_or(&mut fallback_cache);
                     paint_terminal_snapshot(
                         bounds,
+                        session_id,
                         &snapshot,
                         cell_width,
                         is_focused,
                         selection.map(|active| (active, selection_colors)),
+                        active_cache,
                         window,
                         cx,
                     );
@@ -5955,7 +6003,6 @@ impl Render for CockpitShell {
                     artifact_right_inset_px,
                 },
                 colors,
-                window,
                 cx,
             )
         });
