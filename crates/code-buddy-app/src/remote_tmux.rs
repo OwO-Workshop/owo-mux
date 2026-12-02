@@ -785,6 +785,8 @@ pub struct RemoteTmuxSessionBackend {
     known_sessions: Arc<Mutex<HashSet<SessionId>>>,
     session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
     session_liveness: Arc<Mutex<HashMap<SessionId, SessionProcessLiveness>>>,
+    session_foreground_commands: Arc<Mutex<HashMap<SessionId, String>>>,
+    session_pane_titles: Arc<Mutex<HashMap<SessionId, String>>>,
     session_pane_ids: Arc<Mutex<HashMap<SessionId, String>>>,
     initial_list_synced: Arc<AtomicBool>,
     metadata_dirty: Arc<AtomicBool>,
@@ -947,6 +949,8 @@ impl RemoteTmuxSessionBackend {
         let known_sessions = Arc::new(Mutex::new(HashSet::new()));
         let session_cwds = Arc::new(Mutex::new(HashMap::new()));
         let session_liveness = Arc::new(Mutex::new(HashMap::new()));
+        let session_foreground_commands = Arc::new(Mutex::new(HashMap::new()));
+        let session_pane_titles = Arc::new(Mutex::new(HashMap::new()));
         let session_pane_ids = Arc::new(Mutex::new(HashMap::new()));
         let initial_list_synced = Arc::new(AtomicBool::new(false));
         let metadata_dirty = Arc::new(AtomicBool::new(false));
@@ -986,6 +990,8 @@ impl RemoteTmuxSessionBackend {
             known_sessions: Arc::clone(&known_sessions),
             session_cwds: Arc::clone(&session_cwds),
             session_liveness: Arc::clone(&session_liveness),
+            session_foreground_commands: Arc::clone(&session_foreground_commands),
+            session_pane_titles: Arc::clone(&session_pane_titles),
             session_pane_ids: Arc::clone(&session_pane_ids),
             initial_list_synced: Arc::clone(&initial_list_synced),
             metadata_dirty: Arc::clone(&metadata_dirty),
@@ -1027,6 +1033,8 @@ impl RemoteTmuxSessionBackend {
             known_sessions,
             session_cwds,
             session_liveness,
+            session_foreground_commands,
+            session_pane_titles,
             session_pane_ids,
             initial_list_synced,
             metadata_dirty,
@@ -1148,6 +1156,17 @@ impl RemoteTmuxSessionBackend {
         {
             map.insert(session_id, liveness);
         }
+        if let Some(cmd) = discovered.pane.current_command.as_ref()
+            && let Ok(mut map) = self.session_foreground_commands.lock()
+        {
+            map.insert(session_id, cmd.clone());
+        }
+        if let Some(title) = discovered.pane.pane_title.as_ref()
+            && let Ok(mut map) = self.session_pane_titles.lock()
+        {
+            map.insert(session_id, title.clone());
+        }
+        self.metadata_dirty.store(true, Ordering::Release);
         let (output_tx, output_rx) =
             mpsc::sync_channel::<Vec<u8>>(MAX_QUEUED_REMOTE_CHUNKS_PER_SESSION);
         self.output_rxs.insert(session_id, output_rx);
@@ -1168,6 +1187,12 @@ impl RemoteTmuxSessionBackend {
                 pane_ids.remove(&session_id);
             }
             if let Ok(mut map) = self.session_liveness.lock() {
+                map.remove(&session_id);
+            }
+            if let Ok(mut map) = self.session_foreground_commands.lock() {
+                map.remove(&session_id);
+            }
+            if let Ok(mut map) = self.session_pane_titles.lock() {
                 map.remove(&session_id);
             }
             return Err(err);
@@ -1320,6 +1345,12 @@ impl SessionBackend for RemoteTmuxSessionBackend {
         if let Ok(mut liveness) = self.session_liveness.lock() {
             liveness.remove(&session_id);
         }
+        if let Ok(mut cmds) = self.session_foreground_commands.lock() {
+            cmds.remove(&session_id);
+        }
+        if let Ok(mut titles) = self.session_pane_titles.lock() {
+            titles.remove(&session_id);
+        }
         if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
             pane_ids.remove(&session_id);
         }
@@ -1406,6 +1437,20 @@ impl SessionBackend for RemoteTmuxSessionBackend {
             .ok()
             .and_then(|guard| guard.get(&session_id).cloned())
     }
+
+    fn session_foreground_command(&self, session_id: SessionId) -> Option<String> {
+        self.session_foreground_commands
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).cloned())
+    }
+
+    fn session_pane_title(&self, session_id: SessionId) -> Option<String> {
+        self.session_pane_titles
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).cloned())
+    }
 }
 
 impl Drop for RemoteTmuxSessionBackend {
@@ -1427,6 +1472,8 @@ struct RemoteWorker<T: TmuxTransport> {
     known_sessions: Arc<Mutex<HashSet<SessionId>>>,
     session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
     session_liveness: Arc<Mutex<HashMap<SessionId, SessionProcessLiveness>>>,
+    session_foreground_commands: Arc<Mutex<HashMap<SessionId, String>>>,
+    session_pane_titles: Arc<Mutex<HashMap<SessionId, String>>>,
     session_pane_ids: Arc<Mutex<HashMap<SessionId, String>>>,
     initial_list_synced: Arc<AtomicBool>,
     metadata_dirty: Arc<AtomicBool>,
@@ -1816,6 +1863,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             self.update_session_working_directory(session_id, dir);
         }
         self.update_session_liveness(session_id, pane);
+        self.update_session_agent_metadata(session_id, pane);
     }
 
     fn update_session_working_directory(&self, session_id: SessionId, dir: &str) {
@@ -1843,6 +1891,39 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         {
             map.insert(session_id, liveness);
             changed = true;
+        }
+        if changed {
+            self.metadata_dirty.store(true, Ordering::Release);
+            self.signal_wakeup();
+        }
+    }
+
+    /// Updates cached foreground command (`#{pane_current_command}`) and pane title (`#{pane_title}`) for `session_id`.
+    fn update_session_agent_metadata(&self, session_id: SessionId, pane: &TmuxPaneInfo) {
+        let mut changed = false;
+        if let Ok(mut cmds) = self.session_foreground_commands.lock() {
+            match pane.current_command.as_deref() {
+                Some(cmd) if cmds.get(&session_id).map(String::as_str) != Some(cmd) => {
+                    cmds.insert(session_id, cmd.to_string());
+                    changed = true;
+                }
+                None if cmds.remove(&session_id).is_some() => {
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if let Ok(mut titles) = self.session_pane_titles.lock() {
+            match pane.pane_title.as_deref() {
+                Some(title) if titles.get(&session_id).map(String::as_str) != Some(title) => {
+                    titles.insert(session_id, title.to_string());
+                    changed = true;
+                }
+                None if titles.remove(&session_id).is_some() => {
+                    changed = true;
+                }
+                _ => {}
+            }
         }
         if changed {
             self.metadata_dirty.store(true, Ordering::Release);
@@ -2028,6 +2109,12 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 }
                 if let Ok(mut liveness) = self.session_liveness.lock() {
                     liveness.remove(&session_id);
+                }
+                if let Ok(mut cmds) = self.session_foreground_commands.lock() {
+                    cmds.remove(&session_id);
+                }
+                if let Ok(mut titles) = self.session_pane_titles.lock() {
+                    titles.remove(&session_id);
                 }
                 if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
                     pane_ids.remove(&session_id);
@@ -2268,6 +2355,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     self.update_session_working_directory(session_id, dir);
                 }
                 self.update_session_liveness(session_id, &pane);
+                self.update_session_agent_metadata(session_id, &pane);
                 continue;
             }
 
@@ -2609,6 +2697,20 @@ impl SessionBackend for LocalSessionBackend {
             Self::Pty(backend) => backend.session_working_directory(session_id),
         }
     }
+
+    fn session_foreground_command(&self, session_id: SessionId) -> Option<String> {
+        match self {
+            Self::Tmux(backend) => backend.session_foreground_command(session_id),
+            Self::Pty(backend) => backend.session_foreground_command(session_id),
+        }
+    }
+
+    fn session_pane_title(&self, session_id: SessionId) -> Option<String> {
+        match self {
+            Self::Tmux(backend) => backend.session_pane_title(session_id),
+            Self::Pty(backend) => backend.session_pane_title(session_id),
+        }
+    }
 }
 
 /// Composes the local backend (persistent local `tmux -C` or macOS PTY fallback) with zero or more
@@ -2888,5 +2990,17 @@ impl SessionBackend for MultiHostSessionBackend {
         let host_id = self.session_hosts.get(&session_id)?;
         self.backend_for_host(host_id)?
             .session_working_directory(session_id)
+    }
+
+    fn session_foreground_command(&self, session_id: SessionId) -> Option<String> {
+        let host_id = self.session_hosts.get(&session_id)?;
+        self.backend_for_host(host_id)?
+            .session_foreground_command(session_id)
+    }
+
+    fn session_pane_title(&self, session_id: SessionId) -> Option<String> {
+        let host_id = self.session_hosts.get(&session_id)?;
+        self.backend_for_host(host_id)?
+            .session_pane_title(session_id)
     }
 }

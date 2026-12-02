@@ -1,5 +1,6 @@
 //! GPUI desktop shell and real macOS adapters for Code Buddy.
 
+pub mod agent_sprites;
 pub mod artifact_server;
 pub mod buddy_sprites;
 mod cockpit_shell;

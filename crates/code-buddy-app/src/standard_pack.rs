@@ -706,7 +706,7 @@ fn composite_face(
 /// Composites crisp pose status badges in the top-right quadrant (`!` amber, `z` drifting, `?` red).
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn composite_pose_badge(
+pub(crate) fn composite_pose_badge(
     pose: BuddyPose,
     fx: f32,
     fy: f32,
@@ -795,14 +795,14 @@ fn composite_outlined_glyph(
 
 /// Converts signed distance (pixels, negative inside) to `[0.0, 1.0]` analytical anti-aliased coverage.
 #[inline]
-fn aa_coverage(sdf: f32) -> f32 {
+pub(crate) fn aa_coverage(sdf: f32) -> f32 {
     (AA_HALF_WIDTH_PX - sdf).clamp(0.0, 1.0)
 }
 
 /// Straight-alpha Porter-Duff `source-over` compositing onto an accumulated pixel.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn composite_over(
+pub(crate) fn composite_over(
     dst_r: &mut f32,
     dst_g: &mut f32,
     dst_b: &mut f32,
@@ -828,19 +828,19 @@ fn composite_over(
 
 /// Linearly interpolates between `a` and `b` by `t`.
 #[inline]
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
+pub(crate) fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
 /// Clamps and rounds a floating-point channel `[0.0, 255.0]` to `u8`.
 #[inline]
-fn to_u8_channel(value: f32) -> u8 {
+pub(crate) fn to_u8_channel(value: f32) -> u8 {
     value.clamp(0.0, CHANNEL_MAX_F32).round() as u8
 }
 
 /// Signed distance to a circle of radius `r` centered at the origin.
 #[inline]
-fn sd_circle(x: f32, y: f32, r: f32) -> f32 {
+pub(crate) fn sd_circle(x: f32, y: f32, r: f32) -> f32 {
     (x * x + y * y).sqrt() - r
 }
 
@@ -871,7 +871,7 @@ fn sd_rounded_box(x: f32, y: f32, bx: f32, by: f32, r: f32) -> f32 {
 
 /// Signed distance to a regular flat-top hexagon with apothem `r`.
 #[inline]
-fn sd_regular_hexagon(x: f32, y: f32, r: f32) -> f32 {
+pub(crate) fn sd_regular_hexagon(x: f32, y: f32, r: f32) -> f32 {
     let mut px = x.abs();
     let mut py = y.abs();
     let dot = (HEX_FOLD_X * px + HEX_FOLD_Y * py).min(0.0);
@@ -884,7 +884,7 @@ fn sd_regular_hexagon(x: f32, y: f32, r: f32) -> f32 {
 
 /// Signed distance to a plump concave 4-point star with outer reach `outer` and inner waist `waist` (`waist < outer / 2`).
 #[inline]
-fn sd_four_point_star(x: f32, y: f32, outer: f32, waist: f32) -> f32 {
+pub(crate) fn sd_four_point_star(x: f32, y: f32, outer: f32, waist: f32) -> f32 {
     let ax = x.abs();
     let ay = y.abs();
     let (px, py) = if ax > ay { (ax, ay) } else { (ay, ax) };
@@ -903,7 +903,7 @@ fn sd_four_point_star(x: f32, y: f32, outer: f32, waist: f32) -> f32 {
 
 /// Signed distance to a line segment from `(ax, ay)` to `(bx, by)`.
 #[inline]
-fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+pub(crate) fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let pax = px - ax;
     let pay = py - ay;
     let bax = bx - ax;

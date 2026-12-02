@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::agent_detect::{DetectedAgentKind, SessionAgentDetector};
 use crate::artifact_discovery::{
     ArtifactStreamScanner, DiscoveredArtifact, DiscoveryContext, RawArtifactCandidate,
     SessionArtifacts, parse_osc8_artifact_candidate, scan_snapshot_wrapped_artifacts,
@@ -26,7 +27,7 @@ use crate::state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, SessionStateDetector, status_for_exit_code,
 };
 use crate::telemetry::{
-    FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS, parse_footer_telemetry,
+    FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS, parse_footer_telemetry_and_agent,
 };
 use crate::terminal::{
     MAX_OSC52_CLIPBOARD_BYTES, ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent,
@@ -80,6 +81,7 @@ where
     session_backend: S,
     terminals: HashMap<SessionId, T>,
     detectors: HashMap<SessionId, SessionStateDetector>,
+    agent_detectors: HashMap<SessionId, SessionAgentDetector>,
     reported_focus: HashMap<SessionId, bool>,
     shell_integration_sessions: HashSet<SessionId>,
     last_backend_working_directories: HashMap<SessionId, String>,
@@ -124,6 +126,7 @@ where
             session_backend,
             terminals: HashMap::new(),
             detectors: HashMap::new(),
+            agent_detectors: HashMap::new(),
             reported_focus: HashMap::new(),
             shell_integration_sessions: HashSet::new(),
             last_backend_working_directories: HashMap::new(),
@@ -211,6 +214,8 @@ where
         self.terminals.insert(session_id, terminal);
         self.detectors
             .insert(session_id, SessionStateDetector::new(effectively_focused));
+        self.agent_detectors
+            .insert(session_id, SessionAgentDetector::new());
         Ok(session_id)
     }
 
@@ -259,6 +264,8 @@ where
         self.terminals.insert(session_id, terminal);
         self.detectors
             .insert(session_id, SessionStateDetector::new(self.window_focused));
+        self.agent_detectors
+            .insert(session_id, SessionAgentDetector::new());
         self.cancel_pending_cursor_move();
         // Isolate background focus-write failures so an unrelated dying PTY never aborts spawn.
         self.reconcile_all_focus_deferred();
@@ -280,6 +287,7 @@ where
         self.controller.close_session(session_id)?;
         self.terminals.remove(&session_id);
         self.detectors.remove(&session_id);
+        self.agent_detectors.remove(&session_id);
         self.reported_focus.remove(&session_id);
         self.shell_integration_sessions.remove(&session_id);
         self.last_backend_working_directories.remove(&session_id);
@@ -814,11 +822,18 @@ where
                         self.cancel_pending_cursor_move();
                     }
                     let telemetry_result = self.clear_session_telemetry(session_id);
+                    let agent_result = self.reset_session_detected_agent(session_id);
                     let status_result = self.sync_session_status(session_id, status);
-                    if matches!(telemetry_result, Ok(true)) || matches!(status_result, Ok(true)) {
+                    if matches!(telemetry_result, Ok(true))
+                        || matches!(agent_result, Ok(true))
+                        || matches!(status_result, Ok(true))
+                    {
                         outcome.chrome_dirty = true;
                     }
-                    if let Err(err) = telemetry_result.map(|_| ()).and(status_result.map(|_| ()))
+                    if let Err(err) = telemetry_result
+                        .map(|_| ())
+                        .and(agent_result.map(|_| ()))
+                        .and(status_result.map(|_| ()))
                         && first_error.is_none()
                     {
                         first_error = Some(err);
@@ -855,6 +870,7 @@ where
                         self.cancel_pending_cursor_move();
                     }
                     let _ = self.clear_session_telemetry(session_id);
+                    let _ = self.reset_session_detected_agent(session_id);
                     let _ = self.sync_session_status(session_id, status);
                     if first_error.is_none() {
                         first_error =
@@ -927,9 +943,12 @@ where
                     .detectors
                     .get(session_id)
                     .is_some_and(SessionStateDetector::is_exited)
-                && !self.osc_telemetry.get(session_id).is_some_and(|osc| {
+                && !(self.osc_telemetry.get(session_id).is_some_and(|osc| {
                     osc.context_used_percent.is_some() && osc.active_subagents.is_some()
-                })
+                }) && self
+                    .agent_detectors
+                    .get(session_id)
+                    .is_some_and(SessionAgentDetector::has_detected_agent))
                 && self
                     .terminals
                     .get(session_id)
@@ -1431,6 +1450,26 @@ where
                     }
                 }
             }
+            if should_poll_liveness {
+                let fg_command = self.session_backend.session_foreground_command(session_id);
+                let pane_title = self.session_backend.session_pane_title(session_id);
+                let detected_agent = {
+                    let detector = self.agent_detectors.entry(session_id).or_default();
+                    if let Some(liveness) = liveness {
+                        let _ = detector.on_foreground_liveness(liveness.foreground_job_active);
+                    }
+                    let _ = detector.on_foreground_command(fg_command.as_deref());
+                    if let Some(title) = pane_title.as_deref() {
+                        let _ = detector.on_title(title);
+                    }
+                    detector.resolve()
+                };
+                match self.sync_session_detected_agent(session_id, detected_agent) {
+                    Ok(updated) => changed |= updated,
+                    Err(err) if first_error.is_none() => first_error = Some(err),
+                    Err(_) => {}
+                }
+            }
 
             if telemetry_interval_elapsed
                 && self.telemetry_dirty_sessions.contains(&session_id)
@@ -1593,18 +1632,51 @@ where
         self.sync_session_telemetry(session_id)
     }
 
-    /// Scans the bottom visible rows of a dirty non-idle Session for Layer 2 footer telemetry.
+    /// Writes `session_id`'s resolved `DetectedAgentKind` into `CockpitController` when changed; returns `true` when updated.
+    fn sync_session_detected_agent(
+        &mut self,
+        session_id: SessionId,
+        detected_agent: DetectedAgentKind,
+    ) -> Result<bool, CoreError> {
+        let current = self
+            .controller
+            .session(session_id)
+            .map(|session| session.detected_agent);
+        if current == Some(detected_agent) {
+            return Ok(false);
+        }
+        ignore_unknown_session(
+            self.controller
+                .set_session_detected_agent(session_id, detected_agent),
+        )?;
+        Ok(current.is_some())
+    }
+
+    /// Resets `session_id`'s agent detector via Signal 0 and syncs `DetectedAgentKind::Shell` to `CockpitController`.
+    fn reset_session_detected_agent(&mut self, session_id: SessionId) -> Result<bool, CoreError> {
+        let detected = self
+            .agent_detectors
+            .entry(session_id)
+            .or_default()
+            .on_idle_shell_reset();
+        self.sync_session_detected_agent(session_id, detected)
+    }
+
+    /// Scans the bottom visible rows of a dirty non-idle Session for Layer 2 footer telemetry and Signal 3 agent hints.
     fn poll_session_footer_telemetry(&mut self, session_id: SessionId) -> Result<bool, CoreError> {
         if !self.telemetry_dirty_sessions.contains(&session_id)
             || self.idle_shell_sessions.contains(&session_id)
         {
             return Ok(false);
         }
-        if self
-            .osc_telemetry
+        let osc_complete = self.osc_telemetry.get(&session_id).is_some_and(|osc| {
+            osc.context_used_percent.is_some() && osc.active_subagents.is_some()
+        });
+        let agent_known = self
+            .agent_detectors
             .get(&session_id)
-            .is_some_and(|osc| osc.context_used_percent.is_some() && osc.active_subagents.is_some())
-        {
+            .is_some_and(SessionAgentDetector::has_detected_agent);
+        if osc_complete && agent_known {
             self.telemetry_dirty_sessions.remove(&session_id);
             return Ok(false);
         }
@@ -1616,13 +1688,20 @@ where
         }
         let tail_lines = terminal.tail_visible_lines(FOOTER_TELEMETRY_TAIL_ROWS)?;
         self.telemetry_dirty_sessions.remove(&session_id);
-        let parsed = parse_footer_telemetry(&tail_lines);
-        if parsed.is_empty() {
+        let scan = parse_footer_telemetry_and_agent(&tail_lines);
+        if scan.telemetry.is_empty() {
             self.footer_telemetry.remove(&session_id);
         } else {
-            self.footer_telemetry.insert(session_id, parsed);
+            self.footer_telemetry.insert(session_id, scan.telemetry);
         }
-        self.sync_session_telemetry(session_id)
+        let telemetry_changed = self.sync_session_telemetry(session_id)?;
+        let detected_agent = self
+            .agent_detectors
+            .entry(session_id)
+            .or_default()
+            .on_footer_agent(scan.detected_agent);
+        let agent_changed = self.sync_session_detected_agent(session_id, detected_agent)?;
+        Ok(telemetry_changed || agent_changed)
     }
 
     /// Scans soft-wrapped logical viewport lines of a dirty focused active Session for Layer 2 chat artifacts.
@@ -1697,6 +1776,11 @@ where
         self.session_backend.write_input(session_id, bytes)?;
         if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
             self.idle_shell_sessions.remove(&session_id);
+            let _ = self
+                .agent_detectors
+                .entry(session_id)
+                .or_default()
+                .on_user_enter();
         }
         if let Some(terminal) = self.terminals.get_mut(&session_id) {
             terminal.scroll_viewport(TerminalScroll::Bottom)?;
@@ -1808,16 +1892,25 @@ where
                 }) => {
                     self.shell_integration_sessions.insert(session_id);
                     self.idle_shell_sessions.insert(session_id);
-                    self.clear_session_telemetry(session_id)
+                    let telemetry_changed = self.clear_session_telemetry(session_id)?;
+                    let agent_changed = self.reset_session_detected_agent(session_id)?;
+                    Ok(telemetry_changed || agent_changed)
                 }
                 TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandExecuted) => {
                     self.shell_integration_sessions.insert(session_id);
-                    let clear_result = self.clear_session_telemetry(session_id);
+                    let telemetry_changed = self.clear_session_telemetry(session_id)?;
+                    let detected_agent = self
+                        .agent_detectors
+                        .entry(session_id)
+                        .or_default()
+                        .on_command_started();
+                    let agent_changed =
+                        self.sync_session_detected_agent(session_id, detected_agent)?;
                     self.idle_shell_sessions.remove(&session_id);
                     if !is_exited {
                         self.telemetry_dirty_sessions.insert(session_id);
                     }
-                    clear_result
+                    Ok(telemetry_changed || agent_changed)
                 }
                 TerminalEvent::ShellIntegration(_) => {
                     self.shell_integration_sessions.insert(session_id);
@@ -1830,8 +1923,15 @@ where
                         Ok(false)
                     }
                 }
-                TerminalEvent::TitleChanged(_)
-                | TerminalEvent::Bell
+                TerminalEvent::TitleChanged(title) => {
+                    let detected_agent = self
+                        .agent_detectors
+                        .entry(session_id)
+                        .or_default()
+                        .on_title(&title);
+                    self.sync_session_detected_agent(session_id, detected_agent)
+                }
+                TerminalEvent::Bell
                 | TerminalEvent::DesktopNotification { .. }
                 | TerminalEvent::ProgressReport { .. }
                 | TerminalEvent::ProgramStatus(_) => Ok(false),

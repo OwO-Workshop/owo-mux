@@ -1,8 +1,8 @@
 use code_buddy_core::{
     BuddyIconId, BuddyPose, BuddySpriteCommand, BuddyStateController, BuddyViewState,
-    ClamshellBehavior, CockpitController, ControlError, IconPackId, KeepAliveSummary, PanelSlot,
-    RightDrawerTab, SessionId, TYPING_FRAME_DURATION_MS, ThemeColors, apply_buddy_sprite_command,
-    frame_index_for_icon_at,
+    ClamshellBehavior, CockpitController, ControlError, DetectedAgentKind, IconPackId,
+    KeepAliveSummary, PanelSlot, RightDrawerTab, SessionId, TYPING_FRAME_DURATION_MS, ThemeColors,
+    apply_buddy_sprite_command, frame_index_for_icon_at,
 };
 use gpui::{
     Context, FontWeight, ImageSource, MouseButton, SharedString, div, img, prelude::*, px, rgb,
@@ -236,6 +236,14 @@ pub(crate) fn select_buddy_picker_pack(
     true
 }
 
+/// Returns the per-session override reset button label matching `active_pack`.
+pub(crate) const fn buddy_picker_reset_label(active_pack: IconPackId) -> &'static str {
+    match active_pack {
+        IconPackId::Agent => "Auto (Detect)",
+        IconPackId::FitnessFrenzy | IconPackId::CodeBuddyStandard => "Pack Default",
+    }
+}
+
 /// Applies a picker sprite action (`BuddySpriteCommand::Icon` or `BuddySpriteCommand::Clear`)
 /// to `session_id` via the shared MCP/GUI command path (`RULE-027`).
 ///
@@ -448,9 +456,13 @@ pub(crate) fn render_buddy_character_picker(
     let session_title = controller
         .session(session_id)
         .map_or_else(|| session_id.to_string(), |session| session.title.clone());
+    let detected_agent = controller
+        .session(session_id)
+        .map_or(DetectedAgentKind::Shell, |session| session.detected_agent);
     let active_icon =
         active_builtin_icon_for_session(controller, &buddies_state.controller, session_id);
     let has_custom_sprite = active_icon.is_none();
+    let reset_label = buddy_picker_reset_label(active_pack);
 
     let mut pack_tabs = div()
         .flex()
@@ -549,10 +561,99 @@ pub(crate) fn render_buddy_character_picker(
         });
 
     let mut grid = div().flex().flex_col().gap_1p5();
+    if selected_pack == IconPackId::Agent {
+        let is_auto_active = active_pack == IconPackId::Agent && !has_override;
+        let auto_icon = BuddyIconId::Agent(detected_agent);
+        let auto_frame = frame_index_for_icon_at(auto_icon, BuddyPose::Typing, now_ms);
+        let auto_sprite = resolve_icon_sprite_source(
+            auto_icon,
+            BuddyPose::Typing,
+            auto_frame,
+            &mut buddies_state.sprites,
+        );
+        let auto_sprite_el = match auto_sprite {
+            Some(source) => img(source)
+                .size(px(BUDDY_SPRITE_LOGICAL_PX))
+                .into_any_element(),
+            None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
+        };
+        grid = grid.child(
+            div()
+                .id("buddy-picker-option-agent-auto-detect")
+                .w_full()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_2()
+                .border_1()
+                .border_color(if is_auto_active {
+                    rgb(colors.border_accent)
+                } else {
+                    rgb(colors.border_subtle)
+                })
+                .bg(if is_auto_active {
+                    rgb(colors.bg_surface_active)
+                } else {
+                    rgb(colors.bg_surface)
+                })
+                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |shell, _, window, cx| {
+                        cx.stop_propagation();
+                        if active_pack != IconPackId::Agent {
+                            shell.set_active_icon_pack(IconPackId::Agent, cx);
+                        }
+                        shell.apply_buddy_picker_sprite(
+                            session_id,
+                            BuddySpriteCommand::Clear,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .child(auto_sprite_el)
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if is_auto_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_auto_active {
+                                    rgb(colors.text_primary)
+                                } else {
+                                    rgb(colors.text_secondary)
+                                })
+                                .child("Auto (Detect)"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(BUDDY_META_FONT_PX))
+                                .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+                                .text_color(rgb(colors.text_muted))
+                                .child(format!("Live · {}", detected_agent.label())),
+                        ),
+                ),
+        );
+    }
     for chunk in selected_pack.icons().chunks(BUDDY_PICKER_COLUMNS) {
         let mut row = div().w_full().flex().gap_1p5();
         for &icon in chunk {
-            let is_selected = active_icon == Some(icon);
+            let is_selected = if selected_pack == IconPackId::Agent {
+                has_override && active_icon == Some(icon)
+            } else {
+                active_icon == Some(icon)
+            };
             let frame_index = frame_index_for_icon_at(icon, BuddyPose::Typing, now_ms);
             let sprite_source = resolve_icon_sprite_source(
                 icon,
@@ -727,7 +828,7 @@ pub(crate) fn render_buddy_character_picker(
                                             );
                                         }),
                                     )
-                                    .child("Pack Default"),
+                                    .child(reset_label),
                             )
                         })
                         .child(
@@ -1555,9 +1656,9 @@ const fn clamshell_accent_color(behavior: ClamshellBehavior, colors: ThemeColors
 #[cfg(test)]
 mod tests {
     use code_buddy_core::{
-        BuddyIconId, BuddyPose, BuddySpecies, BuddySpriteCommand, CockpitController, Host, HostId,
-        IconPackId, PanelSlot, RightDrawerTab, SessionStatus, StandardBuddy,
-        TYPING_FRAME_DURATION_MS,
+        BuddyIconId, BuddyPose, BuddySpecies, BuddySpriteCommand, CockpitController,
+        DetectedAgentKind, Host, HostId, IconPackId, PanelSlot, RightDrawerTab, SessionStatus,
+        StandardBuddy, TYPING_FRAME_DURATION_MS,
     };
 
     use super::{
@@ -1565,9 +1666,10 @@ mod tests {
         BUDDY_PICKER_WIDTH_PX, BuddiesSliverState, BuddyCharacterPickerState,
         BuddyCharacterPickerViewport, KEEP_ALIVE_POPOVER_WIDTH_PX, SIDEBAR_POPOVER_EDGE_MARGIN_PX,
         SIDEBAR_POPOVER_HORIZONTAL_GAP_PX, active_builtin_icon_for_session,
-        apply_buddy_picker_sprite, buddy_character_picker_anchor, condensed_ambient_tooltip,
-        condensed_unread_attention_tooltip, keep_alive_popover_anchor, right_drawer_footer_label,
-        select_buddy_picker_pack, should_poll_inline_buddies, toggle_buddy_character_picker,
+        apply_buddy_picker_sprite, buddy_character_picker_anchor, buddy_picker_reset_label,
+        condensed_ambient_tooltip, condensed_unread_attention_tooltip, keep_alive_popover_anchor,
+        right_drawer_footer_label, select_buddy_picker_pack, should_poll_inline_buddies,
+        toggle_buddy_character_picker,
     };
     use crate::panels::AmbientFooterProps;
     use crate::theme;
@@ -2611,6 +2713,78 @@ mod tests {
         assert_eq!(
             active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s2),
             Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Crypto))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn agent_pack_picker_auto_detect_label_pin_and_unpin_return_to_live_detection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(buddy_picker_reset_label(IconPackId::Agent), "Auto (Detect)");
+        assert_eq!(
+            buddy_picker_reset_label(IconPackId::FitnessFrenzy),
+            "Pack Default"
+        );
+        assert_eq!(
+            buddy_picker_reset_label(IconPackId::CodeBuddyStandard),
+            "Pack Default"
+        );
+
+        let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
+        let s1 = controller.create_session(&HostId::new("mbp"), "agent-dev".into(), None)?;
+        controller.set_session_detected_agent(s1, DetectedAgentKind::ClaudeCode)?;
+
+        let mut buddies = BuddiesSliverState::new();
+        buddies.controller.set_active_pack(IconPackId::Agent);
+        assert_eq!(
+            active_builtin_icon_for_session(&controller, &buddies.controller, s1),
+            Some(BuddyIconId::Agent(DetectedAgentKind::ClaudeCode))
+        );
+
+        let mut picker = None;
+        assert!(toggle_buddy_character_picker(
+            &mut picker,
+            s1,
+            120.0,
+            IconPackId::Agent
+        ));
+        apply_buddy_picker_sprite(
+            &controller,
+            &mut buddies.controller,
+            &mut picker,
+            s1,
+            BuddySpriteCommand::Icon(BuddyIconId::Agent(DetectedAgentKind::Codex)),
+        )?;
+        assert_eq!(picker, None);
+        assert!(buddies.controller.has_sprite_override(s1));
+        assert_eq!(
+            active_builtin_icon_for_session(&controller, &buddies.controller, s1),
+            Some(BuddyIconId::Agent(DetectedAgentKind::Codex))
+        );
+
+        controller.set_session_detected_agent(s1, DetectedAgentKind::GeminiAntigravity)?;
+        assert_eq!(
+            active_builtin_icon_for_session(&controller, &buddies.controller, s1),
+            Some(BuddyIconId::Agent(DetectedAgentKind::Codex))
+        );
+
+        assert!(toggle_buddy_character_picker(
+            &mut picker,
+            s1,
+            120.0,
+            IconPackId::Agent
+        ));
+        apply_buddy_picker_sprite(
+            &controller,
+            &mut buddies.controller,
+            &mut picker,
+            s1,
+            BuddySpriteCommand::Clear,
+        )?;
+        assert!(!buddies.controller.has_sprite_override(s1));
+        assert_eq!(
+            active_builtin_icon_for_session(&controller, &buddies.controller, s1),
+            Some(BuddyIconId::Agent(DetectedAgentKind::GeminiAntigravity))
         );
         Ok(())
     }

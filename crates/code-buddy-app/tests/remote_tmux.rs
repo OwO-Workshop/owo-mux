@@ -1927,3 +1927,124 @@ fn remote_tmux_per_session_channels_prevent_background_flood_from_blocking_activ
     );
     Ok(())
 }
+
+#[test]
+fn remote_tmux_exposes_foreground_command_and_pane_title_on_adoption_and_live_refresh()
+-> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+
+    let host_config = make_test_host_config()?;
+    let remote_backend = RemoteTmuxSessionBackend::with_transport(
+        host_config.clone(),
+        transport,
+        Duration::from_millis(25),
+        Duration::from_millis(80),
+    )?;
+
+    conn.send_wire("%begin 200 1 0\n%end 200 1 0\n");
+    let _pause_cmd = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 200 2 1\n%end 200 2 1\n");
+    let list_cmd = conn.recv_command(Duration::from_secs(2))?;
+    assert!(list_cmd.contains("#{pane_title}"));
+    conn.send_wire(concat!(
+        "%begin 200 3 1\n",
+        "$0\tcode-buddy\t@0\t2.1.74\t%4\t/Volumes/Tabletop\t0\t\t\t4242\t2.1.74\t✳ Claude Code\n",
+        "%end 200 3 1\n",
+    ));
+
+    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let mut multi =
+        MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
+    multi.add_remote_host(host_config.id.clone(), remote_backend);
+
+    let mut discovered = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        discovered.extend(multi.drain_discovered_panes());
+        if !discovered.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(
+        discovered[0].pane.current_command.as_deref(),
+        Some("2.1.74")
+    );
+    assert_eq!(
+        discovered[0].pane.pane_title.as_deref(),
+        Some("✳ Claude Code")
+    );
+
+    let size = TerminalSize::new(80, 24, 8, 16)?;
+    let mut runtime = CockpitRuntime::new(local_host, multi, size, GhosttyTerminalBackend::new);
+    runtime.register_host(host_config.to_host())?;
+
+    let adopted_id = runtime.adopt_session(
+        &host_config.id,
+        discovered[0].display_title(),
+        discovered[0].pane.working_directory.clone(),
+    )?;
+    runtime
+        .session_backend_mut()
+        .adopt_remote_pane(adopted_id, &discovered[0], size)?;
+
+    assert_eq!(
+        runtime
+            .session_backend()
+            .session_foreground_command(adopted_id)
+            .as_deref(),
+        Some("2.1.74")
+    );
+    assert_eq!(
+        runtime
+            .session_backend()
+            .session_pane_title(adopted_id)
+            .as_deref(),
+        Some("✳ Claude Code")
+    );
+
+    runtime.pump_events_detailed_at(100)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_id)
+            .map(|session| session.detected_agent),
+        Some(code_buddy_core::DetectedAgentKind::ClaudeCode)
+    );
+
+    let mut answered = 0u32;
+    let poll_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < poll_deadline {
+        if let Ok(cmd) = conn.recv_command(Duration::from_millis(60)) {
+            answered += 1;
+            let seq = 10 + answered;
+            if cmd.starts_with("list-panes ") {
+                conn.send_wire(&format!(
+                    "%begin 201 {seq} 1\n$0\tcode-buddy\t@0\tzsh\t%4\t/Volumes/Tabletop\t0\t\t\t4242\tzsh\tzsh\n%end 201 {seq} 1\n"
+                ));
+            } else {
+                conn.send_wire(&format!("%begin 201 {seq} 1\n%end 201 {seq} 1\n"));
+            }
+        }
+        runtime.pump_events_detailed_at(100 + u64::from(answered) * 600)?;
+        if runtime
+            .controller()
+            .session(adopted_id)
+            .map(|session| session.detected_agent)
+            == Some(code_buddy_core::DetectedAgentKind::Shell)
+        {
+            break;
+        }
+    }
+
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_id)
+            .map(|session| session.detected_agent),
+        Some(code_buddy_core::DetectedAgentKind::Shell)
+    );
+    Ok(())
+}
