@@ -3075,8 +3075,8 @@ impl CockpitShell {
         }
     }
 
-    /// Runs shared side effects after any `SidebarMode` change: dismisses incompatible overlays, blurs Artifact URL input,
-    /// invalidates both docked `WKWebView` hosts, persists `sessions.json`, and reschedules the deadline timer (`RULE-027`).
+    /// Runs shared side effects after any `SidebarMode` change: dismisses incompatible overlays,
+    /// invalidates docked `WKWebView` hosts, persists `sessions.json`, and reschedules the deadline timer (`RULE-027`).
     fn finish_sidebar_mode_change(&mut self, cx: &mut Context<Self>) {
         dismiss_sidebar_overlays_for_mode(
             self.sidebar_mode,
@@ -4290,7 +4290,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Expands `~/` on a local HTML artifact path and opens it in the system browser, surfacing any error in the Artifacts tab banner.
+    /// Expands `~/` on a local HTML artifact path and opens it in the system browser, surfacing any error in both `last_error` and the Artifacts tab banner.
     fn open_local_artifact_path_in_browser(&mut self, resolved_path: &str, cx: &mut Context<Self>) {
         self.remote_artifact_fetch.invalidate();
         match expand_tilde_path(resolved_path) {
@@ -4299,7 +4299,9 @@ impl CockpitShell {
                 self.open_local_path_in_system_with_banner(&expanded.to_string_lossy(), true, cx);
             }
             Err(err) => {
-                self.artifact_panel.set_error(err.to_string());
+                let message = err.to_string();
+                self.artifact_panel.set_error(message.clone());
+                self.last_error = Some(message);
             }
         }
     }
@@ -4313,7 +4315,7 @@ impl CockpitShell {
         request: RemoteArtifactRequest,
         display_title: String,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         let host_config = match resolve_allowlisted_remote_host(
             request.requested_host(),
             &self.remote_host_configs,
@@ -4322,13 +4324,13 @@ impl CockpitShell {
             Err(err) => {
                 self.remote_artifact_fetch.invalidate();
                 self.artifact_panel.set_error(err.to_string());
-                return false;
+                return;
             }
         };
         if let Err(err) = build_remote_artifact_fetch_command(&request) {
             self.remote_artifact_fetch.invalidate();
             self.artifact_panel.set_error(err.to_string());
-            return false;
+            return;
         }
         let loading_label = format!(
             "Pulling '{display_title}' from {}…",
@@ -4346,7 +4348,7 @@ impl CockpitShell {
                 Err(err) => {
                     self.remote_artifact_fetch.invalidate();
                     self.artifact_panel.set_error(err.to_string());
-                    return false;
+                    return;
                 }
             },
         };
@@ -4389,7 +4391,6 @@ impl CockpitShell {
             });
         })
         .detach();
-        true
     }
 
     /// Opens a terminal right-click smart HTML path or `file://` HTML target in the system browser (pulling over SSH when on a remote Host).
@@ -4436,7 +4437,7 @@ impl CockpitShell {
                 .filter(|name| !name.is_empty())
                 .map_or_else(|| resolved_path.clone(), ToOwned::to_owned);
             let _ = self.ensure_artifact_panel_open(cx);
-            let _ = self.start_remote_artifact_fetch(
+            self.start_remote_artifact_fetch(
                 RemoteArtifactRequest::RemoteFile {
                     host,
                     remote_path: resolved_path,
@@ -7004,7 +7005,7 @@ impl CockpitShell {
                 id: "artifact:reload".into(),
                 category: PaletteCategory::Artifact,
                 title: "Reload Active Artifact".into(),
-                subtitle: "Refresh the mounted Artifact WebView".into(),
+                subtitle: "Reload the headless MCP Artifact host".into(),
                 keywords: "artifact reload refresh".into(),
                 shortcut: None,
                 default_priority: artifact_priority,
@@ -7015,7 +7016,7 @@ impl CockpitShell {
                 id: "artifact:close".into(),
                 category: PaletteCategory::Artifact,
                 title: "Close Active Artifact".into(),
-                subtitle: "Tear down the mounted Artifact WebView and loopback server".into(),
+                subtitle: "Tear down the headless MCP Artifact host and loopback server".into(),
                 keywords: "artifact close unload".into(),
                 shortcut: None,
                 default_priority: artifact_priority,

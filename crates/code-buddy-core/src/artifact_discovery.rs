@@ -275,21 +275,22 @@ impl SessionArtifacts {
             .unwrap_or_else(|| derive_default_title(&target));
 
         let mut evicted_tail = false;
-        if !promote_existing && let DiscoveredArtifactTarget::FilePath(full_path) = &target {
+        if !promote_existing
+            && reconstructed_wrapped_line
+            && let DiscoveredArtifactTarget::FilePath(full_path) = &target
+        {
             let mut evicted_keys: Vec<String> = Vec::new();
             self.items.retain(|existing| {
-                let should_evict = existing.source == DiscoveredArtifactSource::Text
+                let should_evict = existing.source <= candidate.source
                     && matches!(
                         &existing.target,
                         DiscoveredArtifactTarget::FilePath(existing_path)
                             if existing_path != full_path
                                 && is_wrapped_tail_of(
                                     full_path,
-                                    existing_path,
                                     self.raw_layer1_paths
                                         .get(&existing.dedup_key)
                                         .map(String::as_str),
-                                    reconstructed_wrapped_line,
                                 )
                     );
                 if should_evict {
@@ -361,7 +362,10 @@ impl SessionArtifacts {
         }
 
         if promote_existing
-            && candidate.source == DiscoveredArtifactSource::Text
+            && matches!(
+                candidate.source,
+                DiscoveredArtifactSource::Text | DiscoveredArtifactSource::ArtifactBlock
+            )
             && let Some(raw_path) = raw_file_path
         {
             self.raw_layer1_paths.insert(dedup_key.clone(), raw_path);
@@ -389,35 +393,15 @@ impl SessionArtifacts {
     }
 }
 
-/// Returns `true` when an earlier Layer-1 `Text` path is a broken wrapped suffix of a Layer-2 reconstructed `full_path`.
-fn is_wrapped_tail_of(
-    full_path: &str,
-    existing_path: &str,
-    raw_layer1_path: Option<&str>,
-    reconstructed_wrapped_line: bool,
-) -> bool {
-    if existing_path.starts_with('/')
-        && full_path.len() > existing_path.len()
-        && full_path.ends_with(existing_path)
-    {
-        return true;
-    }
-
+/// Returns `true` when an earlier Layer-1 raw path is a broken wrapped suffix of a Layer-2 reconstructed `full_path`.
+fn is_wrapped_tail_of(full_path: &str, raw_layer1_path: Option<&str>) -> bool {
     let Some(raw) = raw_layer1_path else {
         return false;
     };
     if raw.starts_with("./") || raw.starts_with("../") || raw.starts_with("~/") {
         return false;
     }
-    if full_path.len() <= raw.len() || !full_path.ends_with(raw) {
-        return false;
-    }
-    if raw.starts_with('/') {
-        return true;
-    }
-    let prefix_len = full_path.len() - raw.len();
-    let preceded_by_slash = prefix_len > 0 && full_path.as_bytes()[prefix_len - 1] == b'/';
-    !preceded_by_slash || reconstructed_wrapped_line
+    full_path.len() > raw.len() && full_path.ends_with(raw)
 }
 
 /// ANSI stripping state for `ArtifactStreamScanner` across arbitrary PTY chunk boundaries.
@@ -665,10 +649,7 @@ pub fn line_may_contain_artifact(line: &[u8]) -> bool {
 /// Parses an OSC 8 hyperlink URI into a `RawArtifactCandidate`, accepting only HTML `file://` targets.
 pub(crate) fn parse_osc8_artifact_candidate(uri: &str) -> Option<RawArtifactCandidate> {
     let trimmed = uri.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_ARTIFACT_TARGET_BYTES
-        || strip_http_scheme_prefix(trimmed).is_some()
-    {
+    if trimmed.is_empty() || trimmed.len() > MAX_ARTIFACT_TARGET_BYTES {
         return None;
     }
     let path = file_url_to_html_path(trimmed)?;
@@ -782,10 +763,11 @@ pub fn normalize_renderable_artifact_path(raw_path: &str) -> Option<String> {
     Some(base_path.to_string())
 }
 
-/// Normalizes an HTML-only auto-discovered artifact file path, rejecting non-HTML extensions, `git diff` `a/`/`b/` pseudo-paths, and bogus single-segment root fragments (`RULE-027`).
+/// Normalizes an HTML-only auto-discovered artifact file path, rejecting non-HTML extensions, host/port prefixes, `git diff` `a/`/`b/` pseudo-paths, and bogus single-segment root fragments (`RULE-027`).
 pub fn normalize_html_artifact_path(raw_path: &str) -> Option<String> {
     let normalized = normalize_renderable_artifact_path(raw_path)?;
     if !is_html_artifact_file(Path::new(&normalized))
+        || has_host_or_scheme_colon_prefix(&normalized)
         || is_git_diff_pseudo_path(&normalized)
         || is_single_segment_root_path(&normalized)
     {
@@ -859,6 +841,20 @@ pub fn resolve_relative_artifact_path(path: &str, working_directory: Option<&str
 /// Returns `true` for relative `git diff` pseudo-paths (`a/...` or `b/...`) that never exist at the repo root.
 fn is_git_diff_pseudo_path(path: &str) -> bool {
     path.starts_with("a/") || path.starts_with("b/")
+}
+
+/// Returns `true` when a relative path's first segment contains `:` (e.g. `localhost:3000/index.html`, `127.0.0.1:8080/a.html`, `mini:~/a.html`).
+fn has_host_or_scheme_colon_prefix(path: &str) -> bool {
+    if path.starts_with('/')
+        || path.starts_with("~/")
+        || path.starts_with("./")
+        || path.starts_with("../")
+    {
+        return false;
+    }
+    path.split('/')
+        .next()
+        .is_some_and(|first| first.contains(':'))
 }
 
 /// Returns `true` for bogus single-segment root paths such as `/report.html` produced by TUI line-wraps.
@@ -970,18 +966,16 @@ fn parse_artifact_block_target(trimmed: &str, title: &str) -> Option<RawArtifact
         });
     }
 
-    if let Some(open_arg) = strip_opener_command(cleaned) {
-        if let Some(path) =
+    if let Some(open_arg) = strip_opener_command(cleaned)
+        && let Some(path) =
             file_url_to_html_path(open_arg).or_else(|| parse_opener_html_path_argument(open_arg))
-        {
-            return Some(RawArtifactCandidate {
-                kind: DiscoveredArtifactKind::Html,
-                source: DiscoveredArtifactSource::ArtifactBlock,
-                title: Some(title.to_string()),
-                target: DiscoveredArtifactTarget::FilePath(path),
-            });
-        }
-        return None;
+    {
+        return Some(RawArtifactCandidate {
+            kind: DiscoveredArtifactKind::Html,
+            source: DiscoveredArtifactSource::ArtifactBlock,
+            title: Some(title.to_string()),
+            target: DiscoveredArtifactTarget::FilePath(path),
+        });
     }
 
     let mut inline = Vec::new();
@@ -1010,7 +1004,7 @@ fn strip_opener_command(text: &str) -> Option<&str> {
     None
 }
 
-/// Parses a quoted or unquoted HTML path argument following `open` / `xdg-open` inside an Artifact block.
+/// Parses a quoted or unquoted HTML path or `file://` argument following `open` / `xdg-open` inside an Artifact block.
 fn parse_opener_html_path_argument(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1021,9 +1015,12 @@ fn parse_opener_html_path_argument(raw: &str) -> Option<String> {
     } else if let Some(quoted) = trimmed.strip_prefix('\'') {
         quoted.split('\'').next()?
     } else {
-        trimmed.split_whitespace().next()?
+        trimmed
+            .split_whitespace()
+            .next()?
+            .trim_end_matches(['`', '"', '\'', ',', ';'])
     };
-    normalize_html_artifact_path(candidate)
+    file_url_to_html_path(candidate).or_else(|| normalize_html_artifact_path(candidate))
 }
 
 /// Parses `artifact pull <host>` or `artifact.sh pull <host>` (including backticked snippets), rejecting placeholder hosts like `<host>`.
@@ -1055,7 +1052,7 @@ fn is_valid_pull_host(host: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
 }
 
-/// Extracts all HTML `file://` URLs and HTML file paths (including inline quoted paths with spaces) from a line.
+/// Extracts all HTML `file://` URLs and HTML file paths (including inline quoted paths with spaces and shell-quoted `"$HOME"/...`) from a line.
 fn extract_inline_tokens(line: &str, out: &mut Vec<RawArtifactCandidate>) {
     let bytes = line.as_bytes();
     let mut cursor = 0usize;
@@ -1066,14 +1063,44 @@ fn extract_inline_tokens(line: &str, out: &mut Vec<RawArtifactCandidate>) {
         if cursor >= bytes.len() {
             break;
         }
-        if (bytes[cursor] == b'"' || bytes[cursor] == b'\'')
-            && let Some(rel_end) = bytes[cursor + 1..]
+        let mut quote_pos = cursor;
+        while quote_pos < bytes.len() && matches!(bytes[quote_pos], b'(' | b'[' | b'{' | b'<') {
+            quote_pos += 1;
+        }
+        if quote_pos < bytes.len()
+            && (bytes[quote_pos] == b'"' || bytes[quote_pos] == b'\'')
+            && let Some(rel_end) = bytes[quote_pos + 1..]
                 .iter()
-                .position(|&byte| byte == bytes[cursor])
+                .position(|&byte| byte == bytes[quote_pos])
         {
-            let inner = &line[cursor + 1..cursor + 1 + rel_end];
+            let inner = &line[quote_pos + 1..quote_pos + 1 + rel_end];
+            let after_quote = quote_pos + rel_end + 2;
+            if after_quote < bytes.len()
+                && !bytes[after_quote].is_ascii_whitespace()
+                && !matches!(
+                    bytes[after_quote],
+                    b')' | b']' | b'}' | b'>' | b',' | b';' | b'.' | b':' | b'!' | b'?'
+                )
+            {
+                let mut tail_end = after_quote;
+                while tail_end < bytes.len() && !bytes[tail_end].is_ascii_whitespace() {
+                    if (bytes[tail_end] == b'"' || bytes[tail_end] == b'\'')
+                        && let Some(seg_end) = bytes[tail_end + 1..]
+                            .iter()
+                            .position(|&byte| byte == bytes[tail_end])
+                    {
+                        tail_end += seg_end + 2;
+                        continue;
+                    }
+                    tail_end += 1;
+                }
+                let combined = strip_shell_quotes_concat(&line[quote_pos..tail_end]);
+                extract_quoted_or_inline_segment(&combined, out);
+                cursor = tail_end;
+                continue;
+            }
             extract_quoted_or_inline_segment(inner, out);
-            cursor += rel_end + 2;
+            cursor = after_quote;
             continue;
         }
         let token_start = cursor;
@@ -1095,10 +1122,28 @@ fn extract_inline_tokens(line: &str, out: &mut Vec<RawArtifactCandidate>) {
     }
 }
 
+/// Concatenates adjacent quoted and unquoted shell word fragments such as `"$HOME"/'context/artifacts/a.html'`.
+fn strip_shell_quotes_concat(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut active_quote: Option<char> = None;
+    for ch in word.chars() {
+        match active_quote {
+            Some(q) if ch == q => active_quote = None,
+            Some(_) => out.push(ch),
+            None if ch == '"' || ch == '\'' => active_quote = Some(ch),
+            None => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Extracts an HTML path from a quoted segment (supporting paths with spaces when explicitly rooted) or falls back to inner whitespace tokens.
 fn extract_quoted_or_inline_segment(inner: &str, out: &mut Vec<RawArtifactCandidate>) {
     let trimmed = inner.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_ARTIFACT_TARGET_BYTES {
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ARTIFACT_TARGET_BYTES
+        || is_git_diff_pseudo_path(trimmed)
+    {
         return;
     }
     if let Some(path) = file_url_to_html_path(trimmed) {
@@ -1148,14 +1193,17 @@ fn extract_html_from_unquoted_token(token: &str, out: &mut Vec<RawArtifactCandid
     if token.len() > MAX_ARTIFACT_TARGET_BYTES {
         return;
     }
-    if let Some((lhs, rhs)) = token.split_once('=')
+    if let Some((lhs, rhs_raw)) = token.split_once('=')
         && !lhs.contains('/')
-        && rhs.len() >= 2
-        && ((rhs.starts_with('"') && rhs.ends_with('"'))
-            || (rhs.starts_with('\'') && rhs.ends_with('\'')))
     {
-        extract_quoted_or_inline_segment(&rhs[1..rhs.len() - 1], out);
-        return;
+        let rhs = rhs_raw.trim_end_matches([',', ';', '.', ')', ']', '}', '>', '!', '?']);
+        if rhs.len() >= 2
+            && ((rhs.starts_with('"') && rhs.ends_with('"'))
+                || (rhs.starts_with('\'') && rhs.ends_with('\'')))
+        {
+            extract_quoted_or_inline_segment(&rhs[1..rhs.len() - 1], out);
+            return;
+        }
     }
     if token.contains("://") {
         extract_file_urls_from_token(token, out);
@@ -1191,7 +1239,6 @@ fn extract_file_urls_from_token(token: &str, out: &mut Vec<RawArtifactCandidate>
             let trimmed_url = trim_trailing_url_punctuation(raw_candidate);
             if !trimmed_url.is_empty()
                 && trimmed_url.len() <= MAX_ARTIFACT_TARGET_BYTES
-                && strip_http_scheme_prefix(trimmed_url).is_none()
                 && let Some(path) = file_url_to_html_path(trimmed_url)
             {
                 out.push(RawArtifactCandidate {

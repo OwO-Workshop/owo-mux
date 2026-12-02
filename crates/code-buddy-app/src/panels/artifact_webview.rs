@@ -29,12 +29,11 @@ pub(crate) struct ArtifactListProps<'a> {
     pub(crate) error_message: Option<&'a str>,
 }
 
-/// Lazily-mounted headless `wry` (`WKWebView`) host and loopback asset server manager kept for MCP commands and tests.
+/// Headless Artifact host and loopback asset server manager retained for MCP commands and tests.
 ///
-/// Field declaration order is load-bearing: `webview` drops before `server` so `WKWebView`
-/// detaches its child `NSView` before the local loopback listener shuts down.
+/// Field declaration order is load-bearing: `webview` drops before `server` if ever populated.
 pub struct ArtifactPanelHost {
-    /// Lazily mounted native `WKWebView` child attached to the GPUI window if explicitly synced.
+    /// Reserved native `WKWebView` slot (never mounted by the browser-only Artifacts tab UI).
     webview: Option<WebView>,
     /// Local loopback HTTP server serving local HTML/WASM Artifacts and tracking hot-reload revisions.
     server: Option<ArtifactServer>,

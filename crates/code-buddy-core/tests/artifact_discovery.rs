@@ -92,6 +92,12 @@ fn stream_scanner_is_html_only_rejects_prs_urls_non_html_git_diff_and_root_tails
         "   open ~/context/artifacts/q4-audit.html\r\n",
         "\u{1F4C4} Artifact - Remote Plan\n",
         "   `artifact pull mini`\n",
+        "\u{1F4C4} Artifact - Backtick Block\n",
+        "   `open ~/context/artifacts/backtick.html`\n",
+        "\u{1F4C4} Artifact - Quoted File URL\n",
+        "   open \"file:///Users/dev/My%20Quoted.html\"\n",
+        "\u{1F4C4} Artifact - Safari Block\n",
+        "   open -a Safari /Users/dev/safari.html\n",
         "\u{1F4C4} Artifact - PR Link\n",
         "   https://github.com/constdecimalserrno/code-buddy/pull/133\n",
         "\u{1F4C4} Artifact - SVG Block\n",
@@ -99,20 +105,20 @@ fn stream_scanner_is_html_only_rejects_prs_urls_non_html_git_diff_and_root_tails
         "- Artifact - Not an artifact block\n",
         "PR opened: https://github.com/constdecimalserrno/code-buddy/pull/133\n",
         "Remote HTML URL ignored: https://example.com/docs/report.html\n",
-        "Dev server ready at \x1b[1;36mlocalhost:3000/dashboard\x1b[0m and 127.0.0.1:8080/health.\n",
+        "Dev server ready at \x1b[1;36mlocalhost:3000/dashboard\x1b[0m and localhost:3000/index.html and 127.0.0.1:8080/report.html and mini:~/context/artifacts/remote.html.\n",
         "Ignore placeholders: https://... artifact pull <host> ~/.../a.html\n",
         "Ignore code and non-HTML files: src/main.rs /tmp/preview.png [Flow](./charts/flow.svg) ../spec.PDF /tmp/a.jpg /tmp/b.gif /tmp/c.webp file:///Users/dev/diagram.svg\n",
         "diff --git a/docs/report.html b/docs/report.html\n",
-        "--- a/docs/report.html\n",
+        "--- \"a/docs/sub dir/report.html\"\n",
         "+++ b/docs/report.html\n",
         "Wrapped root tails ignored: /report.html /index.HTM\n",
-        "Home env paths: $HOME/context/artifacts/home-report.html ${HOME}/context/artifacts/braced.htm\n",
-        "Quoted with spaces: \"/Users/dev/My Reports/q4 audit.html\" and '/Volumes/Tabletop/Office/My Plan.HTM'\n",
+        "Home env paths: $HOME/context/artifacts/home-report.html ${HOME}/context/artifacts/braced.htm \"$HOME\"/context/artifacts/quoted-home.html\n",
+        "Quoted with spaces: \"/Users/dev/My Reports/q4 audit.html\" and '/Volumes/Tabletop/Office/My Plan.HTM' and (\"/Users/dev/My Reports/paren audit.html\") and out=\"/Users/dev/My Reports/kv audit.html\",\n",
         "\x1b[1;1H/Users/dev/csi-row.html\x1b[2;1HReady\x1b[1C/Users/dev/csi-col.htm\n",
     );
     scanner.feed(stream.as_bytes(), &mut found);
 
-    assert_eq!(found.len(), 8, "found: {found:?}");
+    assert_eq!(found.len(), 14, "found: {found:?}");
 
     assert_eq!(found[0].source, DiscoveredArtifactSource::ArtifactBlock);
     assert_eq!(found[0].title.as_deref(), Some("Q4 Audit"));
@@ -132,40 +138,79 @@ fn stream_scanner_is_html_only_rejects_prs_urls_non_html_git_diff_and_root_tails
         }
     );
 
-    assert_eq!(found[2].source, DiscoveredArtifactSource::Text);
-    assert_eq!(found[2].kind, DiscoveredArtifactKind::Html);
+    assert_eq!(found[2].source, DiscoveredArtifactSource::ArtifactBlock);
+    assert_eq!(found[2].title.as_deref(), Some("Backtick Block"));
     assert_eq!(
         found[2].target,
-        DiscoveredArtifactTarget::FilePath("~/context/artifacts/home-report.html".into())
+        DiscoveredArtifactTarget::FilePath("~/context/artifacts/backtick.html".into())
     );
 
-    assert_eq!(found[3].kind, DiscoveredArtifactKind::Html);
+    assert_eq!(found[3].source, DiscoveredArtifactSource::ArtifactBlock);
+    assert_eq!(found[3].title.as_deref(), Some("Quoted File URL"));
     assert_eq!(
         found[3].target,
-        DiscoveredArtifactTarget::FilePath("~/context/artifacts/braced.htm".into())
+        DiscoveredArtifactTarget::FilePath("/Users/dev/My Quoted.html".into())
     );
 
-    assert_eq!(found[4].kind, DiscoveredArtifactKind::Html);
+    assert_eq!(found[4].source, DiscoveredArtifactSource::ArtifactBlock);
+    assert_eq!(found[4].title.as_deref(), Some("Safari Block"));
     assert_eq!(
         found[4].target,
-        DiscoveredArtifactTarget::FilePath("/Users/dev/My Reports/q4 audit.html".into())
+        DiscoveredArtifactTarget::FilePath("/Users/dev/safari.html".into())
     );
 
+    assert_eq!(found[5].source, DiscoveredArtifactSource::Text);
     assert_eq!(found[5].kind, DiscoveredArtifactKind::Html);
     assert_eq!(
         found[5].target,
-        DiscoveredArtifactTarget::FilePath("/Volumes/Tabletop/Office/My Plan.HTM".into())
+        DiscoveredArtifactTarget::FilePath("~/context/artifacts/home-report.html".into())
     );
 
     assert_eq!(found[6].kind, DiscoveredArtifactKind::Html);
     assert_eq!(
         found[6].target,
-        DiscoveredArtifactTarget::FilePath("/Users/dev/csi-row.html".into())
+        DiscoveredArtifactTarget::FilePath("~/context/artifacts/braced.htm".into())
     );
 
     assert_eq!(found[7].kind, DiscoveredArtifactKind::Html);
     assert_eq!(
         found[7].target,
+        DiscoveredArtifactTarget::FilePath("~/context/artifacts/quoted-home.html".into())
+    );
+
+    assert_eq!(found[8].kind, DiscoveredArtifactKind::Html);
+    assert_eq!(
+        found[8].target,
+        DiscoveredArtifactTarget::FilePath("/Users/dev/My Reports/q4 audit.html".into())
+    );
+
+    assert_eq!(found[9].kind, DiscoveredArtifactKind::Html);
+    assert_eq!(
+        found[9].target,
+        DiscoveredArtifactTarget::FilePath("/Volumes/Tabletop/Office/My Plan.HTM".into())
+    );
+
+    assert_eq!(found[10].kind, DiscoveredArtifactKind::Html);
+    assert_eq!(
+        found[10].target,
+        DiscoveredArtifactTarget::FilePath("/Users/dev/My Reports/paren audit.html".into())
+    );
+
+    assert_eq!(found[11].kind, DiscoveredArtifactKind::Html);
+    assert_eq!(
+        found[11].target,
+        DiscoveredArtifactTarget::FilePath("/Users/dev/My Reports/kv audit.html".into())
+    );
+
+    assert_eq!(found[12].kind, DiscoveredArtifactKind::Html);
+    assert_eq!(
+        found[12].target,
+        DiscoveredArtifactTarget::FilePath("/Users/dev/csi-row.html".into())
+    );
+
+    assert_eq!(found[13].kind, DiscoveredArtifactKind::Html);
+    assert_eq!(
+        found[13].target,
         DiscoveredArtifactTarget::FilePath("/Users/dev/csi-col.htm".into())
     );
 }
@@ -423,11 +468,12 @@ fn layer2_reconstructed_wrapped_path_evicts_earlier_layer1_broken_tail() -> Resu
         )
     );
 
-    let s3 = runtime.spawn_local_session("keep-legit".into(), Some("/Users/dev/repo-a".into()))?;
+    let s3 = runtime.spawn_local_session("keep-legit".into(), Some("/code-buddy".into()))?;
     runtime.focus_session(s3)?;
     runtime.session_backend_mut().push_output(
         s3,
-        b"Local ./docs/report.html\r\n/Volumes/Tabletop/Office/repo-b/docs/report.html".to_vec(),
+        b"Local ./docs/report.html\r\n/Volumes/Tabletop/Office/code-buddy/docs/report.html"
+            .to_vec(),
     )?;
     runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 7)?;
     runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 9)?;
@@ -435,7 +481,23 @@ fn layer2_reconstructed_wrapped_path_evicts_earlier_layer1_broken_tail() -> Resu
     assert_eq!(
         legit_items.len(),
         2,
-        "legit ./docs/report.html must remain: {legit_items:?}"
+        "legit ./docs/report.html must remain even when CWD matches suffix: {legit_items:?}"
+    );
+
+    let mut wide_runtime = build_sim_runtime(80, 8)?;
+    let s4 = wide_runtime.spawn_local_session("unwrapped-pair".into(), None)?;
+    wide_runtime.focus_session(s4)?;
+    wide_runtime.set_window_focused(true)?;
+    wide_runtime.session_backend_mut().push_output(
+        s4,
+        b"/tmp/report.html\r\n/Volumes/Backup/tmp/report.html\r\n".to_vec(),
+    )?;
+    wide_runtime.pump_events_detailed_at(100)?;
+    wide_runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 2)?;
+    assert_eq!(
+        wide_runtime.session_artifacts(s4).len(),
+        2,
+        "unwrapped distinct absolute paths must not evict each other"
     );
     Ok(())
 }

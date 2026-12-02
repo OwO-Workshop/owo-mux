@@ -1939,18 +1939,18 @@ where
         candidates: Vec<RawArtifactCandidate>,
         promote_existing: bool,
     ) -> bool {
-        let tagged = candidates
-            .into_iter()
-            .map(|candidate| (candidate, false))
-            .collect();
-        self.record_discovered_candidates_with_wrap(session_id, tagged, promote_existing)
+        self.record_discovered_candidates_with_wrap(
+            session_id,
+            candidates.into_iter().map(|candidate| (candidate, false)),
+            promote_existing,
+        )
     }
 
     /// Records extracted artifact candidates alongside Layer-2 wrapped-line flags into `session_id`'s bounded ring buffer.
     fn record_discovered_candidates_with_wrap(
         &mut self,
         session_id: SessionId,
-        candidates: Vec<(RawArtifactCandidate, bool)>,
+        candidates: impl IntoIterator<Item = (RawArtifactCandidate, bool)>,
         promote_existing: bool,
     ) -> bool {
         let Some((session_host_id, working_directory)) = self
