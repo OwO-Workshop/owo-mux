@@ -11,6 +11,7 @@ exec python3 -I - "$@" <<'PY'
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime
 import json
 import os
@@ -162,9 +163,6 @@ def query_ctl_sessions(
 
 
 def resolve_config_path() -> pathlib.Path | None:
-    override = os.environ.get("CODE_BUDDY_CONFIG_FILE", "").strip()
-    if override:
-        return pathlib.Path(override)
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
     if xdg:
         return pathlib.Path(xdg) / "code-buddy" / "config.toml"
@@ -222,7 +220,7 @@ def load_local_tmux_config(
     persistent_raw = cfg_local.get("persistent_tmux")
     persistent_tmux = persistent_raw if isinstance(persistent_raw, bool) else True
 
-    local_host_id = cli_local_host or ENV_LOCAL_HOST or cfg_host_id or FALLBACK_LOCAL_HOST_ID
+    local_host_id = clean_str(cli_local_host) or ENV_LOCAL_HOST or cfg_host_id or FALLBACK_LOCAL_HOST_ID
     tmux_socket = ENV_LOCAL_TMUX_SOCKET or cfg_socket or FALLBACK_LOCAL_TMUX_SOCKET
     tmux_session = ENV_LOCAL_TMUX_SESSION or cfg_session or FALLBACK_LOCAL_TMUX_SESSION
     return local_host_id, persistent_tmux, tmux_socket, tmux_session, warning
@@ -492,46 +490,35 @@ def match_live_sessions(
                 used_live.add(live_idx)
                 break
 
-    # Pass 3: relaxed ephemeral PTY fallback on (host_id, working_directory) when pane count already matches.
-    snap_ephemeral_counts: dict[tuple[str, str], int] = {}
-    for candidate in discovered:
-        if (
-            has_identity(candidate)
-            and candidate.get("tmux_pane_id") is None
-            and candidate.get("host_id") is not None
-            and candidate.get("working_directory") is not None
-        ):
-            key = (candidate["host_id"], candidate["working_directory"])
-            snap_ephemeral_counts[key] = snap_ephemeral_counts.get(key, 0) + 1
+    # Pass 3: relaxed ephemeral PTY fallback on (host_id, working_directory) when remaining pane counts match.
+    def ephemeral_key(record: dict[str, Any]) -> tuple[str, str] | None:
+        if record.get("tmux_pane_id") is not None:
+            return None
+        host = record.get("host_id")
+        cwd = record.get("working_directory")
+        return (host, cwd) if host is not None and cwd is not None else None
 
-    live_ephemeral_counts: dict[tuple[str, str], int] = {}
-    for live in live_sessions:
-        if (
-            live.get("tmux_pane_id") is None
-            and live.get("host_id") is not None
-            and live.get("working_directory") is not None
-        ):
-            key = (live["host_id"], live["working_directory"])
-            live_ephemeral_counts[key] = live_ephemeral_counts.get(key, 0) + 1
+    snap_ephemeral_counts = collections.Counter(
+        key
+        for disc_idx, candidate in enumerate(discovered)
+        if disc_idx not in matched and (key := ephemeral_key(candidate)) is not None
+    )
+    live_ephemeral_counts = collections.Counter(
+        key
+        for live_idx, live in enumerate(live_sessions)
+        if live_idx not in used_live and (key := ephemeral_key(live)) is not None
+    )
 
     for disc_idx, candidate in enumerate(discovered):
-        if disc_idx in matched or not has_identity(candidate):
+        if disc_idx in matched:
             continue
-        if candidate.get("tmux_pane_id") is not None:
-            continue
-        cand_host = candidate.get("host_id")
-        cand_cwd = candidate.get("working_directory")
-        if cand_host is None or cand_cwd is None:
-            continue
-        key = (cand_host, cand_cwd)
-        if live_ephemeral_counts.get(key, 0) < snap_ephemeral_counts.get(key, 0):
+        key = ephemeral_key(candidate)
+        if key is None or live_ephemeral_counts[key] < snap_ephemeral_counts[key]:
             continue
         for live_idx, live in enumerate(live_sessions):
             if live_idx in used_live:
                 continue
-            if live.get("tmux_pane_id") is not None:
-                continue
-            if live.get("host_id") == cand_host and live.get("working_directory") == cand_cwd:
+            if ephemeral_key(live) == key:
                 matched[disc_idx] = live_idx
                 used_live.add(live_idx)
                 break

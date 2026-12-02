@@ -4378,7 +4378,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
     let mut tools = vec![
         tool_descriptor(
             "get_state",
-            "Inspect the complete live cockpit state (Hosts + connection status, Sessions, Panels, layout, theme, Keep Alive, active Artifact/WASM, Tickets + filter + Dispatch launcher, and last_error).",
+            "Inspect the complete live cockpit state (Hosts + connection status, tmux_hosts_synced readiness, Sessions, Panels, layout, theme, Keep Alive, active Artifact/WASM, Tickets + filter + Dispatch launcher, and last_error).",
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(

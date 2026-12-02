@@ -1004,6 +1004,7 @@ if [[ "\${cmd}" == "ctl" && "\${2:-}" == "quit" ]]; then
 fi
 if [[ "\${cmd}" == "ctl" && "\${2:-}" == "state" ]]; then
     echo '{"tmux_hosts_synced":true}'
+    echo "diagnostic warning on stderr" >&2
     exit 0
 fi
 if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" ]]; then
@@ -1076,7 +1077,8 @@ test_update_mbp_no_restart_sigterm_and_snapshot_preservation() {
     local launched_flag="${dir}/launched"
     mkdir -p "${play_kit}" "${countertop}" "$(dirname "${snapshot_file}")"
 
-    # Pre-seed a non-empty snapshot so we can prove --no-restart and 0-session retries never wipe it.
+    # Pre-seed a non-empty snapshot so we can prove --no-restart leaves it untouched
+    # while a 0-session restart overwrites it with an empty snapshot instead of resurrecting stale sessions.
     cat > "${snapshot_file}" <<'JSON'
 {"schema_version": 1, "sessions": [{"host_id": "mbp", "title": "Saved Before Crash", "working_directory": "/Volumes/Tabletop"}]}
 JSON
@@ -1250,6 +1252,7 @@ if [[ "\${cmd}" == "ctl" && "\${2:-}" == "state" ]]; then
 }
 JSON
     echo '{"tmux_hosts_synced":true}'
+    echo "diagnostic warning on stderr" >&2
     exit 0
 fi
 if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" ]]; then
@@ -1338,6 +1341,7 @@ if [[ "\${cmd}" == "ctl" && "\${2:-}" == "quit" ]]; then
 fi
 if [[ "\${cmd}" == "ctl" && "\${2:-}" == "state" ]]; then
     echo '{"tmux_hosts_synced":true}'
+    echo "diagnostic warning on stderr" >&2
     exit 0
 fi
 if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" ]]; then
@@ -1416,6 +1420,71 @@ EOF
             --dest "${countertop}"
     )"
     grep -Fq "timed out after 1s waiting for tmux_hosts_synced" <<<"${timeout_out}"
+
+    # Sub-case 4: invalid CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS fails upfront validation (exit 2) before side effects.
+    local bad_status=0 bad_err=""
+    bad_err="$(
+        CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS=bogus \
+            "${REPO_ROOT}/scripts/update-mbp.sh" \
+            --source "${play_kit}/" \
+            --dest "${dir}/untouched-dest" 2>&1
+    )" || bad_status=$?
+    assert_eq "${bad_status}" "2" "invalid tmux sync timeout exit code"
+    grep -Fq "tmux_sync=bogus" <<<"${bad_err}"
+    if [[ -e "${dir}/untouched-dest" ]]; then
+        echo "  expected failed timeout preflight check to leave dest untouched" >&2
+        return 1
+    fi
+
+    # Sub-case 5: older binary returning ctl state JSON without tmux_hosts_synced short-circuits immediately.
+    cat > "${play_kit}/code-buddy" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+STATE_DIR="${state_dir}"
+cmd="\${1:-}"
+if [[ -z "\${cmd}" || "\${cmd}" == "--allow-orchestrate" || "\${cmd}" == "--socket" ]]; then
+    printf 'running-new\n' > "\${STATE_DIR}/daemon-state"
+    exit 0
+fi
+if [[ "\${cmd}" == "health" ]]; then
+    st="\$(cat "\${STATE_DIR}/daemon-state" 2>/dev/null || echo stopped)"
+    [[ "\${st}" == "running" || "\${st}" == "running-new" ]] && echo '{"status":"ok"}' && exit 0
+    exit 1
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "quit" ]]; then
+    printf 'stopped\n' > "\${STATE_DIR}/daemon-state"
+    exit 0
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "state" ]]; then
+    echo '{"hosts":[],"sessions":[]}'
+    exit 0
+fi
+if [[ "\${cmd}" == "ctl" && "\${2:-}" == "sessions" ]]; then
+    exec python3 -I "${helper_py}" "\${STATE_DIR}/live-sessions.json" "" "\$@"
+fi
+exit 2
+EOF
+    chmod +x "${play_kit}/code-buddy"
+    cp "${play_kit}/code-buddy" "${countertop}/code-buddy"
+
+    local legacy_out
+    legacy_out="$(
+        CODE_BUDDY_LOCAL_BIN="${local_bin}" \
+        CODE_BUDDY_CARGO_BIN_LINK="${dir}/nonexistent-cargo/code-buddy" \
+        CODE_BUDDY_SNAPSHOT_FILE="${snapshot_file}" \
+        CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
+        CODE_BUDDY_PS_BIN="${fake_bin_dir}/ps" \
+        CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
+        CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
+        CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS=5 \
+            "${REPO_ROOT}/scripts/update-mbp.sh" \
+            --source "${play_kit}/" \
+            --dest "${countertop}"
+    )"
+    if grep -Fq "timed out" <<<"${legacy_out}"; then
+        echo "  expected older binary lacking tmux_hosts_synced to short-circuit without timing out" >&2
+        return 1
+    fi
 }
 
 test_readme_documents_one_line_commands() {

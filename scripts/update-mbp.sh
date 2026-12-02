@@ -236,39 +236,43 @@ fi
 # Wait up to TMUX_SYNC_TIMEOUT_SECS for persistent local/remote tmux hosts to finish initial pane adoption.
 wait_for_tmux_hosts_synced() {
     local bin="$1"
-    local sync_deadline=$((SECONDS + TMUX_SYNC_TIMEOUT_SECS))
+    local sync_deadline=$((SECONDS + 10#${TMUX_SYNC_TIMEOUT_SECS}))
     while true; do
-        local state_out=""
-        local state_status=0
-        state_out="$("${bin}" ctl state ${socket_args[@]+"${socket_args[@]}"} 2>&1)" || state_status=$?
-        if [[ "${state_status}" -eq 0 ]]; then
-            local sync_probe
-            sync_probe="$(
-                STATE_JSON="${state_out}" python3 -I - <<'PY'
-import json, os
-raw = os.environ.get("STATE_JSON", "").strip()
+        local sync_probe
+        sync_probe="$(
+            python3 -I - "${bin}" ${socket_args[@]+"${socket_args[@]}"} <<'PY'
+import json, subprocess, sys
+
+cmd = [sys.argv[1], "ctl", "state", *sys.argv[2:]]
 try:
-    data = json.loads(raw)
-except json.JSONDecodeError:
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+except (OSError, subprocess.SubprocessError):
     print("retry")
     raise SystemExit(0)
-if not isinstance(data, dict) or "tmux_hosts_synced" not in data:
+
+if proc.returncode == 0:
+    try:
+        data = json.loads(proc.stdout.strip())
+    except json.JSONDecodeError:
+        print("retry")
+        raise SystemExit(0)
+    if not isinstance(data, dict) or "tmux_hosts_synced" not in data:
+        print("unsupported")
+    elif data["tmux_hosts_synced"] is True:
+        print("synced")
+    else:
+        print("pending")
+    raise SystemExit(0)
+
+err = (proc.stderr or proc.stdout).strip().lower()
+if "ctl" in err and ("unknown argument" in err or "unknown subcommand" in err or "unrecognized" in err):
     print("unsupported")
-elif data["tmux_hosts_synced"] is True:
-    print("synced")
 else:
-    print("pending")
+    print("retry")
 PY
-            )"
-            if [[ "${sync_probe}" == "synced" || "${sync_probe}" == "unsupported" ]]; then
-                return 0
-            fi
-        else
-            local lower_err
-            lower_err="$(printf '%s' "${state_out}" | tr '[:upper:]' '[:lower:]')"
-            if [[ "${lower_err}" == *"ctl"* && ( "${lower_err}" == *"unknown argument"* || "${lower_err}" == *"unknown subcommand"* || "${lower_err}" == *"unrecognized"* ) ]]; then
-                return 0
-            fi
+        )"
+        if [[ "${sync_probe}" == "synced" || "${sync_probe}" == "unsupported" ]]; then
+            return 0
         fi
 
         if (( SECONDS >= sync_deadline )); then
@@ -361,7 +365,7 @@ if is_app_running "${NEW_BIN}"; then
         fi
     fi
 
-    deadline=$((SECONDS + QUIT_TIMEOUT_SECS))
+    deadline=$((SECONDS + 10#${QUIT_TIMEOUT_SECS}))
     while is_app_running "${NEW_BIN}"; do
         if (( SECONDS >= deadline )); then
             echo "error: Code Buddy did not exit within ${QUIT_TIMEOUT_SECS}s; aborting relaunch" >&2
@@ -383,7 +387,7 @@ mkdir -p "$(dirname "${LAUNCH_LOG}")"
 echo "Launching ${NEW_BIN}..."
 nohup "${NEW_BIN}" ${launch_args[@]+"${launch_args[@]}"} >> "${LAUNCH_LOG}" 2>&1 </dev/null &
 
-health_deadline=$((SECONDS + HEALTH_TIMEOUT_SECS))
+health_deadline=$((SECONDS + 10#${HEALTH_TIMEOUT_SECS}))
 healthy=0
 while (( SECONDS <= health_deadline )); do
     if "${NEW_BIN}" health ${socket_args[@]+"${socket_args[@]}"} >/dev/null 2>&1; then
