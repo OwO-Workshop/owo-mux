@@ -205,7 +205,7 @@ pub struct CockpitShell {
     pending_terminal_focus: bool,
     /// Handle to the shell's GPUI window used to bring Code Buddy to the macOS foreground on demand.
     window_handle: AnyWindowHandle,
-    /// Shared lock-free UI loop heartbeat updated every poll tick so `control.sock` health probes never block on GPUI.
+    /// Shared lock-free UI loop heartbeat updated on wakeups and deadline ticks so `control.sock` health probes never block on GPUI.
     ui_heartbeat: Arc<UiHeartbeat>,
     /// Receiving end of control commands forwarded from `UnixControlListener`.
     control_rx: Option<mpsc::Receiver<PendingControlRequest>>,
@@ -242,7 +242,7 @@ impl CockpitShell {
     }
 
     /// Initializes the desktop shell, restores persisted local Sessions (or spawns a default local PTY Session),
-    /// starts the `0o600` control Unix domain socket listener, and starts PTY polling.
+    /// starts the `0o600` control Unix domain socket listener, and arms event-driven PTY/control wakeups and deadline timers.
     pub fn new_with_options(
         options: LaunchOptions,
         window: &mut Window,
