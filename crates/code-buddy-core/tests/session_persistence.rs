@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use code_buddy_core::{
-    BuddySpecies, BuddyStateController, CockpitRuntime, CoreError, Host, HostId, PersistedSession,
-    PersistedSessionsState, SessionId, SessionPersistenceError, SidebarMode, SimSessionBackend,
-    SimTerminalBackend, TerminalSize, TicketId, apply_restored_session_metadata,
-    capture_persisted_sessions, default_sessions_state_path, load_sessions_state,
-    parse_sessions_state, resolve_restored_working_directory, save_sessions_state_atomic,
-    serialize_sessions_state, take_matching_persisted_remote,
+    BuddyIconId, BuddySpecies, BuddyStateController, CockpitRuntime, CoreError, Host, HostId,
+    IconPackId, PersistedSession, PersistedSessionsState, SessionId, SessionPersistenceError,
+    SidebarMode, SimSessionBackend, SimTerminalBackend, StandardBuddy, TerminalSize, TicketId,
+    apply_restored_session_metadata, capture_persisted_sessions, default_sessions_state_path,
+    load_sessions_state, parse_sessions_state, resolve_restored_working_directory,
+    save_sessions_state_atomic, serialize_sessions_state, take_matching_persisted_remote,
 };
 
 /// Monotonic counter isolating per-test temporary directories across parallel test threads.
@@ -291,6 +291,8 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
 
     assert_eq!(captured.sessions.len(), 4);
     assert_eq!(captured.sessions[0].title, "Backend");
+    assert_eq!(captured.sessions[0].buddy_species, None);
+    assert_eq!(captured.sessions[0].buddy_icon, None);
     assert_eq!(
         captured.sessions[0].linked_ticket_id,
         Some(TicketId::new("owner/repo#31"))
@@ -310,6 +312,8 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
     assert!(captured.sessions[1].active);
 
     assert_eq!(captured.sessions[2].title, "Remote Live");
+    assert_eq!(captured.sessions[2].buddy_species, None);
+    assert_eq!(captured.sessions[2].buddy_icon, None);
     assert_eq!(captured.sessions[2].tmux_pane_id.as_deref(), Some("%3"));
     assert!(!captured.sessions[2].active);
 
@@ -522,5 +526,74 @@ fn parse_and_serialize_sessions_state_handles_sidebar_mode_compat_and_validation
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn capture_and_restore_never_auto_pins_default_fitness_frenzy_sessions_on_relaunch_or_reorder()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut runtime = build_sim_runtime()?;
+    let mut buddies = BuddyStateController::new();
+    assert_eq!(buddies.active_pack(), IconPackId::FitnessFrenzy);
+
+    let s1 = runtime.spawn_local_session("First".into(), None)?;
+    let _s2 = runtime.spawn_local_session("Second".into(), None)?;
+    let s3 = runtime.spawn_local_session("Explicitly Pinned".into(), None)?;
+    buddies.set_species_override(s3, BuddySpecies::Mumbo);
+
+    runtime.close_session(s1)?;
+    buddies.prune_closed_sessions(runtime.controller().sessions());
+
+    let captured = capture_persisted_sessions(runtime.controller(), &buddies, &[], |_| None);
+    assert_eq!(captured.sessions.len(), 2);
+    assert_eq!(captured.sessions[0].title, "Second");
+    assert_eq!(captured.sessions[0].buddy_species, None);
+    assert_eq!(captured.sessions[0].buddy_icon, None);
+    assert_eq!(captured.sessions[1].title, "Explicitly Pinned");
+    assert_eq!(
+        captured.sessions[1].buddy_species,
+        Some(BuddySpecies::Mumbo)
+    );
+    assert_eq!(
+        captured.sessions[1].buddy_icon,
+        Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo))
+    );
+
+    let encoded = serialize_sessions_state(&captured);
+    let decoded = parse_sessions_state(&encoded)?;
+
+    let mut restored_runtime = build_sim_runtime()?;
+    let mut restored_buddies = BuddyStateController::new();
+    let r1 = restored_runtime.spawn_local_session("Second".into(), None)?;
+    let r2 = restored_runtime.spawn_local_session("Explicitly Pinned".into(), None)?;
+    apply_restored_session_metadata(
+        &mut restored_runtime,
+        &mut restored_buddies,
+        r1,
+        &decoded.sessions[0],
+    )?;
+    apply_restored_session_metadata(
+        &mut restored_runtime,
+        &mut restored_buddies,
+        r2,
+        &decoded.sessions[1],
+    )?;
+
+    assert!(!restored_buddies.has_sprite_override(r1));
+    assert_eq!(
+        restored_buddies.icon_override(r2),
+        Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo))
+    );
+
+    restored_buddies.set_active_pack(IconPackId::CodeBuddyStandard);
+    let projected = restored_buddies.project_buddies(restored_runtime.controller(), 0);
+    assert_eq!(
+        projected[0].icon,
+        BuddyIconId::CodeBuddyStandard(StandardBuddy::Squircle)
+    );
+    assert_eq!(
+        projected[1].icon,
+        BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo)
+    );
     Ok(())
 }

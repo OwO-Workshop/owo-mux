@@ -326,12 +326,12 @@ impl BuddySpecies {
     pub const DEFAULT_ROTATION: [Self; 8] = [
         Self::Mumbo,
         Self::Crypto,
-        Self::LilCoach,
         Self::Jumper,
         Self::Shiney,
         Self::MrMelts,
         Self::Cake,
         Self::Caky3,
+        Self::MiniCoach,
     ];
 
     /// Complete roster of built-in Fitness Frenzy Buddy pets, including trophy cups and Mini Coach.
