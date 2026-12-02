@@ -308,6 +308,35 @@ impl BuddiesSliverState {
             false
         }
     }
+
+    /// Returns the exact next Buddy animation frame boundary when visible and active (including an open Buddy picker), or `None` when idle/occluded.
+    pub(crate) fn next_frame_deadline_ms(
+        &self,
+        cockpit: &CockpitController,
+        window_is_active: bool,
+        picker: Option<BuddyCharacterPickerState>,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let live_picker = picker.filter(|state| cockpit.session(state.session_id).is_some());
+        if !should_poll_inline_buddies(cockpit, window_is_active, live_picker.is_some()) {
+            return None;
+        }
+        let inline_deadline = if cockpit.is_panel_visible(PanelSlot::BuddiesSliver) {
+            self.controller.next_frame_deadline_ms(cockpit, now_ms)
+        } else {
+            None
+        };
+        let picker_deadline = live_picker.map(|_| {
+            let next_step = (now_ms / TYPING_FRAME_DURATION_MS).saturating_add(1);
+            next_step.saturating_mul(TYPING_FRAME_DURATION_MS)
+        });
+        match (inline_deadline, picker_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Bundled Keep Alive state passed into the Left Sidebar footer controls.
@@ -1408,6 +1437,56 @@ mod tests {
             right_drawer_footer_label(None, RightDrawerTab::Artifact),
             "Show Panel (Artifacts)"
         );
+    }
+
+    #[test]
+    fn next_frame_deadline_returns_none_when_occluded_hidden_or_empty_and_exact_boundary_when_active()
+    -> TestResult {
+        let mut controller = build_controller_with_local_and_remote_hosts()?;
+        let buddies = BuddiesSliverState::new();
+
+        assert_eq!(
+            buddies.next_frame_deadline_ms(&controller, true, None, 100),
+            None
+        );
+
+        let running_id =
+            controller.create_session(&HostId::new("mbp"), "active run".to_string(), None)?;
+        controller.set_session_status(running_id, SessionStatus::Running)?;
+
+        assert_eq!(
+            buddies.next_frame_deadline_ms(&controller, false, None, 100),
+            None
+        );
+
+        let visible_deadline = buddies.next_frame_deadline_ms(&controller, true, None, 100);
+        assert_eq!(
+            visible_deadline,
+            buddies.controller.next_frame_deadline_ms(&controller, 100)
+        );
+        assert!(visible_deadline.is_some());
+
+        controller.set_panel_visible(PanelSlot::Sidebar, false)?;
+        assert_eq!(
+            buddies.next_frame_deadline_ms(&controller, true, None, 100),
+            None
+        );
+
+        controller.set_panel_visible(PanelSlot::Sidebar, true)?;
+        controller.set_panel_visible(PanelSlot::BuddiesSliver, false)?;
+        assert_eq!(
+            buddies.next_frame_deadline_ms(&controller, true, None, 100),
+            None
+        );
+        let picker = Some(BuddyCharacterPickerState {
+            session_id: running_id,
+            anchor_y_px: 120.0,
+        });
+        assert_eq!(
+            buddies.next_frame_deadline_ms(&controller, true, picker, 100),
+            Some(TYPING_FRAME_DURATION_MS)
+        );
+        Ok(())
     }
 
     #[test]
