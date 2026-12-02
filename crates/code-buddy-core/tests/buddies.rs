@@ -45,7 +45,6 @@ fn animation_frame_boundaries_advance_deterministically_for_eight_and_seven_fram
     ];
 
     for (pose, duration_ms) in cases {
-        // pets.png species use all 8 animation frames with tight two-sided boundaries (PROG-020).
         assert_eq!(BuddySpecies::Mumbo.frame_count(), 8);
         assert_eq!(frame_index_at(BuddySpecies::Mumbo, pose, 0), 0);
         assert_eq!(
@@ -67,7 +66,6 @@ fn animation_frame_boundaries_advance_deterministically_for_eight_and_seven_fram
         );
         assert!(frame_index_at(BuddySpecies::Mumbo, pose, u64::MAX) < BUDDY_ANIMATION_FRAME_COUNT);
 
-        // LilCoach uses robot_spritesheet_full.png (7 frames) and wraps cleanly at 7 without stutter.
         assert_eq!(BuddySpecies::LilCoach.frame_count(), 7);
         assert_eq!(
             frame_index_at(BuddySpecies::LilCoach, pose, duration_ms * 7 - 1),
@@ -88,7 +86,6 @@ fn session_frame_stagger_uses_whole_frames_without_mid_frame_repaint_churn() {
     let session_3 = SessionId::new(3);
     let session_8 = SessionId::new(8);
 
-    // Parallel Buddies display distinct frames at t = 0 while advancing on shared 125 ms boundaries.
     assert_eq!(
         frame_index_for_session(BuddySpecies::Mumbo, session_1, BuddyPose::Typing, 0),
         0
@@ -101,7 +98,6 @@ fn session_frame_stagger_uses_whole_frames_without_mid_frame_repaint_churn() {
         frame_index_for_session(BuddySpecies::Mumbo, session_3, BuddyPose::Typing, 0),
         2
     );
-    // Mid-frame timestamps never trigger extra ticks for staggered sessions.
     assert_eq!(
         frame_index_for_session(
             BuddySpecies::Mumbo,
@@ -121,7 +117,6 @@ fn session_frame_stagger_uses_whole_frames_without_mid_frame_repaint_churn() {
         2
     );
 
-    // Session 8 wraps slot modulo 7 for LilCoach (slot 0) vs modulo 8 for Mumbo (slot 7).
     assert_eq!(
         frame_index_for_session(BuddySpecies::LilCoach, session_8, BuddyPose::Typing, 0),
         0
@@ -181,7 +176,6 @@ fn compact_pill_label_prefers_linked_ticket_then_project_folder_then_session_tit
 
 #[test]
 fn species_parser_handles_fitness_frenzy_names_aliases_legacy_names_and_rejects_unknown() {
-    // Canonical Fitness Frenzy pet names & slugs.
     for (idx, species) in BuddySpecies::ALL.iter().enumerate() {
         assert_eq!(species_index(*species), idx);
         assert_eq!(parse_species_name(species.slug()), Ok(*species));
@@ -196,7 +190,6 @@ fn species_parser_handles_fitness_frenzy_names_aliases_legacy_names_and_rejects_
     assert_eq!(BuddySpecies::from_sequence(7), BuddySpecies::Caky3);
     assert_eq!(BuddySpecies::from_sequence(8), BuddySpecies::Mumbo);
 
-    // Fitness Frenzy avatar.dart internal identifiers and common aliases.
     assert_eq!(parse_species_name("penguin"), Ok(BuddySpecies::Mumbo));
     assert_eq!(parse_species_name("alien"), Ok(BuddySpecies::Crypto));
     assert_eq!(parse_species_name("robot"), Ok(BuddySpecies::LilCoach));
@@ -216,7 +209,6 @@ fn species_parser_handles_fitness_frenzy_names_aliases_legacy_names_and_rejects_
     assert_eq!(parse_species_name("gold"), Ok(BuddySpecies::Gold));
     assert_eq!(parse_species_name("diamond"), Ok(BuddySpecies::Diamond));
 
-    // Legacy cartoon animal aliases remain accepted for backwards-compatible MCP clients.
     assert_eq!(parse_species_name("red_panda"), Ok(BuddySpecies::Mumbo));
     assert_eq!(parse_species_name("red-panda"), Ok(BuddySpecies::Mumbo));
     assert_eq!(parse_species_name("cat"), Ok(BuddySpecies::Crypto));
@@ -326,7 +318,6 @@ fn buddy_overrides_validate_inputs_preserve_state_on_error_and_prune_closed_sess
     assert_eq!(views[0].species, BuddySpecies::Diamond);
     assert_eq!(views[0].note.as_deref(), Some("reviewing PR"));
 
-    // Invalid note errors must leave existing note untouched (PROG-019).
     assert_eq!(
         buddy_controller.set_note(session_a, Some("   ".into())),
         Err(BuddyError::EmptyNote)
@@ -342,7 +333,6 @@ fn buddy_overrides_validate_inputs_preserve_state_on_error_and_prune_closed_sess
     let after_failed_note = buddy_controller.project_buddies(&controller, 0);
     assert_eq!(after_failed_note[0].note.as_deref(), Some("reviewing PR"));
 
-    // Boundary: note of exact MAX_CUSTOM_NOTE_CHARS succeeds and truncates to compact display width.
     let exact_note = "a".repeat(MAX_CUSTOM_NOTE_CHARS);
     buddy_controller.set_note(session_a, Some(exact_note))?;
     let displayed_note = buddy_controller.project_buddies(&controller, 0)[0]
@@ -351,7 +341,6 @@ fn buddy_overrides_validate_inputs_preserve_state_on_error_and_prune_closed_sess
         .ok_or("expected displayed note")?;
     assert_eq!(displayed_note.chars().count(), MAX_BUDDY_NOTE_DISPLAY_CHARS);
 
-    // Custom RGBA sprite boundaries: both sides of MAX_CUSTOM_SPRITE_DIM (PROG-020).
     assert_eq!(
         buddy_controller.set_custom_sprite(session_a, 0, 16, Vec::new()),
         Err(BuddyError::InvalidSpriteDimensions {
@@ -388,7 +377,6 @@ fn buddy_overrides_validate_inputs_preserve_state_on_error_and_prune_closed_sess
         BuddySpecies::Diamond
     );
 
-    // Passing upper boundary: MAX_CUSTOM_SPRITE_DIM x 1 succeeds.
     buddy_controller.set_custom_sprite(
         session_a,
         MAX_CUSTOM_SPRITE_DIM,
@@ -439,7 +427,6 @@ fn frame_signature_tracks_animation_and_rendered_attributes_and_stays_quiet_for_
     assert_eq!(sig_t0, sig_same_frame);
     assert_ne!(sig_t0, sig_next_frame);
 
-    // Changing note or pill label (cwd/title) must change frame_signature immediately even at t=0.
     buddy_controller.set_note(session, Some("testing".into()))?;
     let sig_with_note = buddy_controller.frame_signature(&controller, 0);
     assert_ne!(sig_t0, sig_with_note);
@@ -448,7 +435,6 @@ fn frame_signature_tracks_animation_and_rendered_attributes_and_stays_quiet_for_
     let sig_with_cwd = buddy_controller.frame_signature(&controller, 0);
     assert_ne!(sig_with_note, sig_with_cwd);
 
-    // Static custom sprites must NOT change frame_signature across animation ticks (prevents idle repaints).
     buddy_controller.set_custom_sprite(session, 4, 4, vec![200u8; 4 * 4 * 4])?;
     let sig_custom_t0 = buddy_controller.frame_signature(&controller, 0);
     let sig_custom_t1 = buddy_controller.frame_signature(&controller, TYPING_FRAME_DURATION_MS);
