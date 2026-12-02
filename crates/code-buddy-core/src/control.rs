@@ -36,10 +36,10 @@ use crate::terminal::{SimTerminalBackend, TerminalSize};
 use crate::theme::{ThemeColors, ThemeOverrides, ThemePreset};
 #[cfg(any(test, feature = "sim"))]
 use crate::tickets::{
-    DEFAULT_DISPATCH_AGENT, DEFAULT_DISPATCH_HOST, DispatchPlan, DispatchRequest, TicketRecord,
-    group_tickets, plan_worktree_dispatch,
+    DEFAULT_DISPATCH_AGENT, DEFAULT_DISPATCH_HOST, DispatchRequest, TicketRecord, group_tickets,
+    plan_worktree_dispatch,
 };
-use crate::tickets::{RepoSlug, TicketFilter, is_valid_agent_command};
+use crate::tickets::{DispatchPlan, RepoSlug, TicketFilter, is_valid_agent_command};
 
 /// Supported MCP JSON-RPC protocol revision advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -242,7 +242,7 @@ pub enum CapabilityTier {
     Read,
     /// Visual customization: Panels, Artifacts, Rust -> WASM Panels, themes, and Buddies (enabled by default).
     Customize,
-    /// High-privilege cross-session orchestration: `create_session`, `close_session`, `dispatch_ticket`, `send_keys`, `read_terminal`, `quit` (fail-closed by default in MCP).
+    /// High-privilege cross-session orchestration and Ticket dispatch/launcher control (fail-closed by default in MCP).
     Orchestrate,
 }
 
@@ -259,10 +259,12 @@ impl CapabilityTier {
 
 /// Returns the capability tier for a known MCP tool name before parameter parsing (`PROG-064`).
 ///
-/// `activate`, `focus_session`, `cycle_session`, and `focus_next_attention` belong to
-/// `CapabilityTier::Read` because navigating focus does not mutate sessions or send input.
-/// `close_session`, `read_terminal`, and `quit` belong to `CapabilityTier::Orchestrate` so
-/// `code-buddy mcp` stays fail-closed against cross-session exfiltration or destructive actions (`ADR-0004`).
+/// `activate`, `focus_session`, `cycle_session`, `focus_next_attention`, and `focus_ticket` belong
+/// to `CapabilityTier::Read` because navigating focus does not mutate sessions or send input.
+/// `create_session`, `close_session`, `dispatch_ticket`, all Ticket Dispatch launcher tools,
+/// `send_keys`, `read_terminal`, and `quit` belong to `CapabilityTier::Orchestrate` so
+/// `code-buddy mcp` stays fail-closed against cross-session exfiltration, command substitution, or
+/// destructive actions (`ADR-0004`).
 pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
     match tool_name {
         "get_state"
@@ -287,17 +289,17 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "toggle_keep_alive"
         | "set_keep_alive_popover"
         | "set_ticket_filter"
-        | "open_ticket_launcher"
-        | "select_launcher_host"
-        | "select_launcher_agent"
-        | "cancel_ticket_launcher"
         | "set_buddy_species"
         | "set_buddy_sprite"
         | "set_buddy_note" => Some(CapabilityTier::Customize),
         "create_session"
         | "close_session"
         | "dispatch_ticket"
+        | "open_ticket_launcher"
+        | "select_launcher_host"
+        | "select_launcher_agent"
         | "confirm_ticket_launcher"
+        | "cancel_ticket_launcher"
         | "send_keys"
         | "read_terminal"
         | "quit" => Some(CapabilityTier::Orchestrate),
@@ -1205,16 +1207,16 @@ impl ControlCommand {
             | Self::ToggleKeepAlive
             | Self::SetKeepAlivePopover { .. }
             | Self::SetTicketFilter { .. }
-            | Self::OpenTicketLauncher { .. }
-            | Self::SelectLauncherHost { .. }
-            | Self::SelectLauncherAgent { .. }
-            | Self::CancelTicketLauncher
             | Self::SetBuddySprite { .. }
             | Self::SetBuddyNote { .. } => CapabilityTier::Customize,
             Self::CreateSession { .. }
             | Self::CloseSession { .. }
             | Self::DispatchTicket { .. }
+            | Self::OpenTicketLauncher { .. }
+            | Self::SelectLauncherHost { .. }
+            | Self::SelectLauncherAgent { .. }
             | Self::ConfirmTicketLauncher
+            | Self::CancelTicketLauncher
             | Self::SendKeys { .. }
             | Self::ReadTerminal { .. }
             | Self::Quit => CapabilityTier::Orchestrate,
@@ -2024,7 +2026,8 @@ pub fn validate_wasm_panel_id(id: &str) -> Result<(), ControlError> {
             message: format!("`id` `{id}` is reserved for a built-in Panel"),
         });
     }
-    if id.len() > MAX_WASM_PANEL_ID_LEN
+    if id.is_empty()
+        || id.len() > MAX_WASM_PANEL_ID_LEN
         || !id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
@@ -2735,18 +2738,30 @@ fn serialize_ticket_item(ticket: &Ticket) -> JsonValue {
     JsonValue::Object(obj)
 }
 
+/// Shared serializer for `dispatch_ticket` and `confirm_ticket_launcher` responses (`RULE-027`).
+pub fn serialize_dispatch_result(session_id: SessionId, plan: &DispatchPlan) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("session_id".into(), session_id_to_json(session_id));
+    out.insert(
+        "ticket_id".into(),
+        JsonValue::String(plan.ticket_id.as_str().into()),
+    );
+    out.insert(
+        "host_id".into(),
+        JsonValue::String(plan.host_id.to_string()),
+    );
+    out.insert("branch".into(), JsonValue::String(plan.branch_name.clone()));
+    out.insert(
+        "worktree_path".into(),
+        JsonValue::String(plan.worktree_path.clone()),
+    );
+    JsonValue::Object(out)
+}
+
 /// Shared serializer for a `TicketsStateSnapshot` (`RULE-027`).
 pub fn serialize_tickets_state_payload(tickets: &TicketsStateSnapshot) -> JsonValue {
     let mut counts = BTreeMap::new();
-    counts.insert(
-        "total".into(),
-        usize_to_json(
-            tickets
-                .frontier_count
-                .saturating_add(tickets.active_count)
-                .saturating_add(tickets.blocked_count),
-        ),
-    );
+    counts.insert("total".into(), usize_to_json(tickets.visible_tickets.len()));
     counts.insert("frontier".into(), usize_to_json(tickets.frontier_count));
     counts.insert("active".into(), usize_to_json(tickets.active_count));
     counts.insert("blocked".into(), usize_to_json(tickets.blocked_count));
@@ -4594,47 +4609,6 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                 &["ticket_id"],
             ),
         ),
-        tool_descriptor(
-            "open_ticket_launcher",
-            "Open the pre-filled worktree Dispatch launcher for an open Ticket.",
-            json_object_schema(
-                &[(
-                    "ticket_id",
-                    SchemaType::Scalar("string"),
-                    "Canonical Ticket id (e.g. owner/repo#37)",
-                )],
-                &["ticket_id"],
-            ),
-        ),
-        tool_descriptor(
-            "select_launcher_host",
-            "Select the target Host inside the currently open Ticket Dispatch launcher.",
-            json_object_schema(
-                &[(
-                    "host_id",
-                    SchemaType::Scalar("string"),
-                    "Registered Host id (e.g. mbp, mini)",
-                )],
-                &["host_id"],
-            ),
-        ),
-        tool_descriptor(
-            "select_launcher_agent",
-            "Select the coding-agent CLI command inside the currently open Ticket Dispatch launcher.",
-            json_object_schema(
-                &[(
-                    "agent",
-                    SchemaType::Scalar("string"),
-                    "Coding-agent CLI command (e.g. agy, claude, codex)",
-                )],
-                &["agent"],
-            ),
-        ),
-        tool_descriptor(
-            "cancel_ticket_launcher",
-            "Close the currently open Ticket Dispatch launcher and cancel any in-flight worktree launch.",
-            json_object_schema(&[], &[]),
-        ),
     ];
 
     if policy.allows(CapabilityTier::Orchestrate) {
@@ -4702,8 +4676,49 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             ),
         ));
         tools.push(tool_descriptor(
+            "open_ticket_launcher",
+            "[orchestrate] Open the pre-filled worktree Dispatch launcher for an open Ticket.",
+            json_object_schema(
+                &[(
+                    "ticket_id",
+                    SchemaType::Scalar("string"),
+                    "Canonical Ticket id (e.g. owner/repo#37)",
+                )],
+                &["ticket_id"],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "select_launcher_host",
+            "[orchestrate] Select the target Host inside the currently open Ticket Dispatch launcher.",
+            json_object_schema(
+                &[(
+                    "host_id",
+                    SchemaType::Scalar("string"),
+                    "Registered Host id (e.g. mbp, mini)",
+                )],
+                &["host_id"],
+            ),
+        ));
+        tools.push(tool_descriptor(
+            "select_launcher_agent",
+            "[orchestrate] Select the coding-agent CLI command inside the currently open Ticket Dispatch launcher.",
+            json_object_schema(
+                &[(
+                    "agent",
+                    SchemaType::Scalar("string"),
+                    "Coding-agent CLI command (e.g. agy, claude, codex)",
+                )],
+                &["agent"],
+            ),
+        ));
+        tools.push(tool_descriptor(
             "confirm_ticket_launcher",
             "[orchestrate] Confirm and launch the currently open Ticket Dispatch launcher to prepare a worktree and spawn its linked Session.",
+            json_object_schema(&[], &[]),
+        ));
+        tools.push(tool_descriptor(
+            "cancel_ticket_launcher",
+            "[orchestrate] Close the currently open Ticket Dispatch launcher and cancel any in-flight worktree launch.",
             json_object_schema(&[], &[]),
         ));
         tools.push(tool_descriptor(
@@ -4927,6 +4942,24 @@ impl SimDispatchLauncher {
     }
 }
 
+/// Metadata for the currently loaded Artifact inside `SimControlServer`, grouped so no fields can drift (`RULE-027`).
+#[cfg(any(test, feature = "sim"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SimActiveArtifact {
+    /// Classification of the active Artifact (`LiveUrl`, local HTML, or WASM).
+    kind: ArtifactKind,
+    /// Display title (custom override or derived label).
+    title: String,
+    /// Active URL served in the simulated Artifact host.
+    url: String,
+    /// Canonical root directory for local/WASM Artifacts, if any.
+    root_dir: Option<String>,
+    /// Relative entry filename (such as `index.html`) for local/WASM Artifacts, if any.
+    entry_relative_path: Option<String>,
+    /// Monotonic hot-reload revision for local/WASM Artifacts (`None` for live URLs, matching `CockpitShell`).
+    revision: Option<u64>,
+}
+
 /// Compile-time gated in-memory `ControlServer` simulator (`PROG-039`, `PROG-045`).
 #[cfg(any(test, feature = "sim"))]
 pub struct SimControlServer {
@@ -4952,21 +4985,11 @@ pub struct SimControlServer {
     wasm_panels: BTreeMap<String, RegisteredWasmPanel>,
     /// Currently loaded registered WASM Panel ID, preserved while the Artifacts tab is hidden.
     active_wasm_id: Option<String>,
-    /// Whether any Artifact (URL, local HTML, or WASM) is currently loaded in the simulator.
-    has_active_artifact: bool,
-    /// Classification of the currently active simulated Artifact, if any.
-    active_artifact_kind: Option<ArtifactKind>,
-    /// Display title of the currently active simulated Artifact, if any.
-    active_artifact_title: Option<String>,
-    /// Active URL of the currently loaded simulated Artifact, if any.
-    active_artifact_url: Option<String>,
-    /// Canonical root directory of the currently loaded local/WASM Artifact, if any.
-    active_artifact_root_dir: Option<String>,
-    /// Relative entry path of the currently loaded local/WASM Artifact, if any.
-    active_artifact_entry_path: Option<String>,
+    /// Currently loaded simulated Artifact metadata, or `None` when closed.
+    active_artifact: Option<SimActiveArtifact>,
     /// Latest simulated Artifact error banner message, if any.
     artifact_error: Option<String>,
-    /// Monotonic counter incremented on each Artifact open or reload for test assertions.
+    /// Monotonic counter incremented on each local/WASM Artifact open or reload for test assertions.
     artifact_revision: u64,
     /// Cached simulated Ticket records returned by `list_tickets` and targeted by `dispatch_ticket`.
     ticket_records: Vec<TicketRecord>,
@@ -5018,12 +5041,7 @@ impl SimControlServer {
             theme_colors: ThemeColors::default(),
             wasm_panels: BTreeMap::new(),
             active_wasm_id: None,
-            has_active_artifact: false,
-            active_artifact_kind: None,
-            active_artifact_title: None,
-            active_artifact_url: None,
-            active_artifact_root_dir: None,
-            active_artifact_entry_path: None,
+            active_artifact: None,
             artifact_error: None,
             artifact_revision: 0,
             ticket_records: Vec::new(),
@@ -5152,25 +5170,72 @@ impl SimControlServer {
 
     /// Builds the current simulated `ArtifactStateSnapshot` for `get_state`.
     fn artifact_state_snapshot(&self) -> ArtifactStateSnapshot {
-        ArtifactStateSnapshot {
-            open: self.has_active_artifact,
-            panel_visible: self
-                .runtime
-                .controller()
-                .is_panel_visible(PanelSlot::Artifact),
-            kind: self.active_artifact_kind,
-            title: self.active_artifact_title.clone(),
-            url: self.active_artifact_url.clone(),
-            root_dir: self.active_artifact_root_dir.clone(),
-            entry_relative_path: self.active_artifact_entry_path.clone(),
-            revision: if self.has_active_artifact {
-                Some(self.artifact_revision)
-            } else {
-                None
+        let panel_visible = self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::Artifact);
+        match &self.active_artifact {
+            Some(active) => ArtifactStateSnapshot {
+                open: true,
+                panel_visible,
+                kind: Some(active.kind),
+                title: Some(active.title.clone()),
+                url: Some(active.url.clone()),
+                root_dir: active.root_dir.clone(),
+                entry_relative_path: active.entry_relative_path.clone(),
+                revision: active.revision,
+                active_wasm_panel_id: self.active_wasm_id.clone(),
+                error: self.artifact_error.clone(),
             },
-            active_wasm_panel_id: self.active_wasm_id.clone(),
-            error: self.artifact_error.clone(),
+            None => ArtifactStateSnapshot {
+                open: false,
+                panel_visible,
+                kind: None,
+                title: None,
+                url: None,
+                root_dir: None,
+                entry_relative_path: None,
+                revision: None,
+                active_wasm_panel_id: self.active_wasm_id.clone(),
+                error: self.artifact_error.clone(),
+            },
         }
+    }
+
+    /// Opens or reloads a validated Artifact in `SimControlServer`, updating drawer side effects and
+    /// metadata atomically while saturating the simulated revision counter at `u64::MAX` (`RULE-027`, `PROG-072`).
+    fn record_sim_opened_artifact(
+        &mut self,
+        resolved: &crate::artifacts::ResolvedArtifact,
+        display_title: String,
+        active_wasm_id: Option<String>,
+    ) -> Result<(String, Option<u64>), ControlError> {
+        let kind = resolved.kind();
+        let resolved_url = match resolved {
+            crate::artifacts::ResolvedArtifact::Url { url } => url.clone(),
+            _ => format!("http://127.0.0.1:0/{}", resolved.display_label()),
+        };
+        let revision = if kind == ArtifactKind::LiveUrl {
+            None
+        } else {
+            self.artifact_revision = self.artifact_revision.saturating_add(1);
+            Some(self.artifact_revision)
+        };
+        self.runtime.set_panel_visible(PanelSlot::Artifact, true)?;
+        self.sync_sim_drawer_side_effects();
+        self.active_wasm_id = active_wasm_id;
+        self.active_artifact = Some(SimActiveArtifact {
+            kind,
+            title: display_title,
+            url: resolved_url.clone(),
+            root_dir: resolved
+                .root_dir()
+                .map(|path| path.to_string_lossy().into_owned()),
+            entry_relative_path: resolved.entry_relative_path().map(ToOwned::to_owned),
+            revision,
+        });
+        self.artifact_error = None;
+        Ok((resolved_url, revision))
     }
 
     /// Reconciles simulated right-drawer side effects when the Tickets tab is hidden.
@@ -5236,22 +5301,7 @@ impl SimControlServer {
             self.dispatch_launcher = None;
         }
         self.sync_tickets();
-        let mut out = BTreeMap::new();
-        out.insert("session_id".into(), session_id_to_json(session_id));
-        out.insert(
-            "ticket_id".into(),
-            JsonValue::String(plan.ticket_id.as_str().into()),
-        );
-        out.insert(
-            "host_id".into(),
-            JsonValue::String(plan.host_id.to_string()),
-        );
-        out.insert("branch".into(), JsonValue::String(plan.branch_name));
-        out.insert(
-            "worktree_path".into(),
-            JsonValue::String(plan.worktree_path),
-        );
-        Ok(JsonValue::Object(out))
+        Ok(serialize_dispatch_result(session_id, &plan))
     }
 
     /// Regroups `ticket_records` against current Session links and syncs them into the simulated `CockpitRuntime`.
@@ -5350,25 +5400,8 @@ impl ControlServer for SimControlServer {
                 let resolved = ArtifactResolver::resolve_user_input(&target)?;
                 let kind = resolved.kind();
                 let display_title = title.unwrap_or_else(|| resolved.display_label());
-                let resolved_url = match &resolved {
-                    crate::artifacts::ResolvedArtifact::Url { url } => url.clone(),
-                    _ => format!("http://127.0.0.1:0/{}", resolved.display_label()),
-                };
-                self.runtime.set_panel_visible(PanelSlot::Artifact, true)?;
-                self.sync_sim_drawer_side_effects();
-                self.has_active_artifact = true;
-                self.active_wasm_id = None;
-                self.active_artifact_kind = Some(kind);
-                self.active_artifact_title = Some(display_title.clone());
-                self.active_artifact_url = Some(resolved_url.clone());
-                self.active_artifact_root_dir = resolved
-                    .root_dir()
-                    .map(|path| path.to_string_lossy().into_owned());
-                self.active_artifact_entry_path =
-                    resolved.entry_relative_path().map(ToOwned::to_owned);
-                self.artifact_error = None;
-                // Clamp sim revision counter at u64::MAX (`PROG-072`).
-                self.artifact_revision = self.artifact_revision.saturating_add(1);
+                let (resolved_url, revision) =
+                    self.record_sim_opened_artifact(&resolved, display_title.clone(), None)?;
                 let mut out = BTreeMap::new();
                 out.insert("opened".into(), JsonValue::Bool(true));
                 out.insert(
@@ -5380,19 +5413,16 @@ impl ControlServer for SimControlServer {
                 out.insert("url".into(), JsonValue::String(resolved_url));
                 out.insert(
                     "revision".into(),
-                    JsonValue::Integer(i64::try_from(self.artifact_revision).unwrap_or(i64::MAX)),
+                    match revision {
+                        Some(rev) => JsonValue::Integer(i64::try_from(rev).unwrap_or(i64::MAX)),
+                        None => JsonValue::Null,
+                    },
                 );
                 Ok(JsonValue::Object(out))
             }
             ControlCommand::CloseArtifact => {
-                let had_active_artifact = self.has_active_artifact;
-                self.has_active_artifact = false;
+                let had_active_artifact = self.active_artifact.take().is_some();
                 self.active_wasm_id = None;
-                self.active_artifact_kind = None;
-                self.active_artifact_title = None;
-                self.active_artifact_url = None;
-                self.active_artifact_root_dir = None;
-                self.active_artifact_entry_path = None;
                 self.artifact_error = None;
                 let mut out = BTreeMap::new();
                 out.insert("closed".into(), JsonValue::Bool(true));
@@ -5414,22 +5444,11 @@ impl ControlServer for SimControlServer {
                 let display_title = title.unwrap_or_else(|| id.clone());
                 let kind = resolved.kind();
                 if open {
-                    self.runtime.set_panel_visible(PanelSlot::Artifact, true)?;
-                    self.sync_sim_drawer_side_effects();
-                    self.has_active_artifact = true;
-                    self.active_wasm_id = Some(id.clone());
-                    self.active_artifact_kind = Some(kind);
-                    self.active_artifact_title = Some(display_title.clone());
-                    self.active_artifact_url =
-                        Some(format!("http://127.0.0.1:0/{}", resolved.display_label()));
-                    self.active_artifact_root_dir = resolved
-                        .root_dir()
-                        .map(|root| root.to_string_lossy().into_owned());
-                    self.active_artifact_entry_path =
-                        resolved.entry_relative_path().map(ToOwned::to_owned);
-                    self.artifact_error = None;
-                    // Clamp sim revision counter at u64::MAX (`PROG-072`).
-                    self.artifact_revision = self.artifact_revision.saturating_add(1);
+                    let _ = self.record_sim_opened_artifact(
+                        &resolved,
+                        display_title.clone(),
+                        Some(id.clone()),
+                    )?;
                 }
                 self.wasm_panels.insert(
                     id.clone(),
@@ -5459,34 +5478,45 @@ impl ControlServer for SimControlServer {
                     out.insert("panel_id".into(), JsonValue::String(target_id));
                     return Ok(JsonValue::Object(out));
                 }
-                if let Some(registered) = self.wasm_panels.get(&target_id).cloned() {
-                    let _re_resolved = ArtifactResolver::resolve_target(
+                let revision = if let Some(registered) = self.wasm_panels.get(&target_id).cloned() {
+                    let re_resolved = ArtifactResolver::resolve_target(
                         &ArtifactTarget::WasmModuleDirectory(registered.path),
                     )?;
-                    self.runtime.set_panel_visible(PanelSlot::Artifact, true)?;
-                    self.has_active_artifact = true;
-                    self.active_wasm_id = Some(target_id.clone());
-                    // Clamp sim revision counter at u64::MAX (`PROG-072`).
-                    self.artifact_revision = self.artifact_revision.saturating_add(1);
+                    let (_url, rev) = self.record_sim_opened_artifact(
+                        &re_resolved,
+                        registered.title,
+                        Some(target_id.clone()),
+                    )?;
+                    rev
                 } else if target_id == "artifact" {
-                    if !self.has_active_artifact {
+                    let Some(active) = self.active_artifact.as_mut() else {
                         return Err(ControlError::ExecutionFailed(
                             "no active artifact to reload".into(),
                         ));
+                    };
+                    if active.kind == ArtifactKind::LiveUrl {
+                        active.revision = None;
+                        None
+                    } else {
+                        // Clamp sim revision counter at u64::MAX (`PROG-072`).
+                        self.artifact_revision = self.artifact_revision.saturating_add(1);
+                        active.revision = Some(self.artifact_revision);
+                        Some(self.artifact_revision)
                     }
-                    // Clamp sim revision counter at u64::MAX (`PROG-072`).
-                    self.artifact_revision = self.artifact_revision.saturating_add(1);
                 } else {
                     return Err(ControlError::ExecutionFailed(format!(
                         "unknown panel id `{target_id}`"
                     )));
-                }
+                };
                 let mut out = BTreeMap::new();
                 out.insert("reloaded".into(), JsonValue::Bool(true));
                 out.insert("panel_id".into(), JsonValue::String(target_id));
                 out.insert(
                     "revision".into(),
-                    JsonValue::Integer(i64::try_from(self.artifact_revision).unwrap_or(i64::MAX)),
+                    match revision {
+                        Some(rev) => JsonValue::Integer(i64::try_from(rev).unwrap_or(i64::MAX)),
+                        None => JsonValue::Null,
+                    },
                 );
                 Ok(JsonValue::Object(out))
             }
@@ -5547,11 +5577,22 @@ impl ControlServer for SimControlServer {
                 ))
             }
             ControlCommand::SetKeepAlivePopover { action } => {
-                self.keep_alive_popover_open = match action {
+                let next_open = match action {
                     PopoverAction::Open => true,
                     PopoverAction::Close => false,
                     PopoverAction::Toggle => !self.keep_alive_popover_open,
                 };
+                if next_open
+                    && !self
+                        .runtime
+                        .controller()
+                        .is_panel_visible(PanelSlot::Sidebar)
+                {
+                    return Err(ControlError::ExecutionFailed(
+                        "cannot open Keep Alive popover while Sidebar is hidden".into(),
+                    ));
+                }
+                self.keep_alive_popover_open = next_open;
                 if self.keep_alive_popover_open {
                     if let Err(err) = self.keep_alive.refresh_environment() {
                         self.keep_alive_error = Some(err.to_string());
@@ -5702,7 +5743,7 @@ impl ControlServer for SimControlServer {
                 let record = self
                     .ticket_records
                     .iter()
-                    .find(|candidate| candidate.id == ticket_id)
+                    .find(|candidate| candidate.id == ticket_id && candidate.is_open)
                     .cloned()
                     .ok_or_else(|| CoreError::UnknownTicket(ticket_id.clone()))?;
                 self.runtime.set_panel_visible(PanelSlot::Tickets, true)?;
@@ -5855,7 +5896,7 @@ impl ControlServer for SimControlServer {
                 let record = self
                     .ticket_records
                     .iter()
-                    .find(|candidate| candidate.id == ticket_id)
+                    .find(|candidate| candidate.id == ticket_id && candidate.is_open)
                     .cloned()
                     .ok_or_else(|| CoreError::UnknownTicket(ticket_id.clone()))?;
                 let target_host = host_id.unwrap_or_else(|| self.default_dispatch_host_id());

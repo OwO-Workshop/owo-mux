@@ -121,7 +121,7 @@ pub(crate) struct TicketsPanelState {
     pub in_flight_dir_lookups: HashSet<(HostId, String)>,
     /// Resolved repository for the currently active Session, used when `filter` is `CurrentRepo`.
     pub current_repo: Option<RepoSlug>,
-    /// Active Tickets Panel scope filter (`CurrentRepo` or `AllWatchedRepos`).
+    /// Active Tickets Panel scope filter (`CurrentRepo`, `AllWatchedRepos`, `Frontier`, `Active`, or `Blocked`).
     pub filter: TicketFilter,
     /// Latest merged open Ticket records fetched across watched and discovered repositories.
     pub records: Vec<TicketRecord>,

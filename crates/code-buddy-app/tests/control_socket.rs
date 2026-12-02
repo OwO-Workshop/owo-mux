@@ -474,7 +474,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(29)
+            Some(25)
         );
         assert_eq!(
             responses[3]
@@ -2323,6 +2323,34 @@ fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_ticket
         Some(false)
     );
 
+    let (ka_hidden_code, ka_hidden_json) = run_ctl_cli_command(&[
+        "ctl",
+        "keep-alive",
+        "popover",
+        "open",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(ka_hidden_code, Some(1));
+    assert_eq!(
+        ka_hidden_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("execution_failed")
+    );
+
+    let (term_tog_code, term_tog_json) =
+        run_ctl_cli_command(&["ctl", "panels", "toggle", "terminal", "--socket", &sock_str])?;
+    assert_eq!(term_tog_code, Some(1));
+    assert_eq!(
+        term_tog_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("execution_failed")
+    );
+
     let (play_code, play_json) = run_ctl_cli_command(&[
         "ctl",
         "panels",
@@ -2579,8 +2607,12 @@ fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_ticket
     let mcp_responses = run_mcp_cli_session(
         &["mcp", "--socket", &sock_str, "--config", &cfg_str],
         &[
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"confirm_ticket_launcher","arguments":{}}}"#,
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch_ticket","arguments":{"ticket_id":"constdecimalserrno/code-buddy#38"}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"open_ticket_launcher","arguments":{"ticket_id":"constdecimalserrno/code-buddy#38"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"select_launcher_host","arguments":{"host_id":"mini"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"select_launcher_agent","arguments":{"agent":"claude"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"confirm_ticket_launcher","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cancel_ticket_launcher","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"dispatch_ticket","arguments":{"ticket_id":"constdecimalserrno/code-buddy#38"}}}"#,
         ],
     )?;
     for resp in &mcp_responses {

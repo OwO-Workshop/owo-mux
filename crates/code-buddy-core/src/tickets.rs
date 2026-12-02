@@ -197,11 +197,16 @@ pub trait TicketSource: Send + Sync {
 /// Filter controlling which Tickets appear in the Tickets Panel (`all`, `current-repo`, `frontier`, `active`, or `blocked`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TicketFilter {
+    /// Show only open Tickets belonging to the active Session's repository.
     CurrentRepo,
+    /// Show open Tickets across all configured and discovered repositories.
     #[default]
     AllWatchedRepos,
+    /// Show only unblocked, unclaimed Frontier Tickets.
     Frontier,
+    /// Show only Active Tickets linked to a live Session.
     Active,
+    /// Show only Blocked Tickets with open upstream blockers.
     Blocked,
 }
 

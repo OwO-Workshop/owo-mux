@@ -73,8 +73,8 @@ args = ["mcp"]
 
 ### Capability Tiers (Fail-Closed by Default)
 
-- **`customize` + `read` (default, 29 tools):** `get_state`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `cancel_ticket_launcher`.
-- **`orchestrate` (disabled fail-closed by default, 7 tools):** `create_session`, `close_session`, `dispatch_ticket`, `confirm_ticket_launcher`, `send_keys`, `read_terminal`, `quit`.
+- **`customize` + `read` (default, 25 tools):** `get_state`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`.
+- **`orchestrate` (disabled fail-closed by default, 11 tools):** `create_session`, `close_session`, `dispatch_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `confirm_ticket_launcher`, `cancel_ticket_launcher`, `send_keys`, `read_terminal`, `quit`.
 
 ### Native Control CLI (`code-buddy ctl`)
 
@@ -92,7 +92,7 @@ code-buddy ctl panels list | toggle <slot> | set-layout [...] | reset-layout
 code-buddy ctl theme set <midnight|nord|gruvbox|catppuccin|slate-light>
 code-buddy ctl keep-alive status | toggle | popover (open | close | toggle)
 code-buddy ctl artifact open (--url <url> | --path <path>) [--title <t>] | reload [--panel <id>] | close
-code-buddy ctl wasm register --id <id> --title <t> --path <wasm_dir> [--no-open]
+code-buddy ctl wasm register --id <id> [--title <t>] --path <wasm_dir> [--no-open]
 code-buddy ctl tickets list | filter (all|current-repo|frontier|active|blocked) | refresh | focus <ticket_id> | dispatch <ticket_id> [--host <id>] [--agent <agent>] | launcher (open|select-host|select-agent|confirm|cancel)
 ```
 

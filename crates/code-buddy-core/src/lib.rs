@@ -56,9 +56,10 @@ pub use control::{
     parse_terminal_key_name, parse_ticket_filter, parse_ticket_state, resolve_target_session_id,
     serialize_artifact_state_payload, serialize_attention_result, serialize_close_result,
     serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
-    serialize_keep_alive_payload, serialize_layout_payload, serialize_panels_payload,
-    serialize_session_payload, serialize_tickets_payload, serialize_tickets_state_payload,
-    session_id_to_json, tool_tier_by_name, validate_unix_socket_path, validate_wasm_panel_id,
+    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
+    serialize_panels_payload, serialize_session_payload, serialize_tickets_payload,
+    serialize_tickets_state_payload, session_id_to_json, tool_tier_by_name,
+    validate_unix_socket_path, validate_wasm_panel_id,
 };
 pub use controller::CockpitController;
 pub use domain::{

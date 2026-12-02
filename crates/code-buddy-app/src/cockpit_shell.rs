@@ -26,9 +26,9 @@ use code_buddy_core::{
     plan_worktree_dispatch, resolve_active_session_repo, resolve_restored_working_directory,
     resolve_target_session_id, save_sessions_state_atomic, serialize_attention_result,
     serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
-    serialize_dispatch_launcher_payload, serialize_keep_alive_payload, serialize_layout_payload,
-    serialize_panels_payload, serialize_tickets_payload, serialize_tickets_state_payload,
-    session_id_to_json, take_matching_persisted_remote,
+    serialize_dispatch_launcher_payload, serialize_dispatch_result, serialize_keep_alive_payload,
+    serialize_layout_payload, serialize_panels_payload, serialize_tickets_payload,
+    serialize_tickets_state_payload, session_id_to_json, take_matching_persisted_remote,
 };
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, Context, ExternalPaths, FocusHandle, KeyDownEvent,
@@ -695,21 +695,34 @@ impl CockpitShell {
         Ok(())
     }
 
-    /// Restores the default Panel visibility layout (`Cmd+Shift+0`) so hidden Sidebar/Buddies can always return.
-    pub(crate) fn reset_panel_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(err) = apply_layout_to_runtime(
+    /// Dismisses transient Sidebar overlays (Keep Alive popover, inline rename, and context menu) (`RULE-027`).
+    fn dismiss_sidebar_overlays(&mut self) {
+        self.keep_alive_popover_open = false;
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
+    }
+
+    /// Resets Panel visibility to `LayoutPreset::Default` and clears transient overlays and `last_error` (`RULE-027`).
+    fn apply_reset_layout(&mut self) -> Result<JsonValue, ControlError> {
+        let layout = apply_layout_to_runtime(
             &mut self.runtime,
             Some(LayoutPreset::Default),
             None,
             None,
             None,
             None,
-        ) {
+        )?;
+        self.sync_right_drawer_side_effects();
+        self.dismiss_sidebar_overlays();
+        self.last_error = None;
+        Ok(layout)
+    }
+
+    /// Restores the default Panel visibility layout (`Cmd+Shift+0`) so hidden Sidebar/Buddies can always return.
+    pub(crate) fn reset_panel_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = self.apply_reset_layout() {
             self.last_error = Some(err.to_string());
         } else {
-            self.sync_right_drawer_side_effects();
-            self.keep_alive_popover_open = false;
-            self.last_error = None;
             self.focus_handle.focus(window);
         }
         cx.notify();
@@ -748,7 +761,7 @@ impl CockpitShell {
         ui_changed
     }
 
-    /// Routes one validated `ControlCommand` to either async `dispatch_ticket`/`quit` execution or synchronous handling.
+    /// Routes one validated `ControlCommand` to async (`dispatch_ticket`, `confirm_ticket_launcher`, `quit`) or synchronous handling.
     fn execute_control_command(
         &mut self,
         command: ControlCommand,
@@ -849,9 +862,7 @@ impl CockpitShell {
                         .controller()
                         .is_panel_visible(PanelSlot::Sidebar)
                     {
-                        self.keep_alive_popover_open = false;
-                        self.sidebar_rename = None;
-                        self.sidebar_context_menu = None;
+                        self.dismiss_sidebar_overlays();
                     }
                     self.last_error = None;
                     let mut out = BTreeMap::new();
@@ -865,26 +876,16 @@ impl CockpitShell {
                 }
                 Err(err) => (Err(ControlError::Core(err)), false),
             },
-            ControlCommand::ResetLayout => match apply_layout_to_runtime(
-                &mut self.runtime,
-                Some(LayoutPreset::Default),
-                None,
-                None,
-                None,
-                None,
-            ) {
-                Ok(layout) => {
-                    self.sync_right_drawer_side_effects();
-                    self.keep_alive_popover_open = false;
-                    self.sidebar_rename = None;
-                    self.sidebar_context_menu = None;
-                    self.last_error = None;
-                    (Ok(layout), true)
-                }
+            ControlCommand::ResetLayout => match self.apply_reset_layout() {
+                Ok(layout) => (Ok(layout), true),
                 Err(err) => (Err(err), false),
             },
             ControlCommand::CloseArtifact => {
                 let had_active_artifact = self.artifact_panel.active_artifact().is_some();
+                let ui_changed = had_active_artifact
+                    || self.artifact_panel.error_message().is_some()
+                    || self.artifact_input.is_focused()
+                    || self.active_wasm_panel_id.is_some();
                 self.artifact_panel.close();
                 self.active_wasm_panel_id = None;
                 self.artifact_input.blur();
@@ -894,7 +895,7 @@ impl CockpitShell {
                     "had_active_artifact".into(),
                     JsonValue::Bool(had_active_artifact),
                 );
-                (Ok(JsonValue::Object(out)), had_active_artifact)
+                (Ok(JsonValue::Object(out)), ui_changed)
             }
             ControlCommand::OpenArtifact { target, title } => {
                 let resolved = match ArtifactResolver::resolve_user_input(&target) {
@@ -1060,9 +1061,7 @@ impl CockpitShell {
                         .controller()
                         .is_panel_visible(PanelSlot::Sidebar)
                     {
-                        self.keep_alive_popover_open = false;
-                        self.sidebar_rename = None;
-                        self.sidebar_context_menu = None;
+                        self.dismiss_sidebar_overlays();
                     }
                 }
                 let changed = result.is_ok();
@@ -1091,64 +1090,11 @@ impl CockpitShell {
                     false,
                 )
             }
-            ControlCommand::ToggleKeepAlive => {
-                self.sidebar_rename = None;
-                self.sidebar_context_menu = None;
-                match self.keep_alive.toggle() {
-                    Ok(state) => {
-                        self.last_error = None;
-                        self.power_poll_ticks = 0;
-                        if state.enabled || self.keep_alive_popover_open {
-                            self.poll_keep_alive_environment();
-                        } else {
-                            self.keep_alive_error = None;
-                        }
-                        let controller = self.runtime.controller();
-                        let summary = self
-                            .keep_alive
-                            .summary(controller.hosts(), controller.sessions());
-                        (
-                            Ok(serialize_keep_alive_payload(
-                                &summary,
-                                self.keep_alive_popover_open,
-                                self.keep_alive_error.as_deref(),
-                            )),
-                            true,
-                        )
-                    }
-                    Err(err) => {
-                        self.last_error = Some(err.to_string());
-                        (Err(ControlError::Core(err)), true)
-                    }
-                }
-            }
+            ControlCommand::ToggleKeepAlive => (self.apply_keep_alive_toggle(), true),
             ControlCommand::SetKeepAlivePopover { action } => {
-                let next_open = match action {
-                    PopoverAction::Open => true,
-                    PopoverAction::Close => false,
-                    PopoverAction::Toggle => !self.keep_alive_popover_open,
-                };
-                self.keep_alive_popover_open = next_open;
-                self.power_poll_ticks = 0;
-                if next_open {
-                    self.artifact_input.blur();
-                    self.terminal_selection.dismiss_context_menu();
-                    self.sidebar_rename = None;
-                    self.sidebar_context_menu = None;
-                    self.poll_keep_alive_environment();
-                }
-                let controller = self.runtime.controller();
-                let summary = self
-                    .keep_alive
-                    .summary(controller.hosts(), controller.sessions());
-                (
-                    Ok(serialize_keep_alive_payload(
-                        &summary,
-                        self.keep_alive_popover_open,
-                        self.keep_alive_error.as_deref(),
-                    )),
-                    true,
-                )
+                let result = self.apply_keep_alive_popover(action);
+                let changed = result.is_ok();
+                (result, changed)
             }
             ControlCommand::SetBuddySprite { session_id, sprite } => {
                 let result = apply_buddy_sprite_command(
@@ -1356,14 +1302,7 @@ impl CockpitShell {
                 false,
             ),
             ControlCommand::SetTicketFilter { filter } => {
-                self.tickets.filter = filter;
-                if filter == TicketFilter::CurrentRepo {
-                    self.refresh_active_session_cwd_and_repo(cx);
-                } else {
-                    self.tickets.rebuild_grouped(self.runtime.controller());
-                    let active_key = self.active_session_lookup_key();
-                    self.tickets.update_loading_flag(active_key.as_ref());
-                }
+                self.apply_ticket_filter(filter, cx);
                 (
                     Ok(serialize_tickets_state_payload(
                         &self.build_tickets_state_snapshot(),
@@ -1445,7 +1384,7 @@ impl CockpitShell {
                     .tickets
                     .records
                     .iter()
-                    .find(|candidate| candidate.id == ticket_id)
+                    .find(|candidate| candidate.id == ticket_id && candidate.is_open)
                     .cloned()
                 else {
                     return (
@@ -1852,8 +1791,9 @@ impl CockpitShell {
         let tracked_ticket_id = plan.ticket_id.clone();
         self.tickets.dispatch_generation = self.tickets.dispatch_generation.wrapping_add(1);
         let dispatch_generation = self.tickets.dispatch_generation;
+        self.tickets.dispatch_task = None;
 
-        let task = cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let background_plan = plan.clone();
             let background_host = host.clone();
             let worktree_result = cx
@@ -1882,22 +1822,7 @@ impl CockpitShell {
                     Ok(_) => match shell.finish_dispatched_session(&plan, &host, cx) {
                         Ok(session_id) => {
                             cx.notify();
-                            let mut out = BTreeMap::new();
-                            out.insert("session_id".into(), session_id_to_json(session_id));
-                            out.insert(
-                                "ticket_id".into(),
-                                JsonValue::String(plan.ticket_id.as_str().into()),
-                            );
-                            out.insert("host_id".into(), JsonValue::String(host.id.to_string()));
-                            out.insert(
-                                "branch".into(),
-                                JsonValue::String(plan.branch_name.clone()),
-                            );
-                            out.insert(
-                                "worktree_path".into(),
-                                JsonValue::String(plan.worktree_path.clone()),
-                            );
-                            let _ = reply.send(Ok(JsonValue::Object(out)));
+                            let _ = reply.send(Ok(serialize_dispatch_result(session_id, &plan)));
                         }
                         Err(err) => {
                             if let Some(active_launcher) = shell.tickets.dispatch_launcher.as_mut()
@@ -1927,8 +1852,8 @@ impl CockpitShell {
                     "Code Buddy window closed during confirm_ticket_launcher".into(),
                 )));
             }
-        });
-        self.tickets.dispatch_task = Some(task);
+        })
+        .detach();
         true
     }
 
@@ -2046,7 +1971,7 @@ impl CockpitShell {
             .tickets
             .records
             .iter()
-            .find(|candidate| candidate.id == ticket_id)
+            .find(|candidate| candidate.id == ticket_id && candidate.is_open)
             .cloned()
         else {
             let _ = reply.send(Err(ControlError::Core(CoreError::UnknownTicket(ticket_id))));
@@ -2132,22 +2057,7 @@ impl CockpitShell {
                     Ok(_) => match shell.finish_dispatched_session(&plan, &host, cx) {
                         Ok(session_id) => {
                             cx.notify();
-                            let mut out = BTreeMap::new();
-                            out.insert("session_id".into(), session_id_to_json(session_id));
-                            out.insert(
-                                "ticket_id".into(),
-                                JsonValue::String(plan.ticket_id.as_str().into()),
-                            );
-                            out.insert("host_id".into(), JsonValue::String(host.id.to_string()));
-                            out.insert(
-                                "branch".into(),
-                                JsonValue::String(plan.branch_name.clone()),
-                            );
-                            out.insert(
-                                "worktree_path".into(),
-                                JsonValue::String(plan.worktree_path.clone()),
-                            );
-                            let _ = reply.send(Ok(JsonValue::Object(out)));
+                            let _ = reply.send(Ok(serialize_dispatch_result(session_id, &plan)));
                         }
                         Err(err) => {
                             let _ = reply.send(Err(ControlError::Core(err)));
@@ -2505,8 +2415,8 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Switches the Tickets Panel filter; clicking `CurrentRepo` immediately refreshes the active Session's cwd and triggers repo discovery/auto-fetch.
-    pub(crate) fn set_ticket_filter(&mut self, filter: TicketFilter, cx: &mut Context<Self>) {
+    /// Applies a `TicketFilter` to `self.tickets`, refreshing the active repo when `CurrentRepo` is selected (`RULE-027`).
+    fn apply_ticket_filter(&mut self, filter: TicketFilter, cx: &mut Context<Self>) {
         self.tickets.filter = filter;
         if filter == TicketFilter::CurrentRepo {
             self.refresh_active_session_cwd_and_repo(cx);
@@ -2515,6 +2425,11 @@ impl CockpitShell {
             let active_key = self.active_session_lookup_key();
             self.tickets.update_loading_flag(active_key.as_ref());
         }
+    }
+
+    /// Switches the Tickets Panel filter; clicking `CurrentRepo` immediately refreshes the active Session's cwd and triggers repo discovery/auto-fetch.
+    pub(crate) fn set_ticket_filter(&mut self, filter: TicketFilter, cx: &mut Context<Self>) {
+        self.apply_ticket_filter(filter, cx);
         cx.notify();
     }
 
@@ -3183,12 +3098,12 @@ impl CockpitShell {
         self.tickets.rebuild_grouped(self.runtime.controller());
     }
 
-    /// Toggles the unprivileged macOS Keep Alive IOKit assertion and refreshes live AC/battery/display telemetry.
-    pub(crate) fn toggle_keep_alive(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_rename = None;
-        self.sidebar_context_menu = None;
+    /// Toggles the unprivileged macOS Keep Alive IOKit assertion, dismissing Sidebar menus only on success (`RULE-027`, `PROG-064`).
+    fn apply_keep_alive_toggle(&mut self) -> Result<JsonValue, ControlError> {
         match self.keep_alive.toggle() {
             Ok(state) => {
+                self.sidebar_rename = None;
+                self.sidebar_context_menu = None;
                 self.last_error = None;
                 self.power_poll_ticks = 0;
                 if state.enabled || self.keep_alive_popover_open {
@@ -3196,27 +3111,72 @@ impl CockpitShell {
                 } else {
                     self.keep_alive_error = None;
                 }
+                let controller = self.runtime.controller();
+                let summary = self
+                    .keep_alive
+                    .summary(controller.hosts(), controller.sessions());
+                Ok(serialize_keep_alive_payload(
+                    &summary,
+                    self.keep_alive_popover_open,
+                    self.keep_alive_error.as_deref(),
+                ))
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
+                Err(ControlError::Core(err))
             }
         }
+    }
+
+    /// Applies `action` to the Keep Alive popover, refusing to open while the Sidebar is hidden (`RULE-027`, `PROG-064`).
+    fn apply_keep_alive_popover(
+        &mut self,
+        action: PopoverAction,
+    ) -> Result<JsonValue, ControlError> {
+        let next_open = match action {
+            PopoverAction::Open => true,
+            PopoverAction::Close => false,
+            PopoverAction::Toggle => !self.keep_alive_popover_open,
+        };
+        if next_open
+            && !self
+                .runtime
+                .controller()
+                .is_panel_visible(PanelSlot::Sidebar)
+        {
+            return Err(ControlError::ExecutionFailed(
+                "cannot open Keep Alive popover while Sidebar is hidden".into(),
+            ));
+        }
+        self.keep_alive_popover_open = next_open;
+        self.power_poll_ticks = 0;
+        if next_open {
+            self.artifact_input.blur();
+            self.terminal_selection.dismiss_context_menu();
+            self.sidebar_rename = None;
+            self.sidebar_context_menu = None;
+            self.poll_keep_alive_environment();
+        }
+        let controller = self.runtime.controller();
+        let summary = self
+            .keep_alive
+            .summary(controller.hosts(), controller.sessions());
+        Ok(serialize_keep_alive_payload(
+            &summary,
+            self.keep_alive_popover_open,
+            self.keep_alive_error.as_deref(),
+        ))
+    }
+
+    /// Toggles the unprivileged macOS Keep Alive IOKit assertion and refreshes live AC/battery/display telemetry.
+    pub(crate) fn toggle_keep_alive(&mut self, cx: &mut Context<Self>) {
+        let _ = self.apply_keep_alive_toggle();
         cx.notify();
     }
 
     /// Toggles visibility of the Keep Alive clamshell popover, immediately refreshing power telemetry when opened.
     pub(crate) fn toggle_keep_alive_popover(&mut self, cx: &mut Context<Self>) {
-        self.keep_alive_popover_open = !self.keep_alive_popover_open;
-        if self.keep_alive_popover_open {
-            self.artifact_input.blur();
-            self.terminal_selection.dismiss_context_menu();
-            self.sidebar_rename = None;
-            self.sidebar_context_menu = None;
-        }
-        self.power_poll_ticks = 0;
-        if self.keep_alive_popover_open {
-            self.poll_keep_alive_environment();
-        }
+        let _ = self.apply_keep_alive_popover(PopoverAction::Toggle);
         cx.notify();
     }
 
@@ -4961,10 +4921,16 @@ fn start_control_socket_listener(
             })?;
             match reply_rx.recv_timeout(CONTROL_COMMAND_REPLY_TIMEOUT) {
                 Ok(result) => result,
-                Err(_) => {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
                     timed_out.store(true, Ordering::SeqCst);
                     Err(ControlError::ExecutionFailed(
                         "timed out waiting for Code Buddy UI to handle control command".into(),
+                    ))
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    timed_out.store(true, Ordering::SeqCst);
+                    Err(ControlError::ExecutionFailed(
+                        "Code Buddy UI loop closed before handling control command".into(),
                     ))
                 }
             }

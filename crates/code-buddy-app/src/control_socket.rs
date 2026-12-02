@@ -137,7 +137,7 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   code-buddy ctl artifact open (--url <url> | --path <path>) [--title <t>]
   code-buddy ctl artifact reload [--panel <id>]
   code-buddy ctl artifact close
-  code-buddy ctl wasm register --id <id> --title <t> --path <wasm_dir> [--no-open]
+  code-buddy ctl wasm register --id <id> [--title <t>] --path <wasm_dir> [--no-open]
   code-buddy ctl tickets list [--state <frontier|active|blocked|closed>] [--repo <owner/repo>]
   code-buddy ctl tickets filter (all | current-repo | frontier | active | blocked)
   code-buddy ctl tickets refresh
@@ -317,7 +317,7 @@ fn parse_ctl_args(args: Vec<String>) -> Result<CliCommand, CliError> {
     }
 }
 
-/// Parses zero-argument `code-buddy ctl` subcommands (`activate`, `quit`), accepting only `--socket` and `--help`.
+/// Parses zero-argument `code-buddy ctl` subcommands (such as `state`, `activate`, `quit`, `panels list`, `keep-alive status`), accepting only `--socket` and `--help`.
 fn parse_ctl_no_arg_command(
     command_name: &'static str,
     command: ControlCommand,
@@ -592,16 +592,9 @@ fn parse_ctl_sessions_create(
             host_id = Some(HostId::new(value));
             continue;
         }
-        if let Some(value) = take_raw_option(&arg, "--title", &mut cursor)? {
+        if let Some(value) = take_non_empty_title_option(&arg, &mut cursor)? {
             reject_duplicate_option(&title, "--title")?;
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                return Err(CliError::InvalidValue {
-                    flag: "--title",
-                    message: "title cannot be empty".into(),
-                });
-            }
-            title = Some(trimmed.to_string());
+            title = Some(value);
             continue;
         }
         if let Some(value) = take_non_empty_option(&arg, "--cwd", &mut cursor)? {
@@ -788,12 +781,15 @@ fn parse_ctl_read_args(
     })
 }
 
-/// Parses a single required positional argument for leaf `ctl` subcommands (`RULE-027`).
+/// Result of scanning a single required positional argument for a leaf `ctl` subcommand (`RULE-027`).
 enum SinglePositionalScan {
+    /// Caller passed `-h` or `--help`, so CLI parsing should print usage and exit.
     Help,
+    /// Non-empty trimmed positional value parsed after any `--socket` options.
     Value(String),
 }
 
+/// Consumes `--help`, `--socket`, and a single required positional argument for leaf `ctl` subcommands (`RULE-027`).
 fn parse_single_positional_arg(
     command_name: &'static str,
     arg_label: &'static str,
@@ -839,6 +835,37 @@ fn parse_cli_bool(flag: &'static str, raw: &str) -> Result<bool, CliError> {
             message: format!("expected `true` or `false`, got `{raw}`"),
         }),
     }
+}
+
+/// Consumes `--title <value>` (accepting values beginning with `-`) and validates it is non-blank (`RULE-027`).
+fn take_non_empty_title_option(
+    arg: &str,
+    cursor: &mut std::vec::IntoIter<String>,
+) -> Result<Option<String>, CliError> {
+    let Some(value) = take_raw_option(arg, "--title", cursor)? else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::InvalidValue {
+            flag: "--title",
+            message: "title cannot be empty".into(),
+        });
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Validates a coding-agent CLI command name (`agy`, `claude`, `codex`, etc.) for CLI flags and positionals (`RULE-027`).
+fn validate_cli_agent_command(flag: &'static str, raw: &str) -> Result<(), CliError> {
+    if !is_valid_agent_command(raw) {
+        return Err(CliError::InvalidValue {
+            flag,
+            message: format!(
+                "invalid agent command `{raw}` (must be a single command without whitespace or control chars)"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Parses `code-buddy ctl panels <list|toggle|set-layout|reset-layout> ...`.
@@ -1141,16 +1168,9 @@ fn parse_ctl_artifact_open(
             path = Some(value);
             continue;
         }
-        if let Some(value) = take_raw_option(&arg, "--title", &mut cursor)? {
+        if let Some(value) = take_non_empty_title_option(&arg, &mut cursor)? {
             reject_duplicate_option(&title, "--title")?;
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                return Err(CliError::InvalidValue {
-                    flag: "--title",
-                    message: "title cannot be empty".into(),
-                });
-            }
-            title = Some(trimmed.to_string());
+            title = Some(value);
             continue;
         }
         return Err(CliError::UnknownArgument {
@@ -1255,16 +1275,9 @@ fn parse_ctl_wasm_args(
             id = Some(value);
             continue;
         }
-        if let Some(value) = take_raw_option(&arg, "--title", &mut cursor)? {
+        if let Some(value) = take_non_empty_title_option(&arg, &mut cursor)? {
             reject_duplicate_option(&title, "--title")?;
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                return Err(CliError::InvalidValue {
-                    flag: "--title",
-                    message: "title cannot be empty".into(),
-                });
-            }
-            title = Some(trimmed.to_string());
+            title = Some(value);
             continue;
         }
         if let Some(value) = take_non_empty_option(&arg, "--path", &mut cursor)? {
@@ -1471,14 +1484,7 @@ fn parse_ctl_tickets_dispatch(
         }
         if let Some(value) = take_non_empty_option(&arg, "--agent", &mut cursor)? {
             reject_duplicate_option(&agent, "--agent")?;
-            if !is_valid_agent_command(&value) {
-                return Err(CliError::InvalidValue {
-                    flag: "--agent",
-                    message: format!(
-                        "invalid agent command `{value}` (must be a single command without whitespace or control chars)"
-                    ),
-                });
-            }
+            validate_cli_agent_command("--agent", &value)?;
             agent = Some(value);
             continue;
         }
@@ -1571,14 +1577,7 @@ fn parse_ctl_tickets_launcher(
                 SinglePositionalScan::Help => return Ok(CliCommand::Help),
                 SinglePositionalScan::Value(val) => val,
             };
-            if !is_valid_agent_command(&raw_agent) {
-                return Err(CliError::InvalidValue {
-                    flag: "<agent>",
-                    message: format!(
-                        "invalid agent command `{raw_agent}` (must be a single command without whitespace or control chars)"
-                    ),
-                });
-            }
+            validate_cli_agent_command("<agent>", &raw_agent)?;
             Ok(CliCommand::Ctl {
                 command: ControlCommand::SelectLauncherAgent { agent: raw_agent },
                 socket_path,

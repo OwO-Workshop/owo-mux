@@ -282,7 +282,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 29);
+    assert_eq!(tool_names.len(), 25);
     for expected in [
         "get_state",
         "list_panels",
@@ -309,10 +309,6 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "list_tickets",
         "set_ticket_filter",
         "focus_ticket",
-        "open_ticket_launcher",
-        "select_launcher_host",
-        "select_launcher_agent",
-        "cancel_ticket_launcher",
     ] {
         assert!(
             tool_names.contains(&expected),
@@ -322,7 +318,11 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
     for forbidden in [
         "create_session",
         "dispatch_ticket",
+        "open_ticket_launcher",
+        "select_launcher_host",
+        "select_launcher_agent",
         "confirm_ticket_launcher",
+        "cancel_ticket_launcher",
         "send_keys",
         "close_session",
         "read_terminal",
@@ -352,7 +352,11 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
     for orchestrate_tool in [
         "create_session",
         "dispatch_ticket",
+        "open_ticket_launcher",
+        "select_launcher_host",
+        "select_launcher_agent",
         "confirm_ticket_launcher",
+        "cancel_ticket_launcher",
         "send_keys",
         "close_session",
         "read_terminal",
@@ -2408,19 +2412,19 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
     );
     assert_eq!(
         tool_tier_by_name("open_ticket_launcher"),
-        Some(CapabilityTier::Customize)
+        Some(CapabilityTier::Orchestrate)
     );
     assert_eq!(
         tool_tier_by_name("select_launcher_host"),
-        Some(CapabilityTier::Customize)
+        Some(CapabilityTier::Orchestrate)
     );
     assert_eq!(
         tool_tier_by_name("select_launcher_agent"),
-        Some(CapabilityTier::Customize)
+        Some(CapabilityTier::Orchestrate)
     );
     assert_eq!(
         tool_tier_by_name("cancel_ticket_launcher"),
-        Some(CapabilityTier::Customize)
+        Some(CapabilityTier::Orchestrate)
     );
     assert_eq!(
         tool_tier_by_name("confirm_ticket_launcher"),
@@ -2788,14 +2792,41 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
         Some(0)
     );
 
+    for denied_req in [
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"open_ticket_launcher","arguments":{"ticket_id":"constdecimalserrno/code-buddy#37"}}}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"select_launcher_host","arguments":{"host_id":"mini"}}}"#,
+        r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"select_launcher_agent","arguments":{"agent":"claude"}}}"#,
+        r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"confirm_ticket_launcher","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"cancel_ticket_launcher","arguments":{}}}"#,
+    ] {
+        let denied = call_mcp(&mut default_mcp, denied_req)?;
+        assert_eq!(
+            denied
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(JSONRPC_CAPABILITY_DENIED),
+            "default tier must deny launcher tool: {denied_req}"
+        );
+    }
+
+    let mut sim_opt = SimControlServer::new_with_local_session()?;
+    sim_opt.runtime_mut().register_host(Host::remote_ssh(
+        HostId::new("mini"),
+        "Mac Mini",
+        "mini",
+    ))?;
+    sim_opt.set_tickets(vec![sample_ticket(37, "Cockpit CLI parity")?]);
+    let mut opt_in = McpServer::new(McpPolicy::with_orchestrate(true), sim_opt);
+
     let mut open_launcher = BTreeMap::new();
     open_launcher.insert(
         "ticket_id".into(),
         JsonValue::String("constdecimalserrno/code-buddy#37".into()),
     );
     let launched = extract_tool_payload(&call_tool(
-        &mut default_mcp,
-        12,
+        &mut opt_in,
+        17,
         "open_ticket_launcher",
         JsonValue::Object(open_launcher),
     )?)?;
@@ -2811,8 +2842,8 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
     let mut sel_host = BTreeMap::new();
     sel_host.insert("host_id".into(), JsonValue::String("mini".into()));
     let hosted = extract_tool_payload(&call_tool(
-        &mut default_mcp,
-        13,
+        &mut opt_in,
+        18,
         "select_launcher_host",
         JsonValue::Object(sel_host),
     )?)?;
@@ -2824,8 +2855,8 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
     let mut sel_agent = BTreeMap::new();
     sel_agent.insert("agent".into(), JsonValue::String("claude".into()));
     let agented = extract_tool_payload(&call_tool(
-        &mut default_mcp,
-        14,
+        &mut opt_in,
+        19,
         "select_launcher_agent",
         JsonValue::Object(sel_agent),
     )?)?;
@@ -2835,8 +2866,8 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
     );
 
     let canceled = extract_tool_payload(&call_tool(
-        &mut default_mcp,
-        15,
+        &mut opt_in,
+        20,
         "cancel_ticket_launcher",
         JsonValue::Object(BTreeMap::new()),
     )?)?;
@@ -2848,15 +2879,6 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
         canceled.get("was_open").and_then(JsonValue::as_bool),
         Some(true)
     );
-
-    let mut sim_opt = SimControlServer::new_with_local_session()?;
-    sim_opt.runtime_mut().register_host(Host::remote_ssh(
-        HostId::new("mini"),
-        "Mac Mini",
-        "mini",
-    ))?;
-    sim_opt.set_tickets(vec![sample_ticket(37, "Cockpit CLI parity")?]);
-    let mut opt_in = McpServer::new(McpPolicy::with_orchestrate(true), sim_opt);
 
     assert!(matches!(
         opt_in
@@ -2930,6 +2952,191 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
         focused_ticket.get("activated").and_then(JsonValue::as_bool),
         Some(false)
     );
+
+    Ok(())
+}
+
+#[test]
+fn tier4_edge_cases_enforce_sidebar_popover_terminal_toggle_wasm_reload_closed_tickets_and_validation()
+-> TestResult {
+    assert!(matches!(
+        code_buddy_core::validate_wasm_panel_id(""),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let temp = TempFixtureDir::new("tier4-edge-cases")?;
+    let wasm_dir = temp.path().join("edge-wasm");
+    fs::create_dir_all(&wasm_dir)?;
+    fs::write(
+        wasm_dir.join("index.html"),
+        "<!doctype html><body>Edge WASM</body>",
+    )?;
+    fs::write(wasm_dir.join("app.wasm"), SAMPLE_MINIMAL_WASM)?;
+    let wasm_str = wasm_dir.to_string_lossy().into_owned();
+
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let open_ticket = sample_ticket(40, "Open ticket")?;
+    let mut closed_ticket = sample_ticket(41, "Closed ticket")?;
+    closed_ticket.is_open = false;
+    sim.set_tickets(vec![open_ticket, closed_ticket]);
+
+    assert!(matches!(
+        sim.execute(ControlCommand::TogglePanel {
+            slot: PanelSlot::Terminal,
+        }),
+        Err(ControlError::Core(CoreError::BackendFailure { .. }))
+    ));
+    assert!(
+        sim.runtime()
+            .controller()
+            .is_panel_visible(PanelSlot::Terminal)
+    );
+
+    assert!(matches!(
+        sim.execute(ControlCommand::FocusTicket {
+            ticket_id: TicketId::new("constdecimalserrno/code-buddy#40"),
+            activate: false,
+        }),
+        Err(ControlError::Core(CoreError::UnknownTicket(_)))
+    ));
+    assert_eq!(
+        sim.runtime().controller().active_session_id(),
+        Some(SessionId::new(1))
+    );
+
+    let _ = sim.execute(ControlCommand::TogglePanel {
+        slot: PanelSlot::Sidebar,
+    })?;
+    assert!(matches!(
+        sim.execute(ControlCommand::SetKeepAlivePopover {
+            action: code_buddy_core::PopoverAction::Open,
+        }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+    assert!(matches!(
+        sim.execute(ControlCommand::SetKeepAlivePopover {
+            action: code_buddy_core::PopoverAction::Toggle,
+        }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+    let close_while_hidden = sim.execute(ControlCommand::SetKeepAlivePopover {
+        action: code_buddy_core::PopoverAction::Close,
+    })?;
+    assert_eq!(
+        close_while_hidden
+            .get("popover_open")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    let _ = sim.execute(ControlCommand::ResetLayout)?;
+
+    let live = sim.execute(ControlCommand::OpenArtifact {
+        target: "https://example.com/live".into(),
+        title: Some("Live Preview".into()),
+    })?;
+    assert!(matches!(live.get("revision"), Some(JsonValue::Null)));
+    let live_reload = sim.execute(ControlCommand::ReloadPanel { panel_id: None })?;
+    assert!(matches!(live_reload.get("revision"), Some(JsonValue::Null)));
+    let _ = sim.execute(ControlCommand::CloseArtifact)?;
+
+    let reg = sim.execute(ControlCommand::RegisterWasmPanel {
+        id: "edge-viz".into(),
+        path: wasm_str,
+        title: Some("Edge Viz".into()),
+        open: false,
+    })?;
+    assert_eq!(reg.get("opened").and_then(JsonValue::as_bool), Some(false));
+    let state_before_reload = sim.execute(ControlCommand::GetState)?;
+    assert_eq!(
+        state_before_reload
+            .get("artifact")
+            .and_then(|a| a.get("open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let reloaded = sim.execute(ControlCommand::ReloadPanel {
+        panel_id: Some("edge-viz".into()),
+    })?;
+    assert_eq!(
+        reloaded.get("revision").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    let state_after_reload = sim.execute(ControlCommand::GetState)?;
+    assert_eq!(
+        state_after_reload
+            .get("artifact")
+            .and_then(|a| a.get("open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        state_after_reload
+            .get("artifact")
+            .and_then(|a| a.get("kind"))
+            .and_then(JsonValue::as_str),
+        Some("wasm_module_directory")
+    );
+    assert_eq!(
+        state_after_reload
+            .get("artifact")
+            .and_then(|a| a.get("title"))
+            .and_then(JsonValue::as_str),
+        Some("Edge Viz")
+    );
+    assert_eq!(
+        state_after_reload
+            .get("artifact")
+            .and_then(|a| a.get("active_wasm_panel_id"))
+            .and_then(JsonValue::as_str),
+        Some("edge-viz")
+    );
+    assert_eq!(
+        state_after_reload
+            .get("artifact")
+            .and_then(|a| a.get("revision"))
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+
+    assert!(matches!(
+        sim.execute(ControlCommand::SelectLauncherHost {
+            host_id: HostId::new("mbp"),
+        }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+    assert!(matches!(
+        sim.execute(ControlCommand::SelectLauncherAgent {
+            agent: "claude".into(),
+        }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
+    assert!(matches!(
+        sim.execute(ControlCommand::OpenTicketLauncher {
+            ticket_id: TicketId::new("constdecimalserrno/code-buddy#41"),
+        }),
+        Err(ControlError::Core(CoreError::UnknownTicket(_)))
+    ));
+    assert!(matches!(
+        sim.execute(ControlCommand::DispatchTicket {
+            ticket_id: TicketId::new("constdecimalserrno/code-buddy#41"),
+            host_id: None,
+            agent: None,
+        }),
+        Err(ControlError::Core(CoreError::UnknownTicket(_)))
+    ));
+
+    let _ = sim.execute(ControlCommand::DispatchTicket {
+        ticket_id: TicketId::new("constdecimalserrno/code-buddy#40"),
+        host_id: None,
+        agent: None,
+    })?;
+    assert!(matches!(
+        sim.execute(ControlCommand::OpenTicketLauncher {
+            ticket_id: TicketId::new("constdecimalserrno/code-buddy#40"),
+        }),
+        Err(ControlError::ExecutionFailed(_))
+    ));
 
     Ok(())
 }
