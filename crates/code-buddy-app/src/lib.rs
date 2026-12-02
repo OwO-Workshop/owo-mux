@@ -124,7 +124,9 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                 // App-level fallback ensures Reset Layout fires even if focus is unset.
                 cx.on_action(move |_: &ResetLayout, cx| {
                     let _ = window_handle.update(cx, |shell, window, cx| {
-                        shell.reset_panel_layout(window, cx);
+                        if !shell.has_open_modal_overlay() {
+                            shell.reset_panel_layout(window, cx);
+                        }
                     });
                 });
                 cx.on_action(move |_: &ToggleCommandPalette, cx| {

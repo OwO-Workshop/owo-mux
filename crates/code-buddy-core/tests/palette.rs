@@ -32,6 +32,15 @@ fn ctrl_mods() -> KeyModifiers {
     }
 }
 
+fn alt_mods() -> KeyModifiers {
+    KeyModifiers {
+        control: false,
+        alt: true,
+        shift: false,
+        platform: false,
+    }
+}
+
 fn shift_mods() -> KeyModifiers {
     KeyModifiers {
         control: false,
@@ -53,7 +62,6 @@ fn sample_palette_items() -> Vec<PaletteItem> {
             default_priority: 0,
             kind: PaletteItemKind::Session {
                 session_id: SessionId::new(1),
-                host_id: HostId::new("mbp"),
                 status: SessionStatus::Running,
                 is_active: true,
             },
@@ -68,7 +76,6 @@ fn sample_palette_items() -> Vec<PaletteItem> {
             default_priority: 1,
             kind: PaletteItemKind::Session {
                 session_id: SessionId::new(2),
-                host_id: HostId::new("mini"),
                 status: SessionStatus::NeedsAttention,
                 is_active: false,
             },
@@ -113,7 +120,6 @@ fn sample_palette_items() -> Vec<PaletteItem> {
             default_priority: 20,
             kind: PaletteItemKind::Ticket {
                 ticket_id: TicketId::new("constdecimalserrno/code-buddy#102"),
-                number: 102,
                 linked_session_id: None,
             },
         },
@@ -179,6 +185,27 @@ fn fuzzy_match_prefers_exact_prefix_consecutive_boundary_and_basename_matches() 
         "expected basename hit {basename_hit:?} to outrank directory hit {dir_hit:?}"
     );
 
+    let my_side = fuzzy_match("side", "src/my_side.rs");
+    assert_eq!(
+        my_side.as_ref().map(|m| m.matched_indices.as_slice()),
+        Some(&[7, 8, 9, 10][..]),
+        "contiguous basename word must beat scattered index-0 match"
+    );
+
+    let palette_word = fuzzy_match("pal", "Command Palette");
+    let scattered_initials = fuzzy_match("pal", "Print All Logs");
+    assert!(
+        palette_word.as_ref().map(|m| m.score) > scattered_initials.as_ref().map(|m| m.score),
+        "contiguous word 'Palette' ({palette_word:?}) must outrank scattered 'Print All Logs' ({scattered_initials:?})"
+    );
+
+    let affine_gap = fuzzy_match("ab", "a_01234567890123456789_a_b");
+    assert_eq!(
+        affine_gap.as_ref().map(|m| m.matched_indices.as_slice()),
+        Some(&[23, 25][..]),
+        "exact affine-gap DP must choose closer pair [23, 25] over distant [0, 25]"
+    );
+
     let camel_hit = fuzzy_match("cps", "CockpitShell");
     assert!(camel_hit.is_some());
     assert_eq!(
@@ -192,6 +219,49 @@ fn fuzzy_match_prefers_exact_prefix_consecutive_boundary_and_basename_matches() 
         empty.as_ref().map(|m| (m.score, m.matched_indices.len())),
         Some((0, 0))
     );
+}
+
+#[test]
+fn fuzzy_match_handles_oversized_candidates_and_keeps_field_priority_positive() {
+    let long_prefix = "dir/".repeat(150);
+    let long_candidate = format!("{long_prefix}target_file.rs");
+    assert!(long_candidate.chars().count() > 512);
+    let greedy_hit = fuzzy_match("target", &long_candidate);
+    assert!(greedy_hit.is_some());
+    assert!(greedy_hit.as_ref().is_some_and(|m| m.score > 0));
+
+    let long_filler = "z".repeat(400);
+    let title_item = PaletteItem {
+        id: "title-hit".into(),
+        category: PaletteCategory::Action,
+        title: format!("{long_filler}_x"),
+        subtitle: String::new(),
+        keywords: String::new(),
+        shortcut: None,
+        default_priority: 1,
+        kind: PaletteItemKind::Action(PaletteActionKind::RefreshTickets),
+    };
+    let keyword_item = PaletteItem {
+        id: "keyword-hit".into(),
+        category: PaletteCategory::Action,
+        title: "unrelated".into(),
+        subtitle: String::new(),
+        keywords: format!("{long_filler}_x"),
+        shortcut: None,
+        default_priority: 0,
+        kind: PaletteItemKind::Action(PaletteActionKind::ResetLayout),
+    };
+    let ranked = rank_palette_items(
+        "x",
+        &[keyword_item, title_item],
+        DEFAULT_MAX_PALETTE_RESULTS,
+    );
+    assert_eq!(ranked.len(), 2);
+    assert_eq!(
+        ranked[0].item.id, "title-hit",
+        "title match must always outrank hidden keyword match even on long strings"
+    );
+    assert!(ranked[0].score > ranked[1].score);
 }
 
 #[test]
@@ -314,6 +384,10 @@ fn palette_input_state_routes_navigation_editing_actions_and_prevents_pty_leakag
     let mut state = PaletteInputState::new();
     assert_eq!(state.query(), "");
     assert_eq!(state.selected_index(), 0);
+    assert_eq!(
+        state.handle_key("backspace", None, plain_mods(), 3),
+        PaletteKeyAction::Consumed
+    );
 
     assert_eq!(
         state.handle_key("a", Some("a"), plain_mods(), 3),
@@ -364,6 +438,10 @@ fn palette_input_state_routes_navigation_editing_actions_and_prevents_pty_leakag
         PaletteKeyAction::CopySelected
     );
     assert_eq!(
+        state.handle_key("v", Some("v"), cmd_mods(), 3),
+        PaletteKeyAction::PasteClipboard
+    );
+    assert_eq!(
         state.handle_key("escape", None, plain_mods(), 3),
         PaletteKeyAction::Dismiss
     );
@@ -385,11 +463,35 @@ fn palette_input_state_routes_navigation_editing_actions_and_prevents_pty_leakag
         PaletteKeyAction::Consumed
     );
 
+    state.set_query("src/panels/sidebar.rs");
+    assert_eq!(
+        state.handle_key("w", Some("w"), ctrl_mods(), 3),
+        PaletteKeyAction::QueryChanged
+    );
+    assert_eq!(state.query(), "src/panels/");
+    assert_eq!(
+        state.handle_key("backspace", None, alt_mods(), 3),
+        PaletteKeyAction::QueryChanged
+    );
+    assert_eq!(state.query(), "src/");
+    assert_eq!(
+        state.handle_key("u", Some("u"), ctrl_mods(), 3),
+        PaletteKeyAction::QueryChanged
+    );
+    assert_eq!(state.query(), "");
+
     state.paste("hello\nworld\tpath");
-    assert_eq!(state.query(), "ahelloworldpath");
+    assert_eq!(state.query(), "helloworldpath");
+    assert_eq!(
+        state.handle_key("backspace", None, cmd_mods(), 3),
+        PaletteKeyAction::QueryChanged
+    );
+    assert_eq!(state.query(), "");
+
+    state.paste("keep");
     assert_eq!(
         state.handle_key("a", Some("a"), cmd_mods(), 3),
-        PaletteKeyAction::QueryChanged
+        PaletteKeyAction::SelectionHighlightChanged
     );
     assert!(state.is_all_selected());
     assert_eq!(

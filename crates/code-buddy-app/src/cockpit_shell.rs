@@ -37,8 +37,7 @@ use code_buddy_core::{
     serialize_cycle_result, serialize_dispatch_launcher_payload, serialize_dispatch_result,
     serialize_keep_alive_payload, serialize_layout_payload, serialize_panels_payload,
     serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
-    shell_single_quote, should_auto_refresh_visible_tickets, take_matching_persisted_remote,
-    tickets_next_deadline_ms,
+    should_auto_refresh_visible_tickets, take_matching_persisted_remote, tickets_next_deadline_ms,
 };
 use gpui::{
     AnyElement, AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
@@ -270,7 +269,9 @@ pub struct CockpitShell {
     command_palette: Option<CommandPaletteState>,
     /// 30-second per-`(HostId, root_dir)` cache and generation tracker for off-thread workspace file indexing.
     file_index_cache: FileIndexCache,
-    /// Owned background workspace file indexing task dropped immediately on close or target switch.
+    /// `(HostId, root_dir)` currently being scanned by `file_index_task` to deduplicate overlapping scans.
+    in_flight_file_index_key: Option<(HostId, String)>,
+    /// Owned background workspace file indexing task replaced when switching workspace targets.
     file_index_task: Option<Task<()>>,
 }
 
@@ -563,6 +564,7 @@ impl CockpitShell {
             hot_reload_task: None,
             command_palette: None,
             file_index_cache: FileIndexCache::new(),
+            in_flight_file_index_key: None,
             file_index_task: None,
         };
         shell.reschedule_deadline_timer(cx);
@@ -1084,13 +1086,16 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// GPUI action handler routing `ResetLayout` (`Cmd+Shift+0`) to `reset_panel_layout`.
+    /// GPUI action handler routing `ResetLayout` (`Cmd+Shift+0`) to `reset_panel_layout`, ignored while a modal overlay owns keyboard focus.
     fn handle_reset_layout(
         &mut self,
         _: &ResetLayout,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_open_modal_overlay() {
+            return;
+        }
         self.reset_panel_layout(window, cx);
     }
 
@@ -2797,9 +2802,7 @@ impl CockpitShell {
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
         let was_tickets_visible = self.tickets_was_visible;
         self.tickets_was_visible = tickets_visible;
-        let occluded = self.has_open_modal_overlay();
-        self.artifact_panel
-            .set_visible(!occluded && artifact_visible);
+        self.sync_modal_webview_occlusion();
         if !artifact_visible {
             self.artifact_input.blur();
         }
@@ -4339,20 +4342,7 @@ impl CockpitShell {
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
-            self.runtime.set_timestamp_ms(self.elapsed_ms());
-            match self.runtime.send_paste_to_active(&text) {
-                Ok(_) => {
-                    self.last_error = None;
-                    self.snapshot_dirty = true;
-                    self.terminal_selection.clear();
-                    self.reschedule_deadline_timer_if_sooner(cx);
-                    cx.notify();
-                }
-                Err(err) => {
-                    self.last_error = Some(err.to_string());
-                    cx.notify();
-                }
-            }
+            self.paste_text_to_active(&text, cx);
         } else if closed_menu {
             cx.notify();
         }
@@ -4725,9 +4715,10 @@ impl CockpitShell {
         }
     }
 
-    /// Returns `true` when any floating menu or popover overlay is open above the terminal surface.
+    /// Returns `true` when any modal, floating menu, or popover overlay is open above the terminal surface.
     fn has_open_overlay(&self, active_id: Option<SessionId>) -> bool {
-        self.keep_alive_popover_open
+        self.has_open_modal_overlay()
+            || self.keep_alive_popover_open
             || self.sidebar_context_menu.is_some()
             || self.buddy_picker.is_some()
             || self
@@ -6090,7 +6081,7 @@ impl CockpitShell {
     }
 
     /// Returns `true` while any full-window modal overlay is open and native `WKWebView`s must stay occluded.
-    fn has_open_modal_overlay(&self) -> bool {
+    pub(crate) fn has_open_modal_overlay(&self) -> bool {
         self.command_palette.is_some()
     }
 
@@ -6098,13 +6089,17 @@ impl CockpitShell {
     /// non-destructively whenever a full-window modal overlay opens or closes (`RULE-027`).
     pub(crate) fn sync_modal_webview_occlusion(&mut self) {
         let occluded = self.has_open_modal_overlay();
-        self.ambient_sliver.set_occluded(occluded);
+        if self.ambient_sliver.is_occluded() != occluded {
+            self.ambient_sliver.set_occluded(occluded);
+        }
         let artifact_visible = !occluded
             && self
                 .runtime
                 .controller()
                 .is_panel_visible(PanelSlot::Artifact);
-        self.artifact_panel.set_visible(artifact_visible);
+        if self.artifact_panel.is_visible() != artifact_visible {
+            self.artifact_panel.set_visible(artifact_visible);
+        }
     }
 
     /// GPUI action handler toggling the Cmd+K fuzzy search & command palette (`Cmd+K` / menu).
@@ -6130,41 +6125,71 @@ impl CockpitShell {
     pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_transient_overlays();
         self.artifact_input.blur();
+        self.terminal_selection.end_interaction();
+        if self.right_drawer_resize.end_drag() {
+            self.artifact_panel.invalidate_bounds();
+        }
 
         let static_items = self.build_command_palette_static_items();
         let file_target = self.resolve_active_file_index_target();
-        let (initial_files, file_target_label, files_loading, files_truncated, should_fetch) =
-            match &file_target {
-                Some(target) => {
-                    let label = format_workspace_target_label(target);
-                    let cache_key = (target.host_id.clone(), target.root_dir.clone());
-                    let (status, cached) = self.file_index_cache.lookup(&cache_key, Instant::now());
-                    match status {
-                        FileCacheStatus::Fresh => {
-                            let (items, truncated) = cached
-                                .map(|index| {
-                                    (build_file_palette_items(target, index), index.truncated)
-                                })
-                                .unwrap_or_else(|| (Vec::new(), false));
-                            (items, Some(label), false, truncated, false)
-                        }
-                        FileCacheStatus::Stale => {
-                            let (items, truncated) = cached
-                                .map(|index| {
-                                    (build_file_palette_items(target, index), index.truncated)
-                                })
-                                .unwrap_or_else(|| (Vec::new(), false));
-                            (items, Some(label), true, truncated, true)
-                        }
-                        FileCacheStatus::Miss => (Vec::new(), Some(label), true, false, true),
+        let (
+            initial_files,
+            file_target_key,
+            file_target_label,
+            files_loading,
+            files_truncated,
+            should_fetch,
+        ) = match &file_target {
+            Some(target) => {
+                let label = format_workspace_target_label(target);
+                let cache_key = (target.host_id.clone(), target.root_dir.clone());
+                let already_in_flight = self.file_index_task.is_some()
+                    && self.in_flight_file_index_key.as_ref() == Some(&cache_key);
+                let (status, cached) = self.file_index_cache.lookup(&cache_key, Instant::now());
+                match status {
+                    FileCacheStatus::Fresh => {
+                        let (items, truncated) = cached
+                            .map(|index| (build_file_palette_items(target, index), index.truncated))
+                            .unwrap_or_else(|| (Vec::new(), false));
+                        (
+                            items,
+                            Some(cache_key),
+                            Some(label),
+                            already_in_flight,
+                            truncated,
+                            false,
+                        )
                     }
+                    FileCacheStatus::Stale => {
+                        let (items, truncated) = cached
+                            .map(|index| (build_file_palette_items(target, index), index.truncated))
+                            .unwrap_or_else(|| (Vec::new(), false));
+                        (
+                            items,
+                            Some(cache_key),
+                            Some(label),
+                            true,
+                            truncated,
+                            !already_in_flight,
+                        )
+                    }
+                    FileCacheStatus::Miss => (
+                        Vec::new(),
+                        Some(cache_key),
+                        Some(label),
+                        true,
+                        false,
+                        !already_in_flight,
+                    ),
                 }
-                None => (Vec::new(), None, false, false, false),
-            };
+            }
+            None => (Vec::new(), None, None, false, false, false),
+        };
 
         self.command_palette = Some(CommandPaletteState::new(
             static_items,
             initial_files,
+            file_target_key,
             file_target_label,
             files_loading,
             files_truncated,
@@ -6177,12 +6202,19 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Closes the Cmd+K Command Palette, cancels any in-flight file scan, restores `WKWebView` occlusion, and returns focus to the terminal.
-    pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Clears Command Palette state and restores modal `WKWebView` occlusion, returning `true` if open (`RULE-027`).
+    fn close_command_palette_state(&mut self) -> bool {
         if self.command_palette.take().is_some() {
-            let _ = self.file_index_cache.bump_generation();
-            self.file_index_task = None;
             self.sync_modal_webview_occlusion();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Closes the Cmd+K Command Palette, restores `WKWebView` occlusion, and returns focus to the terminal.
+    pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_command_palette_state() {
             self.focus_handle.focus(window);
             cx.notify();
         }
@@ -6190,11 +6222,7 @@ impl CockpitShell {
 
     /// Dismisses the Cmd+K Command Palette when the GPUI window loses macOS focus without stealing foreground activation.
     fn close_command_palette_on_blur(&mut self) {
-        if self.command_palette.take().is_some() {
-            let _ = self.file_index_cache.bump_generation();
-            self.file_index_task = None;
-            self.sync_modal_webview_occlusion();
-        }
+        let _ = self.close_command_palette_state();
     }
 
     /// Toggles one of the clickable prefix filter chips (`@`, `/`, `#`, `>`) inside the open Command Palette.
@@ -6275,6 +6303,8 @@ impl CockpitShell {
     /// Runs local or remote workspace file indexing on `background_executor()` at `ThreadQosClass::Utility` with generation cancellation.
     fn spawn_workspace_file_index(&mut self, target: FileIndexTarget, cx: &mut Context<Self>) {
         let generation = self.file_index_cache.bump_generation();
+        let cache_key = (target.host_id.clone(), target.root_dir.clone());
+        self.in_flight_file_index_key = Some(cache_key.clone());
         let target_for_bg = target.clone();
         let task = cx.spawn(async move |this, cx| {
             let outcome = cx
@@ -6290,24 +6320,28 @@ impl CockpitShell {
                     return;
                 }
                 shell.file_index_task = None;
+                shell.in_flight_file_index_key = None;
                 match outcome {
                     Ok(index) => {
-                        let cache_key = (target.host_id.clone(), target.root_dir.clone());
                         let items = build_file_palette_items(&target, &index);
                         let truncated = index.truncated;
                         let _ = shell.file_index_cache.insert_if_generation_matches(
                             generation,
-                            cache_key,
+                            cache_key.clone(),
                             index,
                             Instant::now(),
                         );
-                        if let Some(palette) = shell.command_palette.as_mut() {
+                        if let Some(palette) = shell.command_palette.as_mut()
+                            && palette.file_target_key() == Some(&cache_key)
+                        {
                             palette.apply_file_index_result(Some((items, truncated)), None);
                             cx.notify();
                         }
                     }
                     Err(err) => {
-                        if let Some(palette) = shell.command_palette.as_mut() {
+                        if let Some(palette) = shell.command_palette.as_mut()
+                            && palette.file_target_key() == Some(&cache_key)
+                        {
                             palette.apply_file_index_result(None, Some(err));
                             cx.notify();
                         }
@@ -6346,10 +6380,9 @@ impl CockpitShell {
                 subtitle: format!("{} · {status_text}{cwd_suffix}", session.host_id),
                 keywords: format!("session {} {status_text}", session.host_id),
                 shortcut: None,
-                default_priority: index as u32,
+                default_priority: u32::try_from(index).unwrap_or(u32::MAX),
                 kind: PaletteItemKind::Session {
                     session_id: session.id,
-                    host_id: session.host_id.clone(),
                     status: session.status,
                     is_active,
                 },
@@ -6376,10 +6409,9 @@ impl CockpitShell {
                     ticket.number, ticket.repository
                 ),
                 shortcut: None,
-                default_priority: index as u32,
+                default_priority: u32::try_from(index).unwrap_or(u32::MAX),
                 kind: PaletteItemKind::Ticket {
                     ticket_id: ticket.id.clone(),
-                    number: ticket.number,
                     linked_session_id,
                 },
             });
@@ -6419,8 +6451,6 @@ impl CockpitShell {
                 default_priority: artifact_priority,
                 kind: PaletteItemKind::Artifact(PaletteArtifactAction::OpenRegisteredWasm {
                     panel_id: panel.id.clone(),
-                    title: panel.title.clone(),
-                    path: panel.path.clone(),
                 }),
             });
             artifact_priority = artifact_priority.saturating_add(1);
@@ -6502,12 +6532,19 @@ impl CockpitShell {
             "Focus the next Session needing attention".to_string()
         };
 
+        /// Declarative row specification for a built-in Quick Action item.
         struct QuickActionSpec {
+            /// Stable deduplication identifier.
             id: &'static str,
+            /// Primary Command Palette row title.
             title: &'static str,
+            /// Secondary context description.
             subtitle: String,
+            /// Space-separated hidden search keywords.
             keywords: &'static str,
+            /// Optional trailing macOS shortcut glyph hint.
             shortcut: Option<&'static str>,
+            /// Action payload executed on selection.
             kind: PaletteActionKind,
         }
 
@@ -6697,6 +6734,10 @@ impl CockpitShell {
                 cx.stop_propagation();
                 cx.notify();
             }
+            PaletteKeyAction::SelectionHighlightChanged => {
+                cx.stop_propagation();
+                cx.notify();
+            }
             PaletteKeyAction::PasteClipboard => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
                     && palette.input.paste(&text)
@@ -6779,18 +6820,26 @@ impl CockpitShell {
                 if secondary {
                     let full_path = join_workspace_path(&root_dir, &relative_path);
                     if is_remote {
-                        let formatted = format_shell_path(&full_path)
-                            .unwrap_or_else(|_| shell_single_quote(&full_path));
-                        self.paste_text_to_active(&formatted, cx);
+                        match format_shell_path(&full_path) {
+                            Ok(formatted) => self.paste_text_to_active(&formatted, cx),
+                            Err(err) => {
+                                self.last_error = Some(err.to_string());
+                                cx.notify();
+                            }
+                        }
                     } else if !(is_local_artifact_previewable(&full_path)
                         && self.try_open_local_file_as_artifact(&full_path, cx))
                     {
                         self.open_local_path_in_system(&full_path, cx);
                     }
                 } else {
-                    let formatted = format_shell_path(&relative_path)
-                        .unwrap_or_else(|_| shell_single_quote(&relative_path));
-                    self.paste_text_to_active(&formatted, cx);
+                    match format_shell_path(&relative_path) {
+                        Ok(formatted) => self.paste_text_to_active(&formatted, cx),
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            cx.notify();
+                        }
+                    }
                 }
             }
             PaletteItemKind::Ticket { ticket_id, .. } => {
@@ -6909,47 +6958,77 @@ impl CockpitShell {
         true
     }
 
-    /// Launches macOS `open -- <path>` non-blockingly for a local file selected with `Shift+Enter`.
+    /// Launches macOS `open -- <path>` on the background executor so the child process is always reaped cleanly and failures surface in `last_error`.
     fn open_local_path_in_system(&mut self, full_path: &str, cx: &mut Context<Self>) {
-        if let Err(err) = Command::new("open")
-            .arg("--")
-            .arg(full_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            self.last_error = Some(format!("failed to open `{full_path}`: {err}"));
-            cx.notify();
-        }
+        let target_path = full_path.to_string();
+        cx.spawn(async move |this, cx| {
+            let path_for_bg = target_path.clone();
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+                    Command::new("open")
+                        .arg("--")
+                        .arg(&path_for_bg)
+                        .stdin(Stdio::null())
+                        .output()
+                })
+                .await;
+
+            let error_msg = match outcome {
+                Ok(output) if output.status.success() => None,
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    if stderr.is_empty() {
+                        Some(format!(
+                            "failed to open `{target_path}` (exit status {})",
+                            output.status
+                        ))
+                    } else {
+                        Some(format!("failed to open `{target_path}`: {stderr}"))
+                    }
+                }
+                Err(err) => Some(format!("failed to open `{target_path}`: {err}")),
+            };
+            if let Some(message) = error_msg {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.last_error = Some(message);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
-    /// Opens a previously registered custom Rust -> WASM Panel inside the Artifacts tab.
+    /// Opens a previously registered custom Rust -> WASM Panel inside the Artifacts tab, validating the directory before opening the drawer (`PROG-064`).
     fn open_registered_wasm_panel(&mut self, panel_id: &str, cx: &mut Context<Self>) {
         let Some(registered) = self.registered_wasm_panels.get(panel_id).cloned() else {
             return;
+        };
+        let resolved = match ArtifactResolver::resolve_target(&ArtifactTarget::WasmModuleDirectory(
+            registered.path.clone(),
+        )) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                self.artifact_panel.set_error(err.to_string());
+                cx.notify();
+                return;
+            }
         };
         if !self.ensure_artifact_panel_open(cx) {
             cx.notify();
             return;
         }
-        match ArtifactResolver::resolve_target(&ArtifactTarget::WasmModuleDirectory(
-            registered.path.clone(),
-        )) {
-            Ok(resolved) => match self.artifact_panel.open_artifact(resolved) {
-                Ok(()) => {
-                    self.artifact_panel.set_custom_title(Some(registered.title));
-                    self.artifact_input.set_value(registered.path);
-                    self.active_wasm_panel_id = Some(panel_id.to_string());
-                    self.sync_artifact_hot_reload_task(cx);
-                }
-                Err(err) => {
-                    self.artifact_panel.set_error(err.to_string());
-                    self.sync_artifact_hot_reload_task(cx);
-                }
-            },
+        match self.artifact_panel.open_artifact(resolved) {
+            Ok(()) => {
+                self.artifact_panel.set_custom_title(Some(registered.title));
+                self.artifact_input.set_value(registered.path);
+                self.active_wasm_panel_id = Some(panel_id.to_string());
+                self.sync_artifact_hot_reload_task(cx);
+            }
             Err(err) => {
                 self.artifact_panel.set_error(err.to_string());
+                self.sync_artifact_hot_reload_task(cx);
             }
         }
         cx.notify();
@@ -6989,18 +7068,7 @@ impl Render for CockpitShell {
         }
         let colors = self.theme_colors;
         let is_focused = self.focus_handle.is_focused(window);
-        let modal_occluded = self.has_open_modal_overlay();
-        if self.ambient_sliver.is_occluded() != modal_occluded {
-            self.ambient_sliver.set_occluded(modal_occluded);
-        }
-        let artifact_visible = !modal_occluded
-            && self
-                .runtime
-                .controller()
-                .is_panel_visible(PanelSlot::Artifact);
-        if self.artifact_panel.is_visible() != artifact_visible {
-            self.artifact_panel.set_visible(artifact_visible);
-        }
+        self.sync_modal_webview_occlusion();
         let controller = self.runtime.controller();
         let sidebar_visible = controller.is_panel_visible(PanelSlot::Sidebar);
         let active_right_tab = controller.active_right_drawer_tab();
@@ -7931,7 +7999,7 @@ fn build_file_palette_items(
             subtitle: subtitle.clone(),
             keywords: host_keywords.clone(),
             shortcut: None,
-            default_priority: idx as u32,
+            default_priority: u32::try_from(idx).unwrap_or(u32::MAX),
             kind: PaletteItemKind::File {
                 host_id: target.host_id.clone(),
                 root_dir: target.root_dir.clone(),
@@ -8733,16 +8801,23 @@ mod tests {
     #[test]
     fn modal_occlusion_hides_both_ambient_and_artifact_hosts_without_losing_state()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!(
+        struct ScopedTempDir(PathBuf);
+        impl Drop for ScopedTempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = ScopedTempDir(std::env::temp_dir().join(format!(
             "code-buddy-modal-occlusion-test-{}",
             std::process::id()
-        ));
-        std::fs::create_dir_all(&dir)?;
+        )));
+        std::fs::create_dir_all(&dir.0)?;
 
         let mut ambient = AmbientSliverHost::with_bundle_directory(
             AmbientSliverState::default(),
             true,
-            dir.clone(),
+            dir.0.clone(),
         );
         let mut artifact = ArtifactPanelHost::new();
         artifact.set_visible(true);
@@ -8759,8 +8834,6 @@ mod tests {
         assert!(!ambient.is_occluded());
         assert!(ambient.is_visible());
         assert!(artifact.is_visible());
-
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

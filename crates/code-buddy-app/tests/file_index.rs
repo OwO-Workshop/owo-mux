@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use code_buddy_app::file_index::{
     FALLBACK_WALK_MAX_DEPTH, FILE_INDEX_CACHE_TTL, FileCacheStatus, FileIndexCache,
     MAX_INDEX_OUTPUT_BYTES, MAX_INDEXED_FILES, WorkspaceFileIndex, build_remote_file_index_command,
-    build_remote_file_index_ssh_args, index_local_workspace, is_local_artifact_previewable,
-    join_workspace_path, parse_nul_delimited_paths, walk_local_directory_bounded,
+    build_remote_file_index_ssh_args, index_local_workspace, index_remote_workspace,
+    is_local_artifact_previewable, join_workspace_path, parse_nul_delimited_paths,
+    walk_local_directory_bounded,
 };
 use code_buddy_core::{HostId, RemoteHostConfig};
 
@@ -216,4 +217,17 @@ fn path_join_and_artifact_preview_extensions_handle_edge_cases() {
     assert!(is_local_artifact_previewable("pkg/module.wasm"));
     assert!(!is_local_artifact_previewable("src/main.rs"));
     assert!(!is_local_artifact_previewable("README.md"));
+}
+
+#[test]
+fn indexers_reject_missing_local_dirs_and_invalid_remote_paths() {
+    let missing_local = std::env::temp_dir().join(format!(
+        "code-buddy-nonexistent-workspace-{}",
+        std::process::id()
+    ));
+    assert!(index_local_workspace(&missing_local).is_err());
+
+    assert!(index_remote_workspace("mini", None, "relative/path").is_err());
+    assert!(index_remote_workspace("mini", None, "/tmp/bad\npath").is_err());
+    assert!(index_remote_workspace("mini", None, "/tmp/bad\0path").is_err());
 }

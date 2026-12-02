@@ -1,7 +1,7 @@
 use code_buddy_core::{
-    DEFAULT_MAX_PALETTE_RESULTS, PaletteCategory, PaletteInputState, PaletteItem, PaletteItemKind,
-    PalettePrefixFilter, RankedPaletteItem, ThemeColors, char_indices_to_byte_ranges,
-    rank_palette_items,
+    DEFAULT_MAX_PALETTE_RESULTS, HostId, PaletteCategory, PaletteInputState, PaletteItem,
+    PaletteItemKind, PalettePrefixFilter, RankedPaletteItem, ThemeColors,
+    char_indices_to_byte_ranges, rank_palette_items,
 };
 use gpui::{
     Context, FontWeight, HighlightStyle, MouseButton, ScrollHandle, SharedString, StyledText, div,
@@ -20,12 +20,18 @@ const PALETTE_CARET_WIDTH_PX: f32 = 1.5;
 const PALETTE_CARET_HEIGHT_PX: f32 = 15.0;
 /// Minimum modal card width in logical pixels on very narrow windows.
 const PALETTE_MIN_WIDTH_PX: f32 = 300.0;
+/// Absolute floor width in logical pixels when the window itself is narrower than `PALETTE_MIN_WIDTH_PX`.
+const PALETTE_FLOOR_WIDTH_PX: f32 = 160.0;
 /// Minimum modal card height in logical pixels on very short windows.
 const PALETTE_MIN_HEIGHT_PX: f32 = 220.0;
+/// Absolute floor height in logical pixels when the window itself is shorter than `PALETTE_MIN_HEIGHT_PX`.
+const PALETTE_FLOOR_HEIGHT_PX: f32 = 140.0;
 /// Reserved vertical clearance (top offset + bottom margin) when clamping modal card height.
 const PALETTE_VERTICAL_CHROME_RESERVE_PX: f32 = 104.0;
 /// Diameter in logical pixels of the live Session status dot rendered on Session rows inside the palette.
 const PALETTE_STATUS_DOT_PX: f32 = 7.0;
+/// Compact header badge text shown when workspace file indexing hits the 10,000-file / 1 MiB safety cap.
+const PALETTE_TRUNCATED_CAP_LABEL: &str = "10k file cap";
 
 /// Clickable prefix filter chip rendered beneath the Command Palette search input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,12 +80,14 @@ pub(crate) struct CommandPaletteState {
     pub(crate) input: PaletteInputState,
     /// GPUI scroll handle keeping the highlighted result row scrolled into view during keyboard navigation.
     pub(crate) scroll_handle: ScrollHandle,
-    /// Non-file items captured when the palette opened (Sessions, Tickets, Artifacts, Quick Actions).
-    static_items: Vec<PaletteItem>,
-    /// Workspace file items loaded from the 30 s cache or background off-thread indexer.
-    file_items: Vec<PaletteItem>,
+    /// Contiguous candidate buffer holding static items in `0..static_item_count` and workspace files afterward (zero clone per keystroke).
+    items: Vec<PaletteItem>,
+    /// Number of leading static items (Sessions, Tickets, Artifacts, Quick Actions) preserved when replacing workspace files.
+    static_item_count: usize,
     /// Cached ranked result list matching `input.query()`, updated only when query or file items change.
     ranked_results: Vec<RankedPaletteItem>,
+    /// Active `(HostId, root_dir)` workspace key expected by this open palette, if any.
+    file_target_key: Option<(HostId, String)>,
     /// Human-readable active workspace indicator shown in the palette footer (for example `"mini · code-buddy"`).
     file_target_label: Option<String>,
     /// `true` while an off-thread local or remote workspace file scan is still running.
@@ -93,18 +101,22 @@ pub(crate) struct CommandPaletteState {
 impl CommandPaletteState {
     /// Creates an open Command Palette preloaded with `static_items` and any cached `initial_files`.
     pub(crate) fn new(
-        static_items: Vec<PaletteItem>,
+        mut static_items: Vec<PaletteItem>,
         initial_files: Vec<PaletteItem>,
+        file_target_key: Option<(HostId, String)>,
         file_target_label: Option<String>,
         files_loading: bool,
         files_truncated: bool,
     ) -> Self {
+        let static_item_count = static_items.len();
+        static_items.extend(initial_files);
         let mut state = Self {
             input: PaletteInputState::new(),
             scroll_handle: ScrollHandle::new(),
-            static_items,
-            file_items: initial_files,
+            items: static_items,
+            static_item_count,
             ranked_results: Vec::new(),
+            file_target_key,
             file_target_label,
             files_loading,
             files_truncated,
@@ -112,6 +124,11 @@ impl CommandPaletteState {
         };
         state.refresh_ranking();
         state
+    }
+
+    /// Returns the workspace `(HostId, root_dir)` key targeted by this open palette, if any.
+    pub(crate) fn file_target_key(&self) -> Option<&(HostId, String)> {
+        self.file_target_key.as_ref()
     }
 
     /// Returns the currently ranked palette rows ready for rendering or execution.
@@ -132,20 +149,18 @@ impl CommandPaletteState {
     ) {
         self.files_loading = false;
         self.file_error = error;
-        if let Some((items, truncated)) = files {
-            self.file_items = items;
+        if let Some((file_items, truncated)) = files {
+            self.items.truncate(self.static_item_count);
+            self.items.extend(file_items);
             self.files_truncated = truncated;
         }
         self.refresh_ranking();
     }
 
-    /// Recomputes `ranked_results` from `static_items` + `file_items` for the active query and clamps selection.
+    /// Recomputes `ranked_results` from `self.items` for the active query without cloning unselected items.
     pub(crate) fn refresh_ranking(&mut self) {
-        let mut combined = Vec::with_capacity(self.static_items.len() + self.file_items.len());
-        combined.extend(self.static_items.iter().cloned());
-        combined.extend(self.file_items.iter().cloned());
         self.ranked_results =
-            rank_palette_items(self.input.query(), &combined, DEFAULT_MAX_PALETTE_RESULTS);
+            rank_palette_items(self.input.query(), &self.items, DEFAULT_MAX_PALETTE_RESULTS);
         self.input.clamp_selection(self.ranked_results.len());
     }
 
@@ -181,14 +196,14 @@ pub(crate) fn compute_palette_dimensions(
     let available_width =
         (viewport_width_px - 2.0 * theme::COMMAND_PALETTE_EDGE_MARGIN_PX).max(0.0);
     let width = if available_width < PALETTE_MIN_WIDTH_PX {
-        available_width.max(160.0)
+        available_width.max(PALETTE_FLOOR_WIDTH_PX)
     } else {
         available_width.clamp(PALETTE_MIN_WIDTH_PX, theme::COMMAND_PALETTE_MAX_WIDTH_PX)
     };
 
     let available_height = (viewport_height_px - PALETTE_VERTICAL_CHROME_RESERVE_PX).max(0.0);
     let max_height = if available_height < PALETTE_MIN_HEIGHT_PX {
-        available_height.max(140.0)
+        available_height.max(PALETTE_FLOOR_HEIGHT_PX)
     } else {
         available_height.clamp(PALETTE_MIN_HEIGHT_PX, theme::COMMAND_PALETTE_MAX_HEIGHT_PX)
     };
@@ -333,7 +348,7 @@ pub(crate) fn render_command_palette(
     let status_pill: Option<String> = if state.files_loading {
         Some("Indexing files…".to_string())
     } else if state.files_truncated {
-        Some("10k file cap".to_string())
+        Some(PALETTE_TRUNCATED_CAP_LABEL.to_string())
     } else {
         None
     };
@@ -423,15 +438,11 @@ pub(crate) fn render_command_palette(
                 .rounded_md()
                 .cursor_pointer()
                 .border_l_2()
-                .border_color(if is_selected {
-                    rgb(colors.border_accent)
+                .border_color(rgb(if is_selected {
+                    colors.border_accent
                 } else {
-                    rgb(if is_selected {
-                        colors.bg_surface_active
-                    } else {
-                        colors.bg_panel
-                    })
-                })
+                    colors.bg_panel
+                }))
                 .bg(if is_selected {
                     rgb(colors.bg_surface_active)
                 } else {
@@ -759,6 +770,7 @@ mod tests {
         let mut state = CommandPaletteState::new(
             static_items,
             Vec::new(),
+            Some((HostId::new("mbp"), "/repo".into())),
             Some("mbp · repo".into()),
             true,
             false,
@@ -802,7 +814,6 @@ mod tests {
                 default_priority: 0,
                 kind: PaletteItemKind::Ticket {
                     ticket_id: TicketId::new("owner/repo#102"),
-                    number: 102,
                     linked_session_id: None,
                 },
             },

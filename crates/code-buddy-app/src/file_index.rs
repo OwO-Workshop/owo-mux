@@ -242,9 +242,11 @@ fn run_bounded_stdout_command(mut command: Command) -> Result<(bool, Vec<u8>, bo
     if let Some(stdout) = child.stdout.take() {
         let limit = (MAX_INDEX_OUTPUT_BYTES as u64).saturating_add(1);
         let mut reader = stdout.take(limit);
-        reader
-            .read_to_end(&mut buffer)
-            .map_err(|err| err.to_string())?;
+        if let Err(err) = reader.read_to_end(&mut buffer) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err.to_string());
+        }
         if buffer.len() > MAX_INDEX_OUTPUT_BYTES {
             byte_limit_hit = true;
             buffer.truncate(MAX_INDEX_OUTPUT_BYTES);
@@ -276,8 +278,15 @@ pub fn walk_local_directory_bounded(
         if depth >= max_depth {
             continue;
         }
-        let Ok(read_dir) = fs::read_dir(&dir_path) else {
-            continue;
+        let read_dir = match fs::read_dir(&dir_path) {
+            Ok(iter) => iter,
+            Err(err) if depth == 0 => {
+                return Err(format!(
+                    "failed to read workspace directory {}: {err}",
+                    dir_path.display()
+                ));
+            }
+            Err(_) => continue,
         };
         let mut entries: Vec<fs::DirEntry> = read_dir.filter_map(Result::ok).collect();
         entries.sort_by_key(|entry| entry.file_name());
@@ -296,17 +305,16 @@ pub fn walk_local_directory_bounded(
                 continue;
             }
 
-            let rel_path = if rel_prefix.is_empty() {
-                name.into_owned()
-            } else {
-                format!("{rel_prefix}/{name}")
-            };
-
             if file_type.is_dir() {
-                if SKIPPED_WALK_DIRS.contains(&entry.file_name().to_string_lossy().as_ref()) {
+                if SKIPPED_WALK_DIRS.contains(&name.as_ref()) {
                     continue;
                 }
                 if depth.saturating_add(1) < max_depth {
+                    let rel_path = if rel_prefix.is_empty() {
+                        name.into_owned()
+                    } else {
+                        format!("{rel_prefix}/{name}")
+                    };
                     queue.push_back((entry.path(), rel_path, depth.saturating_add(1)));
                 }
             } else if file_type.is_file() {
@@ -314,6 +322,11 @@ pub fn walk_local_directory_bounded(
                     truncated = true;
                     break;
                 }
+                let rel_path = if rel_prefix.is_empty() {
+                    name.into_owned()
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
                 files.push(rel_path);
             }
         }
