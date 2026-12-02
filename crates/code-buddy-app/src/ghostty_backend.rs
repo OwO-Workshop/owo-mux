@@ -4,7 +4,7 @@ use code_buddy_core::{
     TerminalCursor, TerminalEvent, TerminalPalette, TerminalRgb, TerminalRow, TerminalScroll,
     TerminalSize, TerminalSnapshot,
 };
-use ghostty_vt::render::{CellIterator, RenderState, RowIterator};
+use ghostty_vt::render::{CellIterator, RenderState, RowIterator, Snapshot};
 use ghostty_vt::screen::CellWide;
 use ghostty_vt::style::{RgbColor, Underline};
 use ghostty_vt::terminal::{
@@ -100,6 +100,63 @@ impl GhosttyTerminalBackend {
             }
         }
     }
+}
+
+/// Reads trimmed UTF-8 text lines for viewport rows `[start_row, end_row)` without color or style FFI calls.
+fn extract_row_range_text<'a>(
+    row_iter: &mut RowIterator,
+    cell_iter: &mut CellIterator,
+    snapshot: &'a Snapshot<'a>,
+    start_row: usize,
+    end_row: usize,
+) -> Result<Vec<String>, CoreError> {
+    let mut lines = Vec::with_capacity(end_row.saturating_sub(start_row));
+    let mut row_iteration = row_iter
+        .update(snapshot)
+        .map_err(|err| CoreError::backend("ghostty tail row iter", err.to_string()))?;
+    let mut grapheme_buf = String::new();
+    let mut row_index = 0usize;
+
+    while let Some(row) = row_iteration.next() {
+        if row_index >= end_row {
+            break;
+        }
+        if row_index < start_row {
+            row_index += 1;
+            continue;
+        }
+
+        let mut line = String::new();
+        let mut cell_iteration = cell_iter
+            .update(row)
+            .map_err(|err| CoreError::backend("ghostty tail cell iter", err.to_string()))?;
+
+        while let Some(cell) = cell_iteration.next() {
+            let raw_cell = cell
+                .raw_cell()
+                .map_err(|err| CoreError::backend("ghostty tail raw cell", err.to_string()))?;
+            let wide = raw_cell
+                .wide()
+                .map_err(|err| CoreError::backend("ghostty tail cell wide", err.to_string()))?;
+            if matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead) {
+                continue;
+            }
+            grapheme_buf.clear();
+            cell.graphemes_utf8(&mut grapheme_buf).map_err(|err| {
+                CoreError::backend("ghostty tail cell graphemes", err.to_string())
+            })?;
+            if grapheme_buf.is_empty() {
+                line.push(' ');
+            } else {
+                line.push_str(&grapheme_buf);
+            }
+        }
+
+        lines.push(line.trim_end_matches(' ').to_string());
+        row_index += 1;
+    }
+
+    Ok(lines)
 }
 
 impl TerminalBackend for GhosttyTerminalBackend {
@@ -267,6 +324,72 @@ impl TerminalBackend for GhosttyTerminalBackend {
             cursor,
             palette,
         })
+    }
+
+    fn tail_visible_lines(&mut self, max_rows: usize) -> Result<Vec<String>, CoreError> {
+        if max_rows == 0 {
+            return Ok(Vec::new());
+        }
+
+        let snapshot = self
+            .render_state
+            .update(&self.terminal)
+            .map_err(|err| CoreError::backend("ghostty tail render update", err.to_string()))?;
+        let rows =
+            usize::from(snapshot.rows().map_err(|err| {
+                CoreError::backend("ghostty tail snapshot rows", err.to_string())
+            })?);
+        if rows == 0 {
+            return Ok(Vec::new());
+        }
+
+        let start_row = rows.saturating_sub(max_rows);
+        let tail_lines = extract_row_range_text(
+            &mut self.row_iter,
+            &mut self.cell_iter,
+            &snapshot,
+            start_row,
+            rows,
+        )?;
+        let trailing_empty = tail_lines
+            .iter()
+            .rev()
+            .take_while(|line| line.is_empty())
+            .count();
+
+        if trailing_empty == 0 || start_row == 0 {
+            let end = tail_lines.len().saturating_sub(trailing_empty);
+            return Ok(tail_lines[..end].to_vec());
+        }
+
+        if trailing_empty < tail_lines.len() {
+            let populated_tail = &tail_lines[..tail_lines.len() - trailing_empty];
+            let needed_upper = max_rows.saturating_sub(populated_tail.len());
+            let upper_start = start_row.saturating_sub(needed_upper);
+            let mut combined = extract_row_range_text(
+                &mut self.row_iter,
+                &mut self.cell_iter,
+                &snapshot,
+                upper_start,
+                start_row,
+            )?;
+            combined.extend_from_slice(populated_tail);
+            return Ok(combined);
+        }
+
+        let upper_lines = extract_row_range_text(
+            &mut self.row_iter,
+            &mut self.cell_iter,
+            &snapshot,
+            0,
+            start_row,
+        )?;
+        let Some(last_non_empty) = upper_lines.iter().rposition(|line| !line.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let end = last_non_empty + 1;
+        let start = end.saturating_sub(max_rows);
+        Ok(upper_lines[start..end].to_vec())
     }
 
     fn scroll_viewport(&mut self, scroll: TerminalScroll) -> Result<(), CoreError> {

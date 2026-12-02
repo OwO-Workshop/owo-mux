@@ -16,6 +16,7 @@ mod selection;
 mod session_backend;
 mod session_persistence;
 mod state_detector;
+mod telemetry;
 mod terminal;
 mod theme;
 mod tickets;
@@ -65,9 +66,11 @@ pub use control::{
 };
 pub use controller::CockpitController;
 pub use domain::{
-    Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies, Host, HostId, HostKind,
-    KeepAliveState, PETS_SHEET_FRAME_COUNT, Panel, PanelId, PanelSlot, ROBOT_SHEET_FRAME_COUNT,
-    RightDrawerTab, Session, SessionId, SessionStatus, Ticket, TicketId, TicketState,
+    Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies,
+    CONTEXT_USAGE_HIGH_THRESHOLD_PERCENT, CONTEXT_USAGE_MODERATE_THRESHOLD_PERCENT,
+    ContextUsageLevel, Host, HostId, HostKind, KeepAliveState, PETS_SHEET_FRAME_COUNT, Panel,
+    PanelId, PanelSlot, ROBOT_SHEET_FRAME_COUNT, RightDrawerTab, Session, SessionId, SessionStatus,
+    SessionTelemetry, Ticket, TicketId, TicketState,
 };
 pub use error::CoreError;
 pub use host_config::{
@@ -113,6 +116,9 @@ pub use state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, OSC_7501_CAPABILITY_RESPONSE, OUTPUT_ACTIVITY_WINDOW_MS,
     OUTPUT_BURST_THRESHOLD_BYTES, OscSignalScanner, POST_ENTER_GRACE_MS, SILENCE_DEBOUNCE_MS,
     SessionStateDetector,
+};
+pub use telemetry::{
+    FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS, parse_footer_telemetry,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use terminal::SimTerminalBackend;

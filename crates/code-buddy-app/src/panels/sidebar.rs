@@ -1,12 +1,12 @@
 use std::time::Duration;
 
 use code_buddy_core::{
-    CockpitController, HostKind, PanelSlot, SessionId, SessionStatus, ThemeColors,
-    lid_safe_badge_label,
+    CockpitController, ContextUsageLevel, HostKind, PanelSlot, SessionId, SessionStatus,
+    ThemeColors, lid_safe_badge_label,
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Div, ImageSource, MouseButton, SharedString,
-    Window, div, img, prelude::*, pulsating_between, px, rgb,
+    Animation, AnimationExt, AnyElement, Context, Div, FontWeight, ImageSource, MouseButton,
+    SharedString, Window, div, img, prelude::*, pulsating_between, px, rgb,
 };
 
 use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
@@ -15,7 +15,9 @@ use crate::panels::buddies_sliver::{
     BUDDY_META_FONT_PX, BUDDY_META_LINE_HEIGHT_PX, render_lid_safe_badge,
     render_sidebar_footer_controls, resolve_buddy_sprite_source,
 };
-use crate::panels::{AmbientFooterProps, BuddiesSliverState, KeepAlivePanelProps, status_color};
+use crate::panels::{
+    AmbientFooterProps, BuddiesSliverState, KeepAlivePanelProps, context_usage_color, status_color,
+};
 use crate::sidebar_rename::InlineSessionRename;
 use crate::theme;
 
@@ -151,6 +153,41 @@ fn render_inline_buddy_sprite(
         .into_any_element()
 }
 
+/// Renders a compact color-coded context window % pill (green < 30%, orange 30..=59%, red >= 60%).
+fn render_context_usage_badge(percent: u8, colors: ThemeColors) -> impl IntoElement {
+    let badge_color = context_usage_color(ContextUsageLevel::from_percent(percent), colors);
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px_1()
+        .rounded_sm()
+        .bg(rgb(colors.bg_window))
+        .border_1()
+        .border_color(rgb(badge_color))
+        .text_size(px(BUDDY_META_FONT_PX))
+        .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(badge_color))
+        .child(format!("{percent}%"))
+}
+
+/// Renders a compact active subagent count chip shown when a Session has one or more running subagents.
+fn render_active_subagents_badge(count: u16, colors: ThemeColors) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px_1()
+        .rounded_sm()
+        .bg(rgb(colors.bg_window))
+        .border_1()
+        .border_color(rgb(colors.border_accent))
+        .text_size(px(BUDDY_META_FONT_PX))
+        .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(colors.border_accent))
+        .child(format!("⚡{count}"))
+}
+
 /// Renders the Left Sidebar Panel listing Hosts, live Sessions with inline animated Buddies, and footer controls.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_sidebar_panel(
@@ -255,7 +292,14 @@ pub(crate) fn render_sidebar_panel(
         };
 
         let buddy_note = matching_buddy.and_then(|buddy| buddy.note.clone());
-        let has_meta_line = lid_safe_badge.is_some() || buddy_note.is_some();
+        let context_percent = session.telemetry.context_used_percent;
+        let active_subagents = session
+            .telemetry
+            .active_subagents
+            .filter(|&count| count > 0);
+        let has_badge_row =
+            lid_safe_badge.is_some() || context_percent.is_some() || active_subagents.is_some();
+        let has_meta_line = has_badge_row || buddy_note.is_some();
         let row_rename = active_rename.filter(|state| state.session_id() == session_id);
 
         let title_element: AnyElement = if let Some(rename_state) = row_rename {
@@ -336,8 +380,19 @@ pub(crate) fn render_sidebar_panel(
                 .gap_0p5()
                 .min_w_0()
                 .w_full();
-            if let Some(badge_label) = lid_safe_badge {
-                meta_col = meta_col.child(render_lid_safe_badge(badge_label, true, colors));
+            if has_badge_row {
+                let mut badge_row = div().flex().items_center().gap_1().min_w_0().w_full();
+                if let Some(percent) = context_percent {
+                    badge_row = badge_row.child(render_context_usage_badge(percent, colors));
+                }
+                if let Some(subagent_count) = active_subagents {
+                    badge_row =
+                        badge_row.child(render_active_subagents_badge(subagent_count, colors));
+                }
+                if let Some(badge_label) = lid_safe_badge {
+                    badge_row = badge_row.child(render_lid_safe_badge(badge_label, true, colors));
+                }
+                meta_col = meta_col.child(badge_row);
             }
             if let Some(note) = buddy_note {
                 meta_col = meta_col.child(

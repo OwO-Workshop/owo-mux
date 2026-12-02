@@ -1,4 +1,4 @@
-use crate::domain::SessionStatus;
+use crate::domain::{SessionStatus, SessionTelemetry};
 use crate::session_backend::SessionProcessLiveness;
 use crate::terminal::{
     ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent, TerminalEvent,
@@ -235,9 +235,7 @@ impl OscSignalScanner {
 
         match code {
             "7501" => {
-                if let Some(event) = parse_osc_7501(payload) {
-                    out_events.push(event);
-                }
+                parse_osc_7501(payload, out_events);
             }
             "133" => {
                 if let Some(event) = parse_osc_133(payload) {
@@ -285,19 +283,22 @@ impl OscSignalScanner {
     }
 }
 
-/// Parses an OSC 7501 payload (`?` capability query or `key=value[:key=value]...` state update).
-fn parse_osc_7501(payload: &str) -> Option<TerminalEvent> {
+/// Parses an OSC 7501 payload (`?` capability query or `key=value[:key=value]...` status and telemetry update).
+fn parse_osc_7501(payload: &str, out_events: &mut Vec<TerminalEvent>) {
     let trimmed = payload.trim();
     if trimmed == "?" {
-        return Some(TerminalEvent::PtyWrite(
+        out_events.push(TerminalEvent::PtyWrite(
             OSC_7501_CAPABILITY_RESPONSE.to_vec(),
         ));
+        return;
     }
 
     let mut state: Option<ProgramStatusState> = None;
     let mut kind: Option<String> = None;
     let mut progress: Option<u8> = None;
     let mut message: Option<String> = None;
+    let mut context_used_percent: Option<u8> = None;
+    let mut active_subagents: Option<u16> = None;
 
     for pair in trimmed.split(':') {
         let Some((key, value)) = pair.split_once('=') else {
@@ -328,17 +329,36 @@ fn parse_osc_7501(payload: &str) -> Option<TerminalEvent> {
             "msg" if !value.is_empty() => {
                 message = decode_osc_7501_message(value);
             }
+            "ctx" => {
+                if let Ok(parsed) = value.parse::<u8>()
+                    && parsed <= MAX_PROGRESS_PERCENT
+                {
+                    context_used_percent = Some(parsed);
+                }
+            }
+            "subagents" => {
+                if let Ok(parsed) = value.parse::<u16>() {
+                    active_subagents = Some(parsed);
+                }
+            }
             _ => {}
         }
     }
 
-    let state = state?;
-    Some(TerminalEvent::ProgramStatus(ProgramStatusEvent {
-        state,
-        kind,
-        progress,
-        message,
-    }))
+    if let Some(state) = state {
+        out_events.push(TerminalEvent::ProgramStatus(ProgramStatusEvent {
+            state,
+            kind,
+            progress,
+            message,
+        }));
+    }
+    if context_used_percent.is_some() || active_subagents.is_some() {
+        out_events.push(TerminalEvent::SessionTelemetry(SessionTelemetry {
+            context_used_percent,
+            active_subagents,
+        }));
+    }
 }
 
 /// Decodes an OSC 7501 `msg=<b64>` field, falling back to plain text if decoded bytes contain control chars.
@@ -577,7 +597,8 @@ impl SessionStateDetector {
             TerminalEvent::TitleChanged(_)
             | TerminalEvent::PtyWrite(_)
             | TerminalEvent::WorkingDirectoryChanged(_)
-            | TerminalEvent::ClipboardWrite(_) => {}
+            | TerminalEvent::ClipboardWrite(_)
+            | TerminalEvent::SessionTelemetry(_) => {}
         }
 
         self.status
