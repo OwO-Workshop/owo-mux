@@ -1602,6 +1602,13 @@ impl MultiHostSessionBackend {
             .collect()
     }
 
+    /// Returns the live connection status for remote Host `host_id`, or `None` for local or unregistered Hosts.
+    pub fn remote_connection_status(&self, host_id: &HostId) -> Option<RemoteConnectionStatus> {
+        self.remotes
+            .get(host_id)
+            .map(RemoteTmuxSessionBackend::connection_status)
+    }
+
     fn sorted_remote_host_ids(&self) -> Vec<HostId> {
         let mut host_ids: Vec<HostId> = self.remotes.keys().cloned().collect();
         host_ids.sort_by(|left, right| left.as_str().cmp(right.as_str()));

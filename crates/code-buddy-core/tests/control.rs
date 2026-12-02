@@ -7,16 +7,17 @@ use std::path::{Path, PathBuf};
 use code_buddy_core::{
     BuddySpecies, CapabilityTier, ControlCommand, ControlError, ControlServer, CoreError,
     CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS,
-    FocusTarget, HealthReport, HealthStatus, HostId, JSONRPC_CAPABILITY_DENIED,
-    JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonValue,
-    MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME,
-    McpConfig, McpPolicy, McpServer, PanelSlot, RepoSlug, SessionId, SessionStatus,
-    SimControlServer, ThemeColors, ThemePreset, TicketId, TicketRecord, TicketState, UiHeartbeat,
-    decode_base64, decode_control_health_response, decode_control_socket_response,
+    FocusTarget, HealthReport, HealthStatus, Host, HostConnectionStatus, HostId,
+    JSONRPC_CAPABILITY_DENIED, JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND,
+    JSONRPC_PARSE_ERROR, JsonValue, MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES,
+    MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer, PanelSlot,
+    PopoverAction, PowerEnvironment, PowerSource, RepoSlug, SessionId, SessionStatus,
+    SimControlServer, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketState,
+    UiHeartbeat, decode_base64, decode_control_health_response, decode_control_socket_response,
     default_app_control_socket_path, encode_control_ctl_request, encode_control_health_request,
     encode_control_socket_request, encode_key_input, evaluate_ui_heartbeat,
     handle_control_socket_line_with_health, parse_json, parse_mcp_config, parse_terminal_key_name,
-    validate_unix_socket_path,
+    tool_tier_by_name, validate_unix_socket_path,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -281,14 +282,21 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 16);
+    assert_eq!(tool_names.len(), 29);
     for expected in [
+        "get_state",
         "list_panels",
+        "toggle_panel",
+        "reset_layout",
         "open_artifact",
+        "close_artifact",
         "register_wasm_panel",
         "reload_panel",
         "set_layout",
         "set_theme",
+        "get_keep_alive_status",
+        "toggle_keep_alive",
+        "set_keep_alive_popover",
         "set_buddy_species",
         "set_buddy_sprite",
         "set_buddy_note",
@@ -299,6 +307,12 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "focus_next_attention",
         "activate",
         "list_tickets",
+        "set_ticket_filter",
+        "focus_ticket",
+        "open_ticket_launcher",
+        "select_launcher_host",
+        "select_launcher_agent",
+        "cancel_ticket_launcher",
     ] {
         assert!(
             tool_names.contains(&expected),
@@ -308,6 +322,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
     for forbidden in [
         "create_session",
         "dispatch_ticket",
+        "confirm_ticket_launcher",
         "send_keys",
         "close_session",
         "read_terminal",
@@ -333,10 +348,11 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 22);
+    assert_eq!(opt_in_names.len(), 36);
     for orchestrate_tool in [
         "create_session",
         "dispatch_ticket",
+        "confirm_ticket_launcher",
         "send_keys",
         "close_session",
         "read_terminal",
@@ -2330,7 +2346,7 @@ fn expanded_session_navigation_close_send_keys_read_terminal_and_quit_commands()
         Err(ControlError::ExecutionFailed(_))
     ));
 
-    let non_ctl_line = r#"{"jsonrpc":"2.0","id":30,"method":"ctl/call","params":{"name":"dispatch_ticket","arguments":{"ticket_id":"constdecimalserrno/code-buddy#18"}}}"#;
+    let non_ctl_line = r#"{"jsonrpc":"2.0","id":30,"method":"ctl/call","params":{"name":"set_buddy_note","arguments":{"session_id":1,"note":"hi"}}}"#;
     let non_ctl_resp = handle_control_socket_line_with_health(
         non_ctl_line,
         McpPolicy::default(),
@@ -2340,8 +2356,8 @@ fn expanded_session_navigation_close_send_keys_read_terminal_and_quit_commands()
     assert!(matches!(
         decode_control_socket_response(
             30,
-            "dispatch_ticket",
-            CapabilityTier::Orchestrate,
+            "set_buddy_note",
+            CapabilityTier::Customize,
             &non_ctl_resp
         ),
         Err(ControlError::InvalidParams { .. })
@@ -2352,5 +2368,568 @@ fn expanded_session_navigation_close_send_keys_read_terminal_and_quit_commands()
         decode_control_socket_response(31, "activate", CapabilityTier::Read, method_not_found_line),
         Err(ControlError::MethodNotFound(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> TestResult {
+    assert_eq!(tool_tier_by_name("get_state"), Some(CapabilityTier::Read));
+    assert_eq!(
+        tool_tier_by_name("get_keep_alive_status"),
+        Some(CapabilityTier::Read)
+    );
+    assert_eq!(
+        tool_tier_by_name("focus_ticket"),
+        Some(CapabilityTier::Read)
+    );
+    assert_eq!(
+        tool_tier_by_name("toggle_panel"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("reset_layout"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("toggle_keep_alive"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("set_keep_alive_popover"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("close_artifact"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("set_ticket_filter"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("open_ticket_launcher"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("select_launcher_host"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("select_launcher_agent"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("cancel_ticket_launcher"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("confirm_ticket_launcher"),
+        Some(CapabilityTier::Orchestrate)
+    );
+
+    let round_trip_commands = vec![
+        ControlCommand::GetState,
+        ControlCommand::TogglePanel {
+            slot: PanelSlot::Sidebar,
+        },
+        ControlCommand::ResetLayout,
+        ControlCommand::GetKeepAliveStatus,
+        ControlCommand::ToggleKeepAlive,
+        ControlCommand::SetKeepAlivePopover {
+            action: PopoverAction::Open,
+        },
+        ControlCommand::SetKeepAlivePopover {
+            action: PopoverAction::Close,
+        },
+        ControlCommand::SetKeepAlivePopover {
+            action: PopoverAction::Toggle,
+        },
+        ControlCommand::CloseArtifact,
+        ControlCommand::SetTicketFilter {
+            filter: TicketFilter::Frontier,
+        },
+        ControlCommand::FocusTicket {
+            ticket_id: TicketId::new("constdecimalserrno/code-buddy#37"),
+            activate: false,
+        },
+        ControlCommand::OpenTicketLauncher {
+            ticket_id: TicketId::new("constdecimalserrno/code-buddy#37"),
+        },
+        ControlCommand::SelectLauncherHost {
+            host_id: HostId::new("mini"),
+        },
+        ControlCommand::SelectLauncherAgent {
+            agent: "claude".into(),
+        },
+        ControlCommand::ConfirmTicketLauncher,
+        ControlCommand::CancelTicketLauncher,
+    ];
+    for cmd in round_trip_commands {
+        let parsed = ControlCommand::from_tool_call(cmd.tool_name(), &cmd.to_wire_params())?;
+        assert_eq!(parsed, cmd);
+    }
+
+    let mut bad_slot = BTreeMap::new();
+    bad_slot.insert("slot".into(), JsonValue::String("bogus".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("toggle_panel", &JsonValue::Object(bad_slot)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut bad_popover = BTreeMap::new();
+    bad_popover.insert("action".into(), JsonValue::String("shake".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("set_keep_alive_popover", &JsonValue::Object(bad_popover)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut bad_filter = BTreeMap::new();
+    bad_filter.insert("filter".into(), JsonValue::String("stale".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("set_ticket_filter", &JsonValue::Object(bad_filter)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut bad_agent = BTreeMap::new();
+    bad_agent.insert("agent".into(), JsonValue::String("claude --bad".into()));
+    assert!(matches!(
+        ControlCommand::from_tool_call("select_launcher_agent", &JsonValue::Object(bad_agent)),
+        Err(ControlError::InvalidParams { .. })
+    ));
+
+    let mut sim = SimControlServer::new_with_local_session()?;
+    sim.runtime_mut()
+        .register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"))?;
+    sim.set_host_connection_status(
+        HostId::new("mini"),
+        HostConnectionStatus::Reconnecting {
+            attempt: 3,
+            last_error: Some("ssh reset".into()),
+        },
+    );
+    sim.set_power_environment(PowerEnvironment {
+        source: PowerSource::Ac,
+        external_display_connected: true,
+    })?;
+    sim.set_last_error(Some("sample transient error".into()));
+    let mut blocked_ticket = sample_ticket(38, "Blocked follow-up")?;
+    blocked_ticket.open_blocker_count = 1;
+    sim.set_tickets(vec![
+        sample_ticket(37, "Cockpit CLI parity")?,
+        blocked_ticket,
+    ]);
+    sim.set_current_repo(Some(RepoSlug::parse("constdecimalserrno/code-buddy")?));
+
+    let mut default_mcp = McpServer::new(McpPolicy::default(), sim);
+    let denied_confirm = call_tool(
+        &mut default_mcp,
+        1,
+        "confirm_ticket_launcher",
+        JsonValue::Object(BTreeMap::new()),
+    )?;
+    assert_eq!(
+        denied_confirm
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    let state = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        2,
+        "get_state",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    let hosts = state
+        .get("hosts")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing hosts array")?;
+    assert_eq!(hosts.len(), 2);
+    assert_eq!(
+        hosts[0]
+            .get("connection_status")
+            .and_then(JsonValue::as_str),
+        Some("local")
+    );
+    assert_eq!(
+        hosts[1]
+            .get("connection_status")
+            .and_then(JsonValue::as_str),
+        Some("reconnecting")
+    );
+    assert_eq!(
+        hosts[1]
+            .get("reconnect_attempt")
+            .and_then(JsonValue::as_u64),
+        Some(3)
+    );
+    assert_eq!(
+        hosts[1].get("connection_error").and_then(JsonValue::as_str),
+        Some("ssh reset")
+    );
+    assert_eq!(
+        state.get("active_session_id").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        state
+            .get("layout")
+            .and_then(|l| l.get("preset"))
+            .and_then(JsonValue::as_str),
+        Some("default")
+    );
+    assert_eq!(
+        state
+            .get("theme")
+            .and_then(|t| t.get("preset"))
+            .and_then(JsonValue::as_str),
+        Some("midnight")
+    );
+    assert_eq!(
+        state
+            .get("keep_alive")
+            .and_then(|k| k.get("enabled"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        state
+            .get("artifact")
+            .and_then(|a| a.get("open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        state
+            .get("tickets")
+            .and_then(|t| t.get("filter"))
+            .and_then(JsonValue::as_str),
+        Some("all")
+    );
+    assert_eq!(
+        state
+            .get("tickets")
+            .and_then(|t| t.get("dispatch_launcher"))
+            .and_then(|d| d.get("open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        state.get("last_error").and_then(JsonValue::as_str),
+        Some("sample transient error")
+    );
+
+    let toggled_ka = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        3,
+        "toggle_keep_alive",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        toggled_ka.get("enabled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        toggled_ka
+            .get("clamshell_behavior")
+            .and_then(JsonValue::as_str),
+        Some("apple_clamshell_supported")
+    );
+
+    let mut pop_open = BTreeMap::new();
+    pop_open.insert("action".into(), JsonValue::String("open".into()));
+    let pop_res = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        4,
+        "set_keep_alive_popover",
+        JsonValue::Object(pop_open),
+    )?)?;
+    assert_eq!(
+        pop_res.get("popover_open").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let ka_status = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        5,
+        "get_keep_alive_status",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        ka_status.get("enabled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        ka_status.get("popover_open").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut toggle_sidebar = BTreeMap::new();
+    toggle_sidebar.insert("slot".into(), JsonValue::String("sidebar".into()));
+    let toggled_panel = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        6,
+        "toggle_panel",
+        JsonValue::Object(toggle_sidebar),
+    )?)?;
+    assert_eq!(
+        toggled_panel.get("visible").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        toggled_panel
+            .get("layout")
+            .and_then(|l| l.get("preset"))
+            .and_then(JsonValue::as_str),
+        Some("custom")
+    );
+
+    let reset = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        7,
+        "reset_layout",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        reset.get("preset").and_then(JsonValue::as_str),
+        Some("default")
+    );
+    assert_eq!(
+        reset.get("sidebar").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut open_url = BTreeMap::new();
+    open_url.insert(
+        "target".into(),
+        JsonValue::String("https://example.com/demo".into()),
+    );
+    open_url.insert("title".into(), JsonValue::String("Demo".into()));
+    let _ = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        8,
+        "open_artifact",
+        JsonValue::Object(open_url),
+    )?)?;
+    let state_with_art = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        9,
+        "get_state",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        state_with_art
+            .get("artifact")
+            .and_then(|a| a.get("open"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        state_with_art
+            .get("artifact")
+            .and_then(|a| a.get("title"))
+            .and_then(JsonValue::as_str),
+        Some("Demo")
+    );
+    assert_eq!(
+        state_with_art
+            .get("keep_alive")
+            .and_then(|k| k.get("popover_open"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert!(matches!(
+        state_with_art.get("last_error"),
+        Some(JsonValue::Null)
+    ));
+
+    let closed_art = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        10,
+        "close_artifact",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        closed_art.get("closed").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        closed_art
+            .get("had_active_artifact")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut filter_frontier = BTreeMap::new();
+    filter_frontier.insert("filter".into(), JsonValue::String("frontier".into()));
+    let filtered = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        11,
+        "set_ticket_filter",
+        JsonValue::Object(filter_frontier),
+    )?)?;
+    assert_eq!(
+        filtered.get("filter").and_then(JsonValue::as_str),
+        Some("frontier")
+    );
+    assert_eq!(
+        filtered
+            .get("counts")
+            .and_then(|c| c.get("frontier"))
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        filtered
+            .get("counts")
+            .and_then(|c| c.get("blocked"))
+            .and_then(JsonValue::as_u64),
+        Some(0)
+    );
+
+    let mut open_launcher = BTreeMap::new();
+    open_launcher.insert(
+        "ticket_id".into(),
+        JsonValue::String("constdecimalserrno/code-buddy#37".into()),
+    );
+    let launched = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        12,
+        "open_ticket_launcher",
+        JsonValue::Object(open_launcher),
+    )?)?;
+    assert_eq!(
+        launched.get("open").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        launched.get("ticket_id").and_then(JsonValue::as_str),
+        Some("constdecimalserrno/code-buddy#37")
+    );
+
+    let mut sel_host = BTreeMap::new();
+    sel_host.insert("host_id".into(), JsonValue::String("mini".into()));
+    let hosted = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        13,
+        "select_launcher_host",
+        JsonValue::Object(sel_host),
+    )?)?;
+    assert_eq!(
+        hosted.get("host_id").and_then(JsonValue::as_str),
+        Some("mini")
+    );
+
+    let mut sel_agent = BTreeMap::new();
+    sel_agent.insert("agent".into(), JsonValue::String("claude".into()));
+    let agented = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        14,
+        "select_launcher_agent",
+        JsonValue::Object(sel_agent),
+    )?)?;
+    assert_eq!(
+        agented.get("agent").and_then(JsonValue::as_str),
+        Some("claude")
+    );
+
+    let canceled = extract_tool_payload(&call_tool(
+        &mut default_mcp,
+        15,
+        "cancel_ticket_launcher",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        canceled.get("open").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        canceled.get("was_open").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut sim_opt = SimControlServer::new_with_local_session()?;
+    sim_opt.runtime_mut().register_host(Host::remote_ssh(
+        HostId::new("mini"),
+        "Mac Mini",
+        "mini",
+    ))?;
+    sim_opt.set_tickets(vec![sample_ticket(37, "Cockpit CLI parity")?]);
+    let mut opt_in = McpServer::new(McpPolicy::with_orchestrate(true), sim_opt);
+
+    assert!(matches!(
+        opt_in
+            .handle_json_line(
+                r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"confirm_ticket_launcher","arguments":{}}}"#
+            )
+            .and_then(|line| parse_json(&line).ok())
+            .and_then(|v| v.get("result")?.get("isError")?.as_bool()),
+        Some(true)
+    ));
+
+    let mut open_l2 = BTreeMap::new();
+    open_l2.insert(
+        "ticket_id".into(),
+        JsonValue::String("constdecimalserrno/code-buddy#37".into()),
+    );
+    let _ = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        21,
+        "open_ticket_launcher",
+        JsonValue::Object(open_l2),
+    )?)?;
+    let confirmed = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        22,
+        "confirm_ticket_launcher",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    let dispatched_session_id = confirmed
+        .get("session_id")
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing session_id from confirm_ticket_launcher")?;
+    assert_eq!(
+        confirmed.get("ticket_id").and_then(JsonValue::as_str),
+        Some("constdecimalserrno/code-buddy#37")
+    );
+
+    let mut focus_s1 = BTreeMap::new();
+    focus_s1.insert("session_id".into(), JsonValue::Integer(1));
+    focus_s1.insert("activate".into(), JsonValue::Bool(false));
+    let _ = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        23,
+        "focus_session",
+        JsonValue::Object(focus_s1),
+    )?)?;
+
+    let mut focus_t = BTreeMap::new();
+    focus_t.insert(
+        "ticket_id".into(),
+        JsonValue::String("constdecimalserrno/code-buddy#37".into()),
+    );
+    focus_t.insert("activate".into(), JsonValue::Bool(false));
+    let focused_ticket = extract_tool_payload(&call_tool(
+        &mut opt_in,
+        24,
+        "focus_ticket",
+        JsonValue::Object(focus_t),
+    )?)?;
+    assert_eq!(
+        focused_ticket.get("focused").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        focused_ticket
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(dispatched_session_id)
+    );
+    assert_eq!(
+        focused_ticket.get("activated").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
     Ok(())
 }

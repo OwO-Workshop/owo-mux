@@ -39,10 +39,11 @@ use code_buddy_app::control_socket::{
 };
 use code_buddy_core::{
     ControlCommand, ControlError, ControlServer, CycleDirection,
-    DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, FocusTarget, HealthStatus, Host, HostId,
-    JSONRPC_CAPABILITY_DENIED, JSONRPC_PARSE_ERROR, JsonValue, McpPolicy, PanelSlot, RepoSlug,
-    SessionId, SessionStatus, SimControlServer, TicketRecord, UiHeartbeat, current_epoch_ms,
-    handle_control_socket_line, parse_json,
+    DEFAULT_UI_HEARTBEAT_STALL_THRESHOLD_MS, FocusTarget, HealthStatus, Host, HostConnectionStatus,
+    HostId, JSONRPC_CAPABILITY_DENIED, JSONRPC_PARSE_ERROR, JsonValue, LayoutPreset, McpPolicy,
+    PanelSlot, PopoverAction, PowerEnvironment, PowerSource, RepoSlug, SessionId, SessionStatus,
+    SimControlServer, ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord,
+    TicketState, UiHeartbeat, current_epoch_ms, handle_control_socket_line, parse_json,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -473,7 +474,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(16)
+            Some(29)
         );
         assert_eq!(
             responses[3]
@@ -577,7 +578,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(22)
+            Some(36)
         );
         assert_eq!(
             responses[1]
@@ -617,7 +618,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(22)
+            Some(36)
         );
         assert_eq!(
             responses[1]
@@ -1732,5 +1733,864 @@ fn ctl_cli_binary_executes_every_command_over_0600_socket_while_mcp_stays_fail_c
     assert_eq!(help_out.status.code(), Some(0));
     let help_stdout = String::from_utf8(help_out.stdout)?;
     assert!(help_stdout.contains("code-buddy ctl sessions create"));
+    Ok(())
+}
+
+#[test]
+fn ctl_cli_parser_covers_tier4_state_panels_theme_keep_alive_artifact_wasm_and_tickets()
+-> TestResult {
+    assert_eq!(
+        parse_cli_args(["code-buddy".into(), "ctl".into(), "state".into()])?,
+        CliCommand::Ctl {
+            command: ControlCommand::GetState,
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "state".into(),
+            "--socket".into(),
+            "/tmp/s.sock".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::GetState,
+            socket_path: Some(PathBuf::from("/tmp/s.sock")),
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "panels".into(),
+            "list".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::ListPanels,
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "panels".into(),
+            "toggle".into(),
+            "buddies".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::TogglePanel {
+                slot: PanelSlot::BuddiesSliver,
+            },
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "panels".into(),
+            "set-layout".into(),
+            "--preset".into(),
+            "review".into(),
+            "--sidebar".into(),
+            "false".into(),
+            "--buddies".into(),
+            "true".into(),
+            "--tickets".into(),
+            "false".into(),
+            "--artifact".into(),
+            "true".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::SetLayout {
+                preset: Some(LayoutPreset::Review),
+                sidebar: Some(false),
+                buddies_sliver: Some(true),
+                tickets: Some(false),
+                artifact: Some(true),
+            },
+            socket_path: None,
+        }
+    );
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "panels".into(),
+            "set-layout".into(),
+        ]),
+        Err(CliError::InvalidValue { .. })
+    ));
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "panels".into(),
+            "set-layout".into(),
+            "--sidebar".into(),
+            "maybe".into(),
+        ]),
+        Err(CliError::InvalidValue {
+            flag: "--sidebar",
+            ..
+        })
+    ));
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "panels".into(),
+            "reset-layout".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::ResetLayout,
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "theme".into(),
+            "set".into(),
+            "nord".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::SetTheme {
+                preset: Some(ThemePreset::Nord),
+                overrides: ThemeOverrides::default(),
+            },
+            socket_path: None,
+        }
+    );
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "theme".into(),
+            "set".into(),
+            "neon-pink".into(),
+        ]),
+        Err(CliError::InvalidValue { .. })
+    ));
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "keep-alive".into(),
+            "status".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::GetKeepAliveStatus,
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "keep-alive".into(),
+            "toggle".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::ToggleKeepAlive,
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "keep-alive".into(),
+            "popover".into(),
+            "open".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::SetKeepAlivePopover {
+                action: PopoverAction::Open,
+            },
+            socket_path: None,
+        }
+    );
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "keep-alive".into(),
+            "popover".into(),
+            "blink".into(),
+        ]),
+        Err(CliError::InvalidValue { .. })
+    ));
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "artifact".into(),
+            "open".into(),
+            "--url".into(),
+            "https://example.com/report".into(),
+            "--title".into(),
+            "Report".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::OpenArtifact {
+                target: "https://example.com/report".into(),
+                title: Some("Report".into()),
+            },
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "artifact".into(),
+            "open".into(),
+            "--path".into(),
+            "/tmp/index.html".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::OpenArtifact {
+                target: "/tmp/index.html".into(),
+                title: None,
+            },
+            socket_path: None,
+        }
+    );
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "artifact".into(),
+            "open".into(),
+            "--url".into(),
+            "https://example.com".into(),
+            "--path".into(),
+            "/tmp/index.html".into(),
+        ]),
+        Err(CliError::InvalidValue { .. })
+    ));
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "artifact".into(),
+            "open".into(),
+            "--url".into(),
+            "/tmp/index.html".into(),
+        ]),
+        Err(CliError::InvalidValue { flag: "--url", .. })
+    ));
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "artifact".into(),
+            "open".into(),
+            "--path".into(),
+            "https://example.com".into(),
+        ]),
+        Err(CliError::InvalidValue { flag: "--path", .. })
+    ));
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "artifact".into(),
+            "reload".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::ReloadPanel { panel_id: None },
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "artifact".into(),
+            "close".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::CloseArtifact,
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "wasm".into(),
+            "register".into(),
+            "--id".into(),
+            "perf-graph".into(),
+            "--title".into(),
+            "Perf Graph".into(),
+            "--path".into(),
+            "/tmp/perf-wasm".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::RegisterWasmPanel {
+                id: "perf-graph".into(),
+                path: "/tmp/perf-wasm".into(),
+                title: Some("Perf Graph".into()),
+                open: true,
+            },
+            socket_path: None,
+        }
+    );
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "wasm".into(),
+            "register".into(),
+            "--id".into(),
+            "sidebar".into(),
+            "--path".into(),
+            "/tmp/perf-wasm".into(),
+        ]),
+        Err(CliError::InvalidValue { flag: "--id", .. })
+    ));
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "tickets".into(),
+            "list".into(),
+            "--state".into(),
+            "frontier".into(),
+            "--repo".into(),
+            "constdecimalserrno/code-buddy".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::ListTickets {
+                state: Some(TicketState::Frontier),
+                repository: Some(RepoSlug::parse("constdecimalserrno/code-buddy")?),
+            },
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "tickets".into(),
+            "filter".into(),
+            "current-repo".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::SetTicketFilter {
+                filter: TicketFilter::CurrentRepo,
+            },
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "tickets".into(),
+            "refresh".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::ReloadPanel {
+                panel_id: Some("tickets".into()),
+            },
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "tickets".into(),
+            "focus".into(),
+            "constdecimalserrno/code-buddy#37".into(),
+            "--no-activate".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::FocusTicket {
+                ticket_id: TicketId::new("constdecimalserrno/code-buddy#37"),
+                activate: false,
+            },
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "tickets".into(),
+            "dispatch".into(),
+            "constdecimalserrno/code-buddy#37".into(),
+            "--host".into(),
+            "mini".into(),
+            "--agent".into(),
+            "codex".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::DispatchTicket {
+                ticket_id: TicketId::new("constdecimalserrno/code-buddy#37"),
+                host_id: Some(HostId::new("mini")),
+                agent: Some("codex".into()),
+            },
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "tickets".into(),
+            "launcher".into(),
+            "open".into(),
+            "constdecimalserrno/code-buddy#37".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::OpenTicketLauncher {
+                ticket_id: TicketId::new("constdecimalserrno/code-buddy#37"),
+            },
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "tickets".into(),
+            "launcher".into(),
+            "select-host".into(),
+            "mini".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::SelectLauncherHost {
+                host_id: HostId::new("mini"),
+            },
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "tickets".into(),
+            "launcher".into(),
+            "select-agent".into(),
+            "claude".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::SelectLauncherAgent {
+                agent: "claude".into(),
+            },
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "tickets".into(),
+            "launcher".into(),
+            "confirm".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::ConfirmTicketLauncher,
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "tickets".into(),
+            "launcher".into(),
+            "cancel".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::CancelTicketLauncher,
+            socket_path: None,
+        }
+    );
+
+    let usage = cli_usage_text();
+    for fragment in [
+        "code-buddy ctl state",
+        "code-buddy ctl panels list",
+        "code-buddy ctl panels toggle",
+        "code-buddy ctl panels set-layout",
+        "code-buddy ctl panels reset-layout",
+        "code-buddy ctl theme set",
+        "code-buddy ctl keep-alive status",
+        "code-buddy ctl keep-alive toggle",
+        "code-buddy ctl keep-alive popover",
+        "code-buddy ctl artifact open",
+        "code-buddy ctl artifact reload",
+        "code-buddy ctl artifact close",
+        "code-buddy ctl wasm register",
+        "code-buddy ctl tickets list",
+        "code-buddy ctl tickets filter",
+        "code-buddy ctl tickets refresh",
+        "code-buddy ctl tickets focus",
+        "code-buddy ctl tickets dispatch",
+        "code-buddy ctl tickets launcher",
+    ] {
+        assert!(usage.contains(fragment), "usage missing `{fragment}`");
+    }
+    Ok(())
+}
+
+#[test]
+fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_tickets_end_to_end()
+-> TestResult {
+    let dir = ShortTempDir::new("ctl-tier4")?;
+    let socket_path = dir.path().join("control.sock");
+    let sock_str = socket_path.to_string_lossy().into_owned();
+    let default_config = dir.path().join("empty.toml");
+    fs::write(&default_config, "")?;
+    let cfg_str = default_config.to_string_lossy().into_owned();
+
+    let wasm_dir = dir.path().join("viz");
+    fs::create_dir_all(&wasm_dir)?;
+    fs::write(
+        wasm_dir.join("index.html"),
+        "<!doctype html><canvas></canvas>",
+    )?;
+    fs::write(wasm_dir.join("app.wasm"), SAMPLE_MINIMAL_WASM)?;
+    let wasm_str = wasm_dir.to_string_lossy().into_owned();
+
+    let mut sim_inner = SimControlServer::new_with_local_session()?;
+    sim_inner.runtime_mut().register_host(Host::remote_ssh(
+        HostId::new("mini"),
+        "Mac Mini",
+        "mini",
+    ))?;
+    sim_inner.set_host_connection_status(HostId::new("mini"), HostConnectionStatus::Connected);
+    sim_inner.set_power_environment(PowerEnvironment {
+        source: PowerSource::Ac,
+        external_display_connected: true,
+    })?;
+    sim_inner.set_tickets(vec![
+        sample_ticket(37, "Tier 4 CLI parity")?,
+        sample_ticket(38, "Second ticket")?,
+    ]);
+    let sim = Arc::new(Mutex::new(sim_inner));
+    let _listener =
+        spawn_sim_listener(socket_path.clone(), McpPolicy::default(), Arc::clone(&sim))?;
+
+    let (state_code, state_json) = run_ctl_cli_command(&["ctl", "state", "--socket", &sock_str])?;
+    assert_eq!(state_code, Some(0));
+    assert_eq!(
+        state_json
+            .get("hosts")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(2)
+    );
+    assert_eq!(
+        state_json
+            .get("theme")
+            .and_then(|t| t.get("preset"))
+            .and_then(JsonValue::as_str),
+        Some("midnight")
+    );
+
+    let (plist_code, plist_json) =
+        run_ctl_cli_command(&["ctl", "panels", "list", "--socket", &sock_str])?;
+    assert_eq!(plist_code, Some(0));
+    assert_eq!(
+        plist_json
+            .get("panels")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(5)
+    );
+
+    let (ptog_code, ptog_json) =
+        run_ctl_cli_command(&["ctl", "panels", "toggle", "sidebar", "--socket", &sock_str])?;
+    assert_eq!(ptog_code, Some(0));
+    assert_eq!(
+        ptog_json.get("visible").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let (play_code, play_json) = run_ctl_cli_command(&[
+        "ctl",
+        "panels",
+        "set-layout",
+        "--preset",
+        "review",
+        "--buddies",
+        "false",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(play_code, Some(0));
+    assert_eq!(
+        play_json.get("artifact").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        play_json.get("buddies_sliver").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let (pres_code, pres_json) =
+        run_ctl_cli_command(&["ctl", "panels", "reset-layout", "--socket", &sock_str])?;
+    assert_eq!(pres_code, Some(0));
+    assert_eq!(
+        pres_json.get("preset").and_then(JsonValue::as_str),
+        Some("default")
+    );
+
+    let (theme_code, theme_json) =
+        run_ctl_cli_command(&["ctl", "theme", "set", "nord", "--socket", &sock_str])?;
+    assert_eq!(theme_code, Some(0));
+    assert_eq!(
+        theme_json.get("preset").and_then(JsonValue::as_str),
+        Some("nord")
+    );
+
+    let (ka_tog_code, ka_tog_json) =
+        run_ctl_cli_command(&["ctl", "keep-alive", "toggle", "--socket", &sock_str])?;
+    assert_eq!(ka_tog_code, Some(0));
+    assert_eq!(
+        ka_tog_json.get("enabled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let (ka_pop_code, ka_pop_json) = run_ctl_cli_command(&[
+        "ctl",
+        "keep-alive",
+        "popover",
+        "open",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(ka_pop_code, Some(0));
+    assert_eq!(
+        ka_pop_json.get("popover_open").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let (ka_stat_code, ka_stat_json) =
+        run_ctl_cli_command(&["ctl", "keep-alive", "status", "--socket", &sock_str])?;
+    assert_eq!(ka_stat_code, Some(0));
+    assert_eq!(
+        ka_stat_json.get("enabled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        ka_stat_json
+            .get("popover_open")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let (art_open_code, art_open_json) = run_ctl_cli_command(&[
+        "ctl",
+        "artifact",
+        "open",
+        "--url",
+        "https://example.com/live",
+        "--title",
+        "Live",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(art_open_code, Some(0));
+    assert_eq!(
+        art_open_json.get("kind").and_then(JsonValue::as_str),
+        Some("live_url")
+    );
+
+    let (art_rel_code, art_rel_json) =
+        run_ctl_cli_command(&["ctl", "artifact", "reload", "--socket", &sock_str])?;
+    assert_eq!(art_rel_code, Some(0));
+    assert_eq!(
+        art_rel_json.get("reloaded").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let (art_cls_code, art_cls_json) =
+        run_ctl_cli_command(&["ctl", "artifact", "close", "--socket", &sock_str])?;
+    assert_eq!(art_cls_code, Some(0));
+    assert_eq!(
+        art_cls_json.get("closed").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let (wasm_code, wasm_json) = run_ctl_cli_command(&[
+        "ctl", "wasm", "register", "--id", "viz1", "--title", "Viz One", "--path", &wasm_str,
+        "--socket", &sock_str,
+    ])?;
+    assert_eq!(wasm_code, Some(0));
+    assert_eq!(
+        wasm_json.get("id").and_then(JsonValue::as_str),
+        Some("viz1")
+    );
+
+    let (tlist_code, tlist_json) =
+        run_ctl_cli_command(&["ctl", "tickets", "list", "--socket", &sock_str])?;
+    assert_eq!(tlist_code, Some(0));
+    assert_eq!(
+        tlist_json
+            .get("tickets")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(2)
+    );
+
+    let (tfilt_code, tfilt_json) = run_ctl_cli_command(&[
+        "ctl", "tickets", "filter", "frontier", "--socket", &sock_str,
+    ])?;
+    assert_eq!(tfilt_code, Some(0));
+    assert_eq!(
+        tfilt_json.get("filter").and_then(JsonValue::as_str),
+        Some("frontier")
+    );
+
+    let (tref_code, tref_json) =
+        run_ctl_cli_command(&["ctl", "tickets", "refresh", "--socket", &sock_str])?;
+    assert_eq!(tref_code, Some(0));
+    assert_eq!(
+        tref_json.get("reloaded").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let (lopen_code, lopen_json) = run_ctl_cli_command(&[
+        "ctl",
+        "tickets",
+        "launcher",
+        "open",
+        "constdecimalserrno/code-buddy#37",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(lopen_code, Some(0));
+    assert_eq!(
+        lopen_json.get("open").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let (lhost_code, lhost_json) = run_ctl_cli_command(&[
+        "ctl",
+        "tickets",
+        "launcher",
+        "select-host",
+        "mini",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(lhost_code, Some(0));
+    assert_eq!(
+        lhost_json.get("host_id").and_then(JsonValue::as_str),
+        Some("mini")
+    );
+
+    let (lagent_code, lagent_json) = run_ctl_cli_command(&[
+        "ctl",
+        "tickets",
+        "launcher",
+        "select-agent",
+        "claude",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(lagent_code, Some(0));
+    assert_eq!(
+        lagent_json.get("agent").and_then(JsonValue::as_str),
+        Some("claude")
+    );
+
+    let (lcan_code, lcan_json) = run_ctl_cli_command(&[
+        "ctl", "tickets", "launcher", "cancel", "--socket", &sock_str,
+    ])?;
+    assert_eq!(lcan_code, Some(0));
+    assert_eq!(
+        lcan_json.get("open").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let (lopen2_code, _) = run_ctl_cli_command(&[
+        "ctl",
+        "tickets",
+        "launcher",
+        "open",
+        "constdecimalserrno/code-buddy#37",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(lopen2_code, Some(0));
+
+    let (lconf_code, lconf_json) = run_ctl_cli_command(&[
+        "ctl", "tickets", "launcher", "confirm", "--socket", &sock_str,
+    ])?;
+    assert_eq!(lconf_code, Some(0));
+    let launched_session_id = lconf_json
+        .get("session_id")
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing session_id")?;
+
+    let (tfocus_code, tfocus_json) = run_ctl_cli_command(&[
+        "ctl",
+        "tickets",
+        "focus",
+        "constdecimalserrno/code-buddy#37",
+        "--no-activate",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(tfocus_code, Some(0));
+    assert_eq!(
+        tfocus_json
+            .get("active_session_id")
+            .and_then(JsonValue::as_u64),
+        Some(launched_session_id)
+    );
+
+    let (tdisp_code, tdisp_json) = run_ctl_cli_command(&[
+        "ctl",
+        "tickets",
+        "dispatch",
+        "constdecimalserrno/code-buddy#38",
+        "--host",
+        "mini",
+        "--agent",
+        "codex",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(tdisp_code, Some(0));
+    assert_eq!(
+        tdisp_json.get("host_id").and_then(JsonValue::as_str),
+        Some("mini")
+    );
+
+    let mcp_responses = run_mcp_cli_session(
+        &["mcp", "--socket", &sock_str, "--config", &cfg_str],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"confirm_ticket_launcher","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch_ticket","arguments":{"ticket_id":"constdecimalserrno/code-buddy#38"}}}"#,
+        ],
+    )?;
+    for resp in &mcp_responses {
+        assert_eq!(
+            resp.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(JSONRPC_CAPABILITY_DENIED)
+        );
+    }
+
     Ok(())
 }

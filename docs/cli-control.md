@@ -1,0 +1,384 @@
+# Code Buddy CLI Control & Health Reference
+
+Code Buddy exposes a native, machine-readable CLI (`code-buddy health` and `code-buddy ctl`) over its user-only `0o600` Unix domain socket (`~/Library/Application Support/code-buddy/control.sock`). Every subcommand writes a single compact JSON object to `stdout` and returns deterministic exit codes so `3-key Claude`, shell automation, and Tier 4 `/agent-fuzzing` agents can inspect and drive the entire cockpit without AppleScript or simulated clicks (`PROG-008`, `PROG-010`, `PROG-012`, `PROG-013`).
+
+## Socket, Config & Security Policy
+
+### Default Socket Resolution
+
+Socket paths resolve in priority order:
+
+1. Explicit CLI flag `--socket <path>` (accepted anywhere after `ctl`, `health`, or `mcp`).
+2. `[mcp].socket_path` in `~/.config/code-buddy/config.toml` (`~/` expansion supported).
+3. Default macOS path: `~/Library/Application Support/code-buddy/control.sock`.
+
+All socket paths must fit macOS's 103-byte `sun_path` limit, must be direct non-symlink Unix domain sockets, and must carry user-only `0o600` permissions (refusing group/other-accessible sockets fail-closed).
+
+### Config (`~/.config/code-buddy/config.toml`)
+
+```toml
+[local]
+id = "mbp"          # Use "mini" when running Code Buddy natively on Mac Mini
+label = "MacBook Pro"
+
+[mcp]
+# Cross-session MCP orchestrate tools stay disabled fail-closed by default.
+allow_orchestrate = false
+# Optional custom 0o600 control socket path (<= 103 bytes):
+# socket_path = "~/Library/Application Support/code-buddy/control.sock"
+```
+
+### Channel & Capability Separation (`ADR-0004`)
+
+Code Buddy separates local CLI automation from untrusted agent MCP sessions on the same `0o600` socket:
+
+- **`code-buddy health`** sends JSON-RPC `"health"`, answered directly from a lock-free `UiHeartbeat` (plus a dedicated 4-slot overflow pool) without touching or blocking on the GPUI main thread (`PROG-013`).
+- **`code-buddy ctl`** sends JSON-RPC `"ctl/call"`, restricted to an explicit 32-command CLI allowlist with full parameter validation before any mutation (`PROG-064`). It does not require `--allow-orchestrate`, so local tools like `3-key Claude` work out of the box without exposing `orchestrate` tools to agents.
+- **`code-buddy mcp`** sends JSON-RPC `"tools/call"`, strictly enforcing `McpPolicy` fail-closed:
+  - **Default (`read` + `customize`, 29 tools):** `get_state`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `cancel_ticket_launcher`.
+  - **Opt-in (`orchestrate`, 7 tools — disabled by default):** `create_session`, `close_session`, `dispatch_ticket`, `confirm_ticket_launcher`, `send_keys`, `read_terminal`, `quit`. Enabling requires `[mcp] allow_orchestrate = true` (or `--allow-orchestrate` on both `code-buddy` and `code-buddy mcp`).
+
+## Exit Codes & Error Envelope
+
+| Exit code | Meaning | `stdout` JSON |
+|-----------|---------|---------------|
+| `0` | Command succeeded (`health` returned `status: "ok"`) | Command result JSON object |
+| `1` | Runtime/control failure or non-`ok` `health` status | `{"error":{"code":"<type>","message":"<detail>"}}` (or `HealthReport` for `health`) |
+| `2` | Invalid CLI flags, missing arguments, or unknown subcommand (`code-buddy ctl`) | `{"error":{"code":"invalid_arguments","message":"<detail>"}}` |
+
+Typed error `code` values emitted by `code-buddy ctl`:
+
+- `invalid_arguments` — CLI flag or positional validation error (exit `2`).
+- `invalid_params` — Server-side parameter schema validation error or disallowed tool (exit `1`).
+- `capability_denied` — MCP `orchestrate` tool invoked without opt-in (exit `1`).
+- `server_unavailable` — Control socket missing or desktop app not running (exit `1`).
+- `unsafe_socket` — Symlink, non-socket, non-`0o600` permissions, or path > 103 bytes (exit `1`).
+- `unsupported_method` — Listener does not support `ctl/call` (exit `1`).
+- `parse_error` — Malformed JSON-RPC envelope or oversized message (> 1 MiB) (exit `1`).
+- `io_error` — Socket read/write/timeout I/O error (exit `1`).
+- `execution_failed` — Live cockpit execution error (unknown Session/Ticket/Host, terminal cannot be hidden, etc.) (exit `1`).
+
+---
+
+## `code-buddy health`
+
+```bash
+code-buddy health [--socket <path>]
+```
+
+Returns a single read-only JSON snapshot with a closed `status` enum (`ok`, `ui_stalled`, `not_running`, `disabled`, `error`):
+
+```json
+{
+  "allow_orchestrate": false,
+  "heartbeat_age_ms": 12,
+  "pid": 48210,
+  "socket_path": "/Users/you/Library/Application Support/code-buddy/control.sock",
+  "status": "ok",
+  "version": "0.1.0"
+}
+```
+
+On non-`ok` states, `detail` explains the failure (for example socket missing, timeout after 2 s, or `heartbeat_age_ms > 5000`) and the CLI exits with `1`.
+
+---
+
+## `code-buddy ctl` Commands
+
+### 1. Unified Cockpit State Read
+
+```bash
+code-buddy ctl state [--socket <path>]
+```
+
+Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of every cockpit subsystem:
+
+```json
+{
+  "active_session_id": 1,
+  "artifact": {
+    "active_wasm_panel_id": null,
+    "entry_relative_path": null,
+    "error": null,
+    "kind": "live_url",
+    "open": true,
+    "panel_visible": true,
+    "revision": null,
+    "root_dir": null,
+    "title": "Preview",
+    "url": "https://example.com/preview"
+  },
+  "hosts": [
+    {
+      "connection_error": null,
+      "connection_status": "local",
+      "id": "mbp",
+      "is_lid_safe": false,
+      "kind": "local",
+      "label": "MacBook Pro",
+      "reconnect_attempt": null,
+      "ssh_alias": null
+    },
+    {
+      "connection_error": null,
+      "connection_status": "connected",
+      "id": "mini",
+      "is_lid_safe": true,
+      "kind": "remote_ssh",
+      "label": "Mac Mini",
+      "reconnect_attempt": null,
+      "ssh_alias": "mini"
+    }
+  ],
+  "keep_alive": {
+    "button_label": "Keep Alive: On (AC)",
+    "clamshell_behavior": "apple_clamshell_supported",
+    "enabled": true,
+    "error": null,
+    "external_display_connected": true,
+    "headline": "Active — Clamshell Mode supported (AC + external display)",
+    "lid_warning": "...",
+    "popover_open": false,
+    "power_source": "ac",
+    "power_source_label": "AC Power",
+    "remote_lid_safe_hosts": ["mini"],
+    "remote_lid_safe_sessions": 1,
+    "remote_persistence_note": "1 active remote Session on mini stays alive even when the MacBook Pro lid closes."
+  },
+  "last_error": null,
+  "layout": {
+    "artifact": true,
+    "buddies_sliver": true,
+    "last_right_drawer_tab": "artifact",
+    "preset": "review",
+    "right_drawer_tab": "artifact",
+    "sidebar": true,
+    "terminal": true,
+    "tickets": false
+  },
+  "panels": [
+    {"id": "sidebar", "slot": "sidebar", "title": "Sessions", "visible": true},
+    {"id": "buddies-sliver", "slot": "buddies_sliver", "title": "Buddies", "visible": true},
+    {"id": "terminal", "slot": "terminal", "title": "Terminal", "visible": true},
+    {"id": "tickets", "slot": "tickets", "title": "Tickets", "visible": false},
+    {"id": "artifact", "slot": "artifact", "title": "Artifact", "visible": true}
+  ],
+  "sessions": [
+    {
+      "active": true,
+      "buddy_note": null,
+      "buddy_species": "mumbo",
+      "has_custom_sprite": false,
+      "host_id": "mbp",
+      "linked_ticket_id": null,
+      "session_id": 1,
+      "status": "running",
+      "title": "zsh",
+      "unread_attention": false,
+      "working_directory": "/Volumes/Tabletop/Office/code-buddy"
+    }
+  ],
+  "theme": {
+    "colors": { "bg_window": "#0B0E14", "...": "..." },
+    "preset": "midnight"
+  },
+  "tickets": {
+    "config_error": null,
+    "counts": {"active": 0, "blocked": 0, "frontier": 1, "total": 1},
+    "current_repo": "constdecimalserrno/code-buddy",
+    "dispatch_launcher": {
+      "agent": null,
+      "branch": null,
+      "error": null,
+      "host_id": null,
+      "launching": false,
+      "open": false,
+      "preview_error": null,
+      "repo_root": null,
+      "ticket_id": null,
+      "ticket_title": null,
+      "worktree_path": null
+    },
+    "filter": "all",
+    "items": [
+      {
+        "id": "constdecimalserrno/code-buddy#37",
+        "linked_session_id": null,
+        "number": 37,
+        "repository": "constdecimalserrno/code-buddy",
+        "state": "frontier",
+        "title": "Build: Full cockpit state inspection & CLI parity"
+      }
+    ],
+    "loading": false,
+    "refresh_in_flight": false,
+    "status_error": null,
+    "watched_repos": ["constdecimalserrno/code-buddy"]
+  },
+  "wasm_panels": []
+}
+```
+
+### 2. Window & App Lifecycle
+
+```bash
+code-buddy ctl activate
+code-buddy ctl quit
+```
+
+- `activate` -> `{"activated": true, "active_session_id": 1 | null}`
+- `quit` -> `{"quitting": true}` (persists open sessions, unlinks `control.sock`, and terminates the app cleanly).
+
+### 3. Sessions & Terminal I/O
+
+```bash
+code-buddy ctl sessions list [--host <id>] [--status <running|needs_attention|stopped|error>]
+code-buddy ctl sessions focus (<id> | --index <1..N>) [--no-activate]
+code-buddy ctl sessions cycle (next | prev) [--no-activate]
+code-buddy ctl sessions next-attention [--no-activate]
+code-buddy ctl sessions create [--host <id>] [--title <t>] [--cwd <dir>] [--program <p>] [--arg <a>]... [--no-activate]
+code-buddy ctl sessions close [<id>]
+code-buddy ctl send [--session <id>] [--text <str>] [--paste] [--enter] [--key <name>]...
+code-buddy ctl read [--session <id>]
+```
+
+- `sessions list` -> `{"active_session_id": 1 | null, "sessions": [...]}`
+- `sessions focus` -> `{"activated": true, "active_session_id": 2, "focused": true}` (`<id>` accepts `2` or `session-2`; `--index` is 1-based Sidebar position).
+- `sessions cycle (next|prev)` -> `{"activated": true, "active_session_id": 2, "direction": "next", "focused": true, "session": {...}}` (wraps deterministically in Sidebar order, never MRU).
+- `sessions next-attention` -> `{"activated": true, "active_session_id": 3, "focused": true, "session": {...}}` (`focused: false` when no Session is in `needs_attention`).
+- `sessions create` -> `{"activated": true, "host_id": "mini", "session_id": 2, "title": "mini #2", "working_directory": "..."}`
+- `sessions close [<id>]` -> `{"active_session_id": 1 | null, "closed": true, "remaining_sessions": 1, "session_id": 2}` (defaults to active Session when `<id>` is omitted).
+- `send` -> `{"sent_bytes": 12, "session_id": 1}` (payload order: `--text`, then each `--key` in order, then `--enter`; max 64 KiB text, max 256 `--key` events; supported keys: `ctrl-<key>`, `alt-<key>`, `escape`/`esc`, `tab`, `shift-tab`/`backtab`, `enter`/`return`, `backspace`/`bs`, `space`, `up`, `down`, `left`, `right`, `home`, `end`, `page-up`, `page-down`, `insert`, `delete`, `f1`..`f12`).
+- `read` -> `{"cols": 100, "host_id": "mbp", "rows": 32, "session_id": 1, "status": "running", "text": "...", "title": "zsh", "working_directory": "..."}`
+
+### 4. Panels, Layout & Theme
+
+```bash
+code-buddy ctl panels list
+code-buddy ctl panels toggle <sidebar|buddies|terminal|tickets|artifact>
+code-buddy ctl panels set-layout [--preset <default|focus|review>] [--sidebar <bool>] [--buddies <bool>] [--tickets <bool>] [--artifact <bool>]
+code-buddy ctl panels reset-layout
+code-buddy ctl theme set <midnight|nord|gruvbox|catppuccin|slate-light>
+```
+
+- `panels list` -> `{"panels": [...], "wasm_panels": [...]}`
+- `panels toggle <slot>` -> `{"layout": {...}, "slot": "sidebar", "visible": false}` (`terminal` returns `execution_failed` because the center Terminal cannot be hidden).
+- `panels set-layout ...` -> `{"artifact": true, "buddies_sliver": true, "last_right_drawer_tab": "artifact", "preset": "review", "right_drawer_tab": "artifact", "sidebar": true, "terminal": true, "tickets": false}` (at least one flag required; `tickets` and `artifact` are mutually exclusive right-drawer tabs).
+- `panels reset-layout` -> restores `default` preset (`Cmd+Shift+0`), closes the Keep Alive popover, clears `last_error`, and returns the layout object.
+- `theme set <name>` -> `{"colors": {...}, "preset": "nord"}`
+
+### 5. Keep Alive
+
+```bash
+code-buddy ctl keep-alive status
+code-buddy ctl keep-alive toggle
+code-buddy ctl keep-alive popover (open | close | toggle)
+```
+
+All three return the Keep Alive status object (`enabled`, `popover_open`, `power_source`, `power_source_label`, `external_display_connected`, `clamshell_behavior`, `button_label`, `headline`, `lid_warning`, `remote_lid_safe_sessions`, `remote_lid_safe_hosts`, `remote_persistence_note`, `error`).
+
+### 6. Artifacts & Rust -> WASM Panels
+
+```bash
+code-buddy ctl artifact open (--url <url> | --path <path>) [--title <t>]
+code-buddy ctl artifact reload [--panel <id>]
+code-buddy ctl artifact close
+code-buddy ctl wasm register --id <id> --title <t> --path <wasm_dir> [--no-open]
+```
+
+- `artifact open` -> `{"kind": "live_url|local_html_file|local_html_directory|wasm_module_directory", "opened": true, "revision": 1 | null, "target": "...", "title": "...", "url": "..."}` (`--url` requires `http://` or `https://`; `--path` requires a local `.html`/`.htm` file, HTML directory with `index.html`, or WASM directory).
+- `artifact reload [--panel <id>]` -> `{"panel_id": "artifact", "reloaded": true, "revision": 2 | null}` (omit `--panel` to reload the active Artifact; pass `--panel <wasm_id>` to reload a registered WASM Panel).
+- `artifact close` -> `{"closed": true, "had_active_artifact": true}` (tears down the mounted `WKWebView` and loopback server).
+- `wasm register` -> `{"id": "viz1", "kind": "wasm_module_directory", "opened": true, "path": "...", "title": "..."}` (validates a local directory containing `index.html` and a `.wasm` binary; `--id` must be 1..=64 ASCII `[A-Za-z0-9_-]` and cannot shadow built-in Panel IDs).
+
+### 7. Tickets & Dispatch Launcher
+
+```bash
+code-buddy ctl tickets list [--state <frontier|active|blocked|closed>] [--repo <owner/repo>]
+code-buddy ctl tickets filter (all | current-repo | frontier | active | blocked)
+code-buddy ctl tickets refresh
+code-buddy ctl tickets focus <ticket_id> [--no-activate]
+code-buddy ctl tickets dispatch <ticket_id> [--host <id>] [--agent <agy|claude|codex>]
+code-buddy ctl tickets launcher open <ticket_id>
+code-buddy ctl tickets launcher select-host <id>
+code-buddy ctl tickets launcher select-agent <agent>
+code-buddy ctl tickets launcher confirm
+code-buddy ctl tickets launcher cancel
+```
+
+- `tickets list` -> `{"tickets": [...]}`
+- `tickets filter <mode>` -> full `tickets` state object with updated `filter`, `counts`, and filtered `items`.
+- `tickets refresh` -> `{"panel_id": "tickets", "reloaded": true}` (triggers async `gh` ticket sync).
+- `tickets focus <ticket_id>` -> `{"activated": true, "active_session_id": 2, "focused": true, "ticket_id": "owner/repo#37"}` (fails with `execution_failed` if the Ticket is not linked to an active Session).
+- `tickets dispatch <ticket_id>` -> `{"branch": "cb/37-...", "host_id": "mini", "session_id": 2, "ticket_id": "owner/repo#37", "worktree_path": "..."}` (prepares git worktree, spawns & links agent Session, and claims the issue).
+- `tickets launcher open|select-host|select-agent` -> returns the `dispatch_launcher` state object (`open`, `ticket_id`, `ticket_title`, `host_id`, `agent`, `repo_root`, `branch`, `worktree_path`, `preview_error`, `launching`, `error`).
+- `tickets launcher confirm` -> same response schema as `tickets dispatch`.
+- `tickets launcher cancel` -> `{"open": false, "was_open": true}`.
+
+---
+
+## `3-key Claude` (Wooting UwU) Integration Snippets
+
+`3-key Claude` executes scripts under `launchd`'s minimal `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`), so always reference the full binary path in `~/.config/uwu/actions.json` or helper scripts:
+
+- On **`mini`** (built natively from `/Volumes/Tabletop/Office/code-buddy`): `/Volumes/Tabletop/Office/code-buddy/play-kit/Code Buddy.app/Contents/MacOS/code-buddy` (or `~/.local/bin/code-buddy` symlink).
+- On **`mbp`** (pulled via `code-buddy-update` into Countertop): `$HOME/Documents/Countertop/code-buddy/Code Buddy.app/Contents/MacOS/code-buddy` (or `/Applications/Code Buddy.app/Contents/MacOS/code-buddy`).
+
+### Hop Key (F13): Attention-First Hop with Deterministic Cycle Fallback
+
+Save as `~/.config/uwu/code-buddy-hop.sh` (`chmod +x`):
+
+```bash
+#!/bin/sh
+set -eu
+CB="${CODE_BUDDY_BIN:-/Applications/Code Buddy.app/Contents/MacOS/code-buddy}"
+
+# Prefer any Session waiting for attention; otherwise step cleanly to the next Sidebar Session.
+attn="$("$CB" ctl sessions next-attention 2>/dev/null || true)"
+case "$attn" in
+    *'"focused":true'*) exit 0 ;;
+esac
+"$CB" ctl sessions cycle next >/dev/null
+```
+
+### MacBook Pro (`mbp`) — `~/.config/uwu/actions.json`
+
+Controls both local `mbp` and remote `mini` Sessions side-by-side (Macro 1 = new Claude session on `mini` for lid-safe work, Macro 2 = approve/Enter on active session, Macro 3 = interrupt with `Ctrl-C`):
+
+```json
+[
+  {
+    "run": "\"$HOME/Documents/Countertop/code-buddy/Code Buddy.app/Contents/MacOS/code-buddy\" ctl sessions create --host mini --cwd /Volumes/Tabletop/Office --program /bin/zsh --arg -lic --arg 'claude; exec zsh -l'"
+  },
+  {
+    "run": "\"$HOME/Documents/Countertop/code-buddy/Code Buddy.app/Contents/MacOS/code-buddy\" ctl send --text yes --enter"
+  },
+  {
+    "run": "\"$HOME/Documents/Countertop/code-buddy/Code Buddy.app/Contents/MacOS/code-buddy\" ctl send --key ctrl-c"
+  }
+]
+```
+
+### Mac Mini (`mini`) — `~/.config/uwu/actions.json`
+
+When running Code Buddy natively on `mini` with `[local] id = "mini"` in `~/.config/code-buddy/config.toml` (Macro 1 = new local `mini` agent session, Macro 2 = jump to next attention or cycle, Macro 3 = send `Escape` / interrupt):
+
+```json
+[
+  {
+    "run": "/Volumes/Tabletop/Office/code-buddy/play-kit/Code\\ Buddy.app/Contents/MacOS/code-buddy ctl sessions create --host mini --cwd /Volumes/Tabletop/Office --program /bin/zsh --arg -lic --arg 'claude; exec zsh -l'"
+  },
+  {
+    "script": "code-buddy-hop.sh"
+  },
+  {
+    "run": "/Volumes/Tabletop/Office/code-buddy/play-kit/Code\\ Buddy.app/Contents/MacOS/code-buddy ctl send --key escape"
+  }
+]
+```
+
+### Quick Health & Fuzzing Sanity Check
+
+```bash
+code-buddy health && code-buddy ctl state
+```

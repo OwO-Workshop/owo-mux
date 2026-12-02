@@ -285,7 +285,7 @@ pub(crate) fn render_tickets_tab_content(
 ) -> impl IntoElement {
     let grouped = &state.cached_grouped;
     let watched_repos = state.watched_repos();
-    let show_repo_badge = state.filter == TicketFilter::AllWatchedRepos || watched_repos.len() > 1;
+    let show_repo_badge = state.filter != TicketFilter::CurrentRepo || watched_repos.len() > 1;
 
     let current_repo_label = state.current_repo.as_ref().map_or_else(
         || "Current Repo".to_string(),
