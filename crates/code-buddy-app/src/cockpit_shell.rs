@@ -2885,6 +2885,7 @@ impl CockpitShell {
         (self.cached_snapshot.clone(), active_selection)
     }
 
+    /// Extracts the currently selected text from the cached active terminal snapshot, or `None` if no selection is active.
     fn selected_terminal_text(&self) -> Option<String> {
         let active_selection = self
             .terminal_selection
@@ -2892,6 +2893,7 @@ impl CockpitShell {
         resolve_selected_copy_text(self.cached_snapshot.as_ref(), active_selection)
     }
 
+    /// Writes the active terminal selection (if any) to the system clipboard and clears `last_error`.
     fn copy_selected_terminal_text(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.selected_terminal_text() {
             self.last_error = None;
@@ -2899,6 +2901,7 @@ impl CockpitShell {
         }
     }
 
+    /// Dismisses any terminal context menu and pastes clipboard text into the active Session PTY, recording errors in `last_error`.
     fn paste_clipboard_to_active(&mut self, cx: &mut Context<Self>) {
         let closed_menu = self.terminal_selection.dismiss_context_menu();
         if let Some(item) = cx.read_from_clipboard()
@@ -2921,6 +2924,7 @@ impl CockpitShell {
         }
     }
 
+    /// Refreshes the cached snapshot if stale and selects the entire visible viewport of the active Session.
     fn select_all_terminal_text(&mut self, cx: &mut Context<Self>) {
         let Some(active_id) = self.runtime.controller().active_session_id() else {
             return;
@@ -2944,6 +2948,7 @@ impl CockpitShell {
         }
     }
 
+    /// Focuses the terminal, dismisses overlays/inline editors, and starts or extends a cell/word/line selection on left mouse-down.
     fn handle_terminal_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -2984,6 +2989,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Focuses the terminal, dismisses other overlays, and opens the terminal Copy/Paste/Select All context menu at the click point.
     fn handle_terminal_right_click(
         &mut self,
         event: &MouseDownEvent,
@@ -3003,6 +3009,7 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Extends an active pointer text selection while dragging, ignoring synthetic mouse-move events during Finder file drops.
     fn handle_terminal_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -3023,6 +3030,7 @@ impl CockpitShell {
         }
     }
 
+    /// Finishes any active pointer text-selection drag on left mouse-up.
     fn handle_terminal_mouse_up(
         &mut self,
         _event: &MouseUpEvent,
@@ -3728,6 +3736,7 @@ impl CockpitShell {
                 )
             })
     }
+    /// Renders the clamped floating terminal right-click context menu (`Copy`, `Paste`, `Select All`).
     fn render_terminal_context_menu(
         &self,
         click_position: Point<Pixels>,

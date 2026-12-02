@@ -286,6 +286,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
 /// Fail-closed capability policy controlling whether high-privilege `orchestrate` tools are permitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct McpPolicy {
+    /// Whether high-privilege `orchestrate` MCP tools (`create_session`, `close_session`, `dispatch_ticket`, `send_keys`, `read_terminal`, `quit`) are enabled (defaults to `false`).
     pub allow_orchestrate: bool,
 }
 
@@ -631,21 +632,31 @@ impl LayoutPreset {
 /// Metadata for a Rust -> WASM visualization Panel registered via `register_wasm_panel`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredWasmPanel {
+    /// Unique identifier used to address or reload this WASM Panel.
     pub id: String,
+    /// Human-readable header label shown when the Panel is active.
     pub title: String,
+    /// Validated local filesystem path to the built WASM bundle or HTML entry point.
     pub path: String,
 }
 
 /// Sprite customization payload validated for `set_buddy_sprite`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuddySpriteCommand {
+    /// Switches the Session's Buddy to a built-in species sprite.
     Species(crate::domain::BuddySpecies),
+    /// Replaces the Session's Buddy sprite with a validated custom RGBA bitmap.
     CustomRgba {
+        /// Sprite width in pixels.
         width: u32,
+        /// Sprite height in pixels.
         height: u32,
+        /// Original base64-encoded RGBA payload preserved for persistence/wire echo.
         rgba_base64: String,
+        /// Decoded RGBA bytes (`width * height * 4` bytes) ready for GPUI rendering.
         rgba: Vec<u8>,
     },
+    /// Clears any species or custom sprite override, reverting to the deterministic default.
     Clear,
 }
 
@@ -848,93 +859,148 @@ pub fn parse_terminal_key_name(raw: &str) -> Result<TerminalKeyInput, ControlErr
 /// Strongly-typed control command covering all 22 Code Buddy control/MCP tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlCommand {
+    /// Lists all 5 built-in Panel slots and any registered WASM Panels with visibility metadata.
     ListPanels,
+    /// Opens a URL or local HTML/WASM artifact inside the right-drawer Artifacts tab.
     OpenArtifact {
+        /// HTTP(S) URL or local filesystem path to load.
         target: String,
+        /// Optional display title overriding the derived artifact label.
         title: Option<String>,
     },
+    /// Registers a local Rust -> WASM Panel bundle and optionally opens it immediately.
     RegisterWasmPanel {
+        /// Unique identifier for referencing or reloading this WASM Panel.
         id: String,
+        /// Local filesystem path to the WASM artifact directory or HTML entry file.
         path: String,
+        /// Optional display title shown in the Artifacts header.
         title: Option<String>,
+        /// When `true`, immediately opens the registered Panel in the right drawer.
         open: bool,
     },
+    /// Reloads the active Artifact Panel or a specific registered WASM Panel by ID.
     ReloadPanel {
+        /// Optional registered WASM Panel ID; `None` reloads whichever Artifact is active.
         panel_id: Option<String>,
     },
+    /// Applies a named layout preset and/or explicit per-Panel visibility overrides.
     SetLayout {
+        /// Optional preset (`default`, `focus`, `review`) applied before individual slot overrides.
         preset: Option<LayoutPreset>,
+        /// Optional explicit visibility override for the left Sidebar Panel.
         sidebar: Option<bool>,
+        /// Optional explicit visibility override for inline Sidebar Buddies.
         buddies_sliver: Option<bool>,
+        /// Optional explicit visibility override for the right-drawer Tickets tab.
         tickets: Option<bool>,
+        /// Optional explicit visibility override for the right-drawer Artifacts tab.
         artifact: Option<bool>,
     },
+    /// Switches the active color theme preset and/or applies hex color token overrides.
     SetTheme {
+        /// Optional built-in theme preset applied before token overrides.
         preset: Option<ThemePreset>,
+        /// Optional per-token hex color overrides layered onto the resolved theme.
         overrides: ThemeOverrides,
     },
+    /// Sets or clears a Session's Buddy species or custom RGBA sprite.
     SetBuddySprite {
+        /// Target Session whose Buddy sprite is updated.
         session_id: SessionId,
+        /// Validated species, custom RGBA bitmap, or clear directive.
         sprite: BuddySpriteCommand,
     },
+    /// Sets or clears the short text note displayed alongside a Session's Buddy.
     SetBuddyNote {
+        /// Target Session whose Buddy note is updated.
         session_id: SessionId,
+        /// Non-empty note text to set, or `None` to clear the note.
         note: Option<String>,
     },
+    /// Lists open Sessions, optionally filtered by Host ID and/or lifecycle status.
     ListSessions {
+        /// Optional Host ID filter.
         host_id: Option<HostId>,
+        /// Optional lifecycle status filter.
         status: Option<SessionStatus>,
     },
+    /// Returns full metadata and status for a single Session by ID.
     GetSessionStatus {
+        /// Target Session ID to query.
         session_id: SessionId,
     },
+    /// Focuses a Session by stable ID or 1-based Sidebar index, optionally foregrounding the app window.
     FocusSession {
+        /// Session selector (`SessionId` or 1-based Sidebar `Index`).
         target: FocusTarget,
         /// Whether to bring the macOS Code Buddy window to the foreground (defaults to `true`).
         activate: bool,
     },
+    /// Cycles focus forward or backward in deterministic Sidebar order with wraparound.
     CycleSession {
+        /// Wraparound direction (`Next` or `Prev`) in Sidebar order.
         direction: CycleDirection,
         /// Whether to bring the macOS Code Buddy window to the foreground (defaults to `true`).
         activate: bool,
     },
+    /// Jumps focus to the next `NeedsAttention` Session, returning `focused: false` when none need attention.
     FocusNextAttention {
         /// Whether to bring the macOS Code Buddy window to the foreground (defaults to `true`).
         activate: bool,
     },
     /// Raises the macOS Code Buddy window to the foreground and focuses the active terminal pane.
     Activate,
+    /// Lists cached Tickets, optionally filtered by state (`open`/`closed`) and/or repository slug.
     ListTickets {
+        /// Optional Ticket state filter.
         state: Option<TicketState>,
+        /// Optional `owner/repo` filter.
         repository: Option<RepoSlug>,
     },
+    /// Spawns a new local or remote SSH Session and focuses it.
     CreateSession {
+        /// Optional target Host ID; `None` defaults to the local Host.
         host_id: Option<HostId>,
+        /// Optional custom display title for the new Session.
         title: Option<String>,
+        /// Optional initial working directory on the target Host.
         working_directory: Option<String>,
+        /// Optional executable path to run instead of the default login shell.
         program: Option<String>,
+        /// Command-line arguments forwarded to `program` or the login shell.
         args: Vec<String>,
         /// Whether to bring the macOS Code Buddy window to the foreground (defaults to `true`).
         activate: bool,
     },
+    /// Closes the specified Session (or the currently active Session when `session_id` is `None`).
     CloseSession {
         /// Target Session ID to close, or `None` to close the currently active Session.
         session_id: Option<SessionId>,
     },
+    /// Dispatches an open Ticket into a fresh git worktree Session on the chosen Host.
     DispatchTicket {
+        /// Target Ticket ID (`owner/repo#number`) to dispatch.
         ticket_id: TicketId,
+        /// Optional target Host ID; `None` uses the Ticket's default Host.
         host_id: Option<HostId>,
+        /// Optional coding-agent CLI name (`agy`, `claude`, `codex`) to launch in the worktree.
         agent: Option<String>,
     },
+    /// Sends text, validated special/control keys, and/or Enter to a target or active Session PTY.
     SendKeys {
         /// Target Session ID, or `None` to send to the currently active Session.
         session_id: Option<SessionId>,
+        /// Raw text written to the Session PTY (optionally wrapped in bracketed paste).
         text: String,
         /// Validated special/control key names sent after `text` and before `enter`.
         keys: Vec<String>,
+        /// When `true`, appends a carriage return (`\r`) after `text` and `keys`.
         enter: bool,
+        /// When `true`, encodes `text` using DECSET 2004 bracketed paste framing when enabled.
         bracketed_paste: bool,
     },
+    /// Reads the visible viewport text and terminal grid dimensions for a target or active Session.
     ReadTerminal {
         /// Target Session ID, or `None` to read the currently active Session's visible viewport.
         session_id: Option<SessionId>,
@@ -2612,7 +2678,9 @@ fn extract_call_params<'a>(
 
 /// Pure-Rust MCP JSON-RPC 2.0 protocol handler enforcing the two-tier capability boundary.
 pub struct McpServer<S: ControlServer> {
+    /// Fail-closed capability policy governing which MCP tools are advertised and authorized.
     policy: McpPolicy,
+    /// Underlying `ControlServer` adapter executing validated `ControlCommand`s.
     backend: S,
 }
 
@@ -2932,8 +3000,11 @@ pub fn evaluate_ui_heartbeat(
 /// (`Release`), and `last_beat_epoch_ms` reads `has_beat` (`Acquire`) before reading the timestamp.
 #[derive(Debug)]
 pub struct UiHeartbeat {
+    /// Explicit presence bit distinguishing "never beaten" from any numeric timestamp.
     has_beat: AtomicBool,
+    /// Last recorded Unix epoch millisecond written with `Release` ordering before `has_beat`.
     last_beat_epoch_ms: AtomicU64,
+    /// Maximum tolerated milliseconds since the last beat before health reports a UI stall.
     stall_threshold_ms: u64,
 }
 
@@ -3044,6 +3115,8 @@ where
     handle_control_socket_line_inner(line, policy, None, &mut dispatch)
 }
 
+/// Dispatches one JSON-RPC 2.0 `control.sock` request line (`ping`, `health`, `tools/call`, or `ctl/call`),
+/// enforcing `policy` on `tools/call` and returning a serialized JSON-RPC 2.0 response line.
 fn handle_control_socket_line_inner(
     line: &str,
     policy: McpPolicy,
@@ -3102,12 +3175,21 @@ pub fn encode_control_health_request(id: i64) -> String {
     JsonValue::Object(req).to_json_string()
 }
 
-/// Shared JSON-RPC 2.0 response envelope parser for `control.sock` replies (`RULE-027`).
+/// Decoded payload of a JSON-RPC 2.0 `control.sock` reply (`RULE-027`).
 enum JsonRpcResponsePayload {
+    /// Successful `"result"` value paired with the matching request ID.
     Result(JsonValue),
-    Error { code: i64, message: String },
+    /// Structured JSON-RPC 2.0 `"error"` object returned by the listener.
+    Error {
+        /// Numeric JSON-RPC or Code Buddy error code.
+        code: i64,
+        /// Human-readable error diagnostic from the listener.
+        message: String,
+    },
 }
 
+/// Parses and validates a JSON-RPC 2.0 `control.sock` response line, verifying `"jsonrpc": "2.0"`
+/// and matching `expected_id` on success or returning `ControlError::ParseError` on malformed replies.
 fn decode_jsonrpc_response_envelope(
     expected_id: i64,
     line: &str,
@@ -3799,16 +3881,27 @@ fn json_object_schema(properties: &[(&str, SchemaType, &str)], required: &[&str]
 /// Compile-time gated in-memory `ControlServer` simulator (`PROG-039`, `PROG-045`).
 #[cfg(any(test, feature = "sim"))]
 pub struct SimControlServer {
+    /// In-memory cockpit runtime driving simulated local/remote Sessions and terminals.
     runtime: CockpitRuntime<SimSessionBackend, SimTerminalBackend>,
+    /// Simulated Buddy sprite/note state controller mirroring `CockpitShell`.
     buddies: BuddyStateController,
+    /// Currently active simulated color theme preset.
     theme_preset: ThemePreset,
+    /// Resolved theme color tokens after applying any `set_theme` overrides.
     theme_colors: ThemeColors,
+    /// Map of registered WASM Panels keyed by Panel ID.
     wasm_panels: BTreeMap<String, RegisteredWasmPanel>,
+    /// Currently loaded registered WASM Panel ID, preserved while the Artifacts tab is hidden.
     active_wasm_id: Option<String>,
+    /// Whether any Artifact (URL, local HTML, or WASM) is currently loaded in the simulator.
     has_active_artifact: bool,
+    /// Monotonic counter incremented on each Artifact open or reload for test assertions.
     artifact_revision: u64,
+    /// Cached simulated Ticket records returned by `list_tickets` and targeted by `dispatch_ticket`.
     ticket_records: Vec<TicketRecord>,
+    /// Counter recording how many commands requested foreground macOS window activation.
     window_activations: u64,
+    /// Flag set to `true` when `ControlCommand::Quit` is executed in tests.
     quit_requested: bool,
 }
 
