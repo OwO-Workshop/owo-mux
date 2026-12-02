@@ -35,13 +35,11 @@ const KEEP_ALIVE_POPOVER_BADGE_MAX_WIDTH_PX: f32 = 160.0;
 const BUDDY_META_FONT_PX: f32 = 9.0;
 /// Line height in logical pixels for compact Buddy character picker labels (11 px gives 2 px vertical breathing room for 9 px labels).
 const BUDDY_META_LINE_HEIGHT_PX: f32 = 11.0;
-/// Fixed width in logical pixels of stacked compact controls inside the 60 px Condensed Sidebar footer (matches 44 px Session tiles).
-const CONDENSED_FOOTER_CONTROL_WIDTH_PX: f32 = 44.0;
-/// Logical width in pixels of the miniature split-pane icon rendered inside the Condensed Right Drawer footer toggle.
+/// Logical width in pixels of the miniature split-pane icon inside the Condensed Right Drawer footer toggle (14 px mirrors a 14:10 desktop window proportion while fitting cleanly inside the 44 px pill).
 const CONDENSED_DRAWER_ICON_WIDTH_PX: f32 = 14.0;
-/// Logical height in pixels of the miniature split-pane icon rendered inside the Condensed Right Drawer footer toggle.
+/// Logical height in pixels of the miniature split-pane icon inside the Condensed Right Drawer footer toggle (10 px aligns with adjacent `text_xs` glyphs so stacked footer controls share a uniform row height).
 const CONDENSED_DRAWER_ICON_HEIGHT_PX: f32 = 10.0;
-/// Logical width in pixels of the right pane segment inside the miniature split-pane drawer icon.
+/// Logical width in pixels of the right pane segment inside the miniature split-pane drawer icon (5 px shows an approximate one-third right drawer with a crisp 1 px divider and 3 px fill at 1×/2×).
 const CONDENSED_DRAWER_ICON_PANE_WIDTH_PX: f32 = 5.0;
 /// Hover opacity applied to the Condensed unread attention pill so GPUI 0.2.2 refreshes tooltip dismissal on mouse-leave.
 const CONDENSED_BADGE_HOVER_OPACITY: f32 = 0.85;
@@ -93,11 +91,7 @@ fn sidebar_popover_horizontal_bounds(
     sidebar_width_px: f32,
     right_inset_px: f32,
 ) -> (f32, f32) {
-    let sidebar_span = if sidebar_width_px.is_finite() && sidebar_width_px > 0.0 {
-        sidebar_width_px
-    } else {
-        0.0
-    };
+    let sidebar_span = theme::sanitize_sidebar_width_px(sidebar_width_px);
     let preferred_left_px = sidebar_span + SIDEBAR_POPOVER_HORIZONTAL_GAP_PX;
     if !viewport_width_px.is_finite() || viewport_width_px <= 0.0 {
         return (preferred_left_px, preferred_width_px);
@@ -891,7 +885,7 @@ pub(super) fn render_condensed_sidebar_footer_controls(
             el.child(
                 div()
                     .id("condensed-unread-attention-badge")
-                    .w(px(CONDENSED_FOOTER_CONTROL_WIDTH_PX))
+                    .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
                     .py_0p5()
                     .rounded_full()
                     .bg(rgb(colors.status_attention))
@@ -919,9 +913,8 @@ pub(super) fn render_condensed_sidebar_footer_controls(
         })
         .child(
             div()
-                .w(px(CONDENSED_FOOTER_CONTROL_WIDTH_PX))
+                .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
                 .flex()
-                .items_center()
                 .rounded_md()
                 .border_1()
                 .border_color(if keep_alive.enabled {
@@ -996,7 +989,7 @@ pub(super) fn render_condensed_sidebar_footer_controls(
         .child(
             div()
                 .id("condensed-toggle-ambient-sliver")
-                .w(px(CONDENSED_FOOTER_CONTROL_WIDTH_PX))
+                .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
                 .py_1()
                 .rounded_md()
                 .cursor_pointer()
@@ -1045,7 +1038,7 @@ pub(super) fn render_condensed_sidebar_footer_controls(
         .child(
             div()
                 .id("condensed-toggle-right-drawer")
-                .w(px(CONDENSED_FOOTER_CONTROL_WIDTH_PX))
+                .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
                 .py_1p5()
                 .rounded_md()
                 .cursor_pointer()
@@ -1585,6 +1578,20 @@ mod tests {
         assert_eq!(condensed_anchor.left_px, 68.0);
         assert_eq!(condensed_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
 
+        let condensed_clamp_boundary =
+            condensed_left + KEEP_ALIVE_POPOVER_WIDTH_PX + SIDEBAR_POPOVER_EDGE_MARGIN_PX;
+        let condensed_at_boundary =
+            keep_alive_popover_anchor(condensed_clamp_boundary, theme::SIDEBAR_CONDENSED_WIDTH_PX);
+        assert_eq!(condensed_at_boundary.left_px, condensed_left);
+        assert_eq!(condensed_at_boundary.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
+
+        let condensed_just_below = keep_alive_popover_anchor(
+            condensed_clamp_boundary - 1.0,
+            theme::SIDEBAR_CONDENSED_WIDTH_PX,
+        );
+        assert_eq!(condensed_just_below.left_px, condensed_left - 1.0);
+        assert_eq!(condensed_just_below.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
+
         let hidden_anchor = keep_alive_popover_anchor(theme::DEFAULT_WINDOW_WIDTH_PX, 0.0);
         assert_eq!(hidden_anchor.left_px, hidden_left);
         assert_eq!(hidden_anchor.left_px, 8.0);
@@ -1772,6 +1779,7 @@ mod tests {
             artifact_right_inset_px: 0.0,
         };
 
+        let condensed_left = theme::SIDEBAR_CONDENSED_WIDTH_PX + SIDEBAR_POPOVER_HORIZONTAL_GAP_PX;
         let condensed_picker = buddy_character_picker_anchor(
             120.0,
             BuddyCharacterPickerViewport {
@@ -1779,11 +1787,44 @@ mod tests {
                 ..default_viewport
             },
         );
-        assert_eq!(
-            condensed_picker.left_px,
-            theme::SIDEBAR_CONDENSED_WIDTH_PX + SIDEBAR_POPOVER_HORIZONTAL_GAP_PX
-        );
+        assert_eq!(condensed_picker.left_px, condensed_left);
         assert_eq!(condensed_picker.left_px, 68.0);
+        assert_eq!(condensed_picker.width_px, BUDDY_PICKER_WIDTH_PX);
+
+        let condensed_clamp_boundary = condensed_left + BUDDY_PICKER_WIDTH_PX + margin;
+        let condensed_at_boundary = buddy_character_picker_anchor(
+            120.0,
+            BuddyCharacterPickerViewport {
+                width_px: condensed_clamp_boundary,
+                sidebar_width_px: theme::SIDEBAR_CONDENSED_WIDTH_PX,
+                ..default_viewport
+            },
+        );
+        assert_eq!(condensed_at_boundary.left_px, condensed_left);
+        assert_eq!(condensed_at_boundary.width_px, BUDDY_PICKER_WIDTH_PX);
+
+        let condensed_just_below = buddy_character_picker_anchor(
+            120.0,
+            BuddyCharacterPickerViewport {
+                width_px: condensed_clamp_boundary - 1.0,
+                sidebar_width_px: theme::SIDEBAR_CONDENSED_WIDTH_PX,
+                ..default_viewport
+            },
+        );
+        assert_eq!(condensed_just_below.left_px, condensed_left - 1.0);
+        assert_eq!(condensed_just_below.width_px, BUDDY_PICKER_WIDTH_PX);
+
+        for invalid_sidebar in [f32::NAN, -10.0] {
+            let sanitized_picker = buddy_character_picker_anchor(
+                120.0,
+                BuddyCharacterPickerViewport {
+                    sidebar_width_px: invalid_sidebar,
+                    ..default_viewport
+                },
+            );
+            assert_eq!(sanitized_picker.left_px, SIDEBAR_POPOVER_HORIZONTAL_GAP_PX);
+            assert_eq!(sanitized_picker.width_px, BUDDY_PICKER_WIDTH_PX);
+        }
 
         let top_boundary_y = margin + BUDDY_PICKER_VERTICAL_ALIGN_OFFSET_PX;
         let top_exact = buddy_character_picker_anchor(top_boundary_y, default_viewport);

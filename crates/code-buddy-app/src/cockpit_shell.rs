@@ -1044,32 +1044,19 @@ impl CockpitShell {
         Ok(())
     }
 
-    /// Dismisses transient Sidebar overlays (Keep Alive popover, Buddy character picker, inline rename, and context menu) (`RULE-027`).
-    fn dismiss_sidebar_overlays(&mut self) {
-        self.keep_alive_popover_open = false;
-        self.sidebar_rename = None;
-        self.sidebar_context_menu = None;
-        self.buddy_picker = None;
-    }
-
     /// Resets Panel visibility to `LayoutPreset::Default`, expands the Left Sidebar, restores default right-drawer widths,
     /// invalidates both docked `WKWebView` hosts, persists `sessions.json`, and clears transient overlays and `last_error` (`RULE-027`).
     fn apply_reset_layout(&mut self, cx: &mut Context<Self>) -> Result<JsonValue, ControlError> {
-        let layout = apply_layout_to_runtime(
+        let layout = apply_default_layout_reset(
             &mut self.runtime,
-            Some(LayoutPreset::Default),
-            None,
-            None,
-            None,
-            None,
+            &mut self.sidebar_mode,
+            &mut self.last_visible_sidebar_mode,
         )?;
-        self.sidebar_mode = SidebarMode::Expanded;
-        self.last_visible_sidebar_mode = SidebarMode::Expanded;
         self.right_drawer_resize.reset_all();
         self.artifact_panel.invalidate_bounds();
         self.ambient_sliver.invalidate_bounds();
         self.sync_right_drawer_side_effects(cx);
-        self.dismiss_sidebar_overlays();
+        self.dismiss_transient_overlays();
         self.persist_sessions_now();
         self.reschedule_deadline_timer(cx);
         self.last_error = None;
@@ -1082,7 +1069,6 @@ impl CockpitShell {
             self.last_error = Some(err.to_string());
         } else {
             self.focus_handle.focus(window);
-            self.reschedule_deadline_timer_if_sooner(cx);
         }
         cx.notify();
     }
@@ -2634,23 +2620,11 @@ impl CockpitShell {
         else {
             return;
         };
-        if self.sidebar_mode != SidebarMode::Expanded {
-            match apply_sidebar_mode_transition(
-                &mut self.runtime,
-                &mut self.sidebar_mode,
-                &mut self.last_visible_sidebar_mode,
-                SidebarMode::Expanded,
-            ) {
-                Ok(_) => {
-                    self.last_error = None;
-                    self.finish_sidebar_mode_change(cx);
-                }
-                Err(err) => {
-                    self.last_error = Some(err.to_string());
-                    cx.notify();
-                    return;
-                }
-            }
+        if self.sidebar_mode != SidebarMode::Expanded
+            && !self.set_sidebar_mode(SidebarMode::Expanded, cx)
+        {
+            cx.notify();
+            return;
         }
         self.dismiss_transient_overlays();
         self.artifact_input.blur();
@@ -2859,27 +2833,41 @@ impl CockpitShell {
         self.reschedule_deadline_timer(cx);
     }
 
+    /// Applies `next_mode` via `apply_sidebar_mode_transition`, running shared side effects when the mode changed
+    /// and recording any backend error in `last_error` (`RULE-027`). Returns `true` on success.
+    fn set_sidebar_mode(&mut self, next_mode: SidebarMode, cx: &mut Context<Self>) -> bool {
+        match apply_sidebar_mode_transition(
+            &mut self.runtime,
+            &mut self.sidebar_mode,
+            &mut self.last_visible_sidebar_mode,
+            next_mode,
+        ) {
+            Ok(changed) => {
+                self.last_error = None;
+                if changed {
+                    self.finish_sidebar_mode_change(cx);
+                }
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                false
+            }
+        }
+    }
+
     /// Reconciles `sidebar_mode` and transient overlays after MCP `toggle_panel` or `set_layout` updates `PanelSlot::Sidebar` (`RULE-027`).
     fn sync_sidebar_side_effects(&mut self, cx: &mut Context<Self>) {
         let sidebar_visible = self
             .runtime
             .controller()
             .is_panel_visible(PanelSlot::Sidebar);
-        let mode_changed = sync_sidebar_mode_from_panel_visibility(
+        if sync_sidebar_mode_from_panel_visibility(
             sidebar_visible,
             &mut self.sidebar_mode,
             &mut self.last_visible_sidebar_mode,
-        );
-        if mode_changed {
+        ) {
             self.finish_sidebar_mode_change(cx);
-        } else {
-            dismiss_sidebar_overlays_for_mode(
-                self.sidebar_mode,
-                &mut self.keep_alive_popover_open,
-                &mut self.sidebar_rename,
-                &mut self.sidebar_context_menu,
-                &mut self.buddy_picker,
-            );
         }
     }
 
@@ -2887,20 +2875,8 @@ impl CockpitShell {
     /// expanding from `Hidden` if invoked while hidden.
     pub(crate) fn toggle_sidebar_condensed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next_mode = self.sidebar_mode.toggle_condensed();
-        match apply_sidebar_mode_transition(
-            &mut self.runtime,
-            &mut self.sidebar_mode,
-            &mut self.last_visible_sidebar_mode,
-            next_mode,
-        ) {
-            Ok(_) => {
-                self.last_error = None;
-                self.finish_sidebar_mode_change(cx);
-                self.focus_handle.focus(window);
-            }
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-            }
+        if self.set_sidebar_mode(next_mode, cx) {
+            self.focus_handle.focus(window);
         }
         cx.notify();
     }
@@ -2910,20 +2886,8 @@ impl CockpitShell {
     pub(crate) fn toggle_sidebar_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next_mode =
             toggle_sidebar_visibility_target(self.sidebar_mode, self.last_visible_sidebar_mode);
-        match apply_sidebar_mode_transition(
-            &mut self.runtime,
-            &mut self.sidebar_mode,
-            &mut self.last_visible_sidebar_mode,
-            next_mode,
-        ) {
-            Ok(_) => {
-                self.last_error = None;
-                self.finish_sidebar_mode_change(cx);
-                self.focus_handle.focus(window);
-            }
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-            }
+        if self.set_sidebar_mode(next_mode, cx) {
+            self.focus_handle.focus(window);
         }
         cx.notify();
     }
@@ -7067,8 +7031,26 @@ fn sync_sidebar_mode_from_panel_visibility(
     }
 }
 
-/// Dismisses incompatible Sidebar overlays for `mode`: `Hidden` closes all Sidebar overlays,
-/// `Condensed` closes inline rename and context menus while keeping re-anchorable popovers open, and `Expanded` keeps all open (`RULE-027`).
+/// Resets runtime panel visibility to `LayoutPreset::Default` and expands `(sidebar_mode, last_visible_sidebar_mode)` (`RULE-027`).
+fn apply_default_layout_reset<S: SessionBackend, T: TerminalBackend>(
+    runtime: &mut CockpitRuntime<S, T>,
+    sidebar_mode: &mut SidebarMode,
+    last_visible_sidebar_mode: &mut SidebarMode,
+) -> Result<JsonValue, ControlError> {
+    let layout =
+        apply_layout_to_runtime(runtime, Some(LayoutPreset::Default), None, None, None, None)?;
+    apply_sidebar_mode_transition(
+        runtime,
+        sidebar_mode,
+        last_visible_sidebar_mode,
+        SidebarMode::Expanded,
+    )?;
+    Ok(layout)
+}
+
+/// Dismisses incompatible Sidebar overlays after a `SidebarMode` transition (`RULE-027`):
+/// always clears `sidebar_context_menu` (anchored to stale pixel coordinates), closes `sidebar_rename`
+/// outside `Expanded`, and closes `keep_alive_popover_open` and `buddy_picker` when `Hidden`.
 fn dismiss_sidebar_overlays_for_mode(
     mode: SidebarMode,
     keep_alive_popover_open: &mut bool,
@@ -7076,42 +7058,18 @@ fn dismiss_sidebar_overlays_for_mode(
     sidebar_context_menu: &mut Option<(SessionId, Point<Pixels>)>,
     buddy_picker: &mut Option<BuddyCharacterPickerState>,
 ) {
+    *sidebar_context_menu = None;
     match mode {
         SidebarMode::Hidden => {
             *keep_alive_popover_open = false;
             *sidebar_rename = None;
-            *sidebar_context_menu = None;
             *buddy_picker = None;
         }
         SidebarMode::Condensed => {
             *sidebar_rename = None;
-            *sidebar_context_menu = None;
         }
         SidebarMode::Expanded => {}
     }
-}
-
-/// Clears Sidebar-anchored overlays whenever `sidebar_visible` is `false` (`RULE-027`).
-#[cfg(test)]
-fn dismiss_sidebar_overlays_if_hidden(
-    sidebar_visible: bool,
-    keep_alive_popover_open: &mut bool,
-    sidebar_rename: &mut Option<InlineSessionRename>,
-    sidebar_context_menu: &mut Option<(SessionId, Point<Pixels>)>,
-    buddy_picker: &mut Option<BuddyCharacterPickerState>,
-) {
-    let mode = if sidebar_visible {
-        SidebarMode::Expanded
-    } else {
-        SidebarMode::Hidden
-    };
-    dismiss_sidebar_overlays_for_mode(
-        mode,
-        keep_alive_popover_open,
-        sidebar_rename,
-        sidebar_context_menu,
-        buddy_picker,
-    );
 }
 
 /// Keyboard routing outcome while the floating Buddy character picker is open.
@@ -7431,8 +7389,12 @@ mod tests {
             anchor_y_px: 96.0,
         });
         let visible_after_collapse = runtime.toggle_panel(PanelSlot::Sidebar)?;
-        dismiss_sidebar_overlays_if_hidden(
-            visible_after_collapse,
+        dismiss_sidebar_overlays_for_mode(
+            if visible_after_collapse {
+                SidebarMode::Expanded
+            } else {
+                SidebarMode::Hidden
+            },
             &mut keep_alive_popover_open,
             &mut sidebar_rename,
             &mut sidebar_context_menu,
@@ -7478,8 +7440,12 @@ mod tests {
         );
 
         let visible_after_restore = runtime.toggle_panel(PanelSlot::Sidebar)?;
-        dismiss_sidebar_overlays_if_hidden(
-            visible_after_restore,
+        dismiss_sidebar_overlays_for_mode(
+            if visible_after_restore {
+                SidebarMode::Expanded
+            } else {
+                SidebarMode::Hidden
+            },
             &mut keep_alive_popover_open,
             &mut sidebar_rename,
             &mut sidebar_context_menu,
@@ -8054,6 +8020,107 @@ mod tests {
             &mut last_visible_sidebar_mode,
             expanded_target,
         )?);
+        assert_eq!(sidebar_mode, SidebarMode::Expanded);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+        let mut expanded_keep_alive = true;
+        let mut expanded_rename = None;
+        let mut expanded_context_menu = Some((s1, Point::new(px(30.0), px(72.0))));
+        let mut expanded_buddy_picker = Some(BuddyCharacterPickerState {
+            session_id: s1,
+            anchor_y_px: 120.0,
+        });
+        dismiss_sidebar_overlays_for_mode(
+            SidebarMode::Expanded,
+            &mut expanded_keep_alive,
+            &mut expanded_rename,
+            &mut expanded_context_menu,
+            &mut expanded_buddy_picker,
+        );
+        assert!(expanded_keep_alive);
+        assert!(expanded_context_menu.is_none());
+        assert!(expanded_buddy_picker.is_some());
+
+        assert!(!apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Expanded,
+        )?);
+        assert_eq!(sidebar_mode, SidebarMode::Expanded);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
+
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Condensed,
+        )?);
+        assert!(!apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Condensed,
+        )?);
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Hidden,
+        )?);
+        assert!(!apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Hidden,
+        )?);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Condensed);
+
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Expanded,
+        )?);
+        assert_eq!(sidebar_mode, SidebarMode::Expanded);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Condensed,
+        )?);
+        apply_default_layout_reset(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+        )
+        .map_err(|err| CoreError::backend("reset layout from condensed", err.to_string()))?;
+        assert_eq!(sidebar_mode, SidebarMode::Expanded);
+        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Condensed,
+        )?);
+        assert!(apply_sidebar_mode_transition(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+            SidebarMode::Hidden,
+        )?);
+        apply_default_layout_reset(
+            &mut runtime,
+            &mut sidebar_mode,
+            &mut last_visible_sidebar_mode,
+        )
+        .map_err(|err| CoreError::backend("reset layout from hidden", err.to_string()))?;
         assert_eq!(sidebar_mode, SidebarMode::Expanded);
         assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
         assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));

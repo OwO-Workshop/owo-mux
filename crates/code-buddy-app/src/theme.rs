@@ -4,6 +4,8 @@ use code_buddy_core::{RightDrawerTab, SidebarMode, TerminalRgb, ThemeColors};
 pub const SIDEBAR_WIDTH_PX: f32 = 264.0;
 /// Fixed Condensed icon-only Sessions rail width in logical pixels (60 px centers 44 px Buddy tiles with 8 px horizontal breathing room).
 pub const SIDEBAR_CONDENSED_WIDTH_PX: f32 = 60.0;
+/// Fixed width/size in logical pixels of centered Session tiles and stacked footer controls inside the 60 px Condensed rail (44 px fits a 32×32 Retina sprite plus 2 px status border with 8 px side gutters).
+pub const SIDEBAR_CONDENSED_TILE_SIZE_PX: f32 = 44.0;
 /// Maximum logical width in pixels of floating GPUI hover tooltips (240 px wraps descriptive copy into compact 1–2 line bubbles).
 pub const TOOLTIP_MAX_WIDTH_PX: f32 = 240.0;
 /// Font size in logical pixels for plain unbordered Sidebar Session status and inline telemetry text (10 px stays crisp at 2× Retina beneath 14 px titles).
@@ -97,6 +99,15 @@ pub const fn sidebar_width_px(mode: SidebarMode) -> f32 {
     }
 }
 
+/// Sanitizes a logical Sidebar width in pixels, returning `sidebar_width_px` when finite and `> 0.0`, or `0.0` otherwise (`RULE-027`).
+pub fn sanitize_sidebar_width_px(sidebar_width_px: f32) -> f32 {
+    if sidebar_width_px.is_finite() && sidebar_width_px > 0.0 {
+        sidebar_width_px
+    } else {
+        0.0
+    }
+}
+
 /// Returns the default logical width in pixels for a unified Right Drawer `tab`.
 pub const fn default_right_drawer_width_px(tab: RightDrawerTab) -> f32 {
     match tab {
@@ -125,11 +136,7 @@ pub fn clamp_right_drawer_width_px(
     if !viewport_width_px.is_finite() || viewport_width_px <= 0.0 {
         return desired.max(MIN_RIGHT_DRAWER_WIDTH_PX);
     }
-    let sidebar_span = if sidebar_width_px.is_finite() && sidebar_width_px > 0.0 {
-        sidebar_width_px
-    } else {
-        0.0
-    };
+    let sidebar_span = sanitize_sidebar_width_px(sidebar_width_px);
     let max_drawer = (viewport_width_px - sidebar_span - MIN_TERMINAL_WIDTH_PX).max(0.0);
     let min_drawer = MIN_RIGHT_DRAWER_WIDTH_PX.min(max_drawer);
     desired.clamp(min_drawer, max_drawer)
@@ -367,9 +374,15 @@ mod tests {
     fn sidebar_width_px_maps_all_three_sidebar_modes() {
         assert_eq!(SIDEBAR_WIDTH_PX, 264.0);
         assert_eq!(SIDEBAR_CONDENSED_WIDTH_PX, 60.0);
+        assert_eq!(SIDEBAR_CONDENSED_TILE_SIZE_PX, 44.0);
         assert_eq!(sidebar_width_px(SidebarMode::Expanded), 264.0);
         assert_eq!(sidebar_width_px(SidebarMode::Condensed), 60.0);
         assert_eq!(sidebar_width_px(SidebarMode::Hidden), 0.0);
+        assert_eq!(sanitize_sidebar_width_px(SIDEBAR_WIDTH_PX), 264.0);
+        assert_eq!(sanitize_sidebar_width_px(SIDEBAR_CONDENSED_WIDTH_PX), 60.0);
+        for invalid in [0.0, -0.0, -10.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(sanitize_sidebar_width_px(invalid), 0.0);
+        }
     }
 
     #[test]
@@ -526,6 +539,33 @@ mod tests {
                 SIDEBAR_WIDTH_PX,
             ),
             wide_max_with_sidebar
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                wide_max_condensed - 1.0,
+                RightDrawerTab::Artifact,
+                DEFAULT_WINDOW_WIDTH_PX,
+                SIDEBAR_CONDENSED_WIDTH_PX,
+            ),
+            wide_max_condensed - 1.0
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                wide_max_condensed,
+                RightDrawerTab::Artifact,
+                DEFAULT_WINDOW_WIDTH_PX,
+                SIDEBAR_CONDENSED_WIDTH_PX,
+            ),
+            wide_max_condensed
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                wide_max_condensed + 1.0,
+                RightDrawerTab::Artifact,
+                DEFAULT_WINDOW_WIDTH_PX,
+                SIDEBAR_CONDENSED_WIDTH_PX,
+            ),
+            wide_max_condensed
         );
         assert_eq!(
             clamp_right_drawer_width_px(
