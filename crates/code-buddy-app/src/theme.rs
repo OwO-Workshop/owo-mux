@@ -50,6 +50,8 @@ pub const TERMINAL_CONTEXT_MENU_ROW_HEIGHT_PX: f32 = 26.0;
 pub const TERMINAL_CONTEXT_MENU_SEPARATOR_HEIGHT_PX: f32 = 9.0;
 /// Vertical chrome height (`py_1` padding plus 1 px top/bottom border) around floating context menu items (8 px padding plus 2 px border).
 pub const TERMINAL_CONTEXT_MENU_VERTICAL_PADDING_PX: f32 = 10.0;
+/// Approximate height of the three-item Sidebar Session context menu (`Rename` / `Change Character…` / `Close`) used for viewport edge clamping (three 28 px rows plus 16 px padding/border).
+pub const SIDEBAR_CONTEXT_MENU_HEIGHT_PX: f32 = 100.0;
 /// Minimum margin from window edges when clamping floating terminal context menus (8 px keeps drop shadow visible).
 pub const TERMINAL_CONTEXT_MENU_MARGIN_PX: f32 = 8.0;
 

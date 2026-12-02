@@ -3695,7 +3695,7 @@ pub struct HealthReport {
     pub pid: Option<u32>,
     /// Resolved control Unix domain socket path probed.
     pub socket_path: String,
-    /// Milliseconds elapsed since the last GPUI `poll_task` heartbeat when known.
+    /// Milliseconds elapsed since the last GPUI UI-loop heartbeat when known.
     pub heartbeat_age_ms: Option<u64>,
     /// Whether the live control socket has `orchestrate` tools enabled.
     pub allow_orchestrate: Option<bool>,
@@ -3870,7 +3870,7 @@ pub fn evaluate_ui_heartbeat(
     (status, Some(age_ms))
 }
 
-/// Lock-free GPUI main-thread heartbeat tracker shared between `CockpitShell::poll_task` and
+/// Lock-free GPUI main-thread heartbeat tracker shared between `CockpitShell`'s UI loop and
 /// the `control.sock` client thread (`PROG-013`, `PROG-077`).
 ///
 /// Tracks presence explicitly with `has_beat: AtomicBool` so `0` is never overloaded as a magic

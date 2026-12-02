@@ -311,3 +311,18 @@ fn sample_wasm_and_html_artifacts_materialize_and_serve_valid_assets()
     assert_eq!(svg.header("content-type"), Some("image/svg+xml"));
     Ok(())
 }
+
+#[test]
+fn idle_blocking_accept_shuts_down_promptly_on_drop() -> Result<(), Box<dyn std::error::Error>> {
+    let server = ArtifactServer::start()?;
+    let addr = server.listen_address();
+    let drop_start = std::time::Instant::now();
+    drop(server);
+    let elapsed = drop_start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "expected blocking ArtifactServer::drop self-connect wake to finish quickly, took {elapsed:?}"
+    );
+    assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err());
+    Ok(())
+}

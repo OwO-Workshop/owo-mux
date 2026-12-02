@@ -67,6 +67,28 @@ pub trait SessionBackend {
     /// Drains pending output, exit, or error events from active Sessions.
     fn poll_events(&mut self) -> Vec<SessionOutputEvent>;
 
+    /// Drains pending events while prioritizing `active_session` to prevent background head-of-line blocking.
+    fn poll_events_prioritized(
+        &mut self,
+        _active_session: Option<SessionId>,
+    ) -> Vec<SessionOutputEvent> {
+        self.poll_events()
+    }
+
+    /// Records that `session_id` emitted an authoritative OSC 7 working directory update at `now_ms`.
+    fn notify_osc7_working_directory(
+        &mut self,
+        _session_id: SessionId,
+        _working_directory: &str,
+        _now_ms: u64,
+    ) {
+    }
+
+    /// Returns `true` when background probes refreshed cached liveness or cwd metadata since the last poll.
+    fn take_metadata_dirty(&mut self) -> bool {
+        false
+    }
+
     /// Inspects OS-level foreground process liveness (`tcgetpgrp` / remote `tmux`) when supported.
     fn session_liveness(&self, _session_id: SessionId) -> Option<SessionProcessLiveness> {
         None

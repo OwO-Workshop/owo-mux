@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use code_buddy_core::{
     ActiveRepoResolution, AmbientSliverState, ArtifactResolver, ArtifactStateSnapshot,
-    ArtifactTarget, ClickCursorTrigger, CockpitController, CockpitRuntime, CockpitStateSnapshot,
-    CodeBuddyConfig, ControlCommand, ControlError, CoreError, CycleDirection,
+    ArtifactTarget, BuddySpecies, ClickCursorTrigger, CockpitController, CockpitRuntime,
+    CockpitStateSnapshot, CodeBuddyConfig, ControlCommand, ControlError, CoreError, CycleDirection,
     DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget, Host,
     HostConnectionStatus, HostId, HostKind, JsonValue, KeepAliveController, KeyModifiers,
     LayoutPreset, McpConfig, McpPolicy, PanelSlot, PersistedSession, PopoverAction,
@@ -46,12 +46,15 @@ use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped
 use crate::gh_tickets::load_tickets_config;
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
-use crate::macos_power::MacOsPowerAssertion;
+use crate::macos_power::{MacOsPowerAssertion, probe_macos_power_environment};
+use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
 use crate::panels::{
     AmbientFooterProps, AmbientSliverHost, ArtifactInputAction, ArtifactInputState,
-    ArtifactPanelHost, BuddiesSliverState, KeepAlivePanelProps, RightDrawerProps,
-    SidebarRestoreChipState, TicketsPanelState, render_ambient_sliver, render_keep_alive_popover,
-    render_right_drawer, render_sidebar_panel, render_sidebar_restore_chip,
+    ArtifactPanelHost, BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
+    KeepAlivePanelProps, RightDrawerProps, SidebarRestoreChipState, TicketsPanelState,
+    render_ambient_sliver, render_buddy_character_picker, render_keep_alive_popover,
+    render_right_drawer, render_sidebar_panel, render_sidebar_restore_chip, select_buddy_species,
+    toggle_buddy_character_picker,
 };
 use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
@@ -60,25 +63,32 @@ use crate::remote_tmux::{
 use crate::sidebar_rename::{InlineRenameOutcome, InlineSessionRename};
 use crate::terminal_canvas::{
     TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, TerminalContextMenuState, TerminalSelectionState,
-    clamp_context_menu_origin, clamp_context_menu_origin_with_size,
-    compute_terminal_size_from_pixels, estimate_terminal_context_menu_height, measure_cell_width,
-    paint_terminal_snapshot, resolve_cmd_click_open_url, resolve_cmd_shift_c_copy_text,
-    resolve_selected_copy_text,
+    clamp_menu_origin, compute_terminal_size_from_pixels, estimate_terminal_context_menu_height,
+    measure_cell_width, paint_terminal_snapshot, resolve_cmd_click_open_url,
+    resolve_cmd_shift_c_copy_text, resolve_selected_copy_text,
 };
 use crate::theme::{
-    ResizeDividerMouseDownOutcome, RightPanelResizeState, TERMINAL_CONTEXT_MENU_WIDTH_PX,
-    TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX, terminal_selection_colors,
+    ResizeDividerMouseDownOutcome, RightPanelResizeState, SIDEBAR_CONTEXT_MENU_HEIGHT_PX,
+    TERMINAL_CONTEXT_MENU_WIDTH_PX, TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX,
+    terminal_selection_colors,
 };
+use crate::wakeup::{WakeupSignal, wakeup_channel};
 use crate::worktree_dispatch::{
     build_dispatch_spawn_command, discover_git_repo_from_dir, discover_remote_git_repo_from_dir,
     prepare_worktree_for_host,
 };
 use crate::{JumpNextAttention, LaunchOptions, ResetLayout};
 
-/// Poll interval for draining live PTY output into the GPUI Metal surface (~60 Hz).
-const PTY_POLL_INTERVAL: Duration = Duration::from_millis(16);
-/// Number of 16 ms PTY poll ticks between live AC/battery and external-display probes (~2 seconds).
-const POWER_ENV_POLL_INTERVAL_TICKS: u32 = 125;
+/// Maximum idle sleep between `UiHeartbeat` refreshes (0.5 Hz, well inside `health`'s 5 s stall threshold).
+const UI_HEARTBEAT_IDLE_INTERVAL_MS: u64 = 2_000;
+/// Interval in milliseconds between background IOKit AC/battery and display probes while Keep Alive or its popover is active.
+const POWER_ENV_PROBE_INTERVAL_MS: u64 = 2_000;
+/// Minimum non-zero sleep duration in milliseconds when scheduling the deadline timer task.
+const MIN_DEADLINE_SLEEP_MS: u64 = 1;
+/// Coalescing yield interval (~30 Hz) between occluded/background PTY burst drains so AppKit and `control.sock` stay responsive.
+const OCCLUDED_BURST_COALESCE_INTERVAL: Duration = Duration::from_millis(33);
+/// Maximum age of an armed `on_next_frame` drain before treating `CVDisplayLink` as paused (occluded/lid-closed/headless).
+const FRAME_DRAIN_STALE_TIMEOUT: Duration = Duration::from_millis(25);
 /// Initial terminal grid columns before the first GPUI layout measurement arrives.
 const INITIAL_TERMINAL_COLS: u16 = 100;
 /// Initial terminal grid rows before the first GPUI layout measurement arrives.
@@ -137,8 +147,10 @@ pub struct CockpitShell {
     keep_alive_popover_open: bool,
     /// Latest IOKit power/display probe error displayed inside the Keep Alive popover.
     keep_alive_error: Option<String>,
-    /// Counter of 16 ms PTY poll ticks elapsed since the last ~2 s power/display environment probe.
-    power_poll_ticks: u32,
+    /// Next monotonic millisecond deadline for a background Keep Alive power/display probe, or `None` when inactive.
+    next_power_probe_ms: Option<u64>,
+    /// Guards against overlapping background IOKit/CoreGraphics power probes.
+    power_probe_in_flight: bool,
     /// GPUI focus handle kept on the shell root so terminal keystrokes and shortcuts route reliably.
     focus_handle: FocusHandle,
     /// Cached `TerminalSnapshot` for the active Session, refreshed only when `snapshot_dirty` or resized.
@@ -151,6 +163,8 @@ pub struct CockpitShell {
     sidebar_rename: Option<InlineSessionRename>,
     /// Active right-click context menu target and window coordinates for a Sidebar Session row, if any.
     sidebar_context_menu: Option<(SessionId, Point<Pixels>)>,
+    /// Active floating Buddy character picker targeting a Sidebar Session row, if any.
+    buddy_picker: Option<BuddyCharacterPickerState>,
     /// Resolved path to `~/Library/Application Support/code-buddy/sessions.json`, if `$HOME` is set.
     sessions_state_path: Option<PathBuf>,
     /// Persisted local/remote `tmux` Session metadata waiting to re-associate as `drain_discovered_panes()` adopts live panes.
@@ -187,7 +201,7 @@ pub struct CockpitShell {
     tickets: TicketsPanelState,
     /// Parsed `[[hosts]]` SSH configs indexed by `HostId` for remote git probes and worktree dispatch.
     remote_host_configs: HashMap<HostId, RemoteHostConfig>,
-    /// Last observed `(active_session_id, host_id, normalized_cwd)` used to short-circuit idle 60 Hz repo syncs.
+    /// Last observed `(active_session_id, host_id, normalized_cwd)` used to short-circuit redundant repo syncs.
     last_active_session_cwd: Option<(SessionId, HostId, Option<String>)>,
     /// Currently active named `ThemePreset` (`Midnight`, `Dusk`, etc.) exposed to MCP customization.
     theme_preset: ThemePreset,
@@ -207,7 +221,7 @@ pub struct CockpitShell {
     pending_terminal_focus: bool,
     /// Handle to the shell's GPUI window used to bring Code Buddy to the macOS foreground on demand.
     window_handle: AnyWindowHandle,
-    /// Shared lock-free UI loop heartbeat updated every poll tick so `control.sock` health probes never block on GPUI.
+    /// Shared lock-free UI loop heartbeat updated on wakeups and deadline ticks so `control.sock` health probes never block on GPUI.
     ui_heartbeat: Arc<UiHeartbeat>,
     /// Receiving end of control commands forwarded from `UnixControlListener`.
     control_rx: Option<mpsc::Receiver<PendingControlRequest>>,
@@ -217,10 +231,24 @@ pub struct CockpitShell {
     started_at: Instant,
     /// GPUI window-activation observer subscription kept alive for the lifetime of the shell.
     _activation_subscription: Subscription,
-    /// Background 60 Hz polling task draining PTYs, remote tmux, control commands, and Buddy animations.
-    _poll_task: Task<()>,
-    /// Background 350 ms polling task checking local Artifact HTML/WASM files for hot-reload changes.
-    _hot_reload_task: Task<()>,
+    /// Shared coalescing wakeup signal passed to PTY and `tmux -C` reader/worker threads.
+    pty_wakeup_signal: WakeupSignal,
+    /// Monotonic generation bumped on window deactivation so stale `on_next_frame` callbacks become no-ops.
+    frame_drain_generation: u64,
+    /// Generation and arming timestamp of the currently armed `CVDisplayLink` `on_next_frame` drain, if any.
+    active_frame_drain: Option<(u64, Instant)>,
+    /// `true` when additional PTY/tmux wakeups arrived while a frame drain was already armed.
+    pty_drain_pending_for_frame: bool,
+    /// Currently scheduled monotonic millisecond target of `deadline_timer_task`, if any.
+    scheduled_deadline_ms: Option<u64>,
+    /// Event-driven task waking immediately on PTY/tmux output, exit, discovery, or metadata updates.
+    _pty_wakeup_task: Task<()>,
+    /// Event-driven task waking immediately on `control.sock` JSON-RPC requests.
+    _control_wakeup_task: Task<()>,
+    /// Sleep-until-next-deadline timer task driving Buddy frame boundaries, silence/telemetry timers, debounced saves, power probes, and idle heartbeats.
+    deadline_timer_task: Option<Task<()>>,
+    /// Lazy 350 ms background hot-reload task active ONLY while a local HTML/WASM Artifact is mounted.
+    hot_reload_task: Option<Task<()>>,
 }
 
 impl CockpitShell {
@@ -230,7 +258,7 @@ impl CockpitShell {
     }
 
     /// Initializes the desktop shell, restores persisted local Sessions (or spawns a default local PTY Session),
-    /// starts the `0o600` control Unix domain socket listener, and starts PTY polling.
+    /// starts the `0o600` control Unix domain socket listener, and arms event-driven PTY/control wakeups and deadline timers.
     pub fn new_with_options(
         options: LaunchOptions,
         window: &mut Window,
@@ -250,9 +278,14 @@ impl CockpitShell {
                 CodeBuddyConfig::default()
             }
         };
+        let (pty_wakeup_signal, pty_wakeup_rx) = wakeup_channel();
+        let (control_wakeup_signal, control_wakeup_rx) = wakeup_channel();
         let local_host_config = loaded_config.resolved_local_host();
         let local_host = local_host_config.to_host();
-        let local_backend = LocalSessionBackend::from_config(&local_host_config);
+        let local_backend = LocalSessionBackend::from_config_with_wakeup(
+            &local_host_config,
+            pty_wakeup_signal.clone(),
+        );
         let multi_backend =
             MultiHostSessionBackend::with_local_backend(local_host.id.clone(), local_backend);
         let mut runtime = CockpitRuntime::new(
@@ -267,7 +300,10 @@ impl CockpitShell {
             let host = remote_host_config.to_host();
             let host_id = host.id.clone();
             // Construct remote backend BEFORE registering Host in controller (PROG-064).
-            let remote_backend = match RemoteTmuxSessionBackend::new(remote_host_config.clone()) {
+            let remote_backend = match RemoteTmuxSessionBackend::new_with_wakeup(
+                remote_host_config.clone(),
+                pty_wakeup_signal.clone(),
+            ) {
                 Ok(backend) => backend,
                 Err(err) => {
                     if last_error.is_none() {
@@ -334,74 +370,82 @@ impl CockpitShell {
             if !is_active {
                 shell.terminal_selection.end_interaction();
                 shell.sidebar_context_menu = None;
+                shell.buddy_picker = None;
                 if shell.right_drawer_resize.end_drag() {
                     shell.artifact_panel.invalidate_bounds();
+                }
+                shell.frame_drain_generation = shell.frame_drain_generation.wrapping_add(1);
+                shell.active_frame_drain = None;
+                if shell.pty_drain_pending_for_frame {
+                    shell.pty_drain_pending_for_frame = false;
+                    shell.pty_wakeup_signal.signal();
                 }
             }
             if let Err(err) = shell.runtime.set_window_focused(is_active) {
                 shell.last_error = Some(err.to_string());
             }
+            shell.reschedule_deadline_timer(cx);
             cx.notify();
         });
 
-        let poll_task = cx.spawn(async move |this, cx| {
+        let pty_wakeup_for_task = pty_wakeup_signal.clone();
+        let pty_wakeup_task = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(PTY_POLL_INTERVAL).await;
+                pty_wakeup_rx.wait().await;
+                let step = this.update(cx, |shell, cx| {
+                    shell.ui_heartbeat.record_now();
+                    let frame_drain_fresh =
+                        shell.active_frame_drain.is_some_and(|(_, armed_at)| {
+                            armed_at.elapsed() < FRAME_DRAIN_STALE_TIMEOUT
+                        });
+                    if shell.window_is_active && frame_drain_fresh {
+                        shell.pty_drain_pending_for_frame = true;
+                        return None;
+                    }
+                    shell.active_frame_drain = None;
+                    let drained_any = shell.drain_pty_events_and_side_effects(cx);
+                    if shell.window_is_active && drained_any {
+                        let generation = shell.frame_drain_generation;
+                        shell.active_frame_drain = Some((generation, Instant::now()));
+                        Some(generation)
+                    } else {
+                        None
+                    }
+                });
+                let Ok(frame_to_arm) = step else {
+                    break;
+                };
+                if let Some(generation) = frame_to_arm {
+                    let frame_entity = this.clone();
+                    let frame_wakeup = pty_wakeup_for_task.clone();
+                    if let Err(err) = window_handle.update(cx, |_root, window, _cx| {
+                        arm_next_frame_drain(window, frame_entity, frame_wakeup, generation);
+                    }) {
+                        eprintln!("code-buddy failed to arm next-frame PTY drain: {err}");
+                        let _ = this.update(cx, |shell, _cx| {
+                            if shell
+                                .active_frame_drain
+                                .is_some_and(|(active_gen, _)| active_gen == generation)
+                            {
+                                shell.active_frame_drain = None;
+                            }
+                        });
+                    }
+                } else if pty_wakeup_for_task.is_pending() {
+                    // Yield between occluded/background PTY burst drains so AppKit and `control.sock` stay responsive.
+                    cx.background_executor()
+                        .timer(OCCLUDED_BURST_COALESCE_INTERVAL)
+                        .await;
+                }
+            }
+        });
+
+        let control_wakeup_task = cx.spawn(async move |this, cx| {
+            loop {
+                control_wakeup_rx.wait().await;
                 let keep_running = this.update(cx, |shell, cx| {
                     shell.ui_heartbeat.record_now();
-                    let mut should_notify = false;
-                    let now_ms = shell.elapsed_ms();
-                    match shell.poll_and_adopt_remote_events(now_ms) {
-                        Ok(true) => {
-                            shell.snapshot_dirty = true;
-                            should_notify = true;
-                            shell.check_sessions_cwd_dirty(now_ms);
-                        }
-                        Ok(false) => {}
-                        Err(err) => {
-                            shell.snapshot_dirty = true;
-                            shell.last_error = Some(err.to_string());
-                            should_notify = true;
-                            shell.check_sessions_cwd_dirty(now_ms);
-                        }
-                    }
-
-                    shell.flush_debounced_sessions_if_due(now_ms);
-
-                    if let Some(clipboard_text) = shell.runtime.take_pending_clipboard_write() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(clipboard_text));
-                    }
-
-                    if shell.sync_active_session_repo_if_cwd_changed(cx) {
-                        should_notify = true;
-                    }
-
-                    if shell.keep_alive.is_enabled() || shell.keep_alive_popover_open {
-                        // Clamp tick counter at u32::MAX so the >= threshold check still fires without overflowing.
-                        shell.power_poll_ticks = shell.power_poll_ticks.saturating_add(1);
-                        if shell.power_poll_ticks >= POWER_ENV_POLL_INTERVAL_TICKS {
-                            shell.power_poll_ticks = 0;
-                            if shell.poll_keep_alive_environment() {
-                                should_notify = true;
-                            }
-                        }
-                    } else {
-                        shell.power_poll_ticks = 0;
-                    }
-
                     if shell.drain_control_commands(cx) {
-                        should_notify = true;
-                    }
-
-                    if shell.buddies.poll_frame_changed_if_visible(
-                        shell.runtime.controller(),
-                        shell.window_is_active,
-                        now_ms,
-                    ) {
-                        should_notify = true;
-                    }
-
-                    if should_notify {
                         cx.notify();
                     }
                 });
@@ -411,42 +455,11 @@ impl CockpitShell {
             }
         });
 
-        let hot_reload_task = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(ARTIFACT_HOT_RELOAD_INTERVAL)
-                    .await;
-                let handle =
-                    match this.update(cx, |shell, _cx| shell.artifact_panel.hot_reload_handle()) {
-                        Ok(handle) => handle,
-                        Err(_) => break,
-                    };
-                let Some(handle) = handle else {
-                    continue;
-                };
-                let poll_outcome = cx
-                    .background_executor()
-                    .spawn(async move { handle.poll_hot_reload() })
-                    .await;
-                let update_result = match poll_outcome {
-                    Ok(Some(new_revision)) => this.update(cx, |shell, cx| {
-                        shell.artifact_panel.apply_hot_reload(new_revision);
-                        cx.notify();
-                    }),
-                    Ok(None) => Ok(()),
-                    Err(err) => this.update(cx, |shell, cx| {
-                        shell.artifact_panel.set_error(err.to_string());
-                        cx.notify();
-                    }),
-                };
-                if update_result.is_err() {
-                    break;
-                }
-            }
-        });
-
-        let (control_rx, control_listener, control_error) =
-            start_control_socket_listener(&options, Arc::clone(&ui_heartbeat));
+        let (control_rx, control_listener, control_error) = start_control_socket_listener(
+            &options,
+            Arc::clone(&ui_heartbeat),
+            control_wakeup_signal,
+        );
         if let Some(err_msg) = control_error {
             eprintln!("code-buddy control socket startup error: {err_msg}");
             if last_error.is_none() {
@@ -465,13 +478,15 @@ impl CockpitShell {
             keep_alive,
             keep_alive_popover_open: false,
             keep_alive_error: None,
-            power_poll_ticks: 0,
+            next_power_probe_ms: None,
+            power_probe_in_flight: false,
             focus_handle,
             cached_snapshot: None,
             snapshot_dirty: true,
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             sidebar_rename: None,
             sidebar_context_menu: None,
+            buddy_picker: None,
             sessions_state_path,
             pending_remote_sessions,
             pruned_remote_hosts: HashSet::new(),
@@ -505,11 +520,213 @@ impl CockpitShell {
             _control_listener: control_listener,
             started_at: Instant::now(),
             _activation_subscription: activation_subscription,
-            _poll_task: poll_task,
-            _hot_reload_task: hot_reload_task,
+            pty_wakeup_signal,
+            frame_drain_generation: 0,
+            active_frame_drain: None,
+            pty_drain_pending_for_frame: false,
+            scheduled_deadline_ms: None,
+            _pty_wakeup_task: pty_wakeup_task,
+            _control_wakeup_task: control_wakeup_task,
+            deadline_timer_task: None,
+            hot_reload_task: None,
         };
+        shell.reschedule_deadline_timer(cx);
+        shell.pty_wakeup_signal.signal();
         shell.refresh_tickets(cx);
         shell
+    }
+
+    /// Pumps runtime/remote events, debounced session saves, OSC 52 clipboard writes, and active repo sync (`RULE-027`).
+    fn pump_runtime_and_side_effects(&mut self, now_ms: u64, cx: &mut Context<Self>) -> bool {
+        let mut should_notify = false;
+        match self.poll_and_adopt_remote_events(now_ms) {
+            Ok(true) => {
+                self.snapshot_dirty = true;
+                should_notify = true;
+                self.check_sessions_cwd_dirty(now_ms);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.snapshot_dirty = true;
+                self.last_error = Some(err.to_string());
+                should_notify = true;
+                self.check_sessions_cwd_dirty(now_ms);
+            }
+        }
+
+        self.flush_debounced_sessions_if_due(now_ms);
+
+        if let Some(clipboard_text) = self.runtime.take_pending_clipboard_write() {
+            cx.write_to_clipboard(ClipboardItem::new_string(clipboard_text));
+        }
+
+        if self.sync_active_session_repo_if_cwd_changed(cx) {
+            should_notify = true;
+        }
+
+        should_notify
+    }
+
+    /// Drains live PTY/tmux output, clipboard writes, repo sync, and debounced session saves in one coalesced pass.
+    fn drain_pty_events_and_side_effects(&mut self, cx: &mut Context<Self>) -> bool {
+        let now_ms = self.elapsed_ms();
+        let should_notify = self.pump_runtime_and_side_effects(now_ms, cx);
+        self.reschedule_deadline_timer_if_sooner(cx);
+        if should_notify {
+            cx.notify();
+        }
+        should_notify
+    }
+
+    /// Computes the earliest upcoming monotonic millisecond deadline for Buddy frames, runtime timers, debounced saves, power probes, or idle heartbeat.
+    fn compute_next_deadline_ms(&self, now_ms: u64) -> u64 {
+        let buddy_deadline = self.buddies.next_frame_deadline_ms(
+            self.runtime.controller(),
+            self.window_is_active,
+            self.buddy_picker,
+            now_ms,
+        );
+        let runtime_deadline = self.runtime.next_timer_deadline_ms(now_ms);
+        let sessions_flush_deadline = self
+            .sessions_cwd_dirty_since_ms
+            .map(|since| since.saturating_add(SESSIONS_CWD_SAVE_DEBOUNCE_MS));
+        let power_probe_deadline = if self.keep_alive.is_enabled() || self.keep_alive_popover_open {
+            self.next_power_probe_ms
+        } else {
+            None
+        };
+        compute_next_shell_deadline_ms(
+            now_ms,
+            buddy_deadline,
+            runtime_deadline,
+            sessions_flush_deadline,
+            power_probe_deadline,
+        )
+    }
+
+    /// Re-arms `deadline_timer_task` only when a newly active timer deadline precedes the currently scheduled wakeup.
+    fn reschedule_deadline_timer_if_sooner(&mut self, cx: &mut Context<Self>) {
+        let now_ms = self.elapsed_ms();
+        let desired_deadline = self.compute_next_deadline_ms(now_ms);
+        if self
+            .scheduled_deadline_ms
+            .is_none_or(|scheduled| desired_deadline < scheduled)
+        {
+            self.arm_deadline_timer(now_ms, desired_deadline, cx);
+        }
+    }
+
+    /// Recomputes and arms `deadline_timer_task` for the exact next due deadline.
+    fn reschedule_deadline_timer(&mut self, cx: &mut Context<Self>) {
+        let now_ms = self.elapsed_ms();
+        let desired_deadline = self.compute_next_deadline_ms(now_ms);
+        self.arm_deadline_timer(now_ms, desired_deadline, cx);
+    }
+
+    /// Spawns a single sleep-until-deadline timer task waking at `target_deadline_ms` without fixed-rate polling.
+    fn arm_deadline_timer(&mut self, now_ms: u64, target_deadline_ms: u64, cx: &mut Context<Self>) {
+        self.scheduled_deadline_ms = Some(target_deadline_ms);
+        let sleep_ms = target_deadline_ms
+            .saturating_sub(now_ms)
+            .max(MIN_DEADLINE_SLEEP_MS);
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(sleep_ms))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.scheduled_deadline_ms = None;
+                shell.run_deadline_tick(cx);
+            });
+        });
+        self.deadline_timer_task = Some(task);
+    }
+
+    /// Executes due timer work (Buddy frame boundary, silence/telemetry timers, debounced saves, off-thread power probes, heartbeat) and schedules the next exact deadline.
+    fn run_deadline_tick(&mut self, cx: &mut Context<Self>) {
+        self.ui_heartbeat.record_now();
+        if self
+            .active_frame_drain
+            .is_some_and(|(_, armed_at)| armed_at.elapsed() >= FRAME_DRAIN_STALE_TIMEOUT)
+        {
+            self.active_frame_drain = None;
+        }
+        let now_ms = self.elapsed_ms();
+        let mut should_notify = self.pump_runtime_and_side_effects(now_ms, cx);
+
+        if self.keep_alive.is_enabled() || self.keep_alive_popover_open {
+            if self
+                .next_power_probe_ms
+                .is_none_or(|deadline| now_ms >= deadline)
+            {
+                self.trigger_keep_alive_environment_probe(cx);
+            }
+        } else {
+            self.next_power_probe_ms = None;
+        }
+
+        if self.buddies.poll_frame_changed_if_visible(
+            self.runtime.controller(),
+            self.window_is_active,
+            self.buddy_picker,
+            now_ms,
+        ) {
+            should_notify = true;
+        }
+
+        if should_notify {
+            cx.notify();
+        }
+
+        self.reschedule_deadline_timer(cx);
+    }
+
+    /// Starts the 350 ms background Artifact hot-reload task ONLY while a local Artifact is mounted, cancelling it otherwise.
+    fn sync_artifact_hot_reload_task(&mut self, cx: &mut Context<Self>) {
+        let has_local_artifact = self.artifact_panel.hot_reload_handle().is_some();
+        if !has_local_artifact {
+            self.hot_reload_task = None;
+            return;
+        }
+        if self.hot_reload_task.is_some() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(ARTIFACT_HOT_RELOAD_INTERVAL)
+                    .await;
+                let handle =
+                    match this.update(cx, |shell, _cx| shell.artifact_panel.hot_reload_handle()) {
+                        Ok(Some(handle)) => handle,
+                        Ok(None) | Err(_) => break,
+                    };
+                let poll_outcome = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+                        handle.poll_hot_reload()
+                    })
+                    .await;
+                let update_result = match poll_outcome {
+                    Ok(Some(new_revision)) => this.update(cx, |shell, cx| {
+                        shell.artifact_panel.apply_hot_reload(new_revision);
+                        cx.notify();
+                    }),
+                    Ok(None) => Ok(()),
+                    Err(err) => this.update(cx, |shell, cx| {
+                        shell.artifact_panel.set_error(err.to_string());
+                        cx.notify();
+                    }),
+                };
+                if update_result.is_err() {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |shell, _cx| {
+                shell.hot_reload_task = None;
+            });
+        });
+        self.hot_reload_task = Some(task);
     }
 
     /// Adopts newly discovered local/remote `tmux` panes in saved order (rolling back on bind failure) and pumps all Session events at `now_ms`.
@@ -729,7 +946,7 @@ impl CockpitShell {
     ///
     /// Defers `cx.activate(true)` (`[NSApp activateIgnoringOtherApps:YES]`) onto the next foreground
     /// turn after `window_handle.update` returns so synchronous AppKit `windowDidBecomeKey:` callbacks
-    /// never re-enter GPUI while `AppCell` is mutably borrowed by `poll_task`.
+    /// never re-enter GPUI while `AppCell` is mutably borrowed by the event loop.
     fn activate_foreground_window(&mut self, cx: &mut Context<Self>) -> Result<(), ControlError> {
         self.ensure_window_activatable(cx)?;
         let focus_handle = self.focus_handle.clone();
@@ -751,11 +968,12 @@ impl CockpitShell {
         Ok(())
     }
 
-    /// Dismisses transient Sidebar overlays (Keep Alive popover, inline rename, and context menu) (`RULE-027`).
+    /// Dismisses transient Sidebar overlays (Keep Alive popover, Buddy character picker, inline rename, and context menu) (`RULE-027`).
     fn dismiss_sidebar_overlays(&mut self) {
         self.keep_alive_popover_open = false;
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
+        self.buddy_picker = None;
     }
 
     /// Resets Panel visibility to `LayoutPreset::Default`, restores default right-drawer widths, and clears transient overlays and `last_error` (`RULE-027`).
@@ -781,6 +999,7 @@ impl CockpitShell {
             self.last_error = Some(err.to_string());
         } else {
             self.focus_handle.focus(window);
+            self.reschedule_deadline_timer_if_sooner(cx);
         }
         cx.notify();
     }
@@ -814,6 +1033,9 @@ impl CockpitShell {
             }
             ui_changed |=
                 self.execute_control_command(request.command, request.reply, request.timed_out, cx);
+        }
+        if ui_changed {
+            self.reschedule_deadline_timer_if_sooner(cx);
         }
         ui_changed
     }
@@ -967,6 +1189,7 @@ impl CockpitShell {
                     self.artifact_panel.set_error(err.to_string());
                     return (Err(ControlError::Core(err)), true);
                 }
+                self.sync_artifact_hot_reload_task(cx);
                 self.artifact_panel.set_custom_title(title);
                 if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
                     return (Err(ControlError::Core(err)), true);
@@ -1017,6 +1240,7 @@ impl CockpitShell {
                         self.artifact_panel.set_error(err.to_string());
                         return (Err(ControlError::Core(err)), true);
                     }
+                    self.sync_artifact_hot_reload_task(cx);
                     self.artifact_panel
                         .set_custom_title(Some(display_title.clone()));
                     if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
@@ -1065,6 +1289,7 @@ impl CockpitShell {
                         self.artifact_panel.set_error(err.to_string());
                         return (Err(ControlError::Core(err)), true);
                     }
+                    self.sync_artifact_hot_reload_task(cx);
                     self.artifact_panel.set_custom_title(Some(registered.title));
                     if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
                         return (Err(ControlError::Core(err)), true);
@@ -1142,9 +1367,9 @@ impl CockpitShell {
                     false,
                 )
             }
-            ControlCommand::ToggleKeepAlive => (self.apply_keep_alive_toggle(), true),
+            ControlCommand::ToggleKeepAlive => (self.apply_keep_alive_toggle(cx), true),
             ControlCommand::SetKeepAlivePopover { action } => {
-                let result = self.apply_keep_alive_popover(action);
+                let result = self.apply_keep_alive_popover(action, cx);
                 let changed = result.is_ok();
                 (result, changed)
             }
@@ -1630,6 +1855,7 @@ impl CockpitShell {
                 enter,
                 bracketed_paste,
             } => {
+                self.runtime.set_timestamp_ms(self.elapsed_ms());
                 let target_was_active = session_id.is_none()
                     || self.runtime.controller().active_session_id() == session_id;
                 match execute_send_keys(
@@ -1982,6 +2208,7 @@ impl CockpitShell {
         self.pending_terminal_focus = true;
         self.user_switched_session = true;
         self.persist_sessions_now();
+        self.reschedule_deadline_timer_if_sooner(cx);
 
         // Claim the GitHub Issue asynchronously in a detached task so parallel dispatches never cancel each other.
         let source = self.tickets.source.clone();
@@ -2173,6 +2400,7 @@ impl CockpitShell {
     ) {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
+        self.buddy_picker = None;
         match result {
             Ok(_) => {
                 if let Some(next_number) = self.next_session_label_number.checked_add(1) {
@@ -2186,6 +2414,7 @@ impl CockpitShell {
                 self.persist_sessions_now();
                 self.sync_active_session_repo(cx);
                 self.focus_handle.focus(window);
+                self.reschedule_deadline_timer_if_sooner(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2218,6 +2447,7 @@ impl CockpitShell {
     ) -> Result<(), CoreError> {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
+        self.buddy_picker = None;
         let was_active = self.runtime.controller().active_session_id() == Some(session_id);
         let close_result = self.runtime.close_session(session_id);
         let removed_from_controller = self.runtime.controller().session(session_id).is_none();
@@ -2248,6 +2478,15 @@ impl CockpitShell {
         }
     }
 
+    /// Dismisses transient popovers, context menus, and inline rename state across the cockpit (`RULE-027`).
+    fn dismiss_transient_overlays(&mut self) {
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
+        self.buddy_picker = None;
+        self.keep_alive_popover_open = false;
+        self.terminal_selection.dismiss_context_menu();
+    }
+
     /// Closes `session_id`, prunes orphaned Buddy overrides, and refreshes Tickets Panel links and active repo state.
     pub(crate) fn close_session_by_id(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
         let _ = self.close_session_inner(session_id, cx);
@@ -2261,10 +2500,7 @@ impl CockpitShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_rename = None;
-        self.sidebar_context_menu = None;
-        self.keep_alive_popover_open = false;
-        self.terminal_selection.dismiss_context_menu();
+        self.dismiss_transient_overlays();
         self.artifact_input.blur();
         self.last_error = None;
         self.snapshot_dirty = true;
@@ -2290,6 +2526,7 @@ impl CockpitShell {
         if let Err(err) = self.runtime.focus_session(session_id) {
             self.sidebar_rename = None;
             self.sidebar_context_menu = None;
+            self.buddy_picker = None;
             self.last_error = Some(err.to_string());
         } else {
             self.finish_session_focus_change(previous_active != Some(session_id), Some(window), cx);
@@ -2312,9 +2549,7 @@ impl CockpitShell {
         else {
             return;
         };
-        self.sidebar_context_menu = None;
-        self.keep_alive_popover_open = false;
-        self.terminal_selection.dismiss_context_menu();
+        self.dismiss_transient_overlays();
         self.artifact_input.blur();
         self.sidebar_rename = Some(InlineSessionRename::new(session_id, &current_title));
         self.focus_handle.focus(window);
@@ -2337,7 +2572,7 @@ impl CockpitShell {
         }
     }
 
-    /// Opens the floating right-click context menu (`Rename` / `Close`) anchored to `position` for `session_id`.
+    /// Opens the floating right-click context menu (`Rename` / `Change Character…` / `Close`) anchored to `position` for `session_id`.
     pub(crate) fn open_sidebar_context_menu(
         &mut self,
         session_id: SessionId,
@@ -2348,11 +2583,75 @@ impl CockpitShell {
         if self.runtime.controller().session(session_id).is_none() {
             return;
         }
+        self.dismiss_transient_overlays();
+        self.artifact_input.blur();
+        self.sidebar_context_menu = Some((session_id, position));
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Opens or toggles the floating Buddy character picker beside `session_id`'s Sidebar row.
+    ///
+    /// No-ops if `session_id` no longer exists; otherwise dismisses sibling transient overlays
+    /// (inline rename, context menus, Keep Alive popover, Artifact URL focus), focuses the shell
+    /// so `Escape` and keyboard guards intercept input cleanly, and toggles `buddy_picker`.
+    pub(crate) fn toggle_buddy_character_picker(
+        &mut self,
+        session_id: SessionId,
+        anchor_y_px: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime.controller().session(session_id).is_none() {
+            return;
+        }
         self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
         self.keep_alive_popover_open = false;
         self.terminal_selection.dismiss_context_menu();
         self.artifact_input.blur();
-        self.sidebar_context_menu = Some((session_id, position));
+        let _opened =
+            toggle_buddy_character_picker(&mut self.buddy_picker, session_id, anchor_y_px);
+        self.reschedule_deadline_timer_if_sooner(cx);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Dismisses the floating Buddy character picker and returns keyboard focus to the terminal.
+    pub(crate) fn dismiss_buddy_character_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.buddy_picker = None;
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Applies `species` to `session_id` (clearing any custom sprite override), persists `sessions.json`,
+    /// closes the Buddy character picker, and returns keyboard focus to the terminal.
+    pub(crate) fn set_buddy_species(
+        &mut self,
+        session_id: SessionId,
+        species: BuddySpecies,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match select_buddy_species(
+            self.runtime.controller(),
+            &mut self.buddies.controller,
+            &mut self.buddy_picker,
+            session_id,
+            species,
+        ) {
+            Ok(()) => {
+                self.last_error = None;
+                self.persist_sessions_now();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -2414,6 +2713,7 @@ impl CockpitShell {
     /// Reconciles `WKWebView` visibility, URL input focus, active resize drag, and Dispatch launcher state after right-drawer changes.
     fn sync_right_drawer_side_effects(&mut self) {
         self.right_drawer_resize.end_drag();
+        self.buddy_picker = None;
         let controller = self.runtime.controller();
         let artifact_visible = controller.is_panel_visible(PanelSlot::Artifact);
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
@@ -2437,6 +2737,7 @@ impl CockpitShell {
             &mut self.keep_alive_popover_open,
             &mut self.sidebar_rename,
             &mut self.sidebar_context_menu,
+            &mut self.buddy_picker,
         );
     }
 
@@ -2451,6 +2752,7 @@ impl CockpitShell {
                 self.terminal_selection.dismiss_context_menu();
                 self.artifact_panel.invalidate_bounds();
                 self.focus_handle.focus(window);
+                self.reschedule_deadline_timer_if_sooner(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2469,12 +2771,9 @@ impl CockpitShell {
         let Some(active_tab) = self.runtime.controller().active_right_drawer_tab() else {
             return;
         };
-        self.keep_alive_popover_open = false;
+        self.dismiss_transient_overlays();
         self.artifact_input.blur();
-        self.terminal_selection.dismiss_context_menu();
         self.terminal_selection.end_drag();
-        self.sidebar_rename = None;
-        self.sidebar_context_menu = None;
 
         let viewport_width_px = f32::from(window.viewport_size().width);
         let sidebar_visible = self
@@ -2620,6 +2919,7 @@ impl CockpitShell {
             self.focus_ticket_by_id(&ticket.id, window, cx);
             return;
         }
+        self.dismiss_transient_overlays();
         self.tickets
             .open_dispatch_launcher(ticket, self.runtime.controller());
         self.focus_handle.focus(window);
@@ -2682,6 +2982,7 @@ impl CockpitShell {
 
     /// Runs a background discovery + `TicketSource::list_open` sweep across watched and Session-discovered repos, merging non-stale generations.
     pub(crate) fn refresh_tickets(&mut self, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
         let discovery_targets = self.collect_discovery_targets();
         let repo_paths = self.tickets.config.repo_paths.clone();
         let pinned_repos = self.tickets.config.watched_repos.clone();
@@ -2994,7 +3295,7 @@ impl CockpitShell {
 
     /// Re-runs `sync_active_session_repo` only when the active Session or its working directory has changed; returns `true` if synced.
     fn sync_active_session_repo_if_cwd_changed(&mut self, cx: &mut Context<Self>) -> bool {
-        // Fast borrowed comparison avoids per-tick heap allocations during idle 60 Hz polling.
+        // Fast borrowed comparison avoids per-tick heap allocations during burst polling.
         let controller = self.runtime.controller();
         let active_borrowed = controller
             .active_session_id()
@@ -3027,6 +3328,7 @@ impl CockpitShell {
         }
         self.check_sessions_cwd_dirty(self.elapsed_ms());
         self.sync_active_session_repo(cx);
+        self.reschedule_deadline_timer_if_sooner(cx);
     }
 
     /// Resolves the active Session's repository, launching background git/SSH discovery or ticket auto-fetch when needed.
@@ -3238,16 +3540,21 @@ impl CockpitShell {
     }
 
     /// Toggles the unprivileged macOS Keep Alive IOKit assertion, dismissing Sidebar menus only on success (`RULE-027`, `PROG-064`).
-    fn apply_keep_alive_toggle(&mut self) -> Result<JsonValue, ControlError> {
+    fn apply_keep_alive_toggle(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<JsonValue, ControlError> {
         match self.keep_alive.toggle() {
             Ok(state) => {
                 self.sidebar_rename = None;
                 self.sidebar_context_menu = None;
+                self.buddy_picker = None;
                 self.last_error = None;
-                self.power_poll_ticks = 0;
                 if state.enabled || self.keep_alive_popover_open {
-                    self.poll_keep_alive_environment();
+                    self.trigger_keep_alive_environment_probe(cx);
+                    self.reschedule_deadline_timer_if_sooner(cx);
                 } else {
+                    self.next_power_probe_ms = None;
                     self.keep_alive_error = None;
                 }
                 let controller = self.runtime.controller();
@@ -3271,6 +3578,7 @@ impl CockpitShell {
     fn apply_keep_alive_popover(
         &mut self,
         action: PopoverAction,
+        cx: &mut Context<Self>,
     ) -> Result<JsonValue, ControlError> {
         let next_open = match action {
             PopoverAction::Open => true,
@@ -3288,13 +3596,16 @@ impl CockpitShell {
             ));
         }
         self.keep_alive_popover_open = next_open;
-        self.power_poll_ticks = 0;
         if next_open {
             self.artifact_input.blur();
             self.terminal_selection.dismiss_context_menu();
             self.sidebar_rename = None;
             self.sidebar_context_menu = None;
-            self.poll_keep_alive_environment();
+            self.buddy_picker = None;
+            self.trigger_keep_alive_environment_probe(cx);
+            self.reschedule_deadline_timer_if_sooner(cx);
+        } else if !self.keep_alive.is_enabled() {
+            self.next_power_probe_ms = None;
         }
         let controller = self.runtime.controller();
         let summary = self
@@ -3307,34 +3618,58 @@ impl CockpitShell {
         ))
     }
 
-    /// Toggles the unprivileged macOS Keep Alive IOKit assertion and refreshes live AC/battery/display telemetry.
+    /// Toggles the unprivileged macOS Keep Alive IOKit assertion and triggers an off-thread power/display refresh.
     pub(crate) fn toggle_keep_alive(&mut self, cx: &mut Context<Self>) {
-        let _ = self.apply_keep_alive_toggle();
+        let _ = self.apply_keep_alive_toggle(cx);
         cx.notify();
     }
 
-    /// Toggles visibility of the Keep Alive clamshell popover, immediately refreshing power telemetry when opened.
+    /// Toggles visibility of the Keep Alive clamshell popover, triggering an off-thread power probe when opened.
     pub(crate) fn toggle_keep_alive_popover(&mut self, cx: &mut Context<Self>) {
-        let _ = self.apply_keep_alive_popover(PopoverAction::Toggle);
+        let _ = self.apply_keep_alive_popover(PopoverAction::Toggle, cx);
         cx.notify();
     }
 
-    /// Queries macOS AC/battery and external-display state via `keep_alive`, returning `true` if telemetry or error changed.
-    fn poll_keep_alive_environment(&mut self) -> bool {
-        let previous_env = self.keep_alive.environment();
-        let previous_error = self.keep_alive_error.clone();
-        match self.keep_alive.refresh_environment() {
-            Ok(env) => {
-                self.keep_alive_error = None;
-                env != previous_env || previous_error.is_some()
-            }
-            Err(err) => {
-                let next_error = Some(err.to_string());
-                let changed = next_error != previous_error;
-                self.keep_alive_error = next_error;
-                changed
-            }
+    /// Dispatches macOS IOKit/CoreGraphics power and display probes on a `QOS_CLASS_UTILITY` background task off the GPUI main thread.
+    fn trigger_keep_alive_environment_probe(&mut self, cx: &mut Context<Self>) {
+        let now_ms = self.elapsed_ms();
+        self.next_power_probe_ms = Some(now_ms.saturating_add(POWER_ENV_PROBE_INTERVAL_MS));
+        if self.power_probe_in_flight {
+            return;
         }
+        self.power_probe_in_flight = true;
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+                    probe_macos_power_environment()
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.power_probe_in_flight = false;
+                let changed = match outcome {
+                    Ok(env) => {
+                        let cleared_error = shell.keep_alive_error.take().is_some();
+                        shell.keep_alive.apply_probed_environment(env) || cleared_error
+                    }
+                    Err(err) => {
+                        if !shell.keep_alive.is_enabled() && !shell.keep_alive_popover_open {
+                            false
+                        } else {
+                            let next_error = Some(err.to_string());
+                            let changed = shell.keep_alive_error != next_error;
+                            shell.keep_alive_error = next_error;
+                            changed
+                        }
+                    }
+                };
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Toggles the `Artifacts` tab inside the unified right drawer (`Cmd+Shift+A`) while preserving live `WKWebView` state.
@@ -3364,10 +3699,7 @@ impl CockpitShell {
 
     /// Focuses the Artifacts tab inline URL/path input so typing edits it without leaking to the terminal PTY.
     pub(crate) fn focus_artifact_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_rename = None;
-        self.sidebar_context_menu = None;
-        self.keep_alive_popover_open = false;
-        self.terminal_selection.dismiss_context_menu();
+        self.dismiss_transient_overlays();
         self.artifact_input.focus();
         self.focus_handle.focus(window);
         cx.notify();
@@ -3375,6 +3707,7 @@ impl CockpitShell {
 
     /// Submits the current text inside the Artifacts inline URL/path input, unfocusing on success.
     pub(crate) fn submit_artifact_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
         let raw_input = self.artifact_input.value().to_string();
         if self.open_artifact_from_input(&raw_input, cx) {
             self.artifact_input.blur();
@@ -3393,10 +3726,12 @@ impl CockpitShell {
             Ok(()) => {
                 self.active_wasm_panel_id = None;
                 self.artifact_input.set_value(raw_input.trim());
+                self.sync_artifact_hot_reload_task(cx);
                 true
             }
             Err(err) => {
                 self.artifact_panel.set_error(err.to_string());
+                self.sync_artifact_hot_reload_task(cx);
                 false
             }
         }
@@ -3404,6 +3739,7 @@ impl CockpitShell {
 
     /// Opens macOS's native file/folder picker (`NSOpenPanel`) to select a local HTML file or HTML/WASM directory.
     pub(crate) fn prompt_open_artifact_file(&mut self, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
         if self.artifact_picker_open {
             return;
         }
@@ -3447,6 +3783,7 @@ impl CockpitShell {
         loader: fn(&mut ArtifactPanelHost) -> Result<(), CoreError>,
         cx: &mut Context<Self>,
     ) {
+        self.buddy_picker = None;
         if !self.ensure_artifact_panel_open() {
             cx.notify();
             return;
@@ -3462,9 +3799,11 @@ impl CockpitShell {
                 {
                     self.artifact_input.set_value(root.to_string_lossy());
                 }
+                self.sync_artifact_hot_reload_task(cx);
             }
             Err(err) => {
                 self.artifact_panel.set_error(err.to_string());
+                self.sync_artifact_hot_reload_task(cx);
             }
         }
         cx.notify();
@@ -3482,6 +3821,7 @@ impl CockpitShell {
 
     /// Resolves and opens an `http(s)` URL or local HTML/WASM path from the macOS clipboard in the Artifacts tab.
     pub(crate) fn open_clipboard_artifact(&mut self, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
         if !self.ensure_artifact_panel_open() {
             cx.notify();
             return;
@@ -3501,6 +3841,7 @@ impl CockpitShell {
 
     /// Reloads the currently mounted Artifact Panel WebView, surfacing any reload error in the panel banner.
     pub(crate) fn reload_artifact_panel(&mut self, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
         if let Err(err) = self.artifact_panel.reload() {
             self.artifact_panel.set_error(err.to_string());
         }
@@ -3509,7 +3850,9 @@ impl CockpitShell {
 
     /// Explicitly tears down the active `WKWebView` and loopback server on demand to free WebKit memory.
     pub(crate) fn close_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
         self.artifact_panel.close();
+        self.sync_artifact_hot_reload_task(cx);
         self.active_wasm_panel_id = None;
         self.artifact_input.blur();
         self.focus_handle.focus(window);
@@ -3537,6 +3880,7 @@ impl CockpitShell {
                 self.artifact_input.blur();
                 self.sidebar_rename = None;
                 self.sidebar_context_menu = None;
+                self.buddy_picker = None;
                 self.last_error = None;
                 self.focus_handle.focus(window);
             }
@@ -3554,6 +3898,7 @@ impl CockpitShell {
         self.artifact_input.blur();
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
+        self.buddy_picker = None;
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -3565,6 +3910,7 @@ impl CockpitShell {
         self.artifact_input.blur();
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
+        self.buddy_picker = None;
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -3747,11 +4093,13 @@ impl CockpitShell {
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
+            self.runtime.set_timestamp_ms(self.elapsed_ms());
             match self.runtime.send_paste_to_active(&text) {
                 Ok(_) => {
                     self.last_error = None;
                     self.snapshot_dirty = true;
                     self.terminal_selection.clear();
+                    self.reschedule_deadline_timer_if_sooner(cx);
                     cx.notify();
                 }
                 Err(err) => {
@@ -4135,6 +4483,7 @@ impl CockpitShell {
     fn has_open_overlay(&self, active_id: Option<SessionId>) -> bool {
         self.keep_alive_popover_open
             || self.sidebar_context_menu.is_some()
+            || self.buddy_picker.is_some()
             || self
                 .terminal_selection
                 .context_menu_for(active_id)
@@ -4166,6 +4515,7 @@ impl CockpitShell {
         self.artifact_input.blur();
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
+        self.buddy_picker = None;
         cx.stop_propagation();
     }
 
@@ -4376,6 +4726,7 @@ impl CockpitShell {
     ) {
         self.focus_handle.focus(window);
         self.keep_alive_popover_open = false;
+        self.buddy_picker = None;
         self.terminal_selection.end_drag();
         self.terminal_selection.dismiss_context_menu();
 
@@ -4477,6 +4828,7 @@ impl CockpitShell {
         formatted_paths: &str,
         clear_error_on_success: bool,
     ) {
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
         match self
             .runtime
             .send_paste_to_session(target_session_id, formatted_paths)
@@ -4570,6 +4922,37 @@ impl CockpitShell {
             }
         }
 
+        let has_live_buddy_picker = self.buddy_picker.is_some_and(|picker| {
+            let controller = self.runtime.controller();
+            controller.is_panel_visible(PanelSlot::Sidebar)
+                && controller.session(picker.session_id).is_some()
+        });
+        if has_live_buddy_picker {
+            match handle_buddy_picker_key(
+                &mut self.buddy_picker,
+                keystroke.key.as_str(),
+                KeyModifiers {
+                    control: modifiers.control,
+                    alt: modifiers.alt,
+                    shift: modifiers.shift,
+                    platform: modifiers.platform,
+                },
+            ) {
+                BuddyPickerKeyOutcome::Dismissed => {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                BuddyPickerKeyOutcome::Consumed => {
+                    cx.stop_propagation();
+                    return;
+                }
+                BuddyPickerKeyOutcome::PassThrough => {}
+            }
+        } else if self.buddy_picker.take().is_some() {
+            cx.notify();
+        }
+
         if self.sidebar_context_menu.is_some()
             && !modifiers.platform
             && !modifiers.control
@@ -4658,11 +5041,13 @@ impl CockpitShell {
             },
         };
 
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
         match self.runtime.send_key_to_active(&input) {
             Ok(true) => {
                 let cleared_error = self.last_error.take().is_some();
                 self.snapshot_dirty = true;
                 let cleared_selection = self.terminal_selection.clear();
+                self.reschedule_deadline_timer_if_sooner(cx);
                 cx.stop_propagation();
                 if cleared_error || cleared_selection {
                     cx.notify();
@@ -4942,6 +5327,7 @@ impl CockpitShell {
                 self.last_error = None;
                 self.snapshot_dirty = true;
                 self.terminal_selection.clear();
+                self.reschedule_deadline_timer_if_sooner(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -5287,7 +5673,7 @@ impl CockpitShell {
         let total_items = copy_rows.len().saturating_add(1);
         let menu_height =
             estimate_terminal_context_menu_height(total_items, SMART_CONTEXT_MENU_DIVIDER_COUNT);
-        let (menu_x, menu_y) = clamp_context_menu_origin_with_size(
+        let (menu_x, menu_y) = clamp_menu_origin(
             f32::from(menu.position.x),
             f32::from(menu.position.y),
             TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX,
@@ -5325,7 +5711,7 @@ impl CockpitShell {
             .child(paste_row)
     }
 
-    /// Renders the floating right-click context menu (`Rename` / `Close`) for a Sidebar Session row.
+    /// Renders the floating right-click context menu (`Rename` / `Change Character…` / `Close`) for a Sidebar Session row.
     fn render_sidebar_context_menu(
         &self,
         session_id: SessionId,
@@ -5334,12 +5720,15 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = self.theme_colors;
-        let (menu_x, menu_y) = clamp_context_menu_origin(
+        let (menu_x, menu_y) = clamp_menu_origin(
             f32::from(click_position.x),
             f32::from(click_position.y),
+            TERMINAL_CONTEXT_MENU_WIDTH_PX,
+            SIDEBAR_CONTEXT_MENU_HEIGHT_PX,
             f32::from(viewport_size.width),
             f32::from(viewport_size.height),
         );
+        let anchor_y_px = f32::from(click_position.y);
 
         div()
             .id("sidebar-context-menu")
@@ -5386,6 +5775,32 @@ impl CockpitShell {
                         }),
                     )
                     .child("Rename"),
+            )
+            .child(
+                div()
+                    .id("sidebar-context-change-character")
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(rgb(colors.text_primary))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, window, cx| {
+                            cx.stop_propagation();
+                            shell.toggle_buddy_character_picker(
+                                session_id,
+                                anchor_y_px,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child("Change Character…"),
             )
             .child(
                 div()
@@ -5452,6 +5867,12 @@ impl Render for CockpitShell {
         } else {
             None
         };
+        let active_buddy_picker = if sidebar_visible {
+            self.buddy_picker
+                .filter(|picker| controller.session(picker.session_id).is_some())
+        } else {
+            None
+        };
         let ambient_visible = self.ambient_sliver.is_visible();
         let ambient_props = AmbientFooterProps {
             visible: ambient_visible,
@@ -5500,12 +5921,39 @@ impl Render for CockpitShell {
                 controller,
                 &mut self.buddies,
                 active_sidebar_rename,
+                active_buddy_picker.map(|picker| picker.session_id),
                 now_ms,
                 KeepAlivePanelProps {
                     summary: &keep_alive_summary,
                     popover_open,
                 },
                 ambient_props,
+                colors,
+                window,
+                cx,
+            )
+        });
+        let artifact_right_inset_px = if active_right_tab == Some(RightDrawerTab::Artifact) {
+            self.right_drawer_resize.resolved_width_px(
+                RightDrawerTab::Artifact,
+                viewport_width_px,
+                sidebar_visible,
+            )
+        } else {
+            0.0
+        };
+        let buddy_picker_overlay = active_buddy_picker.map(|picker| {
+            render_buddy_character_picker(
+                controller,
+                &mut self.buddies,
+                picker,
+                now_ms,
+                BuddyCharacterPickerViewport {
+                    width_px: viewport_width_px,
+                    height_px: f32::from(viewport_size.height),
+                    ambient_visible,
+                    artifact_right_inset_px,
+                },
                 colors,
                 window,
                 cx,
@@ -5540,6 +5988,9 @@ impl Render for CockpitShell {
                     if shell.sidebar_context_menu.take().is_some() {
                         changed = true;
                     }
+                    if shell.buddy_picker.take().is_some() {
+                        changed = true;
+                    }
                     if changed {
                         cx.notify();
                     }
@@ -5556,6 +6007,9 @@ impl Render for CockpitShell {
                         changed = true;
                     }
                     if shell.sidebar_context_menu.take().is_some() {
+                        changed = true;
+                    }
+                    if shell.buddy_picker.take().is_some() {
                         changed = true;
                     }
                     if changed {
@@ -5622,6 +6076,7 @@ impl Render for CockpitShell {
                     cx,
                 ))
             })
+            .when_some(buddy_picker_overlay, |el, picker| el.child(picker))
             .when_some(
                 self.terminal_selection.context_menu_for(active_session_id),
                 |el, menu_state| {
@@ -5905,11 +6360,12 @@ struct RepoDiscoveryTarget {
     normalized_dir: String,
 }
 
-/// Resolves a single local or remote directory target consistently (`[repos]` config before git/SSH).
+/// Resolves a single local or remote directory target consistently (`[repos]` config before git/SSH) at `Utility` QoS.
 fn probe_repo_for_target(
     target: &RepoDiscoveryTarget,
     repo_paths: &BTreeMap<RepoSlug, String>,
 ) -> Result<Option<(RepoSlug, Option<String>)>, CoreError> {
+    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
     if let Some(configured) = match_configured_repo_for_dir(&target.normalized_dir, repo_paths) {
         let local_root = match target.host_kind {
             HostKind::Local => discover_git_repo_from_dir(&target.normalized_dir)
@@ -5948,11 +6404,76 @@ fn parse_one_based_digit(key: &str) -> Option<usize> {
     }
 }
 
+/// Computes the exact earliest next wakeup deadline across Buddy animation frames, runtime silence/telemetry timers,
+/// debounced session saves, active Keep Alive probes, and the 0.5 Hz idle `UiHeartbeat` ceiling.
+fn compute_next_shell_deadline_ms(
+    now_ms: u64,
+    buddy_deadline_ms: Option<u64>,
+    runtime_deadline_ms: Option<u64>,
+    sessions_flush_deadline_ms: Option<u64>,
+    power_probe_deadline_ms: Option<u64>,
+) -> u64 {
+    let mut deadline = now_ms.saturating_add(UI_HEARTBEAT_IDLE_INTERVAL_MS);
+    for candidate in [
+        buddy_deadline_ms,
+        runtime_deadline_ms,
+        sessions_flush_deadline_ms,
+        power_probe_deadline_ms,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        deadline = deadline.min(candidate);
+    }
+    deadline
+}
+
+/// Arms one `CVDisplayLink`-aligned `window.on_next_frame` callback so sustained PTY bursts coalesce cleanly to
+/// native 120 Hz ProMotion (8.33 ms) without timer jitter and stop completely once output goes idle.
+fn arm_next_frame_drain(
+    window: &mut Window,
+    entity: gpui::WeakEntity<CockpitShell>,
+    pty_wakeup: WakeupSignal,
+    expected_generation: u64,
+) {
+    window.on_next_frame(move |window, cx| {
+        let next_generation = entity.update(cx, |shell, cx| {
+            if shell.frame_drain_generation != expected_generation {
+                return None;
+            }
+            shell.active_frame_drain = None;
+            let wakeup_pending = pty_wakeup.take_pending();
+            let has_pending = shell.pty_drain_pending_for_frame || wakeup_pending;
+            shell.pty_drain_pending_for_frame = false;
+            if !shell.window_is_active {
+                if has_pending {
+                    pty_wakeup.signal();
+                }
+                return None;
+            }
+            if has_pending {
+                shell.ui_heartbeat.record_now();
+                let drained_any = shell.drain_pty_events_and_side_effects(cx);
+                if drained_any || shell.pty_drain_pending_for_frame || pty_wakeup.is_pending() {
+                    let generation = shell.frame_drain_generation;
+                    shell.active_frame_drain = Some((generation, Instant::now()));
+                    return Some(generation);
+                }
+            }
+            None
+        });
+        if let Ok(Some(generation)) = next_generation {
+            arm_next_frame_drain(window, entity, pty_wakeup, generation);
+        }
+    });
+}
+
 /// Loads `[mcp]` config, resolves `control.sock`, and binds `UnixControlListener` forwarding requests into an `mpsc` channel.
 /// Returns `(receiver, listener, startup_error)`; if another live instance already owns the socket, returns `(None, None, None)`.
 fn start_control_socket_listener(
     options: &LaunchOptions,
     ui_heartbeat: Arc<UiHeartbeat>,
+    control_wakeup: WakeupSignal,
 ) -> (
     Option<mpsc::Receiver<PendingControlRequest>>,
     Option<UnixControlListener>,
@@ -5985,6 +6506,7 @@ fn start_control_socket_listener(
             .map_err(|_| {
                 ControlError::ExecutionFailed("Code Buddy UI loop is no longer running".into())
             })?;
+            control_wakeup.signal();
             match reply_rx.recv_timeout(CONTROL_COMMAND_REPLY_TIMEOUT) {
                 Ok(result) => result,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -6095,11 +6617,42 @@ fn dismiss_sidebar_overlays_if_hidden(
     keep_alive_popover_open: &mut bool,
     sidebar_rename: &mut Option<InlineSessionRename>,
     sidebar_context_menu: &mut Option<(SessionId, Point<Pixels>)>,
+    buddy_picker: &mut Option<BuddyCharacterPickerState>,
 ) {
     if !sidebar_visible {
         *keep_alive_popover_open = false;
         *sidebar_rename = None;
         *sidebar_context_menu = None;
+        *buddy_picker = None;
+    }
+}
+
+/// Keyboard routing outcome while the floating Buddy character picker is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuddyPickerKeyOutcome {
+    /// Unmodified `Escape` dismissed the picker and consumed the keystroke.
+    Dismissed,
+    /// A non-`Cmd` keystroke was swallowed so obscured terminal PTYs never receive stray typing.
+    Consumed,
+    /// No picker was open or a `Cmd` shortcut was pressed; continue normal shell shortcut routing.
+    PassThrough,
+}
+
+/// Handles keyboard input while `buddy_picker` is open: dismisses on unmodified `Escape`,
+/// lets `Cmd` shortcuts pass through, and consumes other keystrokes so they never leak to a PTY.
+fn handle_buddy_picker_key(
+    buddy_picker: &mut Option<BuddyCharacterPickerState>,
+    key: &str,
+    modifiers: KeyModifiers,
+) -> BuddyPickerKeyOutcome {
+    if buddy_picker.is_none() || modifiers.platform {
+        return BuddyPickerKeyOutcome::PassThrough;
+    }
+    if !modifiers.control && !modifiers.alt && !modifiers.shift && key == "escape" {
+        *buddy_picker = None;
+        BuddyPickerKeyOutcome::Dismissed
+    } else {
+        BuddyPickerKeyOutcome::Consumed
     }
 }
 
@@ -6381,24 +6934,30 @@ mod tests {
             SidebarRestoreChipState::from_controller(runtime.controller()),
             None
         );
-        assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, 0));
+        assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, None, 0));
 
         let mut keep_alive_popover_open = true;
         let mut sidebar_rename = Some(InlineSessionRename::new(s1, "one"));
         let mut sidebar_context_menu = Some((s1, Point::new(px(24.0), px(48.0))));
+        let mut buddy_picker = Some(BuddyCharacterPickerState {
+            session_id: s1,
+            anchor_y_px: 96.0,
+        });
         let visible_after_collapse = runtime.toggle_panel(PanelSlot::Sidebar)?;
         dismiss_sidebar_overlays_if_hidden(
             visible_after_collapse,
             &mut keep_alive_popover_open,
             &mut sidebar_rename,
             &mut sidebar_context_menu,
+            &mut buddy_picker,
         );
         assert!(!visible_after_collapse);
         assert!(!keep_alive_popover_open);
         assert!(sidebar_rename.is_none());
         assert!(sidebar_context_menu.is_none());
+        assert!(buddy_picker.is_none());
         assert!(!runtime.controller().is_panel_visible(PanelSlot::Sidebar));
-        assert!(!buddies.poll_frame_changed_if_visible(runtime.controller(), true, 500));
+        assert!(!buddies.poll_frame_changed_if_visible(runtime.controller(), true, None, 500));
         assert_eq!(
             SidebarRestoreChipState::from_controller(runtime.controller()),
             Some(SidebarRestoreChipState {
@@ -6437,6 +6996,7 @@ mod tests {
             &mut keep_alive_popover_open,
             &mut sidebar_rename,
             &mut sidebar_context_menu,
+            &mut buddy_picker,
         );
         assert!(visible_after_restore);
         assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
@@ -6444,9 +7004,62 @@ mod tests {
             SidebarRestoreChipState::from_controller(runtime.controller()),
             None
         );
-        assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, 1_000));
+        assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, None, 1_000));
 
         Ok(())
+    }
+
+    #[test]
+    fn buddy_picker_key_handling_dismisses_on_escape_blocks_typing_and_passes_cmd_shortcuts() {
+        let mut buddy_picker = Some(BuddyCharacterPickerState {
+            session_id: SessionId::new(1),
+            anchor_y_px: 120.0,
+        });
+
+        assert_eq!(
+            handle_buddy_picker_key(
+                &mut buddy_picker,
+                "\\",
+                key_modifiers(true, false, false, false),
+            ),
+            BuddyPickerKeyOutcome::PassThrough
+        );
+        assert!(buddy_picker.is_some());
+
+        for (key, modifiers) in [
+            ("a", key_modifiers(false, false, false, false)),
+            ("enter", key_modifiers(false, false, false, false)),
+            ("c", key_modifiers(false, true, false, false)),
+            ("escape", key_modifiers(false, true, false, false)),
+            ("escape", key_modifiers(false, false, true, false)),
+            ("escape", key_modifiers(false, false, false, true)),
+        ] {
+            assert_eq!(
+                handle_buddy_picker_key(&mut buddy_picker, key, modifiers),
+                BuddyPickerKeyOutcome::Consumed,
+                "expected ({key:?}, {modifiers:?}) to be consumed without reaching PTY"
+            );
+            assert!(buddy_picker.is_some());
+        }
+
+        assert_eq!(
+            handle_buddy_picker_key(
+                &mut buddy_picker,
+                "escape",
+                key_modifiers(false, false, false, false),
+            ),
+            BuddyPickerKeyOutcome::Dismissed
+        );
+        assert!(buddy_picker.is_none());
+
+        assert_eq!(
+            handle_buddy_picker_key(
+                &mut buddy_picker,
+                "escape",
+                key_modifiers(false, false, false, false),
+            ),
+            BuddyPickerKeyOutcome::PassThrough
+        );
     }
 
     #[test]
@@ -6707,5 +7320,31 @@ mod tests {
             1,
             key_modifiers(true, true, false, false)
         ));
+    }
+
+    #[test]
+    fn compute_next_shell_deadline_ms_selects_earliest_due_or_idle_heartbeat_ceiling() {
+        assert_eq!(
+            compute_next_shell_deadline_ms(1_000, None, None, None, None),
+            1_000 + UI_HEARTBEAT_IDLE_INTERVAL_MS
+        );
+        assert_eq!(
+            compute_next_shell_deadline_ms(
+                1_000,
+                Some(1_125),
+                Some(4_500),
+                Some(2_000),
+                Some(3_000)
+            ),
+            1_125
+        );
+        assert_eq!(
+            compute_next_shell_deadline_ms(1_000, None, Some(1_500), Some(1_800), None),
+            1_500
+        );
+        assert_eq!(
+            compute_next_shell_deadline_ms(1_000, None, Some(9_000), None, Some(5_000)),
+            1_000 + UI_HEARTBEAT_IDLE_INTERVAL_MS
+        );
     }
 }

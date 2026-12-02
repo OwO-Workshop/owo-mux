@@ -9,11 +9,13 @@ mod gh_tickets;
 mod ghostty_backend;
 mod local_pty;
 mod macos_power;
+pub mod macos_qos;
 mod panels;
 mod remote_tmux;
 mod sidebar_rename;
 mod terminal_canvas;
 mod theme;
+pub mod wakeup;
 mod worktree_dispatch;
 
 use std::path::PathBuf;
@@ -30,13 +32,17 @@ pub use gh_tickets::{
 };
 pub use ghostty_backend::GhosttyTerminalBackend;
 pub use local_pty::LocalPtySessionBackend;
-pub use macos_power::MacOsPowerAssertion;
+pub use macos_power::{MacOsPowerAssertion, probe_macos_power_environment};
+pub use macos_qos::{
+    ScopedThreadQos, ThreadQosClass, apply_thread_qos, current_thread_qos, set_current_thread_qos,
+};
 pub use remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, LocalTmuxTransport, MultiHostSessionBackend,
     RemoteConnectionStatus, RemoteTmuxOptions, RemoteTmuxSessionBackend, TmuxTransport,
     TmuxTransportConnection, parse_tmux_version, probe_local_tmux_binary_from,
 };
 pub use sidebar_rename::{InlineRenameOutcome, InlineSessionRename, MAX_SESSION_TITLE_CHARS};
+pub use wakeup::{WakeupReceiver, WakeupSignal, wakeup_channel};
 pub use worktree_dispatch::{
     DispatchSpawnCommand, PreparedWorktree, build_dispatch_spawn_command,
     build_remote_git_probe_command, build_remote_git_probe_ssh_args, build_remote_worktree_script,

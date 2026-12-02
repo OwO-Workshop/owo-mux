@@ -1,5 +1,6 @@
 use crate::domain::{SessionStatus, SessionTelemetry};
 use crate::session_backend::SessionProcessLiveness;
+use crate::simd;
 use crate::terminal::{
     ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent, TerminalEvent,
     TerminalProgressState,
@@ -29,6 +30,8 @@ const MAX_PROGRESS_PERCENT: u8 = 100;
 const MAX_CONTEXT_PERCENT: u8 = 100;
 /// ASCII Escape byte (`ESC`).
 const ASCII_ESC: u8 = 0x1B;
+/// Exclusive upper bound of ASCII C0 control characters (`0x00..0x20`).
+const ASCII_CONTROL_LIMIT: u8 = 0x20;
 /// ASCII Bell byte (`BEL`), used both as standalone bell and as an OSC terminator.
 const ASCII_BEL: u8 = 0x07;
 /// ASCII Cancel byte (`CAN`), which aborts an in-progress control sequence per ECMA-48.
@@ -87,8 +90,77 @@ impl OscSignalScanner {
 
     /// Feeds bytes while capping nested `tmux` DCS passthrough recursion at `depth`.
     fn feed_with_depth(&mut self, bytes: &[u8], out_events: &mut Vec<TerminalEvent>, depth: u8) {
-        for &byte in bytes {
-            self.step_byte(byte, out_events, depth);
+        let mut cursor = 0usize;
+        while cursor < bytes.len() {
+            match self.state {
+                ScannerState::Ground => {
+                    let Some(match_offset) =
+                        simd::find_any_of_2(&bytes[cursor..], ASCII_ESC, ASCII_BEL)
+                    else {
+                        break;
+                    };
+                    cursor += match_offset;
+                    if bytes[cursor] == ASCII_ESC {
+                        self.state = ScannerState::Escape;
+                    } else {
+                        out_events.push(TerminalEvent::Bell);
+                    }
+                    cursor += 1;
+                }
+                ScannerState::Osc | ScannerState::Dcs => {
+                    let ignored_state = if self.state == ScannerState::Osc {
+                        ScannerState::IgnoredOsc
+                    } else {
+                        ScannerState::IgnoredDcs
+                    };
+                    let remaining = &bytes[cursor..];
+                    match simd::find_lt_u8(remaining, ASCII_CONTROL_LIMIT) {
+                        Some(match_offset) => {
+                            self.append_control_bytes(&remaining[..match_offset], ignored_state);
+                            cursor += match_offset;
+                            self.step_byte(bytes[cursor], out_events, depth);
+                            cursor += 1;
+                        }
+                        None => {
+                            self.append_control_bytes(remaining, ignored_state);
+                            break;
+                        }
+                    }
+                }
+                ScannerState::IgnoredOsc | ScannerState::IgnoredDcs => {
+                    let Some(match_offset) =
+                        simd::find_lt_u8(&bytes[cursor..], ASCII_CONTROL_LIMIT)
+                    else {
+                        break;
+                    };
+                    cursor += match_offset;
+                    self.step_byte(bytes[cursor], out_events, depth);
+                    cursor += 1;
+                }
+                ScannerState::Escape
+                | ScannerState::OscEscape
+                | ScannerState::DcsEscape
+                | ScannerState::IgnoredOscEscape
+                | ScannerState::IgnoredDcsEscape => {
+                    self.step_byte(bytes[cursor], out_events, depth);
+                    cursor += 1;
+                }
+            }
+        }
+    }
+
+    /// Appends plain control payload bytes to `self.buffer` or switches to `ignored_state` on cap overflow.
+    fn append_control_bytes(&mut self, slice: &[u8], ignored_state: ScannerState) {
+        let Some(remaining_cap) = MAX_CONTROL_SEQUENCE_BYTES.checked_sub(self.buffer.len()) else {
+            self.buffer.clear();
+            self.state = ignored_state;
+            return;
+        };
+        if slice.len() <= remaining_cap {
+            self.buffer.extend_from_slice(slice);
+        } else {
+            self.buffer.clear();
+            self.state = ignored_state;
         }
     }
 
@@ -270,13 +342,17 @@ impl OscSignalScanner {
         let mut unwrapped = Vec::with_capacity(escaped_inner.len());
         let mut index = 0;
         while index < escaped_inner.len() {
-            if escaped_inner[index] == ASCII_ESC && escaped_inner.get(index + 1) == Some(&ASCII_ESC)
-            {
-                unwrapped.push(ASCII_ESC);
-                index += 2;
+            let Some(rel_esc) = simd::find_byte(&escaped_inner[index..], ASCII_ESC) else {
+                unwrapped.extend_from_slice(&escaped_inner[index..]);
+                break;
+            };
+            let esc_pos = index + rel_esc;
+            unwrapped.extend_from_slice(&escaped_inner[index..esc_pos]);
+            unwrapped.push(ASCII_ESC);
+            if escaped_inner.get(esc_pos + 1) == Some(&ASCII_ESC) {
+                index = esc_pos + 2;
             } else {
-                unwrapped.push(escaped_inner[index]);
-                index += 1;
+                index = esc_pos + 1;
             }
         }
 
@@ -755,6 +831,28 @@ impl SessionStateDetector {
             self.status = SessionStatus::Stopped;
         }
         self.status
+    }
+
+    /// Returns the exact monotonic millisecond timestamp when `on_tick` can next transition state, or `None` when idle.
+    pub fn next_tick_deadline_ms(&self) -> Option<u64> {
+        if self.exited || self.osc7501_active || self.progress_active {
+            return None;
+        }
+        if self.status != SessionStatus::Running || !self.had_work {
+            return None;
+        }
+        let last_output = self.last_output_ms?;
+        let silence_deadline = last_output.saturating_add(SILENCE_DEBOUNCE_MS);
+        Some(match self.enter_grace_until_ms {
+            Some(grace_until) => silence_deadline.max(grace_until),
+            None => silence_deadline,
+        })
+    }
+
+    /// Returns `true` when `on_tick(now_ms)` has reached its pending silence-debounce deadline.
+    pub fn is_tick_due(&self, now_ms: u64) -> bool {
+        self.next_tick_deadline_ms()
+            .is_some_and(|deadline| now_ms >= deadline)
     }
 
     /// Advances Layer 3 silence-debounce fallback timers at monotonic timestamp `now_ms`.

@@ -935,3 +935,78 @@ fn ghostty_terminal_backend_extracts_osc133_output_blocks_and_returns_none_witho
     );
     Ok(())
 }
+
+#[test]
+fn local_pty_per_session_channels_prioritize_active_session_and_signal_wakeup()
+-> Result<(), CoreError> {
+    let (wakeup_signal, wakeup_rx) = code_buddy_app::wakeup_channel();
+    let mut backend = LocalPtySessionBackend::with_wakeup_signal(wakeup_signal);
+    let initial_size = TerminalSize::new(80, 24, 8, 16)?;
+    let noisy_id = SessionId::new(301);
+    let active_id = SessionId::new(302);
+
+    backend.spawn_session(SessionSpawnConfig {
+        session_id: noisy_id,
+        host_id: HostId::new("mbp"),
+        title: Some("noisy".into()),
+        program: Some("/bin/sh".into()),
+        args: vec![
+            "-c".into(),
+            "i=0; while [ $i -lt 200 ]; do printf 'BG_FLOOD_%04d_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\\n' $i; i=$((i+1)); done; sleep 1".into(),
+        ],
+        working_directory: Some("/tmp".into()),
+        initial_size,
+    })?;
+    backend.spawn_session(SessionSpawnConfig {
+        session_id: active_id,
+        host_id: HostId::new("mbp"),
+        title: Some("active".into()),
+        program: Some("/bin/sh".into()),
+        args: vec![
+            "-c".into(),
+            "printf 'CB_ACTIVE_PRIORITY_OK\\n'; sleep 1".into(),
+        ],
+        working_directory: Some("/tmp".into()),
+        initial_size,
+    })?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_wakeup = false;
+    let mut saw_active_first = false;
+    let mut active_bytes = Vec::new();
+    while Instant::now() < deadline {
+        if wakeup_rx.take_pending() {
+            saw_wakeup = true;
+        }
+        let events = backend.poll_events_prioritized(Some(active_id));
+        if let Some(SessionOutputEvent::Output { session_id, .. }) = events.first()
+            && session_id == &active_id
+        {
+            saw_active_first = true;
+        }
+        for event in events {
+            if let SessionOutputEvent::Output { session_id, bytes } = event
+                && session_id == active_id
+            {
+                active_bytes.extend_from_slice(&bytes);
+            }
+        }
+        if String::from_utf8_lossy(&active_bytes).contains("CB_ACTIVE_PRIORITY_OK") && saw_wakeup {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(saw_wakeup, "expected PTY output to trigger WakeupSignal");
+    assert!(
+        saw_active_first,
+        "expected active session output to drain first ahead of noisy background session"
+    );
+    assert!(
+        String::from_utf8_lossy(&active_bytes).contains("CB_ACTIVE_PRIORITY_OK"),
+        "expected active session marker without starvation"
+    );
+    backend.close_session(noisy_id)?;
+    backend.close_session(active_id)?;
+    Ok(())
+}

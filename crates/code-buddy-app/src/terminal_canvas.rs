@@ -12,8 +12,8 @@ use gpui::{
 use crate::theme::{
     TERMINAL_CONTEXT_MENU_HEIGHT_PX, TERMINAL_CONTEXT_MENU_MARGIN_PX,
     TERMINAL_CONTEXT_MENU_ROW_HEIGHT_PX, TERMINAL_CONTEXT_MENU_SEPARATOR_HEIGHT_PX,
-    TERMINAL_CONTEXT_MENU_VERTICAL_PADDING_PX, TERMINAL_CONTEXT_MENU_WIDTH_PX,
-    TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX, TerminalSelectionColors,
+    TERMINAL_CONTEXT_MENU_VERTICAL_PADDING_PX, TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX,
+    TerminalSelectionColors,
 };
 
 /// Default monospace font family on macOS for terminal cells.
@@ -546,8 +546,8 @@ pub fn estimate_terminal_context_menu_height(item_count: usize, separator_count:
         + (separator_count as f32) * TERMINAL_CONTEXT_MENU_SEPARATOR_HEIGHT_PX
 }
 
-/// Clamps a floating context menu of size `(menu_width, menu_height)` inside the active window viewport.
-pub fn clamp_context_menu_origin_with_size(
+/// Clamps a floating context menu origin with `menu_width` and `menu_height` inside the active window viewport (`RULE-027`).
+pub fn clamp_menu_origin(
     click_x: f32,
     click_y: f32,
     menu_width: f32,
@@ -580,23 +580,6 @@ pub fn clamp_context_menu_origin_with_size(
         TERMINAL_CONTEXT_MENU_MARGIN_PX
     };
     (clamped_x, clamped_y)
-}
-
-/// Clamps the compact two-item context menu origin inside the active window viewport.
-pub fn clamp_context_menu_origin(
-    click_x: f32,
-    click_y: f32,
-    viewport_width: f32,
-    viewport_height: f32,
-) -> (f32, f32) {
-    clamp_context_menu_origin_with_size(
-        click_x,
-        click_y,
-        TERMINAL_CONTEXT_MENU_WIDTH_PX,
-        TERMINAL_CONTEXT_MENU_HEIGHT_PX,
-        viewport_width,
-        viewport_height,
-    )
 }
 
 /// Paints a `TerminalSnapshot` directly onto the GPUI Metal scene graph inside a strict clip mask.
@@ -1040,19 +1023,58 @@ mod tests {
 
     #[test]
     fn clamp_context_menu_origin_keeps_menu_inside_window_bounds() {
-        let (x, y) = clamp_context_menu_origin(1300.0, 840.0, 1360.0, 860.0);
-        assert_eq!(
-            x,
-            1360.0 - TERMINAL_CONTEXT_MENU_WIDTH_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX
+        let width = crate::theme::TERMINAL_CONTEXT_MENU_WIDTH_PX;
+        let (x, y) = clamp_menu_origin(
+            1300.0,
+            840.0,
+            width,
+            TERMINAL_CONTEXT_MENU_HEIGHT_PX,
+            1360.0,
+            860.0,
         );
+        assert_eq!(x, 1360.0 - width - TERMINAL_CONTEXT_MENU_MARGIN_PX);
         assert_eq!(
             y,
             860.0 - TERMINAL_CONTEXT_MENU_HEIGHT_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX
         );
 
-        let (nan_x, nan_y) = clamp_context_menu_origin(f32::NAN, -20.0, 800.0, 600.0);
+        let (nan_x, nan_y) = clamp_menu_origin(
+            f32::NAN,
+            -20.0,
+            width,
+            TERMINAL_CONTEXT_MENU_HEIGHT_PX,
+            800.0,
+            600.0,
+        );
         assert_eq!(nan_x, TERMINAL_CONTEXT_MENU_MARGIN_PX);
         assert_eq!(nan_y, TERMINAL_CONTEXT_MENU_MARGIN_PX);
+    }
+
+    #[test]
+    fn clamp_menu_origin_respects_custom_menu_height_for_sidebar_context_menu() {
+        let max_y =
+            860.0 - crate::theme::SIDEBAR_CONTEXT_MENU_HEIGHT_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX;
+        let (x_at_boundary, y_at_boundary) = clamp_menu_origin(
+            240.0,
+            max_y,
+            crate::theme::TERMINAL_CONTEXT_MENU_WIDTH_PX,
+            crate::theme::SIDEBAR_CONTEXT_MENU_HEIGHT_PX,
+            1360.0,
+            860.0,
+        );
+        assert_eq!(x_at_boundary, 240.0);
+        assert_eq!(y_at_boundary, max_y);
+
+        let (x_past_boundary, y_past_boundary) = clamp_menu_origin(
+            240.0,
+            max_y + 1.0,
+            crate::theme::TERMINAL_CONTEXT_MENU_WIDTH_PX,
+            crate::theme::SIDEBAR_CONTEXT_MENU_HEIGHT_PX,
+            1360.0,
+            860.0,
+        );
+        assert_eq!(x_past_boundary, 240.0);
+        assert_eq!(y_past_boundary, max_y);
     }
 
     #[test]
@@ -1148,7 +1170,7 @@ mod tests {
         let full_height = estimate_terminal_context_menu_height(8, 1);
         assert!(full_height > min_height);
 
-        let (x, y) = clamp_context_menu_origin_with_size(
+        let (x, y) = clamp_menu_origin(
             1350.0,
             850.0,
             TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX,
@@ -1163,7 +1185,7 @@ mod tests {
         assert_eq!(y, 860.0 - full_height - TERMINAL_CONTEXT_MENU_MARGIN_PX);
 
         let (fallback_x, fallback_y) =
-            clamp_context_menu_origin_with_size(1350.0, 850.0, f32::NAN, -5.0, 1360.0, 860.0);
+            clamp_menu_origin(1350.0, 850.0, f32::NAN, -5.0, 1360.0, 860.0);
         assert_eq!(
             fallback_x,
             1360.0 - TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX
