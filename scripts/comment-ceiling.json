@@ -1,5 +1,5 @@
 {
-  "ceiling": 168,
+  "ceiling": 167,
   "files": [
     "crates/code-buddy-app/assets/ambient-wasm/lib.rs",
     "crates/code-buddy-app/benches/buddy_sprites_bench.rs",
@@ -58,6 +58,7 @@
     "crates/code-buddy-core/tests/control.rs",
     "crates/code-buddy-core/tests/host_config.rs",
     "crates/code-buddy-core/tests/input_encoding.rs",
+    "crates/code-buddy-core/tests/multi_host_adoption.rs",
     "crates/code-buddy-core/tests/port_seams.rs",
     "crates/code-buddy-core/tests/power.rs",
     "crates/code-buddy-core/tests/session_persistence.rs",

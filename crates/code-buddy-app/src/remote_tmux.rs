@@ -1596,6 +1596,9 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         }
     }
 
+    /// Updates cached Layer-2 process liveness for `session_id` from a polled `list-panes` row.
+    ///
+    /// Ignores dead or unknown-command rows and skips locking writes when the value is unchanged.
     fn update_session_liveness(&self, session_id: SessionId, pane: &TmuxPaneInfo) {
         if let Some(liveness) = liveness_from_pane(pane)
             && let Ok(mut map) = self.session_liveness.lock()

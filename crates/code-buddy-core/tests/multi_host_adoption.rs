@@ -46,7 +46,6 @@ fn runtime_adopt_session_preserves_active_focus_and_rolls_back_on_terminal_error
     let local_id = runtime.spawn_local_session("local-shell".into(), None)?;
     assert_eq!(runtime.controller().active_session_id(), Some(local_id));
 
-    // Adopting a remote pane must NOT steal focus from the currently active local Session.
     let adopted_id = runtime.adopt_session(
         &mini_host.id,
         "work:claude".into(),
@@ -62,7 +61,6 @@ fn runtime_adopt_session_preserves_active_focus_and_rolls_back_on_terminal_error
         Some(&mini_host.id)
     );
 
-    // Reject unknown host without mutating state.
     let unknown = HostId::new("unknown");
     assert_eq!(
         runtime.adopt_session(&unknown, "bad".into(), None),
@@ -70,7 +68,6 @@ fn runtime_adopt_session_preserves_active_focus_and_rolls_back_on_terminal_error
     );
     assert_eq!(runtime.controller().sessions().len(), 2);
 
-    // Roll back cleanly if terminal factory fails.
     let mut failing_runtime = CockpitRuntime::new(
         Host::local(HostId::new("mbp"), "MacBook Pro"),
         SimSessionBackend::new(),
