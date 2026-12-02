@@ -33,7 +33,7 @@ const MAX_TERMINAL_COLS: u16 = 512;
 const MAX_TERMINAL_ROWS: u16 = 256;
 /// Maximum pixel dimension for a single glyph cell when reporting `winsize`.
 const MAX_CELL_DIMENSION_PX: f32 = 256.0;
-/// Maximum logical canvas pixel dimension passed to `TerminalMouseSurface`.
+/// Maximum logical canvas pixel dimension passed to `TerminalMouseSurface` (fits comfortably in `u16` / Retina 16K bounds).
 const MAX_MOUSE_SURFACE_DIMENSION_PX: f32 = 65_535.0;
 /// Alpha opacity of the focused block cursor so the character underneath stays legible.
 const FOCUSED_CURSOR_OPACITY: f32 = 0.65;
@@ -142,10 +142,10 @@ pub fn measure_cell_width(window: &mut Window) -> Pixels {
     }
 }
 
-/// Session-scoped terminal selection, drag-anchor, cached canvas geometry, and context-menu state.
+/// Session-scoped terminal selection, pointer gesture, cached canvas geometry, and context-menu state.
 ///
-/// Binding selection state to `SessionId` ensures switching, spawning, closing, or dispatching
-/// Sessions automatically invalidates prior selections without manual clears at every switch site.
+/// Binding selection and pointer-gesture state to `SessionId` ensures switching, spawning, closing,
+/// or dispatching Sessions automatically invalidates prior interactions without manual clears at every switch site.
 pub struct TerminalSelectionState {
     canvas_bounds: Option<Bounds<Pixels>>,
     cell_width_px: f32,
@@ -194,7 +194,7 @@ impl TerminalSelectionState {
             .map(|(_, position)| position)
     }
 
-    /// Clears all selection, drag, and context-menu state. Returns `true` if any visible state cleared.
+    /// Clears all selection, drag, pointer-gesture, and context-menu state. Returns `true` if any visible state cleared.
     pub fn clear(&mut self) -> bool {
         let had_visible = self.selection.is_some() || self.context_menu.is_some();
         self.selection = None;
@@ -210,7 +210,7 @@ impl TerminalSelectionState {
         self.context_menu.take().is_some()
     }
 
-    /// Ends any in-progress mouse drag and dismisses the context menu (for example on window blur).
+    /// Ends any in-progress mouse drag or TUI button capture and dismisses the context menu (for example on window blur).
     pub fn end_interaction(&mut self) -> bool {
         self.drag_anchor = None;
         self.reported_button = None;
@@ -218,9 +218,10 @@ impl TerminalSelectionState {
         self.dismiss_context_menu()
     }
 
-    /// Ends an active mouse drag without clearing the finalized selection.
+    /// Ends any active local drag, pending zero-drag click, or TUI button capture without clearing finalized selection.
     pub fn end_drag(&mut self) {
         self.drag_anchor = None;
+        self.reported_button = None;
         self.pending_click_cursor = None;
     }
 
@@ -262,7 +263,7 @@ impl TerminalSelectionState {
             height_px: clamp_surface_pixel_u32(height_f32),
             cell_width_px: clamp_surface_pixel_u32(self.cell_width_px),
             cell_height_px: clamp_surface_pixel_u32(TERMINAL_LINE_HEIGHT_PX),
-            padding_px: clamp_padding_pixel_u32(TERMINAL_PADDING_PX),
+            padding_px: TERMINAL_PADDING_PX as u32,
         };
         Some((surface, surface_x_px, surface_y_px, cell))
     }
@@ -315,7 +316,7 @@ impl TerminalSelectionState {
         self.pending_click_cursor = Some((session_id, cell));
     }
 
-    /// Consumes the pending zero-drag click candidate on Left `mouse_up`, returning `Some(cell)` only if zero-drag held.
+    /// Consumes the pending zero-drag click candidate on Left `mouse_up`, returning `Some(cell)` only if released inside the canvas on the same cell.
     pub fn take_click_to_cursor_target(
         &mut self,
         active_session_id: Option<SessionId>,
@@ -325,7 +326,10 @@ impl TerminalSelectionState {
         self.drag_anchor = None;
         let (pending_session, down_cell) = self.pending_click_cursor.take()?;
         let active_id = active_session_id?;
-        if active_id != pending_session || self.selection_for(Some(active_id)).is_some() {
+        if active_id != pending_session
+            || self.selection_for(Some(active_id)).is_some()
+            || !self.contains_point(position)
+        {
             return None;
         }
         let up_cell = self.hit_test(position, snapshot?)?;
@@ -426,6 +430,7 @@ impl TerminalSelectionState {
         };
         if !is_dragging || active_session_id != Some(drag_session_id) {
             self.drag_anchor = None;
+            self.pending_click_cursor = None;
             return false;
         }
         let Some(snapshot) = snapshot else {
@@ -822,14 +827,6 @@ fn clamp_surface_pixel_u32(raw: f32) -> u32 {
     raw.round().clamp(1.0, MAX_MOUSE_SURFACE_DIMENSION_PX) as u32
 }
 
-/// Clamps a non-negative padding pixel distance into `[0, MAX_MOUSE_SURFACE_DIMENSION_PX]`.
-fn clamp_padding_pixel_u32(raw: f32) -> u32 {
-    if !raw.is_finite() || raw <= 0.0 {
-        return 0;
-    }
-    raw.round().clamp(0.0, MAX_MOUSE_SURFACE_DIMENSION_PX) as u32
-}
-
 /// Converts a core `TerminalRgb` into GPUI `Hsla`.
 fn to_hsla(color: TerminalRgb) -> Hsla {
     rgb(color.to_u32()).into()
@@ -1018,5 +1015,29 @@ mod tests {
         assert!(!state.take_reported_button_if_matches(Some(session_a), TerminalMouseButton::Left));
         assert!(state.take_reported_button_if_matches(Some(session_a), TerminalMouseButton::Right));
         assert_eq!(state.reported_button_for(Some(session_a)), None);
+
+        let origin_cell = TerminalCellPoint { col: 0, row: 0 };
+        state.handle_left_mouse_down(session_a, origin_cell, 1, false);
+        state.arm_click_to_cursor(session_a, origin_cell);
+        assert_eq!(
+            state.take_click_to_cursor_target(
+                Some(session_a),
+                Point::new(px(10.0), px(10.0)),
+                Some(&snapshot)
+            ),
+            None
+        );
+
+        state.handle_left_mouse_down(session_a, TerminalCellPoint { col: 0, row: 0 }, 2, false);
+        assert!(state.selection_for(Some(session_a)).is_some());
+        state.handle_left_mouse_down(session_a, TerminalCellPoint { col: 6, row: 0 }, 2, false);
+        assert_eq!(
+            state.selection_for(Some(session_a)),
+            Some(TerminalSelection::new(
+                TerminalCellPoint { col: 6, row: 0 },
+                TerminalCellPoint { col: 6, row: 0 },
+                TerminalSelectionMode::Word,
+            ))
+        );
     }
 }

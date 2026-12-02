@@ -7,8 +7,9 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::input::{
-    ClickCursorContext, TerminalKeyInput, TerminalMouseEvent, TerminalMouseSurface,
-    encode_alt_scroll_bytes, encode_key_input, encode_paste_bytes, plan_click_to_cursor_bytes,
+    ClickCursorContext, ClickCursorTrigger, TerminalKeyInput, TerminalMouseEvent,
+    TerminalMouseSurface, encode_alt_scroll_bytes, encode_key_input, encode_paste_bytes,
+    plan_click_to_cursor_bytes,
 };
 use crate::selection::TerminalCellPoint;
 use crate::session_backend::{SessionBackend, SessionOutputEvent, SessionSpawnConfig};
@@ -48,6 +49,7 @@ where
     terminals: HashMap<SessionId, T>,
     detectors: HashMap<SessionId, SessionStateDetector>,
     reported_focus: HashMap<SessionId, bool>,
+    shell_integration_sessions: HashSet<SessionId>,
     last_backend_working_directories: HashMap<SessionId, String>,
     osc_telemetry: HashMap<SessionId, SessionTelemetry>,
     footer_telemetry: HashMap<SessionId, SessionTelemetry>,
@@ -85,6 +87,7 @@ where
             terminals: HashMap::new(),
             detectors: HashMap::new(),
             reported_focus: HashMap::new(),
+            shell_integration_sessions: HashSet::new(),
             last_backend_working_directories: HashMap::new(),
             osc_telemetry: HashMap::new(),
             footer_telemetry: HashMap::new(),
@@ -233,6 +236,7 @@ where
         self.terminals.remove(&session_id);
         self.detectors.remove(&session_id);
         self.reported_focus.remove(&session_id);
+        self.shell_integration_sessions.remove(&session_id);
         self.last_backend_working_directories.remove(&session_id);
         self.osc_telemetry.remove(&session_id);
         self.footer_telemetry.remove(&session_id);
@@ -478,6 +482,33 @@ where
         Ok(true)
     }
 
+    /// Encodes `steps` mouse scroll-wheel notches into a single batched PTY write for the active Session.
+    ///
+    /// Coalescing repeated wheel reports avoids saturating bounded remote tmux worker queues.
+    pub fn send_mouse_wheel_to_active(
+        &mut self,
+        event: &TerminalMouseEvent,
+        surface: TerminalMouseSurface,
+        steps: usize,
+    ) -> Result<bool, CoreError> {
+        if steps == 0 {
+            return Ok(false);
+        }
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        let single = match self.terminals.get_mut(&active_id) {
+            Some(terminal) => terminal.encode_mouse_event(event, surface)?,
+            None => return Ok(false),
+        };
+        if single.is_empty() {
+            return Ok(false);
+        }
+        let batched = single.repeat(steps);
+        self.session_backend.write_input(active_id, &batched)?;
+        Ok(true)
+    }
+
     /// Translates vertical scroll wheel lines into `DECSET 1007` (`ALT_SCROLL`) Up/Down arrows on the alternate screen.
     ///
     /// Returns `Ok(true)` when `ALT_SCROLL` handled the scroll and wrote arrow bytes to the active PTY.
@@ -505,11 +536,14 @@ where
 
     /// Synthesizes safe Left/Right cursor-movement arrows for a click on the active Session's prompt line.
     ///
-    /// Returns `Ok(true)` when all safety gates passed and arrow bytes were written to the active PTY.
+    /// When the Session emits OSC 133 shell integration, `PlainClick` additionally requires
+    /// `cursor_at_prompt() == true` so clicking during a running command never injects arrows into stdin;
+    /// `OptionClick` acts as an explicit override while still enforcing all hard safety gates.
     pub fn click_to_position_active_cursor(
         &mut self,
         target: TerminalCellPoint,
         snapshot: &TerminalSnapshot,
+        trigger: ClickCursorTrigger,
     ) -> Result<bool, CoreError> {
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(false);
@@ -517,11 +551,18 @@ where
         let Some(terminal) = self.terminals.get(&active_id) else {
             return Ok(false);
         };
+        if trigger == ClickCursorTrigger::PlainClick
+            && self.shell_integration_sessions.contains(&active_id)
+            && !terminal.cursor_at_prompt()?
+        {
+            return Ok(false);
+        }
         let context = ClickCursorContext {
             mouse_tracking_enabled: terminal.mouse_tracking_enabled()?,
             active_screen_is_alternate: terminal.active_screen_is_alternate()?,
             viewport_is_active: terminal.viewport_is_active()?,
             application_cursor_keys: terminal.application_cursor_keys_enabled()?,
+            cursor_pending_wrap: terminal.cursor_pending_wrap()?,
         };
         let Some(bytes) = plan_click_to_cursor_bytes(snapshot, target, context) else {
             return Ok(false);
@@ -1176,10 +1217,12 @@ where
                 TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandFinished {
                     ..
                 }) => {
+                    self.shell_integration_sessions.insert(session_id);
                     self.idle_shell_sessions.insert(session_id);
                     self.clear_session_telemetry(session_id).map(|_| ())
                 }
                 TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandExecuted) => {
+                    self.shell_integration_sessions.insert(session_id);
                     let clear_result = self.clear_session_telemetry(session_id).map(|_| ());
                     self.idle_shell_sessions.remove(&session_id);
                     if !is_exited {
@@ -1187,12 +1230,15 @@ where
                     }
                     clear_result
                 }
+                TerminalEvent::ShellIntegration(_) => {
+                    self.shell_integration_sessions.insert(session_id);
+                    Ok(())
+                }
                 TerminalEvent::TitleChanged(_)
                 | TerminalEvent::Bell
                 | TerminalEvent::DesktopNotification { .. }
                 | TerminalEvent::ProgressReport { .. }
-                | TerminalEvent::ProgramStatus(_)
-                | TerminalEvent::ShellIntegration(_) => Ok(()),
+                | TerminalEvent::ProgramStatus(_) => Ok(()),
             };
             if let Err(err) = result
                 && first_error.is_none()

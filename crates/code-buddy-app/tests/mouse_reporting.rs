@@ -36,7 +36,7 @@ fn default_surface(size: TerminalSize) -> TerminalMouseSurface {
 }
 
 #[test]
-fn ghostty_terminal_backend_encodes_sgr_x10_urxvt_sgr_pixels_and_matches_sim_parity()
+fn ghostty_terminal_backend_encodes_all_decset_mouse_modes_formats_and_matches_sim_parity()
 -> Result<(), CoreError> {
     let size = TerminalSize::new(40, 10, 8, 16)?;
     let surface = default_surface(size);
@@ -47,6 +47,7 @@ fn ghostty_terminal_backend_encodes_sgr_x10_urxvt_sgr_pixels_and_matches_sim_par
     assert!(!ghostty.active_screen_is_alternate()?);
     assert!(ghostty.viewport_is_active()?);
     assert!(!ghostty.cursor_at_prompt()?);
+    assert!(!ghostty.cursor_pending_wrap()?);
 
     ghostty.feed_bytes(b"\x1b[?1002h\x1b[?1006h")?;
     sim.feed_bytes(b"\x1b[?1002h\x1b[?1006h")?;
@@ -130,6 +131,14 @@ fn ghostty_terminal_backend_encodes_sgr_x10_urxvt_sgr_pixels_and_matches_sim_par
             KeyModifiers::default(),
             false,
         ),
+        mouse_event(
+            TerminalMouseAction::Press,
+            Some(TerminalMouseButton::Left),
+            99,
+            99,
+            KeyModifiers::default(),
+            true,
+        ),
     ];
 
     for event in cases {
@@ -155,8 +164,39 @@ fn ghostty_terminal_backend_encodes_sgr_x10_urxvt_sgr_pixels_and_matches_sim_par
         b"\x1b[<35;13;6M"
     );
 
-    ghostty.feed_bytes(b"\x1b[?1006l\x1b[?1000h")?;
-    let x10_click = mouse_event(
+    ghostty.feed_bytes(b"\x1b[?1003l\x1b[?1006l\x1b[?9h")?;
+    let x10_press = mouse_event(
+        TerminalMouseAction::Press,
+        Some(TerminalMouseButton::Left),
+        4,
+        2,
+        KeyModifiers {
+            shift: true,
+            control: true,
+            ..KeyModifiers::default()
+        },
+        true,
+    );
+    let x10_release = mouse_event(
+        TerminalMouseAction::Release,
+        Some(TerminalMouseButton::Left),
+        4,
+        2,
+        KeyModifiers::default(),
+        false,
+    );
+    assert_eq!(
+        ghostty.encode_mouse_event(&x10_press, surface)?,
+        vec![0x1b, b'[', b'M', 32, 37, 35]
+    );
+    assert!(
+        ghostty
+            .encode_mouse_event(&x10_release, surface)?
+            .is_empty()
+    );
+
+    ghostty.feed_bytes(b"\x1b[?9l\x1b[?1000h\x1b[?1005h")?;
+    let utf8_press = mouse_event(
         TerminalMouseAction::Press,
         Some(TerminalMouseButton::Left),
         4,
@@ -165,11 +205,17 @@ fn ghostty_terminal_backend_encodes_sgr_x10_urxvt_sgr_pixels_and_matches_sim_par
         true,
     );
     assert_eq!(
-        ghostty.encode_mouse_event(&x10_click, surface)?,
+        ghostty.encode_mouse_event(&utf8_press, surface)?,
         vec![0x1b, b'[', b'M', 32, 37, 35]
     );
 
-    ghostty.feed_bytes(b"\x1b[?1016h")?;
+    ghostty.feed_bytes(b"\x1b[?1005l\x1b[?1015h")?;
+    assert_eq!(
+        ghostty.encode_mouse_event(&utf8_press, surface)?,
+        b"\x1b[32;5;3M"
+    );
+
+    ghostty.feed_bytes(b"\x1b[?1015l\x1b[?1016h")?;
     let pixel_click = TerminalMouseEvent {
         action: TerminalMouseAction::Press,
         button: Some(TerminalMouseButton::Left),
@@ -179,19 +225,38 @@ fn ghostty_terminal_backend_encodes_sgr_x10_urxvt_sgr_pixels_and_matches_sim_par
         cell: TerminalCellPoint { col: 3, row: 2 },
         any_button_pressed: true,
     };
-    let pixel_bytes = ghostty.encode_mouse_event(&pixel_click, surface)?;
-    assert_eq!(pixel_bytes, b"\x1b[<0;25;32M");
+    assert_eq!(
+        ghostty.encode_mouse_event(&pixel_click, surface)?,
+        b"\x1b[<0;25;32M"
+    );
+
+    let tiny_surface = TerminalMouseSurface {
+        width_px: 4,
+        height_px: 4,
+        cell_width_px: 8,
+        cell_height_px: 16,
+        padding_px: 10,
+    };
+    let tiny_pixel_click = TerminalMouseEvent {
+        surface_x_px: 2.0,
+        surface_y_px: 2.0,
+        ..pixel_click
+    };
+    assert_eq!(
+        ghostty.encode_mouse_event(&tiny_pixel_click, tiny_surface)?,
+        b"\x1b[<0;1;1M"
+    );
 
     ghostty.feed_bytes(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1016l")?;
     assert!(!ghostty.mouse_tracking_enabled()?);
-    assert!(ghostty.encode_mouse_event(&x10_click, surface)?.is_empty());
+    assert!(ghostty.encode_mouse_event(&utf8_press, surface)?.is_empty());
     Ok(())
 }
 
 #[test]
-fn ghostty_terminal_backend_reports_alt_screen_alt_scroll_viewport_active_and_osc133_prompt_bounds()
+fn ghostty_terminal_backend_reports_alt_screen_alt_scroll_viewport_pending_wrap_and_osc133()
 -> Result<(), CoreError> {
-    let size = TerminalSize::new(12, 4, 8, 16)?;
+    let size = TerminalSize::new(10, 4, 8, 16)?;
     let mut ghostty = GhosttyTerminalBackend::new(size)?;
 
     ghostty.feed_bytes(b"line1\r\nline2\r\nline3\r\nline4\r\nline5\r\n")?;
@@ -225,10 +290,30 @@ fn ghostty_terminal_backend_reports_alt_screen_alt_scroll_viewport_active_and_os
         active_screen_is_alternate: ghostty.active_screen_is_alternate()?,
         viewport_is_active: ghostty.viewport_is_active()?,
         application_cursor_keys: ghostty.application_cursor_keys_enabled()?,
+        cursor_pending_wrap: ghostty.cursor_pending_wrap()?,
     };
     assert_eq!(
         plan_click_to_cursor_bytes(&snapshot, TerminalCellPoint { col: 0, row: 0 }, ctx),
         Some(b"\x1b[D".repeat(3))
+    );
+
+    ghostty.feed_bytes(b"\x1b[2J\x1b[H0123456789")?;
+    assert!(ghostty.cursor_pending_wrap()?);
+    let full_row_snapshot = ghostty.snapshot()?;
+    let pending_ctx = ClickCursorContext {
+        mouse_tracking_enabled: ghostty.mouse_tracking_enabled()?,
+        active_screen_is_alternate: ghostty.active_screen_is_alternate()?,
+        viewport_is_active: ghostty.viewport_is_active()?,
+        application_cursor_keys: ghostty.application_cursor_keys_enabled()?,
+        cursor_pending_wrap: ghostty.cursor_pending_wrap()?,
+    };
+    assert_eq!(
+        plan_click_to_cursor_bytes(
+            &full_row_snapshot,
+            TerminalCellPoint { col: 9, row: 0 },
+            pending_ctx
+        ),
+        Some(b"\x1b[D".to_vec())
     );
 
     ghostty.feed_bytes(b"\x1b]133;C\x07\r\ncommand output")?;

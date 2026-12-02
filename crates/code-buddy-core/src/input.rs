@@ -1,8 +1,10 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::selection::{TerminalCellPoint, logical_line_row_bounds, snap_spacer_to_lead_col};
-use crate::terminal::{CellSemanticContent, TerminalCell, TerminalSnapshot};
+use crate::selection::{
+    TerminalCellPoint, is_blank_cell, logical_line_row_bounds, snap_logical_line_point,
+};
+use crate::terminal::{CellSemanticContent, TerminalSnapshot};
 
 /// ASCII Escape byte (`ESC`, 0x1B) used for CSI, SS3, and Meta prefixes.
 const ASCII_ESC: u8 = 0x1B;
@@ -16,11 +18,35 @@ const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
 const BRACKETED_PASTE_END_7BIT: &str = "\x1b[201~";
 /// 8-bit CSI (`U+009B`) bracketed-paste terminator stripped alongside the 7-bit form.
 const BRACKETED_PASTE_END_8BIT: &str = "\u{9b}201~";
+/// xterm mouse button code for the primary (left) pointer button.
+const MOUSE_BUTTON_LEFT: u8 = 0;
+/// xterm mouse button code for the middle pointer button.
+const MOUSE_BUTTON_MIDDLE: u8 = 1;
+/// xterm mouse button code for the secondary (right) pointer button.
+const MOUSE_BUTTON_RIGHT: u8 = 2;
+/// xterm mouse button code indicating button release (X10) or unpressed hover motion (1003).
+const MOUSE_BUTTON_RELEASE_OR_NONE: u8 = 3;
+/// xterm mouse button code for wheel-up scrolling (`64`).
+const MOUSE_BUTTON_SCROLL_UP: u8 = 64;
+/// xterm mouse button code for wheel-down scrolling (`65`).
+const MOUSE_BUTTON_SCROLL_DOWN: u8 = 65;
+/// xterm mouse bitmask flag set on pointer motion reports (`1002`/`1003`).
+const MOUSE_FLAG_MOTION: u8 = 32;
+/// xterm mouse modifier bitmask flag for Shift.
+const MOUSE_MOD_SHIFT: u8 = 4;
+/// xterm mouse modifier bitmask flag for Alt/Meta.
+const MOUSE_MOD_ALT: u8 = 8;
+/// xterm mouse modifier bitmask flag for Control.
+const MOUSE_MOD_CTRL: u8 = 16;
+/// Byte offset added to X10 button and 1-based cell coordinates (`0x20` = ASCII space).
+const X10_BYTE_OFFSET: u8 = 32;
 /// Maximum 1-based cell coordinate representable in legacy 6-byte X10 mouse reports (`223 + 32 = 255`).
 const MAX_X10_MOUSE_COORDINATE: u32 = 223;
-/// Maximum Up/Down arrow steps emitted per scroll wheel event under `DECSET 1007` (`ALT_SCROLL`).
+/// Maximum Up/Down arrow steps emitted per scroll wheel event under `DECSET 1007` (`ALT_SCROLL`):
+/// 64 lines covers a full viewport page scroll while preventing fast trackpad flicks from flooding the PTY.
 pub const MAX_ALT_SCROLL_STEPS: usize = 64;
-/// Maximum Left/Right arrow steps synthesized for a single click-to-position cursor gesture.
+/// Maximum Left/Right arrow steps synthesized for a single click-to-position cursor gesture:
+/// 512 arrows covers multi-line wrapped commands while bounding worst-case PTY bursts per issue #47.
 pub const MAX_CLICK_CURSOR_ARROW_STEPS: usize = 512;
 
 /// Modifier flags held during a keyboard event.
@@ -339,21 +365,27 @@ fn encode_tilde_key(code: u8, modifiers: KeyModifiers) -> Vec<u8> {
 /// Platform-neutral mouse action forwarded to terminal mouse reporting encoders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalMouseAction {
+    /// Mouse button or scroll wheel notch pressed.
     Press,
+    /// Mouse button released.
     Release,
+    /// Pointer moved while dragging (`1002`) or hovering (`1003`).
     Motion,
 }
 
 /// Platform-neutral mouse button or scroll-wheel identity for terminal mouse reporting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalMouseButton {
+    /// Primary (left) button (xterm code `0`).
     Left,
+    /// Middle button (xterm code `1`).
     Middle,
+    /// Secondary (right) button (xterm code `2`).
     Right,
+    /// Scroll wheel up notch (xterm code `64`).
     ScrollUp,
+    /// Scroll wheel down notch (xterm code `65`).
     ScrollDown,
-    ScrollLeft,
-    ScrollRight,
 }
 
 /// Active DECSET mouse tracking mode requested by a TUI application.
@@ -385,8 +417,11 @@ pub enum TerminalMouseFormat {
 /// Normalized terminal pointer or scroll-wheel event carrying both surface pixels and clamped cell coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TerminalMouseEvent {
+    /// Pointer action (`Press`, `Release`, or `Motion`).
     pub action: TerminalMouseAction,
+    /// Active button or scroll notch, or `None` for unpressed hover motion (`DECSET 1003`).
     pub button: Option<TerminalMouseButton>,
+    /// Keyboard modifiers held during the pointer event.
     pub modifiers: KeyModifiers,
     /// Surface-local x coordinate in logical pixels relative to the terminal canvas origin.
     pub surface_x_px: f32,
@@ -401,11 +436,26 @@ pub struct TerminalMouseEvent {
 /// Rendered terminal canvas dimensions in logical pixels passed to pixel-aware mouse encoders (`DECSET 1016`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalMouseSurface {
+    /// Painted terminal canvas width in logical pixels (always >= 1).
     pub width_px: u32,
+    /// Painted terminal canvas height in logical pixels (always >= 1).
     pub height_px: u32,
+    /// Monospace cell advance width in logical pixels (always >= 1).
     pub cell_width_px: u32,
+    /// Terminal row height in logical pixels (always >= 1).
     pub cell_height_px: u32,
+    /// Uniform inner canvas padding in logical pixels.
     pub padding_px: u32,
+}
+
+/// Maps a non-wheel pointer button to its xterm base button code (`0`, `1`, `2`), or `3` when absent.
+const fn xterm_pointer_button_code(button: Option<TerminalMouseButton>) -> u8 {
+    match button {
+        Some(TerminalMouseButton::Left) => MOUSE_BUTTON_LEFT,
+        Some(TerminalMouseButton::Middle) => MOUSE_BUTTON_MIDDLE,
+        Some(TerminalMouseButton::Right) => MOUSE_BUTTON_RIGHT,
+        _ => MOUSE_BUTTON_RELEASE_OR_NONE,
+    }
 }
 
 /// Encodes `event` into X10 or SGR 1006 VT mouse report bytes according to `tracking_mode` and `format`.
@@ -417,18 +467,9 @@ pub fn encode_mouse_event_pure(
     tracking_mode: TerminalMouseTrackingMode,
     format: TerminalMouseFormat,
 ) -> Vec<u8> {
-    if tracking_mode == TerminalMouseTrackingMode::None {
-        return Vec::new();
-    }
-
     let is_wheel = matches!(
         event.button,
-        Some(
-            TerminalMouseButton::ScrollUp
-                | TerminalMouseButton::ScrollDown
-                | TerminalMouseButton::ScrollLeft
-                | TerminalMouseButton::ScrollRight
-        )
+        Some(TerminalMouseButton::ScrollUp | TerminalMouseButton::ScrollDown)
     );
 
     match tracking_mode {
@@ -453,13 +494,11 @@ pub fn encode_mouse_event_pure(
 
     let mut cb: u8 = match event.action {
         TerminalMouseAction::Press => match event.button {
-            Some(TerminalMouseButton::Left) => 0,
-            Some(TerminalMouseButton::Middle) => 1,
-            Some(TerminalMouseButton::Right) => 2,
-            Some(TerminalMouseButton::ScrollUp) => 64,
-            Some(TerminalMouseButton::ScrollDown) => 65,
-            Some(TerminalMouseButton::ScrollLeft) => 66,
-            Some(TerminalMouseButton::ScrollRight) => 67,
+            Some(TerminalMouseButton::Left) => MOUSE_BUTTON_LEFT,
+            Some(TerminalMouseButton::Middle) => MOUSE_BUTTON_MIDDLE,
+            Some(TerminalMouseButton::Right) => MOUSE_BUTTON_RIGHT,
+            Some(TerminalMouseButton::ScrollUp) => MOUSE_BUTTON_SCROLL_UP,
+            Some(TerminalMouseButton::ScrollDown) => MOUSE_BUTTON_SCROLL_DOWN,
             None => return Vec::new(),
         },
         TerminalMouseAction::Release => {
@@ -467,38 +506,27 @@ pub fn encode_mouse_event_pure(
                 return Vec::new();
             }
             match format {
-                TerminalMouseFormat::Sgr => match event.button {
-                    Some(TerminalMouseButton::Left) => 0,
-                    Some(TerminalMouseButton::Middle) => 1,
-                    Some(TerminalMouseButton::Right) => 2,
-                    _ => 3,
-                },
-                TerminalMouseFormat::X10 => 3,
+                TerminalMouseFormat::Sgr => xterm_pointer_button_code(event.button),
+                TerminalMouseFormat::X10 => MOUSE_BUTTON_RELEASE_OR_NONE,
             }
         }
         TerminalMouseAction::Motion => {
             if is_wheel {
                 return Vec::new();
             }
-            let button_bits = match event.button {
-                Some(TerminalMouseButton::Left) => 0,
-                Some(TerminalMouseButton::Middle) => 1,
-                Some(TerminalMouseButton::Right) => 2,
-                _ => 3,
-            };
-            32 | button_bits
+            MOUSE_FLAG_MOTION | xterm_pointer_button_code(event.button)
         }
     };
 
     if tracking_mode != TerminalMouseTrackingMode::X10 {
         if event.modifiers.shift {
-            cb |= 4;
+            cb |= MOUSE_MOD_SHIFT;
         }
         if event.modifiers.alt {
-            cb |= 8;
+            cb |= MOUSE_MOD_ALT;
         }
         if event.modifiers.control {
-            cb |= 16;
+            cb |= MOUSE_MOD_CTRL;
         }
     }
 
@@ -518,18 +546,24 @@ pub fn encode_mouse_event_pure(
             if cx > MAX_X10_MOUSE_COORDINATE || cy > MAX_X10_MOUSE_COORDINATE {
                 return Vec::new();
             }
-            let Some(cb_byte) = cb.checked_add(32) else {
+            let Some(cb_byte) = cb.checked_add(X10_BYTE_OFFSET) else {
                 return Vec::new();
             };
-            let Ok(cx_byte) = u8::try_from(cx + 32) else {
+            let Ok(cx_byte) = u8::try_from(cx + u32::from(X10_BYTE_OFFSET)) else {
                 return Vec::new();
             };
-            let Ok(cy_byte) = u8::try_from(cy + 32) else {
+            let Ok(cy_byte) = u8::try_from(cy + u32::from(X10_BYTE_OFFSET)) else {
                 return Vec::new();
             };
             vec![ASCII_ESC, b'[', b'M', cb_byte, cx_byte, cy_byte]
         }
     }
+}
+
+/// Repeats a 3-byte VT cursor arrow sequence (`ESC [ <code>` or `ESC O <code>`) `steps` times.
+fn repeat_arrow_sequence(code: u8, steps: usize, application_cursor_keys: bool) -> Vec<u8> {
+    let prefix = if application_cursor_keys { b'O' } else { b'[' };
+    [ASCII_ESC, prefix, code].repeat(steps)
 }
 
 /// Encodes vertical scroll-wheel line deltas into Up/Down arrow sequences for `DECSET 1007` (`ALT_SCROLL`).
@@ -541,23 +575,32 @@ pub fn encode_alt_scroll_bytes(delta_lines: isize, application_cursor_keys: bool
         return Vec::new();
     }
     let steps = delta_lines.unsigned_abs().min(MAX_ALT_SCROLL_STEPS);
-    let prefix = if application_cursor_keys { b'O' } else { b'[' };
     let code = if delta_lines > 0 { b'A' } else { b'B' };
-    let sequence = [ASCII_ESC, prefix, code];
-    let mut output = Vec::with_capacity(steps.saturating_mul(sequence.len()));
-    for _ in 0..steps {
-        output.extend_from_slice(&sequence);
-    }
-    output
+    repeat_arrow_sequence(code, steps, application_cursor_keys)
+}
+
+/// Gesture that initiated a click-to-position cursor request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickCursorTrigger {
+    /// Plain unmodified zero-drag single click (subject to OSC 133 prompt gating when shell integration is active).
+    PlainClick,
+    /// Explicit `Option+Click` override anywhere on the cursor's active logical line.
+    OptionClick,
 }
 
 /// Terminal state gates verified before synthesizing click-to-position cursor arrow sequences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClickCursorContext {
+    /// Whether any DECSET mouse tracking mode (`9/1000/1002/1003`) is enabled.
     pub mouse_tracking_enabled: bool,
+    /// Whether the alternate screen buffer (`47/1047/1049`) is active.
     pub active_screen_is_alternate: bool,
+    /// Whether the viewport is pinned to the active area rather than scrolled into scrollback.
     pub viewport_is_active: bool,
+    /// Whether `DECCKM` application cursor keys (`ESC O D` / `ESC O C`) are enabled.
     pub application_cursor_keys: bool,
+    /// Whether the cursor has a pending wrap at the right margin (logically one cell past `cursor.col`).
+    pub cursor_pending_wrap: bool,
 }
 
 /// Flattened non-spacer grapheme cell along the cursor's soft-wrapped logical line.
@@ -571,8 +614,9 @@ struct LogicalLineCell {
 ///
 /// Enforces every hard safety gate (`mouse_tracking == false`, primary screen, active live viewport,
 /// visible cursor, and same soft-wrapped logical line), counts wide glyphs as 1 grapheme step,
-/// clamps to non-blank content and OSC 133 `Input` prompt bounds when present, caps at
-/// `MAX_CLICK_CURSOR_ARROW_STEPS`, respects `DECCKM`, and never emits Up/Down arrows.
+/// accounts for pending-wrap at the right margin, clamps to non-blank content and OSC 133 `Input`
+/// prompt bounds when present, caps at `MAX_CLICK_CURSOR_ARROW_STEPS`, respects `DECCKM`, and
+/// never emits Up/Down arrows.
 pub fn plan_click_to_cursor_bytes(
     snapshot: &TerminalSnapshot,
     target: TerminalCellPoint,
@@ -649,67 +693,35 @@ pub fn plan_click_to_cursor_bytes(
     }
 
     let last_flat_idx = flat_cells.len().checked_sub(1)?;
-    let cursor_index =
+    let cursor_cell_index =
         resolve_flat_index(&flat_cells, cursor_point, exact_cursor_index, last_flat_idx);
     let target_index =
         resolve_flat_index(&flat_cells, target_point, exact_target_index, last_flat_idx);
+    let cursor_pos = if context.cursor_pending_wrap && cursor_cell_index == last_flat_idx {
+        cursor_cell_index.checked_add(1)?
+    } else {
+        cursor_cell_index
+    };
 
     let (min_index, max_index) =
-        compute_editable_logical_bounds(&flat_cells, cursor_index, last_flat_idx);
+        compute_editable_logical_bounds(&flat_cells, cursor_cell_index, cursor_pos, last_flat_idx);
     let clamped_target = target_index.clamp(min_index, max_index);
-    if clamped_target == cursor_index {
+    if clamped_target == cursor_pos {
         return None;
     }
 
-    let prefix = if context.application_cursor_keys {
-        b'O'
+    let (steps, direction_code) = if clamped_target < cursor_pos {
+        (cursor_pos - clamped_target, b'D')
     } else {
-        b'['
-    };
-    let (steps, direction_code) = if clamped_target < cursor_index {
-        (cursor_index - clamped_target, b'D')
-    } else {
-        (clamped_target - cursor_index, b'C')
+        (clamped_target - cursor_pos, b'C')
     };
 
     let capped_steps = steps.min(MAX_CLICK_CURSOR_ARROW_STEPS);
-    let sequence = [ASCII_ESC, prefix, direction_code];
-    let mut output = Vec::with_capacity(capped_steps.saturating_mul(sequence.len()));
-    for _ in 0..capped_steps {
-        output.extend_from_slice(&sequence);
-    }
-    Some(output)
-}
-
-/// Snaps spacer tail cells left to their wide lead cell and wrapped margin spacer heads to the next row.
-fn snap_logical_line_point(
-    snapshot: &TerminalSnapshot,
-    point: TerminalCellPoint,
-    bottom_row: usize,
-) -> Option<TerminalCellPoint> {
-    let mut row_idx = usize::from(point.row);
-    let mut col_idx = usize::from(point.col);
-    let row = snapshot.rows_data.get(row_idx)?;
-    if col_idx >= row.cells.len() {
-        return None;
-    }
-    let snapped_col = snap_spacer_to_lead_col(&row.cells, col_idx);
-    if snapped_col != col_idx {
-        col_idx = snapped_col;
-    } else if row
-        .cells
-        .get(col_idx)
-        .is_some_and(|cell| cell.display_width == 0)
-        && row.wrapped
-        && row_idx < bottom_row
-    {
-        row_idx += 1;
-        col_idx = 0;
-    }
-    Some(TerminalCellPoint {
-        col: u16::try_from(col_idx).ok()?,
-        row: u16::try_from(row_idx).ok()?,
-    })
+    Some(repeat_arrow_sequence(
+        direction_code,
+        capped_steps,
+        context.application_cursor_keys,
+    ))
 }
 
 /// Resolves a snapped cell point into its flattened non-spacer index, falling back to nearest in reading order.
@@ -728,23 +740,33 @@ fn resolve_flat_index(
     }
 }
 
+/// Computes the inclusive upper editable index from `last_non_blank`, clamped at `last_flat_idx` yet never below `cursor_pos`.
+fn max_editable_index(
+    last_non_blank: Option<usize>,
+    cursor_pos: usize,
+    last_flat_idx: usize,
+) -> usize {
+    last_non_blank.map_or(cursor_pos, |idx| {
+        idx.saturating_add(1).min(last_flat_idx).max(cursor_pos)
+    })
+}
+
 /// Computes inclusive `[min_index, max_index]` editable cursor bounds honoring OSC 133 `Input`/`Prompt` and trailing blanks.
 fn compute_editable_logical_bounds(
     flat_cells: &[LogicalLineCell],
-    cursor_index: usize,
+    cursor_cell_index: usize,
+    cursor_pos: usize,
     last_flat_idx: usize,
 ) -> (usize, usize) {
     if let Some(first_input) = flat_cells
         .iter()
         .position(|cell| cell.semantic == CellSemanticContent::Input)
     {
-        let min_index = first_input.min(cursor_index);
+        let min_index = first_input.min(cursor_pos);
         let last_non_blank_input = flat_cells
             .iter()
             .rposition(|cell| cell.semantic == CellSemanticContent::Input && !cell.is_blank);
-        let max_index = last_non_blank_input.map_or(cursor_index, |idx| {
-            idx.saturating_add(1).min(last_flat_idx).max(cursor_index)
-        });
+        let max_index = max_editable_index(last_non_blank_input, cursor_pos, last_flat_idx);
         return (min_index, max_index);
     }
 
@@ -752,40 +774,31 @@ fn compute_editable_logical_bounds(
         .iter()
         .any(|cell| cell.semantic == CellSemanticContent::Prompt)
     {
-        let last_prompt_before_cursor = flat_cells.get(..=cursor_index).and_then(|prefix| {
+        let last_prompt_before_cursor = flat_cells.get(..=cursor_cell_index).and_then(|prefix| {
             prefix
                 .iter()
                 .rposition(|cell| cell.semantic == CellSemanticContent::Prompt)
         });
         let min_index = last_prompt_before_cursor
             .map_or(0, |idx| idx.saturating_add(1).min(last_flat_idx))
-            .min(cursor_index);
+            .min(cursor_pos);
         let first_prompt_after_cursor = flat_cells
-            .get(cursor_index.saturating_add(1)..)
+            .get(cursor_cell_index.saturating_add(1)..)
             .and_then(|tail| {
                 tail.iter()
                     .position(|cell| cell.semantic == CellSemanticContent::Prompt)
             })
-            .map(|offset| cursor_index.saturating_add(1).saturating_add(offset));
+            .map(|offset| cursor_cell_index.saturating_add(1).saturating_add(offset));
         let search_end = first_prompt_after_cursor.unwrap_or(flat_cells.len());
         let last_non_blank = flat_cells
             .get(min_index..search_end)
             .and_then(|slice| slice.iter().rposition(|cell| !cell.is_blank))
             .map(|offset| min_index.saturating_add(offset));
-        let max_index = last_non_blank.map_or(cursor_index, |idx| {
-            idx.saturating_add(1).min(last_flat_idx).max(cursor_index)
-        });
+        let max_index = max_editable_index(last_non_blank, cursor_pos, last_flat_idx);
         return (min_index, max_index);
     }
 
     let last_non_blank = flat_cells.iter().rposition(|cell| !cell.is_blank);
-    let max_index = last_non_blank.map_or(cursor_index, |idx| {
-        idx.saturating_add(1).min(last_flat_idx).max(cursor_index)
-    });
+    let max_index = max_editable_index(last_non_blank, cursor_pos, last_flat_idx);
     (0, max_index)
-}
-
-/// Returns `true` when a terminal cell holds empty, invisible, or whitespace-only text.
-fn is_blank_cell(cell: &TerminalCell) -> bool {
-    cell.text.is_empty() || cell.style.invisible || cell.text.chars().all(char::is_whitespace)
 }

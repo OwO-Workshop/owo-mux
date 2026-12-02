@@ -8,7 +8,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use code_buddy_core::{
-    ActiveRepoResolution, AmbientSliverState, ArtifactResolver, ArtifactTarget, CockpitController,
+    ActiveRepoResolution, AmbientSliverState, ArtifactResolver, ArtifactTarget, ClickCursorTrigger,
+    CockpitController,
     CockpitRuntime, CodeBuddyConfig, ControlCommand, ControlError, CoreError, CycleDirection,
     DispatchPlan, DispatchRequest, FocusTarget, Host, HostId, HostKind, JsonValue,
     KeepAliveController, KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot,
@@ -3159,15 +3160,26 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
+        let active_id = self.runtime.controller().active_session_id();
+        let had_open_overlay = self.has_open_overlay(active_id);
+        let had_dismissible_state = had_open_overlay
+            || self.artifact_input.is_focused()
+            || self.sidebar_rename.is_some()
+            || self.terminal_selection.selection_for(active_id).is_some();
         self.focus_terminal_from_pointer(window, cx);
+        self.terminal_selection.dismiss_context_menu();
 
-        let Some(active_id) = self.runtime.controller().active_session_id() else {
+        let Some(active_id) = active_id else {
             self.terminal_selection.clear();
             cx.notify();
             return;
         };
-        let mouse_tracking = self.query_active_mouse_tracking();
+        let mouse_tracking = self.query_active_mouse_tracking(cx);
         if mouse_tracking && !event.modifiers.shift {
+            if had_open_overlay {
+                cx.notify();
+                return;
+            }
             self.forward_terminal_mouse_press(active_id, TerminalMouseButton::Left, event, cx);
             return;
         }
@@ -3190,18 +3202,7 @@ impl CockpitShell {
             && !event.modifiers.platform;
         if is_option_click {
             self.terminal_selection.clear();
-            if let Some(snapshot) = self.cached_snapshot.as_ref() {
-                match self.runtime.click_to_position_active_cursor(cell, snapshot) {
-                    Ok(true) => {
-                        self.last_error = None;
-                        self.snapshot_dirty = true;
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        self.last_error = Some(err.to_string());
-                    }
-                }
-            }
+            self.dispatch_click_to_cursor(cell, ClickCursorTrigger::OptionClick, cx);
             cx.notify();
             return;
         }
@@ -3210,9 +3211,10 @@ impl CockpitShell {
             active_id,
             cell,
             event.click_count,
-            event.modifiers.shift,
+            should_extend_selection_on_shift_click(event.modifiers.shift, mouse_tracking),
         );
         let is_plain_single_click = !mouse_tracking
+            && !had_dismissible_state
             && event.click_count == 1
             && !event.modifiers.shift
             && !event.modifiers.alt
@@ -3234,11 +3236,14 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
+        let active_id = self.runtime.controller().active_session_id();
+        let had_open_overlay = self.has_open_overlay(active_id);
         self.focus_terminal_from_pointer(window, cx);
-        let Some(active_id) = self.runtime.controller().active_session_id() else {
+        self.terminal_selection.dismiss_context_menu();
+        let Some(active_id) = active_id else {
             return;
         };
-        if self.query_active_mouse_tracking() && !event.modifiers.shift {
+        if !had_open_overlay && self.query_active_mouse_tracking(cx) && !event.modifiers.shift {
             self.forward_terminal_mouse_press(active_id, TerminalMouseButton::Middle, event, cx);
         } else {
             cx.notify();
@@ -3252,9 +3257,15 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if cx.has_active_drag() {
+            return;
+        }
+        let active_id = self.runtime.controller().active_session_id();
+        let had_open_overlay = self.has_open_overlay(active_id);
         self.focus_terminal_from_pointer(window, cx);
-        if let Some(active_id) = self.runtime.controller().active_session_id() {
-            if self.query_active_mouse_tracking() && !event.modifiers.shift {
+        self.terminal_selection.dismiss_context_menu();
+        if let Some(active_id) = active_id {
+            if !had_open_overlay && self.query_active_mouse_tracking(cx) && !event.modifiers.shift {
                 self.forward_terminal_mouse_press(active_id, TerminalMouseButton::Right, event, cx);
                 return;
             }
@@ -3318,17 +3329,50 @@ impl CockpitShell {
             return;
         }
 
-        let reported_button = self.terminal_selection.reported_button_for(active_id);
-        if let Some(button) = reported_button {
-            self.forward_terminal_mouse_motion(event, Some(button), true, cx);
+        if let Some(button) = self.terminal_selection.reported_button_for(active_id) {
+            let still_held =
+                event.pressed_button.and_then(to_terminal_mouse_button) == Some(button);
+            if !still_held {
+                let _ = self
+                    .terminal_selection
+                    .take_reported_button_if_matches(active_id, button);
+                self.dispatch_terminal_mouse_event(
+                    TerminalMouseAction::Release,
+                    Some(button),
+                    event.modifiers,
+                    event.position,
+                    false,
+                    true,
+                    cx,
+                );
+                return;
+            }
+            self.dispatch_terminal_mouse_event(
+                TerminalMouseAction::Motion,
+                Some(button),
+                event.modifiers,
+                event.position,
+                true,
+                false,
+                cx,
+            );
             return;
         }
 
-        if self.query_active_mouse_tracking()
-            && !event.modifiers.shift
+        if !event.modifiers.shift
+            && !self.has_open_overlay(active_id)
             && self.terminal_selection.contains_point(event.position)
+            && self.query_active_mouse_tracking(cx)
         {
-            self.forward_terminal_mouse_motion(event, None, false, cx);
+            self.dispatch_terminal_mouse_event(
+                TerminalMouseAction::Motion,
+                None,
+                event.modifiers,
+                event.position,
+                false,
+                false,
+                cx,
+            );
         }
     }
 
@@ -3350,37 +3394,15 @@ impl CockpitShell {
                 .terminal_selection
                 .take_reported_button_if_matches(active_id, button)
         {
-            if let Some((surface, surface_x_px, surface_y_px, cell)) =
-                self.cached_snapshot.as_ref().and_then(|snapshot| {
-                    self.terminal_selection
-                        .mouse_surface_and_position(event.position, snapshot)
-                })
-            {
-                let mouse_event = TerminalMouseEvent {
-                    action: TerminalMouseAction::Release,
-                    button: Some(button),
-                    modifiers: to_key_modifiers(event.modifiers),
-                    surface_x_px,
-                    surface_y_px,
-                    cell,
-                    any_button_pressed: false,
-                };
-                match self
-                    .runtime
-                    .send_mouse_event_to_active(&mouse_event, surface)
-                {
-                    Ok(true) => {
-                        self.last_error = None;
-                        self.snapshot_dirty = true;
-                        cx.notify();
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        self.last_error = Some(err.to_string());
-                        cx.notify();
-                    }
-                }
-            }
+            self.dispatch_terminal_mouse_event(
+                TerminalMouseAction::Release,
+                Some(button),
+                event.modifiers,
+                event.position,
+                false,
+                true,
+                cx,
+            );
             return;
         }
 
@@ -3392,22 +3414,33 @@ impl CockpitShell {
             active_id,
             event.position,
             self.cached_snapshot.as_ref(),
-        ) && let Some(snapshot) = self.cached_snapshot.as_ref()
-        {
-            match self
-                .runtime
-                .click_to_position_active_cursor(target_cell, snapshot)
-            {
-                Ok(true) => {
-                    self.last_error = None;
-                    self.snapshot_dirty = true;
-                    cx.notify();
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    self.last_error = Some(err.to_string());
-                    cx.notify();
-                }
+        ) {
+            self.dispatch_click_to_cursor(target_cell, ClickCursorTrigger::PlainClick, cx);
+        }
+    }
+
+    /// Returns `true` when any floating menu or popover overlay is open above the terminal surface.
+    fn has_open_overlay(&self, active_id: Option<SessionId>) -> bool {
+        self.keep_alive_popover_open
+            || self.sidebar_context_menu.is_some()
+            || self
+                .terminal_selection
+                .context_menu_for(active_id)
+                .is_some()
+    }
+
+    /// Refreshes `cached_snapshot` from the active terminal engine when marked dirty or uninitialized.
+    fn ensure_fresh_snapshot(&mut self) {
+        if !self.snapshot_dirty && self.cached_snapshot.is_some() {
+            return;
+        }
+        match self.runtime.active_snapshot() {
+            Ok(snapshot) => {
+                self.cached_snapshot = snapshot;
+                self.snapshot_dirty = false;
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
             }
         }
     }
@@ -3423,17 +3456,18 @@ impl CockpitShell {
     }
 
     /// Queries whether the active Session's terminal currently has mouse tracking enabled, recording any backend error.
-    fn query_active_mouse_tracking(&mut self) -> bool {
+    fn query_active_mouse_tracking(&mut self, cx: &mut Context<Self>) -> bool {
         match self.runtime.active_mouse_tracking_enabled() {
             Ok(enabled) => enabled,
             Err(err) => {
                 self.last_error = Some(err.to_string());
+                cx.notify();
                 false
             }
         }
     }
 
-    /// Records and forwards a mouse button press to the active TUI terminal.
+    /// Forwards a mouse button press to the active TUI terminal and records the button only when reporting succeeds.
     fn forward_terminal_mouse_press(
         &mut self,
         active_id: SessionId,
@@ -3441,62 +3475,46 @@ impl CockpitShell {
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        self.terminal_selection
-            .begin_reported_button(active_id, button);
-        let Some((surface, surface_x_px, surface_y_px, cell)) =
-            self.cached_snapshot.as_ref().and_then(|snapshot| {
-                self.terminal_selection
-                    .mouse_surface_and_position(event.position, snapshot)
-            })
-        else {
-            cx.notify();
-            return;
-        };
-        let mouse_event = TerminalMouseEvent {
-            action: TerminalMouseAction::Press,
-            button: Some(button),
-            modifiers: to_key_modifiers(event.modifiers),
-            surface_x_px,
-            surface_y_px,
-            cell,
-            any_button_pressed: true,
-        };
-        match self
-            .runtime
-            .send_mouse_event_to_active(&mouse_event, surface)
-        {
-            Ok(true) => {
-                self.last_error = None;
-                self.snapshot_dirty = true;
-            }
-            Ok(false) => {}
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-            }
+        self.terminal_selection.clear();
+        if self.dispatch_terminal_mouse_event(
+            TerminalMouseAction::Press,
+            Some(button),
+            event.modifiers,
+            event.position,
+            true,
+            false,
+            cx,
+        ) {
+            self.terminal_selection
+                .begin_reported_button(active_id, button);
         }
         cx.notify();
     }
 
-    /// Forwards a drag or hover pointer motion event to the active TUI terminal.
-    fn forward_terminal_mouse_motion(
+    /// Hit-tests `position`, builds a `TerminalMouseEvent`, and sends it to the active Session's PTY.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_terminal_mouse_event(
         &mut self,
-        event: &MouseMoveEvent,
+        action: TerminalMouseAction,
         button: Option<TerminalMouseButton>,
+        modifiers: gpui::Modifiers,
+        position: Point<Pixels>,
         any_button_pressed: bool,
+        notify_on_send: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some((surface, surface_x_px, surface_y_px, cell)) =
             self.cached_snapshot.as_ref().and_then(|snapshot| {
                 self.terminal_selection
-                    .mouse_surface_and_position(event.position, snapshot)
+                    .mouse_surface_and_position(position, snapshot)
             })
         else {
-            return;
+            return false;
         };
         let mouse_event = TerminalMouseEvent {
-            action: TerminalMouseAction::Motion,
+            action,
             button,
-            modifiers: to_key_modifiers(event.modifiers),
+            modifiers: to_key_modifiers(modifiers),
             surface_x_px,
             surface_y_px,
             cell,
@@ -3509,11 +3527,43 @@ impl CockpitShell {
             Ok(true) => {
                 self.last_error = None;
                 self.snapshot_dirty = true;
+                if notify_on_send {
+                    cx.notify();
+                }
+                true
             }
-            Ok(false) => {}
+            Ok(false) => false,
             Err(err) => {
                 self.last_error = Some(err.to_string());
                 cx.notify();
+                false
+            }
+        }
+    }
+
+    /// Refreshes the active snapshot and dispatches safe click-to-position cursor arrows for `cell`.
+    fn dispatch_click_to_cursor(
+        &mut self,
+        cell: code_buddy_core::TerminalCellPoint,
+        trigger: ClickCursorTrigger,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_fresh_snapshot();
+        if let Some(snapshot) = self.cached_snapshot.as_ref() {
+            match self
+                .runtime
+                .click_to_position_active_cursor(cell, snapshot, trigger)
+            {
+                Ok(true) => {
+                    self.last_error = None;
+                    self.snapshot_dirty = true;
+                    cx.notify();
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    cx.notify();
+                }
             }
         }
     }
@@ -4049,7 +4099,8 @@ impl CockpitShell {
         false
     }
 
-    /// Translates discrete line or smooth pixel scroll-wheel events into bounded viewport scrollback deltas.
+    /// Routes discrete line or smooth pixel scroll-wheel events to TUI wheel reporting (`64`/`65`),
+    /// `DECSET 1007` (`ALT_SCROLL`) Up/Down arrows on the alternate screen, or local viewport scrollback.
     fn handle_scroll_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
         let delta_lines = match event.delta {
             ScrollDelta::Lines(point) => {
@@ -4089,13 +4140,14 @@ impl CockpitShell {
             return;
         }
 
-        let mouse_tracking = self.query_active_mouse_tracking();
+        let mouse_tracking = self.query_active_mouse_tracking(cx);
         if mouse_tracking && !event.modifiers.shift {
-            if let Some((surface, surface_x_px, surface_y_px, cell)) =
-                self.cached_snapshot.as_ref().and_then(|snapshot| {
-                    self.terminal_selection
-                        .mouse_surface_and_position(event.position, snapshot)
-                })
+            if self.terminal_selection.contains_point(event.position)
+                && let Some((surface, surface_x_px, surface_y_px, cell)) =
+                    self.cached_snapshot.as_ref().and_then(|snapshot| {
+                        self.terminal_selection
+                            .mouse_surface_and_position(event.position, snapshot)
+                    })
             {
                 let wheel_button = if delta_lines > 0 {
                     TerminalMouseButton::ScrollUp
@@ -4114,25 +4166,20 @@ impl CockpitShell {
                     cell,
                     any_button_pressed: false,
                 };
-                let mut sent_any = false;
-                for _ in 0..steps {
-                    match self
-                        .runtime
-                        .send_mouse_event_to_active(&mouse_event, surface)
-                    {
-                        Ok(true) => sent_any = true,
-                        Ok(false) => break,
-                        Err(err) => {
-                            self.last_error = Some(err.to_string());
-                            cx.notify();
-                            return;
-                        }
+                match self
+                    .runtime
+                    .send_mouse_wheel_to_active(&mouse_event, surface, steps)
+                {
+                    Ok(true) => {
+                        self.last_error = None;
+                        self.snapshot_dirty = true;
+                        cx.notify();
                     }
-                }
-                if sent_any {
-                    self.last_error = None;
-                    self.snapshot_dirty = true;
-                    cx.notify();
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.last_error = Some(err.to_string());
+                        cx.notify();
+                    }
                 }
             }
             return;
@@ -4341,7 +4388,11 @@ impl CockpitShell {
             .shadow_md()
             .flex()
             .flex_col()
+            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| {
                 cx.stop_propagation();
             })
             .on_mouse_down(MouseButton::Right, |_, _, cx| {
@@ -4432,7 +4483,11 @@ impl CockpitShell {
             .shadow_md()
             .flex()
             .flex_col()
+            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| {
                 cx.stop_propagation();
             })
             .on_mouse_down(MouseButton::Right, |_, _, cx| {
@@ -4639,9 +4694,11 @@ impl Render for CockpitShell {
             )
             .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_root_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_root_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::handle_root_mouse_up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::handle_root_mouse_up))
             .size_full()
             .flex()
             .flex_row()
@@ -5159,6 +5216,11 @@ fn apply_session_switch_direction<S: SessionBackend, T: TerminalBackend>(
     }
 }
 
+/// Returns `true` when `Shift+Click` should extend an existing selection (disabled during Shift-bypass inside mouse-tracking TUIs).
+const fn should_extend_selection_on_shift_click(shift: bool, mouse_tracking: bool) -> bool {
+    shift && !mouse_tracking
+}
+
 /// Converts GPUI modifier flags into platform-neutral `KeyModifiers`.
 const fn to_key_modifiers(modifiers: gpui::Modifiers) -> KeyModifiers {
     KeyModifiers {
@@ -5371,6 +5433,15 @@ mod tests {
                 "expected ({key:?}, {modifiers:?}) not to trigger ambient toggle"
             );
         }
+    }
+
+    /// Verifies Shift bypass inside mouse-tracking TUIs starts fresh local selections rather than extending old ones.
+    #[test]
+    fn shift_bypass_disables_shift_selection_extension_inside_mouse_tracking_tuis() {
+        assert!(should_extend_selection_on_shift_click(true, false));
+        assert!(!should_extend_selection_on_shift_click(false, false));
+        assert!(!should_extend_selection_on_shift_click(true, true));
+        assert!(!should_extend_selection_on_shift_click(false, true));
     }
 
     /// Verifies `Cmd+\` resolves as the Left Sidebar toggle shortcut while plain `\` and extra modifiers do not.

@@ -384,6 +384,42 @@ pub fn logical_line_row_bounds(snapshot: &TerminalSnapshot, row_index: usize) ->
     (top, bottom)
 }
 
+/// Snaps a spacer tail cell left onto its wide lead cell, or a wrapped-margin spacer head onto the next row.
+pub(crate) fn snap_logical_line_point(
+    snapshot: &TerminalSnapshot,
+    point: TerminalCellPoint,
+    bottom_row: usize,
+) -> Option<TerminalCellPoint> {
+    let mut row_idx = usize::from(point.row);
+    let mut col_idx = usize::from(point.col);
+    let row = snapshot.rows_data.get(row_idx)?;
+    if col_idx >= row.cells.len() {
+        return None;
+    }
+    let snapped_col = snap_spacer_to_lead_col(&row.cells, col_idx);
+    if snapped_col != col_idx {
+        col_idx = snapped_col;
+    } else if row
+        .cells
+        .get(col_idx)
+        .is_some_and(|cell| cell.display_width == 0)
+        && row.wrapped
+        && row_idx < bottom_row
+    {
+        row_idx += 1;
+        col_idx = 0;
+    }
+    Some(TerminalCellPoint {
+        col: u16::try_from(col_idx).ok()?,
+        row: u16::try_from(row_idx).ok()?,
+    })
+}
+
+/// Returns `true` when a terminal cell holds empty, invisible, or whitespace-only text.
+pub(crate) fn is_blank_cell(cell: &TerminalCell) -> bool {
+    cell.text.is_empty() || cell.style.invisible || cell.text.chars().all(char::is_whitespace)
+}
+
 /// Expands a double-click anchor `point` to the inclusive `(start, end)` cell bounds of its word/run across soft wraps.
 fn expand_word_bounds(
     snapshot: &TerminalSnapshot,
@@ -391,31 +427,7 @@ fn expand_word_bounds(
 ) -> Option<(TerminalCellPoint, TerminalCellPoint)> {
     let row_index = usize::from(point.row);
     let (top_row, bottom_row) = logical_line_row_bounds(snapshot, row_index);
-
-    // Snap SpacerTail clicks left onto their wide lead cell; SpacerHead cells at the right margin of
-    // a soft-wrapped row advance to the wrapped wide glyph at column 0 of the next row.
-    let mut target_row = row_index;
-    let mut target_col = usize::from(point.col);
-    if let Some(row) = snapshot.rows_data.get(row_index) {
-        let snapped_col = snap_spacer_to_lead_col(&row.cells, target_col);
-        if snapped_col != target_col {
-            target_col = snapped_col;
-        } else if row
-            .cells
-            .get(target_col)
-            .is_some_and(|cell| cell.display_width == 0)
-            && row.wrapped
-            && row_index < bottom_row
-        {
-            target_row = row_index + 1;
-            target_col = 0;
-        }
-    }
-
-    let target_point = TerminalCellPoint {
-        col: u16::try_from(target_col).ok()?,
-        row: u16::try_from(target_row).ok()?,
-    };
+    let target_point = snap_logical_line_point(snapshot, point, bottom_row)?;
 
     let mut flat_cells: Vec<(TerminalCellPoint, CellWordClass)> = Vec::new();
     let mut exact_target_index: Option<usize> = None;
@@ -487,7 +499,7 @@ fn expand_word_bounds(
 
 /// Classifies a terminal cell into `Whitespace`, `Word`, or `Delimiter` for double-click expansion.
 fn classify_cell(cell: &TerminalCell) -> CellWordClass {
-    if cell.text.is_empty() || cell.style.invisible || cell.text.chars().all(char::is_whitespace) {
+    if is_blank_cell(cell) {
         return CellWordClass::Whitespace;
     }
     if cell.text.chars().all(is_word_char) {

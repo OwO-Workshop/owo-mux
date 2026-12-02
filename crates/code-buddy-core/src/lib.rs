@@ -83,7 +83,7 @@ pub use host_config::{
     is_valid_absolute_remote_dir,
 };
 pub use input::{
-    ClickCursorContext, DropPathError, KeyModifiers, MAX_ALT_SCROLL_STEPS,
+    ClickCursorContext, ClickCursorTrigger, DropPathError, KeyModifiers, MAX_ALT_SCROLL_STEPS,
     MAX_CLICK_CURSOR_ARROW_STEPS, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
     TerminalMouseEvent, TerminalMouseFormat, TerminalMouseSurface, TerminalMouseTrackingMode,
     encode_alt_scroll_bytes, encode_key_input, encode_mouse_event_pure, encode_paste_bytes,

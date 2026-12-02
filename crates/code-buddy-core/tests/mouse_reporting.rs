@@ -1,12 +1,13 @@
 #![cfg(feature = "sim")]
 
 use code_buddy_core::{
-    CellSemanticContent, ClickCursorContext, CockpitRuntime, CoreError, Host, HostId, KeyModifiers,
-    MAX_ALT_SCROLL_STEPS, MAX_CLICK_CURSOR_ARROW_STEPS, SimSessionBackend, SimTerminalBackend,
-    TerminalCell, TerminalCellPoint, TerminalCellStyle, TerminalCursor, TerminalMouseAction,
-    TerminalMouseButton, TerminalMouseEvent, TerminalMouseFormat, TerminalMouseSurface,
-    TerminalMouseTrackingMode, TerminalPalette, TerminalRow, TerminalScroll, TerminalSize,
-    TerminalSnapshot, encode_alt_scroll_bytes, encode_mouse_event_pure, plan_click_to_cursor_bytes,
+    CellSemanticContent, ClickCursorContext, ClickCursorTrigger, CockpitRuntime, CoreError, Host,
+    HostId, KeyModifiers, MAX_ALT_SCROLL_STEPS, MAX_CLICK_CURSOR_ARROW_STEPS, SimSessionBackend,
+    SimTerminalBackend, TerminalBackend, TerminalCell, TerminalCellPoint, TerminalCellStyle,
+    TerminalCursor, TerminalEvent, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent,
+    TerminalMouseFormat, TerminalMouseSurface, TerminalMouseTrackingMode, TerminalPalette,
+    TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot, encode_alt_scroll_bytes,
+    encode_mouse_event_pure, plan_click_to_cursor_bytes,
 };
 
 fn make_cell(text: &str, display_width: u8, semantic_content: CellSemanticContent) -> TerminalCell {
@@ -72,8 +73,91 @@ fn mouse_event(
     }
 }
 
+struct MinimalMockTerminal {
+    size: TerminalSize,
+}
+
+impl TerminalBackend for MinimalMockTerminal {
+    fn feed_bytes(&mut self, _bytes: &[u8]) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn resize(&mut self, size: TerminalSize) -> Result<(), CoreError> {
+        self.size = size;
+        Ok(())
+    }
+
+    fn size(&self) -> TerminalSize {
+        self.size
+    }
+
+    fn snapshot(&mut self) -> Result<TerminalSnapshot, CoreError> {
+        Ok(TerminalSnapshot {
+            cols: self.size.cols(),
+            rows: self.size.rows(),
+            rows_data: Vec::new(),
+            cursor: TerminalCursor {
+                col: 0,
+                row: 0,
+                visible: false,
+            },
+            palette: TerminalPalette::default(),
+        })
+    }
+
+    fn scroll_viewport(&mut self, _scroll: TerminalScroll) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn drain_events(&mut self) -> Vec<TerminalEvent> {
+        Vec::new()
+    }
+
+    fn bracketed_paste_enabled(&self) -> Result<bool, CoreError> {
+        Ok(false)
+    }
+
+    fn application_cursor_keys_enabled(&self) -> Result<bool, CoreError> {
+        Ok(false)
+    }
+
+    fn focus_reporting_enabled(&self) -> Result<bool, CoreError> {
+        Ok(false)
+    }
+}
+
 #[test]
-fn pure_sgr_1006_and_x10_mouse_encoding_cover_buttons_modifiers_motion_wheel_and_bounds() {
+fn terminal_backend_default_mouse_and_screen_methods_stay_compatible_for_minimal_mocks()
+-> Result<(), CoreError> {
+    let size = TerminalSize::new(80, 24, 8, 16)?;
+    let mut mock = MinimalMockTerminal { size };
+    assert!(!mock.mouse_tracking_enabled()?);
+    assert!(!mock.active_screen_is_alternate()?);
+    assert!(mock.viewport_is_active()?);
+    assert!(!mock.cursor_at_prompt()?);
+    assert!(!mock.cursor_pending_wrap()?);
+    assert!(!mock.alt_scroll_enabled()?);
+    let press = mouse_event(
+        TerminalMouseAction::Press,
+        Some(TerminalMouseButton::Left),
+        0,
+        0,
+        KeyModifiers::default(),
+        true,
+    );
+    let surface = TerminalMouseSurface {
+        width_px: 640,
+        height_px: 384,
+        cell_width_px: 8,
+        cell_height_px: 16,
+        padding_px: 0,
+    };
+    assert!(mock.encode_mouse_event(&press, surface)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn pure_sgr_1006_and_x10_mouse_encoding_cover_buttons_modifiers_motion_wheel_and_boundaries() {
     let none_press = mouse_event(
         TerminalMouseAction::Press,
         Some(TerminalMouseButton::Left),
@@ -308,42 +392,60 @@ fn pure_sgr_1006_and_x10_mouse_encoding_cover_buttons_modifiers_motion_wheel_and
         .is_empty()
     );
 
-    let far_click = mouse_event(
+    let x10_max_ok = mouse_event(
         TerminalMouseAction::Press,
         Some(TerminalMouseButton::Left),
-        250,
-        10,
+        222,
+        222,
+        KeyModifiers::default(),
+        true,
+    );
+    let x10_over_max = mouse_event(
+        TerminalMouseAction::Press,
+        Some(TerminalMouseButton::Left),
+        223,
+        0,
         KeyModifiers::default(),
         true,
     );
     assert_eq!(
         encode_mouse_event_pure(
-            &far_click,
+            &x10_max_ok,
             TerminalMouseTrackingMode::Normal,
-            TerminalMouseFormat::Sgr
+            TerminalMouseFormat::X10
         ),
-        b"\x1b[<0;251;11M"
+        vec![0x1b, b'[', b'M', 32, 255, 255]
     );
     assert!(
         encode_mouse_event_pure(
-            &far_click,
+            &x10_over_max,
             TerminalMouseTrackingMode::Normal,
             TerminalMouseFormat::X10
         )
         .is_empty()
     );
+    assert_eq!(
+        encode_mouse_event_pure(
+            &x10_over_max,
+            TerminalMouseTrackingMode::Normal,
+            TerminalMouseFormat::Sgr
+        ),
+        b"\x1b[<0;224;1M"
+    );
 }
 
 #[test]
-fn alt_scroll_encodes_bounded_up_down_arrows_respecting_decckm() {
+fn alt_scroll_encodes_bounded_up_down_arrows_respecting_decckm_on_both_sides_of_cap() {
     assert!(encode_alt_scroll_bytes(0, false).is_empty());
     assert_eq!(encode_alt_scroll_bytes(3, false), b"\x1b[A\x1b[A\x1b[A");
     assert_eq!(encode_alt_scroll_bytes(-2, false), b"\x1b[B\x1b[B");
     assert_eq!(encode_alt_scroll_bytes(2, true), b"\x1bOA\x1bOA");
     assert_eq!(encode_alt_scroll_bytes(-3, true), b"\x1bOB\x1bOB\x1bOB");
 
-    let capped = encode_alt_scroll_bytes(isize::MAX, false);
-    assert_eq!(capped.len(), MAX_ALT_SCROLL_STEPS * 3);
+    let exact_cap = encode_alt_scroll_bytes(MAX_ALT_SCROLL_STEPS as isize, false);
+    let over_cap = encode_alt_scroll_bytes((MAX_ALT_SCROLL_STEPS + 1) as isize, false);
+    assert_eq!(exact_cap.len(), MAX_ALT_SCROLL_STEPS * 3);
+    assert_eq!(over_cap, exact_cap);
     assert_eq!(
         encode_alt_scroll_bytes(isize::MIN, true).len(),
         MAX_ALT_SCROLL_STEPS * 3
@@ -351,12 +453,13 @@ fn alt_scroll_encodes_bounded_up_down_arrows_respecting_decckm() {
 }
 
 #[test]
-fn click_to_cursor_plans_same_line_soft_wrap_wide_chars_decckm_and_osc133_bounds() {
+fn click_to_cursor_plans_same_line_soft_wrap_wide_spacer_head_pending_wrap_decckm_and_osc133() {
     let default_ctx = ClickCursorContext {
         mouse_tracking_enabled: false,
         active_screen_is_alternate: false,
         viewport_is_active: true,
         application_cursor_keys: false,
+        cursor_pending_wrap: false,
     };
 
     let snapshot = make_snapshot_from_rows(
@@ -447,6 +550,36 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_chars_decckm_and_osc133_bounds
         None
     );
 
+    let pending_wrap_snapshot = make_snapshot_from_rows(
+        vec![("0123456789", false)],
+        10,
+        TerminalCursor {
+            col: 9,
+            row: 0,
+            visible: true,
+        },
+    );
+    let pending_ctx = ClickCursorContext {
+        cursor_pending_wrap: true,
+        ..default_ctx
+    };
+    assert_eq!(
+        plan_click_to_cursor_bytes(
+            &pending_wrap_snapshot,
+            TerminalCellPoint { col: 9, row: 0 },
+            pending_ctx
+        ),
+        Some(b"\x1b[D".to_vec())
+    );
+    assert_eq!(
+        plan_click_to_cursor_bytes(
+            &pending_wrap_snapshot,
+            TerminalCellPoint { col: 0, row: 0 },
+            pending_ctx
+        ),
+        Some(b"\x1b[D".repeat(10))
+    );
+
     let wide_snapshot = TerminalSnapshot {
         cols: 10,
         rows: 1,
@@ -492,6 +625,45 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_chars_decckm_and_osc133_bounds
         plan_click_to_cursor_bytes(
             &wide_snapshot,
             TerminalCellPoint { col: 5, row: 0 },
+            default_ctx
+        ),
+        Some(b"\x1b[D".repeat(2))
+    );
+
+    let spacer_head_snapshot = TerminalSnapshot {
+        cols: 4,
+        rows: 2,
+        rows_data: vec![
+            TerminalRow {
+                cells: vec![
+                    make_cell("a", 1, CellSemanticContent::Output),
+                    make_cell("b", 1, CellSemanticContent::Output),
+                    make_cell("c", 1, CellSemanticContent::Output),
+                    make_cell("", 0, CellSemanticContent::Output),
+                ],
+                wrapped: true,
+            },
+            TerminalRow {
+                cells: vec![
+                    make_cell("漢", 2, CellSemanticContent::Output),
+                    make_cell("", 0, CellSemanticContent::Output),
+                    make_cell("z", 1, CellSemanticContent::Output),
+                    TerminalCell::blank(),
+                ],
+                wrapped: false,
+            },
+        ],
+        cursor: TerminalCursor {
+            col: 3,
+            row: 1,
+            visible: true,
+        },
+        palette: TerminalPalette::default(),
+    };
+    assert_eq!(
+        plan_click_to_cursor_bytes(
+            &spacer_head_snapshot,
+            TerminalCellPoint { col: 3, row: 0 },
             default_ctx
         ),
         Some(b"\x1b[D".repeat(2))
@@ -549,8 +721,52 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_chars_decckm_and_osc133_bounds
         Some(b"\x1b[C".repeat(2))
     );
 
-    let long_rows = (0..12)
-        .map(|idx| ("abcdefghij".repeat(6), idx < 11))
+    let empty_prompt_with_rprompt = TerminalSnapshot {
+        cols: 12,
+        rows: 1,
+        rows_data: vec![TerminalRow {
+            cells: vec![
+                make_cell("$", 1, CellSemanticContent::Prompt),
+                make_cell("", 1, CellSemanticContent::Prompt),
+                TerminalCell::blank(),
+                TerminalCell::blank(),
+                TerminalCell::blank(),
+                TerminalCell::blank(),
+                TerminalCell::blank(),
+                make_cell("1", 1, CellSemanticContent::Prompt),
+                make_cell("2", 1, CellSemanticContent::Prompt),
+                make_cell(":", 1, CellSemanticContent::Prompt),
+                make_cell("0", 1, CellSemanticContent::Prompt),
+                make_cell("0", 1, CellSemanticContent::Prompt),
+            ],
+            wrapped: false,
+        }],
+        cursor: TerminalCursor {
+            col: 2,
+            row: 0,
+            visible: true,
+        },
+        palette: TerminalPalette::default(),
+    };
+    assert_eq!(
+        plan_click_to_cursor_bytes(
+            &empty_prompt_with_rprompt,
+            TerminalCellPoint { col: 0, row: 0 },
+            default_ctx
+        ),
+        None
+    );
+    assert_eq!(
+        plan_click_to_cursor_bytes(
+            &empty_prompt_with_rprompt,
+            TerminalCellPoint { col: 10, row: 0 },
+            default_ctx
+        ),
+        None
+    );
+
+    let long_rows = (0..10)
+        .map(|idx| ("abcdefghij".repeat(6), idx < 9))
         .collect::<Vec<_>>();
     let long_refs: Vec<(&str, bool)> = long_rows
         .iter()
@@ -560,17 +776,27 @@ fn click_to_cursor_plans_same_line_soft_wrap_wide_chars_decckm_and_osc133_bounds
         long_refs,
         60,
         TerminalCursor {
-            col: 59,
-            row: 11,
+            col: 33,
+            row: 8,
             visible: true,
         },
     );
-    let capped = plan_click_to_cursor_bytes(
-        &long_snapshot,
-        TerminalCellPoint { col: 0, row: 0 },
-        default_ctx,
+    assert_eq!(
+        plan_click_to_cursor_bytes(
+            &long_snapshot,
+            TerminalCellPoint { col: 1, row: 0 },
+            default_ctx
+        ),
+        Some(b"\x1b[D".repeat(MAX_CLICK_CURSOR_ARROW_STEPS))
     );
-    assert_eq!(capped, Some(b"\x1b[D".repeat(MAX_CLICK_CURSOR_ARROW_STEPS)));
+    assert_eq!(
+        plan_click_to_cursor_bytes(
+            &long_snapshot,
+            TerminalCellPoint { col: 0, row: 0 },
+            default_ctx
+        ),
+        Some(b"\x1b[D".repeat(MAX_CLICK_CURSOR_ARROW_STEPS))
+    );
 }
 
 #[test]
@@ -589,6 +815,7 @@ fn click_to_cursor_enforces_all_hard_safety_gates_and_never_emits_up_down() {
         active_screen_is_alternate: false,
         viewport_is_active: true,
         application_cursor_keys: false,
+        cursor_pending_wrap: false,
     };
 
     assert_eq!(
@@ -646,7 +873,7 @@ fn click_to_cursor_enforces_all_hard_safety_gates_and_never_emits_up_down() {
 }
 
 #[test]
-fn sim_terminal_and_cockpit_runtime_route_mouse_alt_scroll_and_click_to_cursor()
+fn sim_terminal_and_cockpit_runtime_route_mouse_wheel_alt_scroll_and_prompt_gated_clicks()
 -> Result<(), CoreError> {
     let size = TerminalSize::new(20, 4, 8, 16)?;
     let host_id = HostId::new("mbp");
@@ -669,13 +896,47 @@ fn sim_terminal_and_cockpit_runtime_route_mouse_alt_scroll_and_click_to_cursor()
     let snapshot = runtime
         .active_snapshot()?
         .ok_or_else(|| CoreError::backend("test snapshot", "missing active snapshot"))?;
-    assert!(
-        runtime.click_to_position_active_cursor(TerminalCellPoint { col: 0, row: 0 }, &snapshot)?
-    );
+    assert!(runtime.click_to_position_active_cursor(
+        TerminalCellPoint { col: 0, row: 0 },
+        &snapshot,
+        ClickCursorTrigger::PlainClick
+    )?);
     assert_eq!(
         runtime.session_backend().written_input(session_id),
         Some(b"\x1b[D".repeat(10).as_slice())
     );
+
+    runtime.scroll_active_viewport(TerminalScroll::Delta(-3))?;
+    assert!(!runtime.click_to_position_active_cursor(
+        TerminalCellPoint { col: 0, row: 0 },
+        &snapshot,
+        ClickCursorTrigger::OptionClick
+    )?);
+    runtime.scroll_active_viewport(TerminalScroll::Delta(1))?;
+    assert!(!runtime.click_to_position_active_cursor(
+        TerminalCellPoint { col: 0, row: 0 },
+        &snapshot,
+        ClickCursorTrigger::OptionClick
+    )?);
+    runtime.scroll_active_viewport(TerminalScroll::Bottom)?;
+
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]133;C\x07\r\nrunning command".to_vec())?;
+    runtime.pump_events_at(15)?;
+    let running_snapshot = runtime
+        .active_snapshot()?
+        .ok_or_else(|| CoreError::backend("test running snapshot", "missing snapshot"))?;
+    assert!(!runtime.click_to_position_active_cursor(
+        TerminalCellPoint { col: 0, row: 1 },
+        &running_snapshot,
+        ClickCursorTrigger::PlainClick
+    )?);
+    assert!(runtime.click_to_position_active_cursor(
+        TerminalCellPoint { col: 0, row: 1 },
+        &running_snapshot,
+        ClickCursorTrigger::OptionClick
+    )?);
 
     runtime
         .session_backend_mut()
@@ -690,10 +951,11 @@ fn sim_terminal_and_cockpit_runtime_route_mouse_alt_scroll_and_click_to_cursor()
         .ok_or_else(|| CoreError::backend("test written", "missing written bytes"))?;
     assert!(written_after_scroll.ends_with(b"\x1bOA\x1bOA"));
 
-    assert!(
-        !runtime
-            .click_to_position_active_cursor(TerminalCellPoint { col: 0, row: 0 }, &snapshot)?
-    );
+    assert!(!runtime.click_to_position_active_cursor(
+        TerminalCellPoint { col: 0, row: 0 },
+        &snapshot,
+        ClickCursorTrigger::OptionClick
+    )?);
 
     runtime
         .session_backend_mut()
@@ -723,6 +985,19 @@ fn sim_terminal_and_cockpit_runtime_route_mouse_alt_scroll_and_click_to_cursor()
         .ok_or_else(|| CoreError::backend("test written", "missing written bytes"))?;
     assert!(written_after_click.ends_with(b"\x1b[<0;4;2M"));
 
-    runtime.scroll_active_viewport(TerminalScroll::Delta(-3))?;
+    let wheel = mouse_event(
+        TerminalMouseAction::Press,
+        Some(TerminalMouseButton::ScrollUp),
+        3,
+        1,
+        KeyModifiers::default(),
+        false,
+    );
+    assert!(runtime.send_mouse_wheel_to_active(&wheel, surface, 3)?);
+    let written_after_wheel = runtime
+        .session_backend()
+        .written_input(session_id)
+        .ok_or_else(|| CoreError::backend("test written", "missing written bytes"))?;
+    assert!(written_after_wheel.ends_with(b"\x1b[<64;4;2M\x1b[<64;4;2M\x1b[<64;4;2M"));
     Ok(())
 }

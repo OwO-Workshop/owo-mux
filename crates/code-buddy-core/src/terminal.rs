@@ -2,8 +2,8 @@ use crate::domain::SessionTelemetry;
 use crate::error::CoreError;
 #[cfg(any(test, feature = "sim"))]
 use crate::input::{
-    KeyModifiers, TerminalMouseAction, TerminalMouseButton, TerminalMouseFormat,
-    TerminalMouseTrackingMode, encode_mouse_event_pure,
+    TerminalMouseAction, TerminalMouseButton, TerminalMouseFormat, TerminalMouseTrackingMode,
+    encode_mouse_event_pure,
 };
 use crate::input::{TerminalMouseEvent, TerminalMouseSurface};
 #[cfg(any(test, feature = "sim"))]
@@ -353,6 +353,11 @@ pub trait TerminalBackend {
         Ok(false)
     }
 
+    /// Returns whether the cursor has a pending soft-wrap at the right margin (next print wraps).
+    fn cursor_pending_wrap(&self) -> Result<bool, CoreError> {
+        Ok(false)
+    }
+
     /// Returns whether alternate-scroll mode (`DECSET 1007`) is active.
     fn alt_scroll_enabled(&self) -> Result<bool, CoreError> {
         Ok(false)
@@ -445,10 +450,15 @@ pub struct SimTerminalBackend {
     mouse_format: TerminalMouseFormat,
     alt_scroll: bool,
     alternate_screen: bool,
-    viewport_active: bool,
+    scrollback_offset: usize,
     current_semantic_content: CellSemanticContent,
-    last_mouse_motion_report:
-        Option<(TerminalCellPoint, Option<TerminalMouseButton>, KeyModifiers)>,
+    last_mouse_motion_report: Option<(
+        TerminalCellPoint,
+        Option<TerminalMouseButton>,
+        bool,
+        bool,
+        bool,
+    )>,
 }
 
 #[cfg(any(test, feature = "sim"))]
@@ -472,7 +482,7 @@ impl SimTerminalBackend {
             mouse_format: TerminalMouseFormat::X10,
             alt_scroll: false,
             alternate_screen: false,
-            viewport_active: true,
+            scrollback_offset: 0,
             current_semantic_content: CellSemanticContent::Output,
             last_mouse_motion_report: None,
         }
@@ -561,7 +571,7 @@ impl SimTerminalBackend {
                 "47" | "1047" | "1049" => {
                     self.alternate_screen = enabled;
                     if enabled {
-                        self.viewport_active = true;
+                        self.scrollback_offset = 0;
                     }
                 }
                 "1000" => {
@@ -806,6 +816,7 @@ impl TerminalBackend for SimTerminalBackend {
         self.size = size;
         self.grid = new_grid;
         self.pending_wrap = false;
+        self.last_mouse_motion_report = None;
         // Clamp cursor into the resized viewport bounds.
         self.cursor_col = self.cursor_col.min(size.cols().saturating_sub(1));
         self.cursor_row = self.cursor_row.min(size.rows().saturating_sub(1));
@@ -832,10 +843,16 @@ impl TerminalBackend for SimTerminalBackend {
 
     fn scroll_viewport(&mut self, scroll: TerminalScroll) -> Result<(), CoreError> {
         match scroll {
-            TerminalScroll::Top => self.viewport_active = false,
-            TerminalScroll::Bottom => self.viewport_active = true,
-            TerminalScroll::Delta(delta) if delta < 0 => self.viewport_active = false,
-            TerminalScroll::Delta(delta) if delta > 0 => self.viewport_active = true,
+            TerminalScroll::Top => self.scrollback_offset = self.scrollback_offset.max(1),
+            TerminalScroll::Bottom => self.scrollback_offset = 0,
+            TerminalScroll::Delta(delta) if delta < 0 => {
+                self.scrollback_offset =
+                    self.scrollback_offset.saturating_add(delta.unsigned_abs());
+            }
+            TerminalScroll::Delta(delta) if delta > 0 => {
+                self.scrollback_offset =
+                    self.scrollback_offset.saturating_sub(delta.unsigned_abs());
+            }
             TerminalScroll::Delta(_) => {}
         }
         Ok(())
@@ -866,7 +883,7 @@ impl TerminalBackend for SimTerminalBackend {
     }
 
     fn viewport_is_active(&self) -> Result<bool, CoreError> {
-        Ok(self.viewport_active)
+        Ok(self.scrollback_offset == 0)
     }
 
     fn cursor_at_prompt(&self) -> Result<bool, CoreError> {
@@ -875,6 +892,10 @@ impl TerminalBackend for SimTerminalBackend {
                 self.current_semantic_content,
                 CellSemanticContent::Prompt | CellSemanticContent::Input
             ))
+    }
+
+    fn cursor_pending_wrap(&self) -> Result<bool, CoreError> {
+        Ok(self.pending_wrap)
     }
 
     fn alt_scroll_enabled(&self) -> Result<bool, CoreError> {
@@ -890,7 +911,20 @@ impl TerminalBackend for SimTerminalBackend {
             self.last_mouse_motion_report = None;
             return Ok(Vec::new());
         }
-        let motion_key = (event.cell, event.button, event.modifiers);
+        let clamped_cell = TerminalCellPoint {
+            col: event.cell.col.min(self.size.cols().saturating_sub(1)),
+            row: event.cell.row.min(self.size.rows().saturating_sub(1)),
+        };
+        let mut clamped_event = *event;
+        clamped_event.cell = clamped_cell;
+
+        let motion_key = (
+            clamped_cell,
+            event.button,
+            event.modifiers.shift,
+            event.modifiers.alt,
+            event.modifiers.control,
+        );
         if event.action == TerminalMouseAction::Motion {
             if self.last_mouse_motion_report == Some(motion_key) {
                 return Ok(Vec::new());
@@ -898,7 +932,8 @@ impl TerminalBackend for SimTerminalBackend {
         } else {
             self.last_mouse_motion_report = None;
         }
-        let encoded = encode_mouse_event_pure(event, self.mouse_tracking_mode, self.mouse_format);
+        let encoded =
+            encode_mouse_event_pure(&clamped_event, self.mouse_tracking_mode, self.mouse_format);
         if event.action == TerminalMouseAction::Motion && !encoded.is_empty() {
             self.last_mouse_motion_report = Some(motion_key);
         }

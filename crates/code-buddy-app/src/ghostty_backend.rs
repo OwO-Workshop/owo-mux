@@ -33,7 +33,13 @@ pub struct GhosttyTerminalBackend {
     cell_iter: CellIterator,
     mouse_encoder: GhosttyMouseEncoder,
     mouse_event: GhosttyMouseEvent,
-    last_motion_report: Option<(TerminalCellPoint, Option<TerminalMouseButton>, KeyModifiers)>,
+    last_motion_report: Option<(
+        TerminalCellPoint,
+        Option<TerminalMouseButton>,
+        bool,
+        bool,
+        bool,
+    )>,
     size: TerminalSize,
     queued_events: Vec<TerminalEvent>,
     signal_scanner: OscSignalScanner,
@@ -182,6 +188,7 @@ fn extract_row_range_text<'a>(
 impl TerminalBackend for GhosttyTerminalBackend {
     fn feed_bytes(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
         self.terminal.vt_write(bytes);
+        self.last_motion_report = None;
         self.collect_terminal_events();
         self.signal_scanner.feed(bytes, &mut self.queued_events);
         Ok(())
@@ -487,6 +494,12 @@ impl TerminalBackend for GhosttyTerminalBackend {
             .map_err(|err| CoreError::backend("ghostty cursor at prompt query", err.to_string()))
     }
 
+    fn cursor_pending_wrap(&self) -> Result<bool, CoreError> {
+        self.terminal
+            .is_cursor_pending_wrap()
+            .map_err(|err| CoreError::backend("ghostty cursor pending wrap query", err.to_string()))
+    }
+
     fn alt_scroll_enabled(&self) -> Result<bool, CoreError> {
         self.terminal
             .mode(Mode::ALT_SCROLL)
@@ -509,9 +522,22 @@ impl TerminalBackend for GhosttyTerminalBackend {
             .mode(Mode::SGR_PIXELS_MOUSE)
             .map_err(|err| CoreError::backend("ghostty sgr pixels mode", err.to_string()))?;
 
-        let motion_key = (event.cell, event.button, event.modifiers);
-        if event.action == TerminalMouseAction::Motion {
-            if !sgr_pixels && self.last_motion_report == Some(motion_key) {
+        let clamped_col = event.cell.col.min(self.size.cols().saturating_sub(1));
+        let clamped_row = event.cell.row.min(self.size.rows().saturating_sub(1));
+        let motion_key = (
+            TerminalCellPoint {
+                col: clamped_col,
+                row: clamped_row,
+            },
+            event.button,
+            event.modifiers.shift,
+            event.modifiers.alt,
+            event.modifiers.control,
+        );
+        if sgr_pixels {
+            self.last_motion_report = None;
+        } else if event.action == TerminalMouseAction::Motion {
+            if self.last_motion_report == Some(motion_key) {
                 return Ok(Vec::new());
             }
         } else {
@@ -520,16 +546,20 @@ impl TerminalBackend for GhosttyTerminalBackend {
         }
 
         let (encoder_size, position) = if sgr_pixels {
+            let screen_width = surface.width_px.max(1);
+            let screen_height = surface.height_px.max(1);
+            let pad_x = surface.padding_px.min(screen_width.saturating_sub(1) / 2);
+            let pad_y = surface.padding_px.min(screen_height.saturating_sub(1) / 2);
             (
                 GhosttyMouseEncoderSize {
-                    screen_width: surface.width_px.max(1),
-                    screen_height: surface.height_px.max(1),
+                    screen_width,
+                    screen_height,
                     cell_width: surface.cell_width_px.max(1),
                     cell_height: surface.cell_height_px.max(1),
-                    padding_top: surface.padding_px,
-                    padding_bottom: surface.padding_px,
-                    padding_right: surface.padding_px,
-                    padding_left: surface.padding_px,
+                    padding_top: pad_y,
+                    padding_bottom: pad_y,
+                    padding_right: pad_x,
+                    padding_left: pad_x,
                 },
                 GhosttyMousePosition {
                     x: sanitize_pixel_coordinate(event.surface_x_px),
@@ -545,8 +575,6 @@ impl TerminalBackend for GhosttyTerminalBackend {
             let screen_height = u32::from(self.size.rows())
                 .saturating_mul(cell_height)
                 .max(1);
-            let clamped_col = event.cell.col.min(self.size.cols().saturating_sub(1));
-            let clamped_row = event.cell.row.min(self.size.rows().saturating_sub(1));
             (
                 GhosttyMouseEncoderSize {
                     screen_width,
@@ -605,8 +633,6 @@ const fn to_ghostty_mouse_button(button: TerminalMouseButton) -> GhosttyMouseBut
         TerminalMouseButton::Right => GhosttyMouseButton::Right,
         TerminalMouseButton::ScrollUp => GhosttyMouseButton::Four,
         TerminalMouseButton::ScrollDown => GhosttyMouseButton::Five,
-        TerminalMouseButton::ScrollLeft => GhosttyMouseButton::Six,
-        TerminalMouseButton::ScrollRight => GhosttyMouseButton::Seven,
     }
 }
 
