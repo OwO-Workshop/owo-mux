@@ -58,6 +58,8 @@ enum ShortcutStripAction {
     NewSession,
     /// Toggles the unified collapsible right drawer (`Cmd+B`).
     ToggleRightDrawer,
+    /// Toggles the Cmd+K fuzzy search & command palette (`Cmd+K`).
+    ToggleCommandPalette,
 }
 
 /// Data-driven definition for one interactive hover-tooltip pill in the bottom-left Sidebar shortcut strip (`RULE-027`).
@@ -76,7 +78,7 @@ struct ShortcutStripItem {
 }
 
 /// Single source of truth for the bottom-left Sidebar shortcut strip pills and hover tooltips.
-const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 3] = [
+const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 4] = [
     ShortcutStripItem {
         id: "sidebar-shortcut-switch-sessions",
         key_label: "⌘↑↓",
@@ -97,6 +99,13 @@ const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 3] = [
         tooltip: "Toggle right panel (Tickets / Artifacts)",
         highlighted: false,
         action: Some(ShortcutStripAction::ToggleRightDrawer),
+    },
+    ShortcutStripItem {
+        id: "sidebar-shortcut-command-palette",
+        key_label: "⌘K",
+        tooltip: "Command Palette (Sessions, Files, Tickets, Actions)",
+        highlighted: false,
+        action: Some(ShortcutStripAction::ToggleCommandPalette),
     },
 ];
 
@@ -543,6 +552,9 @@ fn render_shortcut_strip(
                         ShortcutStripAction::NewSession => shell.spawn_new_session(window, cx),
                         ShortcutStripAction::ToggleRightDrawer => {
                             shell.toggle_right_drawer(window, cx);
+                        }
+                        ShortcutStripAction::ToggleCommandPalette => {
+                            shell.toggle_command_palette(window, cx);
                         }
                     }
                 }),
@@ -1405,7 +1417,7 @@ mod tests {
             .iter()
             .map(|item| item.key_label)
             .collect();
-        assert_eq!(keys, vec!["⌘↑↓", "⌘N", "⌘B"]);
+        assert_eq!(keys, vec!["⌘↑↓", "⌘N", "⌘B", "⌘K"]);
         for key in &keys {
             assert!(!key.contains("1..9"));
             assert!(!key.contains("⇧U"));
@@ -1430,6 +1442,16 @@ mod tests {
         assert_eq!(
             SHORTCUT_STRIP_ITEMS[2].tooltip,
             "Toggle right panel (Tickets / Artifacts)"
+        );
+
+        assert!(!SHORTCUT_STRIP_ITEMS[3].highlighted);
+        assert_eq!(
+            SHORTCUT_STRIP_ITEMS[3].action,
+            Some(ShortcutStripAction::ToggleCommandPalette)
+        );
+        assert_eq!(
+            SHORTCUT_STRIP_ITEMS[3].tooltip,
+            "Command Palette (Sessions, Files, Tickets, Actions)"
         );
 
         let unique_ids: HashSet<&str> = SHORTCUT_STRIP_ITEMS.iter().map(|item| item.id).collect();
