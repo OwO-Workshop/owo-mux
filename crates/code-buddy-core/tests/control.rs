@@ -121,6 +121,9 @@ fn sample_ticket(number: u64, title: &str) -> Result<TicketRecord, CoreError> {
         sub_issue_completed: 0,
         open_blocker_count: 0,
         blocked_by_numbers: Vec::new(),
+        updated_at: None,
+        author: None,
+        comment_count: 0,
     })
 }
 
