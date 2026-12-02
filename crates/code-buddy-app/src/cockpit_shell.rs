@@ -9,9 +9,8 @@ use std::time::{Duration, Instant};
 
 use code_buddy_core::{
     ActiveRepoResolution, AmbientSliverState, ArtifactResolver, ArtifactTarget, ClickCursorTrigger,
-    CockpitController,
-    CockpitRuntime, CodeBuddyConfig, ControlCommand, ControlError, CoreError, CycleDirection,
-    DispatchPlan, DispatchRequest, FocusTarget, Host, HostId, HostKind, JsonValue,
+    CockpitController, CockpitRuntime, CodeBuddyConfig, ControlCommand, ControlError, CoreError,
+    CycleDirection, DispatchPlan, DispatchRequest, FocusTarget, Host, HostId, HostKind, JsonValue,
     KeepAliveController, KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot,
     PersistedSession, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab,
     SessionBackend, SessionId, SessionStatus, TerminalBackend, TerminalKeyInput,
