@@ -124,11 +124,13 @@ pub use power::{
     classify_clamshell_behavior, lid_safe_badge_label,
 };
 pub use prompt_edit::{
-    ClickCursorPlan, CursorSource, EffectiveCursor, PENDING_CURSOR_MOVE_TIMEOUT_MS,
-    PendingCursorMove, PendingCursorResolution, PromptRegion, PromptRegionLayer, PromptRowSpan,
-    PromptShellState, detect_active_prompt_region, detect_osc133_prompt_region,
-    detect_prompt_region, detect_tui_prompt_box_at, evaluate_pending_cursor_move,
-    locate_effective_cursor, plan_click_cursor_move, resolve_pending_cursor_move,
+    ClickCursorPlan, CursorSource, EffectiveCursor, MAX_SELECTION_DELETE_STEPS, MultiRowDeleteJob,
+    PENDING_CURSOR_MOVE_TIMEOUT_MS, PendingCursorMove, PendingCursorResolution, PromptRegion,
+    PromptRegionLayer, PromptRowSpan, PromptShellState, SELECTION_DELETE_TIMEOUT_MS,
+    SelectionDeletePhase, SelectionDeletePlan, SelectionDeleteStep, advance_selection_delete,
+    detect_active_prompt_region, detect_osc133_prompt_region, detect_prompt_region,
+    detect_tui_prompt_box_at, evaluate_pending_cursor_move, locate_effective_cursor,
+    plan_click_cursor_move, plan_selection_delete, resolve_pending_cursor_move,
 };
 pub use runtime::{
     CockpitRuntime, PumpOutcome, TerminalFactory, WORKING_DIRECTORY_POLL_INTERVAL_MS,
