@@ -2418,6 +2418,20 @@ pub fn serialize_session_payload(
             None => JsonValue::Null,
         },
     );
+    obj.insert(
+        "context_used_percent".into(),
+        match session.telemetry.context_used_percent {
+            Some(percent) => JsonValue::Integer(i64::from(percent)),
+            None => JsonValue::Null,
+        },
+    );
+    obj.insert(
+        "active_subagents".into(),
+        match session.telemetry.active_subagents {
+            Some(count) => JsonValue::Integer(i64::from(count)),
+            None => JsonValue::Null,
+        },
+    );
     if let Some(view) = buddy_view {
         obj.insert(
             "buddy_species".into(),

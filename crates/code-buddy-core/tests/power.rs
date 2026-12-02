@@ -3,8 +3,8 @@
 use code_buddy_core::{
     BuddyId, ClamshellBehavior, CoreError, DEFAULT_KEEP_ALIVE_REASON, Host, HostId,
     KeepAliveController, KeepAliveState, PowerAssertion, PowerAssertionHandle, PowerEnvironment,
-    PowerSource, Session, SessionId, SessionStatus, SimPowerAssertion, classify_clamshell_behavior,
-    lid_safe_badge_label,
+    PowerSource, Session, SessionId, SessionStatus, SessionTelemetry, SimPowerAssertion,
+    classify_clamshell_behavior, lid_safe_badge_label,
 };
 
 #[test]
@@ -317,6 +317,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             buddy_id: BuddyId::new(1),
             linked_ticket_id: None,
             unread_attention: false,
+            telemetry: SessionTelemetry::default(),
         },
         Session {
             id: SessionId::new(2),
@@ -327,6 +328,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             buddy_id: BuddyId::new(2),
             linked_ticket_id: None,
             unread_attention: false,
+            telemetry: SessionTelemetry::default(),
         },
         Session {
             id: SessionId::new(3),
@@ -337,6 +339,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             buddy_id: BuddyId::new(3),
             linked_ticket_id: None,
             unread_attention: false,
+            telemetry: SessionTelemetry::default(),
         },
         Session {
             id: SessionId::new(4),
@@ -347,6 +350,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
             buddy_id: BuddyId::new(4),
             linked_ticket_id: None,
             unread_attention: false,
+            telemetry: SessionTelemetry::default(),
         },
     ];
 
@@ -376,6 +380,7 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
         buddy_id: BuddyId::new(5),
         linked_ticket_id: None,
         unread_attention: true,
+        telemetry: SessionTelemetry::default(),
     });
 
     let plural = controller.summary(&hosts, &two_live);

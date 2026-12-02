@@ -767,3 +767,69 @@ fn local_pty_expands_tilde_working_directory_and_validates_explicit_program()
     );
     Ok(())
 }
+
+#[test]
+fn ghostty_tail_visible_lines_reads_bottom_rows_and_preserves_snapshot() -> Result<(), CoreError> {
+    let size = TerminalSize::new(80, 12, 8, 16)?;
+    let mut terminal = GhosttyTerminalBackend::new(size)?;
+
+    assert_eq!(terminal.tail_visible_lines(0)?, Vec::<String>::new());
+    assert_eq!(terminal.tail_visible_lines(8)?, Vec::<String>::new());
+
+    terminal.feed_bytes(b"line 0\r\nopus \xe2\x94\x82 ctx 27% \xe2\x94\x82 2 subagents")?;
+    assert_eq!(
+        terminal.tail_visible_lines(4)?,
+        vec![
+            "line 0".to_string(),
+            "opus │ ctx 27% │ 2 subagents".to_string(),
+        ]
+    );
+
+    let mut partial_terminal = GhosttyTerminalBackend::new(size)?;
+    let mut partial_payload = String::new();
+    for idx in 0..10 {
+        if idx > 0 {
+            partial_payload.push_str("\r\n");
+        }
+        partial_payload.push_str(&format!("partial-{idx:02}"));
+    }
+    partial_terminal.feed_bytes(partial_payload.as_bytes())?;
+    assert_eq!(
+        partial_terminal.tail_visible_lines(4)?,
+        vec![
+            "partial-06".to_string(),
+            "partial-07".to_string(),
+            "partial-08".to_string(),
+            "partial-09".to_string(),
+        ]
+    );
+
+    let mut scroll_payload = String::new();
+    for idx in 0..20 {
+        scroll_payload.push_str(&format!("row-{idx:02}\r\n"));
+    }
+    scroll_payload.push_str("footer ctx 64%");
+    terminal.feed_bytes(scroll_payload.as_bytes())?;
+
+    let tail = terminal.tail_visible_lines(4)?;
+    assert_eq!(
+        tail,
+        vec![
+            "row-17".to_string(),
+            "row-18".to_string(),
+            "row-19".to_string(),
+            "footer ctx 64%".to_string(),
+        ]
+    );
+
+    let snapshot = terminal.snapshot()?;
+    assert_eq!(snapshot.rows, 12);
+    assert_eq!(snapshot.cols, 80);
+
+    assert!(terminal.is_viewport_at_bottom()?);
+    terminal.scroll_viewport(code_buddy_core::TerminalScroll::Top)?;
+    assert!(!terminal.is_viewport_at_bottom()?);
+    terminal.scroll_viewport(code_buddy_core::TerminalScroll::Bottom)?;
+    assert!(terminal.is_viewport_at_bottom()?);
+    Ok(())
+}

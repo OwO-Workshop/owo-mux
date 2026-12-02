@@ -1,3 +1,4 @@
+use crate::domain::SessionTelemetry;
 use crate::error::CoreError;
 #[cfg(any(test, feature = "sim"))]
 use crate::state_detector::OscSignalScanner;
@@ -273,6 +274,8 @@ pub enum TerminalEvent {
     ShellIntegration(ShellIntegrationEvent),
     /// Write-only clipboard payload emitted via OSC 52 (bounded by `MAX_OSC52_CLIPBOARD_BYTES`).
     ClipboardWrite(String),
+    /// Live context window usage % and/or active subagent count reported via OSC 7501.
+    SessionTelemetry(SessionTelemetry),
 }
 
 /// Headless virtual terminal emulation seam (`libghostty-vt 1.0`, `alacritty_terminal`, or sim).
@@ -313,20 +316,7 @@ pub trait TerminalBackend {
         let lines: Vec<String> = snapshot
             .rows_data
             .iter()
-            .map(|row| {
-                let mut line = String::new();
-                for cell in &row.cells {
-                    if cell.display_width == 0 {
-                        continue;
-                    }
-                    if cell.text.is_empty() || cell.style.invisible {
-                        line.push(' ');
-                    } else {
-                        line.push_str(&cell.text);
-                    }
-                }
-                line.trim_end_matches(' ').to_string()
-            })
+            .map(extract_trimmed_row_text)
             .collect();
 
         let last_non_empty = lines.iter().rposition(|line| !line.is_empty());
@@ -335,6 +325,46 @@ pub trait TerminalBackend {
             None => String::new(),
         })
     }
+
+    /// Returns `true` when the viewport is pinned to the live bottom active area (not scrolled up into history).
+    fn is_viewport_at_bottom(&self) -> Result<bool, CoreError> {
+        Ok(true)
+    }
+
+    /// Extracts up to the bottom `max_rows` trimmed visible text lines ending at the last non-empty row, clamping the start row at 0 when fewer lines exist.
+    fn tail_visible_lines(&mut self, max_rows: usize) -> Result<Vec<String>, CoreError> {
+        if max_rows == 0 {
+            return Ok(Vec::new());
+        }
+        let snapshot = self.snapshot()?;
+        let lines: Vec<String> = snapshot
+            .rows_data
+            .iter()
+            .map(extract_trimmed_row_text)
+            .collect();
+        let Some(last_non_empty) = lines.iter().rposition(|line| !line.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let end = last_non_empty + 1;
+        let start = end.saturating_sub(max_rows);
+        Ok(lines[start..end].to_vec())
+    }
+}
+
+/// Renders one `TerminalRow` into a right-trimmed plain UTF-8 text line (`RULE-027`).
+fn extract_trimmed_row_text(row: &TerminalRow) -> String {
+    let mut line = String::new();
+    for cell in &row.cells {
+        if cell.display_width == 0 {
+            continue;
+        }
+        if cell.text.is_empty() || cell.style.invisible {
+            line.push(' ');
+        } else {
+            line.push_str(&cell.text);
+        }
+    }
+    line.trim_end_matches(' ').to_string()
 }
 
 /// Minimal pure-Rust in-memory `TerminalBackend` sim shipped behind `test` / `feature = "sim"` (PROG-039, PROG-045).
