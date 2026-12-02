@@ -211,6 +211,11 @@ impl AmbientSliverHost {
         }
     }
 
+    /// Clears cached synced `WKWebView` bounds so the next layout pass forces a fresh AppKit frame update without tearing down the runtime.
+    pub fn invalidate_bounds(&mut self) {
+        self.synced_bounds = None;
+    }
+
     /// Tears down `WKWebView` and `ArtifactServer` cleanly while retaining persisted preset/visibility flags.
     pub fn close_runtime(&mut self) {
         if let Some(webview) = &self.webview
@@ -702,5 +707,27 @@ mod tests {
             "javascript:alert(1)"
         ));
         assert!(!is_allowed_ambient_navigation(origin, "file:///etc/passwd"));
+    }
+
+    #[test]
+    fn invalidate_bounds_clears_cached_bounds_without_tearing_down_runtime() -> TestResult {
+        let dir = TestFixtureDir::new("invalidate-bounds")?;
+        let mut host = AmbientSliverHost::with_bundle_directory(
+            AmbientSliverState::default(),
+            true,
+            dir.path.clone(),
+        );
+        assert!(host.toggle_visible()?);
+        let original_url = host.active_url().map(ToOwned::to_owned);
+        host.synced_bounds = WebViewBounds::from_logical(264.0, 0.0, 600.0, 44.0);
+        assert!(host.synced_bounds.is_some());
+
+        host.invalidate_bounds();
+
+        assert_eq!(host.synced_bounds, None);
+        assert!(host.is_visible());
+        assert!(host.is_server_running());
+        assert_eq!(host.active_url().map(ToOwned::to_owned), original_url);
+        Ok(())
     }
 }

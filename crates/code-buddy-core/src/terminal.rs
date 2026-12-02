@@ -725,6 +725,7 @@ pub struct SimTerminalBackend {
     alternate_screen: bool,
     scrollback_offset: usize,
     current_semantic_content: CellSemanticContent,
+    current_style: TerminalCellStyle,
     last_mouse_motion_report: Option<(
         TerminalCellPoint,
         Option<TerminalMouseButton>,
@@ -761,6 +762,7 @@ impl SimTerminalBackend {
             alternate_screen: false,
             scrollback_offset: 0,
             current_semantic_content: CellSemanticContent::Output,
+            current_style: TerminalCellStyle::default(),
             last_mouse_motion_report: None,
         }
     }
@@ -852,10 +854,14 @@ impl SimTerminalBackend {
             && let Some(cell) = self.cells.get_mut(cell_idx)
         {
             cell.glyph = CellGlyph::from_char(ch);
+            cell.style = self.current_style;
             cell.semantic_content = self.current_semantic_content;
             let next_gen = self.bump_generation();
             if let Some(meta) = self.row_meta.get_mut(row_index) {
                 meta.row_generation = next_gen;
+                if self.current_style.has_bg_or_inverse() {
+                    meta.has_bg_or_inverse = true;
+                }
             }
         }
         // Saturate at u16::MAX before comparing against self.size.cols().
@@ -913,6 +919,91 @@ impl SimTerminalBackend {
                 _ => {}
             }
         }
+    }
+
+    /// Updates `current_style` from a CSI SGR (`m`) parameter slice (reset, inverse, and background color).
+    fn apply_sgr(&mut self, params: &[u8]) {
+        let Ok(list) = std::str::from_utf8(params) else {
+            return;
+        };
+        if list.is_empty() {
+            self.current_style = TerminalCellStyle::default();
+            return;
+        }
+        let codes: Vec<Option<u16>> = list
+            .split(';')
+            .map(|part| {
+                if part.is_empty() {
+                    Some(0)
+                } else {
+                    part.parse::<u16>().ok()
+                }
+            })
+            .collect();
+        let mut idx = 0usize;
+        while let Some(&code) = codes.get(idx) {
+            match code {
+                Some(0) => self.current_style = TerminalCellStyle::default(),
+                Some(7) => self.current_style.inverse = true,
+                Some(27) => self.current_style.inverse = false,
+                Some(color @ 40..=47) => {
+                    let palette_offset = (color - 40) as u8;
+                    self.current_style.bg = Some(TerminalRgb {
+                        r: 0x20 + palette_offset.saturating_mul(0x18),
+                        g: 0x24 + palette_offset.saturating_mul(0x14),
+                        b: 0x2C + palette_offset.saturating_mul(0x10),
+                    });
+                }
+                Some(38 | 48 | 58) => {
+                    let is_bg = code == Some(48);
+                    match codes.get(idx + 1).copied().flatten() {
+                        Some(2) => {
+                            if is_bg
+                                && let (Some(Some(r)), Some(Some(g)), Some(Some(b))) =
+                                    (codes.get(idx + 2), codes.get(idx + 3), codes.get(idx + 4))
+                                && let (Ok(r), Ok(g), Ok(b)) =
+                                    (u8::try_from(*r), u8::try_from(*g), u8::try_from(*b))
+                            {
+                                self.current_style.bg = Some(TerminalRgb { r, g, b });
+                            }
+                            idx = idx.saturating_add(4);
+                        }
+                        Some(5) => {
+                            idx = idx.saturating_add(2);
+                        }
+                        _ => {}
+                    }
+                }
+                Some(49) => self.current_style.bg = None,
+                _ => {}
+            }
+            idx = idx.saturating_add(1);
+        }
+    }
+
+    /// Moves the simulated cursor to a 1-based `CSI row;col H` position, clamped to the viewport.
+    fn apply_cursor_position(&mut self, params: &[u8]) {
+        let Ok(list) = std::str::from_utf8(params) else {
+            return;
+        };
+        let mut parts = list.split(';');
+        let row_1based = parts
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let col_1based = parts
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(1)
+            .max(1);
+        self.cursor_row = row_1based
+            .saturating_sub(1)
+            .min(self.size.rows().saturating_sub(1));
+        self.cursor_col = col_1based
+            .saturating_sub(1)
+            .min(self.size.cols().saturating_sub(1));
+        self.pending_wrap = false;
     }
 
     /// Transitions the simulated mouse tracking mode and clears motion deduplication state.
@@ -1054,6 +1145,8 @@ impl TerminalBackend for SimTerminalBackend {
                             let params = &bytes[param_start..cursor];
                             match final_byte {
                                 b'J' if params == b"2" => self.clear_grid(),
+                                b'H' | b'f' => self.apply_cursor_position(params),
+                                b'm' => self.apply_sgr(params),
                                 b'h' => self.apply_dec_private_modes(params, true),
                                 b'l' => self.apply_dec_private_modes(params, false),
                                 _ => {}
