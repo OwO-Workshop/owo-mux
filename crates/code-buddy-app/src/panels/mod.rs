@@ -1,14 +1,20 @@
+mod ambient_sliver;
 mod artifact_webview;
 mod buddies_sliver;
 mod sidebar;
 mod tickets;
 
-use code_buddy_core::{CockpitController, RightDrawerTab, SessionStatus, ThemeColors};
+use code_buddy_core::{
+    CockpitController, RightDrawerTab, SessionStatus, ThemeColors, WebViewBounds,
+};
 use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px, rgb};
+use wry::Rect;
+use wry::dpi::{LogicalPosition, LogicalSize};
 
 use crate::cockpit_shell::CockpitShell;
 use crate::theme;
 
+pub(crate) use ambient_sliver::{AmbientFooterProps, AmbientSliverHost, render_ambient_sliver};
 pub(crate) use artifact_webview::{
     ArtifactInputAction, ArtifactInputState, ArtifactPanelHost, render_artifact_tab_content,
 };
@@ -20,6 +26,14 @@ pub(crate) use tickets::{TicketsPanelState, render_tickets_tab_content};
 
 /// Diameter in logical pixels of the live active-artifact indicator dot on the Artifacts tab pill (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
 const ARTIFACT_ACTIVE_DOT_PX: f32 = 6.0;
+
+/// Converts validated logical `WebViewBounds` into a `wry::Rect` shared by docked `WKWebView` hosts (`RULE-027`).
+pub(super) fn to_wry_rect(bounds: WebViewBounds) -> Rect {
+    Rect {
+        position: LogicalPosition::new(f64::from(bounds.x), f64::from(bounds.y)).into(),
+        size: LogicalSize::new(f64::from(bounds.width), f64::from(bounds.height)).into(),
+    }
+}
 
 /// Maps a `SessionStatus` to its corresponding RGB hex color from `ThemeColors`.
 pub(crate) const fn status_color(status: SessionStatus, colors: ThemeColors) -> u32 {

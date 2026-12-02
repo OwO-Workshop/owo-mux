@@ -4,6 +4,8 @@ use code_buddy_core::{RightDrawerTab, TerminalRgb, ThemeColors};
 pub const SIDEBAR_WIDTH_PX: f32 = 264.0;
 /// Fixed Panel header height in logical pixels shared by Sidebar and Right Drawer headers (56 px matches macOS toolbar height).
 pub const PANEL_HEADER_HEIGHT_PX: f32 = 56.0;
+/// Fixed height in logical pixels of the optional top-middle ambient Rust → WASM visualization sliver (44 px leaves generous terminal height while keeping patterns legible).
+pub const AMBIENT_SLIVER_HEIGHT_PX: f32 = 44.0;
 /// Fixed collapsible Right Drawer width in logical pixels when showing Tickets (fits issue titles without cramping center terminal).
 pub const TICKETS_PANEL_WIDTH_PX: f32 = 296.0;
 /// Preferred collapsible Right Drawer width in logical pixels when showing Artifacts (456 px sits inside the 440–460 px reading band for HTML/WASM artifacts).

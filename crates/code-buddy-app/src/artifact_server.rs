@@ -43,6 +43,13 @@ const SAMPLE_WASM_BINARY: &[u8] = &[
     0x00, 0x20, 0x01, 0x73, 0x20, 0x02, 0x6a, 0x41, 0xff, 0x01, 0x71, 0x0b,
 ];
 
+/// Embedded WebAssembly 1.0 MVP binary rendering all 4 ambient sliver presets into linear memory.
+const AMBIENT_WASM_BINARY: &[u8] = include_bytes!("../assets/ambient-wasm/module.wasm");
+/// Full-bleed HTML host document for the top-middle ambient visualization sliver.
+const AMBIENT_WASM_HTML: &str = include_str!("../assets/ambient-wasm/index.html");
+/// Calm 24 FPS WebAssembly runner script with preset switching and focus/visibility auto-pause.
+const AMBIENT_WASM_JS: &str = include_str!("../assets/ambient-wasm/ambient.js");
+
 const SAMPLE_WASM_RUST_SOURCE: &str = r#"//! Sample Rust → WASM visualization module for Code Buddy.
 //!
 //! Rebuild and trigger automatic hot-reload inside the docked Artifact Panel:
@@ -465,6 +472,30 @@ pub fn materialize_sample_html_artifact(directory: &Path) -> Result<ResolvedArti
         directory.to_string_lossy().into_owned(),
     ))
     .map_err(|err| CoreError::backend("resolve sample HTML artifact", err.to_string()))
+}
+
+/// Writes (or refreshes if bytes differ) the built-in ambient Rust → WASM sliver bundle and resolves it.
+pub fn materialize_ambient_wasm_artifact(directory: &Path) -> Result<ResolvedArtifact, CoreError> {
+    fs::create_dir_all(directory)
+        .map_err(|err| CoreError::backend("create ambient WASM directory", err.to_string()))?;
+    write_if_changed(&directory.join("index.html"), AMBIENT_WASM_HTML.as_bytes())?;
+    write_if_changed(&directory.join("ambient.js"), AMBIENT_WASM_JS.as_bytes())?;
+    write_if_changed(&directory.join("module.wasm"), AMBIENT_WASM_BINARY)?;
+
+    ArtifactResolver::resolve_target(&ArtifactTarget::WasmModuleDirectory(
+        directory.to_string_lossy().into_owned(),
+    ))
+    .map_err(|err| CoreError::backend("resolve ambient WASM artifact", err.to_string()))
+}
+
+fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    if let Ok(existing) = fs::read(path)
+        && existing == bytes
+    {
+        return Ok(());
+    }
+    fs::write(path, bytes)
+        .map_err(|err| CoreError::backend(format!("write {}", path.display()), err.to_string()))
 }
 
 fn write_if_missing(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {

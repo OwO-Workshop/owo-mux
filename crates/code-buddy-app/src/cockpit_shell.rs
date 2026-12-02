@@ -8,21 +8,22 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use code_buddy_core::{
-    ActiveRepoResolution, ArtifactResolver, ArtifactTarget, CockpitController, CockpitRuntime,
-    CodeBuddyConfig, ControlCommand, ControlError, CoreError, CycleDirection, DispatchPlan,
-    DispatchRequest, FocusTarget, Host, HostId, HostKind, JsonValue, KeepAliveController,
-    KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot, PersistedSession,
-    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
-    SessionStatus, TerminalBackend, TerminalKeyInput, TerminalScroll, TerminalSize,
-    TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
+    ActiveRepoResolution, AmbientSliverState, ArtifactResolver, ArtifactTarget, CockpitController,
+    CockpitRuntime, CodeBuddyConfig, ControlCommand, ControlError, CoreError, CycleDirection,
+    DispatchPlan, DispatchRequest, FocusTarget, Host, HostId, HostKind, JsonValue,
+    KeepAliveController, KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot,
+    PersistedSession, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab,
+    SessionBackend, SessionId, SessionStatus, TerminalBackend, TerminalKeyInput, TerminalScroll,
+    TerminalSize, TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
     TicketsConfig, UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command,
     apply_layout_to_runtime, apply_restored_session_metadata, artifact_kind_wire_name,
-    capture_persisted_sessions, decode_working_directory_path, default_sessions_state_path,
-    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
-    execute_set_theme, format_dropped_paths, group_tickets, load_sessions_state,
-    match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
-    plan_worktree_dispatch, resolve_active_session_repo, resolve_restored_working_directory,
-    resolve_target_session_id, save_sessions_state_atomic, serialize_attention_result,
+    capture_persisted_sessions, decode_working_directory_path, default_ambient_state_path,
+    default_sessions_state_path, execute_get_session_status, execute_list_sessions,
+    execute_read_terminal, execute_send_keys, execute_set_theme, format_dropped_paths,
+    group_tickets, load_ambient_state, load_sessions_state, match_configured_repo_for_dir,
+    merge_repo_ticket_records, merge_watched_repos, plan_worktree_dispatch,
+    resolve_active_session_repo, resolve_restored_working_directory, resolve_target_session_id,
+    save_ambient_state_atomic, save_sessions_state_atomic, serialize_attention_result,
     serialize_close_result, serialize_cycle_result, serialize_panels_payload,
     serialize_tickets_payload, session_id_to_json, take_matching_persisted_remote,
 };
@@ -40,9 +41,10 @@ use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_power::MacOsPowerAssertion;
 use crate::panels::{
-    ArtifactInputAction, ArtifactInputState, ArtifactPanelHost, BuddiesSliverState,
-    KeepAlivePanelProps, RightDrawerProps, TicketsPanelState, render_keep_alive_popover,
-    render_right_drawer, render_sidebar_panel,
+    AmbientFooterProps, AmbientSliverHost, ArtifactInputAction, ArtifactInputState,
+    ArtifactPanelHost, BuddiesSliverState, KeepAlivePanelProps, RightDrawerProps,
+    TicketsPanelState, render_ambient_sliver, render_keep_alive_popover, render_right_drawer,
+    render_sidebar_panel,
 };
 use crate::remote_tmux::{MultiHostSessionBackend, RemoteTmuxSessionBackend};
 use crate::sidebar_rename::{InlineRenameOutcome, InlineSessionRename};
@@ -154,6 +156,10 @@ pub struct CockpitShell {
     next_session_label_number: u64,
     /// Docked WKWebView Artifact Panel host managing local HTML/WASM serving and hot-reload.
     artifact_panel: ArtifactPanelHost,
+    /// Optional top-middle Rust → WASM ambient visualization sliver host (lazily mounted).
+    ambient_sliver: AmbientSliverHost,
+    /// Resolved path to `~/Library/Application Support/code-buddy/ambient.json`, if `$HOME` is set.
+    ambient_state_path: Option<PathBuf>,
     /// Inline URL / local path editing and focus state inside the Artifacts tab header.
     artifact_input: ArtifactInputState,
     /// Guards against opening overlapping native macOS file pickers while one is active.
@@ -276,6 +282,10 @@ impl CockpitShell {
         let sessions_state_path = home_dir
             .as_deref()
             .map(|home| default_sessions_state_path(Path::new(home)));
+        let ambient_state_path = home_dir
+            .as_deref()
+            .map(|home| default_ambient_state_path(Path::new(home)));
+        let initial_ambient_state = restore_startup_ambient_state(ambient_state_path.as_deref());
         let (pending_remote_sessions, next_session_label_number) = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
@@ -301,6 +311,7 @@ impl CockpitShell {
         let activation_subscription = cx.observe_window_activation(window, |shell, window, cx| {
             let is_active = window.is_window_active();
             shell.window_is_active = is_active;
+            shell.ambient_sliver.set_window_active(is_active);
             if !is_active {
                 shell.terminal_selection.end_interaction();
                 shell.sidebar_context_menu = None;
@@ -423,6 +434,7 @@ impl CockpitShell {
 
         let mut artifact_panel = ArtifactPanelHost::new();
         artifact_panel.set_visible(runtime.controller().is_panel_visible(PanelSlot::Artifact));
+        let ambient_sliver = AmbientSliverHost::new(initial_ambient_state, window_is_active);
 
         let mut shell = Self {
             runtime,
@@ -448,6 +460,8 @@ impl CockpitShell {
             scroll_pixel_remainder: 0.0,
             next_session_label_number,
             artifact_panel,
+            ambient_sliver,
+            ambient_state_path,
             artifact_input: ArtifactInputState::new(),
             artifact_picker_open: false,
             last_error,
@@ -2792,6 +2806,72 @@ impl CockpitShell {
         }
     }
 
+    /// Toggles the optional top-middle ambient Rust → WASM visualization sliver (`Cmd+Shift+V`),
+    /// tearing down WebKit completely when hidden and persisting visibility + preset.
+    pub(crate) fn toggle_ambient_sliver(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.ambient_sliver.toggle_visible() {
+            Ok(_visible) => {
+                self.persist_ambient_state_now();
+                self.artifact_input.blur();
+                self.sidebar_rename = None;
+                self.sidebar_context_menu = None;
+                self.last_error = None;
+                self.focus_handle.focus(window);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Cycles forward through the 4 slow ambient visualization presets and persists the selection.
+    pub(crate) fn next_ambient_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _preset = self.ambient_sliver.next_preset();
+        self.persist_ambient_state_now();
+        self.artifact_input.blur();
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Cycles backward through the 4 slow ambient visualization presets and persists the selection.
+    pub(crate) fn prev_ambient_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _preset = self.ambient_sliver.prev_preset();
+        self.persist_ambient_state_now();
+        self.artifact_input.blur();
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Synchronizes the native `WKWebView` child frame to GPUI's measured ambient sliver `bounds`.
+    pub(crate) fn sync_ambient_webview_bounds(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ambient_sliver.sync_bounds(bounds, window) {
+            cx.notify();
+        }
+    }
+
+    /// Atomically persists the ambient sliver's visibility and chosen preset to `ambient.json`.
+    fn persist_ambient_state_now(&self) {
+        let Some(path) = self.ambient_state_path.as_deref() else {
+            return;
+        };
+        if let Err(err) = save_ambient_state_atomic(path, &self.ambient_sliver.state()) {
+            eprintln!(
+                "code-buddy failed to persist ambient state ({}): {err}",
+                path.display()
+            );
+        }
+    }
+
     /// Ensures the unified right drawer is open on the `Artifacts` tab before loading content.
     fn ensure_artifact_panel_open(&mut self) -> bool {
         if !self
@@ -3475,6 +3555,19 @@ impl CockpitShell {
             return true;
         }
 
+        if resolve_ambient_toggle_shortcut(
+            key,
+            KeyModifiers {
+                control,
+                alt,
+                shift,
+                platform: true,
+            },
+        ) {
+            self.toggle_ambient_sliver(window, cx);
+            return true;
+        }
+
         if shift && !alt {
             if key.eq_ignore_ascii_case("t") {
                 self.toggle_tickets_panel(window, cx);
@@ -3642,8 +3735,8 @@ impl CockpitShell {
             .id("center-terminal-panel")
             .relative()
             .flex_1()
+            .w_full()
             .min_w_0()
-            .h_full()
             .min_h_0()
             .flex()
             .flex_col()
@@ -3951,6 +4044,11 @@ impl Render for CockpitShell {
         } else {
             None
         };
+        let ambient_visible = self.ambient_sliver.is_visible();
+        let ambient_props = AmbientFooterProps {
+            visible: ambient_visible,
+            preset: self.ambient_sliver.preset(),
+        };
         let now_ms = self.elapsed_ms();
         let sidebar_panel = sidebar_visible.then(|| {
             render_sidebar_panel(
@@ -3962,6 +4060,7 @@ impl Render for CockpitShell {
                     summary: &keep_alive_summary,
                     popover_open,
                 },
+                ambient_props,
                 colors,
                 window,
                 cx,
@@ -4030,7 +4129,20 @@ impl Render for CockpitShell {
             .bg(rgb(colors.bg_window))
             .text_color(rgb(colors.text_primary))
             .when_some(sidebar_panel, |el, panel| el.child(panel))
-            .child(self.render_terminal_panel(is_focused, cx))
+            .child(
+                div()
+                    .id("center-column")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .when(ambient_visible, |el| {
+                        el.child(render_ambient_sliver(&self.ambient_sliver, colors, cx))
+                    })
+                    .child(self.render_terminal_panel(is_focused, cx)),
+            )
             .when_some(active_right_tab, |el, active_tab| {
                 let drawer_width_px =
                     right_drawer_width_px(active_tab, viewport_width_px, sidebar_visible);
@@ -4345,6 +4457,33 @@ fn start_control_socket_listener(
     }
 }
 
+/// Loads persisted ambient sliver visibility and preset on startup, defaulting to hidden Aurora Drift.
+fn restore_startup_ambient_state(path: Option<&Path>) -> AmbientSliverState {
+    let Some(path) = path else {
+        return AmbientSliverState::default();
+    };
+    match load_ambient_state(path) {
+        Ok(Some(state)) => state,
+        Ok(None) => AmbientSliverState::default(),
+        Err(err) => {
+            eprintln!(
+                "code-buddy failed to load persisted ambient state ({}): {err}; using defaults",
+                path.display()
+            );
+            AmbientSliverState::default()
+        }
+    }
+}
+
+/// Returns `true` when `key` and `modifiers` match the `Cmd+Shift+V` ambient sliver toggle shortcut.
+fn resolve_ambient_toggle_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
+    modifiers.platform
+        && modifiers.shift
+        && !modifiers.control
+        && !modifiers.alt
+        && key.eq_ignore_ascii_case("v")
+}
+
 /// Direction for stepping focus across Sessions via keyboard shortcuts (`Cmd+Up`/`Cmd+Down` or `Cmd+Option+Up`/`Cmd+Option+Down`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionSwitchDirection {
@@ -4549,5 +4688,29 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// Verifies `Cmd+Shift+V` resolves as the ambient sliver toggle while `Cmd+V`, plain `v`, and other chords do not.
+    #[test]
+    fn ambient_toggle_shortcut_matches_only_cmd_shift_v() {
+        let cmd_shift = key_modifiers(true, false, false, true);
+        assert!(resolve_ambient_toggle_shortcut("v", cmd_shift));
+        assert!(resolve_ambient_toggle_shortcut("V", cmd_shift));
+
+        let rejected = [
+            ("v", key_modifiers(false, false, false, false)),
+            ("v", key_modifiers(true, false, false, false)),
+            ("v", key_modifiers(true, true, false, true)),
+            ("v", key_modifiers(true, false, true, true)),
+            ("v", key_modifiers(false, false, false, true)),
+            ("a", cmd_shift),
+            ("t", cmd_shift),
+        ];
+        for (key, modifiers) in rejected {
+            assert!(
+                !resolve_ambient_toggle_shortcut(key, modifiers),
+                "expected ({key:?}, {modifiers:?}) not to trigger ambient toggle"
+            );
+        }
     }
 }

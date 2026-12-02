@@ -5,14 +5,14 @@ use code_buddy_core::{
     is_allowed_navigation_url,
 };
 use gpui::{Bounds, Context, MouseButton, Pixels, Window, canvas, div, prelude::*, px, rgb};
-use wry::dpi::{LogicalPosition, LogicalSize};
-use wry::{NewWindowResponse, Rect, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, WebView, WebViewBuilder};
 
 use crate::artifact_server::{
     ArtifactHotReloadHandle, ArtifactServer, materialize_sample_html_artifact,
     materialize_sample_wasm_artifact,
 };
 use crate::cockpit_shell::CockpitShell;
+use crate::panels::to_wry_rect;
 
 /// Width in logical pixels of the focused text caret inside the inline Artifact URL/path input (1.5 px matches macOS hairline insertion bars at 2x Retina).
 const ARTIFACT_INPUT_CARET_WIDTH_PX: f32 = 1.5;
@@ -929,14 +929,6 @@ fn artifact_toolbar_button(
 /// Resolves the temporary directory path used to materialize a built-in sample Artifact bundle.
 fn sample_artifact_directory(folder_name: &str) -> PathBuf {
     std::env::temp_dir().join(folder_name)
-}
-
-/// Converts logical `WebViewBounds` into a `wry::Rect` for native `WKWebView` placement.
-fn to_wry_rect(bounds: WebViewBounds) -> Rect {
-    Rect {
-        position: LogicalPosition::new(f64::from(bounds.x), f64::from(bounds.y)).into(),
-        size: LogicalSize::new(f64::from(bounds.width), f64::from(bounds.height)).into(),
-    }
 }
 
 #[cfg(test)]

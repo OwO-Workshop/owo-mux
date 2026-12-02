@@ -187,32 +187,34 @@ pub fn load_sessions_state(
     parse_sessions_state(&raw).map(Some)
 }
 
-/// Writes `state` atomically to `path` via a same-directory temporary file (`0o600`), `sync_all`, and `rename`.
-pub fn save_sessions_state_atomic(
+/// Writes UTF-8 `payload` atomically to `path` via a same-directory temporary file (`0o600`), `sync_all`, and `rename`.
+pub(crate) fn write_text_file_atomic(
     path: &Path,
-    state: &PersistedSessionsState,
-) -> Result<(), SessionPersistenceError> {
+    payload: &str,
+) -> Result<(), (String, std::io::Error)> {
     let parent = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
-        .ok_or_else(|| SessionPersistenceError::Io {
-            context: format!("resolve parent of {}", path.display()),
-            message: "sessions state path has no parent directory".into(),
+        .ok_or_else(|| {
+            (
+                format!("resolve parent of {}", path.display()),
+                std::io::Error::new(ErrorKind::InvalidInput, "path has no parent directory"),
+            )
         })?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
-        .ok_or_else(|| SessionPersistenceError::Io {
-            context: format!("resolve file name of {}", path.display()),
-            message: "sessions state path has no valid file name".into(),
+        .ok_or_else(|| {
+            (
+                format!("resolve file name of {}", path.display()),
+                std::io::Error::new(ErrorKind::InvalidInput, "path has no valid file name"),
+            )
         })?;
-    fs::create_dir_all(parent)
-        .map_err(|err| SessionPersistenceError::io(format!("create {}", parent.display()), &err))?;
+    fs::create_dir_all(parent).map_err(|err| (format!("create {}", parent.display()), err))?;
 
     let seq = NEXT_TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    let payload = serialize_sessions_state(state);
 
     let mut open_options = OpenOptions::new();
     open_options.write(true).create_new(true);
@@ -220,22 +222,20 @@ pub fn save_sessions_state_atomic(
     {
         open_options.mode(SESSIONS_FILE_MODE);
     }
-    let mut file = open_options.open(&tmp_path).map_err(|err| {
-        SessionPersistenceError::io(format!("create temp {}", tmp_path.display()), &err)
-    })?;
+    let mut file = open_options
+        .open(&tmp_path)
+        .map_err(|err| (format!("create temp {}", tmp_path.display()), err))?;
 
-    let write_result = (|| -> Result<(), SessionPersistenceError> {
-        file.write_all(payload.as_bytes()).map_err(|err| {
-            SessionPersistenceError::io(format!("write temp {}", tmp_path.display()), &err)
-        })?;
-        file.sync_all().map_err(|err| {
-            SessionPersistenceError::io(format!("sync temp {}", tmp_path.display()), &err)
-        })?;
+    let write_result = (|| -> Result<(), (String, std::io::Error)> {
+        file.write_all(payload.as_bytes())
+            .map_err(|err| (format!("write temp {}", tmp_path.display()), err))?;
+        file.sync_all()
+            .map_err(|err| (format!("sync temp {}", tmp_path.display()), err))?;
         drop(file);
         fs::rename(&tmp_path, path).map_err(|err| {
-            SessionPersistenceError::io(
+            (
                 format!("rename {} -> {}", tmp_path.display(), path.display()),
-                &err,
+                err,
             )
         })
     })();
@@ -244,6 +244,16 @@ pub fn save_sessions_state_atomic(
         let _ = fs::remove_file(&tmp_path);
     }
     write_result
+}
+
+/// Writes `state` atomically to `path` via a same-directory temporary file (`0o600`), `sync_all`, and `rename`.
+pub fn save_sessions_state_atomic(
+    path: &Path,
+    state: &PersistedSessionsState,
+) -> Result<(), SessionPersistenceError> {
+    let payload = serialize_sessions_state(state);
+    write_text_file_atomic(path, &payload)
+        .map_err(|(context, err)| SessionPersistenceError::io(context, &err))
 }
 
 /// Validates a persisted local `working_directory` against `dir_exists`, falling back to `home_dir` if missing.
