@@ -514,7 +514,7 @@ fn frame_signature_matches_full_projection_for_custom_sprites_tickets_truncation
                 view.frame_index as u64
             };
             h = fold_u64(h, frame);
-            h = fold_u64(h, species_index(view.species) as u64);
+            h = fold_u64(h, view.icon.dense_index() as u64);
             match view.custom_sprite.as_ref() {
                 None => h = fold_bytes(h, &[0]),
                 Some(grid) => h = fold_u64(fold_bytes(h, &[1]), grid.content_hash()),

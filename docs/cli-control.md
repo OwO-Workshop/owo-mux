@@ -169,6 +169,7 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
   "sessions": [
     {
       "active": true,
+      "buddy_icon": "fitness_frenzy:mumbo",
       "buddy_note": null,
       "buddy_species": "mumbo",
       "has_custom_sprite": false,

@@ -9,6 +9,7 @@ mod controller;
 mod domain;
 mod error;
 mod host_config;
+mod icon_packs;
 mod input;
 mod json;
 mod power;
@@ -50,8 +51,9 @@ pub use buddies::{
     BuddyPose, BuddySpriteOverride, BuddyStateController, BuddyViewState, CustomSpriteGrid,
     MAX_BUDDY_NOTE_DISPLAY_CHARS, MAX_CUSTOM_NOTE_CHARS, MAX_CUSTOM_SPRITE_DIM,
     MAX_PILL_LABEL_CHARS, SNOOZING_FRAME_DURATION_MS, TYPING_FRAME_DURATION_MS,
-    WAVING_FRAME_DURATION_MS, compact_pill_label, frame_index_at, frame_index_for_session,
-    parse_species_name, pose_for_status, species_index,
+    WAVING_FRAME_DURATION_MS, compact_pill_label, frame_index_at, frame_index_for_icon_at,
+    frame_index_for_icon_session, frame_index_for_session, parse_species_name, pose_for_status,
+    species_index,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use control::SimControlServer;
@@ -98,6 +100,9 @@ pub use host_config::{
     REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig, build_remote_tmux_command,
     build_ssh_control_args, build_ssh_multiplexed_command_args, default_control_socket_path,
     is_valid_absolute_remote_dir,
+};
+pub use icon_packs::{
+    BuddyIconId, IconPackId, STANDARD_BUDDY_FRAME_COUNT, SessionIconContext, StandardBuddy,
 };
 pub use input::{
     ClickCursorContext, ClickCursorTrigger, DropPathError, KeyModifiers, MAX_ALT_SCROLL_STEPS,
