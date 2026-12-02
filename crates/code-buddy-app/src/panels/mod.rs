@@ -21,8 +21,7 @@ use crate::theme;
 
 pub(crate) use ambient_sliver::{AmbientFooterProps, AmbientSliverHost, render_ambient_sliver};
 pub(crate) use artifact_webview::{
-    ArtifactInputAction, ArtifactInputState, ArtifactListProps, ArtifactListScope,
-    ArtifactListViewState, ArtifactPanelHost, render_artifact_tab_content,
+    ArtifactListProps, ArtifactPanelHost, render_artifact_tab_content,
 };
 pub(crate) use buddies_sliver::{
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
@@ -217,11 +216,7 @@ pub(crate) struct RightDrawerProps<'a> {
     pub(crate) tickets: &'a TicketsPanelState,
     /// Current monotonic millisecond clock reading for relative sync age and spinner framing.
     pub(crate) now_ms: u64,
-    /// Native `WKWebView` Artifact host state.
-    pub(crate) artifact_host: &'a ArtifactPanelHost,
-    /// Inline URL / local path input state for the Artifacts tab.
-    pub(crate) artifact_input: &'a ArtifactInputState,
-    /// Discovered chat artifacts and filter/tray state for the Artifacts tab and tab pill badge.
+    /// Active-Session discovered HTML artifacts and inline loading/error banners for the Artifacts tab.
     pub(crate) artifact_list: ArtifactListProps<'a>,
 }
 
@@ -234,9 +229,9 @@ pub(crate) fn render_right_drawer(
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let tickets_count = props.tickets.cached_grouped.total_count();
-    let active_discovered_count = props.artifact_list.this_session.len();
+    let active_discovered_count = props.artifact_list.items.len();
     let tickets_syncing = props.tickets.is_syncing();
-    let has_active_artifact = props.artifact_host.active_artifact().is_some();
+    let artifacts_loading = props.artifact_list.loading_status.is_some();
     let tickets_active = props.active_tab == RightDrawerTab::Tickets;
     let artifacts_active = props.active_tab == RightDrawerTab::Artifact;
 
@@ -245,14 +240,9 @@ pub(crate) fn render_right_drawer(
             render_tickets_tab_content(controller, props.tickets, props.now_ms, colors, cx)
                 .into_any_element()
         }
-        RightDrawerTab::Artifact => render_artifact_tab_content(
-            props.artifact_host,
-            props.artifact_input,
-            props.artifact_list,
-            colors,
-            cx,
-        )
-        .into_any_element(),
+        RightDrawerTab::Artifact => {
+            render_artifact_tab_content(props.artifact_list, colors, cx).into_any_element()
+        }
     };
 
     let resize_handle = div()
@@ -341,7 +331,7 @@ pub(crate) fn render_right_drawer(
                                     artifacts_active,
                                     (active_discovered_count > 0)
                                         .then_some(active_discovered_count),
-                                    has_active_artifact.then_some(colors.status_running),
+                                    artifacts_loading.then_some(colors.border_accent),
                                     colors,
                                     cx,
                                 )),

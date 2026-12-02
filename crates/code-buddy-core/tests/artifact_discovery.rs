@@ -59,20 +59,31 @@ fn osc8_scanner_emits_hyperlinks_caps_at_4kib_and_ignores_closing_or_unsafe_sche
 }
 
 #[test]
-fn stream_scanner_fast_rejects_noise_strips_ansi_and_extracts_priority_artifact_blocks_urls_and_paths()
- {
+fn stream_scanner_is_html_only_rejects_prs_urls_non_html_git_diff_and_root_tails() {
     assert!(!line_may_contain_artifact(
         b"compiling crates/code-buddy-core/src/lib.rs in 1.2s"
     ));
     assert!(!line_may_contain_artifact(b"README.md updated cleanly"));
-    assert!(line_may_contain_artifact(b"See https://example.com/app"));
-    assert!(line_may_contain_artifact(b"Running on localhost:5173"));
-    assert!(line_may_contain_artifact(b"Bound 127.0.0.1:8080/health"));
+    assert!(!line_may_contain_artifact(
+        b"https://github.com/constdecimalserrno/code-buddy/pull/133"
+    ));
+    assert!(!line_may_contain_artifact(b"See https://example.com/app"));
+    assert!(!line_may_contain_artifact(b"Running on localhost:5173"));
+    assert!(!line_may_contain_artifact(b"Bound 127.0.0.1:8080/health"));
+    assert!(!line_may_contain_artifact(b"Saved ./out/diagram.svg"));
+    assert!(!line_may_contain_artifact(b"Saved /tmp/preview.png"));
+    assert!(!line_may_contain_artifact(b"Saved ../spec.PDF"));
+    assert!(!line_may_contain_artifact(b"Saved ./photo.jpg"));
+    assert!(!line_may_contain_artifact(b"Saved ./anim.gif"));
+    assert!(!line_may_contain_artifact(b"Saved ./banner.webp"));
+
     assert!(line_may_contain_artifact(
         b"\xF0\x9F\x93\x84 Artifact - Plan"
     ));
     assert!(line_may_contain_artifact(b"   artifact pull mini"));
-    assert!(line_may_contain_artifact(b"Saved ./out/diagram.svg"));
+    assert!(line_may_contain_artifact(b"Saved ./out/report.html"));
+    assert!(line_may_contain_artifact(b"Saved /Users/dev/page.HTM"));
+    assert!(line_may_contain_artifact(b"file:///Users/dev/report.html"));
 
     let mut scanner = ArtifactStreamScanner::new();
     let mut found: Vec<RawArtifactCandidate> = Vec::new();
@@ -81,16 +92,27 @@ fn stream_scanner_fast_rejects_noise_strips_ansi_and_extracts_priority_artifact_
         "   open ~/context/artifacts/q4-audit.html\r\n",
         "\u{1F4C4} Artifact - Remote Plan\n",
         "   `artifact pull mini`\n",
+        "\u{1F4C4} Artifact - PR Link\n",
+        "   https://github.com/constdecimalserrno/code-buddy/pull/133\n",
+        "\u{1F4C4} Artifact - SVG Block\n",
+        "   open ./charts/flow.svg\n",
         "- Artifact - Not an artifact block\n",
+        "PR opened: https://github.com/constdecimalserrno/code-buddy/pull/133\n",
+        "Remote HTML URL ignored: https://example.com/docs/report.html\n",
         "Dev server ready at \x1b[1;36mlocalhost:3000/dashboard\x1b[0m and 127.0.0.1:8080/health.\n",
-        "Ignore placeholders: https://... https://example.com/... localhost:3000/... http://[::1]:0 http://<host>/x https://example.com/{id} localhost:<port> artifact pull <host>\n",
-        "Ignore code files: src/main.rs docs/notes.md Cargo.toml\n",
-        "Renderable files: /tmp/preview.png [Flow](./charts/flow.svg) ../spec.PDF\n",
-        "\x1b[1;1Hhttps://example.com/csi-row\x1b[2;1HReady\x1b[1Chttps://example.com/csi-col\n",
+        "Ignore placeholders: https://... artifact pull <host> ~/.../a.html\n",
+        "Ignore code and non-HTML files: src/main.rs /tmp/preview.png [Flow](./charts/flow.svg) ../spec.PDF /tmp/a.jpg /tmp/b.gif /tmp/c.webp file:///Users/dev/diagram.svg\n",
+        "diff --git a/docs/report.html b/docs/report.html\n",
+        "--- a/docs/report.html\n",
+        "+++ b/docs/report.html\n",
+        "Wrapped root tails ignored: /report.html /index.HTM\n",
+        "Home env paths: $HOME/context/artifacts/home-report.html ${HOME}/context/artifacts/braced.htm\n",
+        "Quoted with spaces: \"/Users/dev/My Reports/q4 audit.html\" and '/Volumes/Tabletop/Office/My Plan.HTM'\n",
+        "\x1b[1;1H/Users/dev/csi-row.html\x1b[2;1HReady\x1b[1C/Users/dev/csi-col.htm\n",
     );
     scanner.feed(stream.as_bytes(), &mut found);
 
-    assert_eq!(found.len(), 9, "found: {found:?}");
+    assert_eq!(found.len(), 8, "found: {found:?}");
 
     assert_eq!(found[0].source, DiscoveredArtifactSource::ArtifactBlock);
     assert_eq!(found[0].title.as_deref(), Some("Q4 Audit"));
@@ -111,42 +133,45 @@ fn stream_scanner_fast_rejects_noise_strips_ansi_and_extracts_priority_artifact_
     );
 
     assert_eq!(found[2].source, DiscoveredArtifactSource::Text);
-    assert_eq!(found[2].title, None);
+    assert_eq!(found[2].kind, DiscoveredArtifactKind::Html);
     assert_eq!(
         found[2].target,
-        DiscoveredArtifactTarget::Url("http://localhost:3000/dashboard".into())
+        DiscoveredArtifactTarget::FilePath("~/context/artifacts/home-report.html".into())
     );
+
+    assert_eq!(found[3].kind, DiscoveredArtifactKind::Html);
     assert_eq!(
         found[3].target,
-        DiscoveredArtifactTarget::Url("http://127.0.0.1:8080/health".into())
+        DiscoveredArtifactTarget::FilePath("~/context/artifacts/braced.htm".into())
     );
+
+    assert_eq!(found[4].kind, DiscoveredArtifactKind::Html);
     assert_eq!(
         found[4].target,
-        DiscoveredArtifactTarget::FilePath("/tmp/preview.png".into())
+        DiscoveredArtifactTarget::FilePath("/Users/dev/My Reports/q4 audit.html".into())
     );
-    assert_eq!(found[4].kind, DiscoveredArtifactKind::Image);
+
+    assert_eq!(found[5].kind, DiscoveredArtifactKind::Html);
     assert_eq!(
         found[5].target,
-        DiscoveredArtifactTarget::FilePath("./charts/flow.svg".into())
+        DiscoveredArtifactTarget::FilePath("/Volumes/Tabletop/Office/My Plan.HTM".into())
     );
-    assert_eq!(found[5].kind, DiscoveredArtifactKind::Svg);
+
+    assert_eq!(found[6].kind, DiscoveredArtifactKind::Html);
     assert_eq!(
         found[6].target,
-        DiscoveredArtifactTarget::FilePath("../spec.PDF".into())
+        DiscoveredArtifactTarget::FilePath("/Users/dev/csi-row.html".into())
     );
-    assert_eq!(found[6].kind, DiscoveredArtifactKind::Pdf);
+
+    assert_eq!(found[7].kind, DiscoveredArtifactKind::Html);
     assert_eq!(
         found[7].target,
-        DiscoveredArtifactTarget::Url("https://example.com/csi-row".into())
-    );
-    assert_eq!(
-        found[8].target,
-        DiscoveredArtifactTarget::Url("https://example.com/csi-col".into())
+        DiscoveredArtifactTarget::FilePath("/Users/dev/csi-col.htm".into())
     );
 }
 
 #[test]
-fn resolves_relative_artifact_paths_against_working_directory_and_preserves_absolute_and_home() {
+fn resolves_relative_artifact_paths_and_normalizes_home_env_vars_before_joining_cwd() {
     assert_eq!(
         resolve_relative_artifact_path("./out/report.html", Some("/Users/dev/repo")),
         "/Users/dev/repo/out/report.html"
@@ -160,6 +185,17 @@ fn resolves_relative_artifact_paths_against_working_directory_and_preserves_abso
         "~/context/artifacts/a.html"
     );
     assert_eq!(
+        resolve_relative_artifact_path("$HOME/context/artifacts/a.html", Some("/Users/dev/repo")),
+        "~/context/artifacts/a.html"
+    );
+    assert_eq!(
+        resolve_relative_artifact_path(
+            "${HOME}/context/artifacts/b.htm",
+            Some("/Volumes/Tabletop/Office/code-buddy")
+        ),
+        "~/context/artifacts/b.htm"
+    );
+    assert_eq!(
         resolve_relative_artifact_path("/tmp/direct.pdf", Some("/Users/dev/repo")),
         "/tmp/direct.pdf"
     );
@@ -170,7 +206,7 @@ fn resolves_relative_artifact_paths_against_working_directory_and_preserves_abso
 }
 
 #[test]
-fn runtime_discovers_deduplicates_promotes_upgrades_titles_caps_at_64_and_cleans_up_on_close()
+fn runtime_discovers_html_only_uses_stem_titles_ignores_osc8_http_caps_at_64_and_cleans_up_on_close()
 -> Result<(), CoreError> {
     let mut runtime = build_sim_runtime(80, 24)?;
     let s1 = runtime.spawn_local_session("agent-1".into(), Some("/Users/dev/repo".into()))?;
@@ -179,36 +215,42 @@ fn runtime_discovers_deduplicates_promotes_upgrades_titles_caps_at_64_and_cleans
 
     runtime.session_backend_mut().push_output(
         s1,
-        b"First link https://example.com/report\nSecond link https://example.com/other\n".to_vec(),
+        b"First /Users/dev/repo/report.html\nSecond /Users/dev/repo/other.html\n\x1b]8;;https://github.com/constdecimalserrno/code-buddy/pull/133\x1b\\PR #133\x1b]8;;\x1b\\\n\x1b]8;;file:///Users/dev/repo/osc8-page.html\x1b\\Page\x1b]8;;\x1b\\\n".to_vec(),
     )?;
     let outcome = runtime.pump_events_detailed_at(100)?;
     assert!(outcome.chrome_dirty);
-    assert_eq!(runtime.active_session_artifact_count(), 2);
+    assert_eq!(runtime.active_session_artifact_count(), 3);
     assert_eq!(
         runtime.active_session_artifacts()[0].target,
-        DiscoveredArtifactTarget::Url("https://example.com/other".into())
+        DiscoveredArtifactTarget::FilePath("/Users/dev/repo/osc8-page.html".into())
     );
+    assert_eq!(runtime.active_session_artifacts()[0].title, "osc8-page");
+    assert_eq!(
+        runtime.active_session_artifacts()[1].target,
+        DiscoveredArtifactTarget::FilePath("/Users/dev/repo/other.html".into())
+    );
+    assert_eq!(runtime.active_session_artifacts()[1].title, "other");
 
     runtime.session_backend_mut().push_output(
         s1,
-        "\u{1F4C4} Artifact - Architecture Report\n   \x1b]8;;https://example.com/report\x1b\\https://example.com/report\x1b]8;;\x1b\\\n"
+        "\u{1F4C4} Artifact - Architecture Report\n   open /Users/dev/repo/report.html\n"
             .as_bytes()
             .to_vec(),
     )?;
     runtime.pump_events_detailed_at(200)?;
 
     let items = runtime.active_session_artifacts();
-    assert_eq!(items.len(), 2);
+    assert_eq!(items.len(), 3);
     assert_eq!(items[0].title, "Architecture Report");
     assert_eq!(items[0].source, DiscoveredArtifactSource::ArtifactBlock);
     assert_eq!(
         items[0].target,
-        DiscoveredArtifactTarget::Url("https://example.com/report".into())
+        DiscoveredArtifactTarget::FilePath("/Users/dev/repo/report.html".into())
     );
 
     let mut batch = String::new();
     for idx in 0..70 {
-        batch.push_str(&format!("https://example.com/item/{idx}\n"));
+        batch.push_str(&format!("/Users/dev/out/item-{idx}.html\n"));
     }
     runtime
         .session_backend_mut()
@@ -221,35 +263,35 @@ fn runtime_discovers_deduplicates_promotes_upgrades_titles_caps_at_64_and_cleans
     );
     assert_eq!(
         runtime.session_artifacts(s2)[0].target,
-        DiscoveredArtifactTarget::Url("https://example.com/item/69".into())
+        DiscoveredArtifactTarget::FilePath("/Users/dev/out/item-69.html".into())
     );
     assert_eq!(
         runtime.session_artifacts(s2)[MAX_ARTIFACTS_PER_SESSION - 1].target,
-        DiscoveredArtifactTarget::Url("https://example.com/item/6".into())
+        DiscoveredArtifactTarget::FilePath("/Users/dev/out/item-6.html".into())
     );
     assert_eq!(
         runtime.total_discovered_artifact_count(),
-        2 + MAX_ARTIFACTS_PER_SESSION
+        3 + MAX_ARTIFACTS_PER_SESSION
     );
     assert_eq!(
         runtime.all_discovered_artifacts().len(),
-        2 + MAX_ARTIFACTS_PER_SESSION
+        3 + MAX_ARTIFACTS_PER_SESSION
     );
 
     runtime.session_backend_mut().push_output(
         s1,
-        b"Re-emit top local URL https://example.com/report\n".to_vec(),
+        b"Re-emit top local HTML /Users/dev/repo/report.html\n".to_vec(),
     )?;
     let global_promote = runtime.pump_events_detailed_at(400)?;
     assert!(global_promote.chrome_dirty);
     assert_eq!(
         runtime.all_discovered_artifacts()[0].target,
-        DiscoveredArtifactTarget::Url("https://example.com/report".into())
+        DiscoveredArtifactTarget::FilePath("/Users/dev/repo/report.html".into())
     );
 
     runtime.close_session(s2)?;
     assert!(runtime.session_artifacts(s2).is_empty());
-    assert_eq!(runtime.total_discovered_artifact_count(), 2);
+    assert_eq!(runtime.total_discovered_artifact_count(), 3);
     Ok(())
 }
 
@@ -264,11 +306,11 @@ fn runtime_layer2_scans_only_active_dirty_focused_session_and_schedules_zero_idl
     runtime.set_window_focused(false)?;
     runtime.session_backend_mut().push_output(
         s1,
-        b"https://example.com/very-long-wrapped-artifact-page".to_vec(),
+        b"/Users/dev/very-long-wrapped-artifact-page.html".to_vec(),
     )?;
     runtime.session_backend_mut().push_output(
         s2,
-        b"https://example.com/background-wrapped-artifact-page".to_vec(),
+        b"/Users/dev/background-wrapped-artifact-page.html".to_vec(),
     )?;
     runtime.pump_events_detailed_at(100)?;
     assert_eq!(runtime.session_artifacts(s1).len(), 0);
@@ -283,7 +325,9 @@ fn runtime_layer2_scans_only_active_dirty_focused_session_and_schedules_zero_idl
     assert_eq!(runtime.session_artifacts(s1).len(), 1);
     assert_eq!(
         runtime.session_artifacts(s1)[0].target,
-        DiscoveredArtifactTarget::Url("https://example.com/very-long-wrapped-artifact-page".into())
+        DiscoveredArtifactTarget::FilePath(
+            "/Users/dev/very-long-wrapped-artifact-page.html".into()
+        )
     );
     assert_eq!(runtime.session_artifacts(s2).len(), 0);
 
@@ -293,8 +337,8 @@ fn runtime_layer2_scans_only_active_dirty_focused_session_and_schedules_zero_idl
     assert_eq!(runtime.session_artifacts(s2).len(), 1);
     assert_eq!(
         runtime.session_artifacts(s2)[0].target,
-        DiscoveredArtifactTarget::Url(
-            "https://example.com/background-wrapped-artifact-page".into()
+        DiscoveredArtifactTarget::FilePath(
+            "/Users/dev/background-wrapped-artifact-page.html".into()
         )
     );
 
@@ -304,14 +348,95 @@ fn runtime_layer2_scans_only_active_dirty_focused_session_and_schedules_zero_idl
 
     runtime
         .session_backend_mut()
-        .push_output(s2, b"\nhttps://example.com/no-newline-before-exit".to_vec())?;
+        .push_output(s2, b"\n/Users/dev/no-newline-before-exit.html".to_vec())?;
     runtime.session_backend_mut().push_exit(s2, Some(0))?;
     runtime.pump_events_detailed_at(after_debounce + 100)?;
     assert_eq!(
         runtime.session_artifacts(s2)[0].target,
-        DiscoveredArtifactTarget::Url("https://example.com/no-newline-before-exit".into())
+        DiscoveredArtifactTarget::FilePath("/Users/dev/no-newline-before-exit.html".into())
     );
     assert_eq!(runtime.next_timer_deadline_ms(after_debounce + 100), None);
+    Ok(())
+}
+
+#[test]
+fn layer2_reconstructed_wrapped_path_evicts_earlier_layer1_broken_tail() -> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime(32, 8)?;
+    let s1 =
+        runtime.spawn_local_session("wrapped-boundary".into(), Some("/Users/dev/work".into()))?;
+    runtime.focus_session(s1)?;
+    runtime.set_window_focused(false)?;
+
+    runtime.session_backend_mut().push_output(
+        s1,
+        b"tail /code-buddy/docs/q4-audit.html\r\n/Volumes/Tabletop/Office/code-buddy/docs/q4-audit.html"
+            .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(100)?;
+    assert_eq!(runtime.session_artifacts(s1).len(), 1);
+    assert_eq!(
+        runtime.session_artifacts(s1)[0].target,
+        DiscoveredArtifactTarget::FilePath("/code-buddy/docs/q4-audit.html".into())
+    );
+
+    runtime.set_window_focused(true)?;
+    let after_layer2 = runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 2)?;
+    assert!(after_layer2.chrome_dirty);
+    let items = runtime.session_artifacts(s1);
+    assert_eq!(
+        items.len(),
+        1,
+        "broken Layer-1 tail should be evicted: {items:?}"
+    );
+    assert_eq!(
+        items[0].target,
+        DiscoveredArtifactTarget::FilePath(
+            "/Volumes/Tabletop/Office/code-buddy/docs/q4-audit.html".into()
+        )
+    );
+
+    let s2 = runtime.spawn_local_session("wrapped-mid".into(), Some("/Users/dev/work".into()))?;
+    runtime.focus_session(s2)?;
+    runtime.set_window_focused(false)?;
+    runtime.session_backend_mut().push_output(
+        s2,
+        b"frag dy/docs/audit.html\r\n/Volumes/Tabletop/Office/code-buddy/docs/audit.html".to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 3)?;
+    assert_eq!(
+        runtime.session_artifacts(s2)[0].target,
+        DiscoveredArtifactTarget::FilePath("/Users/dev/work/dy/docs/audit.html".into())
+    );
+
+    runtime.set_window_focused(true)?;
+    runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 5)?;
+    let mid_items = runtime.session_artifacts(s2);
+    assert_eq!(
+        mid_items.len(),
+        1,
+        "mid-segment broken Layer-1 tail should be evicted: {mid_items:?}"
+    );
+    assert_eq!(
+        mid_items[0].target,
+        DiscoveredArtifactTarget::FilePath(
+            "/Volumes/Tabletop/Office/code-buddy/docs/audit.html".into()
+        )
+    );
+
+    let s3 = runtime.spawn_local_session("keep-legit".into(), Some("/Users/dev/repo-a".into()))?;
+    runtime.focus_session(s3)?;
+    runtime.session_backend_mut().push_output(
+        s3,
+        b"Local ./docs/report.html\r\n/Volumes/Tabletop/Office/repo-b/docs/report.html".to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 7)?;
+    runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 9)?;
+    let legit_items = runtime.session_artifacts(s3);
+    assert_eq!(
+        legit_items.len(),
+        2,
+        "legit ./docs/report.html must remain: {legit_items:?}"
+    );
     Ok(())
 }
 
@@ -336,11 +461,11 @@ fn runtime_marks_remote_host_files_as_remote_and_bounds_control_get_state_payloa
 
     sim.runtime_mut().session_backend_mut().push_output(
         remote_session,
-        b"Report: /Volumes/Tabletop/Office/report.html\nLive: https://example.com/dash\n".to_vec(),
+        b"Report: /Volumes/Tabletop/Office/report.html\nPR ignored: https://github.com/constdecimalserrno/code-buddy/pull/133\nHome: $HOME/context/artifacts/dash.html\n".to_vec(),
     )?;
     let mut many_local = String::new();
     for idx in 0..70 {
-        many_local.push_str(&format!("https://example.com/local/{idx}\n"));
+        many_local.push_str(&format!("/Users/dev/local/item-{idx}.html\n"));
     }
     sim.runtime_mut()
         .session_backend_mut()
@@ -349,10 +474,11 @@ fn runtime_marks_remote_host_files_as_remote_and_bounds_control_get_state_payloa
 
     let discovered = sim.runtime().session_artifacts(remote_session);
     assert_eq!(discovered.len(), 2);
-    assert!(!discovered[0].is_remote_file);
+    assert!(discovered[0].is_remote_file);
+    assert_eq!(discovered[0].host_id, HostId::new("mini"));
     assert_eq!(
         discovered[0].target,
-        DiscoveredArtifactTarget::Url("https://example.com/dash".into())
+        DiscoveredArtifactTarget::FilePath("~/context/artifacts/dash.html".into())
     );
     assert!(discovered[1].is_remote_file);
     assert_eq!(discovered[1].host_id, HostId::new("mini"));
@@ -408,11 +534,8 @@ fn handles_chunk_splits_tmux_dcs_osc8_2kib_line_cap_file_url_decoding_and_clear_
 
     let mut stream_scanner = ArtifactStreamScanner::new();
     let mut candidates = Vec::new();
-    let oversized_line = format!("{} https://example.com/truncated\n", "x".repeat(3_000));
-    let cr_progress_line = format!(
-        "{}\rhttps://example.com/after-cr\n",
-        "progress ".repeat(300)
-    );
+    let oversized_line = format!("{} /Users/dev/truncated.html\n", "x".repeat(3_000));
+    let cr_progress_line = format!("{}\r/Users/dev/after-cr.html\n", "progress ".repeat(300));
     let next_line =
         "\x1b[33mfile:///Users/dev/My%20Report.html\x1b[0m and file:///Users/dev/main.rs\n";
     let combined = format!("{oversized_line}{cr_progress_line}{next_line}");
@@ -422,7 +545,7 @@ fn handles_chunk_splits_tmux_dcs_osc8_2kib_line_cap_file_url_decoding_and_clear_
     assert_eq!(candidates.len(), 2);
     assert_eq!(
         candidates[0].target,
-        DiscoveredArtifactTarget::Url("https://example.com/after-cr".into())
+        DiscoveredArtifactTarget::FilePath("/Users/dev/after-cr.html".into())
     );
     assert_eq!(
         candidates[1].target,
@@ -431,6 +554,9 @@ fn handles_chunk_splits_tmux_dcs_osc8_2kib_line_cap_file_url_decoding_and_clear_
 
     assert!(code_buddy_core::is_renderable_artifact_path_candidate(
         "/Users/dev/out.html:12:4"
+    ));
+    assert!(code_buddy_core::is_renderable_artifact_path_candidate(
+        "/Users/dev/diagram.svg"
     ));
     assert!(!code_buddy_core::is_renderable_artifact_path_candidate(
         "/Users/dev/lib.rs:12:4"
@@ -447,10 +573,10 @@ fn handles_chunk_splits_tmux_dcs_osc8_2kib_line_cap_file_url_decoding_and_clear_
     let s2 = runtime.spawn_local_session("s2".into(), None)?;
     runtime
         .session_backend_mut()
-        .push_output(s1, b"https://example.com/one\n".to_vec())?;
+        .push_output(s1, b"/Users/dev/one.html\n".to_vec())?;
     runtime
         .session_backend_mut()
-        .push_output(s2, b"https://example.com/two\n".to_vec())?;
+        .push_output(s2, b"/Users/dev/two.html\n".to_vec())?;
     runtime.pump_events_detailed_at(100)?;
 
     runtime
@@ -460,7 +586,7 @@ fn handles_chunk_splits_tmux_dcs_osc8_2kib_line_cap_file_url_decoding_and_clear_
     assert!(!second_scan.chrome_dirty);
     assert_eq!(
         runtime.session_artifacts(s2)[0].target,
-        DiscoveredArtifactTarget::Url("https://example.com/two".into())
+        DiscoveredArtifactTarget::FilePath("/Users/dev/two.html".into())
     );
 
     assert!(runtime.clear_active_session_artifacts());
@@ -522,7 +648,7 @@ fn explicit_artifact_block_helper_and_distinct_titled_remote_pulls_preserve_olde
     runtime.session_backend_mut().push_output(
         session_id,
         concat!(
-            "Plain link https://example.com/plain\n",
+            "Plain html /Users/dev/plain.html\n",
             "\u{1F4C4} Artifact - Q4 Audit\n",
             "   artifact pull mini\n",
             "\u{1F4C4} Artifact - Release Notes\n",
@@ -568,12 +694,12 @@ fn explicit_artifact_block_helper_and_distinct_titled_remote_pulls_preserve_olde
 
     runtime
         .session_backend_mut()
-        .push_output(session_id, b"https://example.com/upgraded\n".to_vec())?;
+        .push_output(session_id, b"/Users/dev/upgraded.html\n".to_vec())?;
     runtime.pump_events_detailed_at(400)?;
     assert_eq!(runtime.latest_discovered_artifact_seq(), 6);
     runtime.session_backend_mut().push_output(
         session_id,
-        "\u{1F4C4} Artifact - Upgraded Title\n   https://example.com/upgraded\n"
+        "\u{1F4C4} Artifact - Upgraded Title\n   open /Users/dev/upgraded.html\n"
             .as_bytes()
             .to_vec(),
     )?;

@@ -4,6 +4,7 @@
 //! via `shell_single_quote`, 32 MiB streaming transfer limits, `0o700` temp cache isolation cleaned
 //! up on `Drop` and explicit quit, and loopback `ArtifactServer` serving via `ArtifactResolver`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -15,8 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use code_buddy_core::{
     ArtifactResolver, DiscoveredArtifact, HostId, RemoteHostConfig, ResolvedArtifact,
-    build_ssh_multiplexed_command_args, is_renderable_artifact_file, safe_artifact_filename,
-    shell_single_quote,
+    build_ssh_multiplexed_command_args, is_renderable_artifact_file, normalize_home_env_prefix,
+    safe_artifact_filename, shell_single_quote,
 };
 
 /// Number of bytes per MiB (`1024 * 1024`), used for transfer cap calculations and human-readable errors (`PROG-051`).
@@ -445,11 +446,11 @@ pub fn build_remote_artifact_fetch_command(
         RemoteArtifactRequest::RemoteFile { host, remote_path } => {
             let trimmed_host = host.trim();
             let validated_path = validate_remote_artifact_path(remote_path)?;
-            let local_filename = sanitize_local_cache_filename(validated_path)?;
+            let local_filename = sanitize_local_cache_filename(validated_path.as_ref())?;
             let target_expr = if let Some(home_suffix) = validated_path.strip_prefix("~/") {
                 format!("\"$HOME\"/{}", shell_single_quote(home_suffix))
             } else {
-                shell_single_quote(validated_path)
+                shell_single_quote(validated_path.as_ref())
             };
             let remote_command = format!(
                 "target={target_expr}; \
@@ -655,9 +656,10 @@ pub fn select_auto_open_candidate<'a>(
         .max_by_key(|item| item.last_seen_seq)
 }
 
-/// Validates that `raw_path` is an absolute (`/`) or home-relative (`~/`) non-directory path with a renderable extension and no control bytes.
-fn validate_remote_artifact_path(raw_path: &str) -> Result<&str, RemoteArtifactError> {
-    let trimmed = raw_path.trim();
+/// Validates that `raw_path` is an absolute (`/`), home-relative (`~/`), or `$HOME/`/`${HOME}/` non-directory path with a renderable extension and no control bytes.
+fn validate_remote_artifact_path(raw_path: &str) -> Result<Cow<'_, str>, RemoteArtifactError> {
+    let normalized = normalize_home_env_prefix(raw_path.trim());
+    let trimmed = normalized.as_ref();
     if trimmed.is_empty() {
         return Err(RemoteArtifactError::InvalidRemotePath {
             path: raw_path.to_string(),
@@ -701,7 +703,7 @@ fn validate_remote_artifact_path(raw_path: &str) -> Result<&str, RemoteArtifactE
             reason: "file extension is not a renderable artifact format".into(),
         });
     }
-    Ok(trimmed)
+    Ok(normalized)
 }
 
 /// Derives a safe local cache filename by reusing `safe_artifact_filename` (`RULE-027`) with the validated lowercase extension.
