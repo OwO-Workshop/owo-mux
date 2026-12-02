@@ -29,33 +29,32 @@ use code_buddy_core::{
     apply_restored_session_metadata, artifact_kind_wire_name, capture_persisted_sessions,
     decode_working_directory_path, default_ambient_state_path, default_sessions_state_path,
     default_settings_path, encode_primary_screen_cmd_shortcut, execute_get_session_status,
-    execute_list_sessions, execute_read_terminal, execute_send_keys, extract_logical_line_at,
-    extract_word_at, file_url_to_renderable_path, format_dropped_paths, format_shell_path,
-    group_tickets, is_renderable_artifact_path_candidate, is_safe_openable_url,
-    is_ticket_sync_stale, is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
-    load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
-    normalize_renderable_artifact_path, plan_worktree_dispatch, resolve_active_session_repo,
-    resolve_relative_artifact_path, resolve_restored_working_directory, resolve_smart_copy_target,
-    resolve_target_session_id, save_ambient_state_atomic, save_app_settings_atomic,
-    save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
-    serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
-    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
-    serialize_panels_payload, serialize_tickets_payload, serialize_tickets_state_payload,
-    session_id_to_json, should_auto_refresh_visible_tickets, take_matching_persisted_remote,
-    tickets_next_deadline_ms,
+    execute_list_sessions, execute_read_terminal, execute_send_keys, expand_tilde_path,
+    extract_logical_line_at, extract_word_at, file_url_to_html_path, format_dropped_paths,
+    format_shell_path, group_tickets, is_safe_openable_url, is_ticket_sync_stale,
+    is_valid_agent_command, load_ambient_state, load_app_settings_or_default, load_sessions_state,
+    match_configured_repo_for_dir, merge_repo_ticket_records, normalize_html_artifact_path,
+    plan_worktree_dispatch, resolve_active_session_repo, resolve_relative_artifact_path,
+    resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
+    save_ambient_state_atomic, save_app_settings_atomic, save_sessions_state_atomic,
+    serialize_attention_result, serialize_close_result, serialize_cockpit_state,
+    serialize_cycle_result, serialize_dispatch_launcher_payload, serialize_dispatch_result,
+    serialize_keep_alive_payload, serialize_layout_payload, serialize_panels_payload,
+    serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
+    should_auto_refresh_visible_tickets, take_matching_persisted_remote, tickets_next_deadline_ms,
 };
 use gpui::{
     AnyElement, AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
     ExternalPaths, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathPromptOptions, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size,
-    Subscription, Task, Window, canvas, div, prelude::*, px, rgb,
+    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, Subscription, Task, Window,
+    canvas, div, prelude::*, px, rgb,
 };
 
 use crate::control_socket::UnixControlListener;
 use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
 use crate::file_index::{
     FileCacheStatus, FileIndexCache, FileIndexTarget, RemoteFileIndexTarget, WorkspaceFileIndex,
-    index_workspace_target, is_local_artifact_previewable, join_workspace_path,
+    index_workspace_target, join_workspace_path,
 };
 use crate::gh_tickets::load_tickets_config;
 use crate::ghostty_backend::GhosttyTerminalBackend;
@@ -63,8 +62,7 @@ use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_power::{MacOsPowerAssertion, probe_macos_power_environment};
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
 use crate::panels::{
-    AmbientFooterProps, AmbientSliverHost, ArtifactInputAction, ArtifactInputState,
-    ArtifactListProps, ArtifactListScope, ArtifactListViewState, ArtifactPanelHost,
+    AmbientFooterProps, AmbientSliverHost, ArtifactListProps, ArtifactPanelHost,
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
     CommandPaletteState, KanbanModalState, KanbanModalViewport, KeepAlivePanelProps,
     RightDrawerProps, SidebarRestoreChipState, TicketsPanelState, active_builtin_icon_for_session,
@@ -76,7 +74,6 @@ use crate::panels::{
 use crate::remote_artifact::{
     RemoteArtifactCache, RemoteArtifactFetchTracker, RemoteArtifactRequest,
     build_remote_artifact_fetch_command, fetch_remote_artifact, resolve_allowlisted_remote_host,
-    select_auto_open_candidate,
 };
 use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
@@ -227,22 +224,12 @@ pub struct CockpitShell {
     settings_path: Option<PathBuf>,
     /// User-configured application preferences persisted atomically to `settings.json`.
     app_settings: AppSettings,
-    /// Inline URL / local path editing and focus state inside the Artifacts tab header.
-    artifact_input: ArtifactInputState,
-    /// Scope filter, expandable tray, and optional `Auto-open` toggle state for chat-discovered Artifacts.
-    artifact_list_view: ArtifactListViewState,
-    /// Lazily initialized `0o700` temp cache for remote SSH-pulled Artifacts, cleaned up on exit/`Drop`.
+    /// Lazily initialized `0o700` temp cache retaining remote SSH-pulled HTML files until app quit (`Drop`/`cleanup`).
     remote_artifact_cache: Option<Arc<RemoteArtifactCache>>,
-    /// Per-fetch cache subdirectory backing the currently mounted remote Artifact, if any.
-    active_remote_artifact_dir: Option<PathBuf>,
     /// Monotonic generation tracker suppressing stale async remote SSH Artifact pulls.
     remote_artifact_fetch: RemoteArtifactFetchTracker,
-    /// Highest discovered-artifact sequence watermark already observed for `Auto-open`.
-    auto_open_artifact_seq_watermark: u64,
     /// Per-tab user-resized width overrides and active drag session for the unified right drawer.
     right_drawer_resize: RightPanelResizeState,
-    /// Guards against opening overlapping native macOS file pickers while one is active.
-    artifact_picker_open: bool,
     /// Latest top-level runtime or startup error rendered in the Terminal Panel banner.
     last_error: Option<String>,
     /// Right-hand Tickets Panel state, caches, background sync handles, and Dispatch launcher.
@@ -597,14 +584,9 @@ impl CockpitShell {
             ambient_state_path,
             settings_path,
             app_settings,
-            artifact_input: ArtifactInputState::new(),
-            artifact_list_view: ArtifactListViewState::default(),
             remote_artifact_cache: None,
-            active_remote_artifact_dir: None,
             remote_artifact_fetch: RemoteArtifactFetchTracker::new(),
-            auto_open_artifact_seq_watermark: 0,
             right_drawer_resize: RightPanelResizeState::new(),
-            artifact_picker_open: false,
             last_error,
             tickets,
             tickets_was_visible,
@@ -677,10 +659,6 @@ impl CockpitShell {
         }
 
         if self.sync_active_session_repo_if_cwd_changed(cx) {
-            should_notify = true;
-        }
-
-        if self.maybe_auto_open_discovered_artifact(cx) {
             should_notify = true;
         }
 
@@ -855,10 +833,9 @@ impl CockpitShell {
         self.reschedule_deadline_timer(cx);
     }
 
-    /// Starts the 350 ms background Artifact hot-reload task ONLY while a local (non-remote-cached) Artifact is mounted, cancelling it otherwise.
+    /// Starts the 350 ms background Artifact hot-reload task ONLY while a headless local Artifact server is active, cancelling it otherwise.
     fn sync_artifact_hot_reload_task(&mut self, cx: &mut Context<Self>) {
-        let has_local_artifact = self.active_remote_artifact_dir.is_none()
-            && self.artifact_panel.hot_reload_handle().is_some();
+        let has_local_artifact = self.artifact_panel.hot_reload_handle().is_some();
         if !has_local_artifact {
             self.hot_reload_task = None;
             return;
@@ -1117,30 +1094,12 @@ impl CockpitShell {
 
     /// Invalidates in-flight remote Artifact pulls and immediately deletes the `0o700` temp cache on disk before exit.
     ///
-    /// Calls `RemoteArtifactCache::cleanup` explicitly so `[NSApp terminate:]` cannot leak the temp
-    /// directory even when detached background tasks still hold `Arc<RemoteArtifactCache>` clones.
+    /// Calls `RemoteArtifactCache::cleanup` explicitly so `[NSApp terminate:]` cannot leak any
+    /// retained `fetch-*` directories even when detached background tasks still hold `Arc` clones.
     pub(crate) fn cleanup_remote_artifact_cache(&mut self) {
         self.remote_artifact_fetch.invalidate();
-        if self.active_remote_artifact_dir.take().is_some() {
-            self.artifact_panel.close();
-        }
         if let Some(cache) = self.remote_artifact_cache.take() {
             cache.cleanup();
-        }
-    }
-
-    /// Invalidates any in-flight remote fetch and removes the active cached remote fetch directory (`RULE-027`).
-    fn invalidate_and_clear_remote_artifact(&mut self) {
-        self.remote_artifact_fetch.invalidate();
-        self.clear_active_remote_artifact_dir();
-    }
-
-    /// Removes the previously cached remote Artifact fetch directory when replaced by a newer open or close.
-    fn clear_active_remote_artifact_dir(&mut self) {
-        if let Some(previous_dir) = self.active_remote_artifact_dir.take()
-            && let Some(cache) = &self.remote_artifact_cache
-        {
-            cache.remove_fetch_dir(&previous_dir);
         }
     }
 
@@ -1372,13 +1331,11 @@ impl CockpitShell {
                 let ui_changed = had_active_artifact
                     || self.artifact_panel.error_message().is_some()
                     || self.remote_artifact_fetch.in_flight_label().is_some()
-                    || self.artifact_input.is_focused()
                     || self.active_wasm_panel_id.is_some();
                 self.artifact_panel.close();
-                self.invalidate_and_clear_remote_artifact();
+                self.remote_artifact_fetch.invalidate();
                 self.sync_artifact_hot_reload_task(cx);
                 self.active_wasm_panel_id = None;
-                self.artifact_input.blur();
                 let mut out = BTreeMap::new();
                 out.insert("closed".into(), JsonValue::Bool(true));
                 out.insert(
@@ -1400,14 +1357,11 @@ impl CockpitShell {
                     self.artifact_panel.set_error(err.to_string());
                     return (Err(ControlError::Core(err)), true);
                 }
-                self.clear_active_remote_artifact_dir();
                 self.sync_artifact_hot_reload_task(cx);
                 self.artifact_panel.set_custom_title(title);
                 if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
                     return (Err(ControlError::Core(err)), true);
                 }
-                self.artifact_input.set_value(target.clone());
-                self.artifact_list_view.collapse_tray();
                 self.sync_right_drawer_side_effects(cx);
                 self.active_wasm_panel_id = None;
                 let mut out = BTreeMap::new();
@@ -1454,15 +1408,12 @@ impl CockpitShell {
                         self.artifact_panel.set_error(err.to_string());
                         return (Err(ControlError::Core(err)), true);
                     }
-                    self.clear_active_remote_artifact_dir();
                     self.sync_artifact_hot_reload_task(cx);
                     self.artifact_panel
                         .set_custom_title(Some(display_title.clone()));
                     if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
                         return (Err(ControlError::Core(err)), true);
                     }
-                    self.artifact_input.set_value(path.clone());
-                    self.artifact_list_view.collapse_tray();
                     self.sync_right_drawer_side_effects(cx);
                     self.active_wasm_panel_id = Some(id.clone());
                 }
@@ -1506,14 +1457,11 @@ impl CockpitShell {
                         self.artifact_panel.set_error(err.to_string());
                         return (Err(ControlError::Core(err)), true);
                     }
-                    self.clear_active_remote_artifact_dir();
                     self.sync_artifact_hot_reload_task(cx);
                     self.artifact_panel.set_custom_title(Some(registered.title));
                     if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Artifact, true) {
                         return (Err(ControlError::Core(err)), true);
                     }
-                    self.artifact_input.set_value(registered.path);
-                    self.artifact_list_view.collapse_tray();
                     self.sync_right_drawer_side_effects(cx);
                     self.active_wasm_panel_id = Some(target_id.clone());
                 } else if target_id == "artifact" {
@@ -2656,7 +2604,6 @@ impl CockpitShell {
                 self.last_error = None;
                 self.snapshot_dirty = true;
                 self.scroll_pixel_remainder = 0.0;
-                self.artifact_input.blur();
                 self.user_switched_session = true;
                 self.persist_sessions_now();
                 self.sync_active_session_repo(cx);
@@ -2708,7 +2655,6 @@ impl CockpitShell {
             if was_active {
                 self.terminal_selection.clear();
             }
-            self.artifact_input.blur();
             self.user_switched_session = true;
             self.persist_sessions_now();
             self.sync_active_session_repo(cx);
@@ -2750,7 +2696,6 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_transient_overlays();
-        self.artifact_input.blur();
         self.last_error = None;
         self.snapshot_dirty = true;
         self.scroll_pixel_remainder = 0.0;
@@ -2806,7 +2751,6 @@ impl CockpitShell {
             return;
         }
         self.dismiss_transient_overlays();
-        self.artifact_input.blur();
         self.sidebar_rename = Some(InlineSessionRename::new(session_id, &current_title));
         self.focus_handle.focus(window);
         cx.notify();
@@ -2818,7 +2762,6 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.artifact_input.blur();
         self.focus_handle.focus(window);
         if let Some(rename) = self.sidebar_rename.as_mut()
             && rename.is_all_selected()
@@ -2840,7 +2783,6 @@ impl CockpitShell {
             return;
         }
         self.dismiss_transient_overlays();
-        self.artifact_input.blur();
         self.sidebar_context_menu = Some((session_id, position));
         self.focus_handle.focus(window);
         cx.notify();
@@ -2866,7 +2808,6 @@ impl CockpitShell {
         self.keep_alive_popover_open = false;
         self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
-        self.artifact_input.blur();
         let initial_pack = active_builtin_icon_for_session(
             self.runtime.controller(),
             &self.buddies.controller,
@@ -3059,7 +3000,6 @@ impl CockpitShell {
         }
         if self.set_sidebar_mode(target_sidebar_mode, cx) {
             self.app_settings.default_sidebar_mode = mode;
-            self.artifact_input.blur();
             self.terminal_selection.dismiss_context_menu();
             self.persist_settings_now();
         }
@@ -3169,21 +3109,17 @@ impl CockpitShell {
         }
     }
 
-    /// Reconciles `WKWebView` visibility, URL input focus, active resize drag, Dispatch launcher state,
+    /// Reconciles `WKWebView` visibility, active resize drag, Dispatch launcher state,
     /// stale Tickets auto-refresh on reveal, and deadline timer rescheduling after right-drawer changes.
     fn sync_right_drawer_side_effects(&mut self, cx: &mut Context<Self>) {
         self.right_drawer_resize.end_drag();
         self.buddy_picker = None;
         self.ambient_sliver.set_picker_open(false);
         let controller = self.runtime.controller();
-        let artifact_visible = controller.is_panel_visible(PanelSlot::Artifact);
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
         let was_tickets_visible = self.tickets_was_visible;
         self.tickets_was_visible = tickets_visible;
         self.sync_modal_webview_occlusion();
-        if !artifact_visible {
-            self.artifact_input.blur();
-        }
         if !tickets_visible && !self.kanban_modal.is_visible() {
             self.tickets.cancel_dispatch();
         }
@@ -3208,7 +3144,7 @@ impl CockpitShell {
         }
     }
 
-    /// Runs shared side effects after any `SidebarMode` change: dismisses incompatible overlays, blurs Artifact URL input,
+    /// Runs shared side effects after any `SidebarMode` change: dismisses incompatible overlays,
     /// invalidates the docked Artifact `WKWebView` host, persists `sessions.json`, and reschedules the deadline timer (`RULE-027`).
     fn finish_sidebar_mode_change(&mut self, cx: &mut Context<Self>) {
         dismiss_sidebar_overlays_for_mode(
@@ -3218,7 +3154,6 @@ impl CockpitShell {
             &mut self.sidebar_context_menu,
             &mut self.buddy_picker,
         );
-        self.artifact_input.blur();
         self.terminal_selection.dismiss_context_menu();
         self.ambient_sliver.set_picker_open(false);
         self.artifact_panel.invalidate_bounds();
@@ -3296,7 +3231,6 @@ impl CockpitShell {
             return;
         };
         self.dismiss_transient_overlays();
-        self.artifact_input.blur();
         self.terminal_selection.end_drag();
 
         let viewport_width_px = f32::from(window.viewport_size().width);
@@ -4262,7 +4196,6 @@ impl CockpitShell {
         }
         self.keep_alive_popover_open = next_open;
         if next_open {
-            self.artifact_input.blur();
             self.terminal_selection.dismiss_context_menu();
             self.sidebar_rename = None;
             self.sidebar_context_menu = None;
@@ -4338,7 +4271,7 @@ impl CockpitShell {
         .detach();
     }
 
-    /// Toggles the `Artifacts` tab inside the unified right drawer (`Cmd+Shift+A`) while preserving live `WKWebView` state.
+    /// Toggles the `Artifacts` tab inside the unified right drawer (`Cmd+Shift+A`).
     pub(crate) fn toggle_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.runtime.toggle_panel(PanelSlot::Artifact) {
             Ok(visible) => {
@@ -4355,177 +4288,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Returns `true` when the Artifacts tab is visible and its inline URL/path input owns keyboard focus.
-    fn is_artifact_input_focused(&self) -> bool {
-        self.runtime
-            .controller()
-            .is_panel_visible(PanelSlot::Artifact)
-            && self.artifact_input.is_focused()
-    }
-
-    /// Focuses the Artifacts tab inline URL/path input so typing edits it without leaking to the terminal PTY.
-    pub(crate) fn focus_artifact_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dismiss_transient_overlays();
-        self.artifact_input.focus();
-        self.focus_handle.focus(window);
-        cx.notify();
-    }
-
-    /// Submits the current text inside the Artifacts inline URL/path input, unfocusing on success.
-    pub(crate) fn submit_artifact_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.buddy_picker = None;
-        let raw_input = self.artifact_input.value().to_string();
-        if self.open_artifact_from_input(&raw_input, cx) {
-            self.artifact_input.blur();
-            self.focus_handle.focus(window);
-        }
-        cx.notify();
-    }
-
-    /// Opens a user-provided URL or local file/directory path in the Artifacts tab, returning `true` on success.
-    fn open_artifact_from_input(&mut self, raw_input: &str, cx: &mut Context<Self>) -> bool {
-        self.open_artifact_from_input_with_options(raw_input, true, cx)
-    }
-
-    /// Opens a user-provided URL or local file/directory path, optionally preserving focused inline URL input text (`RULE-027`).
-    fn open_artifact_from_input_with_options(
-        &mut self,
-        raw_input: &str,
-        update_input_value: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.ensure_artifact_panel_open(cx) {
-            cx.notify();
-            return false;
-        }
-        self.remote_artifact_fetch.invalidate();
-        match self.artifact_panel.open_user_input(raw_input) {
-            Ok(()) => {
-                self.clear_active_remote_artifact_dir();
-                self.active_wasm_panel_id = None;
-                self.artifact_list_view.collapse_tray();
-                self.artifact_panel.invalidate_bounds();
-                if update_input_value {
-                    self.artifact_input.set_value(raw_input.trim());
-                }
-                self.sync_artifact_hot_reload_task(cx);
-                true
-            }
-            Err(err) => {
-                self.artifact_panel.set_error(err.to_string());
-                self.sync_artifact_hot_reload_task(cx);
-                false
-            }
-        }
-    }
-
-    /// Opens macOS's native file/folder picker (`NSOpenPanel`) to select a local HTML file or HTML/WASM directory.
-    pub(crate) fn prompt_open_artifact_file(&mut self, cx: &mut Context<Self>) {
-        self.buddy_picker = None;
-        if self.artifact_picker_open {
-            return;
-        }
-        self.artifact_picker_open = true;
-        self.artifact_input.blur();
-        let paths_rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
-            multiple: false,
-            prompt: Some("Open Artifact".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let outcome = paths_rx.await;
-            let _ = this.update(cx, |shell, cx| {
-                shell.artifact_picker_open = false;
-                match outcome {
-                    Ok(Ok(Some(paths))) => {
-                        if let Some(selected_path) = paths.into_iter().next() {
-                            let path_str = selected_path.to_string_lossy().into_owned();
-                            if shell.open_artifact_from_input(&path_str, cx) {
-                                shell.artifact_input.blur();
-                            }
-                        }
-                    }
-                    Ok(Ok(None)) | Err(_) => {}
-                    Ok(Err(err)) => {
-                        shell
-                            .artifact_panel
-                            .set_error(format!("failed to open file picker: {err}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Opens a built-in sample Artifact via `loader`, clearing WASM panel state only on success (`PROG-064`).
-    fn open_sample_artifact(
-        &mut self,
-        loader: fn(&mut ArtifactPanelHost) -> Result<(), CoreError>,
-        cx: &mut Context<Self>,
-    ) {
-        self.buddy_picker = None;
-        if !self.ensure_artifact_panel_open(cx) {
-            cx.notify();
-            return;
-        }
-        self.artifact_input.blur();
-        self.remote_artifact_fetch.invalidate();
-        match loader(&mut self.artifact_panel) {
-            Ok(()) => {
-                self.clear_active_remote_artifact_dir();
-                self.active_wasm_panel_id = None;
-                self.artifact_list_view.collapse_tray();
-                self.artifact_panel.invalidate_bounds();
-                if let Some(root) = self
-                    .artifact_panel
-                    .active_artifact()
-                    .and_then(|artifact| artifact.root_dir())
-                {
-                    self.artifact_input.set_value(root.to_string_lossy());
-                }
-                self.sync_artifact_hot_reload_task(cx);
-            }
-            Err(err) => {
-                self.artifact_panel.set_error(err.to_string());
-                self.sync_artifact_hot_reload_task(cx);
-            }
-        }
-        cx.notify();
-    }
-
-    /// Opens the built-in sample Rust -> WASM Artifact inside the Artifacts tab.
-    pub(crate) fn open_sample_wasm_artifact(&mut self, cx: &mut Context<Self>) {
-        self.open_sample_artifact(ArtifactPanelHost::open_sample_wasm, cx);
-    }
-
-    /// Opens the built-in sample HTML Artifact inside the Artifacts tab.
-    pub(crate) fn open_sample_html_artifact(&mut self, cx: &mut Context<Self>) {
-        self.open_sample_artifact(ArtifactPanelHost::open_sample_html, cx);
-    }
-
-    /// Resolves and opens an `http(s)` URL or local HTML/WASM path from the macOS clipboard in the Artifacts tab.
-    pub(crate) fn open_clipboard_artifact(&mut self, cx: &mut Context<Self>) {
-        self.buddy_picker = None;
-        if !self.ensure_artifact_panel_open(cx) {
-            cx.notify();
-            return;
-        }
-        let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.artifact_panel.set_error(
-                "Clipboard is empty; copy an http(s) URL or local HTML/WASM path first.",
-            );
-            cx.notify();
-            return;
-        };
-        if self.open_artifact_from_input(&raw, cx) {
-            self.artifact_input.blur();
-        }
-        cx.notify();
-    }
-
-    /// Reloads the currently mounted Artifact Panel WebView, surfacing any reload error in the panel banner.
+    /// Reloads the headless MCP Artifact host, surfacing any reload error in the panel banner.
     pub(crate) fn reload_artifact_panel(&mut self, cx: &mut Context<Self>) {
         self.buddy_picker = None;
         if let Err(err) = self.artifact_panel.reload() {
@@ -4534,71 +4297,18 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Explicitly tears down the active `WKWebView` and loopback server on demand to free WebKit memory.
+    /// Explicitly tears down any headless MCP `ArtifactPanelHost` state and loopback server.
     pub(crate) fn close_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.buddy_picker = None;
         self.artifact_panel.close();
-        self.invalidate_and_clear_remote_artifact();
-        self.artifact_list_view.collapse_tray();
+        self.remote_artifact_fetch.invalidate();
         self.sync_artifact_hot_reload_task(cx);
         self.active_wasm_panel_id = None;
-        self.artifact_input.blur();
         self.focus_handle.focus(window);
         cx.notify();
     }
 
-    /// Synchronizes the native `WKWebView` child frame to GPUI's measured Artifact container `bounds`.
-    pub(crate) fn sync_artifact_webview_bounds(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.artifact_panel.sync_bounds(bounds, window) {
-            cx.notify();
-        }
-    }
-
-    /// Switches the Discovered Artifacts list between `This Session` and `All Sessions`.
-    pub(crate) fn set_artifact_list_scope(
-        &mut self,
-        scope: ArtifactListScope,
-        cx: &mut Context<Self>,
-    ) {
-        if self.artifact_list_view.scope != scope {
-            self.artifact_list_view.set_scope(scope);
-            cx.notify();
-        }
-    }
-
-    /// Expands or collapses the compact `List (N)` tray above an open `WKWebView`, invalidating bounds cleanly.
-    pub(crate) fn toggle_artifact_list_tray(&mut self, cx: &mut Context<Self>) {
-        self.buddy_picker = None;
-        self.artifact_list_view.toggle_tray();
-        self.artifact_panel.invalidate_bounds();
-        cx.notify();
-    }
-
-    /// Clears discovered artifacts in the currently selected scope (`This Session` or `All Sessions`).
-    pub(crate) fn clear_discovered_artifacts(&mut self, cx: &mut Context<Self>) {
-        let cleared = match self.artifact_list_view.scope {
-            ArtifactListScope::ThisSession => self.runtime.clear_active_session_artifacts(),
-            ArtifactListScope::AllSessions => self.runtime.clear_all_discovered_artifacts(),
-        };
-        if cleared {
-            cx.notify();
-        }
-    }
-
-    /// Toggles automatic opening of newly discovered `📄 Artifact - <title>` blocks while keeping WebKit lazy when off.
-    pub(crate) fn toggle_artifact_auto_open(&mut self, cx: &mut Context<Self>) {
-        self.buddy_picker = None;
-        self.artifact_list_view.toggle_auto_open();
-        self.auto_open_artifact_seq_watermark = self.runtime.latest_discovered_artifact_seq();
-        cx.notify();
-    }
-
-    /// Opens a chat-discovered Artifact inside the docked `WKWebView`, pulling remote-Host items over SSH `ControlPersist` (`#104`).
+    /// Opens a chat-discovered HTML Artifact in the system browser, pulling remote-Host items over SSH `ControlPersist` (`#104`, `#133`).
     pub(crate) fn open_discovered_artifact(
         &mut self,
         item: DiscoveredArtifact,
@@ -4606,26 +4316,6 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.buddy_picker = None;
-        if self.open_discovered_artifact_core(item, false, cx) {
-            self.artifact_input.blur();
-            self.focus_handle.focus(window);
-        }
-        cx.notify();
-    }
-
-    /// Shared opener for manual Artifact clicks and non-focus-stealing `Auto-open` (`RULE-027`).
-    ///
-    /// Returns `true` when the local artifact opened or an async remote SSH fetch was launched;
-    /// returns `false` when opening or pre-flight validation failed (recording an error banner).
-    fn open_discovered_artifact_core(
-        &mut self,
-        item: DiscoveredArtifact,
-        preserve_input_focus: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.ensure_artifact_panel_open(cx) {
-            return false;
-        }
         let is_explicit_block = item.is_explicit_artifact_block();
         match item.target {
             DiscoveredArtifactTarget::RemotePull { host } => {
@@ -4636,9 +4326,8 @@ impl CockpitShell {
                         title: explicit_title,
                     },
                     item.title,
-                    preserve_input_focus,
                     cx,
-                )
+                );
             }
             DiscoveredArtifactTarget::FilePath(path) => {
                 let cwd = self
@@ -4648,49 +4337,55 @@ impl CockpitShell {
                     .and_then(|session| session.working_directory.as_deref());
                 let resolved_path = resolve_relative_artifact_path(&path, cwd);
                 if item.is_remote_file {
-                    return self.start_remote_artifact_fetch(
+                    self.start_remote_artifact_fetch(
                         RemoteArtifactRequest::RemoteFile {
                             host: item.host_id.as_str().to_string(),
                             remote_path: resolved_path,
                         },
                         item.title,
-                        preserve_input_focus,
                         cx,
                     );
+                } else {
+                    self.open_local_artifact_path_in_browser(&resolved_path, cx);
                 }
-                let update_input = !preserve_input_focus || !self.artifact_input.is_focused();
-                if self.open_artifact_from_input_with_options(&resolved_path, update_input, cx) {
-                    if is_explicit_block {
-                        self.artifact_panel.set_custom_title(Some(item.title));
-                    }
-                    return true;
-                }
-                false
             }
             DiscoveredArtifactTarget::Url(url) => {
-                let update_input = !preserve_input_focus || !self.artifact_input.is_focused();
-                if self.open_artifact_from_input_with_options(&url, update_input, cx) {
-                    if is_explicit_block {
-                        self.artifact_panel.set_custom_title(Some(item.title));
-                    }
-                    return true;
+                if is_safe_openable_url(&url) {
+                    self.artifact_panel.clear_error();
+                    cx.open_url(&url);
                 }
-                false
+            }
+        }
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Expands `~/` on a local HTML artifact path and opens it in the system browser, surfacing any error in both `last_error` and the Artifacts tab banner.
+    fn open_local_artifact_path_in_browser(&mut self, resolved_path: &str, cx: &mut Context<Self>) {
+        self.remote_artifact_fetch.invalidate();
+        match expand_tilde_path(resolved_path) {
+            Ok(expanded) => {
+                self.artifact_panel.clear_error();
+                self.open_local_path_in_system_with_banner(&expanded.to_string_lossy(), true, cx);
+            }
+            Err(err) => {
+                let message = err.to_string();
+                self.artifact_panel.set_error(message.clone());
+                self.last_error = Some(message);
             }
         }
     }
 
-    /// Validates allowlist and remote path upfront (`PROG-064`), then launches a `Utility`-QoS background SSH pull.
+    /// Validates allowlist and remote path upfront (`PROG-064`), then pulls the remote HTML artifact over SSH into the persistent session cache and opens it in the system browser.
     ///
-    /// Returns `true` when the async fetch was queued; returns `false` on pre-flight allowlist,
-    /// path-validation, or cache-creation failure after recording an error banner without spawning `ssh`.
+    /// Retains every successful `fetch-<id>` directory inside `RemoteArtifactCache` until app quit
+    /// so previously opened browser tabs remain readable and refreshable across multiple opens.
     fn start_remote_artifact_fetch(
         &mut self,
         request: RemoteArtifactRequest,
         display_title: String,
-        preserve_input_focus: bool,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         let host_config = match resolve_allowlisted_remote_host(
             request.requested_host(),
             &self.remote_host_configs,
@@ -4699,13 +4394,13 @@ impl CockpitShell {
             Err(err) => {
                 self.remote_artifact_fetch.invalidate();
                 self.artifact_panel.set_error(err.to_string());
-                return false;
+                return;
             }
         };
         if let Err(err) = build_remote_artifact_fetch_command(&request) {
             self.remote_artifact_fetch.invalidate();
             self.artifact_panel.set_error(err.to_string());
-            return false;
+            return;
         }
         let loading_label = format!(
             "Pulling '{display_title}' from {}…",
@@ -4723,7 +4418,7 @@ impl CockpitShell {
                 Err(err) => {
                     self.remote_artifact_fetch.invalidate();
                     self.artifact_panel.set_error(err.to_string());
-                    return false;
+                    return;
                 }
             },
         };
@@ -4750,31 +4445,14 @@ impl CockpitShell {
                     return;
                 }
                 match fetch_result {
-                    Ok(fetched) => match shell
-                        .artifact_panel
-                        .open_artifact(fetched.resolved_artifact)
-                    {
-                        Ok(()) => {
-                            if let Some(previous_dir) =
-                                shell.active_remote_artifact_dir.replace(fetched.fetch_dir)
-                            {
-                                cache.remove_fetch_dir(&previous_dir);
-                            }
-                            shell.active_wasm_panel_id = None;
-                            shell.artifact_list_view.collapse_tray();
-                            shell.artifact_panel.set_custom_title(Some(display_title));
-                            shell.artifact_panel.invalidate_bounds();
-                            if !preserve_input_focus || !shell.artifact_input.is_focused() {
-                                shell.artifact_input.set_value(fetched.display_target);
-                            }
-                            shell.sync_artifact_hot_reload_task(cx);
-                        }
-                        Err(err) => {
-                            cache.remove_fetch_dir(&fetched.fetch_dir);
-                            shell.artifact_panel.set_error(err.to_string());
-                            shell.sync_artifact_hot_reload_task(cx);
-                        }
-                    },
+                    Ok(fetched) => {
+                        shell.artifact_panel.clear_error();
+                        shell.open_local_path_in_system_with_banner(
+                            &fetched.local_path.to_string_lossy(),
+                            true,
+                            cx,
+                        );
+                    }
                     Err(err) => {
                         shell.artifact_panel.set_error(err.to_string());
                     }
@@ -4783,78 +4461,32 @@ impl CockpitShell {
             });
         })
         .detach();
-        true
     }
 
-    /// Auto-opens the newest newly-emitted `📄 Artifact - <title>` block when `Auto-open` is on and Artifacts tab is visible, without stealing focus.
-    ///
-    /// Returns `true` whenever a candidate was dispatched (including synchronous error banners) so the UI repaints.
-    fn maybe_auto_open_discovered_artifact(&mut self, cx: &mut Context<Self>) -> bool {
-        let latest_seq = self.runtime.latest_discovered_artifact_seq();
-        if latest_seq <= self.auto_open_artifact_seq_watermark {
-            return false;
-        }
-        let artifacts_tab_visible = self
-            .runtime
-            .controller()
-            .is_panel_visible(PanelSlot::Artifact);
-        let auto_open_enabled = self.artifact_list_view.auto_open;
-        let all_artifacts = if auto_open_enabled
-            && artifacts_tab_visible
-            && self.artifact_list_view.scope == ArtifactListScope::AllSessions
-        {
-            self.runtime.all_discovered_artifacts()
-        } else {
-            Vec::new()
-        };
-        let scoped_slice: &[DiscoveredArtifact] = match self.artifact_list_view.scope {
-            ArtifactListScope::ThisSession => self.runtime.active_session_artifacts(),
-            ArtifactListScope::AllSessions => &all_artifacts,
-        };
-        let Some(candidate) = select_auto_open_candidate(
-            auto_open_enabled,
-            artifacts_tab_visible,
-            &mut self.auto_open_artifact_seq_watermark,
-            latest_seq,
-            scoped_slice,
-        )
-        .cloned() else {
-            return false;
-        };
-        let _ = self.open_discovered_artifact_core(candidate, true, cx);
-        true
-    }
-
-    /// Opens a terminal right-click smart URL or renderable file path inside the docked Artifacts tab.
-    pub(crate) fn open_smart_target_in_artifacts(
+    /// Opens a terminal right-click smart HTML path or `file://` HTML target in the system browser (pulling over SSH when on a remote Host).
+    pub(crate) fn open_smart_target_in_browser(
         &mut self,
         target: SmartCopyTarget,
         cx: &mut Context<Self>,
     ) {
         self.buddy_picker = None;
-        if !self.ensure_artifact_panel_open(cx) {
-            cx.notify();
-            return;
-        }
         match target {
             SmartCopyTarget::Url(url) => {
-                if is_safe_openable_url(&url) {
-                    if self.open_artifact_from_input(&url, cx) {
-                        self.artifact_input.blur();
-                    }
-                } else if let Some(path) = file_url_to_renderable_path(&url) {
-                    self.open_terminal_path_in_artifacts(&path, cx);
+                if let Some(path) = file_url_to_html_path(&url) {
+                    self.open_terminal_path_in_browser(&path, cx);
+                } else if is_safe_openable_url(&url) {
+                    cx.open_url(&url);
                 }
             }
             SmartCopyTarget::Path(raw_path) => {
-                self.open_terminal_path_in_artifacts(&raw_path, cx);
+                self.open_terminal_path_in_browser(&raw_path, cx);
             }
         }
         cx.notify();
     }
 
-    /// Resolves a terminal-selected file path against the active Session's Host and working directory before opening in Artifacts.
-    fn open_terminal_path_in_artifacts(&mut self, raw_path: &str, cx: &mut Context<Self>) {
+    /// Resolves a terminal-selected HTML file path against the active Session's Host and working directory before opening in the system browser.
+    fn open_terminal_path_in_browser(&mut self, raw_path: &str, cx: &mut Context<Self>) {
         let local_host_id = self.runtime.local_host_id().clone();
         let active_session = self
             .runtime
@@ -4864,32 +4496,28 @@ impl CockpitShell {
             .map(|session| (session.host_id.clone(), session.working_directory.clone()));
         let (session_host_id, cwd) =
             active_session.unwrap_or_else(|| (local_host_id.clone(), None));
-        let normalized = normalize_renderable_artifact_path(raw_path)
-            .unwrap_or_else(|| raw_path.trim().to_string());
+        let normalized =
+            normalize_html_artifact_path(raw_path).unwrap_or_else(|| raw_path.trim().to_string());
         let resolved_path = resolve_relative_artifact_path(&normalized, cwd.as_deref());
         if session_host_id != local_host_id {
             let host = session_host_id.as_str().to_string();
             let display_title = Path::new(&resolved_path)
-                .file_name()
+                .file_stem()
                 .and_then(|name| name.to_str())
                 .filter(|name| !name.is_empty())
                 .map_or_else(|| resolved_path.clone(), ToOwned::to_owned);
-            if self.start_remote_artifact_fetch(
+            let _ = self.ensure_artifact_panel_open(cx);
+            self.start_remote_artifact_fetch(
                 RemoteArtifactRequest::RemoteFile {
                     host,
                     remote_path: resolved_path,
                 },
                 display_title,
-                false,
                 cx,
-            ) {
-                self.artifact_input.blur();
-            }
+            );
             return;
         }
-        if self.open_artifact_from_input(&resolved_path, cx) {
-            self.artifact_input.blur();
-        }
+        self.open_local_artifact_path_in_browser(&resolved_path, cx);
     }
 
     /// Toggles the optional top-middle native ambient visualization bar (`Cmd+Shift+V`),
@@ -4898,7 +4526,6 @@ impl CockpitShell {
         match self.ambient_sliver.toggle_visible() {
             Ok(_visible) => {
                 self.persist_ambient_state_now();
-                self.artifact_input.blur();
                 self.dismiss_transient_overlays();
                 self.last_error = None;
                 self.reschedule_deadline_timer(cx);
@@ -4914,7 +4541,6 @@ impl CockpitShell {
     /// Toggles the floating ambient style picker and hide popover anchored beneath `#ambient-wasm-sliver`.
     pub(crate) fn toggle_ambient_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next_open = !self.ambient_sliver.is_picker_open();
-        self.artifact_input.blur();
         self.dismiss_transient_overlays();
         if next_open {
             let _ = self.ambient_sliver.set_picker_open(true);
@@ -4943,7 +4569,6 @@ impl CockpitShell {
     pub(crate) fn next_ambient_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _preset = self.ambient_sliver.next_preset();
         self.persist_ambient_state_now();
-        self.artifact_input.blur();
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
@@ -5264,7 +4889,6 @@ impl CockpitShell {
         let active_id = self.runtime.controller().active_session_id();
         let had_open_overlay = self.has_open_overlay(active_id);
         let had_dismissible_state = had_open_overlay
-            || self.artifact_input.is_focused()
             || self.sidebar_rename.is_some()
             || self.terminal_selection.selection_for(active_id).is_some();
         self.focus_terminal_from_pointer(window, cx);
@@ -5638,7 +5262,6 @@ impl CockpitShell {
         self.focus_handle.focus(window);
         self.keep_alive_popover_open = false;
         self.ambient_sliver.set_picker_open(false);
-        self.artifact_input.blur();
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
@@ -5763,90 +5386,6 @@ impl CockpitShell {
                 }
             }
         }
-    }
-
-    /// Routes editing and clipboard keys for the focused Artifacts URL input; returns `true` if handled
-    /// or `false` to let global `Cmd` navigation shortcuts run.
-    fn handle_artifact_input_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let keystroke = &event.keystroke;
-        let modifiers = keystroke.modifiers;
-
-        if modifiers.platform {
-            if !modifiers.control && !modifiers.alt && !modifiers.shift {
-                match keystroke.key.as_str() {
-                    "v" => {
-                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                            self.artifact_input.paste(&text);
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return true;
-                    }
-                    "c" => {
-                        if !self.artifact_input.value().is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                self.artifact_input.value().to_string(),
-                            ));
-                        }
-                        cx.stop_propagation();
-                        return true;
-                    }
-                    "x" => {
-                        if !self.artifact_input.value().is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                self.artifact_input.value().to_string(),
-                            ));
-                            self.artifact_input.clear();
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return true;
-                    }
-                    _ => {
-                        if self.artifact_input.handle_key(
-                            keystroke.key.as_str(),
-                            keystroke.key_char.as_deref(),
-                            modifiers.control,
-                            modifiers.alt,
-                            modifiers.platform,
-                        ) == ArtifactInputAction::Changed
-                        {
-                            cx.stop_propagation();
-                            cx.notify();
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
-        }
-
-        match self.artifact_input.handle_key(
-            keystroke.key.as_str(),
-            keystroke.key_char.as_deref(),
-            modifiers.control,
-            modifiers.alt,
-            modifiers.platform,
-        ) {
-            ArtifactInputAction::Submit => {
-                self.submit_artifact_input(window, cx);
-            }
-            ArtifactInputAction::Cancel => {
-                self.focus_handle.focus(window);
-                cx.notify();
-            }
-            ArtifactInputAction::Changed => {
-                cx.notify();
-            }
-            ArtifactInputAction::Consumed => {}
-        }
-        cx.stop_propagation();
-        true
     }
 
     /// Handles macOS Finder file/folder drops onto the center Terminal Panel, pasting local paths
@@ -6161,12 +5700,6 @@ impl CockpitShell {
             return;
         }
 
-        if self.is_artifact_input_focused()
-            && self.handle_artifact_input_key_down(event, window, cx)
-        {
-            return;
-        }
-
         let dispatch_launcher_open = self
             .runtime
             .controller()
@@ -6183,8 +5716,7 @@ impl CockpitShell {
                 cx,
             ) {
                 cx.stop_propagation();
-            } else if !self.is_artifact_input_focused()
-                && !dispatch_launcher_open
+            } else if !dispatch_launcher_open
                 && !has_live_buddy_picker
                 && !self.has_open_overlay(self.runtime.controller().active_session_id())
             {
@@ -6349,7 +5881,7 @@ impl CockpitShell {
                 platform: true,
             },
             self.is_tickets_visible(),
-            self.is_artifact_input_focused() || self.tickets.has_open_dispatch_launcher(),
+            self.tickets.has_open_dispatch_launcher(),
         ) {
             self.refresh_tickets(cx);
             return true;
@@ -6595,7 +6127,6 @@ impl CockpitShell {
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {
                     shell.focus_handle.focus(window);
-                    shell.artifact_input.blur();
                     shell.terminal_selection.dismiss_context_menu();
                     shell.ambient_sliver.set_picker_open(false);
                     shell.sidebar_rename = None;
@@ -6823,23 +6354,21 @@ impl CockpitShell {
             }
             None => {}
         }
-        let can_open_in_artifacts = match &menu.target {
-            Some(SmartCopyTarget::Url(url)) => {
-                is_safe_openable_url(url) || file_url_to_renderable_path(url).is_some()
-            }
-            Some(SmartCopyTarget::Path(path)) => is_renderable_artifact_path_candidate(path),
+        let can_open_html_in_browser = match &menu.target {
+            Some(SmartCopyTarget::Url(url)) => file_url_to_html_path(url).is_some(),
+            Some(SmartCopyTarget::Path(path)) => normalize_html_artifact_path(path).is_some(),
             None => false,
         };
-        if can_open_in_artifacts {
+        if can_open_html_in_browser {
             copy_rows.push(self.render_terminal_context_menu_action(
-                "terminal-context-open-in-artifacts",
-                "Open in Artifacts",
+                "terminal-context-open-in-browser",
+                "Open in Browser",
                 None,
                 |shell, cx| {
                     if let Some(state) = shell.terminal_selection.take_context_menu()
                         && let Some(target) = state.target
                     {
-                        shell.open_smart_target_in_artifacts(target, cx);
+                        shell.open_smart_target_in_browser(target, cx);
                     }
                 },
                 cx,
@@ -7093,7 +6622,6 @@ impl CockpitShell {
         self.runtime.cancel_pending_prompt_edits();
         self.command_palette = None;
         self.dismiss_transient_overlays();
-        self.artifact_input.blur();
         self.terminal_selection.end_interaction();
         if self.right_drawer_resize.end_drag() {
             self.artifact_panel.invalidate_bounds();
@@ -7241,7 +6769,6 @@ impl CockpitShell {
             }
         }
         self.dismiss_transient_overlays();
-        self.artifact_input.blur();
         self.terminal_selection.end_interaction();
         if self.right_drawer_resize.end_drag() {
             self.artifact_panel.invalidate_bounds();
@@ -7574,52 +7101,12 @@ impl CockpitShell {
             artifact_priority = artifact_priority.saturating_add(1);
         }
 
-        let builtin_artifacts: [(&str, &str, &str, PaletteArtifactAction); 4] = [
-            (
-                "artifact:open-file",
-                "Open Artifact File or Folder…",
-                "Choose a local HTML file or HTML/WASM directory",
-                PaletteArtifactAction::OpenFilePicker,
-            ),
-            (
-                "artifact:open-clipboard",
-                "Open Artifact from Clipboard",
-                "Load an http(s) URL or local HTML/WASM path from clipboard",
-                PaletteArtifactAction::OpenClipboard,
-            ),
-            (
-                "artifact:sample-wasm",
-                "Open Sample WASM Visualization",
-                "Built-in Rust -> WASM Artifact demo",
-                PaletteArtifactAction::OpenSampleWasm,
-            ),
-            (
-                "artifact:sample-html",
-                "Open Sample HTML Artifact",
-                "Built-in local HTML/CSS/SVG Artifact demo",
-                PaletteArtifactAction::OpenSampleHtml,
-            ),
-        ];
-        for (id, title, subtitle, action) in builtin_artifacts {
-            items.push(PaletteItem {
-                id: id.into(),
-                category: PaletteCategory::Artifact,
-                title: title.into(),
-                subtitle: subtitle.into(),
-                keywords: "artifact webview preview".into(),
-                shortcut: None,
-                default_priority: artifact_priority,
-                kind: PaletteItemKind::Artifact(action),
-            });
-            artifact_priority = artifact_priority.saturating_add(1);
-        }
-
         if self.artifact_panel.active_artifact().is_some() {
             items.push(PaletteItem {
                 id: "artifact:reload".into(),
                 category: PaletteCategory::Artifact,
                 title: "Reload Active Artifact".into(),
-                subtitle: "Refresh the mounted Artifact WebView".into(),
+                subtitle: "Reload the headless MCP Artifact host".into(),
                 keywords: "artifact reload refresh".into(),
                 shortcut: None,
                 default_priority: artifact_priority,
@@ -7630,7 +7117,7 @@ impl CockpitShell {
                 id: "artifact:close".into(),
                 category: PaletteCategory::Artifact,
                 title: "Close Active Artifact".into(),
-                subtitle: "Tear down the mounted Artifact WebView and loopback server".into(),
+                subtitle: "Tear down the headless MCP Artifact host and loopback server".into(),
                 keywords: "artifact close unload".into(),
                 shortcut: None,
                 default_priority: artifact_priority,
@@ -7951,9 +7438,7 @@ impl CockpitShell {
                                 cx.notify();
                             }
                         }
-                    } else if !(is_local_artifact_previewable(&full_path)
-                        && self.try_open_local_file_as_artifact(&full_path, cx))
-                    {
+                    } else {
                         self.open_local_path_in_system(&full_path, cx);
                     }
                 } else {
@@ -7986,16 +7471,16 @@ impl CockpitShell {
                 }
             }
             PaletteItemKind::Artifact(action) => match action {
-                PaletteArtifactAction::FocusActive => {
+                PaletteArtifactAction::FocusActive
+                | PaletteArtifactAction::OpenSampleWasm
+                | PaletteArtifactAction::OpenSampleHtml
+                | PaletteArtifactAction::OpenFilePicker
+                | PaletteArtifactAction::OpenClipboard => {
                     self.select_right_drawer_tab(RightDrawerTab::Artifact, window, cx);
                 }
                 PaletteArtifactAction::OpenRegisteredWasm { panel_id, .. } => {
                     self.open_registered_wasm_panel(&panel_id, cx);
                 }
-                PaletteArtifactAction::OpenSampleWasm => self.open_sample_wasm_artifact(cx),
-                PaletteArtifactAction::OpenSampleHtml => self.open_sample_html_artifact(cx),
-                PaletteArtifactAction::OpenFilePicker => self.prompt_open_artifact_file(cx),
-                PaletteArtifactAction::OpenClipboard => self.open_clipboard_artifact(cx),
                 PaletteArtifactAction::ReloadActive => self.reload_artifact_panel(cx),
                 PaletteArtifactAction::CloseActive => self.close_artifact_panel(window, cx),
             },
@@ -8038,56 +7523,18 @@ impl CockpitShell {
         }
     }
 
-    /// Attempts to resolve and open a local `.html`/`.htm`/`.svg`/`.wasm` file inside the Artifacts tab, returning `false` when it should fall back to macOS `open`.
-    fn try_open_local_file_as_artifact(&mut self, full_path: &str, cx: &mut Context<Self>) -> bool {
-        let candidate_path = Path::new(full_path);
-        let is_wasm = candidate_path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"));
-
-        let resolved_target = if is_wasm {
-            candidate_path
-                .parent()
-                .and_then(|parent| parent.to_str())
-                .and_then(|parent_str| {
-                    ArtifactResolver::resolve_user_input(parent_str)
-                        .ok()
-                        .map(|resolved| (resolved, parent_str.to_string()))
-                })
-        } else {
-            ArtifactResolver::resolve_user_input(full_path)
-                .ok()
-                .map(|resolved| (resolved, full_path.to_string()))
-        };
-
-        let Some((resolved, input_display)) = resolved_target else {
-            return false;
-        };
-        if !self.ensure_artifact_panel_open(cx) {
-            cx.notify();
-            return true;
-        }
-        self.remote_artifact_fetch.invalidate();
-        match self.artifact_panel.open_artifact(resolved) {
-            Ok(()) => {
-                self.active_wasm_panel_id = None;
-                self.artifact_list_view.collapse_tray();
-                self.artifact_panel.invalidate_bounds();
-                self.artifact_input.set_value(input_display);
-                self.sync_artifact_hot_reload_task(cx);
-            }
-            Err(err) => {
-                self.artifact_panel.set_error(err.to_string());
-                self.sync_artifact_hot_reload_task(cx);
-            }
-        }
-        cx.notify();
-        true
-    }
-
     /// Launches macOS `open -- <path>` on the background executor so the child process is always reaped cleanly and failures surface in `last_error`.
     fn open_local_path_in_system(&mut self, full_path: &str, cx: &mut Context<Self>) {
+        self.open_local_path_in_system_with_banner(full_path, false, cx);
+    }
+
+    /// Launches macOS `open -- <path>` on the background executor, routing any failure to `last_error` and optionally the Artifacts error banner (`RULE-027`).
+    fn open_local_path_in_system_with_banner(
+        &mut self,
+        full_path: &str,
+        surface_in_artifacts: bool,
+        cx: &mut Context<Self>,
+    ) {
         let target_path = full_path.to_string();
         cx.spawn(async move |this, cx| {
             let path_for_bg = target_path.clone();
@@ -8120,6 +7567,9 @@ impl CockpitShell {
             };
             if let Some(message) = error_msg {
                 let _ = this.update(cx, |shell, cx| {
+                    if surface_in_artifacts {
+                        shell.artifact_panel.set_error(message.clone());
+                    }
                     shell.last_error = Some(message);
                     cx.notify();
                 });
@@ -8128,7 +7578,7 @@ impl CockpitShell {
         .detach();
     }
 
-    /// Opens a previously registered custom Rust -> WASM Panel inside the Artifacts tab, validating the directory before opening the drawer (`PROG-064`).
+    /// Opens a previously registered custom Rust -> WASM Panel inside the headless MCP Artifact host (`PROG-064`).
     fn open_registered_wasm_panel(&mut self, panel_id: &str, cx: &mut Context<Self>) {
         let Some(registered) = self.registered_wasm_panels.get(panel_id).cloned() else {
             return;
@@ -8151,9 +7601,7 @@ impl CockpitShell {
         match self.artifact_panel.open_artifact(resolved) {
             Ok(()) => {
                 self.artifact_panel.set_custom_title(Some(registered.title));
-                self.artifact_list_view.collapse_tray();
                 self.artifact_panel.invalidate_bounds();
-                self.artifact_input.set_value(registered.path);
                 self.active_wasm_panel_id = Some(panel_id.to_string());
                 self.sync_artifact_hot_reload_task(cx);
             }
@@ -8252,7 +7700,6 @@ impl Render for CockpitShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pending_terminal_focus {
             self.pending_terminal_focus = false;
-            self.artifact_input.blur();
             self.focus_handle.focus(window);
         }
         let colors = self.theme_colors;
@@ -8441,10 +7888,6 @@ impl Render for CockpitShell {
                     if shell.ambient_sliver.set_picker_open(false) {
                         changed = true;
                     }
-                    if shell.artifact_input.is_focused() {
-                        shell.artifact_input.blur();
-                        changed = true;
-                    }
                     if shell.terminal_selection.dismiss_context_menu() {
                         changed = true;
                     }
@@ -8531,15 +7974,6 @@ impl Render for CockpitShell {
                     viewport_width_px,
                     sidebar_width_px,
                 );
-                let needs_all_discovered_list = active_tab == RightDrawerTab::Artifact
-                    && self.artifact_list_view.scope == ArtifactListScope::AllSessions
-                    && (self.artifact_panel.active_artifact().is_none()
-                        || self.artifact_list_view.tray_open);
-                let all_discovered = if needs_all_discovered_list {
-                    self.runtime.all_discovered_artifacts()
-                } else {
-                    Vec::new()
-                };
                 el.child(render_right_drawer(
                     controller,
                     RightDrawerProps {
@@ -8548,15 +7982,11 @@ impl Render for CockpitShell {
                         is_resizing: is_resizing_right_drawer,
                         tickets: &self.tickets,
                         now_ms,
-                        artifact_host: &self.artifact_panel,
-                        artifact_input: &self.artifact_input,
                         artifact_list: ArtifactListProps {
-                            view_state: self.artifact_list_view,
-                            this_session: self.runtime.active_session_artifacts(),
-                            all_sessions: &all_discovered,
-                            all_sessions_count: self.runtime.total_discovered_artifact_count(),
+                            items: self.runtime.active_session_artifacts(),
                             local_host_id: self.runtime.local_host_id(),
                             loading_status: self.remote_artifact_fetch.in_flight_label(),
+                            error_message: self.artifact_panel.error_message(),
                         },
                     },
                     colors,

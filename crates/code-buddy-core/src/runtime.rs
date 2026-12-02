@@ -1916,7 +1916,7 @@ where
         if candidates.is_empty() {
             return Ok(false);
         }
-        Ok(self.record_discovered_candidates(session_id, candidates, false))
+        Ok(self.record_discovered_candidates_with_wrap(session_id, candidates, false))
     }
 
     /// Flushes any trailing non-newline-terminated line buffered in `session_id`'s stream scanner before exit.
@@ -1939,6 +1939,20 @@ where
         candidates: Vec<RawArtifactCandidate>,
         promote_existing: bool,
     ) -> bool {
+        self.record_discovered_candidates_with_wrap(
+            session_id,
+            candidates.into_iter().map(|candidate| (candidate, false)),
+            promote_existing,
+        )
+    }
+
+    /// Records extracted artifact candidates alongside Layer-2 wrapped-line flags into `session_id`'s bounded ring buffer.
+    fn record_discovered_candidates_with_wrap(
+        &mut self,
+        session_id: SessionId,
+        candidates: impl IntoIterator<Item = (RawArtifactCandidate, bool)>,
+        promote_existing: bool,
+    ) -> bool {
         let Some((session_host_id, working_directory)) = self
             .controller
             .session(session_id)
@@ -1954,12 +1968,13 @@ where
             working_directory: working_directory.as_deref(),
         };
         let mut changed = false;
-        for candidate in candidates {
+        for (candidate, reconstructed_wrapped_line) in candidates {
             changed |= store.record(
                 candidate,
                 context,
                 &mut self.next_artifact_seq,
                 promote_existing,
+                reconstructed_wrapped_line,
             );
         }
         changed

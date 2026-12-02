@@ -573,3 +573,105 @@ fn auto_open_watermark_requires_enabled_visible_explicit_block_and_ignores_prior
         None
     );
 }
+
+#[test]
+fn remote_file_normalizes_home_env_vars_and_artifact_pull_resolves_symlinks_and_keeps_multi_open_cache()
+-> Result<(), Box<dyn std::error::Error>> {
+    let configs = configured_hosts()?;
+    let fake_home = TempDirGuard::new("symlink-home")?;
+    let artifact_dir = fake_home.path.join("context/artifacts");
+    fs::create_dir_all(&artifact_dir)?;
+    fs::write(
+        artifact_dir.join("first-audit.html"),
+        b"<html><body>First Audit</body></html>",
+    )?;
+    fs::write(
+        artifact_dir.join("second-plan.html"),
+        b"<html><body>Second Plan</body></html>",
+    )?;
+    std::os::unix::fs::symlink("second-plan.html", artifact_dir.join("latest.html"))?;
+
+    let home_plan = build_remote_artifact_fetch_command(&RemoteArtifactRequest::RemoteFile {
+        host: "mini".into(),
+        remote_path: "$HOME/context/artifacts/first-audit.html".into(),
+    })?;
+    assert!(
+        home_plan
+            .remote_command
+            .contains("\"$HOME\"/'context/artifacts/first-audit.html'")
+    );
+    assert_eq!(
+        home_plan.display_target,
+        "mini:~/context/artifacts/first-audit.html"
+    );
+
+    let braced_plan = build_remote_artifact_fetch_command(&RemoteArtifactRequest::RemoteFile {
+        host: "mini".into(),
+        remote_path: "${HOME}/context/artifacts/second-plan.html".into(),
+    })?;
+    assert!(
+        braced_plan
+            .remote_command
+            .contains("\"$HOME\"/'context/artifacts/second-plan.html'")
+    );
+
+    let cache = RemoteArtifactCache::new()?;
+    let run_remote_sh = local_sh_executor(fake_home.path.clone());
+
+    let first = fetch_remote_artifact_with_executor(
+        &RemoteArtifactRequest::RemoteFile {
+            host: "mini".into(),
+            remote_path: "$HOME/context/artifacts/first-audit.html".into(),
+        },
+        &configs,
+        &cache,
+        MAX_REMOTE_ARTIFACT_BYTES,
+        run_remote_sh.clone(),
+    )?;
+    let second = fetch_remote_artifact_with_executor(
+        &RemoteArtifactRequest::ArtifactPull {
+            host: "mini".into(),
+            title: Some("Unmatched Title Uses Symlink Latest".into()),
+        },
+        &configs,
+        &cache,
+        MAX_REMOTE_ARTIFACT_BYTES,
+        run_remote_sh.clone(),
+    )?;
+
+    assert_eq!(
+        fs::read_to_string(&first.local_path)?,
+        "<html><body>First Audit</body></html>"
+    );
+    assert_eq!(
+        fs::read_to_string(&second.local_path)?,
+        "<html><body>Second Plan</body></html>"
+    );
+    assert!(first.local_path.exists());
+    assert!(second.local_path.exists());
+    assert_ne!(first.fetch_dir, second.fetch_dir);
+
+    fs::remove_file(artifact_dir.join("second-plan.html"))?;
+    let dangling = fetch_remote_artifact_with_executor(
+        &RemoteArtifactRequest::ArtifactPull {
+            host: "mini".into(),
+            title: None,
+        },
+        &configs,
+        &cache,
+        MAX_REMOTE_ARTIFACT_BYTES,
+        run_remote_sh,
+    );
+    assert_eq!(
+        dangling,
+        Err(RemoteArtifactError::RemoteNotFound {
+            host: "mini".into(),
+            target: "mini:~/context/artifacts/latest.html".into(),
+        })
+    );
+
+    let root = cache.root_dir().to_path_buf();
+    cache.cleanup();
+    assert!(!root.exists());
+    Ok(())
+}

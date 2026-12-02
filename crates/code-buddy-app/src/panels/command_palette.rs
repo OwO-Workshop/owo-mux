@@ -237,7 +237,7 @@ pub(crate) fn footer_action_hint(selected: Option<&RankedPaletteItem>) -> &'stat
     match &entry.item.kind {
         PaletteItemKind::File {
             is_remote: false, ..
-        } => "↵ Paste path   ⇧↵ Open Artifact / System   ⌘C Copy full path   Esc Close",
+        } => "↵ Paste path   ⇧↵ Open in System   ⌘C Copy full path   Esc Close",
         PaletteItemKind::File {
             is_remote: true, ..
         } => "↵ Paste relative   ⇧↵ Paste full path   ⌘C Copy full path   Esc Close",
@@ -798,7 +798,7 @@ mod tests {
         };
         state.apply_file_index_result(Some((vec![file_item], false)), None);
         assert_eq!(state.ranked_results().len(), 1);
-        assert!(footer_action_hint(state.selected_item()).contains("⇧↵ Open Artifact / System"));
+        assert!(footer_action_hint(state.selected_item()).contains("⇧↵ Open in System"));
 
         state.toggle_prefix_filter("/ ", PalettePrefixFilter::Files);
         assert_eq!(state.input.query(), "");
