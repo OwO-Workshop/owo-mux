@@ -168,14 +168,19 @@ impl fmt::Display for SpriteError {
 
 impl std::error::Error for SpriteError {}
 
+/// Decoded built-in Fitness Frenzy PNG sprite sheets cached once per process.
 struct FitnessFrenzySheets {
+    /// Decoded `pets.png` sprite sheet holding 8-frame animations for 12 pet species.
     pets: RgbaSpriteBuffer,
+    /// Decoded `robot_spritesheet_full.png` with purple backdrop keyed to transparent.
     robot: RgbaSpriteBuffer,
+    /// Decoded `misc_sprite_sheet.png` holding exclamation and question pose overlays.
     misc: RgbaSpriteBuffer,
 }
 
 static FITNESS_FRENZY_SHEETS: OnceLock<Result<FitnessFrenzySheets, SpriteError>> = OnceLock::new();
 
+/// Lazily decodes, validates, and caches the embedded Fitness Frenzy sprite sheets once per process.
 fn load_fitness_frenzy_sheets() -> Result<&'static FitnessFrenzySheets, SpriteError> {
     FITNESS_FRENZY_SHEETS
         .get_or_init(|| {
@@ -220,6 +225,7 @@ fn load_fitness_frenzy_sheets() -> Result<&'static FitnessFrenzySheets, SpriteEr
         .map_err(Clone::clone)
 }
 
+/// Verifies decoded sprite sheet `sheet` meets at least `min_width x min_height`, returning `SpriteError::PngDecode` otherwise.
 fn validate_sheet_bounds(
     name: &str,
     sheet: &RgbaSpriteBuffer,
@@ -539,6 +545,7 @@ const fn pack_pixel_bytes(src_px: [u8; 4], swap_rb: bool) -> [u8; 4] {
     }
 }
 
+/// Upscales `src_rgba` (`src_w x src_h`) by integer `scale` using nearest-neighbor row duplication, optionally swizzling R↔B into BGRA8.
 fn upscale_nearest_impl(
     src_rgba: &[u8],
     src_w: usize,
@@ -582,6 +589,7 @@ fn upscale_nearest_impl(
     dst
 }
 
+/// Computes checked `width * height * 4` RGBA byte length, returning `SpriteError::ArithmeticOverflow` on overflow.
 fn checked_rgba_byte_len(width: u32, height: u32) -> Result<usize, SpriteError> {
     let w = usize::try_from(width).map_err(|_| SpriteError::ArithmeticOverflow)?;
     let h = usize::try_from(height).map_err(|_| SpriteError::ArithmeticOverflow)?;
@@ -590,21 +598,21 @@ fn checked_rgba_byte_len(width: u32, height: u32) -> Result<usize, SpriteError> 
         .ok_or(SpriteError::ArithmeticOverflow)
 }
 
-// ---------------------------------------------------------------------------
-// Fitness Frenzy Sprite Sheet Compositor (32x32 logical canvas -> 64x64 Retina)
-// ---------------------------------------------------------------------------
-
+/// Logical 32x32 RGBA pixel canvas for compositing Fitness Frenzy Buddy sprite frames.
 struct PixelCanvas {
+    /// Row-major 32x32x4 RGBA pixel buffer.
     rgba: Vec<u8>,
 }
 
 impl PixelCanvas {
+    /// Allocates a transparent 32x32 RGBA pixel canvas.
     fn new() -> Self {
         Self {
             rgba: vec![0u8; BUDDY_SPRITE_GRID_SIZE * BUDDY_SPRITE_GRID_SIZE * RGBA_BYTES_PER_PIXEL],
         }
     }
 
+    /// Writes `color` at `(x, y)` if inside the 32x32 canvas bounds, silently clipping out-of-bounds pixels.
     fn set(&mut self, x: i32, y: i32, color: [u8; 4]) {
         if x < 0
             || y < 0
@@ -617,6 +625,7 @@ impl PixelCanvas {
         self.rgba[offset..offset + RGBA_BYTES_PER_PIXEL].copy_from_slice(&color);
     }
 
+    /// Blits non-transparent pixels from `src` in `sheet` onto `dst` with integer `scale` and optional RGB tint multiplication.
     fn blit_region(
         &mut self,
         sheet: &RgbaSpriteBuffer,
@@ -662,6 +671,7 @@ impl PixelCanvas {
         }
     }
 
+    /// Consumes the canvas into a 32x32 `RgbaSpriteBuffer`.
     fn into_buffer(self) -> RgbaSpriteBuffer {
         RgbaSpriteBuffer {
             width: BUDDY_SPRITE_GRID_SIZE as u32,
@@ -671,6 +681,7 @@ impl PixelCanvas {
     }
 }
 
+/// Multiplies an 8-bit color `channel` by normalized `factor / 255` with nearest-integer rounding.
 const fn mul_channel(channel: u8, factor: u8) -> u8 {
     ((channel as u16 * factor as u16 + CHANNEL_ROUND_BIAS) / CHANNEL_MAX) as u8
 }
