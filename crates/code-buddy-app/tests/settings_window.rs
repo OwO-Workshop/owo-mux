@@ -125,7 +125,7 @@ fn macos_application_menu_includes_settings_services_and_separators() {
     assert_eq!(menus.len(), 1);
     let app_menu = &menus[0];
     assert_eq!(app_menu.name.as_ref(), "Code Buddy");
-    assert_eq!(app_menu.items.len(), 8);
+    assert_eq!(app_menu.items.len(), 9);
 
     assert!(matches!(
         &app_menu.items[0],
@@ -138,18 +138,22 @@ fn macos_application_menu_includes_settings_services_and_separators() {
     ));
     assert!(matches!(
         &app_menu.items[3],
+        MenuItem::Action { name, .. } if name.as_ref() == "Tickets Kanban Board"
+    ));
+    assert!(matches!(
+        &app_menu.items[4],
         MenuItem::Action { name, .. } if name.as_ref() == "Reset Panel Layout"
     ));
-    assert!(matches!(&app_menu.items[4], MenuItem::Separator));
+    assert!(matches!(&app_menu.items[5], MenuItem::Separator));
     assert!(matches!(
-        &app_menu.items[5],
+        &app_menu.items[6],
         MenuItem::SystemMenu(os_menu)
             if os_menu.name.as_ref() == "Services"
                 && os_menu.menu_type == SystemMenuType::Services
     ));
-    assert!(matches!(&app_menu.items[6], MenuItem::Separator));
+    assert!(matches!(&app_menu.items[7], MenuItem::Separator));
     assert!(matches!(
-        &app_menu.items[7],
+        &app_menu.items[8],
         MenuItem::Action { name, .. } if name.as_ref() == "Quit Code Buddy"
     ));
 }

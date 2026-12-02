@@ -61,7 +61,13 @@ pub use worktree_dispatch::{
 
 actions!(
     code_buddy,
-    [QuitApp, ResetLayout, OpenSettings, ToggleCommandPalette]
+    [
+        QuitApp,
+        ResetLayout,
+        OpenSettings,
+        ToggleCommandPalette,
+        ToggleTicketsKanban
+    ]
 );
 
 /// Builds the canonical macOS application menu bar for Code Buddy.
@@ -72,6 +78,7 @@ pub fn build_app_menus() -> Vec<Menu> {
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::separator(),
             MenuItem::action("Command Palette…", ToggleCommandPalette),
+            MenuItem::action("Tickets Kanban Board", ToggleTicketsKanban),
             MenuItem::action("Reset Panel Layout", ResetLayout),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
@@ -97,7 +104,7 @@ pub fn launch_app() {
 
 /// Launches the native macOS GPUI Code Buddy desktop window with explicit `LaunchOptions`.
 ///
-/// Binds global menu actions (`Cmd+,`, `Cmd+Q`, `Cmd+K`, `Cmd+Shift+0`), opens a centered
+/// Binds global menu actions (`Cmd+,`, `Cmd+Q`, `Cmd+K`, `Cmd+Shift+K`, `Cmd+Shift+0`), opens a centered
 /// `CockpitShell` window, wires the single-instance native Settings window lifecycle, hooks
 /// `sessions.json` persistence, `tmux -C` client detach, remote artifact cache cleanup, and
 /// `control.sock` cleanup on app quit, and exits if window creation fails.
@@ -107,6 +114,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("cmd-k", ToggleCommandPalette, None),
+            KeyBinding::new("cmd-shift-k", ToggleTicketsKanban, None),
             KeyBinding::new("cmd-shift-0", ResetLayout, None),
         ]);
         cx.on_action(|_: &QuitApp, cx| cx.quit());
@@ -189,6 +197,11 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                 cx.on_action(move |_: &ToggleCommandPalette, cx| {
                     let _ = window_handle.update(cx, |shell, window, cx| {
                         shell.toggle_command_palette(window, cx);
+                    });
+                });
+                cx.on_action(move |_: &ToggleTicketsKanban, cx| {
+                    let _ = window_handle.update(cx, |shell, window, cx| {
+                        shell.toggle_tickets_kanban(window, cx);
                     });
                 });
                 // Persist sessions, detach tmux clients, and unlink control.sock before `[NSApp terminate:]` bypasses Rust `Drop` on Cmd+Q.

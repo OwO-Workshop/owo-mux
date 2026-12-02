@@ -8,15 +8,16 @@ use std::task::{Context, Poll, Waker};
 
 use code_buddy_core::{
     ActiveRepoResolution, CockpitController, CoreError, DEFAULT_DISPATCH_AGENT,
-    DEFAULT_DISPATCH_HOST, DispatchRequest, Host, HostId, READY_FOR_AGENT_LABEL, RepoSlug,
-    SessionId, TICKET_SPINNER_FRAME_DURATION_MS, TICKET_SPINNER_FRAMES,
+    DEFAULT_DISPATCH_HOST, DispatchRequest, Host, HostId, KanbanBoardColumns, KanbanTicket,
+    NEEDS_INFO_LABEL, NEEDS_TRIAGE_LABEL, READY_FOR_AGENT_LABEL, READY_FOR_HUMAN_LABEL, RepoSlug,
+    SessionId, SessionStatus, TICKET_SPINNER_FRAME_DURATION_MS, TICKET_SPINNER_FRAMES,
     TICKET_SYNC_STALE_THRESHOLD_MS, TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS, TicketFilter,
     TicketId, TicketRecord, TicketState, TicketSyncErrorKind, TicketSyncPhase,
     TicketsStatusBarInput, TicketsStatusTone, build_agent_invocation, classify_ticket_sync_error,
     decode_working_directory_path, extract_fallback_blockers, extract_fallback_parent,
     format_relative_sync_age, group_tickets, is_ticket_sync_stale, match_configured_repo_for_dir,
     merge_repo_ticket_records, merge_watched_repos, next_relative_age_boundary_ms,
-    parse_github_remote_url, parse_tickets_config, plan_worktree_dispatch,
+    parse_github_remote_url, parse_tickets_config, plan_worktree_dispatch, project_kanban_columns,
     project_tickets_status_bar, resolve_active_session_repo, should_auto_refresh_visible_tickets,
     slugify_issue_title, tickets_next_deadline_ms,
 };
@@ -1255,5 +1256,155 @@ fn tickets_next_deadline_ms_enforces_zero_occluded_wakeups_and_exact_cadences()
         1_000 + TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS,
     ));
 
+    Ok(())
+}
+
+#[test]
+fn kanban_projection_routes_four_columns_sorts_priorities_and_preserves_open_blockers()
+-> Result<(), CoreError> {
+    assert_eq!(READY_FOR_HUMAN_LABEL, "ready-for-human");
+    assert_eq!(NEEDS_TRIAGE_LABEL, "needs-triage");
+    assert_eq!(NEEDS_INFO_LABEL, "needs-info");
+
+    let repo_a = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+    let repo_b = RepoSlug::parse("constdecimalserrno/side-repo")?;
+
+    let mut closed_ticket = sample_ticket(&repo_a, 10, "Already closed");
+    closed_ticket.is_open = false;
+
+    let mut frontier_plain = sample_ticket(&repo_a, 11, "Plain unblocked frontier");
+    frontier_plain.blocked_by_numbers = vec![10];
+
+    let mut frontier_ready = sample_ticket(&repo_a, 12, "Ready for autonomous agent");
+    frontier_ready.labels.push(READY_FOR_AGENT_LABEL.into());
+
+    let mut active_running = sample_ticket(&repo_a, 13, "Running session ticket");
+    active_running.labels.push(NEEDS_TRIAGE_LABEL.into());
+
+    let active_stopped = sample_ticket(&repo_a, 14, "Stopped session ticket");
+
+    let needs_human_attention = sample_ticket(&repo_a, 15, "Needs attention session");
+    let needs_human_error = sample_ticket(&repo_a, 16, "Errored session");
+
+    let mut triage_human = sample_ticket(&repo_a, 17, "Human review ticket");
+    triage_human.labels.push("READY-FOR-HUMAN".into());
+    triage_human.labels.push(READY_FOR_AGENT_LABEL.into());
+
+    let mut triage_needs_triage = sample_ticket(&repo_a, 18, "Untriaged issue");
+    triage_needs_triage.labels.push(NEEDS_TRIAGE_LABEL.into());
+
+    let mut triage_needs_info = sample_ticket(&repo_b, 19, "Waiting on reporter");
+    triage_needs_info.labels.push(NEEDS_INFO_LABEL.into());
+
+    let mut blocked_fallback = sample_ticket(&repo_a, 20, "Blocked by open and closed issues");
+    blocked_fallback.labels.push(NEEDS_TRIAGE_LABEL.into());
+    blocked_fallback.blocked_by_numbers = vec![12, 10, 20, 11, 12];
+
+    let mut blocked_native = sample_ticket(&repo_a, 21, "Blocked via native count");
+    blocked_native.open_blocker_count = 3;
+
+    let mut side_ready = sample_ticket(&repo_b, 2, "Side repo ready");
+    side_ready.labels.push(READY_FOR_AGENT_LABEL.into());
+
+    assert!(triage_human.needs_human_triage());
+    assert!(triage_needs_triage.needs_human_triage());
+    assert!(triage_needs_info.needs_human_triage());
+    assert!(!frontier_ready.needs_human_triage());
+
+    let records = vec![
+        closed_ticket,
+        frontier_plain,
+        frontier_ready,
+        active_running,
+        active_stopped,
+        needs_human_attention,
+        needs_human_error,
+        triage_human,
+        triage_needs_triage,
+        triage_needs_info,
+        blocked_fallback,
+        blocked_native,
+        side_ready,
+    ];
+
+    let mut linked_sessions = HashMap::new();
+    linked_sessions.insert(repo_a.ticket_id(13), SessionId::new(1));
+    linked_sessions.insert(repo_a.ticket_id(14), SessionId::new(2));
+    linked_sessions.insert(repo_a.ticket_id(15), SessionId::new(3));
+    linked_sessions.insert(repo_a.ticket_id(16), SessionId::new(4));
+
+    let mut session_statuses = HashMap::new();
+    session_statuses.insert(SessionId::new(1), SessionStatus::Running);
+    session_statuses.insert(SessionId::new(2), SessionStatus::Stopped);
+    session_statuses.insert(SessionId::new(3), SessionStatus::NeedsAttention);
+    session_statuses.insert(SessionId::new(4), SessionStatus::Error);
+
+    let board: KanbanBoardColumns = project_kanban_columns(
+        &records,
+        &linked_sessions,
+        &session_statuses,
+        TicketFilter::AllWatchedRepos,
+        Some(&repo_a),
+    );
+
+    let numbers = |cards: &[KanbanTicket]| -> Vec<u64> {
+        cards
+            .iter()
+            .map(|card| card.grouped.record.number)
+            .collect()
+    };
+
+    assert_eq!(numbers(&board.frontier), vec![12, 2, 11]);
+    assert_eq!(numbers(&board.active), vec![13, 14]);
+    assert_eq!(numbers(&board.needs_human), vec![15, 16, 17, 18, 19]);
+    assert_eq!(numbers(&board.blocked), vec![20, 21]);
+    assert_eq!(board.total_count(), 12);
+
+    assert_eq!(
+        board.needs_human[0].grouped.linked_session_id,
+        Some(SessionId::new(3))
+    );
+    assert_eq!(
+        board.needs_human[1].grouped.linked_session_id,
+        Some(SessionId::new(4))
+    );
+    assert_eq!(board.needs_human[2].grouped.linked_session_id, None);
+    assert_eq!(board.needs_human[0].grouped.state, TicketState::Active);
+    assert_eq!(board.needs_human[2].grouped.state, TicketState::Frontier);
+
+    assert_eq!(board.blocked[0].grouped.active_blocker_count, 2);
+    assert_eq!(board.blocked[0].open_blocker_numbers, vec![11, 12]);
+    assert_eq!(board.blocked[1].grouped.active_blocker_count, 3);
+    assert!(board.blocked[1].open_blocker_numbers.is_empty());
+
+    let current_only = project_kanban_columns(
+        &records,
+        &linked_sessions,
+        &session_statuses,
+        TicketFilter::CurrentRepo,
+        Some(&repo_a),
+    );
+    assert_eq!(numbers(&current_only.frontier), vec![12, 11]);
+    assert_eq!(numbers(&current_only.needs_human), vec![15, 16, 17, 18]);
+    assert_eq!(current_only.total_count(), 10);
+
+    let missing_current_repo = project_kanban_columns(
+        &records,
+        &linked_sessions,
+        &session_statuses,
+        TicketFilter::CurrentRepo,
+        None,
+    );
+    assert_eq!(missing_current_repo.total_count(), 0);
+
+    let drawer_grouped = group_tickets(
+        &records,
+        &linked_sessions,
+        TicketFilter::AllWatchedRepos,
+        Some(&repo_a),
+    );
+    assert_eq!(drawer_grouped.active.len(), 4);
+    assert_eq!(drawer_grouped.blocked.len(), 2);
+    assert_eq!(drawer_grouped.frontier.len(), 6);
     Ok(())
 }

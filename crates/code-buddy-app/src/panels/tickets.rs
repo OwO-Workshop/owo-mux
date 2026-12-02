@@ -2,23 +2,409 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use code_buddy_core::{
-    CockpitController, DispatchPlan, DispatchRequest, GroupedTicket, GroupedTickets, HostId,
-    HostKind, RelativeSyncAgeBucket, RepoSlug, TICKET_SPINNER_FRAME_DURATION_MS, ThemeColors,
-    TicketFilter, TicketId, TicketRecord, TicketSource, TicketSyncPhase, TicketsConfig,
-    TicketsStatusBarInput, TicketsStatusTone, group_tickets, merge_watched_repos,
-    plan_worktree_dispatch, project_tickets_status_bar, relative_sync_age_bucket,
+    CockpitController, ContextUsageLevel, DispatchPlan, DispatchRequest, GroupedTicket,
+    GroupedTickets, HostId, HostKind, KanbanBoardColumns, KanbanTicket, NEEDS_INFO_LABEL,
+    NEEDS_TRIAGE_LABEL, READY_FOR_HUMAN_LABEL, RelativeSyncAgeBucket, RepoSlug, Session, SessionId,
+    SessionStatus, TICKET_SPINNER_FRAME_DURATION_MS, ThemeColors, TicketFilter, TicketId,
+    TicketRecord, TicketSource, TicketSyncPhase, TicketsConfig, TicketsStatusBarInput,
+    TicketsStatusTone, group_tickets, is_safe_openable_url, merge_watched_repos,
+    plan_worktree_dispatch, project_kanban_columns, project_tickets_status_bar,
+    relative_sync_age_bucket,
 };
-use gpui::{Context, MouseButton, SharedString, Task, div, prelude::*, px, rgb};
+use gpui::{
+    Context, FontWeight, ImageSource, MouseButton, SharedString, Task, Window, div, img,
+    prelude::*, px, rgb, rgba,
+};
 
 use crate::cockpit_shell::CockpitShell;
 use crate::gh_tickets::GhTicketSource;
-use crate::panels::status_color;
+use crate::panels::buddies_sliver::resolve_buddy_sprite_source;
+use crate::panels::{
+    BuddiesSliverState, context_usage_color, simple_tooltip_builder, status_color,
+};
+use crate::theme;
 
 /// Supported preset coding agent CLIs offered in the Enter-to-go Dispatch launcher.
 const DISPATCH_AGENT_PRESETS: [&str; 4] = ["agy", "claude", "codex", "zsh"];
 
 /// Diameter in logical pixels of section accent dots and linked-Session status indicators in the Tickets Panel (6 px balances `text_xs` headers).
 const TICKET_STATUS_DOT_PX: f32 = 6.0;
+
+/// Duration in milliseconds of the smooth zoom-in transition opening the Tickets Kanban board modal (`PROG-051`).
+pub(crate) const KANBAN_OPEN_DURATION_MS: u64 = 200;
+
+/// Duration in milliseconds of the smooth zoom-out transition closing the Tickets Kanban board modal (`PROG-051`).
+pub(crate) const KANBAN_CLOSE_DURATION_MS: u64 = 160;
+
+/// Maximum logical width in pixels of the centered Tickets Kanban board modal sheet (1280 px fits 4 balanced columns comfortably).
+const KANBAN_MODAL_MAX_WIDTH_PX: f32 = 1280.0;
+
+/// Maximum logical height in pixels of the centered Tickets Kanban board modal sheet.
+const KANBAN_MODAL_MAX_HEIGHT_PX: f32 = 820.0;
+
+/// Horizontal viewport margin in logical pixels around the centered Tickets Kanban board modal sheet.
+const KANBAN_MODAL_EDGE_MARGIN_X_PX: f32 = 28.0;
+
+/// Vertical viewport margin in logical pixels around the centered Tickets Kanban board modal sheet.
+const KANBAN_MODAL_EDGE_MARGIN_Y_PX: f32 = 28.0;
+
+/// Absolute floor logical width in pixels when the viewport is narrower than margins allow.
+const KANBAN_MODAL_FLOOR_WIDTH_PX: f32 = 180.0;
+
+/// Absolute floor logical height in pixels when the viewport is shorter than margins allow.
+const KANBAN_MODAL_FLOOR_HEIGHT_PX: f32 = 160.0;
+
+/// Maximum viewport-height ratio used to cap the zoom anchor top inset on very short windows (`PROG-051`).
+const KANBAN_ANCHOR_TOP_VIEWPORT_RATIO: f32 = 0.25;
+
+/// Maximum viewport-width ratio used to cap the fallback zoom anchor width when the Right Drawer is closed (`PROG-051`).
+const KANBAN_ANCHOR_FALLBACK_WIDTH_RATIO: f32 = 0.45;
+
+/// Fallback anchor margin in logical pixels from the right edge when opening the Kanban board while the Right Drawer is closed.
+const KANBAN_ANCHOR_FALLBACK_RIGHT_MARGIN_PX: f32 = 16.0;
+
+/// Fallback anchor height in logical pixels when opening the Kanban board while the Right Drawer is closed.
+const KANBAN_ANCHOR_FALLBACK_HEIGHT_PX: f32 = 220.0;
+
+/// Maximum logical width in pixels of the `Current Repo` scope pill inside the Kanban board header before truncating.
+const KANBAN_SCOPE_PILL_MAX_WIDTH_PX: f32 = 160.0;
+
+/// Minimum logical width in pixels for each Kanban column so Tickets stay readable and scroll horizontally on narrow windows.
+const KANBAN_COLUMN_MIN_WIDTH_PX: f32 = 248.0;
+
+/// Logical pixel size of live Buddy sprites rendered on linked Session Tickets inside the Tickets Kanban board.
+const KANBAN_TICKET_BUDDY_SIZE_PX: f32 = 24.0;
+
+/// Maximum backdrop scrim alpha byte (`0x80` ≈ 50% opacity black) reached when the Tickets Kanban board is fully open.
+const KANBAN_BACKDROP_MAX_ALPHA_BYTE: u32 = 0x80;
+
+/// Minimum sheet opacity applied at `progress == 0.0` during zoom animation so the zooming frame remains visible immediately.
+const KANBAN_SHEET_MIN_OPACITY: f32 = 0.25;
+
+/// Pure cubic ease-out curve `1 - (1 - t)^3` clamping out-of-range and non-finite inputs cleanly.
+pub(crate) fn ease_out_cubic(t: f32) -> f32 {
+    let clamped = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let inverse = 1.0 - clamped;
+    1.0 - inverse * inverse * inverse
+}
+
+/// Computes normalized linear segment progress `0.0..=1.0` for an `Opening` or `Closing` transition (`RULE-027`).
+fn segment_raw_t(started_at_ms: u64, span: f32, base_duration_ms: u64, now_ms: u64) -> f32 {
+    if span <= 0.0 {
+        return 1.0;
+    }
+    let effective_duration_ms = ((base_duration_ms as f32) * span).max(1.0);
+    let elapsed_ms = now_ms.saturating_sub(started_at_ms) as f32;
+    (elapsed_ms / effective_duration_ms).clamp(0.0, 1.0)
+}
+
+/// Clamps a stored transition `start_progress` into `0.0..=1.0`, falling back to `fallback` when non-finite.
+fn sanitize_start_progress(start_progress: f32, fallback: f32) -> f32 {
+    if start_progress.is_finite() {
+        start_progress.clamp(0.0, 1.0)
+    } else {
+        fallback
+    }
+}
+
+/// Pure lifecycle state machine driving the smooth zoom-in / zoom-out Tickets Kanban modal with zero idle CPU (`#69`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) enum KanbanModalState {
+    /// Board is completely closed; native `WKWebView`s are unoccluded and zero animation frames are scheduled.
+    #[default]
+    Closed,
+    /// Board is actively zooming out from the Tickets drawer anchor rect to the centered full-window rect.
+    Opening {
+        /// Monotonic millisecond timestamp when the opening segment started.
+        started_at_ms: u64,
+        /// Captured visual progress (`0.0..=1.0`) at transition start for seamless mid-flight reversals.
+        start_progress: f32,
+    },
+    /// Board is fully open at rest; native `WKWebView`s remain occluded and zero animation frames are scheduled.
+    Open,
+    /// Board is actively zooming back down toward the Tickets drawer anchor rect; native `WKWebView`s stay occluded until `Closed`.
+    Closing {
+        /// Monotonic millisecond timestamp when the closing segment started.
+        started_at_ms: u64,
+        /// Captured visual progress (`0.0..=1.0`) at transition start for seamless mid-flight reversals.
+        start_progress: f32,
+    },
+}
+
+impl KanbanModalState {
+    /// Returns `true` across `Opening | Open | Closing` when the modal overlay is rendered and `WKWebView`s must stay occluded.
+    pub(crate) const fn is_visible(&self) -> bool {
+        !matches!(self, Self::Closed)
+    }
+
+    /// Returns `true` strictly while `Opening` or `Closing` so `window.request_animation_frame()` never runs at rest (`#69`).
+    pub(crate) const fn is_animating(&self) -> bool {
+        matches!(self, Self::Opening { .. } | Self::Closing { .. })
+    }
+
+    /// Returns `true` while the board is `Opening` or `Open` and should accept user actions rather than dismissing.
+    pub(crate) const fn is_interactive(&self) -> bool {
+        matches!(self, Self::Opening { .. } | Self::Open)
+    }
+
+    /// Computes eased visual zoom progress in `0.0..=1.0` at monotonic timestamp `now_ms`.
+    pub(crate) fn visual_progress(&self, now_ms: u64) -> f32 {
+        match *self {
+            Self::Closed => 0.0,
+            Self::Open => 1.0,
+            Self::Opening {
+                started_at_ms,
+                start_progress,
+            } => {
+                let start = sanitize_start_progress(start_progress, 0.0);
+                let remaining = (1.0 - start).clamp(0.0, 1.0);
+                let raw_t =
+                    segment_raw_t(started_at_ms, remaining, KANBAN_OPEN_DURATION_MS, now_ms);
+                (start + remaining * ease_out_cubic(raw_t)).clamp(0.0, 1.0)
+            }
+            Self::Closing {
+                started_at_ms,
+                start_progress,
+            } => {
+                let start = sanitize_start_progress(start_progress, 1.0);
+                let raw_t = segment_raw_t(started_at_ms, start, KANBAN_CLOSE_DURATION_MS, now_ms);
+                (start * (1.0 - ease_out_cubic(raw_t))).clamp(0.0, 1.0)
+            }
+        }
+    }
+
+    /// Advances completed `Opening -> Open` and `Closing -> Closed` transitions at `now_ms`, returning `true` when state changed.
+    pub(crate) fn advance(&mut self, now_ms: u64) -> bool {
+        match *self {
+            Self::Opening {
+                started_at_ms,
+                start_progress,
+            } => {
+                let start = sanitize_start_progress(start_progress, 0.0);
+                let remaining = (1.0 - start).clamp(0.0, 1.0);
+                if segment_raw_t(started_at_ms, remaining, KANBAN_OPEN_DURATION_MS, now_ms) >= 1.0 {
+                    *self = Self::Open;
+                    return true;
+                }
+                false
+            }
+            Self::Closing {
+                started_at_ms,
+                start_progress,
+            } => {
+                let start = sanitize_start_progress(start_progress, 1.0);
+                if segment_raw_t(started_at_ms, start, KANBAN_CLOSE_DURATION_MS, now_ms) >= 1.0 {
+                    *self = Self::Closed;
+                    return true;
+                }
+                false
+            }
+            Self::Closed | Self::Open => false,
+        }
+    }
+
+    /// Starts zooming open from `Closed`, or smoothly reverses mid-flight from `Closing` without a visual jump.
+    pub(crate) fn start_open(&mut self, now_ms: u64) {
+        match *self {
+            Self::Open | Self::Opening { .. } => {}
+            Self::Closed => {
+                *self = Self::Opening {
+                    started_at_ms: now_ms,
+                    start_progress: 0.0,
+                };
+            }
+            Self::Closing { .. } => {
+                let current = self.visual_progress(now_ms);
+                if current >= 1.0 {
+                    *self = Self::Open;
+                } else {
+                    *self = Self::Opening {
+                        started_at_ms: now_ms,
+                        start_progress: current,
+                    };
+                }
+            }
+        }
+    }
+
+    /// Starts zooming closed from `Open`, or smoothly reverses mid-flight from `Opening` without a visual jump.
+    pub(crate) fn start_close(&mut self, now_ms: u64) {
+        match *self {
+            Self::Closed | Self::Closing { .. } => {}
+            Self::Open => {
+                *self = Self::Closing {
+                    started_at_ms: now_ms,
+                    start_progress: 1.0,
+                };
+            }
+            Self::Opening { .. } => {
+                let current = self.visual_progress(now_ms);
+                if current <= 0.0 {
+                    *self = Self::Closed;
+                } else {
+                    *self = Self::Closing {
+                        started_at_ms: now_ms,
+                        start_progress: current,
+                    };
+                }
+            }
+        }
+    }
+
+    /// Snaps any in-flight `Opening` / `Closing` transition to its settled endpoint on window blur (`#69`), returning `true` if changed.
+    pub(crate) fn snap_on_blur(&mut self) -> bool {
+        match *self {
+            Self::Opening { .. } => {
+                *self = Self::Open;
+                true
+            }
+            Self::Closing { .. } => {
+                *self = Self::Closed;
+                true
+            }
+            Self::Closed | Self::Open => false,
+        }
+    }
+}
+
+/// Logical pixel rectangle describing the animated Tickets Kanban modal sheet bounds inside the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct KanbanSheetRect {
+    /// Horizontal offset from the window's left edge in logical pixels.
+    pub(crate) left_px: f32,
+    /// Vertical offset from the window's top edge in logical pixels.
+    pub(crate) top_px: f32,
+    /// Sheet width in logical pixels.
+    pub(crate) width_px: f32,
+    /// Sheet height in logical pixels.
+    pub(crate) height_px: f32,
+}
+
+impl KanbanSheetRect {
+    /// Linearly interpolates each rectangle coordinate from `anchor` (`0.0`) to `target` (`1.0`).
+    pub(crate) fn lerp(anchor: Self, target: Self, progress: f32) -> Self {
+        let t = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        Self {
+            left_px: anchor.left_px + (target.left_px - anchor.left_px) * t,
+            top_px: anchor.top_px + (target.top_px - anchor.top_px) * t,
+            width_px: anchor.width_px + (target.width_px - anchor.width_px) * t,
+            height_px: anchor.height_px + (target.height_px - anchor.height_px) * t,
+        }
+    }
+}
+
+/// Sanitizes a viewport dimension, substituting `fallback` whenever the input is non-finite or non-positive.
+fn sanitize_viewport_dimension(dimension_px: f32, fallback_px: f32) -> f32 {
+    if dimension_px.is_finite() && dimension_px > 0.0 {
+        dimension_px
+    } else {
+        fallback_px
+    }
+}
+
+/// Computes the centered full-window target rectangle for the Tickets Kanban board, clamped safely for narrow viewports.
+pub(crate) fn compute_kanban_target_rect(
+    viewport_width_px: f32,
+    viewport_height_px: f32,
+) -> KanbanSheetRect {
+    let safe_viewport_width_px =
+        sanitize_viewport_dimension(viewport_width_px, theme::DEFAULT_WINDOW_WIDTH_PX);
+    let safe_viewport_height_px =
+        sanitize_viewport_dimension(viewport_height_px, theme::DEFAULT_WINDOW_HEIGHT_PX);
+
+    let available_width_px =
+        (safe_viewport_width_px - 2.0 * KANBAN_MODAL_EDGE_MARGIN_X_PX).max(0.0);
+    let width_px = available_width_px
+        .clamp(KANBAN_MODAL_FLOOR_WIDTH_PX, KANBAN_MODAL_MAX_WIDTH_PX)
+        .min(safe_viewport_width_px);
+
+    let available_height_px =
+        (safe_viewport_height_px - 2.0 * KANBAN_MODAL_EDGE_MARGIN_Y_PX).max(0.0);
+    let height_px = available_height_px
+        .clamp(KANBAN_MODAL_FLOOR_HEIGHT_PX, KANBAN_MODAL_MAX_HEIGHT_PX)
+        .min(safe_viewport_height_px);
+
+    let left_px = ((safe_viewport_width_px - width_px) * 0.5).max(0.0);
+    let top_px = ((safe_viewport_height_px - height_px) * 0.5).max(0.0);
+    KanbanSheetRect {
+        left_px,
+        top_px,
+        width_px,
+        height_px,
+    }
+}
+
+/// Computes the starting/ending zoom anchor rectangle aligned to the Right Drawer Tickets region (or right-edge fallback when closed).
+pub(crate) fn compute_kanban_anchor_rect(
+    viewport_width_px: f32,
+    viewport_height_px: f32,
+    right_drawer_width_px: Option<f32>,
+) -> KanbanSheetRect {
+    let safe_viewport_width_px =
+        sanitize_viewport_dimension(viewport_width_px, theme::DEFAULT_WINDOW_WIDTH_PX);
+    let safe_viewport_height_px =
+        sanitize_viewport_dimension(viewport_height_px, theme::DEFAULT_WINDOW_HEIGHT_PX);
+    let top_px = theme::PANEL_HEADER_HEIGHT_PX
+        .min((safe_viewport_height_px * KANBAN_ANCHOR_TOP_VIEWPORT_RATIO).max(0.0));
+
+    match right_drawer_width_px.filter(|width| width.is_finite() && *width > 0.0) {
+        Some(drawer_width) => {
+            let width_px = drawer_width.min(safe_viewport_width_px).max(1.0);
+            let left_px = (safe_viewport_width_px - width_px).max(0.0);
+            let height_px = (safe_viewport_height_px - top_px).max(1.0);
+            KanbanSheetRect {
+                left_px,
+                top_px,
+                width_px,
+                height_px,
+            }
+        }
+        None => {
+            let width_px = theme::TICKETS_PANEL_WIDTH_PX
+                .min((safe_viewport_width_px * KANBAN_ANCHOR_FALLBACK_WIDTH_RATIO).max(1.0));
+            let left_px =
+                (safe_viewport_width_px - width_px - KANBAN_ANCHOR_FALLBACK_RIGHT_MARGIN_PX)
+                    .max(0.0);
+            let height_px =
+                KANBAN_ANCHOR_FALLBACK_HEIGHT_PX.min((safe_viewport_height_px - top_px).max(1.0));
+            KanbanSheetRect {
+                left_px,
+                top_px,
+                width_px,
+                height_px,
+            }
+        }
+    }
+}
+
+/// Computes the backdrop scrim `0xRRGGBBAA` color with alpha smoothly scaled by `progress`.
+pub(crate) fn kanban_backdrop_rgba(progress: f32) -> u32 {
+    if !progress.is_finite() {
+        return 0;
+    }
+    let clamped = progress.clamp(0.0, 1.0);
+    ((clamped * (KANBAN_BACKDROP_MAX_ALPHA_BYTE as f32)).round() as u32)
+        .min(KANBAN_BACKDROP_MAX_ALPHA_BYTE)
+}
+
+/// Viewport and anchor metrics passed into `render_tickets_kanban_modal`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct KanbanModalViewport {
+    /// Active GPUI window viewport width in logical pixels.
+    pub(crate) width_px: f32,
+    /// Active GPUI window viewport height in logical pixels.
+    pub(crate) height_px: f32,
+    /// Current logical width in pixels of the open Right Drawer, or `None` when collapsed.
+    pub(crate) right_drawer_width_px: Option<f32>,
+}
 
 /// Active pre-filled state of the Enter-to-go worktree Dispatch launcher.
 #[derive(Debug, Clone)]
@@ -97,6 +483,19 @@ fn compute_preview(
     .map_err(|err| err.to_string())
 }
 
+/// Cache invalidation key guarding `TicketsPanelState::cached_kanban` so 120 Hz zoom frames avoid per-frame Ticket clones and sorts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KanbanCacheKey {
+    /// Generation bumped whenever Ticket records, filter, `current_repo`, or links rebuild via `rebuild_grouped`.
+    records_generation: u64,
+    /// Active Tickets scope filter (`CurrentRepo` vs all watched repos).
+    filter: TicketFilter,
+    /// Active Session repository slug when scoped to `CurrentRepo`.
+    current_repo: Option<RepoSlug>,
+    /// Sorted snapshot of linked `(TicketId, SessionId, SessionStatus)` pairs so live status transitions re-route Tickets immediately.
+    linked_session_states: Vec<(TicketId, SessionId, SessionStatus)>,
+}
+
 /// UI and background-sync state for the collapsible right-hand Tickets Panel.
 pub(crate) struct TicketsPanelState {
     /// Ticket tracker adapter (`GhTicketSource` in production) used for background issue fetches and claims.
@@ -129,6 +528,12 @@ pub(crate) struct TicketsPanelState {
     pub records: Vec<TicketRecord>,
     /// Cached grouped view rebuilt only when tickets, filter, `current_repo`, or Session links change.
     pub cached_grouped: GroupedTickets,
+    /// Wrapping monotonic generation bumped on `rebuild_grouped` to invalidate `cached_kanban`.
+    records_generation: u64,
+    /// Cached 4-column Kanban projection reused across 120 Hz zoom frames and background PTY repaints.
+    cached_kanban: KanbanBoardColumns,
+    /// Cache invalidation key corresponding to `cached_kanban`.
+    cached_kanban_key: Option<KanbanCacheKey>,
     /// `true` while a full `refresh_tickets` background sweep is executing.
     pub refresh_in_flight: bool,
     /// Current lifecycle phase of repo discovery and Ticket fetching for the status bar and `TicketsStateSnapshot`.
@@ -178,6 +583,9 @@ impl TicketsPanelState {
             filter: TicketFilter::AllWatchedRepos,
             records: Vec::new(),
             cached_grouped: GroupedTickets::default(),
+            records_generation: 0,
+            cached_kanban: KanbanBoardColumns::default(),
+            cached_kanban_key: None,
             refresh_in_flight: false,
             sync_phase: TicketSyncPhase::Idle,
             last_synced_at_ms: None,
@@ -342,6 +750,49 @@ impl TicketsPanelState {
             self.filter,
             self.current_repo.as_ref(),
         );
+        self.records_generation = self.records_generation.wrapping_add(1);
+    }
+
+    /// Returns the cached 4-column Kanban projection, rebuilding only when Tickets, scope, links, or a linked Session's live status changed.
+    pub(crate) fn kanban_columns(&mut self, controller: &CockpitController) -> &KanbanBoardColumns {
+        let linked_sessions = controller.linked_sessions_by_ticket();
+        let mut linked_session_states: Vec<(TicketId, SessionId, SessionStatus)> = linked_sessions
+            .iter()
+            .filter_map(|(ticket_id, &session_id)| {
+                controller
+                    .session(session_id)
+                    .map(|session| (ticket_id.clone(), session_id, session.status))
+            })
+            .collect();
+        linked_session_states.sort_by(|left, right| {
+            left.0
+                .as_str()
+                .cmp(right.0.as_str())
+                .then_with(|| left.1.cmp(&right.1))
+        });
+
+        let key = KanbanCacheKey {
+            records_generation: self.records_generation,
+            filter: self.filter,
+            current_repo: self.current_repo.clone(),
+            linked_session_states,
+        };
+        if self.cached_kanban_key.as_ref() != Some(&key) {
+            let session_statuses: HashMap<SessionId, SessionStatus> = key
+                .linked_session_states
+                .iter()
+                .map(|(_, session_id, status)| (*session_id, *status))
+                .collect();
+            self.cached_kanban = project_kanban_columns(
+                &self.records,
+                &linked_sessions,
+                &session_statuses,
+                self.filter,
+                self.current_repo.as_ref(),
+            );
+            self.cached_kanban_key = Some(key);
+        }
+        &self.cached_kanban
     }
 
     /// Opens the pre-filled Dispatch launcher for `ticket` using `config.toml` defaults,
@@ -405,7 +856,9 @@ pub(crate) fn render_tickets_tab_content(
         .gap_3();
 
     if let Some(launcher) = &state.dispatch_launcher {
-        content = content.child(render_dispatch_launcher(controller, launcher, colors, cx));
+        content = content.child(render_dispatch_launcher(
+            controller, launcher, "drawer", colors, cx,
+        ));
     }
 
     if let Some(config_err) = &state.config_error {
@@ -523,6 +976,7 @@ pub(crate) fn render_tickets_tab_content(
                     &current_repo_label,
                     state.filter == TicketFilter::CurrentRepo,
                     TicketFilter::CurrentRepo,
+                    true,
                     cx,
                 ))
                 .child(render_filter_pill(
@@ -531,6 +985,7 @@ pub(crate) fn render_tickets_tab_content(
                     &format!("All ({})", watched_repos.len()),
                     state.filter == TicketFilter::AllWatchedRepos,
                     TicketFilter::AllWatchedRepos,
+                    true,
                     cx,
                 ))
                 .child(
@@ -555,6 +1010,38 @@ pub(crate) fn render_tickets_tab_content(
                             }),
                         )
                         .child(if state.loading { "Sync…" } else { "↻ Sync" }),
+                )
+                .child(
+                    div()
+                        .id("tickets-kanban-expand-button")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .hover(|style| {
+                            style
+                                .bg(rgb(colors.bg_surface_hover))
+                                .border_color(rgb(colors.border_accent))
+                        })
+                        .tooltip(simple_tooltip_builder(
+                            "Open Tickets Kanban Board (⌘⇧K)",
+                            colors,
+                        ))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, window, cx| {
+                                cx.stop_propagation();
+                                shell.open_tickets_kanban(window, cx);
+                            }),
+                        )
+                        .child("Board"),
                 ),
         )
         .child(content)
@@ -567,14 +1054,16 @@ pub(crate) fn render_tickets_tab_content(
         ))
 }
 
-/// Renders the compact pinned bottom footer showing live sync phase/spinner, coarse relative age + scope, or classified error + `Retry`.
-fn render_tickets_status_bar(
+/// Builds the shared live sync indicator + truncated status label and optional clickable `Retry` button (`RULE-027`).
+fn render_tickets_sync_status_parts(
     state: &TicketsPanelState,
     watched_repo_count: usize,
     now_ms: u64,
+    retry_button_id: &'static str,
+    retry_bg_color: u32,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
+) -> (gpui::AnyElement, Option<gpui::AnyElement>) {
     let status = project_tickets_status_bar(&TicketsStatusBarInput {
         phase: &state.sync_phase,
         last_synced_at_ms: state.effective_last_synced_at_ms(),
@@ -613,6 +1102,70 @@ fn render_tickets_status_bar(
             .into_any_element()
     };
 
+    let status_content = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(indicator)
+        .child(
+            div()
+                .min_w_0()
+                .text_xs()
+                .text_color(rgb(text_color))
+                .truncate()
+                .child(status.label),
+        )
+        .into_any_element();
+
+    let retry_button = status.show_retry.then(|| {
+        div()
+            .id(retry_button_id)
+            .flex_shrink_0()
+            .px_1p5()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .bg(rgb(retry_bg_color))
+            .border_1()
+            .border_color(rgb(colors.status_error))
+            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(colors.status_error))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, _, _window, cx| {
+                    cx.stop_propagation();
+                    shell.refresh_tickets(cx);
+                }),
+            )
+            .child("Retry")
+            .into_any_element()
+    });
+
+    (status_content, retry_button)
+}
+
+/// Renders the compact pinned bottom footer showing live sync phase/spinner, coarse relative age + scope, or classified error + `Retry`.
+fn render_tickets_status_bar(
+    state: &TicketsPanelState,
+    watched_repo_count: usize,
+    now_ms: u64,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let (status_content, retry_button) = render_tickets_sync_status_parts(
+        state,
+        watched_repo_count,
+        now_ms,
+        "tickets-status-retry-button",
+        colors.bg_surface,
+        colors,
+        cx,
+    );
+
     div()
         .id("tickets-status-bar")
         .flex_shrink_0()
@@ -625,48 +1178,8 @@ fn render_tickets_status_bar(
         .items_center()
         .justify_between()
         .gap_2()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(indicator)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(text_color))
-                        .truncate()
-                        .child(status.label),
-                ),
-        )
-        .when(status.show_retry, |el| {
-            el.child(
-                div()
-                    .id("tickets-status-retry-button")
-                    .flex_shrink_0()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(rgb(colors.bg_surface))
-                    .border_1()
-                    .border_color(rgb(colors.status_error))
-                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(colors.status_error))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|shell, _, _window, cx| {
-                            cx.stop_propagation();
-                            shell.refresh_tickets(cx);
-                        }),
-                    )
-                    .child("Retry"),
-            )
-        })
+        .child(status_content)
+        .when_some(retry_button, |container, button| container.child(button))
 }
 
 /// Renders a bordered error banner inside the Tickets Panel for config or `gh` sync errors.
@@ -682,18 +1195,23 @@ fn render_error_banner(message: &str, colors: ThemeColors) -> impl IntoElement {
         .child(message.to_string())
 }
 
-/// Renders a clickable filter pill (`Current Repo` or `All (N)`) that switches `CockpitShell`'s ticket scope.
+/// Renders a clickable scope filter pill (`Current Repo` or `All (N)`) shared between the Tickets drawer and Kanban modal (`RULE-027`).
 fn render_filter_pill(
     colors: ThemeColors,
     id: &'static str,
     label: &str,
     selected: bool,
     target_filter: TicketFilter,
+    expand: bool,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     div()
         .id(id)
-        .flex_1()
+        .min_w_0()
+        .when(expand, |pill| pill.flex_1())
+        .when(!expand, |pill| {
+            pill.max_w(px(KANBAN_SCOPE_PILL_MAX_WIDTH_PX))
+        })
         .px_2()
         .py_1()
         .rounded_md()
@@ -711,6 +1229,11 @@ fn render_filter_pill(
         })
         .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
         .text_xs()
+        .font_weight(if selected {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
         .text_color(if selected {
             rgb(colors.text_primary)
         } else {
@@ -720,6 +1243,7 @@ fn render_filter_pill(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |shell, _, _window, cx| {
+                cx.stop_propagation();
                 shell.set_ticket_filter(target_filter, cx);
             }),
         )
@@ -1031,6 +1555,7 @@ fn render_selector_pill(
 fn render_dispatch_launcher(
     controller: &CockpitController,
     launcher: &DispatchLauncherState,
+    id_prefix: &'static str,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -1041,7 +1566,7 @@ fn render_dispatch_launcher(
         let selected = launcher.selected_host_id == host_id;
         host_row = host_row.child(render_selector_pill(
             colors,
-            format!("dispatch-host-{label}"),
+            format!("{id_prefix}-dispatch-host-{label}"),
             label,
             selected,
             move |shell, _, _window, cx| {
@@ -1068,7 +1593,7 @@ fn render_dispatch_launcher(
         let agent_for_click = agent.clone();
         agent_row = agent_row.child(render_selector_pill(
             colors,
-            format!("dispatch-agent-{agent}"),
+            format!("{id_prefix}-dispatch-agent-{agent}"),
             agent,
             selected,
             move |shell, _, _window, cx| {
@@ -1079,7 +1604,9 @@ fn render_dispatch_launcher(
     }
 
     let mut panel = div()
-        .id("tickets-dispatch-launcher")
+        .id(SharedString::from(format!(
+            "{id_prefix}-tickets-dispatch-launcher"
+        )))
         .p_2p5()
         .rounded_md()
         .bg(rgb(colors.bg_surface_active))
@@ -1192,7 +1719,9 @@ fn render_dispatch_launcher(
             .gap_1p5()
             .child(
                 div()
-                    .id("dispatch-cancel-button")
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-dispatch-cancel-button"
+                    )))
                     .px_2()
                     .py_1()
                     .rounded_sm()
@@ -1212,7 +1741,9 @@ fn render_dispatch_launcher(
             )
             .child(
                 div()
-                    .id("dispatch-confirm-button")
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-dispatch-confirm-button"
+                    )))
                     .px_2p5()
                     .py_1()
                     .rounded_sm()
@@ -1235,6 +1766,881 @@ fn render_dispatch_launcher(
                     }),
             ),
     )
+}
+
+/// Visual configuration for one scrollable column in the 4-column Tickets Kanban board modal.
+struct KanbanColumnDisplay<'a> {
+    /// Stable GPUI scroll container identifier.
+    scroll_id: &'static str,
+    /// Uppercase column header title (`FRONTIER`, `ACTIVE`, `NEEDS HUMAN`, or `BLOCKED`).
+    title: &'static str,
+    /// Placeholder text rendered when the column contains zero Tickets.
+    empty_copy: &'static str,
+    /// Accent RGB hex color for the leading column indicator dot.
+    accent_color: u32,
+    /// Whether Tickets in this column may open the inline Dispatch launcher when unlinked.
+    allow_dispatch: bool,
+    /// Whether the board is interactive (`Opening | Open`); suppresses stray clicks while `Closing`.
+    interactive: bool,
+    /// Whether each Ticket should display its repository badge.
+    show_repo_badge: bool,
+    /// Active cockpit theme colors.
+    colors: ThemeColors,
+    /// Pre-resolved live Buddy sprites keyed by `SessionId`.
+    buddy_sprites: &'a HashMap<SessionId, ImageSource>,
+}
+
+/// Returns the highest-priority human-triage label badge present on `record`, if any.
+fn human_triage_badge_label(record: &TicketRecord) -> Option<&'static str> {
+    if record.has_label(READY_FOR_HUMAN_LABEL) {
+        Some(READY_FOR_HUMAN_LABEL)
+    } else if record.has_label(NEEDS_TRIAGE_LABEL) {
+        Some(NEEDS_TRIAGE_LABEL)
+    } else if record.has_label(NEEDS_INFO_LABEL) {
+        Some(NEEDS_INFO_LABEL)
+    } else {
+        None
+    }
+}
+
+/// Renders the smooth zooming 4-column Tickets Kanban board modal overlay with shared scope/sync controls,
+/// live Buddy sprites and session telemetry, inline Dispatch launcher reuse, and safe `GitHub ↗` links.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_tickets_kanban_modal(
+    controller: &CockpitController,
+    state: &mut TicketsPanelState,
+    buddies_state: &mut BuddiesSliverState,
+    modal_state: KanbanModalState,
+    viewport: KanbanModalViewport,
+    now_ms: u64,
+    colors: ThemeColors,
+    window: &mut Window,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement + use<> {
+    let progress = modal_state.visual_progress(now_ms);
+    let interactive = modal_state.is_interactive();
+    let anchor = compute_kanban_anchor_rect(
+        viewport.width_px,
+        viewport.height_px,
+        viewport.right_drawer_width_px,
+    );
+    let target = compute_kanban_target_rect(viewport.width_px, viewport.height_px);
+    let rect = KanbanSheetRect::lerp(anchor, target, progress);
+    let sheet_opacity =
+        (KANBAN_SHEET_MIN_OPACITY + (1.0 - KANBAN_SHEET_MIN_OPACITY) * progress).clamp(0.0, 1.0);
+    let backdrop_rgba = kanban_backdrop_rgba(progress);
+
+    let projected_buddies = buddies_state.controller.project_buddies(controller, now_ms);
+    let mut buddy_sprites: HashMap<SessionId, ImageSource> =
+        HashMap::with_capacity(projected_buddies.len());
+    for buddy in &projected_buddies {
+        if let Some(source) = resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites) {
+            buddy_sprites.insert(buddy.session_id, source);
+        }
+    }
+    for evicted in buddies_state.sprites.drain_droppable_custom_images() {
+        cx.drop_image(evicted, Some(window));
+    }
+
+    let watched_repos = state.watched_repos();
+    let watched_repo_count = watched_repos.len();
+    let show_repo_badge = state.filter != TicketFilter::CurrentRepo || watched_repo_count > 1;
+    let current_repo_label = state.current_repo.as_ref().map_or_else(
+        || "Current Repo".to_string(),
+        |slug| slug.name().to_string(),
+    );
+    let filter = state.filter;
+    let loading = state.loading;
+    let (sync_status_content, sync_retry_button) = render_tickets_sync_status_parts(
+        state,
+        watched_repo_count,
+        now_ms,
+        "kanban-status-retry-button",
+        colors.bg_panel,
+        colors,
+        cx,
+    );
+
+    let mut top_banners = div().flex_shrink_0().flex().flex_col().gap_2();
+    let mut has_top_banners = false;
+    if let Some(config_err) = &state.config_error {
+        top_banners = top_banners.child(render_error_banner(config_err, colors));
+        has_top_banners = true;
+    }
+    if let Some(status_err) = &state.status_error {
+        top_banners = top_banners.child(render_error_banner(status_err, colors));
+        has_top_banners = true;
+    }
+    if let Some(launcher) = &state.dispatch_launcher {
+        top_banners = top_banners.child(render_dispatch_launcher(
+            controller, launcher, "kanban", colors, cx,
+        ));
+        has_top_banners = true;
+    }
+
+    let columns = state.kanban_columns(controller);
+    let total_count = columns.total_count();
+
+    let header = div()
+        .flex_shrink_0()
+        .px_3()
+        .py_2()
+        .border_b_1()
+        .border_color(rgb(colors.border_subtle))
+        .bg(rgb(colors.bg_window))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_primary))
+                        .child("Tickets Board"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .text_xs()
+                        .text_color(rgb(colors.text_muted))
+                        .child(format!("{total_count}")),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(render_filter_pill(
+                            colors,
+                            "kanban-filter-current",
+                            &current_repo_label,
+                            filter == TicketFilter::CurrentRepo,
+                            TicketFilter::CurrentRepo,
+                            false,
+                            cx,
+                        ))
+                        .child(render_filter_pill(
+                            colors,
+                            "kanban-filter-all",
+                            &format!("All ({watched_repo_count})"),
+                            filter != TicketFilter::CurrentRepo,
+                            TicketFilter::AllWatchedRepos,
+                            false,
+                            cx,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .child(sync_status_content)
+                        .when_some(sync_retry_button, |pill, button| pill.child(button)),
+                )
+                .child(
+                    div()
+                        .id("kanban-refresh-button")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                        .tooltip(simple_tooltip_builder("Refresh Tickets (⌘R)", colors))
+                        .text_xs()
+                        .text_color(rgb(colors.text_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, _window, cx| {
+                                cx.stop_propagation();
+                                shell.refresh_tickets(cx);
+                            }),
+                        )
+                        .child(if loading { "Sync…" } else { "↻ Sync" }),
+                )
+                .child(
+                    div()
+                        .id("kanban-close-button")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(rgb(colors.bg_surface))
+                        .border_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .hover(|style| {
+                            style
+                                .bg(rgb(colors.bg_surface_hover))
+                                .border_color(rgb(colors.border_accent))
+                        })
+                        .tooltip(simple_tooltip_builder("Close Board (Esc)", colors))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(rgb(colors.text_secondary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, window, cx| {
+                                cx.stop_propagation();
+                                shell.close_tickets_kanban(window, cx);
+                            }),
+                        )
+                        .child("×")
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(colors.text_muted))
+                                .child("Esc"),
+                        ),
+                ),
+        );
+
+    let columns_row = div()
+        .id("tickets-kanban-columns-scroll")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_x_scroll()
+        .p_3()
+        .flex()
+        .flex_row()
+        .gap_3()
+        .child(render_kanban_column(
+            KanbanColumnDisplay {
+                scroll_id: "kanban-col-frontier",
+                title: "FRONTIER",
+                empty_copy: "No unblocked frontier tickets",
+                accent_color: colors.status_running,
+                allow_dispatch: true,
+                interactive,
+                show_repo_badge,
+                colors,
+                buddy_sprites: &buddy_sprites,
+            },
+            &columns.frontier,
+            controller,
+            cx,
+        ))
+        .child(render_kanban_column(
+            KanbanColumnDisplay {
+                scroll_id: "kanban-col-active",
+                title: "ACTIVE",
+                empty_copy: "No active linked sessions",
+                accent_color: colors.border_accent,
+                allow_dispatch: false,
+                interactive,
+                show_repo_badge,
+                colors,
+                buddy_sprites: &buddy_sprites,
+            },
+            &columns.active,
+            controller,
+            cx,
+        ))
+        .child(render_kanban_column(
+            KanbanColumnDisplay {
+                scroll_id: "kanban-col-needs-human",
+                title: "NEEDS HUMAN",
+                empty_copy: "Nothing waiting on human review",
+                accent_color: colors.status_attention,
+                allow_dispatch: true,
+                interactive,
+                show_repo_badge,
+                colors,
+                buddy_sprites: &buddy_sprites,
+            },
+            &columns.needs_human,
+            controller,
+            cx,
+        ))
+        .child(render_kanban_column(
+            KanbanColumnDisplay {
+                scroll_id: "kanban-col-blocked",
+                title: "BLOCKED",
+                empty_copy: "No blocked tickets",
+                accent_color: colors.status_error,
+                allow_dispatch: false,
+                interactive,
+                show_repo_badge,
+                colors,
+                buddy_sprites: &buddy_sprites,
+            },
+            &columns.blocked,
+            controller,
+            cx,
+        ));
+
+    let sheet = div()
+        .id("tickets-kanban-modal")
+        .occlude()
+        .absolute()
+        .left(px(rect.left_px))
+        .top(px(rect.top_px))
+        .w(px(rect.width_px))
+        .h(px(rect.height_px))
+        .opacity(sheet_opacity)
+        .rounded_lg()
+        .bg(rgb(colors.bg_panel))
+        .border_1()
+        .border_color(rgb(colors.border_accent))
+        .shadow_lg()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_shell, _, _window, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_shell, _, _window, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .child(header)
+        .when(has_top_banners, |container| {
+            container.child(
+                div()
+                    .flex_shrink_0()
+                    .px_3()
+                    .pt_2p5()
+                    .border_b_1()
+                    .border_color(rgb(colors.border_subtle))
+                    .pb_2p5()
+                    .child(top_banners),
+            )
+        })
+        .child(columns_row);
+
+    div()
+        .id("tickets-kanban-backdrop")
+        .occlude()
+        .absolute()
+        .inset_0()
+        .bg(rgba(backdrop_rgba))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.close_tickets_kanban(window, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.close_tickets_kanban(window, cx);
+            }),
+        )
+        .child(sheet)
+}
+
+/// Renders one scrollable Kanban column container with header dot, title, count pill, and stacked Tickets.
+fn render_kanban_column(
+    display: KanbanColumnDisplay<'_>,
+    tickets: &[KanbanTicket],
+    controller: &CockpitController,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let colors = display.colors;
+    let mut body = div()
+        .id(display.scroll_id)
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_2();
+
+    if tickets.is_empty() {
+        body = body.child(
+            div()
+                .px_2()
+                .py_3()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(colors.border_subtle))
+                .text_xs()
+                .text_color(rgb(colors.text_muted))
+                .child(display.empty_copy),
+        );
+    } else {
+        for ticket in tickets {
+            let linked_session = ticket
+                .grouped
+                .linked_session_id
+                .and_then(|session_id| controller.session(session_id));
+            let sprite = ticket
+                .grouped
+                .linked_session_id
+                .and_then(|session_id| display.buddy_sprites.get(&session_id))
+                .cloned();
+            body = body.child(render_kanban_ticket(
+                ticket,
+                linked_session,
+                sprite,
+                display.allow_dispatch,
+                display.interactive,
+                display.show_repo_badge,
+                colors,
+                cx,
+            ));
+        }
+    }
+
+    div()
+        .flex_1()
+        .min_w(px(KANBAN_COLUMN_MIN_WIDTH_PX))
+        .h_full()
+        .min_h_0()
+        .rounded_md()
+        .bg(rgb(colors.bg_window))
+        .border_1()
+        .border_color(rgb(colors.border_subtle))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(
+            div()
+                .flex_shrink_0()
+                .px_2p5()
+                .py_2()
+                .border_b_1()
+                .border_color(rgb(colors.border_subtle))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .size(px(TICKET_STATUS_DOT_PX))
+                                .rounded_full()
+                                .bg(rgb(display.accent_color)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.text_secondary))
+                                .child(display.title),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(rgb(colors.bg_surface))
+                        .text_xs()
+                        .text_color(rgb(colors.text_muted))
+                        .child(format!("{}", tickets.len())),
+                ),
+        )
+        .child(body)
+}
+
+/// Renders one Kanban Ticket tile with metadata badges, live linked-Session Buddy/telemetry row,
+/// upstream `#n` blocker chips, and `Focus` / `Dispatch` / safe `GitHub ↗` action buttons.
+#[allow(clippy::too_many_arguments)]
+fn render_kanban_ticket(
+    ticket: &KanbanTicket,
+    linked_session: Option<&Session>,
+    buddy_sprite: Option<ImageSource>,
+    allow_dispatch: bool,
+    interactive: bool,
+    show_repo_badge: bool,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let record = &ticket.grouped.record;
+    let ticket_id = record.id.clone();
+
+    let mut meta_row = div().flex().items_center().flex_wrap().gap_1().child(
+        div()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(colors.text_muted))
+            .child(format!("#{}", record.number)),
+    );
+
+    if show_repo_badge {
+        meta_row = meta_row.child(
+            div()
+                .px_1()
+                .rounded_sm()
+                .bg(rgb(colors.bg_panel))
+                .text_xs()
+                .text_color(rgb(colors.text_muted))
+                .child(record.repository.name().to_string()),
+        );
+    }
+
+    if record.is_ready_for_agent()
+        && linked_session.is_none()
+        && ticket.grouped.active_blocker_count == 0
+    {
+        meta_row = meta_row.child(
+            div()
+                .px_1()
+                .rounded_sm()
+                .bg(rgb(colors.bg_surface_active))
+                .text_xs()
+                .text_color(rgb(colors.status_running))
+                .child("ready"),
+        );
+    }
+
+    if let Some(triage_label) = human_triage_badge_label(record)
+        && linked_session.is_none()
+    {
+        meta_row = meta_row.child(
+            div()
+                .px_1()
+                .rounded_sm()
+                .bg(rgb(colors.bg_panel))
+                .text_xs()
+                .text_color(rgb(colors.status_attention))
+                .child(triage_label),
+        );
+    }
+
+    if record.sub_issue_total > 0 {
+        meta_row = meta_row.child(
+            div()
+                .px_1()
+                .rounded_sm()
+                .bg(rgb(colors.bg_panel))
+                .text_xs()
+                .text_color(rgb(colors.text_secondary))
+                .child(format!(
+                    "{}/{} sub",
+                    record.sub_issue_completed, record.sub_issue_total
+                )),
+        );
+    }
+
+    if let Some(parent) = record.parent_number {
+        meta_row = meta_row.child(
+            div()
+                .text_xs()
+                .text_color(rgb(colors.text_muted))
+                .child(format!("↳ #{parent}")),
+        );
+    }
+
+    let ticket_border = match linked_session.map(|session| session.status) {
+        Some(SessionStatus::NeedsAttention) => colors.status_attention,
+        Some(SessionStatus::Error) => colors.status_error,
+        Some(SessionStatus::Running | SessionStatus::Stopped) => colors.border_accent,
+        None => colors.border_subtle,
+    };
+
+    let mut ticket_element = div()
+        .id(SharedString::from(format!(
+            "kanban-ticket-{}",
+            ticket_id.as_str()
+        )))
+        .p_2p5()
+        .rounded_md()
+        .bg(rgb(colors.bg_surface))
+        .border_1()
+        .border_color(rgb(ticket_border))
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(meta_row)
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colors.text_primary))
+                .child(record.title.clone()),
+        );
+
+    if let Some(session) = linked_session {
+        let session_dot_color = status_color(session.status, colors);
+        let mut telemetry_row = div().flex().items_center().flex_wrap().gap_1().child(
+            div()
+                .px_1()
+                .rounded_sm()
+                .bg(rgb(colors.bg_panel))
+                .text_xs()
+                .text_color(rgb(colors.text_muted))
+                .child(session.host_id.as_str().to_string()),
+        );
+
+        if let Some(percent) = session.telemetry.context_used_percent {
+            telemetry_row = telemetry_row.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(context_usage_color(
+                        ContextUsageLevel::from_percent(percent),
+                        colors,
+                    )))
+                    .child(format!("{percent}%")),
+            );
+        }
+
+        if let Some(subagents) = session
+            .telemetry
+            .active_subagents
+            .filter(|&count| count > 0)
+        {
+            telemetry_row = telemetry_row.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(colors.border_accent))
+                    .child(format!("⚡{subagents}")),
+            );
+        }
+
+        ticket_element = ticket_element.child(
+            div()
+                .p_1p5()
+                .rounded_sm()
+                .bg(rgb(colors.bg_window))
+                .border_1()
+                .border_color(rgb(colors.border_subtle))
+                .flex()
+                .items_center()
+                .gap_2()
+                .when_some(buddy_sprite, |row, source| {
+                    row.child(
+                        img(source)
+                            .flex_shrink_0()
+                            .size(px(KANBAN_TICKET_BUDDY_SIZE_PX)),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .size(px(TICKET_STATUS_DOT_PX))
+                                        .rounded_full()
+                                        .bg(rgb(session_dot_color)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(colors.text_secondary))
+                                        .child(session.title.clone()),
+                                ),
+                        )
+                        .child(telemetry_row),
+                ),
+        );
+    }
+
+    if !ticket.open_blocker_numbers.is_empty() || ticket.grouped.active_blocker_count > 0 {
+        let mut blocker_row = div().flex().items_center().flex_wrap().gap_1();
+        for &blocker_number in &ticket.open_blocker_numbers {
+            blocker_row = blocker_row.child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(rgb(colors.bg_panel))
+                    .border_1()
+                    .border_color(rgb(colors.border_subtle))
+                    .text_xs()
+                    .text_color(rgb(colors.status_attention))
+                    .child(format!("blocked by #{blocker_number}")),
+            );
+        }
+        let shown = u32::try_from(ticket.open_blocker_numbers.len()).unwrap_or(u32::MAX);
+        if ticket.grouped.active_blocker_count > shown {
+            let remaining = ticket.grouped.active_blocker_count.saturating_sub(shown);
+            let label = if shown == 0 {
+                format!("{remaining} blocked")
+            } else {
+                format!("+{remaining} blocked")
+            };
+            blocker_row = blocker_row.child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(rgb(colors.bg_panel))
+                    .border_1()
+                    .border_color(rgb(colors.border_subtle))
+                    .text_xs()
+                    .text_color(rgb(colors.status_attention))
+                    .child(label),
+            );
+        }
+        ticket_element = ticket_element.child(blocker_row);
+    }
+
+    let safe_url = is_safe_openable_url(&record.url).then(|| record.url.clone());
+    let mut actions_row = div()
+        .pt_1()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_1p5();
+
+    if let Some(url) = safe_url {
+        actions_row = actions_row.child(
+            div()
+                .id(SharedString::from(format!(
+                    "kanban-github-{}",
+                    ticket_id.as_str()
+                )))
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(rgb(colors.bg_panel))
+                .border_1()
+                .border_color(rgb(colors.border_subtle))
+                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                .tooltip(simple_tooltip_builder("Open issue on GitHub", colors))
+                .text_xs()
+                .text_color(rgb(colors.text_secondary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |shell, _, _window, cx| {
+                        cx.stop_propagation();
+                        shell.open_safe_ticket_url(&url, cx);
+                    }),
+                )
+                .child("GitHub ↗"),
+        );
+    } else {
+        actions_row = actions_row.child(div());
+    }
+
+    if linked_session.is_some() {
+        let focus_ticket_id = ticket_id.clone();
+        let focus_button_id = ticket_id.clone();
+        if interactive {
+            ticket_element = ticket_element
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |shell, _, window, cx| {
+                        cx.stop_propagation();
+                        shell.focus_ticket_from_kanban(&focus_ticket_id, window, cx);
+                    }),
+                );
+        }
+        actions_row = actions_row.child(
+            div()
+                .id(SharedString::from(format!(
+                    "kanban-focus-{}",
+                    ticket_id.as_str()
+                )))
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(rgb(colors.bg_surface_active))
+                .border_1()
+                .border_color(rgb(colors.border_accent))
+                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colors.text_primary))
+                .when(interactive, |button| {
+                    button.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, window, cx| {
+                            cx.stop_propagation();
+                            shell.focus_ticket_from_kanban(&focus_button_id, window, cx);
+                        }),
+                    )
+                })
+                .child("Focus"),
+        );
+    } else if allow_dispatch && ticket.grouped.active_blocker_count == 0 {
+        let dispatch_record = record.clone();
+        actions_row = actions_row.child(
+            div()
+                .id(SharedString::from(format!(
+                    "kanban-dispatch-{}",
+                    ticket_id.as_str()
+                )))
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(rgb(colors.accent_primary))
+                .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colors.text_primary))
+                .when(interactive, |button| {
+                    button.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, window, cx| {
+                            cx.stop_propagation();
+                            shell.open_dispatch_launcher(dispatch_record.clone(), window, cx);
+                        }),
+                    )
+                })
+                .child("Dispatch"),
+        );
+    }
+
+    ticket_element.child(actions_row)
 }
 
 #[cfg(test)]
@@ -1364,6 +2770,173 @@ mod tests {
         assert!(state.poll_status_bar_changed_if_visible(true, true, 61_000));
         state.record_repo_synced(&other_repo, 62_000);
         assert!(!state.poll_status_bar_changed_if_visible(true, true, 62_500));
+        Ok(())
+    }
+
+    #[test]
+    fn kanban_modal_state_transitions_and_ease_out_cubic_boundaries() {
+        use super::{
+            KANBAN_CLOSE_DURATION_MS, KANBAN_OPEN_DURATION_MS, KanbanModalState, ease_out_cubic,
+        };
+
+        assert_eq!(KANBAN_OPEN_DURATION_MS, 200);
+        assert_eq!(KANBAN_CLOSE_DURATION_MS, 160);
+        assert_eq!(ease_out_cubic(-1.0), 0.0);
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert!((ease_out_cubic(0.5) - 0.875).abs() < 1e-6);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert_eq!(ease_out_cubic(2.0), 1.0);
+        assert_eq!(ease_out_cubic(f32::NAN), 1.0);
+
+        let mut modal = KanbanModalState::Closed;
+        assert!(!modal.is_visible());
+        assert!(!modal.is_animating());
+        assert_eq!(modal.visual_progress(0), 0.0);
+
+        modal.start_open(1_000);
+        assert!(modal.is_visible());
+        assert!(modal.is_animating());
+        assert_eq!(modal.visual_progress(1_000), 0.0);
+        assert!((modal.visual_progress(1_100) - 0.875).abs() < 1e-6);
+        assert!(!modal.advance(1_199));
+        assert!(modal.is_animating());
+        assert!(modal.advance(1_200));
+        assert_eq!(modal, KanbanModalState::Open);
+        assert!(modal.is_visible());
+        assert!(!modal.is_animating());
+        assert_eq!(modal.visual_progress(1_200), 1.0);
+
+        modal.start_close(2_000);
+        assert!(modal.is_visible());
+        assert!(modal.is_animating());
+        assert_eq!(modal.visual_progress(2_000), 1.0);
+        assert!((modal.visual_progress(2_080) - 0.125).abs() < 1e-6);
+        assert!(!modal.advance(2_159));
+        assert!(modal.is_visible());
+        assert!(modal.advance(2_160));
+        assert_eq!(modal, KanbanModalState::Closed);
+        assert!(!modal.is_visible());
+        assert!(!modal.is_animating());
+        assert_eq!(modal.visual_progress(2_160), 0.0);
+    }
+
+    #[test]
+    fn kanban_modal_state_mid_flight_reversal_and_blur_snap() {
+        use super::KanbanModalState;
+
+        let mut modal = KanbanModalState::Closed;
+        modal.start_open(0);
+        let progress_at_50 = modal.visual_progress(50);
+        assert!(progress_at_50 > 0.5 && progress_at_50 < 0.7);
+
+        modal.start_close(50);
+        assert!(modal.is_animating());
+        assert!((modal.visual_progress(50) - progress_at_50).abs() < 1e-6);
+        let progress_at_80 = modal.visual_progress(80);
+        assert!(progress_at_80 < progress_at_50 && progress_at_80 > 0.0);
+
+        modal.start_open(80);
+        assert!(modal.is_animating());
+        assert!((modal.visual_progress(80) - progress_at_80).abs() < 1e-6);
+        assert!(modal.advance(400));
+        assert_eq!(modal, KanbanModalState::Open);
+
+        modal.start_close(500);
+        assert!(modal.snap_on_blur());
+        assert_eq!(modal, KanbanModalState::Closed);
+        assert!(!modal.snap_on_blur());
+
+        modal.start_open(600);
+        assert!(modal.snap_on_blur());
+        assert_eq!(modal, KanbanModalState::Open);
+        assert!(!modal.snap_on_blur());
+    }
+
+    #[test]
+    fn kanban_sheet_rect_clamps_narrow_viewports_and_interpolates_from_anchor_to_target() {
+        use super::{
+            KanbanSheetRect, compute_kanban_anchor_rect, compute_kanban_target_rect,
+            kanban_backdrop_rgba,
+        };
+
+        let anchor = compute_kanban_anchor_rect(1360.0, 860.0, Some(296.0));
+        let target = compute_kanban_target_rect(1360.0, 860.0);
+        assert!((anchor.left_px - (1360.0 - 296.0)).abs() < 1e-4);
+        assert_eq!(anchor.width_px, 296.0);
+        assert!(target.width_px <= 1280.0 && target.width_px >= 1000.0);
+        assert!(target.left_px >= 28.0);
+        assert!(target.top_px >= 28.0);
+        assert_eq!(KanbanSheetRect::lerp(anchor, target, 0.0), anchor);
+        assert_eq!(KanbanSheetRect::lerp(anchor, target, 1.0), target);
+
+        let mid = KanbanSheetRect::lerp(anchor, target, 0.5);
+        assert!((mid.width_px - (anchor.width_px + target.width_px) * 0.5).abs() < 1e-4);
+
+        let narrow_target = compute_kanban_target_rect(360.0, 260.0);
+        assert!(narrow_target.left_px >= 0.0);
+        assert!(narrow_target.top_px >= 0.0);
+        assert!(narrow_target.left_px + narrow_target.width_px <= 360.0 + 1e-4);
+        assert!(narrow_target.top_px + narrow_target.height_px <= 260.0 + 1e-4);
+
+        let fallback_anchor = compute_kanban_anchor_rect(1360.0, 860.0, None);
+        assert!(fallback_anchor.left_px > 900.0);
+        assert!(fallback_anchor.left_px + fallback_anchor.width_px <= 1360.0);
+
+        let degenerate = compute_kanban_target_rect(f32::NAN, -20.0);
+        assert!(degenerate.left_px.is_finite() && degenerate.width_px.is_finite());
+        assert!(degenerate.width_px > 0.0 && degenerate.height_px > 0.0);
+
+        assert_eq!(kanban_backdrop_rgba(0.0), 0x0000_0000);
+        assert_eq!(kanban_backdrop_rgba(1.0), 0x0000_0080);
+        assert!(kanban_backdrop_rgba(0.5) > 0 && kanban_backdrop_rgba(0.5) < 0x0000_0080);
+        assert_eq!(kanban_backdrop_rgba(f32::NAN), 0x0000_0000);
+    }
+
+    #[test]
+    fn kanban_columns_cache_reuses_projection_and_invalidates_on_live_session_status_change()
+    -> Result<(), CoreError> {
+        use code_buddy_core::{CockpitController, Host, SessionStatus, TicketRecord, TicketState};
+
+        let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
+        let session_id =
+            controller.create_session(&HostId::new("mbp"), "Issue #103".into(), None)?;
+        let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+        let ticket_id = repo.ticket_id(103);
+        let record = TicketRecord {
+            id: ticket_id.clone(),
+            repository: repo.clone(),
+            number: 103,
+            title: "Kanban board".into(),
+            url: "https://github.com/constdecimalserrno/code-buddy/issues/103".into(),
+            body: String::new(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            is_open: true,
+            parent_number: None,
+            sub_issue_total: 0,
+            sub_issue_completed: 0,
+            open_blocker_count: 0,
+            blocked_by_numbers: Vec::new(),
+        };
+        controller.sync_tickets(vec![record.to_domain_ticket(TicketState::Frontier, None)]);
+        controller.link_session_to_ticket(session_id, ticket_id, None)?;
+
+        let mut state = TicketsPanelState::new(TicketsConfig::default(), None);
+        state.records.push(record);
+        state.rebuild_grouped(&controller);
+
+        {
+            let columns = state.kanban_columns(&controller);
+            assert_eq!(columns.active.len(), 1);
+            assert!(columns.needs_human.is_empty());
+        }
+
+        controller.set_session_status(session_id, SessionStatus::NeedsAttention)?;
+        {
+            let columns = state.kanban_columns(&controller);
+            assert!(columns.active.is_empty());
+            assert_eq!(columns.needs_human.len(), 1);
+        }
         Ok(())
     }
 }
