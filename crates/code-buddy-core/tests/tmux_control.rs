@@ -242,13 +242,117 @@ fn stateful_passthrough_unwrapper_handles_split_chunks_and_raw_osc_7501() {
     let mut unwrapper = TmuxPassthroughUnwrapper::new();
     let mut reassembled = Vec::new();
     for chunk in wrapped.chunks(4) {
-        reassembled.extend_from_slice(&unwrapper.feed(chunk));
+        reassembled.extend_from_slice(&unwrapper.feed(chunk.to_vec()));
     }
     reassembled.extend_from_slice(&unwrapper.flush());
     assert_eq!(reassembled, b"before\x1b]7501;blocked\x1b\\after".to_vec());
 
     let raw = b"\x1b]7501;working\x07plain";
     assert_eq!(unwrap_tmux_passthrough_sequences(raw), raw.to_vec());
+}
+
+#[test]
+fn passthrough_unwrapper_returns_owned_buffer_without_reallocation_when_no_wrapper_exists() {
+    let mut unwrapper = TmuxPassthroughUnwrapper::new();
+
+    let plain = vec![b'a'; 257];
+    let plain_ptr = plain.as_ptr();
+    let plain_out = unwrapper.feed(plain);
+    assert_eq!(plain_out.as_ptr(), plain_ptr);
+    assert_eq!(plain_out.len(), 257);
+
+    let dense_sgr = b"\x1b[1;38;2;122;184;255mCompiling code-buddy-core\x1b[0m across 128 bytes of ANSI escape runs \x1b[32mok\x1b[0m\r\n".to_vec();
+    let sgr_ptr = dense_sgr.as_ptr();
+    let sgr_out = unwrapper.feed(dense_sgr);
+    assert_eq!(sgr_out.as_ptr(), sgr_ptr);
+
+    let trailing_prefix = b"plain output before split\x1bPtm".to_vec();
+    let first = unwrapper.feed(trailing_prefix);
+    assert_eq!(first, b"plain output before split");
+    let second = unwrapper.feed(b"ux;\x1b\x1b]133;A\x07\x1b\\done".to_vec());
+    assert_eq!(second, b"\x1b]133;A\x07done");
+    assert!(unwrapper.flush().is_empty());
+}
+
+#[test]
+fn octal_decoder_roundtrips_all_256_bytes_across_long_literal_runs_and_rejects_boundaries()
+-> Result<(), TmuxProtocolError> {
+    let mut encoded = Vec::new();
+    let mut expected = Vec::new();
+    for byte in 0u8..=255u8 {
+        let prefix_len = usize::from(byte % 70);
+        encoded.extend(std::iter::repeat_n(b'A', prefix_len));
+        expected.extend(std::iter::repeat_n(b'A', prefix_len));
+        encoded.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+        expected.push(byte);
+    }
+    encoded.extend(std::iter::repeat_n(b'Z', 133));
+    expected.extend(std::iter::repeat_n(b'Z', 133));
+
+    assert_eq!(decode_tmux_octal_bytes(&encoded)?, expected);
+    assert_eq!(decode_tmux_octal_bytes(&[b'p'; 200])?, vec![b'p'; 200]);
+
+    for bad in [
+        &b"\\"[..],
+        &b"\\0"[..],
+        &b"\\01"[..],
+        &b"\\400"[..],
+        &b"\\777"[..],
+        &b"\\080"[..],
+        &b"\\008"[..],
+        &b"\\0/0"[..],
+        &b"\\0:0"[..],
+        &b"abc\\378def"[..],
+    ] {
+        assert!(
+            matches!(
+                decode_tmux_octal_bytes(bad),
+                Err(TmuxProtocolError::InvalidOctalEscape { .. })
+            ),
+            "expected InvalidOctalEscape for {bad:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn parser_enforces_exact_line_limit_and_recovers_across_split_and_zero_copy_chunks()
+-> Result<(), TmuxProtocolError> {
+    const LIMIT: usize = 1024 * 1024;
+    let mut parser = TmuxControlParser::new();
+
+    let mut exact_line = b"%output %0 ".to_vec();
+    exact_line.extend(std::iter::repeat_n(b'q', LIMIT - exact_line.len()));
+    exact_line.push(b'\n');
+    let events = parser.feed(&exact_line)?;
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        TmuxControlEvent::Output { pane_id, bytes } if pane_id == "%0" && bytes.len() == LIMIT - 11
+    ));
+
+    let split_prefix = &exact_line[..512_000];
+    let split_suffix = &exact_line[512_000..];
+    assert!(parser.feed(split_prefix)?.is_empty());
+    let split_events = parser.feed(split_suffix)?;
+    assert_eq!(split_events, events);
+
+    let mut over_with_nl = vec![b'x'; LIMIT + 1];
+    over_with_nl.push(b'\n');
+    assert_eq!(
+        parser.feed(&over_with_nl),
+        Err(TmuxProtocolError::LineTooLong { max_bytes: LIMIT })
+    );
+
+    let recovered = parser.feed(b"%output %1 ok\\012\n")?;
+    assert_eq!(
+        recovered,
+        vec![TmuxControlEvent::Output {
+            pane_id: "%1".into(),
+            bytes: b"ok\n".to_vec(),
+        }]
+    );
+    Ok(())
 }
 
 #[test]

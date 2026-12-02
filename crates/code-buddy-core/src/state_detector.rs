@@ -1,5 +1,6 @@
 use crate::domain::SessionStatus;
 use crate::session_backend::SessionProcessLiveness;
+use crate::simd;
 use crate::terminal::{
     ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent, TerminalEvent,
     TerminalProgressState,
@@ -27,6 +28,8 @@ const MAX_CONTROL_SEQUENCE_BYTES: usize = 8_192;
 const MAX_PROGRESS_PERCENT: u8 = 100;
 /// ASCII Escape byte (`ESC`).
 const ASCII_ESC: u8 = 0x1B;
+/// Exclusive upper bound of ASCII C0 control characters (`0x00..0x20`).
+const ASCII_CONTROL_LIMIT: u8 = 0x20;
 /// ASCII Bell byte (`BEL`), used both as standalone bell and as an OSC terminator.
 const ASCII_BEL: u8 = 0x07;
 /// ASCII Cancel byte (`CAN`), which aborts an in-progress control sequence per ECMA-48.
@@ -85,8 +88,80 @@ impl OscSignalScanner {
 
     /// Feeds bytes while capping nested `tmux` DCS passthrough recursion at `depth`.
     fn feed_with_depth(&mut self, bytes: &[u8], out_events: &mut Vec<TerminalEvent>, depth: u8) {
-        for &byte in bytes {
-            self.step_byte(byte, out_events, depth);
+        let mut cursor = 0usize;
+        while cursor < bytes.len() {
+            match self.state {
+                ScannerState::Ground => {
+                    let Some(rel) = simd::find_any_of_2(&bytes[cursor..], ASCII_ESC, ASCII_BEL)
+                    else {
+                        break;
+                    };
+                    cursor += rel;
+                    if bytes[cursor] == ASCII_ESC {
+                        self.state = ScannerState::Escape;
+                    } else {
+                        out_events.push(TerminalEvent::Bell);
+                    }
+                    cursor += 1;
+                }
+                ScannerState::Osc => {
+                    let remaining = &bytes[cursor..];
+                    match simd::find_lt_u8(remaining, ASCII_CONTROL_LIMIT) {
+                        Some(rel) => {
+                            self.append_control_bytes(&remaining[..rel], ScannerState::IgnoredOsc);
+                            cursor += rel;
+                            self.step_byte(bytes[cursor], out_events, depth);
+                            cursor += 1;
+                        }
+                        None => {
+                            self.append_control_bytes(remaining, ScannerState::IgnoredOsc);
+                            break;
+                        }
+                    }
+                }
+                ScannerState::Dcs => {
+                    let remaining = &bytes[cursor..];
+                    match simd::find_lt_u8(remaining, ASCII_CONTROL_LIMIT) {
+                        Some(rel) => {
+                            self.append_control_bytes(&remaining[..rel], ScannerState::IgnoredDcs);
+                            cursor += rel;
+                            self.step_byte(bytes[cursor], out_events, depth);
+                            cursor += 1;
+                        }
+                        None => {
+                            self.append_control_bytes(remaining, ScannerState::IgnoredDcs);
+                            break;
+                        }
+                    }
+                }
+                ScannerState::IgnoredOsc | ScannerState::IgnoredDcs => {
+                    let Some(rel) = simd::find_lt_u8(&bytes[cursor..], ASCII_CONTROL_LIMIT) else {
+                        break;
+                    };
+                    cursor += rel;
+                    self.step_byte(bytes[cursor], out_events, depth);
+                    cursor += 1;
+                }
+                ScannerState::Escape
+                | ScannerState::OscEscape
+                | ScannerState::DcsEscape
+                | ScannerState::IgnoredOscEscape
+                | ScannerState::IgnoredDcsEscape => {
+                    self.step_byte(bytes[cursor], out_events, depth);
+                    cursor += 1;
+                }
+            }
+        }
+    }
+
+    /// Appends plain control payload bytes to `self.buffer` or switches to `ignored_state` on cap overflow.
+    fn append_control_bytes(&mut self, slice: &[u8], ignored_state: ScannerState) {
+        let remaining_cap = MAX_CONTROL_SEQUENCE_BYTES.saturating_sub(self.buffer.len());
+        if slice.len() <= remaining_cap {
+            self.buffer.extend_from_slice(slice);
+        } else {
+            self.buffer.clear();
+            self.state = ignored_state;
         }
     }
 
@@ -270,13 +345,17 @@ impl OscSignalScanner {
         let mut unwrapped = Vec::with_capacity(escaped_inner.len());
         let mut index = 0;
         while index < escaped_inner.len() {
-            if escaped_inner[index] == ASCII_ESC && escaped_inner.get(index + 1) == Some(&ASCII_ESC)
-            {
-                unwrapped.push(ASCII_ESC);
-                index += 2;
+            let Some(rel_esc) = simd::find_byte(&escaped_inner[index..], ASCII_ESC) else {
+                unwrapped.extend_from_slice(&escaped_inner[index..]);
+                break;
+            };
+            let esc_pos = index + rel_esc;
+            unwrapped.extend_from_slice(&escaped_inner[index..esc_pos]);
+            unwrapped.push(ASCII_ESC);
+            if escaped_inner.get(esc_pos + 1) == Some(&ASCII_ESC) {
+                index = esc_pos + 2;
             } else {
-                unwrapped.push(escaped_inner[index]);
-                index += 1;
+                index = esc_pos + 1;
             }
         }
 

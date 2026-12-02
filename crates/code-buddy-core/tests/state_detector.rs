@@ -2,10 +2,10 @@
 
 use code_buddy_core::{
     CockpitRuntime, CoreError, FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, Host, HostId, KeyModifiers,
-    OSC_7501_CAPABILITY_RESPONSE, POST_ENTER_GRACE_MS, ProgramStatusEvent, ProgramStatusState,
-    SILENCE_DEBOUNCE_MS, SessionProcessLiveness, SessionStateDetector, SessionStatus,
-    ShellIntegrationEvent, SimSessionBackend, SimTerminalBackend, TerminalBackend, TerminalEvent,
-    TerminalKeyInput, TerminalProgressState, TerminalSize,
+    OSC_7501_CAPABILITY_RESPONSE, OscSignalScanner, POST_ENTER_GRACE_MS, ProgramStatusEvent,
+    ProgramStatusState, SILENCE_DEBOUNCE_MS, SessionProcessLiveness, SessionStateDetector,
+    SessionStatus, ShellIntegrationEvent, SimSessionBackend, SimTerminalBackend, TerminalBackend,
+    TerminalEvent, TerminalKeyInput, TerminalProgressState, TerminalSize,
 };
 
 fn build_sim_runtime() -> Result<CockpitRuntime<SimSessionBackend, SimTerminalBackend>, CoreError> {
@@ -630,4 +630,94 @@ fn runtime_isolates_focus_write_failures_and_tracks_window_blur_unread_count()
     assert_eq!(runtime.focus_next_attention_session(), Some(codex));
     assert_eq!(runtime.controller().active_session_id(), Some(codex));
     Ok(())
+}
+
+#[test]
+fn osc_signal_scanner_matches_byte_by_byte_across_chunk_boundaries_and_caps() {
+    let mut stream = Vec::new();
+    stream.extend(std::iter::repeat_n(b'A', 137));
+    stream.extend_from_slice("UTF-8 漢字 🚀 ".as_bytes());
+    stream.push(0x07);
+    stream.extend_from_slice(b"\x1b[38;2;122;184;255mcolored\x1b[0m");
+    stream.extend(std::iter::repeat_n(b'B', 95));
+    stream.extend_from_slice(b"\x1b]133;A\x07\x1b]9;tab\tinside\x07");
+    stream.extend_from_slice(b"\x1b]9;aborted_by_can\x18still_ground\x07");
+    stream.extend_from_slice(b"\x1b]9;aborted_by_sub\x1a\x1b]133;C\x1b\\");
+    stream.extend_from_slice(b"\x1b]9;aborted_by_nl\n\x1b]9;after_nl\x07");
+
+    let mut exact_cap = b"\x1b]9;".to_vec();
+    exact_cap.extend(std::iter::repeat_n(b'x', 8_192 - 2));
+    exact_cap.push(0x07);
+    stream.extend_from_slice(&exact_cap);
+
+    let mut over_cap = b"\x1b]9;".to_vec();
+    over_cap.extend(std::iter::repeat_n(b'y', 8_192 - 1));
+    over_cap.push(0x07);
+    stream.extend_from_slice(&over_cap);
+
+    let mut exact_dcs = b"\x1bPtmux;\x1b\x1b]9;".to_vec();
+    exact_dcs.extend(std::iter::repeat_n(b'z', 8_192 - 12));
+    exact_dcs.extend_from_slice(b"\x07\x1b\\");
+    stream.extend_from_slice(&exact_dcs);
+
+    let mut over_dcs = b"\x1bPtmux;\x1b\x1b]9;".to_vec();
+    over_dcs.extend(std::iter::repeat_n(b'w', 8_192));
+    over_dcs.extend_from_slice(b"\x07\x1b\\");
+    stream.extend_from_slice(&over_dcs);
+
+    stream.extend_from_slice(b"\x1bPignored_dcs_with_can\x18\x07");
+    stream.extend_from_slice(
+        b"\x1bPtmux;\x1b\x1b]7501;state=done:msg=YWxsIGdvb2Q=\x1b\x1b\\\x1b\\\x1b]133;D;0\x07",
+    );
+
+    let mut reference_scanner = OscSignalScanner::new();
+    let mut expected = Vec::new();
+    for &byte in &stream {
+        reference_scanner.feed(&[byte], &mut expected);
+    }
+
+    assert!(expected.iter().any(|ev| matches!(
+        ev,
+        TerminalEvent::DesktopNotification { body, .. } if body.len() == 8_190
+    )));
+    assert!(!expected.iter().any(|ev| matches!(
+        ev,
+        TerminalEvent::DesktopNotification { body, .. } if body.starts_with('y')
+    )));
+    assert!(expected.iter().any(|ev| matches!(
+        ev,
+        TerminalEvent::DesktopNotification { body, .. } if body.starts_with('z')
+    )));
+    assert!(!expected.iter().any(|ev| matches!(
+        ev,
+        TerminalEvent::DesktopNotification { body, .. } if body.starts_with('w')
+    )));
+
+    for chunk_size in [
+        1,
+        2,
+        3,
+        7,
+        15,
+        16,
+        17,
+        31,
+        32,
+        63,
+        64,
+        65,
+        128,
+        4_096,
+        stream.len(),
+    ] {
+        let mut scanner = OscSignalScanner::new();
+        let mut actual = Vec::new();
+        for chunk in stream.chunks(chunk_size) {
+            scanner.feed(chunk, &mut actual);
+        }
+        assert_eq!(
+            actual, expected,
+            "OscSignalScanner diverged at chunk_size={chunk_size}"
+        );
+    }
 }
