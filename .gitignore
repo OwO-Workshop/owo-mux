@@ -17,3 +17,6 @@
 
 # Pull-only release play-kit (built by scripts/ship.sh)
 play-kit/
+
+# Packaged macOS .app / .dmg release artifacts (built by scripts/package-dmg.sh)
+dist/
