@@ -527,23 +527,52 @@ pub(crate) fn render_sidebar_panel(
                 )
                 .child(
                     div()
-                        .id("new-session-button")
-                        .px_2p5()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(colors.accent_primary))
-                        .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(colors.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, window, cx| {
-                                shell.spawn_new_session(window, cx);
-                            }),
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .id("new-session-button")
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(colors.accent_primary))
+                                .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text_primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        shell.spawn_new_session(window, cx);
+                                    }),
+                                )
+                                .child("+ New"),
                         )
-                        .child("+ New"),
+                        .child(
+                            div()
+                                .id("sidebar-collapse-button")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(colors.bg_surface))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle))
+                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text_secondary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.toggle_sidebar_panel(window, cx);
+                                    }),
+                                )
+                                .child("«"),
+                        ),
                 ),
         )
         .when(!remote_hosts.is_empty(), |el| {

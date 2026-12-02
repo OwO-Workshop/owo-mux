@@ -271,6 +271,11 @@ impl ArtifactPanelHost {
         self.desired_visible
     }
 
+    /// Invalidates cached `WKWebView` bounds so the next GPUI layout pass issues an authoritative `set_bounds` call.
+    pub fn invalidate_bounds(&mut self) {
+        self.synced_bounds = None;
+    }
+
     /// Shows or hides the mounted native `WKWebView` without destroying the active Artifact or server.
     ///
     /// Hiding immediately calls `webview.set_visible(false)` so the native `NSView` never bleeds
@@ -1079,6 +1084,21 @@ mod tests {
         assert_eq!(host.active_artifact(), None);
         assert_eq!(host.active_url(), None);
         assert_eq!(host.revision(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn invalidate_bounds_clears_cached_webview_bounds_without_dropping_active_artifact()
+    -> Result<(), ArtifactError> {
+        let mut host = ArtifactPanelHost::new();
+        host.open_user_input("https://localhost:3000/preview")?;
+        host.synced_bounds = WebViewBounds::from_logical(680.0, 56.0, 680.0, 804.0);
+        assert!(host.synced_bounds.is_some());
+
+        host.invalidate_bounds();
+        assert_eq!(host.synced_bounds, None);
+        assert_eq!(host.active_url(), Some("https://localhost:3000/preview"));
+        assert!(host.is_visible());
         Ok(())
     }
 
