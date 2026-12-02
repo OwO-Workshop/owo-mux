@@ -3,8 +3,10 @@ use std::sync::Arc;
 
 use code_buddy_core::{
     CockpitController, DispatchPlan, DispatchRequest, GroupedTicket, GroupedTickets, HostId,
-    HostKind, RepoSlug, ThemeColors, TicketFilter, TicketId, TicketRecord, TicketSource,
-    TicketsConfig, group_tickets, merge_watched_repos, plan_worktree_dispatch,
+    HostKind, RelativeSyncAgeBucket, RepoSlug, TICKET_SPINNER_FRAME_DURATION_MS, ThemeColors,
+    TicketFilter, TicketId, TicketRecord, TicketSource, TicketSyncPhase, TicketsConfig,
+    TicketsStatusBarInput, TicketsStatusTone, group_tickets, merge_watched_repos,
+    plan_worktree_dispatch, project_tickets_status_bar, relative_sync_age_bucket,
 };
 use gpui::{Context, MouseButton, SharedString, Task, div, prelude::*, px, rgb};
 
@@ -129,6 +131,18 @@ pub(crate) struct TicketsPanelState {
     pub cached_grouped: GroupedTickets,
     /// `true` while a full `refresh_tickets` background sweep is executing.
     pub refresh_in_flight: bool,
+    /// Current lifecycle phase of repo discovery and Ticket fetching for the status bar and `TicketsStateSnapshot`.
+    pub sync_phase: TicketSyncPhase,
+    /// Monotonic millisecond timestamp of the most recent completed Ticket sync across any repository.
+    pub last_synced_at_ms: Option<u64>,
+    /// Per-repository monotonic millisecond timestamp of the most recent successful `list_open` fetch.
+    pub repo_last_synced_ms: HashMap<RepoSlug, u64>,
+    /// Wrapping monotonic sweep generation incremented on every `refresh_tickets` call so superseded sweeps abort cleanly.
+    pub refresh_sweep_generation: u64,
+    /// Last rendered 4 Hz spinner frame step while syncing, preventing redundant repaints between frames.
+    last_status_spinner_step: Option<u64>,
+    /// Last rendered coarse relative-age bucket when idle, preventing redundant repaints between bucket boundaries.
+    last_status_age_bucket: Option<RelativeSyncAgeBucket>,
     /// Derived loading indicator shown on the Sync button during refresh, auto-fetch, or active-Session lookup.
     pub loading: bool,
     /// Persistent error from parsing `~/.config/code-buddy/config.toml` (never wiped by refresh).
@@ -165,6 +179,12 @@ impl TicketsPanelState {
             records: Vec::new(),
             cached_grouped: GroupedTickets::default(),
             refresh_in_flight: false,
+            sync_phase: TicketSyncPhase::Idle,
+            last_synced_at_ms: None,
+            repo_last_synced_ms: HashMap::new(),
+            refresh_sweep_generation: 0,
+            last_status_spinner_step: None,
+            last_status_age_bucket: None,
             loading: false,
             config_error,
             status_error: None,
@@ -183,15 +203,96 @@ impl TicketsPanelState {
         generation
     }
 
-    /// Recomputes `loading` from full refresh, per-repo auto-fetch, and active-session lookup state.
+    /// Recomputes `loading` and non-sweep `sync_phase` from full refresh, per-repo auto-fetch, and active-session lookup state.
     pub(crate) fn update_loading_flag(&mut self, active_lookup_key: Option<&(HostId, String)>) {
         let active_lookup_in_flight =
             active_lookup_key.is_some_and(|key| self.in_flight_dir_lookups.contains(key));
+        let discovering_current_repo = self.filter == TicketFilter::CurrentRepo
+            && self.current_repo.is_none()
+            && active_lookup_in_flight;
         self.loading = self.refresh_in_flight
             || !self.in_flight_repo_fetches.is_empty()
-            || (self.filter == TicketFilter::CurrentRepo
-                && self.current_repo.is_none()
-                && active_lookup_in_flight);
+            || discovering_current_repo;
+        if !self.refresh_in_flight {
+            self.sync_phase = if let Some(repo) = self.in_flight_repo_fetches.iter().next().cloned()
+            {
+                TicketSyncPhase::SyncingRepo { repo }
+            } else if discovering_current_repo {
+                TicketSyncPhase::DiscoveringRepos { target_count: 1 }
+            } else {
+                TicketSyncPhase::Idle
+            };
+        }
+    }
+
+    /// Returns `true` when at least one configured or discovered repository is watched without heap allocations.
+    pub(crate) fn has_watched_repos(&self) -> bool {
+        !self.config.watched_repos.is_empty()
+            || !self.local_discovered_repo_paths.is_empty()
+            || !self.discovered_repos.is_empty()
+            || self.current_repo.is_some()
+    }
+
+    /// Returns `true` while any discovery, sweep, or single-repo Ticket fetch is active.
+    pub(crate) fn is_syncing(&self) -> bool {
+        self.sync_phase.is_syncing() || self.loading
+    }
+
+    /// Records a successful fetch for `repo` at monotonic timestamp `now_ms`, updating per-repo and aggregate freshness.
+    pub(crate) fn record_repo_synced(&mut self, repo: &RepoSlug, now_ms: u64) {
+        self.fetched_repos.insert(repo.clone());
+        self.repo_last_synced_ms.insert(repo.clone(), now_ms);
+        self.last_synced_at_ms = Some(now_ms);
+        if self.filter != TicketFilter::CurrentRepo || self.current_repo.as_ref() == Some(repo) {
+            self.last_status_age_bucket = Some(RelativeSyncAgeBucket::JustNow);
+        }
+    }
+
+    /// Returns the effective last-synced monotonic timestamp for the active scope (`CurrentRepo` uses that repo's timestamp).
+    pub(crate) fn effective_last_synced_at_ms(&self) -> Option<u64> {
+        if self.filter == TicketFilter::CurrentRepo
+            && let Some(repo) = &self.current_repo
+        {
+            return self.repo_last_synced_ms.get(repo).copied();
+        }
+        self.last_synced_at_ms
+    }
+
+    /// Returns `true` only when the visible Tickets status bar needs a repaint for a 4 Hz spinner frame or coarse age boundary.
+    pub(crate) fn poll_status_bar_changed_if_visible(
+        &mut self,
+        window_is_active: bool,
+        tickets_visible: bool,
+        now_ms: u64,
+    ) -> bool {
+        if !window_is_active || !tickets_visible {
+            return false;
+        }
+        if self.sync_phase.is_syncing() {
+            self.last_status_age_bucket = None;
+            let step = now_ms / TICKET_SPINNER_FRAME_DURATION_MS;
+            if self.last_status_spinner_step != Some(step) {
+                self.last_status_spinner_step = Some(step);
+                return true;
+            }
+            return false;
+        }
+        self.last_status_spinner_step = None;
+        if self.status_error.is_some() {
+            self.last_status_age_bucket = None;
+            return false;
+        }
+        let Some(synced_at_ms) = self.effective_last_synced_at_ms() else {
+            self.last_status_age_bucket = None;
+            return false;
+        };
+        let bucket = relative_sync_age_bucket(synced_at_ms, now_ms);
+        if self.last_status_age_bucket != Some(bucket) {
+            self.last_status_age_bucket = Some(bucket);
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns whether the Enter-to-go Dispatch launcher is currently open.
@@ -275,11 +376,12 @@ impl TicketsPanelState {
     }
 }
 
-/// Renders the Tickets tab body (filter bar, Sync button, and scrollable Frontier / Active / Blocked sections)
-/// inside the unified right-hand drawer.
+/// Renders the Tickets tab body (filter bar, Sync button, scrollable Frontier / Active / Blocked sections,
+/// and compact pinned live sync status footer) inside the unified right-hand drawer.
 pub(crate) fn render_tickets_tab_content(
     controller: &CockpitController,
     state: &TicketsPanelState,
+    now_ms: u64,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -452,10 +554,119 @@ pub(crate) fn render_tickets_tab_content(
                                 shell.refresh_tickets(cx);
                             }),
                         )
-                        .child(if state.loading { "Sync…" } else { "↻" }),
+                        .child(if state.loading { "Sync…" } else { "↻ Sync" }),
                 ),
         )
         .child(content)
+        .child(render_tickets_status_bar(
+            state,
+            watched_repos.len(),
+            now_ms,
+            colors,
+            cx,
+        ))
+}
+
+/// Renders the compact pinned bottom footer showing live sync phase/spinner, coarse relative age + scope, or classified error + `Retry`.
+fn render_tickets_status_bar(
+    state: &TicketsPanelState,
+    watched_repo_count: usize,
+    now_ms: u64,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let status = project_tickets_status_bar(&TicketsStatusBarInput {
+        phase: &state.sync_phase,
+        last_synced_at_ms: state.effective_last_synced_at_ms(),
+        now_ms,
+        status_error: state.status_error.as_deref(),
+        filter: state.filter,
+        current_repo: state.current_repo.as_ref(),
+        watched_repo_count,
+    });
+
+    let dot_color = match status.tone {
+        TicketsStatusTone::Syncing => colors.border_accent,
+        TicketsStatusTone::Healthy => colors.status_running,
+        TicketsStatusTone::Idle => colors.status_stopped,
+        TicketsStatusTone::Error(_) => colors.status_error,
+    };
+    let text_color = match status.tone {
+        TicketsStatusTone::Error(_) => colors.status_error,
+        TicketsStatusTone::Syncing => colors.text_secondary,
+        TicketsStatusTone::Healthy | TicketsStatusTone::Idle => colors.text_muted,
+    };
+
+    let indicator = if let Some(spinner) = status.spinner_glyph {
+        div()
+            .flex_shrink_0()
+            .text_xs()
+            .text_color(rgb(colors.border_accent))
+            .child(spinner)
+            .into_any_element()
+    } else {
+        div()
+            .flex_shrink_0()
+            .size(px(TICKET_STATUS_DOT_PX))
+            .rounded_full()
+            .bg(rgb(dot_color))
+            .into_any_element()
+    };
+
+    div()
+        .id("tickets-status-bar")
+        .flex_shrink_0()
+        .px_2p5()
+        .py_1p5()
+        .border_t_1()
+        .border_color(rgb(colors.border_subtle))
+        .bg(rgb(colors.bg_panel))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(indicator)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(text_color))
+                        .truncate()
+                        .child(status.label),
+                ),
+        )
+        .when(status.show_retry, |el| {
+            el.child(
+                div()
+                    .id("tickets-status-retry-button")
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(colors.bg_surface))
+                    .border_1()
+                    .border_color(rgb(colors.status_error))
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(colors.status_error))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, _, _window, cx| {
+                            cx.stop_propagation();
+                            shell.refresh_tickets(cx);
+                        }),
+                    )
+                    .child("Retry"),
+            )
+        })
 }
 
 /// Renders a bordered error banner inside the Tickets Panel for config or `gh` sync errors.
@@ -1028,7 +1239,10 @@ fn render_dispatch_launcher(
 
 #[cfg(test)]
 mod tests {
-    use code_buddy_core::{CoreError, HostId, RepoSlug, TicketFilter, TicketsConfig};
+    use code_buddy_core::{
+        CoreError, HostId, RepoSlug, TICKET_SPINNER_FRAME_DURATION_MS, TicketFilter,
+        TicketSyncPhase, TicketsConfig,
+    };
 
     use super::TicketsPanelState;
 
@@ -1069,10 +1283,87 @@ mod tests {
         state.in_flight_dir_lookups.insert(active_key.clone());
         state.update_loading_flag(Some(&active_key));
         assert!(state.loading);
+        assert_eq!(
+            state.sync_phase,
+            TicketSyncPhase::DiscoveringRepos { target_count: 1 }
+        );
 
         state.current_repo = Some(RepoSlug::parse("constdecimalserrno/a")?);
         state.update_loading_flag(Some(&active_key));
         assert!(!state.loading);
+        assert_eq!(state.sync_phase, TicketSyncPhase::Idle);
+        assert!(state.has_watched_repos());
+        Ok(())
+    }
+
+    #[test]
+    fn effective_last_synced_at_ms_tracks_current_repo_freshness_independently()
+    -> Result<(), CoreError> {
+        let mut state = TicketsPanelState::new(TicketsConfig::default(), None);
+        let repo_a = RepoSlug::parse("constdecimalserrno/alpha")?;
+        let repo_b = RepoSlug::parse("constdecimalserrno/beta")?;
+
+        state.record_repo_synced(&repo_a, 10_000);
+        assert_eq!(state.effective_last_synced_at_ms(), Some(10_000));
+
+        state.filter = TicketFilter::CurrentRepo;
+        state.current_repo = Some(repo_b.clone());
+        assert_eq!(state.effective_last_synced_at_ms(), None);
+
+        state.current_repo = Some(repo_a);
+        assert_eq!(state.effective_last_synced_at_ms(), Some(10_000));
+
+        state.record_repo_synced(&repo_b, 25_000);
+        state.current_repo = Some(repo_b);
+        assert_eq!(state.effective_last_synced_at_ms(), Some(25_000));
+        state.filter = TicketFilter::AllWatchedRepos;
+        assert_eq!(state.effective_last_synced_at_ms(), Some(25_000));
+        Ok(())
+    }
+
+    #[test]
+    fn poll_status_bar_changed_repaints_only_when_visible_and_on_frame_or_bucket_change()
+    -> Result<(), CoreError> {
+        let mut state = TicketsPanelState::new(TicketsConfig::default(), None);
+        let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+
+        state.sync_phase = TicketSyncPhase::SyncingRepos {
+            completed: 0,
+            total: 2,
+            current_repo: Some(repo.clone()),
+        };
+        assert!(!state.poll_status_bar_changed_if_visible(false, true, 0));
+        assert!(!state.poll_status_bar_changed_if_visible(true, false, 0));
+        assert!(state.poll_status_bar_changed_if_visible(true, true, 0));
+        assert!(!state.poll_status_bar_changed_if_visible(
+            true,
+            true,
+            TICKET_SPINNER_FRAME_DURATION_MS - 1
+        ));
+        assert!(state.poll_status_bar_changed_if_visible(
+            true,
+            true,
+            TICKET_SPINNER_FRAME_DURATION_MS
+        ));
+
+        state.sync_phase = TicketSyncPhase::Idle;
+        state.record_repo_synced(&repo, 1_000);
+        assert!(!state.poll_status_bar_changed_if_visible(true, true, 1_500));
+        assert!(!state.poll_status_bar_changed_if_visible(true, true, 15_999));
+        assert!(state.poll_status_bar_changed_if_visible(true, true, 16_000));
+        assert!(!state.poll_status_bar_changed_if_visible(true, true, 30_000));
+        assert!(state.poll_status_bar_changed_if_visible(true, true, 61_000));
+
+        state.status_error = Some("rate limit exceeded".into());
+        assert!(!state.poll_status_bar_changed_if_visible(true, true, 121_000));
+
+        let other_repo = RepoSlug::parse("constdecimalserrno/other")?;
+        state.status_error = None;
+        state.filter = TicketFilter::CurrentRepo;
+        state.current_repo = Some(repo);
+        assert!(state.poll_status_bar_changed_if_visible(true, true, 61_000));
+        state.record_repo_synced(&other_repo, 62_000);
+        assert!(!state.poll_status_bar_changed_if_visible(true, true, 62_500));
         Ok(())
     }
 }

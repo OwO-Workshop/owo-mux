@@ -13,11 +13,11 @@ use code_buddy_core::{
     MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer, PanelSlot,
     PopoverAction, PowerEnvironment, PowerSource, RepoSlug, SessionId, SessionStatus,
     SimControlServer, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketState,
-    UiHeartbeat, decode_base64, decode_control_health_response, decode_control_socket_response,
-    default_app_control_socket_path, encode_control_ctl_request, encode_control_health_request,
-    encode_control_socket_request, encode_key_input, evaluate_ui_heartbeat,
-    handle_control_socket_line_with_health, parse_json, parse_mcp_config, parse_terminal_key_name,
-    tool_tier_by_name, validate_unix_socket_path,
+    TicketSyncPhase, UiHeartbeat, decode_base64, decode_control_health_response,
+    decode_control_socket_response, default_app_control_socket_path, encode_control_ctl_request,
+    encode_control_health_request, encode_control_socket_request, encode_key_input,
+    evaluate_ui_heartbeat, handle_control_socket_line_with_health, parse_json, parse_mcp_config,
+    parse_terminal_key_name, tool_tier_by_name, validate_unix_socket_path,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -3137,6 +3137,128 @@ fn tier4_edge_cases_enforce_sidebar_popover_terminal_toggle_wasm_reload_closed_t
         }),
         Err(ControlError::ExecutionFailed(_))
     ));
+
+    Ok(())
+}
+
+#[test]
+fn tickets_state_snapshot_serializes_sync_phase_progress_repo_and_timestamp() -> TestResult {
+    let mut sim = SimControlServer::new_with_local_session()?;
+    let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+
+    let initial = sim.execute(ControlCommand::GetState)?;
+    let initial_tickets = initial
+        .get("tickets")
+        .ok_or("missing tickets object in get_state")?;
+    assert_eq!(
+        initial_tickets
+            .get("sync_phase")
+            .and_then(JsonValue::as_str),
+        Some("idle")
+    );
+    assert_eq!(
+        initial_tickets
+            .get("sync_completed")
+            .and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        initial_tickets
+            .get("sync_total")
+            .and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert_eq!(initial_tickets.get("syncing_repo"), Some(&JsonValue::Null));
+    assert_eq!(
+        initial_tickets.get("last_synced_at_ms"),
+        Some(&JsonValue::Null)
+    );
+
+    sim.set_tickets_sync_state(
+        TicketSyncPhase::SyncingRepos {
+            completed: 2,
+            total: 4,
+            current_repo: Some(repo.clone()),
+        },
+        Some(123_456),
+    );
+    let syncing = sim.execute(ControlCommand::GetState)?;
+    let syncing_tickets = syncing
+        .get("tickets")
+        .ok_or("missing tickets object in get_state")?;
+    assert_eq!(
+        syncing_tickets
+            .get("sync_phase")
+            .and_then(JsonValue::as_str),
+        Some("syncing_repos")
+    );
+    assert_eq!(
+        syncing_tickets
+            .get("sync_completed")
+            .and_then(JsonValue::as_u64),
+        Some(2)
+    );
+    assert_eq!(
+        syncing_tickets
+            .get("sync_total")
+            .and_then(JsonValue::as_u64),
+        Some(4)
+    );
+    assert_eq!(
+        syncing_tickets
+            .get("syncing_repo")
+            .and_then(JsonValue::as_str),
+        Some("constdecimalserrno/code-buddy")
+    );
+    assert_eq!(
+        syncing_tickets
+            .get("last_synced_at_ms")
+            .and_then(JsonValue::as_u64),
+        Some(123_456)
+    );
+    assert_eq!(
+        syncing_tickets.get("loading").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        syncing_tickets
+            .get("refresh_in_flight")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    sim.set_tickets_sync_state(TicketSyncPhase::SyncingRepo { repo }, Some(123_999));
+    let single = sim.execute(ControlCommand::SetTicketFilter {
+        filter: TicketFilter::AllWatchedRepos,
+    })?;
+    assert_eq!(
+        single.get("sync_phase").and_then(JsonValue::as_str),
+        Some("syncing_repo")
+    );
+    assert_eq!(
+        single.get("sync_completed").and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        single.get("sync_total").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        single.get("syncing_repo").and_then(JsonValue::as_str),
+        Some("constdecimalserrno/code-buddy")
+    );
+    assert_eq!(
+        single.get("last_synced_at_ms").and_then(JsonValue::as_u64),
+        Some(123_999)
+    );
+    assert_eq!(
+        single.get("loading").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        single.get("refresh_in_flight").and_then(JsonValue::as_bool),
+        Some(false)
+    );
 
     Ok(())
 }

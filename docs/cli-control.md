@@ -97,7 +97,9 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
 {
   "active_session_id": 1,
   "artifact": {
+    "active_session_discovered_count": 1,
     "active_wasm_panel_id": null,
+    "discovered": [],
     "entry_relative_path": null,
     "error": null,
     "kind": "live_url",
@@ -106,6 +108,7 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     "revision": null,
     "root_dir": null,
     "title": "Preview",
+    "total_discovered_count": 1,
     "url": "https://example.com/preview"
   },
   "hosts": [
@@ -211,9 +214,14 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
         "title": "Build: Full cockpit state inspection & CLI parity"
       }
     ],
+    "last_synced_at_ms": 14250,
     "loading": false,
     "refresh_in_flight": false,
     "status_error": null,
+    "sync_completed": 0,
+    "sync_phase": "idle",
+    "sync_total": 0,
+    "syncing_repo": null,
     "watched_repos": ["constdecimalserrno/code-buddy"]
   },
   "wasm_panels": []
@@ -287,7 +295,7 @@ code-buddy ctl artifact close
 code-buddy ctl wasm register --id <id> [--title <t>] --path <wasm_dir> [--no-open]
 ```
 
-- `artifact open` -> `{"kind": "live_url|local_html_file|local_html_directory|wasm_module_directory", "opened": true, "revision": 1 | null, "target": "...", "title": "...", "url": "..."}` (`--url` requires `http://` or `https://`; `--path` requires a local `.html`/`.htm` file, HTML directory with `index.html`, or WASM directory).
+- `artifact open` -> `{"kind": "live_url|local_html_file|local_html_directory|wasm_module_directory", "opened": true, "revision": 1 | null, "target": "...", "title": "...", "url": "..."}` (`--url` requires `http://` or `https://`; `--path` expands leading `~/` and requires a local `.html`/`.htm`/`.svg`/`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`/`.pdf` file, HTML directory with `index.html`, or WASM directory).
 - `artifact reload [--panel <id>]` -> `{"panel_id": "artifact", "reloaded": true, "revision": 2 | null}` (omit `--panel` to reload the active Artifact; pass `--panel <wasm_id>` to reload a registered WASM Panel).
 - `artifact close` -> `{"closed": true, "had_active_artifact": true}` (tears down the mounted `WKWebView` and loopback server).
 - `wasm register` -> `{"id": "viz1", "kind": "wasm_module_directory", "opened": true, "path": "...", "title": "..."}` (validates a local directory containing `index.html` and a `.wasm` binary; `--title` defaults to `--id` when omitted; `--id` must be 1..=64 ASCII `[A-Za-z0-9_-]` and cannot shadow built-in Panel IDs).

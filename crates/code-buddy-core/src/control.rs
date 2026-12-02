@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::artifact_discovery::DiscoveredArtifact;
 #[cfg(any(test, feature = "sim"))]
 use crate::artifacts::ArtifactResolver;
 use crate::artifacts::{ArtifactError, ArtifactKind};
@@ -40,7 +41,9 @@ use crate::tickets::{
     DEFAULT_DISPATCH_AGENT, DEFAULT_DISPATCH_HOST, DispatchRequest, TicketRecord, group_tickets,
     plan_worktree_dispatch,
 };
-use crate::tickets::{DispatchPlan, RepoSlug, TicketFilter, is_valid_agent_command};
+use crate::tickets::{
+    DispatchPlan, RepoSlug, TicketFilter, TicketSyncPhase, is_valid_agent_command,
+};
 
 /// Supported MCP JSON-RPC protocol revision advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -53,6 +56,8 @@ pub const DEFAULT_CONTROL_SOCKET_RELATIVE_PATH: &str =
 pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 /// Maximum byte length of a single newline-delimited JSON-RPC control or MCP message (1 MiB).
 pub const MAX_CONTROL_MESSAGE_BYTES: usize = 1_048_576;
+/// Maximum number of discovered chat artifacts included in a `get_state` response (64 items * 4 KiB stays well below the 1 MiB socket message cap while counts remain exact).
+pub const MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS: usize = 64;
 /// Maximum byte length accepted in a single `send_keys` payload (64 KiB).
 pub const MAX_SEND_KEYS_BYTES: usize = 65_536;
 /// Maximum number of named special/control key events accepted in a single `send_keys` request (`PROG-051`).
@@ -2466,6 +2471,12 @@ pub struct ArtifactStateSnapshot {
     pub active_wasm_panel_id: Option<String>,
     /// Latest user-visible Artifact error banner message, if any.
     pub error: Option<String>,
+    /// Number of discovered chat artifacts tracked for the currently active Session.
+    pub active_session_discovered_count: usize,
+    /// Total number of discovered chat artifacts across all open Sessions.
+    pub total_discovered_count: usize,
+    /// Discovered chat artifacts across all open Sessions ordered newest-first.
+    pub discovered: Vec<DiscoveredArtifact>,
 }
 
 /// Pure-Rust snapshot of the Enter-to-go Ticket Dispatch launcher state serialized in `get_state` and launcher commands.
@@ -2508,6 +2519,16 @@ pub struct TicketsStateSnapshot {
     pub loading: bool,
     /// `true` while a full `refresh_tickets` sweep is in flight.
     pub refresh_in_flight: bool,
+    /// Current Ticket sync lifecycle phase (`Idle`, `DiscoveringRepos`, `SyncingRepos`, or `SyncingRepo`).
+    pub sync_phase: TicketSyncPhase,
+    /// Number of repositories completed in the active sync sweep (`0` when idle or discovering).
+    pub sync_completed: usize,
+    /// Total number of repositories or discovery targets in the active sync sweep (`0` when idle).
+    pub sync_total: usize,
+    /// Repository currently being fetched during a sync sweep or single-repo refresh, if any.
+    pub syncing_repo: Option<RepoSlug>,
+    /// Monotonic millisecond timestamp of the most recent completed Ticket sync, if any.
+    pub last_synced_at_ms: Option<u64>,
     /// Persistent config parse error from `~/.config/code-buddy/config.toml`, if any.
     pub config_error: Option<String>,
     /// Transient error from `gh` sync or claim operations, if any.
@@ -2567,6 +2588,11 @@ fn optional_str_to_json(value: Option<&str>) -> JsonValue {
 /// Converts an unsigned integer count into a signed JSON integer, clamping at `i64::MAX`.
 fn usize_to_json(count: usize) -> JsonValue {
     JsonValue::Integer(i64::try_from(count).unwrap_or(i64::MAX))
+}
+
+/// Converts a `u64` timestamp or counter into a signed JSON integer, clamping at `i64::MAX`.
+fn u64_to_json(value: u64) -> JsonValue {
+    JsonValue::Integer(i64::try_from(value).unwrap_or(i64::MAX))
 }
 
 /// Shared serializer for Keep Alive status, popover, lid-safe remote Sessions, and probe error (`RULE-027`).
@@ -2671,6 +2697,53 @@ pub fn serialize_artifact_state_payload(artifact: &ArtifactStateSnapshot) -> Jso
     out.insert(
         "error".into(),
         optional_str_to_json(artifact.error.as_deref()),
+    );
+    out.insert(
+        "active_session_discovered_count".into(),
+        usize_to_json(artifact.active_session_discovered_count),
+    );
+    out.insert(
+        "total_discovered_count".into(),
+        usize_to_json(artifact.total_discovered_count),
+    );
+    let discovered_items: Vec<JsonValue> = artifact
+        .discovered
+        .iter()
+        .take(MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS)
+        .map(serialize_discovered_artifact_payload)
+        .collect();
+    out.insert("discovered".into(), JsonValue::Array(discovered_items));
+    JsonValue::Object(out)
+}
+
+/// Serializes one `DiscoveredArtifact` entry for `get_state` (`RULE-027`).
+fn serialize_discovered_artifact_payload(item: &DiscoveredArtifact) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("session_id".into(), session_id_to_json(item.session_id));
+    out.insert(
+        "host_id".into(),
+        JsonValue::String(item.host_id.as_str().into()),
+    );
+    out.insert(
+        "is_remote_file".into(),
+        JsonValue::Bool(item.is_remote_file),
+    );
+    out.insert(
+        "kind".into(),
+        JsonValue::String(item.kind.wire_name().into()),
+    );
+    out.insert(
+        "source".into(),
+        JsonValue::String(item.source.wire_name().into()),
+    );
+    out.insert("title".into(), JsonValue::String(item.title.clone()));
+    out.insert(
+        "target".into(),
+        JsonValue::String(item.target.display_target()),
+    );
+    out.insert(
+        "last_seen_seq".into(),
+        JsonValue::Integer(i64::try_from(item.last_seen_seq).unwrap_or(i64::MAX)),
     );
     JsonValue::Object(out)
 }
@@ -2809,6 +2882,29 @@ pub fn serialize_tickets_state_payload(tickets: &TicketsStateSnapshot) -> JsonVa
     out.insert(
         "refresh_in_flight".into(),
         JsonValue::Bool(tickets.refresh_in_flight),
+    );
+    out.insert(
+        "sync_phase".into(),
+        JsonValue::String(tickets.sync_phase.as_str().into()),
+    );
+    out.insert(
+        "sync_completed".into(),
+        usize_to_json(tickets.sync_completed),
+    );
+    out.insert("sync_total".into(), usize_to_json(tickets.sync_total));
+    out.insert(
+        "syncing_repo".into(),
+        match &tickets.syncing_repo {
+            Some(slug) => JsonValue::String(slug.full_name()),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "last_synced_at_ms".into(),
+        match tickets.last_synced_at_ms {
+            Some(timestamp_ms) => u64_to_json(timestamp_ms),
+            None => JsonValue::Null,
+        },
     );
     out.insert(
         "config_error".into(),
@@ -5050,6 +5146,10 @@ pub struct SimControlServer {
     current_repo: Option<RepoSlug>,
     /// Simulated Tickets Panel sync error, if any.
     tickets_status_error: Option<String>,
+    /// Simulated Tickets Panel sync lifecycle phase.
+    tickets_sync_phase: TicketSyncPhase,
+    /// Simulated monotonic millisecond timestamp of the most recent completed Ticket sync.
+    tickets_last_synced_at_ms: Option<u64>,
     /// Currently open simulated Dispatch launcher, if any.
     dispatch_launcher: Option<SimDispatchLauncher>,
     /// Latest simulated top-level cockpit error banner, if any.
@@ -5099,6 +5199,8 @@ impl SimControlServer {
             ticket_filter: TicketFilter::AllWatchedRepos,
             current_repo: None,
             tickets_status_error: None,
+            tickets_sync_phase: TicketSyncPhase::Idle,
+            tickets_last_synced_at_ms: None,
             dispatch_launcher: None,
             last_error: None,
             window_activations: 0,
@@ -5172,6 +5274,16 @@ impl SimControlServer {
         self.sync_tickets();
     }
 
+    /// Updates the simulated Ticket sync lifecycle phase and last-synced timestamp for `get_state` tests.
+    pub fn set_tickets_sync_state(
+        &mut self,
+        phase: TicketSyncPhase,
+        last_synced_at_ms: Option<u64>,
+    ) {
+        self.tickets_sync_phase = phase;
+        self.tickets_last_synced_at_ms = last_synced_at_ms;
+    }
+
     /// Builds the current simulated `TicketsStateSnapshot` for `get_state` and `set_ticket_filter`.
     fn tickets_state_snapshot(&self) -> TicketsStateSnapshot {
         let linked = self.runtime.controller().linked_sessions_by_ticket();
@@ -5203,12 +5315,22 @@ impl SimControlServer {
             DispatchLauncherSnapshot::default,
             SimDispatchLauncher::snapshot,
         );
+        let (sync_completed, sync_total, syncing_repo) = self.tickets_sync_phase.progress();
+        let refresh_in_flight = matches!(
+            self.tickets_sync_phase,
+            TicketSyncPhase::DiscoveringRepos { .. } | TicketSyncPhase::SyncingRepos { .. }
+        );
         TicketsStateSnapshot {
             filter: self.ticket_filter,
             current_repo: self.current_repo.clone(),
             watched_repos,
-            loading: false,
-            refresh_in_flight: false,
+            loading: self.tickets_sync_phase.is_syncing(),
+            refresh_in_flight,
+            sync_phase: self.tickets_sync_phase.clone(),
+            sync_completed,
+            sync_total,
+            syncing_repo: syncing_repo.cloned(),
+            last_synced_at_ms: self.tickets_last_synced_at_ms,
             config_error: None,
             status_error: self.tickets_status_error.clone(),
             visible_tickets,
@@ -5225,6 +5347,10 @@ impl SimControlServer {
             .runtime
             .controller()
             .is_panel_visible(PanelSlot::Artifact);
+        let active_session_discovered_count = self.runtime.active_session_artifact_count();
+        let total_discovered_count = self.runtime.total_discovered_artifact_count();
+        let mut discovered = self.runtime.all_discovered_artifacts();
+        discovered.truncate(MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS);
         match &self.active_artifact {
             Some(active) => ArtifactStateSnapshot {
                 open: true,
@@ -5237,6 +5363,9 @@ impl SimControlServer {
                 revision: active.revision,
                 active_wasm_panel_id: self.active_wasm_id.clone(),
                 error: self.artifact_error.clone(),
+                active_session_discovered_count,
+                total_discovered_count,
+                discovered,
             },
             None => ArtifactStateSnapshot {
                 open: false,
@@ -5249,6 +5378,9 @@ impl SimControlServer {
                 revision: None,
                 active_wasm_panel_id: self.active_wasm_id.clone(),
                 error: self.artifact_error.clone(),
+                active_session_discovered_count,
+                total_discovered_count,
+                discovered,
             },
         }
     }

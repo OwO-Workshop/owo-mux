@@ -13,28 +13,32 @@ use code_buddy_core::{
     ActiveRepoResolution, AmbientSliverState, ArtifactResolver, ArtifactStateSnapshot,
     ArtifactTarget, BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController,
     CockpitRuntime, CockpitStateSnapshot, CodeBuddyConfig, ControlCommand, ControlError, CoreError,
-    CycleDirection, DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget, Host,
+    CycleDirection, DiscoveredArtifact, DiscoveredArtifactSource, DiscoveredArtifactTarget,
+    DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget, Host,
     HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
-    KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot, PersistedSession, PopoverAction,
-    PumpOutcome, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend,
-    SessionId, SessionStatus, SmartCopyTarget, TerminalBackend, TerminalKeyInput,
-    TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize,
-    TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
-    TicketsConfig, TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command,
-    apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
-    artifact_kind_wire_name, capture_persisted_sessions, decode_working_directory_path,
-    default_ambient_state_path, default_sessions_state_path, execute_get_session_status,
-    execute_list_sessions, execute_read_terminal, execute_send_keys, execute_set_theme,
-    extract_logical_line_at, extract_word_at, format_dropped_paths, group_tickets,
-    is_safe_openable_url, is_valid_agent_command, load_ambient_state, load_sessions_state,
-    match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
-    plan_worktree_dispatch, resolve_active_session_repo, resolve_restored_working_directory,
-    resolve_smart_copy_target, resolve_target_session_id, save_ambient_state_atomic,
-    save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
-    serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
-    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
-    serialize_panels_payload, serialize_tickets_payload, serialize_tickets_state_payload,
-    session_id_to_json, take_matching_persisted_remote,
+    KeyModifiers, LayoutPreset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy,
+    PanelSlot, PersistedSession, PopoverAction, PumpOutcome, RegisteredWasmPanel, RemoteHostConfig,
+    RepoSlug, RightDrawerTab, SessionBackend, SessionId, SessionStatus, SmartCopyTarget,
+    TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalKeyInput, TerminalMouseAction,
+    TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
+    ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase, TicketsConfig,
+    TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command,
+    apply_layout_to_runtime, apply_restored_session_metadata, artifact_kind_wire_name,
+    capture_persisted_sessions, decode_working_directory_path, default_ambient_state_path,
+    default_sessions_state_path, execute_get_session_status, execute_list_sessions,
+    execute_read_terminal, execute_send_keys, execute_set_theme, extract_logical_line_at,
+    extract_word_at, file_url_to_renderable_path, format_dropped_paths, group_tickets,
+    is_renderable_artifact_path_candidate, is_safe_openable_url, is_ticket_sync_stale,
+    is_valid_agent_command, load_ambient_state, load_sessions_state, match_configured_repo_for_dir,
+    merge_repo_ticket_records, normalize_renderable_artifact_path, plan_worktree_dispatch,
+    resolve_active_session_repo, resolve_relative_artifact_path,
+    resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
+    save_ambient_state_atomic, save_sessions_state_atomic, serialize_attention_result,
+    serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
+    serialize_dispatch_launcher_payload, serialize_dispatch_result, serialize_keep_alive_payload,
+    serialize_layout_payload, serialize_panels_payload, serialize_tickets_payload,
+    serialize_tickets_state_payload, session_id_to_json, should_auto_refresh_visible_tickets,
+    take_matching_persisted_remote, tickets_next_deadline_ms,
 };
 use gpui::{
     AnyElement, AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
@@ -52,12 +56,13 @@ use crate::macos_power::{MacOsPowerAssertion, probe_macos_power_environment};
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
 use crate::panels::{
     AmbientFooterProps, AmbientSliverHost, ArtifactInputAction, ArtifactInputState,
-    ArtifactPanelHost, BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
+    ArtifactListProps, ArtifactListScope, ArtifactListViewState, ArtifactPanelHost,
+    BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
     KeepAlivePanelProps, RightDrawerProps, SidebarRestoreChipState, TicketsPanelState,
-    active_builtin_icon_for_session, apply_buddy_picker_sprite, render_ambient_sliver,
-    render_buddy_character_picker, render_keep_alive_popover, render_right_drawer,
-    render_sidebar_panel, render_sidebar_restore_chip, select_buddy_picker_pack,
-    toggle_buddy_character_picker,
+    active_builtin_icon_for_session, apply_buddy_picker_sprite, format_remote_artifact_notice,
+    render_ambient_sliver, render_buddy_character_picker, render_keep_alive_popover,
+    render_right_drawer, render_sidebar_panel, render_sidebar_restore_chip,
+    select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
@@ -199,6 +204,8 @@ pub struct CockpitShell {
     ambient_state_path: Option<PathBuf>,
     /// Inline URL / local path editing and focus state inside the Artifacts tab header.
     artifact_input: ArtifactInputState,
+    /// Scope filter and expandable tray state for chat-discovered Artifacts.
+    artifact_list_view: ArtifactListViewState,
     /// Per-tab user-resized width overrides and active drag session for the unified right drawer.
     right_drawer_resize: RightPanelResizeState,
     /// Guards against opening overlapping native macOS file pickers while one is active.
@@ -207,6 +214,8 @@ pub struct CockpitShell {
     last_error: Option<String>,
     /// Right-hand Tickets Panel state, caches, background sync handles, and Dispatch launcher.
     tickets: TicketsPanelState,
+    /// Tracks previous `PanelSlot::Tickets` visibility so hidden-to-visible transitions trigger stale auto-refresh once.
+    tickets_was_visible: bool,
     /// Parsed `[[hosts]]` SSH configs indexed by `HostId` for remote git probes and worktree dispatch.
     remote_host_configs: HashMap<HostId, RemoteHostConfig>,
     /// Last observed `(active_session_id, host_id, normalized_cwd)` used to short-circuit redundant repo syncs.
@@ -372,6 +381,7 @@ impl CockpitShell {
         let ui_heartbeat = Arc::new(UiHeartbeat::new_now());
 
         let activation_subscription = cx.observe_window_activation(window, |shell, window, cx| {
+            let was_active = shell.window_is_active;
             let is_active = window.is_window_active();
             shell.window_is_active = is_active;
             shell.ambient_sliver.set_window_active(is_active);
@@ -391,6 +401,9 @@ impl CockpitShell {
             }
             if let Err(err) = shell.runtime.set_window_focused(is_active) {
                 shell.last_error = Some(err.to_string());
+            }
+            if !was_active && is_active && shell.is_tickets_visible() {
+                shell.maybe_auto_refresh_stale_tickets(cx);
             }
             shell.reschedule_deadline_timer(cx);
             cx.notify();
@@ -477,6 +490,7 @@ impl CockpitShell {
 
         let mut artifact_panel = ArtifactPanelHost::new();
         artifact_panel.set_visible(runtime.controller().is_panel_visible(PanelSlot::Artifact));
+        let tickets_was_visible = runtime.controller().is_panel_visible(PanelSlot::Tickets);
         let ambient_sliver = AmbientSliverHost::new(initial_ambient_state, window_is_active);
 
         let mut shell = Self {
@@ -510,10 +524,12 @@ impl CockpitShell {
             ambient_sliver,
             ambient_state_path,
             artifact_input: ArtifactInputState::new(),
+            artifact_list_view: ArtifactListViewState::default(),
             right_drawer_resize: RightPanelResizeState::new(),
             artifact_picker_open: false,
             last_error,
             tickets,
+            tickets_was_visible,
             remote_host_configs,
             last_active_session_cwd: None,
             theme_preset: ThemePreset::Midnight,
@@ -549,6 +565,10 @@ impl CockpitShell {
     /// Pumps runtime/remote events, debounced session saves, OSC 52 clipboard writes, and active repo sync (`RULE-027`).
     fn pump_runtime_and_side_effects(&mut self, now_ms: u64, cx: &mut Context<Self>) -> bool {
         let mut should_notify = false;
+        if self.runtime.is_active_artifact_viewport_scan_due(now_ms) {
+            self.cached_snapshot = None;
+            self.snapshot_dirty = true;
+        }
         match self.poll_and_adopt_remote_events(now_ms) {
             Ok(outcome) => {
                 if outcome.active_terminal_dirty {
@@ -591,7 +611,14 @@ impl CockpitShell {
         should_notify
     }
 
-    /// Computes the earliest upcoming monotonic millisecond deadline for Buddy frames, runtime timers, debounced saves, power probes, or idle heartbeat.
+    /// Returns `true` while the right-hand drawer is open on the `Tickets` tab.
+    fn is_tickets_visible(&self) -> bool {
+        self.runtime
+            .controller()
+            .is_panel_visible(PanelSlot::Tickets)
+    }
+
+    /// Computes the earliest upcoming monotonic millisecond deadline for Buddy frames, runtime timers, debounced saves, power probes, Tickets status/auto-refresh, or idle heartbeat.
     fn compute_next_deadline_ms(&self, now_ms: u64) -> u64 {
         let buddy_deadline = self.buddies.next_frame_deadline_ms(
             self.runtime.controller(),
@@ -608,12 +635,22 @@ impl CockpitShell {
         } else {
             None
         };
+        let tickets_deadline = tickets_next_deadline_ms(
+            self.window_is_active,
+            self.is_tickets_visible(),
+            &self.tickets.sync_phase,
+            self.tickets.effective_last_synced_at_ms(),
+            self.tickets.status_error.is_some(),
+            self.tickets.has_watched_repos(),
+            now_ms,
+        );
         compute_next_shell_deadline_ms(
             now_ms,
             buddy_deadline,
             runtime_deadline,
             sessions_flush_deadline,
             power_probe_deadline,
+            tickets_deadline,
         )
     }
 
@@ -681,6 +718,25 @@ impl CockpitShell {
             self.runtime.controller(),
             self.window_is_active,
             self.buddy_picker,
+            now_ms,
+        ) {
+            should_notify = true;
+        }
+
+        let tickets_visible = self.is_tickets_visible();
+        if should_auto_refresh_visible_tickets(
+            self.window_is_active,
+            tickets_visible,
+            &self.tickets.sync_phase,
+            self.tickets.effective_last_synced_at_ms(),
+            self.tickets.status_error.is_some(),
+            self.tickets.has_watched_repos(),
+            now_ms,
+        ) {
+            self.refresh_tickets(cx);
+        } else if self.tickets.poll_status_bar_changed_if_visible(
+            self.window_is_active,
+            tickets_visible,
             now_ms,
         ) {
             should_notify = true;
@@ -996,7 +1052,7 @@ impl CockpitShell {
     }
 
     /// Resets Panel visibility to `LayoutPreset::Default`, restores default right-drawer widths, and clears transient overlays and `last_error` (`RULE-027`).
-    fn apply_reset_layout(&mut self) -> Result<JsonValue, ControlError> {
+    fn apply_reset_layout(&mut self, cx: &mut Context<Self>) -> Result<JsonValue, ControlError> {
         let layout = apply_layout_to_runtime(
             &mut self.runtime,
             Some(LayoutPreset::Default),
@@ -1006,7 +1062,7 @@ impl CockpitShell {
             None,
         )?;
         self.right_drawer_resize.reset_all();
-        self.sync_right_drawer_side_effects();
+        self.sync_right_drawer_side_effects(cx);
         self.dismiss_sidebar_overlays();
         self.last_error = None;
         Ok(layout)
@@ -1014,7 +1070,7 @@ impl CockpitShell {
 
     /// Restores the default Panel visibility layout and right-drawer widths (`Cmd+Shift+0`) so hidden Sidebar/Buddies can always return.
     pub(crate) fn reset_panel_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(err) = self.apply_reset_layout() {
+        if let Err(err) = self.apply_reset_layout(cx) {
             self.last_error = Some(err.to_string());
         } else {
             self.focus_handle.focus(window);
@@ -1155,7 +1211,7 @@ impl CockpitShell {
             ),
             ControlCommand::TogglePanel { slot } => match self.runtime.toggle_panel(slot) {
                 Ok(visible) => {
-                    self.sync_right_drawer_side_effects();
+                    self.sync_right_drawer_side_effects(cx);
                     if !self
                         .runtime
                         .controller()
@@ -1175,7 +1231,7 @@ impl CockpitShell {
                 }
                 Err(err) => (Err(ControlError::Core(err)), false),
             },
-            ControlCommand::ResetLayout => match self.apply_reset_layout() {
+            ControlCommand::ResetLayout => match self.apply_reset_layout(cx) {
                 Ok(layout) => (Ok(layout), true),
                 Err(err) => (Err(err), false),
             },
@@ -1214,7 +1270,8 @@ impl CockpitShell {
                     return (Err(ControlError::Core(err)), true);
                 }
                 self.artifact_input.set_value(target.clone());
-                self.sync_right_drawer_side_effects();
+                self.artifact_list_view.collapse_tray();
+                self.sync_right_drawer_side_effects(cx);
                 self.active_wasm_panel_id = None;
                 let mut out = BTreeMap::new();
                 out.insert("opened".into(), JsonValue::Bool(true));
@@ -1266,7 +1323,8 @@ impl CockpitShell {
                         return (Err(ControlError::Core(err)), true);
                     }
                     self.artifact_input.set_value(path.clone());
-                    self.sync_right_drawer_side_effects();
+                    self.artifact_list_view.collapse_tray();
+                    self.sync_right_drawer_side_effects(cx);
                     self.active_wasm_panel_id = Some(id.clone());
                 }
                 self.registered_wasm_panels.insert(
@@ -1314,7 +1372,8 @@ impl CockpitShell {
                         return (Err(ControlError::Core(err)), true);
                     }
                     self.artifact_input.set_value(registered.path);
-                    self.sync_right_drawer_side_effects();
+                    self.artifact_list_view.collapse_tray();
+                    self.sync_right_drawer_side_effects(cx);
                     self.active_wasm_panel_id = Some(target_id.clone());
                 } else if target_id == "artifact" {
                     if let Err(err) = self.artifact_panel.reload() {
@@ -1357,7 +1416,7 @@ impl CockpitShell {
                     artifact,
                 );
                 if result.is_ok() {
-                    self.sync_right_drawer_side_effects();
+                    self.sync_right_drawer_side_effects(cx);
                     self.sync_sidebar_side_effects();
                 }
                 let changed = result.is_ok();
@@ -1703,7 +1762,7 @@ impl CockpitShell {
                 if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Tickets, true) {
                     return (Err(ControlError::Core(err)), false);
                 }
-                self.sync_right_drawer_side_effects();
+                self.sync_right_drawer_side_effects(cx);
                 self.tickets
                     .open_dispatch_launcher(record, self.runtime.controller());
                 (
@@ -1954,6 +2013,8 @@ impl CockpitShell {
                 .custom_title()
                 .map_or_else(|| artifact.display_label(), ToOwned::to_owned)
         });
+        let mut discovered = self.runtime.all_discovered_artifacts();
+        discovered.truncate(MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS);
         ArtifactStateSnapshot {
             open: active.is_some(),
             panel_visible: self
@@ -1972,6 +2033,9 @@ impl CockpitShell {
             revision: self.artifact_panel.revision(),
             active_wasm_panel_id: self.active_wasm_panel_id.clone(),
             error: self.artifact_panel.error_message().map(ToOwned::to_owned),
+            active_session_discovered_count: self.runtime.active_session_artifact_count(),
+            total_discovered_count: self.runtime.total_discovered_artifact_count(),
+            discovered,
         }
     }
 
@@ -2017,12 +2081,18 @@ impl CockpitShell {
                     .to_domain_ticket(ticket.state, ticket.linked_session_id)
             })
             .collect();
+        let (sync_completed, sync_total, syncing_repo) = self.tickets.sync_phase.progress();
         TicketsStateSnapshot {
             filter: self.tickets.filter,
             current_repo: self.tickets.current_repo.clone(),
             watched_repos: self.tickets.watched_repos(),
             loading: self.tickets.loading,
             refresh_in_flight: self.tickets.refresh_in_flight,
+            sync_phase: self.tickets.sync_phase.clone(),
+            sync_completed,
+            sync_total,
+            syncing_repo: syncing_repo.cloned(),
+            last_synced_at_ms: self.tickets.effective_last_synced_at_ms(),
             config_error: self.tickets.config_error.clone(),
             status_error: self.tickets.status_error.clone(),
             visible_tickets,
@@ -2241,6 +2311,7 @@ impl CockpitShell {
             if let Err(err) = claim_result {
                 let _ = this.update(cx, |shell, cx| {
                     shell.tickets.status_error = Some(format!("Claim failed: {err}"));
+                    shell.reschedule_deadline_timer(cx);
                     cx.notify();
                 });
             }
@@ -2749,19 +2820,28 @@ impl CockpitShell {
         }
     }
 
-    /// Reconciles `WKWebView` visibility, URL input focus, active resize drag, and Dispatch launcher state after right-drawer changes.
-    fn sync_right_drawer_side_effects(&mut self) {
+    /// Reconciles `WKWebView` visibility, URL input focus, active resize drag, Dispatch launcher state,
+    /// stale Tickets auto-refresh on reveal, and deadline timer rescheduling after right-drawer changes.
+    fn sync_right_drawer_side_effects(&mut self, cx: &mut Context<Self>) {
         self.right_drawer_resize.end_drag();
         self.buddy_picker = None;
         let controller = self.runtime.controller();
         let artifact_visible = controller.is_panel_visible(PanelSlot::Artifact);
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
+        let was_tickets_visible = self.tickets_was_visible;
+        self.tickets_was_visible = tickets_visible;
         self.artifact_panel.set_visible(artifact_visible);
         if !artifact_visible {
             self.artifact_input.blur();
         }
         if !tickets_visible {
             self.tickets.cancel_dispatch();
+        }
+        if !was_tickets_visible && tickets_visible {
+            self.maybe_auto_refresh_stale_tickets(cx);
+        }
+        if was_tickets_visible != tickets_visible {
+            self.reschedule_deadline_timer(cx);
         }
     }
 
@@ -2843,7 +2923,7 @@ impl CockpitShell {
         match self.runtime.toggle_right_drawer() {
             Ok(active_tab) => {
                 self.last_error = None;
-                self.sync_right_drawer_side_effects();
+                self.sync_right_drawer_side_effects(cx);
                 if active_tab != Some(RightDrawerTab::Artifact) {
                     self.focus_handle.focus(window);
                 }
@@ -2865,7 +2945,7 @@ impl CockpitShell {
         match self.runtime.select_right_drawer_tab(tab) {
             Ok(()) => {
                 self.last_error = None;
-                self.sync_right_drawer_side_effects();
+                self.sync_right_drawer_side_effects(cx);
                 if tab == RightDrawerTab::Tickets {
                     self.focus_handle.focus(window);
                 }
@@ -2882,7 +2962,7 @@ impl CockpitShell {
         match self.runtime.toggle_panel(PanelSlot::Tickets) {
             Ok(_) => {
                 self.last_error = None;
-                self.sync_right_drawer_side_effects();
+                self.sync_right_drawer_side_effects(cx);
                 self.focus_handle.focus(window);
             }
             Err(err) => {
@@ -2894,13 +2974,16 @@ impl CockpitShell {
 
     /// Applies a `TicketFilter` to `self.tickets`, refreshing the active repo when `CurrentRepo` is selected (`RULE-027`).
     fn apply_ticket_filter(&mut self, filter: TicketFilter, cx: &mut Context<Self>) {
+        let switched_to_current_repo =
+            filter == TicketFilter::CurrentRepo && self.tickets.filter != TicketFilter::CurrentRepo;
         self.tickets.filter = filter;
         if filter == TicketFilter::CurrentRepo {
-            self.refresh_active_session_cwd_and_repo(cx);
+            self.refresh_active_session_cwd_and_repo(switched_to_current_repo, cx);
         } else {
             self.tickets.rebuild_grouped(self.runtime.controller());
             let active_key = self.active_session_lookup_key();
             self.tickets.update_loading_flag(active_key.as_ref());
+            self.reschedule_deadline_timer(cx);
         }
     }
 
@@ -3019,116 +3102,137 @@ impl CockpitShell {
         }
     }
 
-    /// Runs a background discovery + `TicketSource::list_open` sweep across watched and Session-discovered repos, merging non-stale generations.
+    /// Triggers a single stale (>60s) Ticket refresh when Tickets is visible, focused, idle, and healthy (paused on errors).
+    fn maybe_auto_refresh_stale_tickets(&mut self, cx: &mut Context<Self>) {
+        if !self.window_is_active
+            || !self.is_tickets_visible()
+            || self.tickets.refresh_in_flight
+            || !self.tickets.in_flight_repo_fetches.is_empty()
+            || self.tickets.status_error.is_some()
+            || !self.tickets.has_watched_repos()
+        {
+            return;
+        }
+        let now_ms = self.elapsed_ms();
+        if is_ticket_sync_stale(
+            self.tickets.effective_last_synced_at_ms(),
+            now_ms,
+            TICKET_SYNC_STALE_THRESHOLD_MS,
+        ) {
+            self.refresh_tickets(cx);
+        }
+    }
+
+    /// Runs a staged progressive discovery + per-repo `TicketSource::list_open` sweep inside the owned `Task<()>`,
+    /// merging each repo as it completes and cleanly cancelling remaining queued repos when superseded.
     pub(crate) fn refresh_tickets(&mut self, cx: &mut Context<Self>) {
         self.buddy_picker = None;
+        self.tickets.refresh_sweep_generation =
+            self.tickets.refresh_sweep_generation.wrapping_add(1);
+        let sweep_generation = self.tickets.refresh_sweep_generation;
         let discovery_targets = self.collect_discovery_targets();
         let repo_paths = self.tickets.config.repo_paths.clone();
-        let pinned_repos = self.tickets.config.watched_repos.clone();
-        let cached_discovered: Vec<RepoSlug> = self.tickets.watched_repos();
-        let initial_watched = merge_watched_repos(&pinned_repos, &cached_discovered);
-        let mut initial_generations: HashMap<RepoSlug, u64> =
-            HashMap::with_capacity(initial_watched.len());
+        let initial_watched = self.tickets.watched_repos();
         self.tickets.refreshing_repos.clear();
+        self.tickets.status_error = None;
+
+        if discovery_targets.is_empty() && initial_watched.is_empty() {
+            self.tickets.refresh_task = None;
+            self.tickets.refresh_in_flight = false;
+            let active_key = self.active_session_lookup_key();
+            self.tickets.update_loading_flag(active_key.as_ref());
+            self.reschedule_deadline_timer(cx);
+            cx.notify();
+            return;
+        }
+
+        let mut repo_generations: HashMap<RepoSlug, u64> =
+            HashMap::with_capacity(initial_watched.len());
         for repo in &initial_watched {
             self.tickets.refreshing_repos.insert(repo.clone());
             let generation = self.tickets.bump_repo_fetch_generation(repo);
-            initial_generations.insert(repo.clone(), generation);
+            repo_generations.insert(repo.clone(), generation);
         }
         let source = self.tickets.source.clone();
 
         self.tickets.refresh_in_flight = true;
+        self.tickets.sync_phase = if !discovery_targets.is_empty() {
+            TicketSyncPhase::DiscoveringRepos {
+                target_count: discovery_targets.len(),
+            }
+        } else {
+            TicketSyncPhase::SyncingRepos {
+                completed: 0,
+                total: initial_watched.len(),
+                current_repo: initial_watched.first().cloned(),
+            }
+        };
         let active_key = self.active_session_lookup_key();
         self.tickets.update_loading_flag(active_key.as_ref());
-        self.tickets.status_error = None;
+        self.reschedule_deadline_timer_if_sooner(cx);
         cx.notify();
 
         let task = cx.spawn(async move |this, cx| {
-            let fetch_result = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut newly_discovered_local_paths: BTreeMap<RepoSlug, String> =
-                        BTreeMap::new();
-                    let mut newly_discovered_repos: BTreeSet<RepoSlug> = BTreeSet::new();
-                    let mut dir_cache_updates: Vec<((HostId, String), Option<RepoSlug>)> =
-                        Vec::new();
-                    let mut failed_remote_hosts: HashSet<HostId> = HashSet::new();
+            let discovery_result = if discovery_targets.is_empty() {
+                (BTreeMap::new(), BTreeSet::new(), Vec::new())
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        let mut newly_discovered_local_paths: BTreeMap<RepoSlug, String> =
+                            BTreeMap::new();
+                        let mut newly_discovered_repos: BTreeSet<RepoSlug> = BTreeSet::new();
+                        let mut dir_cache_updates: Vec<((HostId, String), Option<RepoSlug>)> =
+                            Vec::new();
+                        let mut failed_remote_hosts: HashSet<HostId> = HashSet::new();
 
-                    for target in discovery_targets {
-                        if matches!(target.host_kind, HostKind::RemoteSsh { .. })
-                            && failed_remote_hosts.contains(&target.host_id)
-                        {
-                            continue;
-                        }
-                        match probe_repo_for_target(&target, &repo_paths) {
-                            Ok(Some((slug, maybe_local_root))) => {
-                                if let Some(root) = maybe_local_root {
-                                    newly_discovered_local_paths
-                                        .entry(slug.clone())
-                                        .or_insert(root);
+                        for target in discovery_targets {
+                            if matches!(target.host_kind, HostKind::RemoteSsh { .. })
+                                && failed_remote_hosts.contains(&target.host_id)
+                            {
+                                continue;
+                            }
+                            match probe_repo_for_target(&target, &repo_paths) {
+                                Ok(Some((slug, maybe_local_root))) => {
+                                    if let Some(root) = maybe_local_root {
+                                        newly_discovered_local_paths
+                                            .entry(slug.clone())
+                                            .or_insert(root);
+                                    }
+                                    newly_discovered_repos.insert(slug.clone());
+                                    dir_cache_updates.push((
+                                        (target.host_id, target.normalized_dir),
+                                        Some(slug),
+                                    ));
                                 }
-                                newly_discovered_repos.insert(slug.clone());
-                                dir_cache_updates
-                                    .push(((target.host_id, target.normalized_dir), Some(slug)));
-                            }
-                            Ok(None) => {
-                                dir_cache_updates
-                                    .push(((target.host_id, target.normalized_dir), None));
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "code-buddy remote repo probe ({}:{}) failed: {err}",
-                                    target.host_id, target.normalized_dir
-                                );
-                                failed_remote_hosts.insert(target.host_id);
+                                Ok(None) => {
+                                    dir_cache_updates
+                                        .push(((target.host_id, target.normalized_dir), None));
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "code-buddy remote repo probe ({}:{}) failed: {err}",
+                                        target.host_id, target.normalized_dir
+                                    );
+                                    failed_remote_hosts.insert(target.host_id);
+                                }
                             }
                         }
-                    }
 
-                    let mut all_discovered = cached_discovered;
-                    for slug in &newly_discovered_repos {
-                        if !all_discovered.contains(slug) {
-                            all_discovered.push(slug.clone());
-                        }
-                    }
-                    let watched_repos = merge_watched_repos(&pinned_repos, &all_discovered);
+                        (
+                            newly_discovered_local_paths,
+                            newly_discovered_repos,
+                            dir_cache_updates,
+                        )
+                    })
+                    .await
+            };
 
-                    let mut fetched_by_repo: HashMap<RepoSlug, Vec<TicketRecord>> = HashMap::new();
-                    let mut errors = Vec::new();
-                    for repo in &watched_repos {
-                        match source.list_open(repo).await {
-                            Ok(open_tickets) => {
-                                fetched_by_repo.insert(repo.clone(), open_tickets);
-                            }
-                            Err(err) => {
-                                errors.push(err.to_string());
-                            }
-                        }
-                    }
-                    let combined_error = if errors.is_empty() {
-                        None
-                    } else {
-                        Some(errors.join(" | "))
-                    };
-                    (
-                        newly_discovered_local_paths,
-                        newly_discovered_repos,
-                        dir_cache_updates,
-                        fetched_by_repo,
-                        combined_error,
-                    )
-                })
-                .await;
-
-            let _ = this.update(cx, |shell, cx| {
-                let (
-                    newly_discovered_local_paths,
-                    newly_discovered_repos,
-                    dir_cache_updates,
-                    fetched_by_repo,
-                    combined_error,
-                ) = fetch_result;
-
+            let stage_two_plan = this.update(cx, |shell, cx| {
+                if shell.tickets.refresh_sweep_generation != sweep_generation {
+                    return None;
+                }
+                let (newly_discovered_local_paths, newly_discovered_repos, dir_cache_updates) =
+                    discovery_result;
                 for (slug, root) in newly_discovered_local_paths {
                     shell
                         .tickets
@@ -3143,24 +3247,106 @@ impl CockpitShell {
                 for (key, slug) in dir_cache_updates {
                     shell.tickets.dir_repo_cache.insert(key, slug);
                 }
-                for (repo, open_tickets) in fetched_by_repo {
-                    let is_stale = initial_generations.get(&repo).is_some_and(|&expected| {
-                        shell.tickets.repo_fetch_generations.get(&repo).copied() != Some(expected)
-                    });
-                    if !is_stale {
-                        shell.tickets.fetched_repos.insert(repo.clone());
-                        merge_repo_ticket_records(&mut shell.tickets.records, &repo, open_tickets);
-                    }
+
+                let watched_repos = shell.tickets.watched_repos();
+                for repo in &watched_repos {
+                    shell.tickets.refreshing_repos.insert(repo.clone());
+                    repo_generations
+                        .entry(repo.clone())
+                        .or_insert_with(|| shell.tickets.bump_repo_fetch_generation(repo));
                 }
 
+                if !watched_repos.is_empty() {
+                    shell.tickets.sync_phase = TicketSyncPhase::SyncingRepos {
+                        completed: 0,
+                        total: watched_repos.len(),
+                        current_repo: watched_repos.first().cloned(),
+                    };
+                    shell.sync_active_session_repo_inner(false, false, cx);
+                    let active_key = shell.active_session_lookup_key();
+                    shell.tickets.update_loading_flag(active_key.as_ref());
+                    shell.reschedule_deadline_timer_if_sooner(cx);
+                    cx.notify();
+                }
+                Some((watched_repos, repo_generations))
+            });
+
+            let Ok(Some((watched_repos, repo_generations))) = stage_two_plan else {
+                return;
+            };
+
+            let total_repos = watched_repos.len();
+            let mut errors = Vec::new();
+            for (index, repo) in watched_repos.iter().enumerate() {
+                let fetch_source = source.clone();
+                let fetch_repo = repo.clone();
+                let repo_result = cx
+                    .background_executor()
+                    .spawn(async move { fetch_source.list_open(&fetch_repo).await })
+                    .await;
+
+                let next_repo = watched_repos.get(index + 1).cloned();
+                let expected_gen = repo_generations.get(repo).copied();
+                let should_continue = this.update(cx, |shell, cx| {
+                    if shell.tickets.refresh_sweep_generation != sweep_generation {
+                        return false;
+                    }
+                    let is_stale = expected_gen.is_some_and(|expected| {
+                        shell.tickets.repo_fetch_generations.get(repo).copied() != Some(expected)
+                    });
+                    match repo_result {
+                        Ok(open_tickets) => {
+                            if !is_stale {
+                                let now_ms = shell.elapsed_ms();
+                                shell.tickets.record_repo_synced(repo, now_ms);
+                                merge_repo_ticket_records(
+                                    &mut shell.tickets.records,
+                                    repo,
+                                    open_tickets,
+                                );
+                                shell.sync_tickets_to_controller();
+                            }
+                            shell.tickets.refreshing_repos.remove(repo);
+                        }
+                        Err(err) => {
+                            if !is_stale {
+                                errors.push(err.to_string());
+                            }
+                        }
+                    }
+                    if let Some(upcoming_repo) = next_repo {
+                        shell.tickets.sync_phase = TicketSyncPhase::SyncingRepos {
+                            completed: index + 1,
+                            total: total_repos,
+                            current_repo: Some(upcoming_repo),
+                        };
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(should_continue, Ok(true)) {
+                    return;
+                }
+            }
+
+            let combined_error = if errors.is_empty() {
+                None
+            } else {
+                Some(errors.join(" | "))
+            };
+            let _ = this.update(cx, |shell, cx| {
+                if shell.tickets.refresh_sweep_generation != sweep_generation {
+                    return;
+                }
                 shell.tickets.refresh_in_flight = false;
                 shell.tickets.refreshing_repos.clear();
                 shell.tickets.status_error = combined_error;
                 // Do not auto-retry repos/probes immediately after a refresh pass (prevents retry storms on failure).
-                shell.sync_active_session_repo_inner(false, cx);
+                shell.sync_active_session_repo_inner(false, false, cx);
                 shell.sync_tickets_to_controller();
                 let active_key = shell.active_session_lookup_key();
                 shell.tickets.update_loading_flag(active_key.as_ref());
+                shell.reschedule_deadline_timer(cx);
                 cx.notify();
             });
         });
@@ -3361,24 +3547,29 @@ impl CockpitShell {
     }
 
     /// Forces an immediate backend cwd refresh for the active Session before syncing its repository and auto-fetching tickets.
-    fn refresh_active_session_cwd_and_repo(&mut self, cx: &mut Context<Self>) {
+    fn refresh_active_session_cwd_and_repo(
+        &mut self,
+        check_stale_current_repo: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Err(err) = self.runtime.refresh_active_session_working_directory() {
             self.last_error = Some(err.to_string());
         }
         self.check_sessions_cwd_dirty(self.elapsed_ms());
-        self.sync_active_session_repo(cx);
-        self.reschedule_deadline_timer_if_sooner(cx);
+        self.sync_active_session_repo_inner(true, check_stale_current_repo, cx);
+        self.reschedule_deadline_timer(cx);
     }
 
     /// Resolves the active Session's repository, launching background git/SSH discovery or ticket auto-fetch when needed.
     fn sync_active_session_repo(&mut self, cx: &mut Context<Self>) {
-        self.sync_active_session_repo_inner(true, cx);
+        self.sync_active_session_repo_inner(true, false, cx);
     }
 
     /// Resolves `current_repo` from `[repos]` and `dir_repo_cache`, optionally triggering background discovery/auto-fetch when `allow_background_io` is `true`.
     fn sync_active_session_repo_inner(
         &mut self,
         allow_background_io: bool,
+        check_stale_current_repo: bool,
         cx: &mut Context<Self>,
     ) {
         self.last_active_session_cwd = self.active_session_cwd_snapshot();
@@ -3395,16 +3586,29 @@ impl CockpitShell {
             fallback_process_cwd.as_deref(),
         );
 
+        let previous_current_repo = self.tickets.current_repo.clone();
+        let previous_syncing = self.tickets.sync_phase.is_syncing();
         match resolution {
             ActiveRepoResolution::Resolved(Some(repo)) => {
+                let repo_changed = previous_current_repo.as_ref() != Some(&repo);
                 self.tickets.discovered_repos.insert(repo.clone());
                 self.tickets.current_repo = Some(repo.clone());
                 self.tickets.rebuild_grouped(self.runtime.controller());
-                let already_covered = self.tickets.fetched_repos.contains(&repo)
-                    || self.tickets.in_flight_repo_fetches.contains(&repo)
+                let in_flight = self.tickets.in_flight_repo_fetches.contains(&repo)
                     || (self.tickets.refresh_in_flight
                         && self.tickets.refreshing_repos.contains(&repo));
-                if allow_background_io && !already_covered {
+                let unfetched = !self.tickets.fetched_repos.contains(&repo);
+                let stale_current_repo = self.tickets.filter == TicketFilter::CurrentRepo
+                    && self.window_is_active
+                    && self.is_tickets_visible()
+                    && self.tickets.status_error.is_none()
+                    && (repo_changed || check_stale_current_repo)
+                    && is_ticket_sync_stale(
+                        self.tickets.repo_last_synced_ms.get(&repo).copied(),
+                        self.elapsed_ms(),
+                        TICKET_SYNC_STALE_THRESHOLD_MS,
+                    );
+                if allow_background_io && !in_flight && (unfetched || stale_current_repo) {
                     self.fetch_tickets_for_repo(repo, cx);
                 }
             }
@@ -3425,6 +3629,11 @@ impl CockpitShell {
         }
         let active_key = self.active_session_lookup_key();
         self.tickets.update_loading_flag(active_key.as_ref());
+        if self.tickets.current_repo != previous_current_repo
+            || self.tickets.sync_phase.is_syncing() != previous_syncing
+        {
+            self.reschedule_deadline_timer(cx);
+        }
     }
 
     /// Spawns a deduplicated background git/SSH probe for `(host_id, normalized_dir)`, caching `Ok(Some/None)` without caching transport errors.
@@ -3496,6 +3705,7 @@ impl CockpitShell {
                 }
                 let active_key = shell.active_session_lookup_key();
                 shell.tickets.update_loading_flag(active_key.as_ref());
+                shell.reschedule_deadline_timer(cx);
                 cx.notify();
             });
         })
@@ -3510,6 +3720,7 @@ impl CockpitShell {
         let generation = self.tickets.bump_repo_fetch_generation(&repo);
         let active_key = self.active_session_lookup_key();
         self.tickets.update_loading_flag(active_key.as_ref());
+        self.reschedule_deadline_timer_if_sooner(cx);
         let source = self.tickets.source.clone();
 
         cx.spawn(async move |this, cx| {
@@ -3527,7 +3738,8 @@ impl CockpitShell {
                 match result {
                     Ok(open_tickets) => {
                         if is_current_generation {
-                            shell.tickets.fetched_repos.insert(repo.clone());
+                            let now_ms = shell.elapsed_ms();
+                            shell.tickets.record_repo_synced(&repo, now_ms);
                             shell.tickets.discovered_repos.insert(repo.clone());
                             merge_repo_ticket_records(
                                 &mut shell.tickets.records,
@@ -3541,13 +3753,17 @@ impl CockpitShell {
                         }
                     }
                     Err(err) => {
-                        if is_active_repo && !shell.tickets.refresh_in_flight {
+                        if is_current_generation
+                            && is_active_repo
+                            && !shell.tickets.refresh_in_flight
+                        {
                             shell.tickets.status_error = Some(err.to_string());
                         }
                     }
                 }
                 let active_key = shell.active_session_lookup_key();
                 shell.tickets.update_loading_flag(active_key.as_ref());
+                shell.reschedule_deadline_timer(cx);
                 cx.notify();
             });
         })
@@ -3715,7 +3931,7 @@ impl CockpitShell {
     pub(crate) fn toggle_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.runtime.toggle_panel(PanelSlot::Artifact) {
             Ok(visible) => {
-                self.sync_right_drawer_side_effects();
+                self.sync_right_drawer_side_effects(cx);
                 if !visible {
                     self.focus_handle.focus(window);
                 }
@@ -3757,13 +3973,15 @@ impl CockpitShell {
 
     /// Opens a user-provided URL or local file/directory path in the Artifacts tab, returning `true` on success.
     fn open_artifact_from_input(&mut self, raw_input: &str, cx: &mut Context<Self>) -> bool {
-        if !self.ensure_artifact_panel_open() {
+        if !self.ensure_artifact_panel_open(cx) {
             cx.notify();
             return false;
         }
         match self.artifact_panel.open_user_input(raw_input) {
             Ok(()) => {
                 self.active_wasm_panel_id = None;
+                self.artifact_list_view.collapse_tray();
+                self.artifact_panel.invalidate_bounds();
                 self.artifact_input.set_value(raw_input.trim());
                 self.sync_artifact_hot_reload_task(cx);
                 true
@@ -3823,7 +4041,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.buddy_picker = None;
-        if !self.ensure_artifact_panel_open() {
+        if !self.ensure_artifact_panel_open(cx) {
             cx.notify();
             return;
         }
@@ -3831,6 +4049,8 @@ impl CockpitShell {
         match loader(&mut self.artifact_panel) {
             Ok(()) => {
                 self.active_wasm_panel_id = None;
+                self.artifact_list_view.collapse_tray();
+                self.artifact_panel.invalidate_bounds();
                 if let Some(root) = self
                     .artifact_panel
                     .active_artifact()
@@ -3861,7 +4081,7 @@ impl CockpitShell {
     /// Resolves and opens an `http(s)` URL or local HTML/WASM path from the macOS clipboard in the Artifacts tab.
     pub(crate) fn open_clipboard_artifact(&mut self, cx: &mut Context<Self>) {
         self.buddy_picker = None;
-        if !self.ensure_artifact_panel_open() {
+        if !self.ensure_artifact_panel_open(cx) {
             cx.notify();
             return;
         }
@@ -3891,6 +4111,7 @@ impl CockpitShell {
     pub(crate) fn close_artifact_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.buddy_picker = None;
         self.artifact_panel.close();
+        self.artifact_list_view.collapse_tray();
         self.sync_artifact_hot_reload_task(cx);
         self.active_wasm_panel_id = None;
         self.artifact_input.blur();
@@ -3907,6 +4128,132 @@ impl CockpitShell {
     ) {
         if self.artifact_panel.sync_bounds(bounds, window) {
             cx.notify();
+        }
+    }
+
+    /// Switches the Discovered Artifacts list between `This Session` and `All Sessions`.
+    pub(crate) fn set_artifact_list_scope(
+        &mut self,
+        scope: ArtifactListScope,
+        cx: &mut Context<Self>,
+    ) {
+        if self.artifact_list_view.scope != scope {
+            self.artifact_list_view.set_scope(scope);
+            cx.notify();
+        }
+    }
+
+    /// Expands or collapses the compact `List (N)` tray above an open `WKWebView`, invalidating bounds cleanly.
+    pub(crate) fn toggle_artifact_list_tray(&mut self, cx: &mut Context<Self>) {
+        self.buddy_picker = None;
+        self.artifact_list_view.toggle_tray();
+        self.artifact_panel.invalidate_bounds();
+        cx.notify();
+    }
+
+    /// Clears discovered artifacts in the currently selected scope (`This Session` or `All Sessions`).
+    pub(crate) fn clear_discovered_artifacts(&mut self, cx: &mut Context<Self>) {
+        let cleared = match self.artifact_list_view.scope {
+            ArtifactListScope::ThisSession => self.runtime.clear_active_session_artifacts(),
+            ArtifactListScope::AllSessions => self.runtime.clear_all_discovered_artifacts(),
+        };
+        if cleared {
+            cx.notify();
+        }
+    }
+
+    /// Opens a chat-discovered Artifact inside the docked `WKWebView`, or surfaces a remote-SSH-pull notice for remote-Host files.
+    pub(crate) fn open_discovered_artifact(
+        &mut self,
+        item: DiscoveredArtifact,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.buddy_picker = None;
+        if !self.ensure_artifact_panel_open(cx) {
+            cx.notify();
+            return;
+        }
+        if item.is_remote_file || matches!(item.target, DiscoveredArtifactTarget::RemotePull { .. })
+        {
+            self.artifact_panel
+                .set_error(format_remote_artifact_notice(&item.host_id, &item.target));
+            cx.notify();
+            return;
+        }
+        let resolved_target = match &item.target {
+            DiscoveredArtifactTarget::Url(url) => url.clone(),
+            DiscoveredArtifactTarget::FilePath(path) => {
+                let cwd = self
+                    .runtime
+                    .controller()
+                    .session(item.session_id)
+                    .and_then(|session| session.working_directory.as_deref());
+                resolve_relative_artifact_path(path, cwd)
+            }
+            DiscoveredArtifactTarget::RemotePull { .. } => return,
+        };
+        if self.open_artifact_from_input(&resolved_target, cx) {
+            if item.source == DiscoveredArtifactSource::ArtifactBlock {
+                self.artifact_panel.set_custom_title(Some(item.title));
+            }
+            self.artifact_input.blur();
+            self.focus_handle.focus(window);
+        }
+        cx.notify();
+    }
+
+    /// Opens a terminal right-click smart URL or renderable file path inside the docked Artifacts tab.
+    pub(crate) fn open_smart_target_in_artifacts(
+        &mut self,
+        target: SmartCopyTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.buddy_picker = None;
+        if !self.ensure_artifact_panel_open(cx) {
+            cx.notify();
+            return;
+        }
+        match target {
+            SmartCopyTarget::Url(url) => {
+                if is_safe_openable_url(&url) {
+                    if self.open_artifact_from_input(&url, cx) {
+                        self.artifact_input.blur();
+                    }
+                } else if let Some(path) = file_url_to_renderable_path(&url) {
+                    self.open_terminal_path_in_artifacts(&path, cx);
+                }
+            }
+            SmartCopyTarget::Path(raw_path) => {
+                self.open_terminal_path_in_artifacts(&raw_path, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Resolves a terminal-selected file path against the active Session's Host and working directory before opening in Artifacts.
+    fn open_terminal_path_in_artifacts(&mut self, raw_path: &str, cx: &mut Context<Self>) {
+        let local_host_id = self.runtime.local_host_id().clone();
+        let active_session = self
+            .runtime
+            .controller()
+            .active_session_id()
+            .and_then(|id| self.runtime.controller().session(id))
+            .map(|session| (session.host_id.clone(), session.working_directory.clone()));
+        let (session_host_id, cwd) =
+            active_session.unwrap_or_else(|| (local_host_id.clone(), None));
+        let normalized = normalize_renderable_artifact_path(raw_path)
+            .unwrap_or_else(|| raw_path.trim().to_string());
+        let resolved_path = resolve_relative_artifact_path(&normalized, cwd.as_deref());
+        if session_host_id != local_host_id {
+            self.artifact_panel.set_error(format_remote_artifact_notice(
+                &session_host_id,
+                &DiscoveredArtifactTarget::FilePath(resolved_path),
+            ));
+            return;
+        }
+        if self.open_artifact_from_input(&resolved_path, cx) {
+            self.artifact_input.blur();
         }
     }
 
@@ -3980,7 +4327,7 @@ impl CockpitShell {
     }
 
     /// Ensures the unified right drawer is open on the `Artifacts` tab before loading content.
-    fn ensure_artifact_panel_open(&mut self) -> bool {
+    fn ensure_artifact_panel_open(&mut self, cx: &mut Context<Self>) -> bool {
         if !self
             .runtime
             .controller()
@@ -3990,7 +4337,7 @@ impl CockpitShell {
             self.last_error = Some(err.to_string());
             return false;
         }
-        self.sync_right_drawer_side_effects();
+        self.sync_right_drawer_side_effects(cx);
         true
     }
 
@@ -4935,6 +5282,21 @@ impl CockpitShell {
                 self.sidebar_rename = None;
             } else {
                 if modifiers.platform {
+                    if is_refresh_tickets_shortcut(
+                        keystroke.key.as_str(),
+                        KeyModifiers {
+                            control: modifiers.control,
+                            alt: modifiers.alt,
+                            shift: modifiers.shift,
+                            platform: modifiers.platform,
+                        },
+                        false,
+                        true,
+                    ) {
+                        self.refresh_tickets(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if !modifiers.control && !modifiers.alt && !modifiers.shift {
                         match keystroke.key.as_str() {
                             "a" => {
@@ -5204,6 +5566,21 @@ impl CockpitShell {
             if closed_menu {
                 cx.notify();
             }
+            return true;
+        }
+
+        if is_refresh_tickets_shortcut(
+            key,
+            KeyModifiers {
+                control,
+                alt,
+                shift,
+                platform: true,
+            },
+            self.is_tickets_visible(),
+            self.is_artifact_input_focused() || self.tickets.has_open_dispatch_launcher(),
+        ) {
+            self.refresh_tickets(cx);
             return true;
         }
 
@@ -5667,6 +6044,28 @@ impl CockpitShell {
             }
             None => {}
         }
+        let can_open_in_artifacts = match &menu.target {
+            Some(SmartCopyTarget::Url(url)) => {
+                is_safe_openable_url(url) || file_url_to_renderable_path(url).is_some()
+            }
+            Some(SmartCopyTarget::Path(path)) => is_renderable_artifact_path_candidate(path),
+            None => false,
+        };
+        if can_open_in_artifacts {
+            copy_rows.push(self.render_terminal_context_menu_action(
+                "terminal-context-open-in-artifacts",
+                "Open in Artifacts",
+                None,
+                |shell, cx| {
+                    if let Some(state) = shell.terminal_selection.take_context_menu()
+                        && let Some(target) = state.target
+                    {
+                        shell.open_smart_target_in_artifacts(target, cx);
+                    }
+                },
+                cx,
+            ));
+        }
         if menu.word.is_some() {
             copy_rows.push(self.render_terminal_context_menu_copy_from_state(
                 "terminal-context-copy-word",
@@ -6091,6 +6490,15 @@ impl Render for CockpitShell {
                     viewport_width_px,
                     sidebar_visible,
                 );
+                let needs_all_discovered_list = active_tab == RightDrawerTab::Artifact
+                    && self.artifact_list_view.scope == ArtifactListScope::AllSessions
+                    && (self.artifact_panel.active_artifact().is_none()
+                        || self.artifact_list_view.tray_open);
+                let all_discovered = if needs_all_discovered_list {
+                    self.runtime.all_discovered_artifacts()
+                } else {
+                    Vec::new()
+                };
                 el.child(render_right_drawer(
                     controller,
                     RightDrawerProps {
@@ -6098,8 +6506,16 @@ impl Render for CockpitShell {
                         width_px: drawer_width_px,
                         is_resizing: is_resizing_right_drawer,
                         tickets: &self.tickets,
+                        now_ms,
                         artifact_host: &self.artifact_panel,
                         artifact_input: &self.artifact_input,
+                        artifact_list: ArtifactListProps {
+                            view_state: self.artifact_list_view,
+                            this_session: self.runtime.active_session_artifacts(),
+                            all_sessions: &all_discovered,
+                            all_sessions_count: self.runtime.total_discovered_artifact_count(),
+                            local_host_id: self.runtime.local_host_id(),
+                        },
                     },
                     colors,
                     cx,
@@ -6465,14 +6881,32 @@ fn resolve_plain_command_shortcut(
     }
 }
 
+/// Returns `true` when `key` + `modifiers` should trigger `refresh_tickets`: `Cmd+Shift+R` anywhere,
+/// or `Cmd+R` when Tickets is visible and no inline rename, Artifact URL input, or Dispatch launcher is active.
+fn is_refresh_tickets_shortcut(
+    key: &str,
+    modifiers: KeyModifiers,
+    tickets_visible: bool,
+    text_or_launcher_active: bool,
+) -> bool {
+    if !modifiers.platform || modifiers.control || modifiers.alt || !key.eq_ignore_ascii_case("r") {
+        return false;
+    }
+    if modifiers.shift {
+        return true;
+    }
+    tickets_visible && !text_or_launcher_active
+}
+
 /// Computes the exact earliest next wakeup deadline across Buddy animation frames, runtime silence/telemetry timers,
-/// debounced session saves, active Keep Alive probes, and the 0.5 Hz idle `UiHeartbeat` ceiling.
+/// debounced session saves, active Keep Alive probes, Tickets status/auto-refresh deadlines, and the 0.5 Hz idle `UiHeartbeat` ceiling.
 fn compute_next_shell_deadline_ms(
     now_ms: u64,
     buddy_deadline_ms: Option<u64>,
     runtime_deadline_ms: Option<u64>,
     sessions_flush_deadline_ms: Option<u64>,
     power_probe_deadline_ms: Option<u64>,
+    tickets_deadline_ms: Option<u64>,
 ) -> u64 {
     let mut deadline = now_ms.saturating_add(UI_HEARTBEAT_IDLE_INTERVAL_MS);
     for candidate in [
@@ -6480,6 +6914,7 @@ fn compute_next_shell_deadline_ms(
         runtime_deadline_ms,
         sessions_flush_deadline_ms,
         power_probe_deadline_ms,
+        tickets_deadline_ms,
     ]
     .into_iter()
     .flatten()
@@ -7390,9 +7825,41 @@ mod tests {
     }
 
     #[test]
+    fn refresh_tickets_shortcut_binds_cmd_r_when_visible_and_cmd_shift_r_anywhere() {
+        let cmd_only = key_modifiers(true, false, false, false);
+        let cmd_shift = key_modifiers(true, false, false, true);
+        let ctrl_only = key_modifiers(false, true, false, false);
+        let cmd_ctrl = key_modifiers(true, true, false, false);
+        let cmd_alt = key_modifiers(true, false, true, false);
+        let cmd_alt_shift = key_modifiers(true, false, true, true);
+
+        assert!(is_refresh_tickets_shortcut("r", cmd_only, true, false));
+        assert!(is_refresh_tickets_shortcut("R", cmd_only, true, false));
+        assert!(!is_refresh_tickets_shortcut("r", cmd_only, false, false));
+        assert!(!is_refresh_tickets_shortcut("r", cmd_only, true, true));
+
+        assert!(is_refresh_tickets_shortcut("r", cmd_shift, true, false));
+        assert!(is_refresh_tickets_shortcut("R", cmd_shift, false, false));
+        assert!(is_refresh_tickets_shortcut("r", cmd_shift, true, true));
+        assert!(is_refresh_tickets_shortcut("r", cmd_shift, false, true));
+
+        assert!(!is_refresh_tickets_shortcut("r", ctrl_only, true, false));
+        assert!(!is_refresh_tickets_shortcut("r", cmd_ctrl, true, false));
+        assert!(!is_refresh_tickets_shortcut("r", cmd_alt, true, false));
+        assert!(!is_refresh_tickets_shortcut(
+            "r",
+            cmd_alt_shift,
+            true,
+            false
+        ));
+        assert!(!is_refresh_tickets_shortcut("t", cmd_only, true, false));
+        assert!(!is_refresh_tickets_shortcut("t", cmd_shift, true, false));
+    }
+
+    #[test]
     fn compute_next_shell_deadline_ms_selects_earliest_due_or_idle_heartbeat_ceiling() {
         assert_eq!(
-            compute_next_shell_deadline_ms(1_000, None, None, None, None),
+            compute_next_shell_deadline_ms(1_000, None, None, None, None, None),
             1_000 + UI_HEARTBEAT_IDLE_INTERVAL_MS
         );
         assert_eq!(
@@ -7401,16 +7868,24 @@ mod tests {
                 Some(1_125),
                 Some(4_500),
                 Some(2_000),
-                Some(3_000)
+                Some(3_000),
+                Some(1_250),
             ),
             1_125
         );
         assert_eq!(
-            compute_next_shell_deadline_ms(1_000, None, Some(1_500), Some(1_800), None),
-            1_500
+            compute_next_shell_deadline_ms(
+                1_000,
+                None,
+                Some(1_500),
+                Some(1_800),
+                None,
+                Some(1_250)
+            ),
+            1_250
         );
         assert_eq!(
-            compute_next_shell_deadline_ms(1_000, None, Some(9_000), None, Some(5_000)),
+            compute_next_shell_deadline_ms(1_000, None, Some(9_000), None, Some(5_000), None),
             1_000 + UI_HEARTBEAT_IDLE_INTERVAL_MS
         );
     }

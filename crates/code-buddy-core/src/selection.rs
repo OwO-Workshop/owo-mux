@@ -554,7 +554,7 @@ fn extract_url_in_token(token: &str, rel_offset: usize) -> Option<String> {
 
 /// Returns the byte offset of the earliest standalone `https://`, `http://`, or `file://` scheme
 /// at or after `start_from`, rejecting mid-word matches such as `nothttp://` or `my_file://`.
-fn find_next_url_scheme(token: &str, start_from: usize) -> Option<usize> {
+pub(crate) fn find_next_url_scheme(token: &str, start_from: usize) -> Option<usize> {
     let slice = token.get(start_from..)?;
     slice.char_indices().find_map(|(rel_idx, _)| {
         let abs_idx = start_from + rel_idx;
@@ -575,7 +575,7 @@ fn find_next_url_scheme(token: &str, start_from: usize) -> Option<usize> {
 
 /// Scans from the start of a URL scheme to the exclusive end byte offset, stopping at hard URL
 /// terminators or unmatched closing brackets/parentheses.
-fn scan_url_end(text: &str) -> usize {
+pub(crate) fn scan_url_end(text: &str) -> usize {
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut brace_depth = 0usize;
@@ -613,12 +613,12 @@ fn scan_url_end(text: &str) -> usize {
 }
 
 /// Trims trailing sentence punctuation characters that commonly follow a URL in prose or logs.
-fn trim_trailing_url_punctuation(url: &str) -> &str {
+pub(crate) fn trim_trailing_url_punctuation(url: &str) -> &str {
     url.trim_end_matches(['.', ',', ';', ':', '!', '?'])
 }
 
 /// Validates that an extracted `http://`, `https://`, or `file://` URL has a non-empty target.
-fn is_valid_extracted_url(url: &str) -> bool {
+pub(crate) fn is_valid_extracted_url(url: &str) -> bool {
     if is_safe_openable_url(url) {
         return true;
     }
@@ -629,13 +629,13 @@ fn is_valid_extracted_url(url: &str) -> bool {
 }
 
 /// Strips an ASCII case-insensitive `https://` or `http://` prefix, returning the remainder.
-fn strip_http_scheme_prefix(text: &str) -> Option<&str> {
+pub(crate) fn strip_http_scheme_prefix(text: &str) -> Option<&str> {
     strip_ascii_prefix_ignore_case(text, "https://")
         .or_else(|| strip_ascii_prefix_ignore_case(text, "http://"))
 }
 
 /// Strips an ASCII case-insensitive `prefix` from `text`, returning the remaining tail slice.
-fn strip_ascii_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_ascii_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     let head = text.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)
         .then(|| text.get(prefix.len()..))
@@ -667,7 +667,7 @@ fn extract_path_in_token(token: &str, rel_offset: usize) -> Option<String> {
 
 /// Strips surrounding quotes, brackets, and trailing punctuation from `slice`, returning the trimmed
 /// slice alongside its absolute `[start, end)` offsets within the parent token.
-fn trim_path_wrappers(slice: &str, base_offset: usize) -> Option<(&str, usize, usize)> {
+pub(crate) fn trim_path_wrappers(slice: &str, base_offset: usize) -> Option<(&str, usize, usize)> {
     let mut start = 0usize;
     let mut end = slice.len();
 
@@ -701,7 +701,7 @@ fn trim_path_wrappers(slice: &str, base_offset: usize) -> Option<(&str, usize, u
 }
 
 /// Classifies whether `candidate` is a valid POSIX/home/relative file path or `file.ext:line[:col]` reference.
-fn is_likely_file_path(candidate: &str) -> bool {
+pub(crate) fn is_likely_file_path(candidate: &str) -> bool {
     if candidate.is_empty()
         || candidate.contains("://")
         || candidate
@@ -765,7 +765,7 @@ fn is_likely_file_path(candidate: &str) -> bool {
 }
 
 /// Strips an optional `:line` or `:line:col` numeric suffix from `candidate`, returning `(base_path, had_suffix)`.
-fn split_path_line_col_suffix(candidate: &str) -> (&str, bool) {
+pub(crate) fn split_path_line_col_suffix(candidate: &str) -> (&str, bool) {
     let Some((prefix, last)) = candidate.rsplit_once(':') else {
         return (candidate, false);
     };
