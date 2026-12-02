@@ -232,10 +232,14 @@ pub struct DirectoryFingerprint {
     entries: Vec<FileFingerprintEntry>,
 }
 
+/// Deterministic per-file fingerprint record stored inside `DirectoryFingerprint`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct FileFingerprintEntry {
+    /// Forward-slash relative path from the Artifact root directory.
     relative_path: String,
+    /// File length in bytes at scan time.
     byte_len: u64,
+    /// File modification timestamp in nanoseconds since `UNIX_EPOCH`, if available.
     modified_nanos: Option<u128>,
 }
 
@@ -388,7 +392,7 @@ impl ArtifactResolver {
             }
         }
 
-        // Single local HTML files only serve their own file (never sibling files in e.g. ~/Downloads).
+        // Single local renderable files only serve their own file (never sibling files in e.g. ~/Downloads).
         if matches!(artifact, ResolvedArtifact::LocalFile { .. }) {
             let is_entry_request = normalized_segments.is_empty()
                 || (normalized_segments.len() == 1
@@ -640,12 +644,17 @@ impl WebViewBounds {
     }
 }
 
+/// Control-flow signal returned by `walk_directory_files` visitor callbacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WalkControl {
+    /// Keep descending through remaining entries.
     Continue,
+    /// Stop traversal immediately and unwind back to the caller.
     Stop,
 }
 
+/// Validates and resolves a raw `http://` or `https://` URL into `ResolvedArtifact::Url`.
+/// Fails with `EmptyInput`, `UnsupportedUrlScheme`, or `InvalidUrl` when malformed or containing control/whitespace/backslash characters.
 fn resolve_url(raw_url: &str) -> Result<ResolvedArtifact, ArtifactError> {
     let trimmed = strip_matching_quotes(raw_url.trim());
     if trimmed.is_empty() {
@@ -697,6 +706,7 @@ fn resolve_url(raw_url: &str) -> Result<ResolvedArtifact, ArtifactError> {
     })
 }
 
+/// Validates the `host[:port]` authority segment (including bracketed IPv6 literals); fails with `InvalidUrl`.
 fn validate_host_port(host_port: &str) -> Result<(), ArtifactError> {
     if host_port.is_empty() {
         return Err(ArtifactError::InvalidUrl {
@@ -752,6 +762,7 @@ fn validate_host_port(host_port: &str) -> Result<(), ArtifactError> {
     Ok(())
 }
 
+/// Validates a numeric non-zero TCP port in `1..=65535`; fails with `InvalidUrl`.
 fn validate_port(port_str: &str) -> Result<(), ArtifactError> {
     if port_str.is_empty() || !port_str.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(ArtifactError::InvalidUrl {
@@ -769,6 +780,7 @@ fn validate_port(port_str: &str) -> Result<(), ArtifactError> {
     Ok(())
 }
 
+/// Expands `~/` and canonicalizes a single local renderable file path; fails with `EmptyInput`, `PathTraversal`, `PathNotFound`, `UnsupportedFileType`, or `Io`.
 fn resolve_local_html_file(raw_path: &str) -> Result<ResolvedArtifact, ArtifactError> {
     let trimmed = strip_matching_quotes(raw_path.trim());
     if trimmed.is_empty() {
@@ -780,6 +792,7 @@ fn resolve_local_html_file(raw_path: &str) -> Result<ResolvedArtifact, ArtifactE
     resolve_canonical_html_file(canonical_file)
 }
 
+/// Builds a `ResolvedArtifact::LocalFile` from an already-canonicalized renderable file path; fails with `UnsupportedFileType` or `Io`.
 fn resolve_canonical_html_file(canonical_file: PathBuf) -> Result<ResolvedArtifact, ArtifactError> {
     if !canonical_file.is_file() || !is_renderable_artifact_file(&canonical_file) {
         return Err(ArtifactError::UnsupportedFileType {
@@ -810,6 +823,7 @@ fn resolve_canonical_html_file(canonical_file: PathBuf) -> Result<ResolvedArtifa
     })
 }
 
+/// Validates a local directory containing `index.html` and returns `ResolvedArtifact::LocalDirectory`.
 fn resolve_local_html_directory(raw_path: &str) -> Result<ResolvedArtifact, ArtifactError> {
     let root_dir = validate_directory_with_index(raw_path)?;
     Ok(ResolvedArtifact::LocalDirectory {
@@ -818,6 +832,7 @@ fn resolve_local_html_directory(raw_path: &str) -> Result<ResolvedArtifact, Arti
     })
 }
 
+/// Validates a Rust -> WASM Artifact directory containing `index.html` and at least one `.wasm` binary; fails with `MissingWasmModule` if absent.
 fn resolve_wasm_directory(raw_path: &str) -> Result<ResolvedArtifact, ArtifactError> {
     let root_dir = validate_directory_with_index(raw_path)?;
     if !directory_contains_wasm(&root_dir)? {
@@ -831,6 +846,7 @@ fn resolve_wasm_directory(raw_path: &str) -> Result<ResolvedArtifact, ArtifactEr
     })
 }
 
+/// Expands `~/`, canonicalizes a directory path, and verifies `index.html` exists inside it without symlink escape.
 fn validate_directory_with_index(raw_path: &str) -> Result<PathBuf, ArtifactError> {
     let trimmed = strip_matching_quotes(raw_path.trim());
     if trimmed.is_empty() {
@@ -843,6 +859,7 @@ fn validate_directory_with_index(raw_path: &str) -> Result<PathBuf, ArtifactErro
     Ok(canonical_dir)
 }
 
+/// Verifies `DEFAULT_ENTRY_FILENAME` exists as a regular file inside `canonical_dir` and rejects symlink escapes with `PathTraversal`.
 fn validate_index_inside_directory(canonical_dir: &Path) -> Result<(), ArtifactError> {
     if !canonical_dir.is_dir() {
         return Err(ArtifactError::MissingEntryPoint {
@@ -882,6 +899,7 @@ fn validate_index_inside_directory(canonical_dir: &Path) -> Result<(), ArtifactE
     Ok(())
 }
 
+/// Canonicalizes a user-supplied filesystem path, mapping `NotFound` to `ArtifactError::PathNotFound`.
 fn canonicalize_path(path: &Path) -> Result<PathBuf, ArtifactError> {
     fs::canonicalize(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -897,6 +915,7 @@ fn canonicalize_path(path: &Path) -> Result<PathBuf, ArtifactError> {
     })
 }
 
+/// Canonicalizes a loopback asset path under an Artifact root, mapping `NotFound` to `ArtifactError::AssetNotFound`.
 fn canonicalize_asset(candidate: &Path, request_path: &str) -> Result<PathBuf, ArtifactError> {
     fs::canonicalize(candidate).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -1021,6 +1040,7 @@ fn badge_label_for_filename(filename: &str) -> &'static str {
         .map_or("HTML", RenderableFileCategory::badge_label)
 }
 
+/// Scans `root_dir` within scan limits and returns `true` if any non-symlink `.wasm` file is found.
 fn directory_contains_wasm(root_dir: &Path) -> Result<bool, ArtifactError> {
     let mut found = false;
     let mut visited_count = 0usize;
@@ -1044,6 +1064,7 @@ fn directory_contains_wasm(root_dir: &Path) -> Result<bool, ArtifactError> {
     Ok(found)
 }
 
+/// Recursively visits non-symlink files under `current_dir` up to `MAX_DIRECTORY_SCAN_DEPTH` and `MAX_SCANNED_ENTRIES`, skipping build/VCS noise directories.
 fn walk_directory_files<F>(
     root_dir: &Path,
     current_dir: &Path,
@@ -1125,6 +1146,7 @@ where
     Ok(WalkControl::Continue)
 }
 
+/// Extracts file modification time in nanoseconds since `UNIX_EPOCH`, returning `None` if unavailable or pre-epoch.
 fn extract_modified_nanos(metadata: &fs::Metadata) -> Option<u128> {
     metadata
         .modified()
@@ -1133,6 +1155,7 @@ fn extract_modified_nanos(metadata: &fs::Metadata) -> Option<u128> {
         .map(|duration| duration.as_nanos())
 }
 
+/// Extracts a URL scheme from raw input only when followed by `//` or matching an explicit non-HTTP scheme blocklist.
 fn extract_url_scheme_for_input(value: &str) -> Option<&str> {
     let scheme = extract_url_scheme(value)?;
     let rest = &value[scheme.len() + 1..];
@@ -1148,6 +1171,7 @@ fn extract_url_scheme_for_input(value: &str) -> Option<&str> {
     None
 }
 
+/// Extracts an RFC 3986 scheme prefix before `:`, returning `None` when absent or containing invalid scheme characters.
 fn extract_url_scheme(value: &str) -> Option<&str> {
     let colon_index = value.find(':')?;
     let scheme = &value[..colon_index];
@@ -1165,6 +1189,7 @@ fn extract_url_scheme(value: &str) -> Option<&str> {
     Some(scheme)
 }
 
+/// Strips matching outer single or double quotes and trims inner whitespace; leaves unquoted strings unchanged.
 fn strip_matching_quotes(value: &str) -> &str {
     if value.len() >= 2 {
         let bytes = value.as_bytes();
@@ -1177,6 +1202,7 @@ fn strip_matching_quotes(value: &str) -> &str {
     value
 }
 
+/// Percent-decodes a URL path segment into valid UTF-8, rejecting truncated escapes, invalid hex, NUL bytes, or invalid UTF-8 as `ArtifactError::PathTraversal`.
 pub(crate) fn percent_decode_path(
     encoded: &str,
     original_request: &str,
@@ -1218,6 +1244,7 @@ pub(crate) fn percent_decode_path(
     })
 }
 
+/// Converts an ASCII hexadecimal digit byte to its `0..=15` nibble value, returning `None` for non-hex bytes.
 const fn hex_nibble(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
