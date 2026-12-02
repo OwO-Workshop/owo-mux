@@ -50,11 +50,67 @@ pub struct PersistedSession {
     pub tmux_pane_id: Option<String>,
 }
 
-/// Ordered collection of persisted open Sessions stored in `sessions.json`.
+/// Display mode of the Left Sessions Sidebar (`Expanded` 264 px, `Condensed` 60 px icon rail, or `Hidden` 0 px).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarMode {
+    /// Full 264 px Sessions Sidebar displaying titles, subtitles, hosts, and full footer controls.
+    #[default]
+    Expanded,
+    /// Compact 60 px icon-only Sessions rail displaying Buddy tiles and compact icon footer controls.
+    Condensed,
+    /// Collapsed 0 px Sidebar leaving only the floating top-left restore chip (`»`).
+    Hidden,
+}
+
+impl SidebarMode {
+    /// Returns the stable wire string persisted under `"sidebar_mode"` in `sessions.json`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Expanded => "expanded",
+            Self::Condensed => "condensed",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    /// Parses a trimmed wire string from `sessions.json` into a `SidebarMode`, returning `None` for unknown values.
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "expanded" => Some(Self::Expanded),
+            "condensed" => Some(Self::Condensed),
+            "hidden" => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when the Left Sessions Sidebar is visible on screen (`Expanded` or `Condensed`).
+    pub const fn is_visible(self) -> bool {
+        !matches!(self, Self::Hidden)
+    }
+
+    /// Toggles between `Expanded` and `Condensed`, expanding to `Expanded` if currently `Hidden`.
+    pub const fn toggle_condensed(self) -> Self {
+        match self {
+            Self::Expanded => Self::Condensed,
+            Self::Condensed | Self::Hidden => Self::Expanded,
+        }
+    }
+}
+
+/// Ordered collection of persisted open Sessions and Sidebar display mode stored in `sessions.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PersistedSessionsState {
     /// Persisted Sessions in Sidebar display order.
     pub sessions: Vec<PersistedSession>,
+    /// Persisted Left Sessions Sidebar display mode (`Expanded`, `Condensed`, or `Hidden`).
+    pub sidebar_mode: SidebarMode,
+}
+
+impl PersistedSessionsState {
+    /// Returns `self` with `sidebar_mode` set for fluent builder chaining alongside `capture_persisted_sessions`.
+    pub const fn with_sidebar_mode(mut self, sidebar_mode: SidebarMode) -> Self {
+        self.sidebar_mode = sidebar_mode;
+        self
+    }
 }
 
 /// Typed errors returned when loading, parsing, or atomically saving `sessions.json`.
@@ -117,6 +173,10 @@ pub fn serialize_sessions_state(state: &PersistedSessionsState) -> String {
         "version".into(),
         JsonValue::Integer(i64::from(SESSIONS_SCHEMA_VERSION)),
     );
+    root.insert(
+        "sidebar_mode".into(),
+        JsonValue::String(state.sidebar_mode.as_str().into()),
+    );
     root.insert("sessions".into(), JsonValue::Array(sessions_json));
 
     let mut serialized = JsonValue::Object(root).to_json_string();
@@ -146,6 +206,18 @@ pub fn parse_sessions_state(
         return Err(SessionPersistenceError::UnsupportedVersion(version));
     }
 
+    let sidebar_mode = match root.get("sidebar_mode") {
+        None | Some(JsonValue::Null) => SidebarMode::Expanded,
+        Some(JsonValue::String(raw)) => {
+            SidebarMode::from_wire_str(raw).unwrap_or(SidebarMode::Expanded)
+        }
+        Some(_) => {
+            return Err(SessionPersistenceError::Parse(
+                "sidebar_mode must be a string or null".into(),
+            ));
+        }
+    };
+
     let raw_sessions = root
         .get("sessions")
         .and_then(JsonValue::as_array)
@@ -167,7 +239,10 @@ pub fn parse_sessions_state(
         sessions.push(session);
     }
 
-    Ok(PersistedSessionsState { sessions })
+    Ok(PersistedSessionsState {
+        sessions,
+        sidebar_mode,
+    })
 }
 
 /// Loads and parses `sessions.json`, returning `Ok(None)` when the file does not exist (`PROG-074`).
@@ -342,7 +417,10 @@ where
         sessions.push(preserved);
     }
 
-    PersistedSessionsState { sessions }
+    PersistedSessionsState {
+        sessions,
+        sidebar_mode: SidebarMode::Expanded,
+    }
 }
 
 /// Removes and returns the persisted remote metadata matching `(host_id, tmux_pane_id)`, if present.

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use code_buddy_core::{
     BuddySpecies, BuddyStateController, CockpitRuntime, CoreError, Host, HostId, PersistedSession,
-    PersistedSessionsState, SessionId, SessionPersistenceError, SimSessionBackend,
+    PersistedSessionsState, SessionId, SessionPersistenceError, SidebarMode, SimSessionBackend,
     SimTerminalBackend, TerminalSize, TicketId, apply_restored_session_metadata,
     capture_persisted_sessions, default_sessions_state_path, load_sessions_state,
     parse_sessions_state, resolve_restored_working_directory, save_sessions_state_atomic,
@@ -99,6 +99,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 tmux_pane_id: Some("%3".into()),
             },
         ],
+        sidebar_mode: SidebarMode::Condensed,
     };
 
     let json = serialize_sessions_state(&state);
@@ -126,6 +127,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             active: true,
             tmux_pane_id: None,
         }],
+        sidebar_mode: SidebarMode::Expanded,
     };
     save_sessions_state_atomic(&nested_path, &first_state)?;
     assert_eq!(load_sessions_state(&nested_path)?, Some(first_state));
@@ -141,6 +143,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             active: true,
             tmux_pane_id: None,
         }],
+        sidebar_mode: SidebarMode::Hidden,
     };
     save_sessions_state_atomic(&nested_path, &second_state)?;
     assert_eq!(load_sessions_state(&nested_path)?, Some(second_state));
@@ -416,5 +419,100 @@ fn save_sessions_state_atomic_sets_owner_only_permissions_and_cleans_up_temp_on_
         .filter(|name| name.contains(".tmp."))
         .collect();
     assert!(leftover_temps.is_empty());
+    Ok(())
+}
+
+#[test]
+fn sidebar_mode_wire_format_visibility_and_toggle_condensed_transitions() {
+    assert_eq!(SidebarMode::default(), SidebarMode::Expanded);
+    assert_eq!(
+        PersistedSessionsState::default().sidebar_mode,
+        SidebarMode::Expanded
+    );
+
+    assert_eq!(SidebarMode::Expanded.as_str(), "expanded");
+    assert_eq!(SidebarMode::Condensed.as_str(), "condensed");
+    assert_eq!(SidebarMode::Hidden.as_str(), "hidden");
+
+    assert_eq!(
+        SidebarMode::from_wire_str("expanded"),
+        Some(SidebarMode::Expanded)
+    );
+    assert_eq!(
+        SidebarMode::from_wire_str("  condensed \n"),
+        Some(SidebarMode::Condensed)
+    );
+    assert_eq!(
+        SidebarMode::from_wire_str("\thidden "),
+        Some(SidebarMode::Hidden)
+    );
+    assert_eq!(SidebarMode::from_wire_str("unknown"), None);
+    assert_eq!(SidebarMode::from_wire_str(""), None);
+
+    assert!(SidebarMode::Expanded.is_visible());
+    assert!(SidebarMode::Condensed.is_visible());
+    assert!(!SidebarMode::Hidden.is_visible());
+
+    assert_eq!(
+        SidebarMode::Expanded.toggle_condensed(),
+        SidebarMode::Condensed
+    );
+    assert_eq!(
+        SidebarMode::Condensed.toggle_condensed(),
+        SidebarMode::Expanded
+    );
+    assert_eq!(
+        SidebarMode::Hidden.toggle_condensed(),
+        SidebarMode::Expanded
+    );
+}
+
+#[test]
+fn parse_and_serialize_sessions_state_handles_sidebar_mode_compat_and_validation()
+-> Result<(), SessionPersistenceError> {
+    for mode in [
+        SidebarMode::Expanded,
+        SidebarMode::Condensed,
+        SidebarMode::Hidden,
+    ] {
+        let state = PersistedSessionsState::default().with_sidebar_mode(mode);
+        let encoded = serialize_sessions_state(&state);
+        assert!(
+            encoded.contains(&format!("\"sidebar_mode\":\"{}\"", mode.as_str())),
+            "expected encoded json to contain sidebar_mode {}, got {encoded}",
+            mode.as_str()
+        );
+        let decoded = parse_sessions_state(&encoded)?;
+        assert_eq!(decoded.sidebar_mode, mode);
+    }
+
+    let missing_mode = parse_sessions_state(r#"{"version":1,"sessions":[]}"#)?;
+    assert_eq!(missing_mode.sidebar_mode, SidebarMode::Expanded);
+
+    let null_mode = parse_sessions_state(r#"{"version":1,"sessions":[],"sidebar_mode":null}"#)?;
+    assert_eq!(null_mode.sidebar_mode, SidebarMode::Expanded);
+
+    let trimmed_mode =
+        parse_sessions_state(r#"{"version":1,"sessions":[],"sidebar_mode":"  condensed  "}"#)?;
+    assert_eq!(trimmed_mode.sidebar_mode, SidebarMode::Condensed);
+
+    let unknown_future_mode =
+        parse_sessions_state(r#"{"version":1,"sessions":[],"sidebar_mode":"floating"}"#)?;
+    assert_eq!(unknown_future_mode.sidebar_mode, SidebarMode::Expanded);
+
+    for invalid_json in [
+        r#"{"version":1,"sessions":[],"sidebar_mode":123}"#,
+        r#"{"version":1,"sessions":[],"sidebar_mode":true}"#,
+        r#"{"version":1,"sessions":[],"sidebar_mode":[]}"#,
+        r#"{"version":1,"sessions":[],"sidebar_mode":{}}"#,
+    ] {
+        assert_eq!(
+            parse_sessions_state(invalid_json),
+            Err(SessionPersistenceError::Parse(
+                "sidebar_mode must be a string or null".into()
+            ))
+        );
+    }
+
     Ok(())
 }

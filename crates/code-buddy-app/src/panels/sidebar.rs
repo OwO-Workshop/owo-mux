@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use code_buddy_core::{
     CockpitController, ContextUsageLevel, HostKind, PanelSlot, SessionId, SessionStatus,
-    ThemeColors,
+    SidebarMode, ThemeColors,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, FontWeight, ImageSource, MouseButton,
@@ -11,7 +11,10 @@ use gpui::{
 
 use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::buddies_sliver::{render_sidebar_footer_controls, resolve_buddy_sprite_source};
+use crate::panels::buddies_sliver::{
+    render_condensed_sidebar_footer_controls, render_sidebar_footer_controls,
+    resolve_buddy_sprite_source,
+};
 use crate::panels::{
     AmbientFooterProps, BuddiesSliverState, KeepAlivePanelProps, context_usage_color,
     simple_tooltip_builder, status_color,
@@ -38,6 +41,8 @@ const SIDEBAR_BUDDY_BUTTON_SIZE_PX: f32 =
 const TRANSPARENT_RGBA: u32 = 0x0000_0000;
 /// Hover tooltip copy explaining that clicking a Session's Buddy sprite opens the character picker.
 const BUDDY_SPRITE_TOOLTIP: &str = "Click to change icon";
+/// Fixed width and height in logical pixels of each Session tile in the 60 px Condensed icon rail (fits a 32×32 Retina sprite plus 2 px status border cleanly).
+const CONDENSED_SESSION_TILE_SIZE_PX: f32 = 44.0;
 
 /// Action triggered when clicking a single-action pill in the bottom-left Sidebar shortcut strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +176,67 @@ fn build_sidebar_row_subtitle(
 /// Formats the clickable Sidebar unread attention pill copy (`"{N} waiting"`).
 fn format_unread_attention_label(unread_count: usize) -> String {
     format!("{unread_count} waiting")
+}
+
+/// Shared border highlight and background RGB colors for Expanded Sidebar rows and Condensed rail tiles (`RULE-027`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionItemPalette {
+    /// Highlight border RGB hex color, or `None` when idle so Condensed tiles keep a transparent 2 px border.
+    border_color: Option<u32>,
+    /// Background RGB fill color for the Session row or Condensed tile.
+    bg_color: u32,
+}
+
+/// Resolves border and background colors for a Session item across both Expanded and Condensed Sidebar modes (`RULE-027`).
+const fn resolve_session_item_palette(
+    is_active: bool,
+    unread_attention: bool,
+    status: SessionStatus,
+    is_picker_target: bool,
+    colors: ThemeColors,
+) -> SessionItemPalette {
+    let border_color = if is_active || is_picker_target {
+        Some(colors.border_accent)
+    } else if unread_attention {
+        Some(colors.status_attention)
+    } else if matches!(status, SessionStatus::Error) {
+        Some(colors.status_error)
+    } else {
+        None
+    };
+    let bg_color = if is_active {
+        colors.bg_surface_active
+    } else {
+        colors.bg_panel
+    };
+    SessionItemPalette {
+        border_color,
+        bg_color,
+    }
+}
+
+/// Formats the rich hover tooltip for a Condensed rail Session tile showing title, plain status, host, and `·`-joined telemetry.
+fn format_condensed_session_tooltip(
+    title: &str,
+    status: SessionStatus,
+    host_id: &str,
+    context_used_percent: Option<u8>,
+    active_subagents: Option<u16>,
+    is_lid_safe: bool,
+) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(MAX_SIDEBAR_SUBTITLE_SEGMENTS + 1);
+    parts.push(session_status_label(status).to_string());
+    parts.push(host_id.to_string());
+    if let Some(percent) = context_used_percent {
+        parts.push(format!("{percent}%"));
+    }
+    if let Some(subagent_count) = active_subagents.filter(|&count| count > 0) {
+        parts.push(format!("⚡{subagent_count}"));
+    }
+    if is_lid_safe {
+        parts.push("lid-safe".to_string());
+    }
+    format!("{title}\n{}", parts.join(" · "))
 }
 
 /// Applies the shared breathing-opacity pulse animation when a Session needs attention (`RULE-027`).
@@ -435,12 +501,12 @@ fn render_shortcut_strip(
     strip
 }
 
-/// Renders the Left Sidebar Panel listing Hosts, live Sessions with inline animated Buddies, and footer controls.
+/// Renders the compact 60 px Condensed icon-only Sessions rail with header expand/hide/new controls,
+/// centered 44×44 Buddy tiles with rich hover tooltips, and icon-only footer controls.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_sidebar_panel(
+fn render_condensed_sidebar_panel(
     controller: &CockpitController,
     buddies_state: &mut BuddiesSliverState,
-    active_rename: Option<&InlineSessionRename>,
     active_picker_session_id: Option<SessionId>,
     now_ms: u64,
     keep_alive_props: KeepAlivePanelProps<'_>,
@@ -449,6 +515,305 @@ pub(crate) fn render_sidebar_panel(
     window: &mut Window,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
+    let active_id = controller.active_session_id();
+    let sessions = controller.sessions();
+    let hosts = controller.hosts();
+    let buddies_visible = controller.is_panel_visible(PanelSlot::BuddiesSliver);
+    let projected_buddies = if buddies_visible {
+        buddies_state.controller.project_buddies(controller, now_ms)
+    } else {
+        Vec::new()
+    };
+
+    let mut session_list = div()
+        .id("sidebar-session-list")
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1p5()
+        .py_2()
+        .px_1()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll();
+
+    for (index, session) in sessions.iter().enumerate() {
+        let is_active = active_id == Some(session.id);
+        let session_id = session.id;
+        let is_picker_target = active_picker_session_id == Some(session_id);
+        let session_host = hosts.iter().find(|host| host.id == session.host_id);
+        let is_lid_safe = session_host.is_some_and(|host| host.is_lid_safe);
+        let palette = resolve_session_item_palette(
+            is_active,
+            session.unread_attention,
+            session.status,
+            is_picker_target,
+            colors,
+        );
+
+        let matching_buddy = projected_buddies
+            .get(index)
+            .filter(|buddy| buddy.session_id == session_id);
+
+        let tile_content: AnyElement = if let Some(buddy) = matching_buddy {
+            let sprite_source = resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites);
+            let sprite_element = match sprite_source {
+                Some(source) => img(source)
+                    .size(px(BUDDY_SPRITE_LOGICAL_PX))
+                    .into_any_element(),
+                None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
+            };
+            div()
+                .relative()
+                .size(px(BUDDY_SPRITE_LOGICAL_PX))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(sprite_element)
+                .child(render_buddy_status_dot(
+                    session_id,
+                    session.status,
+                    palette.bg_color,
+                    colors,
+                ))
+                .into_any_element()
+        } else {
+            render_status_ring(session_id, session.status, colors)
+        };
+
+        let tooltip = format_condensed_session_tooltip(
+            &session.title,
+            session.status,
+            session.host_id.as_str(),
+            session.telemetry.context_used_percent,
+            session.telemetry.active_subagents,
+            is_lid_safe,
+        );
+
+        let mut tile = div()
+            .id(SharedString::from(format!(
+                "sidebar-session-{}",
+                session_id.raw()
+            )))
+            .relative()
+            .flex_shrink_0()
+            .size(px(CONDENSED_SESSION_TILE_SIZE_PX))
+            .rounded_md()
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_2()
+            .bg(rgb(palette.bg_color))
+            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+            .tooltip(simple_tooltip_builder(tooltip, colors))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |shell, _, window, cx| {
+                    cx.stop_propagation();
+                    shell.focus_session_by_id(session_id, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    shell.open_sidebar_context_menu(session_id, event.position, window, cx);
+                }),
+            )
+            .child(tile_content);
+
+        tile = match palette.border_color {
+            Some(hex) => tile.border_color(rgb(hex)),
+            None => tile.border_color(rgba(TRANSPARENT_RGBA)),
+        };
+
+        session_list = session_list.child(tile);
+    }
+
+    for evicted in buddies_state.sprites.drain_droppable_custom_images() {
+        cx.drop_image(evicted, Some(window));
+    }
+
+    if sessions.is_empty() {
+        session_list = session_list.child(
+            div()
+                .id("condensed-empty-new-session")
+                .flex_shrink_0()
+                .size(px(CONDENSED_SESSION_TILE_SIZE_PX))
+                .rounded_md()
+                .cursor_pointer()
+                .bg(rgb(colors.bg_surface))
+                .border_1()
+                .border_color(rgb(colors.border_subtle))
+                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                .tooltip(simple_tooltip_builder(
+                    "No active Sessions — click to start (⌘N)",
+                    colors,
+                ))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colors.text_secondary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| {
+                        cx.stop_propagation();
+                        shell.spawn_new_session(window, cx);
+                    }),
+                )
+                .child("+"),
+        );
+    }
+
+    let footer_controls = render_condensed_sidebar_footer_controls(
+        controller,
+        keep_alive_props,
+        ambient_props,
+        colors,
+        cx,
+    );
+
+    div()
+        .flex_shrink_0()
+        .w(px(theme::SIDEBAR_CONDENSED_WIDTH_PX))
+        .h_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .bg(rgb(colors.bg_panel))
+        .border_r_1()
+        .border_color(rgb(colors.border_subtle))
+        .child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(theme::PANEL_HEADER_HEIGHT_PX))
+                .px_1()
+                .border_b_1()
+                .border_color(rgb(colors.border_subtle))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id("sidebar-expand-button")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(colors.bg_surface))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle))
+                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                .tooltip(simple_tooltip_builder("Expand Sidebar", colors))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text_secondary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.toggle_sidebar_condensed(window, cx);
+                                    }),
+                                )
+                                .child("›"),
+                        )
+                        .child(
+                            div()
+                                .id("sidebar-collapse-button")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(colors.bg_surface))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle))
+                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                .tooltip(simple_tooltip_builder("Hide Sidebar (⌘\\)", colors))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text_secondary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.toggle_sidebar_panel(window, cx);
+                                    }),
+                                )
+                                .child("«"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("condensed-new-session-button")
+                        .w(px(CONDENSED_SESSION_TILE_SIZE_PX))
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(rgb(colors.accent_primary))
+                        .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
+                        .tooltip(simple_tooltip_builder("New Session (⌘N)", colors))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, window, cx| {
+                                cx.stop_propagation();
+                                shell.spawn_new_session(window, cx);
+                            }),
+                        )
+                        .child("+"),
+                ),
+        )
+        .child(session_list)
+        .child(footer_controls)
+}
+
+/// Renders the Left Sidebar Panel in either `Expanded` (`264 px`) or `Condensed` (`60 px` icon rail) mode.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_sidebar_panel(
+    controller: &CockpitController,
+    buddies_state: &mut BuddiesSliverState,
+    sidebar_mode: SidebarMode,
+    active_rename: Option<&InlineSessionRename>,
+    active_picker_session_id: Option<SessionId>,
+    now_ms: u64,
+    keep_alive_props: KeepAlivePanelProps<'_>,
+    ambient_props: AmbientFooterProps,
+    colors: ThemeColors,
+    window: &mut Window,
+    cx: &mut Context<CockpitShell>,
+) -> AnyElement {
+    if sidebar_mode == SidebarMode::Condensed {
+        return render_condensed_sidebar_panel(
+            controller,
+            buddies_state,
+            active_picker_session_id,
+            now_ms,
+            keep_alive_props,
+            ambient_props,
+            colors,
+            window,
+            cx,
+        )
+        .into_any_element();
+    }
     let active_id = controller.active_session_id();
     let sessions = controller.sessions();
     let unread_count = controller.unread_attention_count();
@@ -495,20 +860,15 @@ pub(crate) fn render_sidebar_panel(
         let is_lid_safe = session_host.is_some_and(|host| host.is_lid_safe);
         let host_badge = session.host_id.to_string();
 
-        let row_border_color = if is_active {
-            colors.border_accent
-        } else if session.unread_attention {
-            colors.status_attention
-        } else if session.status == SessionStatus::Error {
-            colors.status_error
-        } else {
-            colors.bg_panel
-        };
-        let row_bg_hex = if is_active {
-            colors.bg_surface_active
-        } else {
-            colors.bg_panel
-        };
+        let palette = resolve_session_item_palette(
+            is_active,
+            session.unread_attention,
+            session.status,
+            false,
+            colors,
+        );
+        let row_border_color = palette.border_color.unwrap_or(colors.bg_panel);
+        let row_bg_hex = palette.bg_color;
 
         let title_color = if session.status == SessionStatus::Stopped {
             colors.text_muted
@@ -760,6 +1120,7 @@ pub(crate) fn render_sidebar_panel(
                 .border_color(rgb(colors.border_subtle))
                 .child(
                     div()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .child(
@@ -771,6 +1132,7 @@ pub(crate) fn render_sidebar_panel(
                         )
                         .child(
                             div()
+                                .truncate()
                                 .text_xs()
                                 .text_color(rgb(colors.text_muted))
                                 .child(host_summary),
@@ -778,13 +1140,14 @@ pub(crate) fn render_sidebar_panel(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_1()
                         .child(
                             div()
                                 .id("new-session-button")
-                                .px_2p5()
+                                .px_2()
                                 .py_1()
                                 .rounded_md()
                                 .bg(rgb(colors.accent_primary))
@@ -803,14 +1166,39 @@ pub(crate) fn render_sidebar_panel(
                         )
                         .child(
                             div()
-                                .id("sidebar-collapse-button")
-                                .px_2()
+                                .id("sidebar-condense-button")
+                                .px_1p5()
                                 .py_1()
                                 .rounded_md()
                                 .bg(rgb(colors.bg_surface))
                                 .border_1()
                                 .border_color(rgb(colors.border_subtle))
                                 .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                .tooltip(simple_tooltip_builder("Condense Sidebar", colors))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text_secondary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.toggle_sidebar_condensed(window, cx);
+                                    }),
+                                )
+                                .child("‹"),
+                        )
+                        .child(
+                            div()
+                                .id("sidebar-collapse-button")
+                                .px_1p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(colors.bg_surface))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle))
+                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                .tooltip(simple_tooltip_builder("Hide Sidebar (⌘\\)", colors))
                                 .cursor_pointer()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::MEDIUM)
@@ -908,6 +1296,7 @@ pub(crate) fn render_sidebar_panel(
         .child(session_list)
         .child(footer_controls)
         .child(render_shortcut_strip(colors, cx))
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -917,9 +1306,11 @@ mod tests {
     use code_buddy_core::{SessionStatus, ThemeColors, ThemePreset};
 
     use super::{
-        BUDDY_SPRITE_TOOLTIP, SHORTCUT_STRIP_ITEMS, SIDEBAR_BUDDY_BUTTON_SIZE_PX,
-        ShortcutStripAction, build_sidebar_row_subtitle, format_unread_attention_label,
-        normalize_sidebar_note, session_status_label,
+        BUDDY_SPRITE_TOOLTIP, CONDENSED_SESSION_TILE_SIZE_PX, SHORTCUT_STRIP_ITEMS,
+        SIDEBAR_BUDDY_BUTTON_SIZE_PX, SessionItemPalette, ShortcutStripAction,
+        build_sidebar_row_subtitle, format_condensed_session_tooltip,
+        format_unread_attention_label, normalize_sidebar_note, resolve_session_item_palette,
+        session_status_label,
     };
     use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
     use crate::theme;
@@ -1061,6 +1452,95 @@ mod tests {
         const {
             assert!(theme::SIDEBAR_META_FONT_PX >= 9.0 && theme::SIDEBAR_META_FONT_PX <= 10.0);
             assert!(theme::SIDEBAR_META_LINE_HEIGHT_PX == 12.0);
+            assert!(CONDENSED_SESSION_TILE_SIZE_PX == 44.0);
         }
+    }
+
+    #[test]
+    fn condensed_session_tooltip_includes_title_status_host_and_dot_joined_telemetry() {
+        assert_eq!(
+            format_condensed_session_tooltip(
+                "Backend API",
+                SessionStatus::Running,
+                "mbp",
+                None,
+                None,
+                false,
+            ),
+            "Backend API\nworking · mbp"
+        );
+        assert_eq!(
+            format_condensed_session_tooltip(
+                "Remote Fuzzer",
+                SessionStatus::NeedsAttention,
+                "mini",
+                Some(42),
+                Some(2),
+                true,
+            ),
+            "Remote Fuzzer\nneeds input · mini · 42% · ⚡2 · lid-safe"
+        );
+        assert_eq!(
+            format_condensed_session_tooltip(
+                "Finished Build",
+                SessionStatus::Stopped,
+                "mbp",
+                Some(15),
+                Some(0),
+                false,
+            ),
+            "Finished Build\nstopped · mbp · 15%"
+        );
+        assert_eq!(
+            format_condensed_session_tooltip(
+                "Broken Runner",
+                SessionStatus::Error,
+                "mini",
+                Some(95),
+                None,
+                true,
+            ),
+            "Broken Runner\nerror · mini · 95% · lid-safe"
+        );
+    }
+
+    #[test]
+    fn session_item_palette_prioritizes_active_picker_attention_error_and_idle() {
+        let colors = ThemeColors::from_preset(ThemePreset::Midnight);
+        assert_eq!(
+            resolve_session_item_palette(true, true, SessionStatus::Error, false, colors),
+            SessionItemPalette {
+                border_color: Some(colors.border_accent),
+                bg_color: colors.bg_surface_active,
+            }
+        );
+        assert_eq!(
+            resolve_session_item_palette(false, true, SessionStatus::Running, true, colors),
+            SessionItemPalette {
+                border_color: Some(colors.border_accent),
+                bg_color: colors.bg_panel,
+            }
+        );
+        assert_eq!(
+            resolve_session_item_palette(false, true, SessionStatus::NeedsAttention, false, colors),
+            SessionItemPalette {
+                border_color: Some(colors.status_attention),
+                bg_color: colors.bg_panel,
+            }
+        );
+        assert_eq!(
+            resolve_session_item_palette(false, false, SessionStatus::Error, false, colors),
+            SessionItemPalette {
+                border_color: Some(colors.status_error),
+                bg_color: colors.bg_panel,
+            }
+        );
+        assert_eq!(
+            resolve_session_item_palette(false, false, SessionStatus::Running, false, colors),
+            SessionItemPalette {
+                border_color: None,
+                bg_color: colors.bg_panel,
+            }
+        );
     }
 }

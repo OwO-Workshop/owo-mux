@@ -10,7 +10,7 @@ use gpui::{
 
 use crate::buddy_sprites::{BUDDY_SPRITE_LOGICAL_PX, BuddySpriteAtlas};
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::AmbientFooterProps;
+use crate::panels::{AmbientFooterProps, simple_tooltip_builder};
 use crate::theme;
 
 /// Width in logical pixels of the Keep Alive popover (wide enough to display honest clamshell copy without cramped line wraps).
@@ -35,6 +35,16 @@ const KEEP_ALIVE_POPOVER_BADGE_MAX_WIDTH_PX: f32 = 160.0;
 const BUDDY_META_FONT_PX: f32 = 9.0;
 /// Line height in logical pixels for compact Buddy character picker labels (11 px gives 2 px vertical breathing room for 9 px labels).
 const BUDDY_META_LINE_HEIGHT_PX: f32 = 11.0;
+/// Fixed width in logical pixels of stacked compact controls inside the 60 px Condensed Sidebar footer (matches 44 px Session tiles).
+const CONDENSED_FOOTER_CONTROL_WIDTH_PX: f32 = 44.0;
+/// Logical width in pixels of the miniature split-pane icon rendered inside the Condensed Right Drawer footer toggle.
+const CONDENSED_DRAWER_ICON_WIDTH_PX: f32 = 14.0;
+/// Logical height in pixels of the miniature split-pane icon rendered inside the Condensed Right Drawer footer toggle.
+const CONDENSED_DRAWER_ICON_HEIGHT_PX: f32 = 10.0;
+/// Logical width in pixels of the right pane segment inside the miniature split-pane drawer icon.
+const CONDENSED_DRAWER_ICON_PANE_WIDTH_PX: f32 = 5.0;
+/// Hover opacity applied to the Condensed unread attention pill so GPUI 0.2.2 refreshes tooltip dismissal on mouse-leave.
+const CONDENSED_BADGE_HOVER_OPACITY: f32 = 0.85;
 
 /// Anchor coordinates for the Keep Alive clamshell popover floating beside the Left Sidebar footer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,6 +64,8 @@ pub(crate) struct BuddyCharacterPickerViewport {
     pub(crate) width_px: f32,
     /// Active GPUI window viewport height in logical pixels.
     pub(crate) height_px: f32,
+    /// Current logical width in pixels of the Left Sessions Sidebar (`264.0` Expanded, `60.0` Condensed, `0.0` Hidden).
+    pub(crate) sidebar_width_px: f32,
     /// Whether the top-middle native Ambient Sliver `WKWebView` (`AMBIENT_SLIVER_HEIGHT_PX`) is mounted.
     pub(crate) ambient_visible: bool,
     /// Logical width reserved on the right edge for an open native Artifacts `WKWebView` (`0.0` when closed).
@@ -78,9 +90,15 @@ struct BuddyCharacterPickerAnchor {
 fn sidebar_popover_horizontal_bounds(
     preferred_width_px: f32,
     viewport_width_px: f32,
+    sidebar_width_px: f32,
     right_inset_px: f32,
 ) -> (f32, f32) {
-    let preferred_left_px = theme::SIDEBAR_WIDTH_PX + SIDEBAR_POPOVER_HORIZONTAL_GAP_PX;
+    let sidebar_span = if sidebar_width_px.is_finite() && sidebar_width_px > 0.0 {
+        sidebar_width_px
+    } else {
+        0.0
+    };
+    let preferred_left_px = sidebar_span + SIDEBAR_POPOVER_HORIZONTAL_GAP_PX;
     if !viewport_width_px.is_finite() || viewport_width_px <= 0.0 {
         return (preferred_left_px, preferred_width_px);
     }
@@ -109,9 +127,16 @@ fn sidebar_popover_horizontal_bounds(
 
 /// Computes the non-clipping window-relative anchor placing the Keep Alive popover beside the Sidebar footer,
 /// shifting left and shrinking width cleanly when `viewport_width_px` is narrower than the preferred span.
-fn keep_alive_popover_anchor(viewport_width_px: f32) -> KeepAlivePopoverAnchor {
-    let (left_px, width_px) =
-        sidebar_popover_horizontal_bounds(KEEP_ALIVE_POPOVER_WIDTH_PX, viewport_width_px, 0.0);
+fn keep_alive_popover_anchor(
+    viewport_width_px: f32,
+    sidebar_width_px: f32,
+) -> KeepAlivePopoverAnchor {
+    let (left_px, width_px) = sidebar_popover_horizontal_bounds(
+        KEEP_ALIVE_POPOVER_WIDTH_PX,
+        viewport_width_px,
+        sidebar_width_px,
+        0.0,
+    );
     KeepAlivePopoverAnchor {
         left_px,
         bottom_px: KEEP_ALIVE_POPOVER_BOTTOM_OFFSET_PX,
@@ -128,6 +153,7 @@ fn buddy_character_picker_anchor(
     let (left_px, width_px) = sidebar_popover_horizontal_bounds(
         BUDDY_PICKER_WIDTH_PX,
         viewport.width_px,
+        viewport.sidebar_width_px,
         viewport.artifact_right_inset_px,
     );
     let margin = SIDEBAR_POPOVER_EDGE_MARGIN_PX;
@@ -812,16 +838,282 @@ pub(super) fn render_sidebar_footer_controls(
         )
 }
 
+/// Formats the hover tooltip for the Condensed rail unread attention badge (`"{N} waiting — click to jump"`).
+fn condensed_unread_attention_tooltip(unread_count: usize) -> String {
+    format!("{unread_count} waiting — click to jump")
+}
+
+/// Formats the hover tooltip for the Condensed rail Ambient Sliver icon toggle including active preset and `(⌘⇧V)`.
+fn condensed_ambient_tooltip(ambient_props: AmbientFooterProps) -> String {
+    if ambient_props.visible {
+        format!("Ambient · {} (⌘⇧V)", ambient_props.preset.label())
+    } else {
+        format!("Ambient Sliver · {} (⌘⇧V)", ambient_props.preset.label())
+    }
+}
+
+/// Renders compact icon-only footer controls for the 60 px Condensed Sessions rail:
+/// optional unread attention jump badge, split Keep Alive status/popover pill, Ambient Sliver toggle, and Right Drawer split-pane toggle.
+pub(super) fn render_condensed_sidebar_footer_controls(
+    controller: &CockpitController,
+    keep_alive_props: KeepAlivePanelProps<'_>,
+    ambient_props: AmbientFooterProps,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement + use<> {
+    let keep_alive = keep_alive_props.summary;
+    let popover_open = keep_alive_props.popover_open;
+    let unread_count = controller.unread_attention_count();
+    let active_right_tab = controller.active_right_drawer_tab();
+    let last_right_tab = controller.last_right_drawer_tab();
+    let drawer_open = active_right_tab.is_some();
+    let drawer_button_label = right_drawer_footer_label(active_right_tab, last_right_tab);
+    let drawer_tooltip = format!("{drawer_button_label} (⌘B)");
+    let keep_alive_accent = clamshell_accent_color(keep_alive.clamshell_behavior, colors);
+    let ambient_dot_color = if ambient_props.visible {
+        colors.status_running
+    } else {
+        colors.status_stopped
+    };
+    let ambient_tooltip = condensed_ambient_tooltip(ambient_props);
+
+    div()
+        .flex_shrink_0()
+        .w_full()
+        .py_2()
+        .border_t_1()
+        .border_color(rgb(colors.border_subtle))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1p5()
+        .when(unread_count > 0, |el| {
+            el.child(
+                div()
+                    .id("condensed-unread-attention-badge")
+                    .w(px(CONDENSED_FOOTER_CONTROL_WIDTH_PX))
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(rgb(colors.status_attention))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(colors.bg_window))
+                    .hover(|style| style.opacity(CONDENSED_BADGE_HOVER_OPACITY))
+                    .tooltip(simple_tooltip_builder(
+                        condensed_unread_attention_tooltip(unread_count),
+                        colors,
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, _, window, cx| {
+                            cx.stop_propagation();
+                            shell.jump_next_attention_session(window, cx);
+                        }),
+                    )
+                    .child(format!("{unread_count}")),
+            )
+        })
+        .child(
+            div()
+                .w(px(CONDENSED_FOOTER_CONTROL_WIDTH_PX))
+                .flex()
+                .items_center()
+                .rounded_md()
+                .border_1()
+                .border_color(if keep_alive.enabled {
+                    rgb(keep_alive_accent)
+                } else {
+                    rgb(colors.border_subtle)
+                })
+                .bg(if keep_alive.enabled {
+                    rgb(colors.bg_surface_active)
+                } else {
+                    rgb(colors.bg_surface)
+                })
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("condensed-toggle-keep-alive")
+                        .flex_1()
+                        .py_1()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                        .tooltip(simple_tooltip_builder(
+                            keep_alive.button_label.clone(),
+                            colors,
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, _window, cx| {
+                                cx.stop_propagation();
+                                shell.toggle_keep_alive(cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .size(px(theme::KEEP_ALIVE_STATUS_DOT_PX))
+                                .rounded_full()
+                                .bg(rgb(keep_alive_accent)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("condensed-toggle-keep-alive-popover")
+                        .flex_1()
+                        .py_1()
+                        .cursor_pointer()
+                        .border_l_1()
+                        .border_color(rgb(colors.border_subtle))
+                        .bg(if popover_open {
+                            rgb(colors.bg_surface_hover)
+                        } else {
+                            rgb(colors.bg_surface)
+                        })
+                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                        .tooltip(simple_tooltip_builder("Keep Alive status", colors))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(rgb(colors.text_secondary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|shell, _, _window, cx| {
+                                cx.stop_propagation();
+                                shell.toggle_keep_alive_popover(cx);
+                            }),
+                        )
+                        .child(if popover_open { "◂" } else { "ⓘ" }),
+                ),
+        )
+        .child(
+            div()
+                .id("condensed-toggle-ambient-sliver")
+                .w(px(CONDENSED_FOOTER_CONTROL_WIDTH_PX))
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .bg(if ambient_props.visible {
+                    rgb(colors.bg_surface_active)
+                } else {
+                    rgb(colors.bg_surface)
+                })
+                .border_1()
+                .border_color(if ambient_props.visible {
+                    rgb(colors.border_accent)
+                } else {
+                    rgb(colors.border_subtle)
+                })
+                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                .tooltip(simple_tooltip_builder(ambient_tooltip, colors))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| {
+                        cx.stop_propagation();
+                        shell.toggle_ambient_sliver(window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(theme::KEEP_ALIVE_STATUS_DOT_PX))
+                        .rounded_full()
+                        .bg(rgb(ambient_dot_color)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if ambient_props.visible {
+                            rgb(colors.text_primary)
+                        } else {
+                            rgb(colors.text_secondary)
+                        })
+                        .child("✦"),
+                ),
+        )
+        .child(
+            div()
+                .id("condensed-toggle-right-drawer")
+                .w(px(CONDENSED_FOOTER_CONTROL_WIDTH_PX))
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(if drawer_open {
+                    rgb(colors.bg_surface_active)
+                } else {
+                    rgb(colors.bg_surface)
+                })
+                .border_1()
+                .border_color(if drawer_open {
+                    rgb(colors.border_accent)
+                } else {
+                    rgb(colors.border_subtle)
+                })
+                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                .tooltip(simple_tooltip_builder(drawer_tooltip, colors))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| {
+                        cx.stop_propagation();
+                        shell.toggle_right_drawer(window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(CONDENSED_DRAWER_ICON_WIDTH_PX))
+                        .h(px(CONDENSED_DRAWER_ICON_HEIGHT_PX))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(if drawer_open {
+                            rgb(colors.border_accent)
+                        } else {
+                            rgb(colors.text_secondary)
+                        })
+                        .flex()
+                        .flex_row()
+                        .overflow_hidden()
+                        .child(div().flex_1().h_full())
+                        .child(
+                            div()
+                                .w(px(CONDENSED_DRAWER_ICON_PANE_WIDTH_PX))
+                                .h_full()
+                                .border_l_1()
+                                .border_color(if drawer_open {
+                                    rgb(colors.border_accent)
+                                } else {
+                                    rgb(colors.text_secondary)
+                                })
+                                .when(drawer_open, |el| el.bg(rgb(colors.border_accent))),
+                        ),
+                ),
+        )
+}
+
 /// Renders the Keep Alive popover anchored beside the Left Sidebar footer displaying live AC/battery state,
 /// honest macOS clamshell behavior, and remote Host Lid-safe persistence status.
 pub(crate) fn render_keep_alive_popover(
     keep_alive: &KeepAliveSummary,
     keep_alive_probe_error: Option<&str>,
     viewport_width_px: f32,
+    sidebar_width_px: f32,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let anchor = keep_alive_popover_anchor(viewport_width_px);
+    let anchor = keep_alive_popover_anchor(viewport_width_px, sidebar_width_px);
     let accent = clamshell_accent_color(keep_alive.clamshell_behavior, colors);
     let display_label = if keep_alive.external_display_connected {
         "Connected"
@@ -1113,9 +1405,11 @@ mod tests {
         BUDDY_PICKER_WIDTH_PX, BuddiesSliverState, BuddyCharacterPickerState,
         BuddyCharacterPickerViewport, KEEP_ALIVE_POPOVER_WIDTH_PX, SIDEBAR_POPOVER_EDGE_MARGIN_PX,
         SIDEBAR_POPOVER_HORIZONTAL_GAP_PX, active_builtin_species_for_session,
-        buddy_character_picker_anchor, keep_alive_popover_anchor, right_drawer_footer_label,
+        buddy_character_picker_anchor, condensed_ambient_tooltip,
+        condensed_unread_attention_tooltip, keep_alive_popover_anchor, right_drawer_footer_label,
         select_buddy_species, should_poll_inline_buddies, toggle_buddy_character_picker,
     };
+    use crate::panels::AmbientFooterProps;
     use crate::theme;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1268,10 +1562,13 @@ mod tests {
     #[test]
     fn keep_alive_popover_anchors_beside_sidebar_and_clamps_on_narrow_windows() {
         let preferred_left = theme::SIDEBAR_WIDTH_PX + SIDEBAR_POPOVER_HORIZONTAL_GAP_PX;
+        let condensed_left = theme::SIDEBAR_CONDENSED_WIDTH_PX + SIDEBAR_POPOVER_HORIZONTAL_GAP_PX;
+        let hidden_left = SIDEBAR_POPOVER_HORIZONTAL_GAP_PX;
         let clamp_boundary =
             preferred_left + KEEP_ALIVE_POPOVER_WIDTH_PX + SIDEBAR_POPOVER_EDGE_MARGIN_PX;
 
-        let default_anchor = keep_alive_popover_anchor(theme::DEFAULT_WINDOW_WIDTH_PX);
+        let default_anchor =
+            keep_alive_popover_anchor(theme::DEFAULT_WINDOW_WIDTH_PX, theme::SIDEBAR_WIDTH_PX);
         assert_eq!(default_anchor.left_px, preferred_left);
         assert_eq!(default_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
         assert!(default_anchor.bottom_px > 0.0);
@@ -1280,7 +1577,26 @@ mod tests {
                 <= theme::DEFAULT_WINDOW_WIDTH_PX
         );
 
-        let compact_anchor = keep_alive_popover_anchor(COMPACT_WINDOW_WIDTH_PX);
+        let condensed_anchor = keep_alive_popover_anchor(
+            theme::DEFAULT_WINDOW_WIDTH_PX,
+            theme::SIDEBAR_CONDENSED_WIDTH_PX,
+        );
+        assert_eq!(condensed_anchor.left_px, condensed_left);
+        assert_eq!(condensed_anchor.left_px, 68.0);
+        assert_eq!(condensed_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
+
+        let hidden_anchor = keep_alive_popover_anchor(theme::DEFAULT_WINDOW_WIDTH_PX, 0.0);
+        assert_eq!(hidden_anchor.left_px, hidden_left);
+        assert_eq!(hidden_anchor.left_px, 8.0);
+
+        for invalid_sidebar in [-12.0, f32::NAN, f32::INFINITY] {
+            let sanitized_anchor =
+                keep_alive_popover_anchor(theme::DEFAULT_WINDOW_WIDTH_PX, invalid_sidebar);
+            assert_eq!(sanitized_anchor.left_px, hidden_left);
+        }
+
+        let compact_anchor =
+            keep_alive_popover_anchor(COMPACT_WINDOW_WIDTH_PX, theme::SIDEBAR_WIDTH_PX);
         assert_eq!(compact_anchor.left_px, preferred_left);
         assert_eq!(compact_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
         assert!(
@@ -1288,15 +1604,16 @@ mod tests {
                 <= COMPACT_WINDOW_WIDTH_PX
         );
 
-        let at_boundary = keep_alive_popover_anchor(clamp_boundary);
+        let at_boundary = keep_alive_popover_anchor(clamp_boundary, theme::SIDEBAR_WIDTH_PX);
         assert_eq!(at_boundary.left_px, preferred_left);
         assert_eq!(at_boundary.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
 
-        let just_below = keep_alive_popover_anchor(clamp_boundary - 1.0);
+        let just_below = keep_alive_popover_anchor(clamp_boundary - 1.0, theme::SIDEBAR_WIDTH_PX);
         assert_eq!(just_below.left_px, preferred_left - 1.0);
         assert_eq!(just_below.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
 
-        let narrow_anchor = keep_alive_popover_anchor(NARROW_WINDOW_WIDTH_PX);
+        let narrow_anchor =
+            keep_alive_popover_anchor(NARROW_WINDOW_WIDTH_PX, theme::SIDEBAR_WIDTH_PX);
         assert!(narrow_anchor.left_px >= SIDEBAR_POPOVER_EDGE_MARGIN_PX);
         assert!(narrow_anchor.left_px < preferred_left);
         assert_eq!(narrow_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
@@ -1305,7 +1622,7 @@ mod tests {
                 <= NARROW_WINDOW_WIDTH_PX
         );
 
-        let tiny_anchor = keep_alive_popover_anchor(TINY_WINDOW_WIDTH_PX);
+        let tiny_anchor = keep_alive_popover_anchor(TINY_WINDOW_WIDTH_PX, theme::SIDEBAR_WIDTH_PX);
         assert_eq!(tiny_anchor.left_px, SIDEBAR_POPOVER_EDGE_MARGIN_PX);
         assert_eq!(
             tiny_anchor.width_px,
@@ -1316,7 +1633,7 @@ mod tests {
                 <= TINY_WINDOW_WIDTH_PX
         );
 
-        let zero_anchor = keep_alive_popover_anchor(0.0);
+        let zero_anchor = keep_alive_popover_anchor(0.0, theme::SIDEBAR_WIDTH_PX);
         assert_eq!(zero_anchor.left_px, preferred_left);
         assert_eq!(zero_anchor.width_px, KEEP_ALIVE_POPOVER_WIDTH_PX);
     }
@@ -1450,9 +1767,23 @@ mod tests {
         let default_viewport = BuddyCharacterPickerViewport {
             width_px: theme::DEFAULT_WINDOW_WIDTH_PX,
             height_px: theme::DEFAULT_WINDOW_HEIGHT_PX,
+            sidebar_width_px: theme::SIDEBAR_WIDTH_PX,
             ambient_visible: false,
             artifact_right_inset_px: 0.0,
         };
+
+        let condensed_picker = buddy_character_picker_anchor(
+            120.0,
+            BuddyCharacterPickerViewport {
+                sidebar_width_px: theme::SIDEBAR_CONDENSED_WIDTH_PX,
+                ..default_viewport
+            },
+        );
+        assert_eq!(
+            condensed_picker.left_px,
+            theme::SIDEBAR_CONDENSED_WIDTH_PX + SIDEBAR_POPOVER_HORIZONTAL_GAP_PX
+        );
+        assert_eq!(condensed_picker.left_px, 68.0);
 
         let top_boundary_y = margin + BUDDY_PICKER_VERTICAL_ALIGN_OFFSET_PX;
         let top_exact = buddy_character_picker_anchor(top_boundary_y, default_viewport);
@@ -1498,6 +1829,7 @@ mod tests {
         let artifact_viewport = BuddyCharacterPickerViewport {
             width_px: COMPACT_WINDOW_WIDTH_PX,
             height_px: theme::DEFAULT_WINDOW_HEIGHT_PX,
+            sidebar_width_px: theme::SIDEBAR_WIDTH_PX,
             ambient_visible: false,
             artifact_right_inset_px: theme::ARTIFACT_PANEL_WIDTH_PX,
         };
@@ -1510,6 +1842,7 @@ mod tests {
         let narrow_viewport = BuddyCharacterPickerViewport {
             width_px: NARROW_WINDOW_WIDTH_PX,
             height_px: 600.0,
+            sidebar_width_px: theme::SIDEBAR_WIDTH_PX,
             ambient_visible: false,
             artifact_right_inset_px: 0.0,
         };
@@ -1526,6 +1859,7 @@ mod tests {
             BuddyCharacterPickerViewport {
                 width_px: theme::DEFAULT_WINDOW_WIDTH_PX,
                 height_px: short_boundary_h,
+                sidebar_width_px: theme::SIDEBAR_WIDTH_PX,
                 ambient_visible: false,
                 artifact_right_inset_px: 0.0,
             },
@@ -1538,6 +1872,7 @@ mod tests {
             BuddyCharacterPickerViewport {
                 width_px: TINY_WINDOW_WIDTH_PX,
                 height_px: short_boundary_h - 1.0,
+                sidebar_width_px: theme::SIDEBAR_WIDTH_PX,
                 ambient_visible: false,
                 artifact_right_inset_px: 0.0,
             },
@@ -1555,6 +1890,7 @@ mod tests {
             BuddyCharacterPickerViewport {
                 width_px: 12.0,
                 height_px: 12.0,
+                sidebar_width_px: theme::SIDEBAR_WIDTH_PX,
                 ambient_visible: false,
                 artifact_right_inset_px: 0.0,
             },
@@ -1568,6 +1904,7 @@ mod tests {
             BuddyCharacterPickerViewport {
                 width_px: f32::NAN,
                 height_px: f32::INFINITY,
+                sidebar_width_px: theme::SIDEBAR_WIDTH_PX,
                 ambient_visible: false,
                 artifact_right_inset_px: f32::NAN,
             },
@@ -1576,6 +1913,26 @@ mod tests {
         assert_eq!(nan_anchor.top_px, margin);
         assert_eq!(nan_anchor.width_px, BUDDY_PICKER_WIDTH_PX);
         assert_eq!(nan_anchor.max_height_px, BUDDY_PICKER_ESTIMATED_HEIGHT_PX);
+    }
+
+    #[test]
+    fn condensed_footer_tooltips_include_waiting_count_preset_and_shortcuts() {
+        assert_eq!(
+            condensed_unread_attention_tooltip(3),
+            "3 waiting — click to jump"
+        );
+        let visible_tip = condensed_ambient_tooltip(AmbientFooterProps {
+            visible: true,
+            preset: code_buddy_core::AmbientPreset::LiquidPlasma,
+        });
+        assert!(visible_tip.contains("Liquid Plasma"));
+        assert!(visible_tip.contains("(⌘⇧V)"));
+        let hidden_tip = condensed_ambient_tooltip(AmbientFooterProps {
+            visible: false,
+            preset: code_buddy_core::AmbientPreset::AuroraDrift,
+        });
+        assert!(hidden_tip.contains("Aurora Drift"));
+        assert!(hidden_tip.contains("(⌘⇧V)"));
     }
 
     #[test]
