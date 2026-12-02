@@ -1,7 +1,8 @@
 use code_buddy_core::{
-    SessionId, TerminalCellPoint, TerminalGridGeometry, TerminalMouseButton, TerminalMouseSurface,
-    TerminalRgb, TerminalRow, TerminalSelection, TerminalSelectionMode, TerminalSize,
-    TerminalSnapshot, extract_selected_text, hit_test_terminal_cell,
+    SessionId, SmartCopyTarget, TerminalCellPoint, TerminalGridGeometry, TerminalMouseButton,
+    TerminalMouseSurface, TerminalRgb, TerminalRow, TerminalSelection, TerminalSelectionMode,
+    TerminalSize, TerminalSnapshot, extract_selected_text, hit_test_terminal_cell,
+    is_safe_openable_url, resolve_smart_copy_target,
 };
 use gpui::{
     App, Bounds, ContentMask, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point,
@@ -10,7 +11,9 @@ use gpui::{
 
 use crate::theme::{
     TERMINAL_CONTEXT_MENU_HEIGHT_PX, TERMINAL_CONTEXT_MENU_MARGIN_PX,
-    TERMINAL_CONTEXT_MENU_WIDTH_PX, TerminalSelectionColors,
+    TERMINAL_CONTEXT_MENU_ROW_HEIGHT_PX, TERMINAL_CONTEXT_MENU_SEPARATOR_HEIGHT_PX,
+    TERMINAL_CONTEXT_MENU_VERTICAL_PADDING_PX, TERMINAL_CONTEXT_MENU_WIDTH_PX,
+    TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX, TerminalSelectionColors,
 };
 
 /// Default monospace font family on macOS for terminal cells.
@@ -142,6 +145,24 @@ pub fn measure_cell_width(window: &mut Window) -> Pixels {
     }
 }
 
+/// Resolved smart-copy payload captured once when the terminal right-click context menu opens.
+///
+/// Computing target, word, line, and OSC 133 output block on right-click avoids repeating
+/// `libghostty-vt` FFI queries on every paint frame and keeps copy payloads stable while PTY output streams.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerminalContextMenuState {
+    /// Window pixel coordinate where the user right-clicked.
+    pub position: Point<Pixels>,
+    /// Detected native OSC 8 hyperlink, text URL, or POSIX file path under the right-clicked cell.
+    pub target: Option<SmartCopyTarget>,
+    /// Non-blank word/token under the right-clicked cell.
+    pub word: Option<String>,
+    /// Full soft-wrapped logical line under the right-clicked cell.
+    pub line: Option<String>,
+    /// OSC 133 semantic command output block resolved for the right-click (or latest viewport output), or `None` when OSC 133 marks are absent.
+    pub output_block: Option<String>,
+}
+
 /// Session-scoped terminal selection, pointer gesture, cached canvas geometry, and context-menu state.
 ///
 /// Binding selection and pointer-gesture state to `SessionId` ensures switching, spawning, closing,
@@ -152,7 +173,7 @@ pub struct TerminalSelectionState {
     selection: Option<(SessionId, TerminalSelection)>,
     drag_anchor: Option<(SessionId, TerminalCellPoint)>,
     drag_mode: TerminalSelectionMode,
-    context_menu: Option<(SessionId, Point<Pixels>)>,
+    context_menu: Option<(SessionId, TerminalContextMenuState)>,
     reported_button: Option<(SessionId, TerminalMouseButton)>,
     pending_click_cursor: Option<(SessionId, TerminalCellPoint)>,
 }
@@ -186,12 +207,16 @@ impl TerminalSelectionState {
             .map(|(_, selection)| selection)
     }
 
-    /// Returns the open right-click context menu anchor when it belongs to `active_session_id`.
-    pub fn context_menu_for(&self, active_session_id: Option<SessionId>) -> Option<Point<Pixels>> {
+    /// Returns the open right-click context menu state when it belongs to `active_session_id`.
+    pub fn context_menu_for(
+        &self,
+        active_session_id: Option<SessionId>,
+    ) -> Option<&TerminalContextMenuState> {
         let active_id = active_session_id?;
         self.context_menu
+            .as_ref()
             .filter(|(session_id, _)| *session_id == active_id)
-            .map(|(_, position)| position)
+            .map(|(_, menu)| menu)
     }
 
     /// Clears all selection, drag, pointer-gesture, and context-menu state. Returns `true` if any visible state cleared.
@@ -336,11 +361,16 @@ impl TerminalSelectionState {
         (up_cell == down_cell).then_some(down_cell)
     }
 
-    /// Opens the right-click context menu for `session_id` at `position` without clearing selection.
-    pub fn open_context_menu(&mut self, session_id: SessionId, position: Point<Pixels>) {
+    /// Opens the right-click context menu for `session_id` with captured smart-copy context without clearing selection.
+    pub fn open_context_menu(&mut self, session_id: SessionId, menu: TerminalContextMenuState) {
         self.drag_anchor = None;
         self.pending_click_cursor = None;
-        self.context_menu = Some((session_id, position));
+        self.context_menu = Some((session_id, menu));
+    }
+
+    /// Takes and dismisses the open right-click context menu state without cloning its payloads.
+    pub fn take_context_menu(&mut self) -> Option<TerminalContextMenuState> {
+        self.context_menu.take().map(|(_, menu)| menu)
     }
 
     /// Selects all visible rows in `snapshot` for `session_id` (`Cmd+A`).
@@ -482,18 +512,63 @@ pub fn resolve_selected_copy_text(
     if text.is_empty() { None } else { Some(text) }
 }
 
-/// Clamps the right-click terminal context menu origin inside the active window viewport.
-pub fn clamp_context_menu_origin(
+/// Resolves copyable text for `Cmd+Shift+C`: prefers an active non-empty selection without querying
+/// the terminal engine, falling back to `load_visible_text` when nothing is selected.
+pub fn resolve_cmd_shift_c_copy_text<E>(
+    snapshot: Option<&TerminalSnapshot>,
+    selection: Option<TerminalSelection>,
+    load_visible_text: impl FnOnce() -> Result<Option<String>, E>,
+) -> Result<Option<String>, E> {
+    if let Some(selected) = resolve_selected_copy_text(snapshot, selection) {
+        return Ok(Some(selected));
+    }
+    Ok(load_visible_text()?.filter(|text| !text.is_empty()))
+}
+
+/// Resolves a safe browser-openable `http(s)://` URL under `cell` for `Cmd+Click`, preferring
+/// native OSC 8 hyperlinks and blocking non-HTTP(S) schemes such as `file://` or `javascript:`.
+pub fn resolve_cmd_click_open_url(
+    snapshot: &TerminalSnapshot,
+    cell: TerminalCellPoint,
+    osc8_hyperlink: Option<&str>,
+) -> Option<String> {
+    match resolve_smart_copy_target(snapshot, cell, osc8_hyperlink) {
+        Some(SmartCopyTarget::Url(url)) if is_safe_openable_url(&url) => Some(url),
+        _ => None,
+    }
+}
+
+/// Estimates the logical pixel height of a floating terminal context menu with `item_count` rows
+/// and `separator_count` horizontal dividers for viewport edge clamping.
+pub fn estimate_terminal_context_menu_height(item_count: usize, separator_count: usize) -> f32 {
+    TERMINAL_CONTEXT_MENU_VERTICAL_PADDING_PX
+        + (item_count as f32) * TERMINAL_CONTEXT_MENU_ROW_HEIGHT_PX
+        + (separator_count as f32) * TERMINAL_CONTEXT_MENU_SEPARATOR_HEIGHT_PX
+}
+
+/// Clamps a floating context menu of size `(menu_width, menu_height)` inside the active window viewport.
+pub fn clamp_context_menu_origin_with_size(
     click_x: f32,
     click_y: f32,
+    menu_width: f32,
+    menu_height: f32,
     viewport_width: f32,
     viewport_height: f32,
 ) -> (f32, f32) {
-    let max_x = (viewport_width - TERMINAL_CONTEXT_MENU_WIDTH_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX)
+    let safe_width = if menu_width.is_finite() && menu_width > 0.0 {
+        menu_width
+    } else {
+        TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX
+    };
+    let safe_height = if menu_height.is_finite() && menu_height > 0.0 {
+        menu_height
+    } else {
+        TERMINAL_CONTEXT_MENU_HEIGHT_PX
+    };
+    let max_x = (viewport_width - safe_width - TERMINAL_CONTEXT_MENU_MARGIN_PX)
         .max(TERMINAL_CONTEXT_MENU_MARGIN_PX);
-    let max_y =
-        (viewport_height - TERMINAL_CONTEXT_MENU_HEIGHT_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX)
-            .max(TERMINAL_CONTEXT_MENU_MARGIN_PX);
+    let max_y = (viewport_height - safe_height - TERMINAL_CONTEXT_MENU_MARGIN_PX)
+        .max(TERMINAL_CONTEXT_MENU_MARGIN_PX);
     let clamped_x = if click_x.is_finite() {
         click_x.clamp(TERMINAL_CONTEXT_MENU_MARGIN_PX, max_x)
     } else {
@@ -505,6 +580,23 @@ pub fn clamp_context_menu_origin(
         TERMINAL_CONTEXT_MENU_MARGIN_PX
     };
     (clamped_x, clamped_y)
+}
+
+/// Clamps the compact two-item context menu origin inside the active window viewport.
+pub fn clamp_context_menu_origin(
+    click_x: f32,
+    click_y: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> (f32, f32) {
+    clamp_context_menu_origin_with_size(
+        click_x,
+        click_y,
+        TERMINAL_CONTEXT_MENU_WIDTH_PX,
+        TERMINAL_CONTEXT_MENU_HEIGHT_PX,
+        viewport_width,
+        viewport_height,
+    )
 }
 
 /// Paints a `TerminalSnapshot` directly onto the GPUI Metal scene graph inside a strict clip mask.
@@ -928,7 +1020,16 @@ mod tests {
         let mut state = TerminalSelectionState::new(8.0);
 
         state.select_all(session_a, &snapshot);
-        state.open_context_menu(session_a, Point::new(px(40.0), px(40.0)));
+        state.open_context_menu(
+            session_a,
+            TerminalContextMenuState {
+                position: Point::new(px(40.0), px(40.0)),
+                target: None,
+                word: Some("hello".to_string()),
+                line: Some("hello world".to_string()),
+                output_block: None,
+            },
+        );
         assert!(state.selection_for(Some(session_a)).is_some());
         assert!(state.context_menu_for(Some(session_a)).is_some());
 
@@ -1038,6 +1139,116 @@ mod tests {
                 TerminalCellPoint { col: 6, row: 0 },
                 TerminalSelectionMode::Word,
             ))
+        );
+    }
+
+    #[test]
+    fn dynamic_context_menu_height_and_clamping_fit_variable_item_counts_inside_viewport() {
+        let min_height = estimate_terminal_context_menu_height(3, 1);
+        let full_height = estimate_terminal_context_menu_height(8, 1);
+        assert!(full_height > min_height);
+
+        let (x, y) = clamp_context_menu_origin_with_size(
+            1350.0,
+            850.0,
+            TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX,
+            full_height,
+            1360.0,
+            860.0,
+        );
+        assert_eq!(
+            x,
+            1360.0 - TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX
+        );
+        assert_eq!(y, 860.0 - full_height - TERMINAL_CONTEXT_MENU_MARGIN_PX);
+
+        let (fallback_x, fallback_y) =
+            clamp_context_menu_origin_with_size(1350.0, 850.0, f32::NAN, -5.0, 1360.0, 860.0);
+        assert_eq!(
+            fallback_x,
+            1360.0 - TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX
+        );
+        assert_eq!(
+            fallback_y,
+            860.0 - TERMINAL_CONTEXT_MENU_HEIGHT_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX
+        );
+    }
+
+    #[test]
+    fn cmd_shift_c_and_cmd_click_helpers_enforce_selection_fallback_and_safe_url_policy() {
+        let snapshot = sample_snapshot();
+        let word_sel = TerminalSelection::new(
+            TerminalCellPoint { col: 0, row: 0 },
+            TerminalCellPoint { col: 4, row: 0 },
+            TerminalSelectionMode::Character,
+        );
+        let blank_sel = TerminalSelection::new(
+            TerminalCellPoint { col: 0, row: 2 },
+            TerminalCellPoint { col: 5, row: 2 },
+            TerminalSelectionMode::Character,
+        );
+
+        let mut loaded_when_selected = false;
+        assert_eq!(
+            resolve_cmd_shift_c_copy_text::<&str>(Some(&snapshot), Some(word_sel), || {
+                loaded_when_selected = true;
+                Ok(Some("full visible".to_string()))
+            }),
+            Ok(Some("hello".to_string()))
+        );
+        assert!(!loaded_when_selected);
+
+        assert_eq!(
+            resolve_cmd_shift_c_copy_text::<&str>(Some(&snapshot), Some(blank_sel), || {
+                Ok(Some("full visible".to_string()))
+            }),
+            Ok(Some("full visible".to_string()))
+        );
+        assert_eq!(
+            resolve_cmd_shift_c_copy_text::<&str>(Some(&snapshot), None, || {
+                Ok(Some("full visible".to_string()))
+            }),
+            Ok(Some("full visible".to_string()))
+        );
+        assert_eq!(
+            resolve_cmd_shift_c_copy_text::<&str>(Some(&snapshot), None, || Ok(
+                Some(String::new())
+            )),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_cmd_shift_c_copy_text::<&str>(Some(&snapshot), None, || Err("vt error")),
+            Err("vt error")
+        );
+
+        assert_eq!(
+            resolve_cmd_click_open_url(
+                &snapshot,
+                TerminalCellPoint { col: 1, row: 0 },
+                Some("https://example.com/osc8")
+            )
+            .as_deref(),
+            Some("https://example.com/osc8")
+        );
+        assert_eq!(
+            resolve_cmd_click_open_url(
+                &snapshot,
+                TerminalCellPoint { col: 1, row: 0 },
+                Some("file:///System/Applications/Calculator.app")
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_cmd_click_open_url(
+                &snapshot,
+                TerminalCellPoint { col: 1, row: 0 },
+                Some("javascript:alert(1)")
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_cmd_click_open_url(&snapshot, TerminalCellPoint { col: 1, row: 0 }, None),
+            None
         );
     }
 }

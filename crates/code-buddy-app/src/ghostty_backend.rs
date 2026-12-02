@@ -6,6 +6,8 @@ use code_buddy_core::{
     TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalRow, TerminalScroll, TerminalSize,
     TerminalSnapshot,
 };
+use ghostty_vt::error::Error as GhosttyError;
+use ghostty_vt::fmt::Format;
 use ghostty_vt::key::Mods as GhosttyMods;
 use ghostty_vt::mouse::{
     Action as GhosttyMouseAction, Button as GhosttyMouseButton, Encoder as GhosttyMouseEncoder,
@@ -14,16 +16,21 @@ use ghostty_vt::mouse::{
 };
 use ghostty_vt::render::{CellIterator, RenderState, RowIterator, Snapshot};
 use ghostty_vt::screen::{
-    CellSemanticContent as GhosttyCellSemanticContent, CellWide, Screen as GhosttyScreen,
+    CellSemanticContent as GhosttyCellSemanticContent, CellWide, GridRef, Screen as GhosttyScreen,
 };
+use ghostty_vt::selection::FormatOptions;
 use ghostty_vt::style::{RgbColor, Underline};
 use ghostty_vt::terminal::{
-    ClipboardLocation, ClipboardWrite, Event as GhosttyEvent, Mode, Options, ScrollViewport,
-    Terminal,
+    ClipboardLocation, ClipboardWrite, Event as GhosttyEvent, Mode, Options, Point,
+    PointCoordinate, ScrollViewport, Terminal,
 };
 
 /// Default scrollback memory cap per Session terminal (~10 MB, matching Ghostty defaults).
 const DEFAULT_MAX_SCROLLBACK_BYTES: usize = 10 * 1024 * 1024;
+/// Initial stack buffer capacity in bytes for `GridRef::hyperlink_uri` avoiding heap allocation on typical URLs.
+const HYPERLINK_STACK_BUF_BYTES: usize = 512;
+/// Maximum OSC 8 hyperlink URI byte length accepted from untrusted VT streams (8 KiB matches browser URL caps).
+const MAX_HYPERLINK_URI_BYTES: usize = 8 * 1024;
 
 /// `TerminalBackend` adapter backed by `libghostty-vt 1.0` (`ghostty-vt`).
 pub struct GhosttyTerminalBackend {
@@ -614,6 +621,85 @@ impl TerminalBackend for GhosttyTerminalBackend {
         }
         Ok(encoded)
     }
+
+    fn hyperlink_at(&self, col: u16, row: u16) -> Result<Option<String>, CoreError> {
+        if col >= self.size.cols() || row >= self.size.rows() {
+            return Ok(None);
+        }
+        let Some(mut grid_ref) =
+            viewport_grid_ref(&self.terminal, col, row, "ghostty hyperlink grid ref")?
+        else {
+            return Ok(None);
+        };
+        let mut cell = grid_ref
+            .cell()
+            .map_err(|err| CoreError::backend("ghostty hyperlink cell", err.to_string()))?;
+        let wide = cell
+            .wide()
+            .map_err(|err| CoreError::backend("ghostty hyperlink cell wide", err.to_string()))?;
+        if wide == CellWide::SpacerTail
+            && let Some(lead_col) = col.checked_sub(1)
+            && let Some(lead_ref) = viewport_grid_ref(
+                &self.terminal,
+                lead_col,
+                row,
+                "ghostty hyperlink lead grid ref",
+            )?
+        {
+            grid_ref = lead_ref;
+            cell = grid_ref.cell().map_err(|err| {
+                CoreError::backend("ghostty hyperlink lead cell", err.to_string())
+            })?;
+        } else if wide == CellWide::SpacerHead
+            && let Some(next_row) = row.checked_add(1)
+            && next_row < self.size.rows()
+            && let Some(next_ref) = viewport_grid_ref(
+                &self.terminal,
+                0,
+                next_row,
+                "ghostty hyperlink wrapped lead grid ref",
+            )?
+        {
+            grid_ref = next_ref;
+            cell = grid_ref.cell().map_err(|err| {
+                CoreError::backend("ghostty hyperlink wrapped lead cell", err.to_string())
+            })?;
+        }
+        if !cell
+            .has_hyperlink()
+            .map_err(|err| CoreError::backend("ghostty cell has_hyperlink", err.to_string()))?
+        {
+            return Ok(None);
+        }
+        read_grid_ref_hyperlink_uri(&grid_ref)
+    }
+
+    fn output_block_at(&self, row: Option<u16>) -> Result<Option<String>, CoreError> {
+        let total_rows = self.size.rows();
+        let start_row = match row {
+            Some(target_row) if target_row < total_rows => target_row,
+            Some(_) => return Ok(None),
+            None => match total_rows.checked_sub(1) {
+                Some(last_row) => last_row,
+                None => return Ok(None),
+            },
+        };
+
+        for candidate_row in (0..=start_row).rev() {
+            if let Some(output) = extract_output_at_viewport_row(&self.terminal, candidate_row)? {
+                return Ok(Some(output));
+            }
+        }
+        if let Some(after_start) = start_row.checked_add(1) {
+            for candidate_row in (after_start..total_rows).rev() {
+                if let Some(output) = extract_output_at_viewport_row(&self.terminal, candidate_row)?
+                {
+                    return Ok(Some(output));
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Maps a core `TerminalMouseAction` to `ghostty_vt::mouse::Action`.
@@ -654,12 +740,127 @@ fn to_ghostty_mods(modifiers: KeyModifiers) -> GhosttyMods {
     mods
 }
 
+/// Maximum UTF-8 byte length extracted for one OSC 133 command output block (1 MiB bounds clipboard memory against huge scrollback dumps).
+const MAX_OUTPUT_BLOCK_BYTES: usize = 1024 * 1024;
+/// Initial buffer size in bytes for `Terminal::format_selection_buf` before retrying up to `MAX_OUTPUT_BLOCK_BYTES` (4 KiB covers typical command output in one pass).
+const OUTPUT_BLOCK_INITIAL_BUF_BYTES: usize = 4 * 1024;
+
 /// Clamps non-finite or negative pixel coordinates to `0.0` before passing them to `libghostty-vt`.
 fn sanitize_pixel_coordinate(coord: f32) -> f32 {
     if coord.is_finite() && coord > 0.0 {
         coord
     } else {
         0.0
+    }
+}
+
+/// Resolves a viewport `(col, row)` coordinate into a short-lived `libghostty-vt` `GridRef`, mapping `InvalidValue` to `Ok(None)`.
+fn viewport_grid_ref<'a>(
+    terminal: &'a Terminal,
+    col: u16,
+    row: u16,
+    context: &'static str,
+) -> Result<Option<GridRef<'a>>, CoreError> {
+    match terminal.grid_ref(Point::Viewport(PointCoordinate {
+        x: col,
+        y: u32::from(row),
+    })) {
+        Ok(grid_ref) => Ok(Some(grid_ref)),
+        Err(GhosttyError::InvalidValue) => Ok(None),
+        Err(err) => Err(CoreError::backend(context, err.to_string())),
+    }
+}
+
+/// Reads a bounded UTF-8 OSC 8 hyperlink URI from `grid_ref`, using a stack buffer first and retrying
+/// once on `OutOfSpace` up to `MAX_HYPERLINK_URI_BYTES`.
+fn read_grid_ref_hyperlink_uri(grid_ref: &GridRef<'_>) -> Result<Option<String>, CoreError> {
+    let mut stack_buf = [0u8; HYPERLINK_STACK_BUF_BYTES];
+    match grid_ref.hyperlink_uri(&mut stack_buf) {
+        Ok(0) => Ok(None),
+        Ok(len) => Ok(stack_buf.get(..len).and_then(decode_non_empty_utf8_uri)),
+        Err(GhosttyError::OutOfSpace { required }) => {
+            if required == 0 || required > MAX_HYPERLINK_URI_BYTES {
+                return Ok(None);
+            }
+            let mut heap_buf = vec![0u8; required];
+            match grid_ref.hyperlink_uri(&mut heap_buf) {
+                Ok(0) => Ok(None),
+                Ok(len) => Ok(heap_buf.get(..len).and_then(decode_non_empty_utf8_uri)),
+                Err(err) => Err(CoreError::backend(
+                    "ghostty hyperlink uri retry",
+                    err.to_string(),
+                )),
+            }
+        }
+        Err(err) => Err(CoreError::backend("ghostty hyperlink uri", err.to_string())),
+    }
+}
+
+/// Decodes raw OSC 8 URI bytes as non-empty UTF-8 without failing the UI on malformed byte sequences.
+fn decode_non_empty_utf8_uri(bytes: &[u8]) -> Option<String> {
+    let uri = std::str::from_utf8(bytes).ok()?;
+    if uri.is_empty() {
+        None
+    } else {
+        Some(uri.to_string())
+    }
+}
+
+/// Derives and formats the bounded OSC 133 command output selection covering viewport `row`, if any.
+fn extract_output_at_viewport_row(
+    terminal: &Terminal,
+    row: u16,
+) -> Result<Option<String>, CoreError> {
+    let Some(grid_ref) = viewport_grid_ref(terminal, 0, row, "ghostty output grid ref")? else {
+        return Ok(None);
+    };
+    let Some(selection) = terminal
+        .select_output(grid_ref)
+        .map_err(|err| CoreError::backend("ghostty select output", err.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let mut buf = vec![0u8; OUTPUT_BLOCK_INITIAL_BUF_BYTES];
+    let make_options = || {
+        FormatOptions::new()
+            .with_emit_format(Format::Plain)
+            .with_unwrap(true)
+            .with_trim(true)
+            .with_selection(&selection)
+    };
+    let len = match terminal.format_selection_buf(make_options(), &mut buf) {
+        Ok(Some(len)) => len,
+        Ok(None) => return Ok(None),
+        Err(GhosttyError::OutOfSpace { required }) => {
+            if required == 0 || required > MAX_OUTPUT_BLOCK_BYTES {
+                return Ok(None);
+            }
+            buf.resize(required, 0);
+            match terminal.format_selection_buf(make_options(), &mut buf) {
+                Ok(Some(len)) => len,
+                Ok(None) => return Ok(None),
+                Err(err) => {
+                    return Err(CoreError::backend(
+                        "ghostty format output retry",
+                        err.to_string(),
+                    ));
+                }
+            }
+        }
+        Err(err) => {
+            return Err(CoreError::backend("ghostty format output", err.to_string()));
+        }
+    };
+    let Some(slice) = buf.get(..len) else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(slice)
+        .trim_end_matches(['\n', '\r'])
+        .to_string();
+    if text.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text))
     }
 }
 

@@ -719,6 +719,28 @@ where
         self.session_visible_text(active_id).map(Some)
     }
 
+    /// Returns the native OSC 8 hyperlink URI attached to viewport cell `(col, row)` in the active Session, if any.
+    pub fn active_hyperlink_at(&self, col: u16, row: u16) -> Result<Option<String>, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(None);
+        };
+        match self.terminals.get(&active_id) {
+            Some(terminal) => terminal.hyperlink_at(col, row),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns the OSC 133 command output block at viewport `row` (or latest marked output when `None`) in the active Session, if any.
+    pub fn active_output_block_at(&self, row: Option<u16>) -> Result<Option<String>, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(None);
+        };
+        match self.terminals.get(&active_id) {
+            Some(terminal) => terminal.output_block_at(row),
+            None => Ok(None),
+        }
+    }
+
     /// Extracts trimmed visible text from `session_id`'s terminal viewport.
     pub fn session_visible_text(&mut self, session_id: SessionId) -> Result<String, CoreError> {
         if self.controller.session(session_id).is_none() {

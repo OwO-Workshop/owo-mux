@@ -413,6 +413,18 @@ pub trait TerminalBackend {
         let start = end.saturating_sub(max_rows);
         Ok(lines[start..end].to_vec())
     }
+
+    /// Returns the native OSC 8 hyperlink URI attached to viewport cell `(col, row)`, or `Ok(None)` when absent.
+    fn hyperlink_at(&self, col: u16, row: u16) -> Result<Option<String>, CoreError> {
+        let _ = (col, row);
+        Ok(None)
+    }
+
+    /// Extracts the OSC 133 semantic command output block at viewport `row` (or the latest marked output when `row` is `None`), returning `Ok(None)` when OSC 133 marks are absent.
+    fn output_block_at(&self, row: Option<u16>) -> Result<Option<String>, CoreError> {
+        let _ = row;
+        Ok(None)
+    }
 }
 
 /// Renders one `TerminalRow` into a right-trimmed plain UTF-8 text line (`RULE-027`).

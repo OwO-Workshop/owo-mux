@@ -833,3 +833,105 @@ fn ghostty_tail_visible_lines_reads_bottom_rows_and_preserves_snapshot() -> Resu
     assert!(terminal.is_viewport_at_bottom()?);
     Ok(())
 }
+
+#[test]
+fn ghostty_terminal_backend_queries_osc8_hyperlinks_across_cells_wide_glyphs_and_scrollback()
+-> Result<(), CoreError> {
+    let size = TerminalSize::new(40, 4, 8, 16)?;
+    let mut terminal = GhosttyTerminalBackend::new(size)?;
+
+    let long_url = format!("https://example.com/{}", "a".repeat(600));
+    let payload = format!(
+        "go \x1b]8;;https://example.com/docs\x07docs\x1b]8;;\x07 \x1b]8;;https://example.com/cjk\x07漢\x1b]8;;\x07 \x1b]8;;{long_url}\x07L\x1b]8;;\x07\r\nline1\r\nline2\r\nline3\r\nline4\r\nline5"
+    );
+    terminal.feed_bytes(payload.as_bytes())?;
+
+    assert_eq!(terminal.hyperlink_at(0, 0)?, None);
+    assert_eq!(terminal.hyperlink_at(99, 0)?, None);
+    assert_eq!(terminal.hyperlink_at(0, 99)?, None);
+
+    terminal.scroll_viewport(code_buddy_core::TerminalScroll::Top)?;
+    assert_eq!(terminal.hyperlink_at(0, 0)?, None);
+    assert_eq!(
+        terminal.hyperlink_at(3, 0)?.as_deref(),
+        Some("https://example.com/docs")
+    );
+    assert_eq!(
+        terminal.hyperlink_at(6, 0)?.as_deref(),
+        Some("https://example.com/docs")
+    );
+    assert_eq!(terminal.hyperlink_at(7, 0)?, None);
+    assert_eq!(
+        terminal.hyperlink_at(8, 0)?.as_deref(),
+        Some("https://example.com/cjk")
+    );
+    assert_eq!(
+        terminal.hyperlink_at(9, 0)?.as_deref(),
+        Some("https://example.com/cjk")
+    );
+    assert_eq!(
+        terminal.hyperlink_at(11, 0)?.as_deref(),
+        Some(long_url.as_str())
+    );
+
+    let mut oversized_terminal = GhosttyTerminalBackend::new(size)?;
+    let oversized_url = format!("https://example.com/{}", "z".repeat(9_000));
+    let oversized_payload = format!("\x1b]8;;{oversized_url}\x07X\x1b]8;;\x07");
+    oversized_terminal.feed_bytes(oversized_payload.as_bytes())?;
+    assert_eq!(oversized_terminal.hyperlink_at(0, 0)?, None);
+    Ok(())
+}
+
+#[test]
+fn ghostty_terminal_backend_extracts_osc133_output_blocks_and_returns_none_without_marks()
+-> Result<(), CoreError> {
+    let size = TerminalSize::new(40, 5, 8, 16)?;
+    let mut unmarked = GhosttyTerminalBackend::new(size)?;
+    unmarked.feed_bytes(b"plain line 1\r\nplain line 2\r\n")?;
+    assert_eq!(unmarked.output_block_at(Some(0))?, None);
+    assert_eq!(unmarked.output_block_at(Some(1))?, None);
+    assert_eq!(unmarked.output_block_at(None)?, None);
+
+    let mut top_prompt = GhosttyTerminalBackend::new(size)?;
+    top_prompt.feed_bytes(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi\r\n\x1b]133;C\x07hi\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+    )?;
+    assert_eq!(top_prompt.output_block_at(Some(0))?.as_deref(), Some("hi"));
+    assert_eq!(top_prompt.output_block_at(Some(1))?.as_deref(), Some("hi"));
+    assert_eq!(top_prompt.output_block_at(None)?.as_deref(), Some("hi"));
+
+    let mut terminal = GhosttyTerminalBackend::new(size)?;
+    let mut cmd1 = String::from("\x1b]133;A\x07$ \x1b]133;B\x07echo big\r\n\x1b]133;C\x07");
+    let mut expected_lines = Vec::new();
+    for idx in 0..8 {
+        let line = format!("out-{idx:02}");
+        expected_lines.push(line.clone());
+        cmd1.push_str(&line);
+        cmd1.push_str("\r\n");
+    }
+    cmd1.push_str("\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    terminal.feed_bytes(cmd1.as_bytes())?;
+
+    let expected_block = expected_lines.join("\n");
+    assert_eq!(
+        terminal.output_block_at(Some(2))?.as_deref(),
+        Some(expected_block.as_str())
+    );
+    assert_eq!(
+        terminal.output_block_at(Some(4))?.as_deref(),
+        Some(expected_block.as_str())
+    );
+    assert_eq!(
+        terminal.output_block_at(None)?.as_deref(),
+        Some(expected_block.as_str())
+    );
+
+    terminal.feed_bytes(
+        b"echo two\r\n\x1b]133;C\x07cmd2-a\r\ncmd2-b\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+    )?;
+    assert_eq!(
+        terminal.output_block_at(None)?.as_deref(),
+        Some("cmd2-a\ncmd2-b")
+    );
+    Ok(())
+}

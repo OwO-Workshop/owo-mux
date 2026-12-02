@@ -15,28 +15,30 @@ use code_buddy_core::{
     HostConnectionStatus, HostId, HostKind, JsonValue, KeepAliveController, KeyModifiers,
     LayoutPreset, McpConfig, McpPolicy, PanelSlot, PersistedSession, PopoverAction,
     RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
-    SessionStatus, TerminalBackend, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
-    TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot, ThemeColors, ThemePreset,
-    TicketFilter, TicketId, TicketRecord, TicketsConfig, TicketsStateSnapshot, UiHeartbeat,
-    apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
-    apply_restored_session_metadata, artifact_kind_wire_name, capture_persisted_sessions,
-    decode_working_directory_path, default_ambient_state_path, default_sessions_state_path,
-    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
-    execute_set_theme, format_dropped_paths, group_tickets, is_valid_agent_command,
-    load_ambient_state, load_sessions_state, match_configured_repo_for_dir,
+    SessionStatus, SmartCopyTarget, TerminalBackend, TerminalKeyInput, TerminalMouseAction,
+    TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
+    ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketsConfig,
+    TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command,
+    apply_layout_to_runtime, apply_restored_session_metadata, artifact_kind_wire_name,
+    capture_persisted_sessions, decode_working_directory_path, default_ambient_state_path,
+    default_sessions_state_path, execute_get_session_status, execute_list_sessions,
+    execute_read_terminal, execute_send_keys, execute_set_theme, extract_logical_line_at,
+    extract_word_at, format_dropped_paths, group_tickets, is_safe_openable_url,
+    is_valid_agent_command, load_ambient_state, load_sessions_state, match_configured_repo_for_dir,
     merge_repo_ticket_records, merge_watched_repos, plan_worktree_dispatch,
-    resolve_active_session_repo, resolve_restored_working_directory, resolve_target_session_id,
-    save_ambient_state_atomic, save_sessions_state_atomic, serialize_attention_result,
-    serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
-    serialize_dispatch_launcher_payload, serialize_dispatch_result, serialize_keep_alive_payload,
-    serialize_layout_payload, serialize_panels_payload, serialize_tickets_payload,
-    serialize_tickets_state_payload, session_id_to_json, take_matching_persisted_remote,
+    resolve_active_session_repo, resolve_restored_working_directory, resolve_smart_copy_target,
+    resolve_target_session_id, save_ambient_state_atomic, save_sessions_state_atomic,
+    serialize_attention_result, serialize_close_result, serialize_cockpit_state,
+    serialize_cycle_result, serialize_dispatch_launcher_payload, serialize_dispatch_result,
+    serialize_keep_alive_payload, serialize_layout_payload, serialize_panels_payload,
+    serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
+    take_matching_persisted_remote,
 };
 use gpui::{
-    AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ExternalPaths,
-    FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathPromptOptions, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, Subscription, Task,
-    Window, canvas, div, prelude::*, px, rgb,
+    AnyElement, AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
+    ExternalPaths, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathPromptOptions, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size,
+    Subscription, Task, Window, canvas, div, prelude::*, px, rgb,
 };
 
 use crate::control_socket::UnixControlListener;
@@ -57,13 +59,15 @@ use crate::remote_tmux::{
 };
 use crate::sidebar_rename::{InlineRenameOutcome, InlineSessionRename};
 use crate::terminal_canvas::{
-    TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, TerminalSelectionState,
-    clamp_context_menu_origin, compute_terminal_size_from_pixels, measure_cell_width,
-    paint_terminal_snapshot, resolve_selected_copy_text,
+    TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, TerminalContextMenuState, TerminalSelectionState,
+    clamp_context_menu_origin, clamp_context_menu_origin_with_size,
+    compute_terminal_size_from_pixels, estimate_terminal_context_menu_height, measure_cell_width,
+    paint_terminal_snapshot, resolve_cmd_click_open_url, resolve_cmd_shift_c_copy_text,
+    resolve_selected_copy_text,
 };
 use crate::theme::{
     ResizeDividerMouseDownOutcome, RightPanelResizeState, TERMINAL_CONTEXT_MENU_WIDTH_PX,
-    terminal_selection_colors,
+    TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX, terminal_selection_colors,
 };
 use crate::worktree_dispatch::{
     build_dispatch_spawn_command, discover_git_repo_from_dir, discover_remote_git_repo_from_dir,
@@ -3691,11 +3695,49 @@ impl CockpitShell {
         resolve_selected_copy_text(self.cached_snapshot.as_ref(), active_selection)
     }
 
+    /// Writes `text` to the system clipboard when non-empty and clears any visible error banner.
+    fn copy_text_to_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            if self.last_error.take().is_some() {
+                cx.notify();
+            }
+        }
+    }
+
     /// Writes the active terminal selection (if any) to the system clipboard and clears `last_error`.
     fn copy_selected_terminal_text(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.selected_terminal_text() {
-            self.last_error = None;
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.copy_text_to_clipboard(text, cx);
+        }
+    }
+
+    /// Copies the active selection when non-empty, otherwise copies the trimmed visible terminal screen (`Cmd+Shift+C`).
+    fn copy_visible_or_selected_terminal_text(&mut self, cx: &mut Context<Self>) {
+        let active_selection = self
+            .terminal_selection
+            .selection_for(self.runtime.controller().active_session_id());
+        match resolve_cmd_shift_c_copy_text(self.cached_snapshot.as_ref(), active_selection, || {
+            self.runtime.active_visible_text()
+        }) {
+            Ok(Some(text)) => self.copy_text_to_clipboard(text, cx),
+            Ok(None) => {}
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Copies the active Session's full trimmed visible screen text via `CockpitRuntime::active_visible_text`.
+    fn copy_visible_terminal_text(&mut self, cx: &mut Context<Self>) {
+        match self.runtime.active_visible_text() {
+            Ok(Some(text)) => self.copy_text_to_clipboard(text, cx),
+            Ok(None) => {}
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
         }
     }
 
@@ -3727,18 +3769,9 @@ impl CockpitShell {
         let Some(active_id) = self.runtime.controller().active_session_id() else {
             return;
         };
-        if self.snapshot_dirty || self.cached_snapshot.is_none() {
-            match self.runtime.active_snapshot() {
-                Ok(snapshot) => {
-                    self.cached_snapshot = snapshot;
-                    self.snapshot_dirty = false;
-                }
-                Err(err) => {
-                    self.last_error = Some(err.to_string());
-                    cx.notify();
-                    return;
-                }
-            }
+        if !self.ensure_fresh_snapshot() {
+            cx.notify();
+            return;
         }
         if let Some(snapshot) = self.cached_snapshot.as_ref() {
             self.terminal_selection.select_all(active_id, snapshot);
@@ -3746,8 +3779,8 @@ impl CockpitShell {
         }
     }
 
-    /// Focuses the terminal, dismisses overlays/inline editors, and routes left mouse-down to TUI mouse reporting,
-    /// Option+Click cursor positioning, or local text selection with Shift bypass.
+    /// Focuses the terminal, dismisses overlays/inline editors, and routes left mouse-down to `Cmd+Click`
+    /// safe URL opening, TUI mouse reporting, Option+Click cursor positioning, or local text selection with Shift bypass.
     fn handle_terminal_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -3771,6 +3804,37 @@ impl CockpitShell {
             cx.notify();
             return;
         };
+        if is_cmd_click_open_url_gesture(
+            event.click_count,
+            KeyModifiers {
+                control: event.modifiers.control,
+                alt: event.modifiers.alt,
+                shift: event.modifiers.shift,
+                platform: event.modifiers.platform,
+            },
+        ) {
+            if !had_open_overlay
+                && self.ensure_fresh_snapshot()
+                && let Some(snapshot) = self.cached_snapshot.as_ref()
+                && let Some(cell) = self.terminal_selection.hit_test(event.position, snapshot)
+            {
+                let osc8_hyperlink = match self.runtime.active_hyperlink_at(cell.col, cell.row) {
+                    Ok(uri) => uri,
+                    Err(err) => {
+                        self.last_error = Some(err.to_string());
+                        None
+                    }
+                };
+                if let Some(url) =
+                    resolve_cmd_click_open_url(snapshot, cell, osc8_hyperlink.as_deref())
+                {
+                    self.last_error = None;
+                    cx.open_url(&url);
+                }
+            }
+            cx.notify();
+            return;
+        }
         let mouse_tracking = self.query_active_mouse_tracking(cx);
         if mouse_tracking && !event.modifiers.shift {
             if had_open_overlay {
@@ -3780,7 +3844,6 @@ impl CockpitShell {
             self.forward_terminal_mouse_press(active_id, TerminalMouseButton::Left, event, cx);
             return;
         }
-
         let Some(cell) = self
             .cached_snapshot
             .as_ref()
@@ -3847,7 +3910,7 @@ impl CockpitShell {
         }
     }
 
-    /// Focuses the terminal and either forwards right mouse-down to TUI mouse reporting or opens the local Copy/Paste/Select All menu.
+    /// Focuses the terminal and either forwards right mouse-down to TUI mouse reporting or opens the contextual smart-copy menu at the clicked cell.
     fn handle_terminal_right_click(
         &mut self,
         event: &MouseDownEvent,
@@ -3866,8 +3929,60 @@ impl CockpitShell {
                 self.forward_terminal_mouse_press(active_id, TerminalMouseButton::Right, event, cx);
                 return;
             }
-            self.terminal_selection
-                .open_context_menu(active_id, event.position);
+            let cell = if self.ensure_fresh_snapshot() {
+                self.cached_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| self.terminal_selection.hit_test(event.position, snapshot))
+            } else {
+                None
+            };
+            let (target, word, line, output_block) = if let (Some(snapshot), Some(clicked_cell)) =
+                (self.cached_snapshot.as_ref(), cell)
+            {
+                let osc8_hyperlink = match self
+                    .runtime
+                    .active_hyperlink_at(clicked_cell.col, clicked_cell.row)
+                {
+                    Ok(uri) => uri,
+                    Err(err) => {
+                        self.last_error = Some(err.to_string());
+                        None
+                    }
+                };
+                let output_block = match self.runtime.active_output_block_at(Some(clicked_cell.row))
+                {
+                    Ok(output) => output,
+                    Err(err) => {
+                        self.last_error = Some(err.to_string());
+                        None
+                    }
+                };
+                (
+                    resolve_smart_copy_target(snapshot, clicked_cell, osc8_hyperlink.as_deref()),
+                    extract_word_at(snapshot, clicked_cell),
+                    extract_logical_line_at(snapshot, clicked_cell),
+                    output_block,
+                )
+            } else {
+                let output_block = match self.runtime.active_output_block_at(None) {
+                    Ok(output) => output,
+                    Err(err) => {
+                        self.last_error = Some(err.to_string());
+                        None
+                    }
+                };
+                (None, None, None, output_block)
+            };
+            self.terminal_selection.open_context_menu(
+                active_id,
+                TerminalContextMenuState {
+                    position: event.position,
+                    target,
+                    word,
+                    line,
+                    output_block,
+                },
+            );
         }
         cx.notify();
     }
@@ -4026,18 +4141,20 @@ impl CockpitShell {
                 .is_some()
     }
 
-    /// Refreshes `cached_snapshot` from the active terminal engine when marked dirty or uninitialized.
-    fn ensure_fresh_snapshot(&mut self) {
+    /// Refreshes `cached_snapshot` from the active terminal engine when marked dirty or uninitialized, returning `false` on error.
+    fn ensure_fresh_snapshot(&mut self) -> bool {
         if !self.snapshot_dirty && self.cached_snapshot.is_some() {
-            return;
+            return true;
         }
         match self.runtime.active_snapshot() {
             Ok(snapshot) => {
                 self.cached_snapshot = snapshot;
                 self.snapshot_dirty = false;
+                true
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
+                false
             }
         }
     }
@@ -4626,6 +4743,23 @@ impl CockpitShell {
             return true;
         }
 
+        if is_copy_visible_screen_shortcut(
+            key,
+            KeyModifiers {
+                control,
+                alt,
+                shift,
+                platform: true,
+            },
+        ) {
+            let closed_menu = self.terminal_selection.dismiss_context_menu();
+            self.copy_visible_or_selected_terminal_text(cx);
+            if closed_menu {
+                cx.notify();
+            }
+            return true;
+        }
+
         if shift && !alt {
             if key.eq_ignore_ascii_case("t") {
                 self.toggle_tickets_panel(window, cx);
@@ -4955,28 +5089,220 @@ impl CockpitShell {
                 )
             })
     }
-    /// Renders the clamped floating terminal right-click context menu (`Copy`, `Paste`, `Select All`).
+    /// Renders a clickable terminal context-menu action row that executes `on_click`, dismisses the menu, and notifies GPUI.
+    fn render_terminal_context_menu_action(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        shortcut_hint: Option<&'static str>,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = self.theme_colors;
+        div()
+            .id(id)
+            .px_3()
+            .py_1()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .text_xs()
+            .text_color(rgb(colors.text_primary))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |shell, _, _window, cx| {
+                    cx.stop_propagation();
+                    on_click(shell, cx);
+                    shell.terminal_selection.dismiss_context_menu();
+                    cx.notify();
+                }),
+            )
+            .child(label)
+            .when_some(shortcut_hint, |el, hint| {
+                el.child(div().text_color(rgb(colors.text_muted)).child(hint))
+            })
+            .into_any_element()
+    }
+
+    /// Renders a muted, non-interactive terminal context-menu row explaining an unavailable capability.
+    fn render_terminal_context_menu_disabled(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        hint: &'static str,
+    ) -> AnyElement {
+        let colors = self.theme_colors;
+        div()
+            .id(id)
+            .px_3()
+            .py_1()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .text_xs()
+            .text_color(rgb(colors.text_muted))
+            .child(label)
+            .child(div().text_color(rgb(colors.text_muted)).child(hint))
+            .into_any_element()
+    }
+
+    /// Renders a smart-copy menu row that moves the payload out of the open context menu on click without per-frame clones.
+    fn render_terminal_context_menu_copy_from_state(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        extract: fn(TerminalContextMenuState) -> Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_terminal_context_menu_action(
+            id,
+            label,
+            None,
+            move |shell, cx| {
+                if let Some(menu) = shell.terminal_selection.take_context_menu()
+                    && let Some(text) = extract(menu)
+                {
+                    shell.copy_text_to_clipboard(text, cx);
+                }
+            },
+            cx,
+        )
+    }
+
+    /// Renders the dynamically sized, viewport-clamped terminal right-click smart-copy context menu.
     fn render_terminal_context_menu(
         &self,
-        click_position: Point<Pixels>,
+        menu: &TerminalContextMenuState,
         viewport_size: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        /// Horizontal divider separating smart-copy actions from Paste.
+        const SMART_CONTEXT_MENU_DIVIDER_COUNT: usize = 1;
+
         let colors = self.theme_colors;
         let has_selection = self.selected_terminal_text().is_some();
-        let (menu_x, menu_y) = clamp_context_menu_origin(
-            f32::from(click_position.x),
-            f32::from(click_position.y),
+
+        let mut copy_rows: Vec<AnyElement> = Vec::new();
+        if has_selection {
+            copy_rows.push(self.render_terminal_context_menu_action(
+                "terminal-context-copy",
+                "Copy",
+                Some("⌘C"),
+                |shell, cx| shell.copy_selected_terminal_text(cx),
+                cx,
+            ));
+        }
+        match &menu.target {
+            Some(SmartCopyTarget::Url(url)) => {
+                copy_rows.push(self.render_terminal_context_menu_copy_from_state(
+                    "terminal-context-copy-url",
+                    "Copy URL",
+                    |state| match state.target {
+                        Some(SmartCopyTarget::Url(uri)) => Some(uri),
+                        _ => None,
+                    },
+                    cx,
+                ));
+                if is_safe_openable_url(url) {
+                    copy_rows.push(self.render_terminal_context_menu_action(
+                        "terminal-context-open-url",
+                        "Open URL",
+                        Some("⌘Click"),
+                        |shell, cx| {
+                            if let Some(state) = shell.terminal_selection.take_context_menu()
+                                && let Some(SmartCopyTarget::Url(uri)) = state.target
+                                && is_safe_openable_url(&uri)
+                            {
+                                shell.last_error = None;
+                                cx.open_url(&uri);
+                            }
+                        },
+                        cx,
+                    ));
+                }
+            }
+            Some(SmartCopyTarget::Path(_)) => {
+                copy_rows.push(self.render_terminal_context_menu_copy_from_state(
+                    "terminal-context-copy-path",
+                    "Copy Path",
+                    |state| match state.target {
+                        Some(SmartCopyTarget::Path(path)) => Some(path),
+                        _ => None,
+                    },
+                    cx,
+                ));
+            }
+            None => {}
+        }
+        if menu.word.is_some() {
+            copy_rows.push(self.render_terminal_context_menu_copy_from_state(
+                "terminal-context-copy-word",
+                "Copy Word",
+                |state| state.word,
+                cx,
+            ));
+        }
+        if menu.line.is_some() {
+            copy_rows.push(self.render_terminal_context_menu_copy_from_state(
+                "terminal-context-copy-line",
+                "Copy Line",
+                |state| state.line,
+                cx,
+            ));
+        }
+        copy_rows.push(if menu.output_block.is_some() {
+            self.render_terminal_context_menu_copy_from_state(
+                "terminal-context-copy-output",
+                "Copy Last Output",
+                |state| state.output_block,
+                cx,
+            )
+        } else {
+            self.render_terminal_context_menu_disabled(
+                "terminal-context-copy-output",
+                "Copy Last Output",
+                "(requires OSC 133)",
+            )
+        });
+        copy_rows.push(self.render_terminal_context_menu_action(
+            "terminal-context-copy-visible",
+            "Copy Visible Screen",
+            Some("⌘⇧C"),
+            |shell, cx| shell.copy_visible_terminal_text(cx),
+            cx,
+        ));
+
+        let paste_row = self.render_terminal_context_menu_action(
+            "terminal-context-paste",
+            "Paste",
+            Some("⌘V"),
+            |shell, cx| shell.paste_clipboard_to_active(cx),
+            cx,
+        );
+
+        let total_items = copy_rows.len().saturating_add(1);
+        let menu_height =
+            estimate_terminal_context_menu_height(total_items, SMART_CONTEXT_MENU_DIVIDER_COUNT);
+        let (menu_x, menu_y) = clamp_context_menu_origin_with_size(
+            f32::from(menu.position.x),
+            f32::from(menu.position.y),
+            TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX,
+            menu_height,
             f32::from(viewport_size.width),
             f32::from(viewport_size.height),
         );
 
         div()
             .id("terminal-context-menu")
+            .occlude()
             .absolute()
             .left(px(menu_x))
             .top(px(menu_y))
-            .w(px(TERMINAL_CONTEXT_MENU_WIDTH_PX))
+            .w(px(TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX))
             .py_1()
             .rounded_md()
             .bg(rgb(colors.bg_panel))
@@ -4985,7 +5311,6 @@ impl CockpitShell {
             .shadow_md()
             .flex()
             .flex_col()
-            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -4995,58 +5320,9 @@ impl CockpitShell {
             .on_mouse_down(MouseButton::Right, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .child(
-                div()
-                    .id("terminal-context-copy")
-                    .px_3()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(if has_selection {
-                        rgb(colors.text_primary)
-                    } else {
-                        rgb(colors.text_muted)
-                    })
-                    .when(has_selection, |el| {
-                        el.cursor_pointer()
-                            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|shell, _, _window, cx| {
-                                    cx.stop_propagation();
-                                    shell.copy_selected_terminal_text(cx);
-                                    shell.terminal_selection.dismiss_context_menu();
-                                    cx.notify();
-                                }),
-                            )
-                    })
-                    .child("Copy")
-                    .child(div().text_color(rgb(colors.text_muted)).child("⌘C")),
-            )
-            .child(
-                div()
-                    .id("terminal-context-paste")
-                    .px_3()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(rgb(colors.text_primary))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|shell, _, _window, cx| {
-                            cx.stop_propagation();
-                            shell.paste_clipboard_to_active(cx);
-                        }),
-                    )
-                    .child("Paste")
-                    .child(div().text_color(rgb(colors.text_muted)).child("⌘V")),
-            )
+            .children(copy_rows)
+            .child(div().h_px().my_1().bg(rgb(colors.border_subtle)))
+            .child(paste_row)
     }
 
     /// Renders the floating right-click context menu (`Rename` / `Close`) for a Sidebar Session row.
@@ -5162,9 +5438,7 @@ impl Render for CockpitShell {
         let viewport_size = window.viewport_size();
         let viewport_width_px = f32::from(viewport_size.width);
         let keep_alive_error = self.keep_alive_error.clone();
-        let terminal_context_menu = self
-            .terminal_selection
-            .context_menu_for(controller.active_session_id());
+        let active_session_id = controller.active_session_id();
         let sidebar_context_menu = if sidebar_visible {
             self.sidebar_context_menu
                 .filter(|(session_id, _)| controller.session(*session_id).is_some())
@@ -5348,9 +5622,12 @@ impl Render for CockpitShell {
                     cx,
                 ))
             })
-            .when_some(terminal_context_menu, |el, click_pos| {
-                el.child(self.render_terminal_context_menu(click_pos, viewport_size, cx))
-            })
+            .when_some(
+                self.terminal_selection.context_menu_for(active_session_id),
+                |el, menu_state| {
+                    el.child(self.render_terminal_context_menu(menu_state, viewport_size, cx))
+                },
+            )
             .when_some(sidebar_context_menu, |el, (session_id, click_pos)| {
                 el.child(self.render_sidebar_context_menu(session_id, click_pos, viewport_size, cx))
             })
@@ -5792,6 +6069,24 @@ fn resolve_session_switch_shortcut(
 /// Returns `true` when `(key, modifiers)` matches the `Cmd+\` shortcut toggling the Left Sessions Sidebar.
 fn is_toggle_sidebar_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
     modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift && key == "\\"
+}
+
+/// Returns `true` when `(key, modifiers)` matches the `Cmd+Shift+C` smart visible-screen copy shortcut.
+fn is_copy_visible_screen_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
+    modifiers.platform
+        && modifiers.shift
+        && !modifiers.control
+        && !modifiers.alt
+        && key.eq_ignore_ascii_case("c")
+}
+
+/// Returns `true` when a left mouse-down event is a plain single `Cmd+Click` gesture for opening URLs.
+const fn is_cmd_click_open_url_gesture(click_count: usize, modifiers: KeyModifiers) -> bool {
+    click_count == 1
+        && modifiers.platform
+        && !modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
 }
 
 /// Clears Sidebar-anchored overlays whenever `sidebar_visible` is `false` (`RULE-027`).
@@ -6364,5 +6659,53 @@ mod tests {
         );
         assert_eq!(next_label, 5);
         Ok(())
+    }
+
+    #[test]
+    fn copy_visible_screen_shortcut_matches_only_cmd_shift_c() {
+        let cmd_shift = key_modifiers(true, false, false, true);
+        assert!(is_copy_visible_screen_shortcut("c", cmd_shift));
+        assert!(is_copy_visible_screen_shortcut("C", cmd_shift));
+
+        assert!(!is_copy_visible_screen_shortcut(
+            "c",
+            key_modifiers(true, false, false, false)
+        ));
+        assert!(!is_copy_visible_screen_shortcut(
+            "c",
+            key_modifiers(true, true, false, true)
+        ));
+        assert!(!is_copy_visible_screen_shortcut(
+            "c",
+            key_modifiers(true, false, true, true)
+        ));
+        assert!(!is_copy_visible_screen_shortcut(
+            "c",
+            key_modifiers(false, true, false, true)
+        ));
+        assert!(!is_copy_visible_screen_shortcut("v", cmd_shift));
+    }
+
+    #[test]
+    fn cmd_click_open_url_gesture_requires_plain_single_cmd_click() {
+        let cmd_only = key_modifiers(true, false, false, false);
+        assert!(is_cmd_click_open_url_gesture(1, cmd_only));
+        assert!(!is_cmd_click_open_url_gesture(2, cmd_only));
+        assert!(!is_cmd_click_open_url_gesture(
+            1,
+            key_modifiers(false, false, false, false)
+        ));
+        assert!(!is_cmd_click_open_url_gesture(
+            1,
+            key_modifiers(true, false, false, true)
+        ));
+        assert!(!is_cmd_click_open_url_gesture(
+            1,
+            key_modifiers(true, false, true, false)
+        ));
+        assert!(!is_cmd_click_open_url_gesture(
+            1,
+            key_modifiers(true, true, false, false)
+        ));
     }
 }
