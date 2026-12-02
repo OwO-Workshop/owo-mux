@@ -7,14 +7,11 @@ mod tickets;
 
 use code_buddy_core::{
     CockpitController, ContextUsageLevel, PanelSlot, RightDrawerTab, SessionStatus, ThemeColors,
-    WebViewBounds,
 };
 use gpui::{
     AnyView, App, Context, CursorStyle, FontWeight, MouseButton, Render, SharedString, Window, div,
     prelude::*, px, rgb,
 };
-use wry::Rect;
-use wry::dpi::{LogicalPosition, LogicalSize};
 
 use crate::cockpit_shell::CockpitShell;
 use crate::theme;
@@ -90,14 +87,6 @@ pub(crate) fn simple_tooltip_builder(
     move |_window, cx| {
         let label = text.clone();
         cx.new(|_cx| SimpleTooltip::new(label, colors)).into()
-    }
-}
-
-/// Converts validated logical `WebViewBounds` into a `wry::Rect` shared by docked `WKWebView` hosts (`RULE-027`).
-pub(super) fn to_wry_rect(bounds: WebViewBounds) -> Rect {
-    Rect {
-        position: LogicalPosition::new(f64::from(bounds.x), f64::from(bounds.y)).into(),
-        size: LogicalSize::new(f64::from(bounds.width), f64::from(bounds.height)).into(),
     }
 }
 

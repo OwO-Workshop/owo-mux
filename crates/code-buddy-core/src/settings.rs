@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::icon_packs::IconPackId;
 use crate::json::{JsonValue, parse_json};
 use crate::session_persistence::write_text_file_atomic;
-use crate::theme::ThemePreset;
+use crate::theme::{ThemePreset, format_hex_rgb_color, parse_hex_rgb_color};
 
 /// Relative path under `$HOME` for the persisted application settings file on macOS.
 pub const DEFAULT_SETTINGS_RELATIVE_PATH: &str =
@@ -77,6 +77,8 @@ pub struct AppSettings {
     pub icon_pack: IconPackId,
     /// Active cockpit color Theme Preset applied to both main and Settings windows.
     pub theme_preset: ThemePreset,
+    /// Optional `#RRGGBB` override applied to `ThemeColors::status_attention` (`None` uses the active palette default).
+    pub attention_color: Option<u32>,
     /// Whether inline animated Buddy sprites are displayed beside Sidebar Session rows.
     pub show_inline_buddies: bool,
     /// Preferred initial Left Sessions Sidebar display mode (`Expanded`, `Condensed`, or `Hidden`).
@@ -88,6 +90,7 @@ impl Default for AppSettings {
         Self {
             icon_pack: IconPackId::default(),
             theme_preset: ThemePreset::default(),
+            attention_color: None,
             show_inline_buddies: true,
             default_sidebar_mode: DefaultSidebarMode::default(),
         }
@@ -157,6 +160,13 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
         JsonValue::String(settings.theme_preset.as_str().to_string()),
     );
     root.insert(
+        "attention_color".into(),
+        match settings.attention_color {
+            Some(rgb) => JsonValue::String(format_hex_rgb_color(rgb)),
+            None => JsonValue::Null,
+        },
+    );
+    root.insert(
         "show_inline_buddies".into(),
         JsonValue::Bool(settings.show_inline_buddies),
     );
@@ -216,6 +226,20 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         }
     };
 
+    let attention_color = match root.get("attention_color") {
+        None | Some(JsonValue::Null) => defaults.attention_color,
+        Some(JsonValue::String(raw)) => Some(parse_hex_rgb_color(raw).ok_or_else(|| {
+            SettingsPersistenceError::Parse(format!(
+                "invalid `attention_color` `{raw}` (expected #RRGGBB)"
+            ))
+        })?),
+        Some(_) => {
+            return Err(SettingsPersistenceError::Parse(
+                "`attention_color` must be a #RRGGBB string or null".into(),
+            ));
+        }
+    };
+
     let show_inline_buddies = match root.get("show_inline_buddies") {
         None | Some(JsonValue::Null) => defaults.show_inline_buddies,
         Some(JsonValue::Bool(flag)) => *flag,
@@ -239,6 +263,7 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
     Ok(AppSettings {
         icon_pack,
         theme_preset,
+        attention_color,
         show_inline_buddies,
         default_sidebar_mode,
     })

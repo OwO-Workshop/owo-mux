@@ -108,27 +108,72 @@ fn icon_pack_registry_covers_both_packs_unique_dense_indices_and_wire_id_round_t
         BuddyIconId::TOTAL_COUNT,
         BuddySpecies::ALL.len() + StandardBuddy::ALL.len() + DetectedAgentKind::ALL.len()
     );
+    let expected_fitness_frenzy_picker = [
+        BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo),
+        BuddyIconId::FitnessFrenzy(BuddySpecies::Crypto),
+        BuddyIconId::FitnessFrenzy(BuddySpecies::Jumper),
+        BuddyIconId::FitnessFrenzy(BuddySpecies::Shiney),
+        BuddyIconId::FitnessFrenzy(BuddySpecies::MrMelts),
+        BuddyIconId::FitnessFrenzy(BuddySpecies::Cake),
+        BuddyIconId::FitnessFrenzy(BuddySpecies::Caky3),
+        BuddyIconId::FitnessFrenzy(BuddySpecies::MiniCoach),
+    ];
     assert_eq!(
-        IconPackId::FitnessFrenzy.icons().len(),
-        BuddySpecies::ALL.len()
+        IconPackId::FitnessFrenzy.icons(),
+        &expected_fitness_frenzy_picker
     );
+    for retired in [
+        BuddySpecies::LilCoach,
+        BuddySpecies::Bronze,
+        BuddySpecies::Silver,
+        BuddySpecies::Gold,
+        BuddySpecies::Diamond,
+    ] {
+        let icon = BuddyIconId::FitnessFrenzy(retired);
+        assert!(!IconPackId::FitnessFrenzy.icons().contains(&icon));
+        assert_eq!(BuddyIconId::parse_wire_id(&icon.wire_id()), Ok(icon));
+    }
     assert_eq!(
         IconPackId::CodeBuddyStandard.icons().len(),
         StandardBuddy::ALL.len()
     );
 
-    let mut seen_dense = HashSet::new();
+    let mut seen_picker_dense = HashSet::new();
     for pack in IconPackId::ALL {
         for &icon in pack.icons() {
             assert_eq!(icon.pack(), pack);
             assert!(icon.dense_index() < BuddyIconId::TOTAL_COUNT);
-            assert!(seen_dense.insert(icon.dense_index()));
+            assert!(seen_picker_dense.insert(icon.dense_index()));
             assert!(icon.frame_count() <= BUDDY_ANIMATION_FRAME_COUNT);
             let wire = icon.wire_id();
             assert_eq!(BuddyIconId::parse_wire_id(&wire), Ok(icon));
         }
     }
-    assert_eq!(seen_dense.len(), BuddyIconId::TOTAL_COUNT);
+    assert_eq!(
+        seen_picker_dense.len(),
+        BuddySpecies::DEFAULT_ROTATION.len()
+            + StandardBuddy::ALL.len()
+            + DetectedAgentKind::ALL.len()
+    );
+
+    let mut seen_atlas_dense = HashSet::new();
+    for &species in &BuddySpecies::ALL {
+        let icon = BuddyIconId::FitnessFrenzy(species);
+        assert!(icon.dense_index() < BuddyIconId::TOTAL_COUNT);
+        assert!(seen_atlas_dense.insert(icon.dense_index()));
+        assert_eq!(BuddyIconId::parse_wire_id(&icon.wire_id()), Ok(icon));
+    }
+    for &buddy in &StandardBuddy::ALL {
+        let icon = BuddyIconId::CodeBuddyStandard(buddy);
+        assert!(icon.dense_index() < BuddyIconId::TOTAL_COUNT);
+        assert!(seen_atlas_dense.insert(icon.dense_index()));
+    }
+    for &agent in &DetectedAgentKind::ALL {
+        let icon = BuddyIconId::Agent(agent);
+        assert!(icon.dense_index() < BuddyIconId::TOTAL_COUNT);
+        assert!(seen_atlas_dense.insert(icon.dense_index()));
+    }
+    assert_eq!(seen_atlas_dense.len(), BuddyIconId::TOTAL_COUNT);
 
     assert_eq!(
         BuddyIconId::parse_wire_id("no_colon"),
@@ -161,7 +206,15 @@ fn resolve_default_icon_uses_slot_index_and_session_context_seam() {
     );
     assert_eq!(
         IconPackId::FitnessFrenzy.resolve_default_icon(2, &ctx),
-        BuddyIconId::FitnessFrenzy(BuddySpecies::LilCoach)
+        BuddyIconId::FitnessFrenzy(BuddySpecies::Jumper)
+    );
+    assert_eq!(
+        IconPackId::FitnessFrenzy.resolve_default_icon(7, &ctx),
+        BuddyIconId::FitnessFrenzy(BuddySpecies::MiniCoach)
+    );
+    assert_eq!(
+        IconPackId::FitnessFrenzy.resolve_default_icon(8, &ctx),
+        BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo)
     );
     assert_eq!(
         IconPackId::CodeBuddyStandard.resolve_default_icon(0, &ctx),

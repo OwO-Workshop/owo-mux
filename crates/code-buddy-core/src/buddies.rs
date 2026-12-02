@@ -365,6 +365,13 @@ impl BuddyStateController {
             .is_some_and(|entry| entry.sprite_override.is_some())
     }
 
+    /// Returns whether at least one Session currently has an explicit icon or custom RGBA sprite override.
+    pub fn has_any_sprite_overrides(&self) -> bool {
+        self.customizations
+            .values()
+            .any(|entry| entry.sprite_override.is_some())
+    }
+
     /// Returns the explicit built-in icon override stored for `session_id`, if any.
     pub fn icon_override(&self, session_id: SessionId) -> Option<BuddyIconId> {
         match self

@@ -1,92 +1,95 @@
-use std::path::PathBuf;
+use std::sync::Arc;
 
-use code_buddy_core::{AmbientPreset, AmbientSliverState, CoreError, ThemeColors, WebViewBounds};
-use gpui::{
-    Bounds, Context, FontWeight, MouseButton, Pixels, Window, canvas, div, prelude::*, px, rgb,
+use code_buddy_core::{
+    AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_INTERVAL_MS, AMBIENT_FRAME_WIDTH, AmbientPreset,
+    AmbientSliverState, CoreError, ThemeColors, render_ambient_frame,
 };
-use wry::{NewWindowResponse, WebView, WebViewBuilder};
+use gpui::{
+    BoxShadow, Context, FontWeight, ImageSource, MouseButton, ObjectFit, RenderImage, div, img,
+    point, prelude::*, px, rgb, rgba,
+};
+use image::{Frame, RgbaImage};
 
-use crate::artifact_server::{ArtifactServer, materialize_ambient_wasm_artifact};
 use crate::cockpit_shell::CockpitShell;
-use crate::panels::to_wry_rect;
+use crate::panels::simple_tooltip_builder;
 use crate::theme;
 
-/// Relative path under `$HOME` where the built-in ambient WASM asset bundle is materialized on macOS.
-const AMBIENT_CACHE_RELATIVE_DIR: &str = "Library/Caches/code-buddy/ambient-wasm";
-/// Fallback folder name under `std::env::temp_dir()` when `$HOME` is unset.
-const AMBIENT_TEMP_DIR_NAME: &str = "code-buddy-ambient-wasm";
-/// Fixed minimum width in logical pixels of the preset name pill inside the sliver control strip (108 px fits "Breathing Moiré" without jittering controls).
-const PRESET_PILL_MIN_WIDTH_PX: f32 = 108.0;
+/// Byte length of one `AMBIENT_FRAME_WIDTH x AMBIENT_FRAME_HEIGHT` RGBA/BGRA8 ambient frame (`160 * 18 * 4 = 11,520` bytes).
+const AMBIENT_FRAME_BYTES: usize = AMBIENT_FRAME_WIDTH * AMBIENT_FRAME_HEIGHT * 4;
+/// Maximum elapsed milliseconds folded into `phase_ms` on a single tick so sleep/wake gaps never cause abrupt shader jumps.
+const MAX_AMBIENT_STEP_MS: u64 = 250;
+/// Subtle hover opacity applied to `#ambient-wasm-sliver` so pointer affordance is visible and GPUI 0.2.2 dismisses tooltips cleanly on mouse-leave.
+const AMBIENT_BAR_HOVER_OPACITY: f32 = 0.96;
+/// Hover tooltip copy explaining that clicking the ambient bar opens the style picker and hide popover.
+const AMBIENT_BAR_TOOLTIP: &str = "Click to change ambient style or hide";
+/// Compact logical width in pixels of the floating ambient style/hide popover (224 px fits "Breathing Moiré", active check, and "Hide Ambient Bar ⌘⇧V").
+const AMBIENT_POPOVER_WIDTH_PX: f32 = 224.0;
+/// Vertical gap in logical pixels separating the floating style popover from the 56 px ambient bar bottom hairline.
+const AMBIENT_POPOVER_TOP_GAP_PX: f32 = 6.0;
+/// Tight downward contact drop-shadow tint beneath `#ambient-wasm-sliver` (`#000000` at 35% opacity).
+const AMBIENT_SHADOW_PRIMARY_RGBA: u32 = 0x0000_0059;
+/// Vertical offset in logical pixels of the primary downward contact shadow beneath `#ambient-wasm-sliver`.
+const AMBIENT_SHADOW_PRIMARY_OFFSET_Y_PX: f32 = 4.0;
+/// Blur radius in logical pixels of the primary downward contact shadow beneath `#ambient-wasm-sliver`.
+const AMBIENT_SHADOW_PRIMARY_BLUR_PX: f32 = 12.0;
+/// Wide diffuse downward ambient drop-shadow tint beneath `#ambient-wasm-sliver` (`#000000` at 19% opacity).
+const AMBIENT_SHADOW_DIFFUSE_RGBA: u32 = 0x0000_0030;
+/// Vertical offset in logical pixels of the diffuse downward ambient shadow beneath `#ambient-wasm-sliver`.
+const AMBIENT_SHADOW_DIFFUSE_OFFSET_Y_PX: f32 = 8.0;
+/// Blur radius in logical pixels of the diffuse downward ambient shadow beneath `#ambient-wasm-sliver`.
+const AMBIENT_SHADOW_DIFFUSE_BLUR_PX: f32 = 20.0;
 
 /// Compact state passed into the Left Sidebar footer to render the ambient sliver toggle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AmbientFooterProps {
-    /// Whether the top-middle ambient visualization sliver is currently visible.
+    /// Whether the top-middle ambient visualization bar is currently visible.
     pub(crate) visible: bool,
     /// Currently selected slow ambient preset.
     pub(crate) preset: AmbientPreset,
 }
 
-/// Lazily-mounted native `wry` (`WKWebView`) host and loopback server manager for the top-middle ambient sliver.
+/// Native GPUI frame cache, 24 FPS deadline scheduler, and popover state for the top-middle ambient bar.
 ///
-/// Field declaration order is load-bearing: `webview` drops before `server` so `WKWebView`
-/// detaches its child `NSView` before the local loopback listener shuts down.
+/// Renders directly in pure Rust via `code_buddy_core::render_ambient_frame` into BGRA8 `gpui::RenderImage`
+/// textures with zero `WKWebView` processes, zero loopback HTTP servers, and strictly 0 Hz idle CPU
+/// whenever hidden, paused, occluded, or unfocused.
 pub struct AmbientSliverHost {
-    /// Mounted native child `WKWebView`, present only while visible and built into valid bounds.
-    webview: Option<WebView>,
-    /// Ephemeral loopback HTTP server serving the materialized ambient WASM bundle while visible.
-    server: Option<ArtifactServer>,
     /// Pure-Rust visibility and preset selection persisted to `ambient.json`.
     state: AmbientSliverState,
-    /// Mirrors whether the parent GPUI window is active so the animation pauses on blur.
+    /// Mirrors whether the parent GPUI window is active so animation freezes at 0 Hz on blur.
     window_is_active: bool,
-    /// Bound `http://127.0.0.1:<port>` origin enforced by the `WKWebView` navigation filter.
-    active_origin: Option<String>,
-    /// Entry URL including `preset` and `paused` query flags synced with `state` and `window_is_active`.
-    active_url: Option<String>,
-    /// Last logical bounds successfully applied to `webview` to avoid redundant AppKit frame updates.
-    synced_bounds: Option<WebViewBounds>,
-    /// Latches mount/server failure so layout passes do not retry-loop until visibility toggles again.
-    mount_failed: bool,
-    /// Tracks whether the mounted `WKWebView` was explicitly hidden during degenerate zero-size bounds or modal occlusion.
-    webview_hidden: bool,
-    /// Tracks whether a full-window modal overlay is occluding this native `WKWebView` non-destructively.
+    /// Explicit pause flag freezing frame advancement while keeping the last frame visible.
+    paused: bool,
+    /// Tracks whether a full-window modal overlay is occluding the ambient bar non-destructively.
     occluded: bool,
-    /// Most recent non-fatal error surfaced inline when the `WKWebView` is not mounted.
-    error_message: Option<String>,
-    /// Directory where `index.html`, `ambient.js`, and `module.wasm` are materialized before serving.
-    bundle_directory: PathBuf,
+    /// Whether the click-to-pick style and hide popover is currently open beneath the ambient bar.
+    picker_open: bool,
+    /// Accumulated animation phase clock in milliseconds, advancing only while `should_animate_now()`.
+    phase_ms: u64,
+    /// Monotonic shell timestamp when the latest frame was rendered, or `None` when freshly primed/resumed.
+    last_frame_at_ms: Option<u64>,
+    /// Cached BGRA8 GPUI `RenderImage` painted into `#ambient-wasm-sliver`.
+    cached_frame: Option<Arc<RenderImage>>,
+    /// Tracks whether `cached_frame` was actually presented to GPUI so unpresented frames drop without growing `retired_frames`.
+    cached_frame_presented: bool,
+    /// Superseded presented `RenderImage`s held until GPUI releases its previous scene-graph clone for safe `cx.drop_image`.
+    retired_frames: Vec<Arc<RenderImage>>,
 }
 
 impl AmbientSliverHost {
-    /// Creates an idle ambient sliver host with zero WebKit instances and no loopback server thread.
+    /// Creates an idle native ambient bar host with zero GPU textures allocated until rendered visible.
     pub fn new(initial_state: AmbientSliverState, window_is_active: bool) -> Self {
-        Self::with_bundle_directory(
-            initial_state,
-            window_is_active,
-            default_ambient_bundle_directory(),
-        )
-    }
-
-    /// Creates an ambient sliver host targeting an explicit asset materialization directory.
-    pub fn with_bundle_directory(
-        initial_state: AmbientSliverState,
-        window_is_active: bool,
-        bundle_directory: PathBuf,
-    ) -> Self {
         Self {
-            webview: None,
-            server: None,
             state: initial_state,
             window_is_active,
-            active_origin: None,
-            active_url: None,
-            synced_bounds: None,
-            mount_failed: false,
-            webview_hidden: false,
+            paused: false,
             occluded: false,
-            error_message: None,
-            bundle_directory,
+            picker_open: false,
+            phase_ms: 0,
+            last_frame_at_ms: None,
+            cached_frame: None,
+            cached_frame_presented: false,
+            retired_frames: Vec::new(),
         }
     }
 
@@ -95,14 +98,25 @@ impl AmbientSliverHost {
         self.state
     }
 
-    /// Returns whether the top-middle ambient sliver is toggled visible.
+    /// Returns whether the top-middle ambient bar is toggled visible.
     pub const fn is_visible(&self) -> bool {
         self.state.is_visible()
     }
 
-    /// Returns whether a full-window modal overlay is currently occluding the ambient `WKWebView`.
+    /// Returns whether a full-window modal overlay is currently occluding the ambient bar.
     pub const fn is_occluded(&self) -> bool {
         self.occluded
+    }
+
+    /// Returns whether ambient animation playback is explicitly paused.
+    #[allow(dead_code)]
+    pub const fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Returns whether the click-to-pick ambient style and hide popover is currently open.
+    pub const fn is_picker_open(&self) -> bool {
+        self.state.is_visible() && !self.occluded && self.picker_open
     }
 
     /// Returns the currently selected ambient preset.
@@ -110,720 +124,673 @@ impl AmbientSliverHost {
         self.state.preset()
     }
 
-    /// Returns the active loopback URL for the mounted ambient WASM page, if any.
-    #[cfg(test)]
-    pub fn active_url(&self) -> Option<&str> {
-        self.active_url.as_deref()
+    /// Returns `true` strictly when visible, unpaused, unoccluded, and the window is active.
+    pub const fn should_animate_now(&self) -> bool {
+        self.state.should_animate(self.window_is_active) && !self.occluded && !self.paused
     }
 
-    /// Returns whether a native `wry::WebView` (`WKWebView`) is currently mounted.
-    pub fn is_webview_mounted(&self) -> bool {
-        self.webview.is_some()
+    /// Returns the currently cached BGRA8 `RenderImage` frame, if one has been rendered while visible.
+    pub fn current_frame(&self) -> Option<Arc<RenderImage>> {
+        self.cached_frame.clone()
     }
 
-    /// Returns whether the local loopback `ArtifactServer` is currently running.
-    #[cfg(test)]
-    pub fn is_server_running(&self) -> bool {
-        self.server.is_some()
-    }
-
-    /// Returns the latest non-fatal error surfaced while mounting or syncing the sliver.
-    pub fn error_message(&self) -> Option<&str> {
-        self.error_message.as_deref()
-    }
-
-    /// Toggles sliver visibility, tearing down WebKit and loopback server immediately when hidden.
+    /// Toggles bar visibility, retiring GPU frame textures and closing the picker when hidden.
     pub fn toggle_visible(&mut self) -> Result<bool, CoreError> {
         let next_visible = !self.state.is_visible();
         self.set_visible(next_visible)?;
         Ok(next_visible)
     }
 
-    /// Explicitly shows or hides the ambient sliver.
+    /// Explicitly shows or hides the ambient bar.
     ///
-    /// Starting the loopback asset server runs before flipping `state.visible` so a startup
-    /// failure leaves visibility unchanged (`PROG-064`). Hiding immediately hides and drops
-    /// `WKWebView` plus `ArtifactServer` so zero WebKit memory, CPU, or AppKit bleed-through
-    /// remains while the sliver is off.
+    /// Hiding immediately closes the style popover and retires the cached `RenderImage` so zero
+    /// animation wakeups or Metal texture memory remain while the bar is off.
     pub fn set_visible(&mut self, visible: bool) -> Result<(), CoreError> {
+        self.state.set_visible(visible);
         if visible {
-            self.ensure_server_started()?;
-            self.state.set_visible(true);
-            self.synced_bounds = None;
-            self.mount_failed = false;
-            self.refresh_active_url();
-            Ok(())
+            self.last_frame_at_ms = None;
         } else {
-            self.state.set_visible(false);
             self.close_runtime();
-            Ok(())
         }
+        Ok(())
     }
 
-    /// Switches the active preset at runtime without reloading `WKWebView`.
-    ///
-    /// Writes `window.__codeBuddyAmbientPending` before calling `window.__codeBuddyAmbient` because
-    /// `wry` flushes queued `evaluate_script` calls on `didCommitNavigation` before deferred ES
-    /// module scripts execute.
+    /// Switches the active preset and immediately refreshes the cached frame while visible.
     pub fn set_preset(&mut self, preset: AmbientPreset) {
+        let changed = self.state.preset() != preset;
         self.state.set_preset(preset);
-        self.refresh_active_url();
-        if let Some(webview) = &self.webview {
-            let preset_id = preset.id();
-            let script = format!(
-                "window.__codeBuddyAmbientPending = Object.assign(window.__codeBuddyAmbientPending || {{}}, {{ preset: {preset_id} }}); if (window.__codeBuddyAmbient) window.__codeBuddyAmbient.setPreset({preset_id});"
-            );
-            if let Err(err) = webview.evaluate_script(&script) {
-                self.error_message = Some(format!("failed to switch ambient preset: {err}"));
-            } else {
-                self.error_message = None;
-            }
+        if self.state.is_visible() && (changed || self.cached_frame.is_none()) {
+            self.render_and_store_frame();
         }
     }
 
     /// Cycles forward to the next ambient preset and returns it.
     pub fn next_preset(&mut self) -> AmbientPreset {
-        let next = self.state.next_preset();
+        let next = self.state.preset().next();
         self.set_preset(next);
         next
     }
 
     /// Cycles backward to the previous ambient preset and returns it.
+    #[allow(dead_code)]
     pub fn prev_preset(&mut self) -> AmbientPreset {
-        let prev = self.state.prev_preset();
+        let prev = self.state.preset().prev();
         self.set_preset(prev);
         prev
     }
 
-    /// Pauses or resumes the ambient WASM animation loop when the GPUI window loses or regains focus.
+    /// Pauses or resumes the ambient animation clock when the GPUI window loses or regains focus.
     pub fn set_window_active(&mut self, active: bool) {
         if self.window_is_active == active {
             return;
         }
         self.window_is_active = active;
-        self.refresh_active_url();
-        self.sync_webview_pause_script();
+        if !active {
+            self.picker_open = false;
+        }
+        self.last_frame_at_ms = None;
     }
 
-    /// Non-destructively hides or restores the ambient `WKWebView` and pauses/resumes WASM while a modal overlay is open.
+    /// Pauses or resumes ambient animation playback without hiding the bar or dropping its frame.
+    #[allow(dead_code)]
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        self.last_frame_at_ms = None;
+    }
+
+    /// Non-destructively pauses or resumes ambient animation while a full-window modal overlay is open.
     ///
-    /// Preserves `state.visible`, `ArtifactServer`, and any mounted `WKWebView` instance so dismissing
-    /// the modal restores the sliver immediately with zero reload or state loss.
+    /// Preserves `state.visible`, `preset`, and `phase_ms` while dismissing any open style popover.
     pub fn set_occluded(&mut self, occluded: bool) {
         if self.occluded == occluded {
             return;
         }
         self.occluded = occluded;
-        self.refresh_active_url();
-        self.sync_webview_pause_script();
         if occluded {
-            self.set_mounted_webview_visible(false);
-        } else {
-            self.synced_bounds = None;
+            self.picker_open = false;
         }
+        self.last_frame_at_ms = None;
     }
 
-    /// Clears cached synced `WKWebView` bounds so the next layout pass forces a fresh AppKit frame update without tearing down the runtime.
-    pub fn invalidate_bounds(&mut self) {
-        self.synced_bounds = None;
+    /// Opens or closes the floating style/hide popover, refusing to open while hidden or occluded.
+    ///
+    /// Returns `true` when the effective open state changed.
+    pub fn set_picker_open(&mut self, open: bool) -> bool {
+        let next_open = open && self.state.is_visible() && !self.occluded;
+        if self.picker_open == next_open {
+            return false;
+        }
+        self.picker_open = next_open;
+        true
     }
 
-    /// Tears down `WKWebView` and `ArtifactServer` cleanly while retaining persisted preset/visibility flags.
+    /// Retires the cached `RenderImage` and clears transient playback/popover state while retaining persisted settings.
     pub fn close_runtime(&mut self) {
-        if let Some(webview) = &self.webview
-            && let Err(err) = webview.set_visible(false)
+        if let Some(previous) = self.cached_frame.take()
+            && self.cached_frame_presented
         {
-            eprintln!("code-buddy failed to hide ambient WebView before close: {err}");
+            self.retired_frames.push(previous);
         }
-        self.webview = None;
-        self.server = None;
-        self.active_origin = None;
-        self.active_url = None;
-        self.synced_bounds = None;
-        self.mount_failed = false;
-        self.webview_hidden = false;
-        self.error_message = None;
+        self.cached_frame_presented = false;
+        self.last_frame_at_ms = None;
+        self.picker_open = false;
     }
 
-    /// Lazily mounts or resizes the child `wry::WebView` to match GPUI's non-overlapping sliver leaf rect.
-    ///
-    /// Builds with `.with_focused(false)` so mounting a persisted visible sliver never steals macOS
-    /// foreground activation. Returns `true` when visible UI state (mount status or error message)
-    /// changed and needs `cx.notify()`.
-    pub fn sync_bounds(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> bool {
+    /// Computes the next monotonic millisecond deadline for a 24 FPS frame update, or `None` for 0 Hz idle CPU.
+    pub fn next_frame_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        if !self.should_animate_now() {
+            return None;
+        }
+        if self.cached_frame.is_none() {
+            return Some(now_ms);
+        }
+        let interval_ms = u64::from(AMBIENT_FRAME_INTERVAL_MS);
+        match self.last_frame_at_ms {
+            Some(last_ms) => Some(last_ms.saturating_add(interval_ms)),
+            None => Some(now_ms.saturating_add(interval_ms)),
+        }
+    }
+
+    /// Ensures a `RenderImage` frame is ready for painting and marks it presented to GPUI's scene graph.
+    pub fn prepare_frame_for_render(&mut self, now_ms: u64) {
         if !self.state.is_visible() {
-            let had_runtime = self.webview.is_some() || self.server.is_some();
-            self.close_runtime();
-            return had_runtime;
+            return;
         }
-
-        let previous_error = self.error_message.clone();
-        if self.occluded {
-            self.set_mounted_webview_visible(false);
-            return self.error_message != previous_error;
-        }
-
-        let Some(logical_bounds) = WebViewBounds::from_logical(
-            f32::from(bounds.origin.x),
-            f32::from(bounds.origin.y),
-            f32::from(bounds.size.width),
-            f32::from(bounds.size.height),
-        ) else {
-            self.set_mounted_webview_visible(false);
-            return self.error_message != previous_error;
-        };
-
-        if self.active_url.is_none() {
-            if self.mount_failed {
-                return false;
-            }
-            if let Err(err) = self.ensure_server_started() {
-                self.mount_failed = true;
-                self.error_message = Some(err.to_string());
-                return self.error_message != previous_error;
-            }
-        }
-
-        let (Some(url), Some(allowed_origin)) =
-            (self.active_url.clone(), self.active_origin.clone())
-        else {
-            return self.error_message != previous_error;
-        };
-
-        let wry_rect = to_wry_rect(logical_bounds);
-
-        if self.webview.is_none() {
-            if self.mount_failed {
-                return false;
-            }
-            match WebViewBuilder::new()
-                .with_url(&url)
-                .with_bounds(wry_rect)
-                .with_visible(true)
-                .with_focused(false)
-                .with_navigation_handler(move |destination| {
-                    is_allowed_ambient_navigation(&allowed_origin, &destination)
-                })
-                .with_new_window_req_handler(|_destination, _features| NewWindowResponse::Deny)
-                .build_as_child(window)
-            {
-                Ok(webview) => {
-                    self.webview = Some(webview);
-                    self.webview_hidden = false;
-                    self.synced_bounds = Some(logical_bounds);
-                    self.mount_failed = false;
-                    self.error_message = None;
-                    return true;
-                }
-                Err(err) => {
-                    self.mount_failed = true;
-                    self.error_message = Some(format!("failed to mount ambient WKWebView: {err}"));
-                    return self.error_message != previous_error;
-                }
-            }
-        }
-
-        let mut bounds_ok = true;
-        if let Some(webview) = &self.webview
-            && self.synced_bounds != Some(logical_bounds)
+        if !self.prime_initial_frame_if_missing(now_ms)
+            && self.should_animate_now()
+            && self.last_frame_at_ms.is_none()
         {
-            match webview.set_bounds(wry_rect) {
-                Ok(()) => {
-                    self.synced_bounds = Some(logical_bounds);
-                    self.error_message = None;
-                }
-                Err(err) => {
-                    bounds_ok = false;
-                    self.error_message =
-                        Some(format!("failed to sync ambient WebView bounds: {err}"));
-                }
+            self.last_frame_at_ms = Some(now_ms);
+        }
+        if self.cached_frame.is_some() {
+            self.cached_frame_presented = true;
+        }
+    }
+
+    /// Advances `phase_ms` and renders a fresh BGRA8 frame when the 24 FPS interval has elapsed, returning `true` if the frame changed.
+    pub fn advance_frame_if_due(&mut self, now_ms: u64) -> bool {
+        if !self.state.is_visible() {
+            return false;
+        }
+        if self.prime_initial_frame_if_missing(now_ms) {
+            return true;
+        }
+        if !self.should_animate_now() {
+            return false;
+        }
+        let interval_ms = u64::from(AMBIENT_FRAME_INTERVAL_MS);
+        let Some(last_ms) = self.last_frame_at_ms else {
+            self.last_frame_at_ms = Some(now_ms);
+            return false;
+        };
+        if now_ms < last_ms.saturating_add(interval_ms) {
+            return false;
+        }
+        let delta_ms = now_ms.saturating_sub(last_ms).min(MAX_AMBIENT_STEP_MS);
+        self.phase_ms = self.phase_ms.wrapping_add(delta_ms);
+        self.last_frame_at_ms = Some(now_ms);
+        self.render_and_store_frame();
+        true
+    }
+
+    /// Drains retired `RenderImage`s with no remaining GPUI scene-graph holders (`Arc::strong_count == 1`) for safe `cx.drop_image`.
+    pub fn drain_droppable_frames(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut droppable = Vec::new();
+        let mut retained = Vec::new();
+        for image in self.retired_frames.drain(..) {
+            if Arc::strong_count(&image) == 1 {
+                droppable.push(image);
+            } else {
+                retained.push(image);
             }
         }
-        if bounds_ok {
-            self.set_mounted_webview_visible(true);
-        } else {
-            self.set_mounted_webview_visible(false);
+        self.retired_frames = retained;
+        droppable
+    }
+
+    /// Populates the initial `cached_frame` when missing and anchors `last_frame_at_ms` if animating (`RULE-027`).
+    fn prime_initial_frame_if_missing(&mut self, now_ms: u64) -> bool {
+        if self.cached_frame.is_some() {
+            return false;
         }
-
-        self.error_message != previous_error
-    }
-
-    /// Materializes the embedded ambient WASM bundle and starts the loopback `ArtifactServer` idempotently.
-    ///
-    /// Returns `CoreError::BackendFailure` if writing assets, binding loopback, or mounting fails,
-    /// leaving `server` and `active_origin` unset.
-    fn ensure_server_started(&mut self) -> Result<(), CoreError> {
-        if self.server.is_some() && self.active_origin.is_some() {
-            return Ok(());
+        self.render_and_store_frame();
+        if self.should_animate_now() {
+            self.last_frame_at_ms = Some(now_ms);
         }
-        let resolved = materialize_ambient_wasm_artifact(&self.bundle_directory)?;
-        let server = ArtifactServer::start()?;
-        let _entry_url = server.mount(resolved)?;
-        let origin = server.base_url();
-        self.active_origin = Some(origin);
-        self.server = Some(server);
-        self.refresh_active_url();
-        self.mount_failed = false;
-        self.error_message = None;
-        Ok(())
+        self.cached_frame.is_some()
     }
 
-    /// Returns `true` when the ambient WASM animation loop should actively advance frames.
-    const fn should_animate_now(&self) -> bool {
-        self.state.should_animate(self.window_is_active) && !self.occluded
-    }
-
-    /// Synchronizes the mounted `WKWebView` pause state with `should_animate_now()` (`RULE-027`).
-    fn sync_webview_pause_script(&mut self) {
-        if let Some(webview) = &self.webview {
-            let paused_js = if self.should_animate_now() {
-                "false"
-            } else {
-                "true"
-            };
-            let script = format!(
-                "window.__codeBuddyAmbientPending = Object.assign(window.__codeBuddyAmbientPending || {{}}, {{ paused: {paused_js} }}); if (window.__codeBuddyAmbient) window.__codeBuddyAmbient.setPaused({paused_js});"
-            );
-            if let Err(err) = webview.evaluate_script(&script) {
-                self.error_message = Some(format!("failed to update ambient pause state: {err}"));
-            } else {
-                self.error_message = None;
-            }
-        }
-    }
-
-    /// Recomputes `active_url` with current `preset` and `paused` query flags from `active_origin`.
-    fn refresh_active_url(&mut self) {
-        let Some(origin) = self.active_origin.as_deref() else {
-            self.active_url = None;
+    /// Renders the current `(preset, phase_ms)` into a BGRA8 `RenderImage`, retiring the previous frame only if GPUI presented it.
+    fn render_and_store_frame(&mut self) {
+        let preset = self.state.preset();
+        let Some(next_frame) = build_ambient_frame_image(preset, self.phase_ms) else {
             return;
         };
-        let paused_flag = if self.should_animate_now() { 0 } else { 1 };
-        self.active_url = Some(format!(
-            "{origin}/index.html?preset={}&paused={paused_flag}",
-            self.state.preset().id()
-        ));
-    }
-
-    /// Toggles the mounted `WKWebView` child view visibility only when it differs from `webview_hidden`.
-    fn set_mounted_webview_visible(&mut self, visible: bool) {
-        let should_be_hidden = !visible;
-        if let Some(webview) = &self.webview
-            && self.webview_hidden != should_be_hidden
+        if let Some(previous) = self.cached_frame.replace(next_frame)
+            && self.cached_frame_presented
         {
-            match webview.set_visible(visible) {
-                Ok(()) => self.webview_hidden = should_be_hidden,
-                Err(err) => {
-                    let action = if visible { "show" } else { "hide" };
-                    self.error_message = Some(format!("failed to {action} ambient WebView: {err}"));
-                }
-            }
+            self.retired_frames.push(previous);
         }
+        self.cached_frame_presented = false;
     }
 }
 
-/// Validates that navigation inside the ambient sliver stays strictly on its own loopback origin or `about:blank`.
-fn is_allowed_ambient_navigation(allowed_origin: &str, destination: &str) -> bool {
-    let trimmed = destination.trim();
-    if trimmed.eq_ignore_ascii_case("about:blank") {
-        return true;
+/// Renders one `AMBIENT_FRAME_WIDTH x AMBIENT_FRAME_HEIGHT` ambient frame directly into BGRA8 bytes for GPUI Metal upload.
+fn render_ambient_bgra_bytes(preset: AmbientPreset, phase_ms: u64) -> Option<Vec<u8>> {
+    let mut buffer = vec![0u8; AMBIENT_FRAME_BYTES];
+    let written = render_ambient_frame(
+        preset,
+        AMBIENT_FRAME_WIDTH,
+        AMBIENT_FRAME_HEIGHT,
+        phase_ms,
+        &mut buffer,
+    )?;
+    if written != AMBIENT_FRAME_BYTES {
+        return None;
     }
-    let Some(rest) = trimmed.strip_prefix(allowed_origin) else {
-        return false;
-    };
-    rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
+    for pixel in buffer.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(buffer)
 }
 
-/// Resolves the macOS cache directory for materializing the built-in ambient WASM bundle.
-fn default_ambient_bundle_directory() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(AMBIENT_CACHE_RELATIVE_DIR);
-    }
-    std::env::temp_dir().join(AMBIENT_TEMP_DIR_NAME)
+/// Wraps a rendered BGRA8 ambient frame into a single-frame GPUI `RenderImage`.
+fn build_ambient_frame_image(preset: AmbientPreset, phase_ms: u64) -> Option<Arc<RenderImage>> {
+    let bgra = render_ambient_bgra_bytes(preset, phase_ms)?;
+    let width = u32::try_from(AMBIENT_FRAME_WIDTH).ok()?;
+    let height = u32::try_from(AMBIENT_FRAME_HEIGHT).ok()?;
+    let image = RgbaImage::from_raw(width, height, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
 }
 
-/// Renders the optional top-middle `44 px` ambient Rust → WASM visualization sliver above the Terminal.
+/// Returns the stable GPUI element identifier for a preset option row inside `#ambient-style-popover`.
+const fn ambient_preset_row_id(preset: AmbientPreset) -> &'static str {
+    match preset {
+        AmbientPreset::AuroraDrift => "ambient-popover-preset-aurora-drift",
+        AmbientPreset::LiquidPlasma => "ambient-popover-preset-liquid-plasma",
+        AmbientPreset::BreathingMoire => "ambient-popover-preset-breathing-moire",
+        AmbientPreset::LavaFlow => "ambient-popover-preset-lava-flow",
+    }
+}
+
+/// Builds the downward GPUI `BoxShadow` layers grounding `#ambient-wasm-sliver` over `#center-terminal-panel`.
+fn ambient_bar_drop_shadows() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow {
+            color: rgba(AMBIENT_SHADOW_PRIMARY_RGBA).into(),
+            offset: point(px(0.0), px(AMBIENT_SHADOW_PRIMARY_OFFSET_Y_PX)),
+            blur_radius: px(AMBIENT_SHADOW_PRIMARY_BLUR_PX),
+            spread_radius: px(0.0),
+        },
+        BoxShadow {
+            color: rgba(AMBIENT_SHADOW_DIFFUSE_RGBA).into(),
+            offset: point(px(0.0), px(AMBIENT_SHADOW_DIFFUSE_OFFSET_Y_PX)),
+            blur_radius: px(AMBIENT_SHADOW_DIFFUSE_BLUR_PX),
+            spread_radius: px(0.0),
+        },
+    ]
+}
+
+/// Renders the full-width `56 px` native GPUI ambient top bar, its downward drop shadow over
+/// `#center-terminal-panel`, and the click-to-pick style/hide popover.
 ///
-/// The `WKWebView` leaf canvas and the subtle right-hand preset switcher live in disjoint flex
-/// siblings so GPUI controls never overlap native AppKit `WKWebView` bounds. The bounds-syncing
-/// `canvas` stays mounted unconditionally so resizes and recovery always reach `sync_bounds`.
+/// Mounted after `#center-terminal-panel` inside `.relative().overflow_hidden()` `#center-column`
+/// so the downward `BoxShadow` and anchored popover layer cleanly over the terminal top edge
+/// without bleeding horizontally into neighboring panels.
 pub(crate) fn render_ambient_sliver(
     host: &AmbientSliverHost,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let preset_label = host.preset().label();
-    let inline_error = (!host.is_webview_mounted())
-        .then(|| host.error_message().map(ToOwned::to_owned))
-        .flatten();
-    let shell_entity = cx.entity().clone();
+    let active_preset = host.preset();
+    let frame_source = host.current_frame().map(ImageSource::Render);
+    let picker_open = host.is_picker_open();
 
-    let webview_slot = canvas(
-        move |bounds, window, cx| {
-            shell_entity.update(cx, |shell, cx| {
-                shell.sync_ambient_webview_bounds(bounds, window, cx);
-            });
-        },
-        |_bounds, (), _window, _cx| {},
-    )
-    .size_full();
-
-    div()
+    let bar = div()
         .id("ambient-wasm-sliver")
-        .flex_shrink_0()
+        .relative()
         .w_full()
         .h(px(theme::AMBIENT_SLIVER_HEIGHT_PX))
-        .flex()
-        .flex_row()
-        .items_center()
         .bg(rgb(colors.bg_window))
         .border_b_1()
         .border_color(rgb(colors.border_subtle))
-        .overflow_hidden()
-        .child(
-            div()
-                .id("ambient-wasm-canvas-slot")
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .bg(rgb(colors.bg_window))
-                .child(webview_slot)
-                .when_some(inline_error, |el, message| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .flex()
-                            .items_center()
-                            .px_3()
-                            .text_xs()
-                            .text_color(rgb(colors.status_error))
-                            .child(message),
-                    )
-                }),
+        .shadow(ambient_bar_drop_shadows())
+        .cursor_pointer()
+        .hover(|style| style.opacity(AMBIENT_BAR_HOVER_OPACITY))
+        .tooltip(simple_tooltip_builder(AMBIENT_BAR_TOOLTIP, colors))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.toggle_ambient_picker(window, cx);
+            }),
         )
         .child(
             div()
-                .id("ambient-preset-controls")
-                .flex_shrink_0()
-                .h_full()
+                .id("ambient-wasm-canvas-slot")
+                .size_full()
+                .overflow_hidden()
+                .when_some(frame_source, |el, source| {
+                    el.child(img(source).size_full().object_fit(ObjectFit::Fill))
+                }),
+        );
+
+    let popover = picker_open.then(|| render_ambient_style_popover(active_preset, colors, cx));
+
+    div()
+        .id("ambient-sliver-layer")
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .flex()
+        .flex_col()
+        .child(bar)
+        .when_some(popover, |el, card| {
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(
+                        theme::AMBIENT_SLIVER_HEIGHT_PX + AMBIENT_POPOVER_TOP_GAP_PX
+                    ))
+                    .left_0()
+                    .right_0()
+                    .px_2()
+                    .flex()
+                    .justify_center()
+                    .child(card),
+            )
+        })
+}
+
+/// Renders the compact floating GPUI popover anchored beneath `#ambient-wasm-sliver` listing all
+/// 4 ambient styles with an active check indicator plus the `Hide Ambient Bar` action.
+fn render_ambient_style_popover(
+    active_preset: AmbientPreset,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let mut card = div()
+        .id("ambient-style-popover")
+        .occlude()
+        .w(px(AMBIENT_POPOVER_WIDTH_PX))
+        .max_w_full()
+        .p_1p5()
+        .rounded_lg()
+        .bg(rgb(colors.bg_panel))
+        .border_1()
+        .border_color(rgb(colors.border_accent))
+        .shadow_md()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            div()
                 .px_2()
+                .py_1()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(colors.text_muted))
+                .child("Ambient Style"),
+        );
+
+    for preset in AmbientPreset::ALL {
+        let is_selected = preset == active_preset;
+        card = card.child(
+            div()
+                .id(ambient_preset_row_id(preset))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
                 .flex()
                 .items_center()
-                .gap_1()
-                .bg(rgb(colors.bg_panel))
-                .border_l_1()
-                .border_color(rgb(colors.border_subtle))
-                .child(sliver_icon_button(
-                    "ambient-preset-prev",
-                    "‹",
-                    colors.text_secondary,
-                    colors,
-                    cx.listener(|shell, _, window, cx| {
-                        cx.stop_propagation();
-                        shell.prev_ambient_preset(window, cx);
-                    }),
-                ))
-                .child(
-                    div()
-                        .id("ambient-preset-pill")
-                        .min_w(px(PRESET_PILL_MIN_WIDTH_PX))
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(rgb(colors.bg_surface))
-                        .border_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .when(is_selected, |el| {
+                    el.bg(rgb(colors.bg_surface_active))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, window, cx| {
-                                cx.stop_propagation();
-                                shell.next_ambient_preset(window, cx);
-                            }),
-                        )
-                        .child(preset_label),
-                )
-                .child(sliver_icon_button(
-                    "ambient-preset-next",
-                    "›",
-                    colors.text_secondary,
-                    colors,
-                    cx.listener(|shell, _, window, cx| {
+                })
+                .when(!is_selected, |el| {
+                    el.text_color(rgb(colors.text_secondary)).hover(|style| {
+                        style
+                            .bg(rgb(colors.bg_surface_hover))
+                            .text_color(rgb(colors.text_primary))
+                    })
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |shell, _, window, cx| {
                         cx.stop_propagation();
-                        shell.next_ambient_preset(window, cx);
+                        shell.select_ambient_preset(preset, window, cx);
                     }),
-                ))
-                .child(sliver_icon_button(
-                    "ambient-sliver-hide",
-                    "×",
-                    colors.text_muted,
-                    colors,
+                )
+                .child(preset.label())
+                .when(is_selected, |el| {
+                    el.child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(colors.accent_primary))
+                            .child("✓"),
+                    )
+                }),
+        );
+    }
+
+    card.child(div().h_px().my_1().bg(rgb(colors.border_subtle)))
+        .child(
+            div()
+                .id("ambient-popover-hide")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .text_color(rgb(colors.text_secondary))
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .text_color(rgb(colors.text_primary))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
                     cx.listener(|shell, _, window, cx| {
                         cx.stop_propagation();
                         shell.toggle_ambient_sliver(window, cx);
                     }),
-                )),
+                )
+                .child("Hide Ambient Bar")
+                .child(div().text_color(rgb(colors.text_muted)).child("⌘⇧V")),
         )
-}
-
-/// Renders a compact icon-style GPUI button inside the right-hand ambient sliver control strip.
-fn sliver_icon_button(
-    id: &'static str,
-    label: &'static str,
-    text_color: u32,
-    colors: ThemeColors,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px_1p5()
-        .py_0p5()
-        .rounded_sm()
-        .cursor_pointer()
-        .text_xs()
-        .text_color(rgb(text_color))
-        .hover(move |style| {
-            style
-                .bg(rgb(colors.bg_surface_hover))
-                .text_color(rgb(colors.text_primary))
-        })
-        .on_mouse_down(MouseButton::Left, on_click)
-        .child(label)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use code_buddy_core::render_ambient_pixel;
 
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    /// Monotonic counter keeping concurrent test fixture directories unique within the process.
-    static NEXT_AMBIENT_HOST_DIR_ID: AtomicU64 = AtomicU64::new(1);
+    #[test]
+    fn render_ambient_bgra_bytes_matches_native_shader_with_rb_channel_swizzle() -> TestResult {
+        for preset in AmbientPreset::ALL {
+            let phase_ms = 4_200;
+            let bgra = render_ambient_bgra_bytes(preset, phase_ms)
+                .ok_or("expected valid BGRA ambient frame")?;
+            assert_eq!(bgra.len(), AMBIENT_FRAME_BYTES);
 
-    /// RAII temporary fixture directory removed automatically when dropped.
-    struct TestFixtureDir {
-        /// Absolute path to the temporary fixture directory on disk.
-        path: PathBuf,
-    }
-
-    impl TestFixtureDir {
-        /// Creates a fresh temporary directory prefixed with `prefix` under `std::env::temp_dir()`.
-        fn new(prefix: &str) -> Result<Self, std::io::Error> {
-            let id = NEXT_AMBIENT_HOST_DIR_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "code-buddy-ambient-host-test-{prefix}-{}-{id}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path)?;
-            Ok(Self { path })
+            for (x, y) in [
+                (0, 0),
+                (AMBIENT_FRAME_WIDTH / 2, AMBIENT_FRAME_HEIGHT / 2),
+                (AMBIENT_FRAME_WIDTH - 1, AMBIENT_FRAME_HEIGHT - 1),
+            ] {
+                let rgba = render_ambient_pixel(
+                    preset,
+                    x,
+                    y,
+                    AMBIENT_FRAME_WIDTH,
+                    AMBIENT_FRAME_HEIGHT,
+                    phase_ms,
+                );
+                let offset = (y * AMBIENT_FRAME_WIDTH + x) * 4;
+                assert_eq!(bgra[offset], rgba[2], "B channel mismatch for {preset:?}");
+                assert_eq!(
+                    bgra[offset + 1],
+                    rgba[1],
+                    "G channel mismatch for {preset:?}"
+                );
+                assert_eq!(
+                    bgra[offset + 2],
+                    rgba[0],
+                    "R channel mismatch for {preset:?}"
+                );
+                assert_eq!(
+                    bgra[offset + 3],
+                    rgba[3],
+                    "A channel mismatch for {preset:?}"
+                );
+            }
         }
-    }
-
-    impl Drop for TestFixtureDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
+        Ok(())
     }
 
     #[test]
-    fn host_starts_lazy_and_tears_down_completely_when_toggled_off() -> TestResult {
-        let dir = TestFixtureDir::new("lazy-lifecycle")?;
-        let mut host = AmbientSliverHost::with_bundle_directory(
-            AmbientSliverState::default(),
-            true,
-            dir.path.clone(),
-        );
+    fn host_schedules_24fps_strictly_while_active_and_drops_to_zero_hz_when_idle() -> TestResult {
+        let interval = u64::from(AMBIENT_FRAME_INTERVAL_MS);
+        let mut host = AmbientSliverHost::new(AmbientSliverState::default(), true);
 
         assert!(!host.is_visible());
-        assert_eq!(host.preset(), AmbientPreset::AuroraDrift);
-        assert!(!host.is_server_running());
-        assert!(!host.is_webview_mounted());
-        assert_eq!(host.active_url(), None);
+        assert!(!host.should_animate_now());
+        assert_eq!(host.next_frame_deadline_ms(1_000), None);
+        assert!(host.current_frame().is_none());
 
         assert!(host.toggle_visible()?);
         assert!(host.is_visible());
-        assert!(host.is_server_running());
-        assert!(!host.is_webview_mounted());
-        assert!(host.active_url().is_some_and(|url| {
-            url.starts_with("http://127.0.0.1:") && url.ends_with("/index.html?preset=0&paused=0")
-        }));
+        assert!(host.should_animate_now());
+        assert_eq!(host.next_frame_deadline_ms(1_000), Some(1_000));
 
-        assert_eq!(host.next_preset(), AmbientPreset::LiquidPlasma);
-        assert!(
-            host.active_url()
-                .is_some_and(|url| url.ends_with("/index.html?preset=1&paused=0"))
+        assert!(host.advance_frame_if_due(1_000));
+        assert!(host.current_frame().is_some());
+        assert_eq!(host.phase_ms, 0);
+        assert_eq!(host.next_frame_deadline_ms(1_000), Some(1_000 + interval));
+
+        assert!(!host.advance_frame_if_due(1_000 + interval - 1));
+        assert_eq!(host.phase_ms, 0);
+
+        assert!(host.advance_frame_if_due(1_000 + interval));
+        assert_eq!(host.phase_ms, interval);
+        assert_eq!(
+            host.next_frame_deadline_ms(1_000 + interval),
+            Some(1_000 + interval * 2)
         );
+
+        assert!(host.advance_frame_if_due(1_000 + interval + 5_000));
+        assert_eq!(host.phase_ms, interval + MAX_AMBIENT_STEP_MS);
 
         host.set_window_active(false);
-        assert!(
-            host.active_url()
-                .is_some_and(|url| url.ends_with("/index.html?preset=1&paused=1"))
-        );
+        assert!(!host.should_animate_now());
+        assert_eq!(host.next_frame_deadline_ms(10_000), None);
+        assert!(!host.advance_frame_if_due(10_500));
 
         host.set_window_active(true);
-        assert!(
-            host.active_url()
-                .is_some_and(|url| url.ends_with("/index.html?preset=1&paused=0"))
-        );
+        assert!(host.should_animate_now());
+        assert_eq!(host.next_frame_deadline_ms(10_500), Some(10_500 + interval));
 
-        assert_eq!(host.prev_preset(), AmbientPreset::AuroraDrift);
-        assert_eq!(host.prev_preset(), AmbientPreset::LavaFlow);
-        assert!(
-            host.active_url()
-                .is_some_and(|url| url.ends_with("/index.html?preset=3&paused=0"))
-        );
-
-        assert!(!host.toggle_visible()?);
-        assert!(!host.is_visible());
-        assert!(!host.is_server_running());
-        assert!(!host.is_webview_mounted());
-        assert_eq!(host.active_url(), None);
-        assert_eq!(host.preset(), AmbientPreset::LavaFlow);
-
-        assert!(host.toggle_visible()?);
-        assert!(
-            host.active_url()
-                .is_some_and(|url| url.ends_with("/index.html?preset=3&paused=0"))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn failed_toggle_on_leaves_state_hidden_and_unmounted() -> TestResult {
-        let dir = TestFixtureDir::new("failed-toggle")?;
-        let blocking_file = dir.path.join("not-a-directory");
-        fs::write(&blocking_file, b"file-blocks-mkdir")?;
-
-        let mut host = AmbientSliverHost::with_bundle_directory(
-            AmbientSliverState::default(),
-            true,
-            blocking_file,
-        );
-
-        let result = host.toggle_visible();
-        assert!(matches!(result, Err(CoreError::BackendFailure { .. })));
-        assert!(!host.is_visible());
-        assert!(!host.is_server_running());
-        assert!(!host.is_webview_mounted());
-        assert_eq!(host.active_url(), None);
-        Ok(())
-    }
-
-    #[test]
-    fn ambient_navigation_handler_allows_only_own_loopback_origin_or_blank() {
-        let origin = "http://127.0.0.1:43210";
-        assert!(is_allowed_ambient_navigation(
-            origin,
-            "http://127.0.0.1:43210/index.html?preset=2&paused=0"
-        ));
-        assert!(is_allowed_ambient_navigation(origin, "about:blank"));
-        assert!(!is_allowed_ambient_navigation(
-            origin,
-            "http://127.0.0.1:432109/evil"
-        ));
-        assert!(!is_allowed_ambient_navigation(
-            origin,
-            "https://example.com"
-        ));
-        assert!(!is_allowed_ambient_navigation(
-            origin,
-            "javascript:alert(1)"
-        ));
-        assert!(!is_allowed_ambient_navigation(origin, "file:///etc/passwd"));
-    }
-
-    #[test]
-    fn set_occluded_pauses_non_destructively_without_dropping_server_or_mutating_visibility()
-    -> TestResult {
-        let dir = TestFixtureDir::new("modal-occlusion")?;
-        let mut host = AmbientSliverHost::with_bundle_directory(
-            AmbientSliverState::default(),
-            true,
-            dir.path.clone(),
-        );
-
-        assert!(!host.is_occluded());
-        assert!(host.toggle_visible()?);
-        let initial_url = host.active_url().map(ToOwned::to_owned);
-        assert!(
-            initial_url
-                .as_deref()
-                .is_some_and(|url| url.ends_with("paused=0"))
-        );
-        assert!(host.is_server_running());
+        host.set_paused(true);
+        assert!(host.is_paused());
+        assert!(!host.should_animate_now());
+        assert_eq!(host.next_frame_deadline_ms(10_600), None);
+        assert!(!host.advance_frame_if_due(10_700));
+        host.set_paused(false);
+        assert!(!host.is_paused());
+        assert!(host.should_animate_now());
 
         host.set_occluded(true);
         assert!(host.is_occluded());
         assert!(host.is_visible());
-        assert!(host.is_server_running());
-        assert!(
-            host.active_url()
-                .is_some_and(|url| url.ends_with("/index.html?preset=0&paused=1"))
-        );
-
-        host.set_window_active(false);
-        host.set_window_active(true);
-        assert!(
-            host.active_url()
-                .is_some_and(|url| url.ends_with("/index.html?preset=0&paused=1")),
-            "window reactivation must stay paused while modal occlusion is active"
-        );
+        assert!(!host.should_animate_now());
+        assert_eq!(host.next_frame_deadline_ms(10_800), None);
+        assert!(!host.advance_frame_if_due(10_900));
 
         host.set_occluded(false);
         assert!(!host.is_occluded());
-        assert!(host.is_visible());
-        assert!(host.is_server_running());
-        assert_eq!(host.active_url(), initial_url.as_deref());
+        assert!(host.should_animate_now());
+        assert_eq!(host.next_frame_deadline_ms(10_900), Some(10_900 + interval));
 
-        host.set_window_active(false);
-        host.set_occluded(true);
-        host.set_occluded(false);
-        assert!(
-            host.active_url()
-                .is_some_and(|url| url.ends_with("/index.html?preset=0&paused=1")),
-            "unoccluding while window is blurred must stay paused"
-        );
-        host.set_window_active(true);
-        assert!(
-            host.active_url()
-                .is_some_and(|url| url.ends_with("/index.html?preset=0&paused=0"))
-        );
+        assert!(!host.toggle_visible()?);
+        assert!(!host.is_visible());
+        assert!(host.current_frame().is_none());
+        assert_eq!(host.next_frame_deadline_ms(11_000), None);
         Ok(())
     }
 
     #[test]
-    fn invalidate_bounds_clears_cached_bounds_without_tearing_down_runtime() -> TestResult {
-        let dir = TestFixtureDir::new("invalidate-bounds")?;
-        let mut host = AmbientSliverHost::with_bundle_directory(
-            AmbientSliverState::default(),
+    fn host_retires_presented_frames_only_and_bounds_retired_queue_when_render_pauses() -> TestResult
+    {
+        let interval = u64::from(AMBIENT_FRAME_INTERVAL_MS);
+        let mut host = AmbientSliverHost::new(
+            AmbientSliverState::new(true, AmbientPreset::AuroraDrift),
             true,
-            dir.path.clone(),
         );
-        assert!(host.toggle_visible()?);
-        let original_url = host.active_url().map(ToOwned::to_owned);
-        host.synced_bounds = WebViewBounds::from_logical(264.0, 0.0, 600.0, 44.0);
-        assert!(host.synced_bounds.is_some());
 
-        host.invalidate_bounds();
+        host.prepare_frame_for_render(100);
+        let held_first_frame = host
+            .current_frame()
+            .ok_or("expected initial RenderImage frame")?;
+        assert_eq!(Arc::strong_count(&held_first_frame), 2);
 
-        assert_eq!(host.synced_bounds, None);
-        assert!(host.is_visible());
-        assert!(host.is_server_running());
-        assert_eq!(host.active_url().map(ToOwned::to_owned), original_url);
+        assert!(host.advance_frame_if_due(100 + interval));
+        assert_eq!(Arc::strong_count(&held_first_frame), 2);
+        assert!(host.drain_droppable_frames().is_empty());
+
+        for step in 2..=100 {
+            assert!(host.advance_frame_if_due(100 + interval * step));
+        }
+        assert_eq!(
+            host.retired_frames.len(),
+            1,
+            "unpresented frames during display sleep must not accumulate in retired_frames"
+        );
+
+        drop(held_first_frame);
+        let drained = host.drain_droppable_frames();
+        assert_eq!(drained.len(), 1);
+        assert!(host.drain_droppable_frames().is_empty());
+
+        host.prepare_frame_for_render(10_000);
+        host.set_preset(AmbientPreset::LavaFlow);
+        assert_eq!(host.preset(), AmbientPreset::LavaFlow);
+        assert_eq!(host.drain_droppable_frames().len(), 1);
+
+        host.prepare_frame_for_render(10_000);
+        host.set_visible(false)?;
+        assert!(host.current_frame().is_none());
+        assert_eq!(host.drain_droppable_frames().len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn picker_popover_opens_only_when_visible_and_auto_dismisses_on_hide_blur_or_occlusion()
+    -> TestResult {
+        let mut host = AmbientSliverHost::new(AmbientSliverState::default(), true);
+        assert!(!host.is_picker_open());
+        assert!(!host.set_picker_open(true));
+
+        assert!(host.toggle_visible()?);
+        assert!(host.set_picker_open(true));
+        assert!(host.is_picker_open());
+        assert!(host.set_picker_open(false));
+        assert!(!host.is_picker_open());
+
+        assert!(host.set_picker_open(true));
+        assert!(host.is_picker_open());
+
+        assert_eq!(host.next_preset(), AmbientPreset::LiquidPlasma);
+        assert_eq!(host.prev_preset(), AmbientPreset::AuroraDrift);
+        assert_eq!(host.prev_preset(), AmbientPreset::LavaFlow);
+        assert!(host.is_picker_open());
+
+        host.set_occluded(true);
+        assert!(!host.is_picker_open());
+        assert!(!host.set_picker_open(true));
+        host.set_occluded(false);
+        assert!(!host.is_picker_open());
+
+        assert!(host.set_picker_open(true));
+        host.set_window_active(false);
+        assert!(!host.is_picker_open());
+        host.set_window_active(true);
+
+        assert!(host.set_picker_open(true));
+        assert!(!host.toggle_visible()?);
+        assert!(!host.is_picker_open());
+        Ok(())
+    }
+
+    #[test]
+    fn preset_row_ids_are_unique_across_all_ambient_presets() {
+        let ids: Vec<&str> = AmbientPreset::ALL
+            .iter()
+            .map(|preset| ambient_preset_row_id(*preset))
+            .collect();
+        let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
+        assert_eq!(ids.len(), AmbientPreset::ALL.len());
+        assert_eq!(unique.len(), ids.len());
     }
 }

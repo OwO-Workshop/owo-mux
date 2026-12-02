@@ -132,7 +132,7 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   code-buddy ctl panels toggle <sidebar|buddies|terminal|tickets|artifact>
   code-buddy ctl panels set-layout [--preset <default|focus|review>] [--sidebar <bool>] [--buddies <bool>] [--tickets <bool>] [--artifact <bool>]
   code-buddy ctl panels reset-layout
-  code-buddy ctl theme set <midnight|nord|gruvbox|catppuccin|slate-light>
+  code-buddy ctl theme set <midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light>
   code-buddy ctl keep-alive status
   code-buddy ctl keep-alive toggle
   code-buddy ctl keep-alive popover (open | close | toggle)
