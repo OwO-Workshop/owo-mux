@@ -48,8 +48,10 @@ pub struct AmbientSliverHost {
     synced_bounds: Option<WebViewBounds>,
     /// Latches mount/server failure so layout passes do not retry-loop until visibility toggles again.
     mount_failed: bool,
-    /// Tracks whether the mounted `WKWebView` was explicitly hidden during degenerate zero-size bounds.
+    /// Tracks whether the mounted `WKWebView` was explicitly hidden during degenerate zero-size bounds or modal occlusion.
     webview_hidden: bool,
+    /// Tracks whether a full-window modal overlay is occluding this native `WKWebView` non-destructively.
+    occluded: bool,
     /// Most recent non-fatal error surfaced inline when the `WKWebView` is not mounted.
     error_message: Option<String>,
     /// Directory where `index.html`, `ambient.js`, and `module.wasm` are materialized before serving.
@@ -82,6 +84,7 @@ impl AmbientSliverHost {
             synced_bounds: None,
             mount_failed: false,
             webview_hidden: false,
+            occluded: false,
             error_message: None,
             bundle_directory,
         }
@@ -95,6 +98,11 @@ impl AmbientSliverHost {
     /// Returns whether the top-middle ambient sliver is toggled visible.
     pub const fn is_visible(&self) -> bool {
         self.state.is_visible()
+    }
+
+    /// Returns whether a full-window modal overlay is currently occluding the ambient `WKWebView`.
+    pub const fn is_occluded(&self) -> bool {
+        self.occluded
     }
 
     /// Returns the currently selected ambient preset.
@@ -194,20 +202,24 @@ impl AmbientSliverHost {
         }
         self.window_is_active = active;
         self.refresh_active_url();
-        if let Some(webview) = &self.webview {
-            let paused_js = if self.state.should_animate(self.window_is_active) {
-                "false"
-            } else {
-                "true"
-            };
-            let script = format!(
-                "window.__codeBuddyAmbientPending = Object.assign(window.__codeBuddyAmbientPending || {{}}, {{ paused: {paused_js} }}); if (window.__codeBuddyAmbient) window.__codeBuddyAmbient.setPaused({paused_js});"
-            );
-            if let Err(err) = webview.evaluate_script(&script) {
-                self.error_message = Some(format!("failed to update ambient pause state: {err}"));
-            } else {
-                self.error_message = None;
-            }
+        self.sync_webview_pause_script();
+    }
+
+    /// Non-destructively hides or restores the ambient `WKWebView` and pauses/resumes WASM while a modal overlay is open.
+    ///
+    /// Preserves `state.visible`, `ArtifactServer`, and any mounted `WKWebView` instance so dismissing
+    /// the modal restores the sliver immediately with zero reload or state loss.
+    pub fn set_occluded(&mut self, occluded: bool) {
+        if self.occluded == occluded {
+            return;
+        }
+        self.occluded = occluded;
+        self.refresh_active_url();
+        self.sync_webview_pause_script();
+        if occluded {
+            self.set_mounted_webview_visible(false);
+        } else {
+            self.synced_bounds = None;
         }
     }
 
@@ -246,6 +258,11 @@ impl AmbientSliverHost {
         }
 
         let previous_error = self.error_message.clone();
+        if self.occluded {
+            self.set_mounted_webview_visible(false);
+            return self.error_message != previous_error;
+        }
+
         let Some(logical_bounds) = WebViewBounds::from_logical(
             f32::from(bounds.origin.x),
             f32::from(bounds.origin.y),
@@ -351,17 +368,37 @@ impl AmbientSliverHost {
         Ok(())
     }
 
+    /// Returns `true` when the ambient WASM animation loop should actively advance frames.
+    const fn should_animate_now(&self) -> bool {
+        self.state.should_animate(self.window_is_active) && !self.occluded
+    }
+
+    /// Synchronizes the mounted `WKWebView` pause state with `should_animate_now()` (`RULE-027`).
+    fn sync_webview_pause_script(&mut self) {
+        if let Some(webview) = &self.webview {
+            let paused_js = if self.should_animate_now() {
+                "false"
+            } else {
+                "true"
+            };
+            let script = format!(
+                "window.__codeBuddyAmbientPending = Object.assign(window.__codeBuddyAmbientPending || {{}}, {{ paused: {paused_js} }}); if (window.__codeBuddyAmbient) window.__codeBuddyAmbient.setPaused({paused_js});"
+            );
+            if let Err(err) = webview.evaluate_script(&script) {
+                self.error_message = Some(format!("failed to update ambient pause state: {err}"));
+            } else {
+                self.error_message = None;
+            }
+        }
+    }
+
     /// Recomputes `active_url` with current `preset` and `paused` query flags from `active_origin`.
     fn refresh_active_url(&mut self) {
         let Some(origin) = self.active_origin.as_deref() else {
             self.active_url = None;
             return;
         };
-        let paused_flag = if self.state.should_animate(self.window_is_active) {
-            0
-        } else {
-            1
-        };
+        let paused_flag = if self.should_animate_now() { 0 } else { 1 };
         self.active_url = Some(format!(
             "{origin}/index.html?preset={}&paused={paused_flag}",
             self.state.preset().id()
@@ -707,6 +744,65 @@ mod tests {
             "javascript:alert(1)"
         ));
         assert!(!is_allowed_ambient_navigation(origin, "file:///etc/passwd"));
+    }
+
+    #[test]
+    fn set_occluded_pauses_non_destructively_without_dropping_server_or_mutating_visibility()
+    -> TestResult {
+        let dir = TestFixtureDir::new("modal-occlusion")?;
+        let mut host = AmbientSliverHost::with_bundle_directory(
+            AmbientSliverState::default(),
+            true,
+            dir.path.clone(),
+        );
+
+        assert!(!host.is_occluded());
+        assert!(host.toggle_visible()?);
+        let initial_url = host.active_url().map(ToOwned::to_owned);
+        assert!(
+            initial_url
+                .as_deref()
+                .is_some_and(|url| url.ends_with("paused=0"))
+        );
+        assert!(host.is_server_running());
+
+        host.set_occluded(true);
+        assert!(host.is_occluded());
+        assert!(host.is_visible());
+        assert!(host.is_server_running());
+        assert!(
+            host.active_url()
+                .is_some_and(|url| url.ends_with("/index.html?preset=0&paused=1"))
+        );
+
+        host.set_window_active(false);
+        host.set_window_active(true);
+        assert!(
+            host.active_url()
+                .is_some_and(|url| url.ends_with("/index.html?preset=0&paused=1")),
+            "window reactivation must stay paused while modal occlusion is active"
+        );
+
+        host.set_occluded(false);
+        assert!(!host.is_occluded());
+        assert!(host.is_visible());
+        assert!(host.is_server_running());
+        assert_eq!(host.active_url(), initial_url.as_deref());
+
+        host.set_window_active(false);
+        host.set_occluded(true);
+        host.set_occluded(false);
+        assert!(
+            host.active_url()
+                .is_some_and(|url| url.ends_with("/index.html?preset=0&paused=1")),
+            "unoccluding while window is blurred must stay paused"
+        );
+        host.set_window_active(true);
+        assert!(
+            host.active_url()
+                .is_some_and(|url| url.ends_with("/index.html?preset=0&paused=0"))
+        );
+        Ok(())
     }
 
     #[test]

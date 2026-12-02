@@ -1,6 +1,7 @@
 mod ambient_sliver;
 mod artifact_webview;
 mod buddies_sliver;
+mod command_palette;
 mod sidebar;
 mod tickets;
 
@@ -29,6 +30,7 @@ pub(crate) use buddies_sliver::{
     render_buddy_character_picker, render_keep_alive_popover, select_buddy_picker_pack,
     toggle_buddy_character_picker,
 };
+pub(crate) use command_palette::{CommandPaletteState, render_command_palette};
 pub(crate) use sidebar::render_sidebar_panel;
 pub(crate) use tickets::{TicketsPanelState, render_tickets_tab_content};
 
