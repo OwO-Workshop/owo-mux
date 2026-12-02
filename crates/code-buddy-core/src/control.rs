@@ -40,7 +40,9 @@ use crate::tickets::{
     DEFAULT_DISPATCH_AGENT, DEFAULT_DISPATCH_HOST, DispatchRequest, TicketRecord, group_tickets,
     plan_worktree_dispatch,
 };
-use crate::tickets::{DispatchPlan, RepoSlug, TicketFilter, is_valid_agent_command};
+use crate::tickets::{
+    DispatchPlan, RepoSlug, TicketFilter, TicketSyncPhase, is_valid_agent_command,
+};
 
 /// Supported MCP JSON-RPC protocol revision advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -2506,6 +2508,16 @@ pub struct TicketsStateSnapshot {
     pub loading: bool,
     /// `true` while a full `refresh_tickets` sweep is in flight.
     pub refresh_in_flight: bool,
+    /// Current Ticket sync lifecycle phase (`Idle`, `DiscoveringRepos`, `SyncingRepos`, or `SyncingRepo`).
+    pub sync_phase: TicketSyncPhase,
+    /// Number of repositories completed in the active sync sweep (`0` when idle or discovering).
+    pub sync_completed: usize,
+    /// Total number of repositories or discovery targets in the active sync sweep (`0` when idle).
+    pub sync_total: usize,
+    /// Repository currently being fetched during a sync sweep or single-repo refresh, if any.
+    pub syncing_repo: Option<RepoSlug>,
+    /// Monotonic millisecond timestamp of the most recent completed Ticket sync, if any.
+    pub last_synced_at_ms: Option<u64>,
     /// Persistent config parse error from `~/.config/code-buddy/config.toml`, if any.
     pub config_error: Option<String>,
     /// Transient error from `gh` sync or claim operations, if any.
@@ -2565,6 +2577,11 @@ fn optional_str_to_json(value: Option<&str>) -> JsonValue {
 /// Converts an unsigned integer count into a signed JSON integer, clamping at `i64::MAX`.
 fn usize_to_json(count: usize) -> JsonValue {
     JsonValue::Integer(i64::try_from(count).unwrap_or(i64::MAX))
+}
+
+/// Converts a `u64` timestamp or counter into a signed JSON integer, clamping at `i64::MAX`.
+fn u64_to_json(value: u64) -> JsonValue {
+    JsonValue::Integer(i64::try_from(value).unwrap_or(i64::MAX))
 }
 
 /// Shared serializer for Keep Alive status, popover, lid-safe remote Sessions, and probe error (`RULE-027`).
@@ -2854,6 +2871,29 @@ pub fn serialize_tickets_state_payload(tickets: &TicketsStateSnapshot) -> JsonVa
     out.insert(
         "refresh_in_flight".into(),
         JsonValue::Bool(tickets.refresh_in_flight),
+    );
+    out.insert(
+        "sync_phase".into(),
+        JsonValue::String(tickets.sync_phase.as_str().into()),
+    );
+    out.insert(
+        "sync_completed".into(),
+        usize_to_json(tickets.sync_completed),
+    );
+    out.insert("sync_total".into(), usize_to_json(tickets.sync_total));
+    out.insert(
+        "syncing_repo".into(),
+        match &tickets.syncing_repo {
+            Some(slug) => JsonValue::String(slug.full_name()),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "last_synced_at_ms".into(),
+        match tickets.last_synced_at_ms {
+            Some(timestamp_ms) => u64_to_json(timestamp_ms),
+            None => JsonValue::Null,
+        },
     );
     out.insert(
         "config_error".into(),
@@ -5069,6 +5109,10 @@ pub struct SimControlServer {
     current_repo: Option<RepoSlug>,
     /// Simulated Tickets Panel sync error, if any.
     tickets_status_error: Option<String>,
+    /// Simulated Tickets Panel sync lifecycle phase.
+    tickets_sync_phase: TicketSyncPhase,
+    /// Simulated monotonic millisecond timestamp of the most recent completed Ticket sync.
+    tickets_last_synced_at_ms: Option<u64>,
     /// Currently open simulated Dispatch launcher, if any.
     dispatch_launcher: Option<SimDispatchLauncher>,
     /// Latest simulated top-level cockpit error banner, if any.
@@ -5118,6 +5162,8 @@ impl SimControlServer {
             ticket_filter: TicketFilter::AllWatchedRepos,
             current_repo: None,
             tickets_status_error: None,
+            tickets_sync_phase: TicketSyncPhase::Idle,
+            tickets_last_synced_at_ms: None,
             dispatch_launcher: None,
             last_error: None,
             window_activations: 0,
@@ -5191,6 +5237,16 @@ impl SimControlServer {
         self.sync_tickets();
     }
 
+    /// Updates the simulated Ticket sync lifecycle phase and last-synced timestamp for `get_state` tests.
+    pub fn set_tickets_sync_state(
+        &mut self,
+        phase: TicketSyncPhase,
+        last_synced_at_ms: Option<u64>,
+    ) {
+        self.tickets_sync_phase = phase;
+        self.tickets_last_synced_at_ms = last_synced_at_ms;
+    }
+
     /// Builds the current simulated `TicketsStateSnapshot` for `get_state` and `set_ticket_filter`.
     fn tickets_state_snapshot(&self) -> TicketsStateSnapshot {
         let linked = self.runtime.controller().linked_sessions_by_ticket();
@@ -5222,12 +5278,22 @@ impl SimControlServer {
             DispatchLauncherSnapshot::default,
             SimDispatchLauncher::snapshot,
         );
+        let (sync_completed, sync_total, syncing_repo) = self.tickets_sync_phase.progress();
+        let refresh_in_flight = matches!(
+            self.tickets_sync_phase,
+            TicketSyncPhase::DiscoveringRepos { .. } | TicketSyncPhase::SyncingRepos { .. }
+        );
         TicketsStateSnapshot {
             filter: self.ticket_filter,
             current_repo: self.current_repo.clone(),
             watched_repos,
-            loading: false,
-            refresh_in_flight: false,
+            loading: self.tickets_sync_phase.is_syncing(),
+            refresh_in_flight,
+            sync_phase: self.tickets_sync_phase.clone(),
+            sync_completed,
+            sync_total,
+            syncing_repo: syncing_repo.cloned(),
+            last_synced_at_ms: self.tickets_last_synced_at_ms,
             config_error: None,
             status_error: self.tickets_status_error.clone(),
             visible_tickets,

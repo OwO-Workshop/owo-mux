@@ -8,7 +8,10 @@ use code_buddy_core::{
     CockpitController, ContextUsageLevel, PanelSlot, RightDrawerTab, SessionStatus, ThemeColors,
     WebViewBounds,
 };
-use gpui::{Context, CursorStyle, FontWeight, MouseButton, div, prelude::*, px, rgb};
+use gpui::{
+    AnyView, App, Context, CursorStyle, FontWeight, MouseButton, Render, SharedString, Window, div,
+    prelude::*, px, rgb,
+};
 use wry::Rect;
 use wry::dpi::{LogicalPosition, LogicalSize};
 
@@ -29,8 +32,62 @@ pub(crate) use buddies_sliver::{
 pub(crate) use sidebar::render_sidebar_panel;
 pub(crate) use tickets::{TicketsPanelState, render_tickets_tab_content};
 
-/// Diameter in logical pixels of the live active-artifact indicator dot on the Artifacts tab pill (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
-const ARTIFACT_ACTIVE_DOT_PX: f32 = 6.0;
+/// Diameter in logical pixels of the status indicator dot on right-drawer tab pills (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
+const DRAWER_TAB_INDICATOR_DOT_PX: f32 = 6.0;
+
+/// Reusable theme-aware GPUI hover tooltip view shared across Sidebar, Buddy picker, and upcoming rail/palette controls (`RULE-027`).
+///
+/// Wraps the tooltip bubble in bottom padding (`pb_1`) for breathing space above pointers near the bottom window edge.
+/// Every element attaching `.tooltip(...)` MUST also declare `.hover(...)` so GPUI 0.2.2 refreshes and dismisses tooltips on mouse-leave under 0 Hz idle.
+pub(crate) struct SimpleTooltip {
+    /// Human-readable tooltip copy rendered inside the themed bubble.
+    text: SharedString,
+    /// Active cockpit theme colors captured when the tooltip view is constructed.
+    colors: ThemeColors,
+}
+
+impl SimpleTooltip {
+    /// Constructs a theme-aware tooltip view for `text`.
+    pub(crate) fn new(text: impl Into<SharedString>, colors: ThemeColors) -> Self {
+        Self {
+            text: text.into(),
+            colors,
+        }
+    }
+}
+
+impl Render for SimpleTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().pb_1().child(
+            div()
+                .max_w(px(theme::TOOLTIP_MAX_WIDTH_PX))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(self.colors.bg_surface))
+                .border_1()
+                .border_color(rgb(self.colors.border_accent))
+                .shadow_md()
+                .text_xs()
+                .text_color(rgb(self.colors.text_primary))
+                .child(self.text.clone()),
+        )
+    }
+}
+
+/// Builds a GPUI `.tooltip(...)` closure producing a themed `SimpleTooltip` view (`RULE-027`).
+///
+/// Callers MUST pair `.tooltip(simple_tooltip_builder(...))` with `.hover(...)` so GPUI 0.2.2 triggers a prepaint refresh and dismisses the tooltip immediately on mouse-leave.
+pub(crate) fn simple_tooltip_builder(
+    text: impl Into<SharedString>,
+    colors: ThemeColors,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_window, cx| {
+        let label = text.clone();
+        cx.new(|_cx| SimpleTooltip::new(label, colors)).into()
+    }
+}
 
 /// Converts validated logical `WebViewBounds` into a `wry::Rect` shared by docked `WKWebView` hosts (`RULE-027`).
 pub(super) fn to_wry_rect(bounds: WebViewBounds) -> Rect {
@@ -152,6 +209,8 @@ pub(crate) struct RightDrawerProps<'a> {
     pub(crate) is_resizing: bool,
     /// Tickets panel caches, filter, and dispatch launcher state.
     pub(crate) tickets: &'a TicketsPanelState,
+    /// Current monotonic millisecond clock reading for relative sync age and spinner framing.
+    pub(crate) now_ms: u64,
     /// Native `WKWebView` Artifact host state.
     pub(crate) artifact_host: &'a ArtifactPanelHost,
     /// Inline URL / local path input state for the Artifacts tab.
@@ -170,13 +229,15 @@ pub(crate) fn render_right_drawer(
 ) -> impl IntoElement {
     let tickets_count = props.tickets.cached_grouped.total_count();
     let active_discovered_count = props.artifact_list.this_session.len();
+    let tickets_syncing = props.tickets.is_syncing();
     let has_active_artifact = props.artifact_host.active_artifact().is_some();
     let tickets_active = props.active_tab == RightDrawerTab::Tickets;
     let artifacts_active = props.active_tab == RightDrawerTab::Artifact;
 
     let body = match props.active_tab {
         RightDrawerTab::Tickets => {
-            render_tickets_tab_content(controller, props.tickets, colors, cx).into_any_element()
+            render_tickets_tab_content(controller, props.tickets, props.now_ms, colors, cx)
+                .into_any_element()
         }
         RightDrawerTab::Artifact => render_artifact_tab_content(
             props.artifact_host,
@@ -264,7 +325,7 @@ pub(crate) fn render_right_drawer(
                                     RightDrawerTab::Tickets,
                                     tickets_active,
                                     Some(tickets_count),
-                                    false,
+                                    tickets_syncing.then_some(colors.border_accent),
                                     colors,
                                     cx,
                                 ))
@@ -274,7 +335,7 @@ pub(crate) fn render_right_drawer(
                                     artifacts_active,
                                     (active_discovered_count > 0)
                                         .then_some(active_discovered_count),
-                                    has_active_artifact,
+                                    has_active_artifact.then_some(colors.status_running),
                                     colors,
                                     cx,
                                 )),
@@ -313,7 +374,7 @@ fn render_drawer_tab_button(
     tab: RightDrawerTab,
     selected: bool,
     count_badge: Option<usize>,
-    show_live_dot: bool,
+    indicator_dot_color: Option<u32>,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -341,12 +402,12 @@ fn render_drawer_tab_button(
                 shell.select_right_drawer_tab(tab, window, cx);
             }),
         )
-        .when(show_live_dot, |el| {
+        .when_some(indicator_dot_color, |el, dot_color| {
             el.child(
                 div()
-                    .size(px(ARTIFACT_ACTIVE_DOT_PX))
+                    .size(px(DRAWER_TAB_INDICATOR_DOT_PX))
                     .rounded_full()
-                    .bg(rgb(colors.status_running)),
+                    .bg(rgb(dot_color)),
             )
         })
         .child(
@@ -372,4 +433,23 @@ fn render_drawer_tab_button(
                     .child(format!("{count}")),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use code_buddy_core::{ThemeColors, ThemePreset};
+
+    use super::SimpleTooltip;
+    use crate::theme;
+
+    #[test]
+    fn simple_tooltip_preserves_copy_theme_and_max_width_contract() {
+        let colors = ThemeColors::from_preset(ThemePreset::Nord);
+        let tooltip = SimpleTooltip::new("Switch between Sessions", colors);
+        assert_eq!(tooltip.text.as_ref(), "Switch between Sessions");
+        assert_eq!(tooltip.colors, colors);
+        const {
+            assert!(theme::TOOLTIP_MAX_WIDTH_PX == 240.0);
+        }
+    }
 }

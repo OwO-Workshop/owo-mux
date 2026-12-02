@@ -1,7 +1,15 @@
 use code_buddy_core::{RightDrawerTab, TerminalRgb, ThemeColors};
 
-/// Fixed Sidebar Panel width in logical pixels (264 px fits 32 px inline Buddy sprite, title, host badge, shortcut, and close button without cramping).
+/// Fixed Sidebar Panel width in logical pixels (264 px fits 34 px inline Buddy button, title, host badge, and close button without cramping).
 pub const SIDEBAR_WIDTH_PX: f32 = 264.0;
+/// Maximum logical width in pixels of floating GPUI hover tooltips (240 px wraps descriptive copy into compact 1–2 line bubbles).
+pub const TOOLTIP_MAX_WIDTH_PX: f32 = 240.0;
+/// Font size in logical pixels for plain unbordered Sidebar Session status and inline telemetry text (10 px stays crisp at 2× Retina beneath 14 px titles).
+pub const SIDEBAR_META_FONT_PX: f32 = 10.0;
+/// Line height in logical pixels for plain unbordered Sidebar Session status and inline telemetry text (12 px gives 2 px vertical breathing room).
+pub const SIDEBAR_META_LINE_HEIGHT_PX: f32 = 12.0;
+/// Border width in logical pixels reserved around each inline Sidebar Buddy button so hover accent borders never shift or shrink the 32×32 Retina sprite.
+pub const SIDEBAR_BUDDY_BORDER_PX: f32 = 1.0;
 /// Fixed Panel header height in logical pixels shared by Sidebar and Right Drawer headers (56 px matches macOS toolbar height).
 pub const PANEL_HEADER_HEIGHT_PX: f32 = 56.0;
 /// Fixed height in logical pixels of the optional top-middle ambient Rust → WASM visualization sliver (44 px leaves generous terminal height while keeping patterns legible).
