@@ -62,6 +62,14 @@ pub const TERMINAL_CONTEXT_MENU_VERTICAL_PADDING_PX: f32 = 10.0;
 pub const SIDEBAR_CONTEXT_MENU_HEIGHT_PX: f32 = 100.0;
 /// Minimum margin from window edges when clamping floating terminal context menus (8 px keeps drop shadow visible).
 pub const TERMINAL_CONTEXT_MENU_MARGIN_PX: f32 = 8.0;
+/// Maximum logical width in pixels of the centered Cmd+K Command Palette modal card (620 px fits file paths + shortcuts without wrapping).
+pub const COMMAND_PALETTE_MAX_WIDTH_PX: f32 = 620.0;
+/// Maximum logical height in pixels of the centered Cmd+K Command Palette modal card (480 px shows ~9 ranked rows above the viewport midpoint).
+pub const COMMAND_PALETTE_MAX_HEIGHT_PX: f32 = 480.0;
+/// Top inset in logical pixels positioning the Command Palette card in Spotlight/Raycast upper-third focus.
+pub const COMMAND_PALETTE_TOP_OFFSET_PX: f32 = 72.0;
+/// Minimum horizontal viewport margin in pixels around the Command Palette card on narrow windows.
+pub const COMMAND_PALETTE_EDGE_MARGIN_PX: f32 = 16.0;
 
 /// High-contrast dark ink foreground used over bright terminal selection highlights (matches SlateLight `text_primary`).
 const SELECTION_DARK_FG: TerminalRgb = TerminalRgb {

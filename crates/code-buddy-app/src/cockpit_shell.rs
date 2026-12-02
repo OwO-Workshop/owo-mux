@@ -3,6 +3,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,26 +16,28 @@ use code_buddy_core::{
     CockpitStateSnapshot, CodeBuddyConfig, ControlCommand, ControlError, CoreError, CycleDirection,
     DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget, Host,
     HostConnectionStatus, HostId, HostKind, JsonValue, KeepAliveController, KeyModifiers,
-    LayoutPreset, McpConfig, McpPolicy, PanelSlot, PersistedSession, PopoverAction, PumpOutcome,
-    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
-    SessionStatus, SmartCopyTarget, TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend,
-    TerminalKeyInput, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent, TerminalScroll,
-    TerminalSize, TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
-    TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command,
-    apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
-    artifact_kind_wire_name, capture_persisted_sessions, decode_working_directory_path,
-    default_ambient_state_path, default_sessions_state_path, execute_get_session_status,
-    execute_list_sessions, execute_read_terminal, execute_send_keys, execute_set_theme,
-    extract_logical_line_at, extract_word_at, format_dropped_paths, group_tickets,
-    is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command, load_ambient_state,
-    load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
-    plan_worktree_dispatch, resolve_active_session_repo, resolve_restored_working_directory,
-    resolve_smart_copy_target, resolve_target_session_id, save_ambient_state_atomic,
-    save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
-    serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
-    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
-    serialize_panels_payload, serialize_tickets_payload, serialize_tickets_state_payload,
-    session_id_to_json, should_auto_refresh_visible_tickets, take_matching_persisted_remote,
+    LayoutPreset, McpConfig, McpPolicy, PaletteActionKind, PaletteArtifactAction, PaletteCategory,
+    PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter, PanelSlot,
+    PersistedSession, PopoverAction, PumpOutcome, RegisteredWasmPanel, RemoteHostConfig, RepoSlug,
+    RightDrawerTab, SessionBackend, SessionId, SessionStatus, SmartCopyTarget,
+    TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalKeyInput, TerminalMouseAction,
+    TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
+    ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase, TicketsConfig,
+    TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command,
+    apply_layout_to_runtime, apply_restored_session_metadata, artifact_kind_wire_name,
+    capture_persisted_sessions, decode_working_directory_path, default_ambient_state_path,
+    default_sessions_state_path, execute_get_session_status, execute_list_sessions,
+    execute_read_terminal, execute_send_keys, execute_set_theme, extract_logical_line_at,
+    extract_word_at, format_dropped_paths, format_shell_path, group_tickets, is_safe_openable_url,
+    is_ticket_sync_stale, is_valid_agent_command, load_ambient_state, load_sessions_state,
+    match_configured_repo_for_dir, merge_repo_ticket_records, plan_worktree_dispatch,
+    resolve_active_session_repo, resolve_restored_working_directory, resolve_smart_copy_target,
+    resolve_target_session_id, save_ambient_state_atomic, save_sessions_state_atomic,
+    serialize_attention_result, serialize_close_result, serialize_cockpit_state,
+    serialize_cycle_result, serialize_dispatch_launcher_payload, serialize_dispatch_result,
+    serialize_keep_alive_payload, serialize_layout_payload, serialize_panels_payload,
+    serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
+    shell_single_quote, should_auto_refresh_visible_tickets, take_matching_persisted_remote,
     tickets_next_deadline_ms,
 };
 use gpui::{
@@ -46,6 +49,10 @@ use gpui::{
 
 use crate::control_socket::UnixControlListener;
 use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
+use crate::file_index::{
+    FileCacheStatus, FileIndexCache, FileIndexTarget, RemoteFileIndexTarget, WorkspaceFileIndex,
+    index_workspace_target, is_local_artifact_previewable, join_workspace_path,
+};
 use crate::gh_tickets::load_tickets_config;
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
@@ -54,10 +61,10 @@ use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
 use crate::panels::{
     AmbientFooterProps, AmbientSliverHost, ArtifactInputAction, ArtifactInputState,
     ArtifactPanelHost, BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
-    KeepAlivePanelProps, RightDrawerProps, SidebarRestoreChipState, TicketsPanelState,
-    render_ambient_sliver, render_buddy_character_picker, render_keep_alive_popover,
-    render_right_drawer, render_sidebar_panel, render_sidebar_restore_chip, select_buddy_species,
-    toggle_buddy_character_picker,
+    CommandPaletteState, KeepAlivePanelProps, RightDrawerProps, SidebarRestoreChipState,
+    TicketsPanelState, render_ambient_sliver, render_buddy_character_picker,
+    render_command_palette, render_keep_alive_popover, render_right_drawer, render_sidebar_panel,
+    render_sidebar_restore_chip, select_buddy_species, toggle_buddy_character_picker,
 };
 use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
@@ -81,7 +88,7 @@ use crate::worktree_dispatch::{
     build_dispatch_spawn_command, discover_git_repo_from_dir, discover_remote_git_repo_from_dir,
     prepare_worktree_for_host,
 };
-use crate::{LaunchOptions, ResetLayout};
+use crate::{LaunchOptions, ResetLayout, ToggleCommandPalette};
 
 /// Maximum idle sleep between `UiHeartbeat` refreshes (0.5 Hz, well inside `health`'s 5 s stall threshold).
 const UI_HEARTBEAT_IDLE_INTERVAL_MS: u64 = 2_000;
@@ -259,6 +266,12 @@ pub struct CockpitShell {
     deadline_timer_task: Option<Task<()>>,
     /// Lazy 350 ms background hot-reload task active ONLY while a local HTML/WASM Artifact is mounted.
     hot_reload_task: Option<Task<()>>,
+    /// Active Cmd+K fuzzy search & command palette modal state, present only while open.
+    command_palette: Option<CommandPaletteState>,
+    /// 30-second per-`(HostId, root_dir)` cache and generation tracker for off-thread workspace file indexing.
+    file_index_cache: FileIndexCache,
+    /// Owned background workspace file indexing task dropped immediately on close or target switch.
+    file_index_task: Option<Task<()>>,
 }
 
 impl CockpitShell {
@@ -379,6 +392,7 @@ impl CockpitShell {
             shell.window_is_active = is_active;
             shell.ambient_sliver.set_window_active(is_active);
             if !is_active {
+                shell.close_command_palette_on_blur();
                 shell.terminal_selection.end_interaction();
                 shell.sidebar_context_menu = None;
                 shell.buddy_picker = None;
@@ -547,6 +561,9 @@ impl CockpitShell {
             _control_wakeup_task: control_wakeup_task,
             deadline_timer_task: None,
             hot_reload_task: None,
+            command_palette: None,
+            file_index_cache: FileIndexCache::new(),
+            file_index_task: None,
         };
         shell.reschedule_deadline_timer(cx);
         shell.pty_wakeup_signal.signal();
@@ -2780,7 +2797,9 @@ impl CockpitShell {
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
         let was_tickets_visible = self.tickets_was_visible;
         self.tickets_was_visible = tickets_visible;
-        self.artifact_panel.set_visible(artifact_visible);
+        let occluded = self.has_open_modal_overlay();
+        self.artifact_panel
+            .set_visible(!occluded && artifact_visible);
         if !artifact_visible {
             self.artifact_input.blur();
         }
@@ -5077,13 +5096,18 @@ impl CockpitShell {
         }
     }
 
-    /// Dispatches keyboard events to inline Session rename, the focused Artifacts URL input, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
+    /// Dispatches keyboard events to the open Command Palette modal, inline Session rename, the focused Artifacts URL input, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.command_palette.is_some() {
+            self.handle_command_palette_key_down(event, window, cx);
+            return;
+        }
+
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
 
@@ -6064,6 +6088,896 @@ impl CockpitShell {
                     .child("Close"),
             )
     }
+
+    /// Returns `true` while any full-window modal overlay is open and native `WKWebView`s must stay occluded.
+    fn has_open_modal_overlay(&self) -> bool {
+        self.command_palette.is_some()
+    }
+
+    /// Hides or restores docked native `WKWebView`s (`AmbientSliverHost` and `ArtifactPanelHost`)
+    /// non-destructively whenever a full-window modal overlay opens or closes (`RULE-027`).
+    pub(crate) fn sync_modal_webview_occlusion(&mut self) {
+        let occluded = self.has_open_modal_overlay();
+        self.ambient_sliver.set_occluded(occluded);
+        let artifact_visible = !occluded
+            && self
+                .runtime
+                .controller()
+                .is_panel_visible(PanelSlot::Artifact);
+        self.artifact_panel.set_visible(artifact_visible);
+    }
+
+    /// GPUI action handler toggling the Cmd+K fuzzy search & command palette (`Cmd+K` / menu).
+    fn handle_toggle_command_palette(
+        &mut self,
+        _: &ToggleCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_command_palette(window, cx);
+    }
+
+    /// Opens the Cmd+K Command Palette if closed, or dismisses it cleanly and restores terminal focus if open.
+    pub(crate) fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command_palette.is_some() {
+            self.close_command_palette(window, cx);
+        } else {
+            self.open_command_palette(window, cx);
+        }
+    }
+
+    /// Opens the Cmd+K Command Palette, occludes native `WKWebView`s non-destructively, and launches off-thread file indexing with stale-while-revalidate caching.
+    pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_transient_overlays();
+        self.artifact_input.blur();
+
+        let static_items = self.build_command_palette_static_items();
+        let file_target = self.resolve_active_file_index_target();
+        let (initial_files, file_target_label, files_loading, files_truncated, should_fetch) =
+            match &file_target {
+                Some(target) => {
+                    let label = format_workspace_target_label(target);
+                    let cache_key = (target.host_id.clone(), target.root_dir.clone());
+                    let (status, cached) = self.file_index_cache.lookup(&cache_key, Instant::now());
+                    match status {
+                        FileCacheStatus::Fresh => {
+                            let (items, truncated) = cached
+                                .map(|index| {
+                                    (build_file_palette_items(target, index), index.truncated)
+                                })
+                                .unwrap_or_else(|| (Vec::new(), false));
+                            (items, Some(label), false, truncated, false)
+                        }
+                        FileCacheStatus::Stale => {
+                            let (items, truncated) = cached
+                                .map(|index| {
+                                    (build_file_palette_items(target, index), index.truncated)
+                                })
+                                .unwrap_or_else(|| (Vec::new(), false));
+                            (items, Some(label), true, truncated, true)
+                        }
+                        FileCacheStatus::Miss => (Vec::new(), Some(label), true, false, true),
+                    }
+                }
+                None => (Vec::new(), None, false, false, false),
+            };
+
+        self.command_palette = Some(CommandPaletteState::new(
+            static_items,
+            initial_files,
+            file_target_label,
+            files_loading,
+            files_truncated,
+        ));
+        self.sync_modal_webview_occlusion();
+        if should_fetch && let Some(target) = file_target {
+            self.spawn_workspace_file_index(target, cx);
+        }
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Closes the Cmd+K Command Palette, cancels any in-flight file scan, restores `WKWebView` occlusion, and returns focus to the terminal.
+    pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command_palette.take().is_some() {
+            let _ = self.file_index_cache.bump_generation();
+            self.file_index_task = None;
+            self.sync_modal_webview_occlusion();
+            self.focus_handle.focus(window);
+            cx.notify();
+        }
+    }
+
+    /// Dismisses the Cmd+K Command Palette when the GPUI window loses macOS focus without stealing foreground activation.
+    fn close_command_palette_on_blur(&mut self) {
+        if self.command_palette.take().is_some() {
+            let _ = self.file_index_cache.bump_generation();
+            self.file_index_task = None;
+            self.sync_modal_webview_occlusion();
+        }
+    }
+
+    /// Toggles one of the clickable prefix filter chips (`@`, `/`, `#`, `>`) inside the open Command Palette.
+    pub(crate) fn toggle_command_palette_prefix(
+        &mut self,
+        prefix: &str,
+        filter: PalettePrefixFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(palette) = self.command_palette.as_mut() {
+            palette.toggle_prefix_filter(prefix, filter);
+            cx.notify();
+        }
+    }
+
+    /// Executes the Command Palette item at `index`, running its secondary action when `secondary` is `true`.
+    pub(crate) fn execute_command_palette_index(
+        &mut self,
+        index: usize,
+        secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selected) = self
+            .command_palette
+            .as_ref()
+            .and_then(|palette| palette.ranked_results().get(index))
+            .map(|ranked| ranked.item.clone())
+        else {
+            return;
+        };
+        self.close_command_palette(window, cx);
+        self.execute_command_palette_item(selected, secondary, window, cx);
+    }
+
+    /// Resolves the active Session's local or remote workspace target for off-thread file indexing.
+    fn resolve_active_file_index_target(&self) -> Option<FileIndexTarget> {
+        let controller = self.runtime.controller();
+        let active_id = controller.active_session_id()?;
+        let session = controller.session(active_id)?;
+        let host = controller
+            .hosts()
+            .iter()
+            .find(|candidate| candidate.id == session.host_id)?;
+        let decoded_cwd = session
+            .working_directory
+            .as_deref()
+            .and_then(decode_working_directory_path);
+
+        match &host.kind {
+            HostKind::Local => {
+                let root_dir = decoded_cwd?;
+                Some(FileIndexTarget {
+                    host_id: host.id.clone(),
+                    root_dir,
+                    remote_ssh: None,
+                })
+            }
+            HostKind::RemoteSsh { alias } => {
+                let host_config = self.remote_host_configs.get(&host.id).cloned();
+                let root_dir = decoded_cwd.or_else(|| {
+                    host_config
+                        .as_ref()
+                        .and_then(|cfg| cfg.default_working_directory.clone())
+                })?;
+                Some(FileIndexTarget {
+                    host_id: host.id.clone(),
+                    root_dir,
+                    remote_ssh: Some(RemoteFileIndexTarget {
+                        ssh_alias: alias.clone(),
+                        host_config,
+                    }),
+                })
+            }
+        }
+    }
+
+    /// Runs local or remote workspace file indexing on `background_executor()` at `ThreadQosClass::Utility` with generation cancellation.
+    fn spawn_workspace_file_index(&mut self, target: FileIndexTarget, cx: &mut Context<Self>) {
+        let generation = self.file_index_cache.bump_generation();
+        let target_for_bg = target.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+                    index_workspace_target(&target_for_bg)
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                if shell.file_index_cache.generation() != generation {
+                    return;
+                }
+                shell.file_index_task = None;
+                match outcome {
+                    Ok(index) => {
+                        let cache_key = (target.host_id.clone(), target.root_dir.clone());
+                        let items = build_file_palette_items(&target, &index);
+                        let truncated = index.truncated;
+                        let _ = shell.file_index_cache.insert_if_generation_matches(
+                            generation,
+                            cache_key,
+                            index,
+                            Instant::now(),
+                        );
+                        if let Some(palette) = shell.command_palette.as_mut() {
+                            palette.apply_file_index_result(Some((items, truncated)), None);
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(palette) = shell.command_palette.as_mut() {
+                            palette.apply_file_index_result(None, Some(err));
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        });
+        self.file_index_task = Some(task);
+    }
+
+    /// Builds static Command Palette candidates across Sessions, synced Tickets, Artifacts/WASM panels, and Quick Actions.
+    fn build_command_palette_static_items(&self) -> Vec<PaletteItem> {
+        let controller = self.runtime.controller();
+        let active_session_id = controller.active_session_id();
+        let linked_by_ticket = controller.linked_sessions_by_ticket();
+        let mut items = Vec::new();
+
+        for (index, session) in controller.sessions().iter().enumerate() {
+            let is_active = active_session_id == Some(session.id);
+            let status_text = match session.status {
+                SessionStatus::Running => "working",
+                SessionStatus::NeedsAttention => "needs input",
+                SessionStatus::Stopped => "stopped",
+                SessionStatus::Error => "error",
+            };
+            let cwd_suffix = session
+                .working_directory
+                .as_deref()
+                .and_then(decode_working_directory_path)
+                .map(|dir| format!(" · {dir}"))
+                .unwrap_or_default();
+            items.push(PaletteItem {
+                id: format!("session:{}", session.id.raw()),
+                category: PaletteCategory::Session,
+                title: session.title.clone(),
+                subtitle: format!("{} · {status_text}{cwd_suffix}", session.host_id),
+                keywords: format!("session {} {status_text}", session.host_id),
+                shortcut: None,
+                default_priority: index as u32,
+                kind: PaletteItemKind::Session {
+                    session_id: session.id,
+                    host_id: session.host_id.clone(),
+                    status: session.status,
+                    is_active,
+                },
+            });
+        }
+
+        for (index, ticket) in self.tickets.records.iter().enumerate() {
+            let linked_session_id = linked_by_ticket.get(&ticket.id).copied();
+            let link_tag = if linked_session_id.is_some() {
+                "linked"
+            } else if ticket.open_blocker_count > 0 || !ticket.blocked_by_numbers.is_empty() {
+                "blocked"
+            } else {
+                "ready"
+            };
+            let labels_joined = ticket.labels.join(" ");
+            items.push(PaletteItem {
+                id: format!("ticket:{}", ticket.id.as_str()),
+                category: PaletteCategory::Ticket,
+                title: format!("#{} {}", ticket.number, ticket.title),
+                subtitle: format!("{} · {link_tag}", ticket.repository),
+                keywords: format!(
+                    "ticket issue {} {} {labels_joined}",
+                    ticket.number, ticket.repository
+                ),
+                shortcut: None,
+                default_priority: index as u32,
+                kind: PaletteItemKind::Ticket {
+                    ticket_id: ticket.id.clone(),
+                    number: ticket.number,
+                    linked_session_id,
+                },
+            });
+        }
+
+        let mut artifact_priority: u32 = 0;
+        if let Some(active_artifact) = self.artifact_panel.active_artifact() {
+            let active_label = self
+                .artifact_panel
+                .custom_title()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| active_artifact.display_label());
+            items.push(PaletteItem {
+                id: "artifact:active".into(),
+                category: PaletteCategory::Artifact,
+                title: format!("Active Artifact: {active_label}"),
+                subtitle: format!(
+                    "Focus Artifacts tab ({})",
+                    active_artifact.kind().badge_label()
+                ),
+                keywords: "artifact webview preview".into(),
+                shortcut: Some("⌘⇧A"),
+                default_priority: artifact_priority,
+                kind: PaletteItemKind::Artifact(PaletteArtifactAction::FocusActive),
+            });
+            artifact_priority = artifact_priority.saturating_add(1);
+        }
+
+        for panel in self.registered_wasm_panels.values() {
+            items.push(PaletteItem {
+                id: format!("artifact:wasm:{}", panel.id),
+                category: PaletteCategory::Artifact,
+                title: format!("WASM Panel: {}", panel.title),
+                subtitle: panel.path.clone(),
+                keywords: format!("artifact wasm panel {}", panel.id),
+                shortcut: None,
+                default_priority: artifact_priority,
+                kind: PaletteItemKind::Artifact(PaletteArtifactAction::OpenRegisteredWasm {
+                    panel_id: panel.id.clone(),
+                    title: panel.title.clone(),
+                    path: panel.path.clone(),
+                }),
+            });
+            artifact_priority = artifact_priority.saturating_add(1);
+        }
+
+        let builtin_artifacts: [(&str, &str, &str, PaletteArtifactAction); 4] = [
+            (
+                "artifact:open-file",
+                "Open Artifact File or Folder…",
+                "Choose a local HTML file or HTML/WASM directory",
+                PaletteArtifactAction::OpenFilePicker,
+            ),
+            (
+                "artifact:open-clipboard",
+                "Open Artifact from Clipboard",
+                "Load an http(s) URL or local HTML/WASM path from clipboard",
+                PaletteArtifactAction::OpenClipboard,
+            ),
+            (
+                "artifact:sample-wasm",
+                "Open Sample WASM Visualization",
+                "Built-in Rust -> WASM Artifact demo",
+                PaletteArtifactAction::OpenSampleWasm,
+            ),
+            (
+                "artifact:sample-html",
+                "Open Sample HTML Artifact",
+                "Built-in local HTML/CSS/SVG Artifact demo",
+                PaletteArtifactAction::OpenSampleHtml,
+            ),
+        ];
+        for (id, title, subtitle, action) in builtin_artifacts {
+            items.push(PaletteItem {
+                id: id.into(),
+                category: PaletteCategory::Artifact,
+                title: title.into(),
+                subtitle: subtitle.into(),
+                keywords: "artifact webview preview".into(),
+                shortcut: None,
+                default_priority: artifact_priority,
+                kind: PaletteItemKind::Artifact(action),
+            });
+            artifact_priority = artifact_priority.saturating_add(1);
+        }
+
+        if self.artifact_panel.active_artifact().is_some() {
+            items.push(PaletteItem {
+                id: "artifact:reload".into(),
+                category: PaletteCategory::Artifact,
+                title: "Reload Active Artifact".into(),
+                subtitle: "Refresh the mounted Artifact WebView".into(),
+                keywords: "artifact reload refresh".into(),
+                shortcut: None,
+                default_priority: artifact_priority,
+                kind: PaletteItemKind::Artifact(PaletteArtifactAction::ReloadActive),
+            });
+            artifact_priority = artifact_priority.saturating_add(1);
+            items.push(PaletteItem {
+                id: "artifact:close".into(),
+                category: PaletteCategory::Artifact,
+                title: "Close Active Artifact".into(),
+                subtitle: "Tear down the mounted Artifact WebView and loopback server".into(),
+                keywords: "artifact close unload".into(),
+                shortcut: None,
+                default_priority: artifact_priority,
+                kind: PaletteItemKind::Artifact(PaletteArtifactAction::CloseActive),
+            });
+        }
+
+        let unread_attention = controller.unread_attention_count();
+        let keep_alive_subtitle = if self.keep_alive.is_enabled() {
+            "Currently ON — click or press Enter to disable"
+        } else {
+            "Currently OFF — prevent idle sleep while agents run"
+        };
+        let attention_subtitle = if unread_attention > 0 {
+            format!("{unread_attention} Session(s) waiting for input")
+        } else {
+            "Focus the next Session needing attention".to_string()
+        };
+
+        struct QuickActionSpec {
+            id: &'static str,
+            title: &'static str,
+            subtitle: String,
+            keywords: &'static str,
+            shortcut: Option<&'static str>,
+            kind: PaletteActionKind,
+        }
+
+        let mut action_priority: u32 = 0;
+        let quick_actions = [
+            QuickActionSpec {
+                id: "action:new-session",
+                title: "New Session",
+                subtitle: "Spawn a new local terminal Session".into(),
+                keywords: "new spawn terminal shell tab",
+                shortcut: Some("⌘N"),
+                kind: PaletteActionKind::NewSession,
+            },
+            QuickActionSpec {
+                id: "action:jump-attention",
+                title: "Jump to Next Attention Session",
+                subtitle: attention_subtitle,
+                keywords: "attention waiting unread focus alert",
+                shortcut: None,
+                kind: PaletteActionKind::JumpNextAttention,
+            },
+            QuickActionSpec {
+                id: "action:toggle-sidebar",
+                title: "Toggle Sidebar",
+                subtitle: "Show or hide the Left Sessions Sidebar".into(),
+                keywords: "sidebar panel collapse expand",
+                shortcut: Some("⌘\\"),
+                kind: PaletteActionKind::ToggleSidebar,
+            },
+            QuickActionSpec {
+                id: "action:toggle-right-drawer",
+                title: "Toggle Right Drawer",
+                subtitle: "Show or hide the Tickets / Artifacts right drawer".into(),
+                keywords: "drawer right panel tickets artifacts",
+                shortcut: Some("⌘B"),
+                kind: PaletteActionKind::ToggleRightDrawer,
+            },
+            QuickActionSpec {
+                id: "action:toggle-tickets",
+                title: "Toggle Tickets Panel",
+                subtitle: "Open or close the Tickets tab in the right drawer".into(),
+                keywords: "tickets issues github drawer",
+                shortcut: Some("⌘⇧T"),
+                kind: PaletteActionKind::ToggleTicketsPanel,
+            },
+            QuickActionSpec {
+                id: "action:toggle-artifacts",
+                title: "Toggle Artifacts Panel",
+                subtitle: "Open or close the Artifacts tab in the right drawer".into(),
+                keywords: "artifacts webview preview drawer",
+                shortcut: Some("⌘⇧A"),
+                kind: PaletteActionKind::ToggleArtifactsPanel,
+            },
+            QuickActionSpec {
+                id: "action:toggle-buddies",
+                title: "Toggle Buddies",
+                subtitle: "Show or hide animated Buddy sprites in the Sidebar".into(),
+                keywords: "buddies pets sprites icons",
+                shortcut: None,
+                kind: PaletteActionKind::ToggleBuddies,
+            },
+            QuickActionSpec {
+                id: "action:toggle-ambient",
+                title: "Toggle Ambient Sliver",
+                subtitle: "Show or hide the top-middle Rust -> WASM ambient visualization".into(),
+                keywords: "ambient sliver wasm visualization shader",
+                shortcut: Some("⌘⇧V"),
+                kind: PaletteActionKind::ToggleAmbientSliver,
+            },
+            QuickActionSpec {
+                id: "action:next-ambient-preset",
+                title: "Next Ambient Preset",
+                subtitle: format!("Current preset: {}", self.ambient_sliver.preset().label()),
+                keywords: "ambient preset cycle visualization",
+                shortcut: None,
+                kind: PaletteActionKind::NextAmbientPreset,
+            },
+            QuickActionSpec {
+                id: "action:toggle-keep-alive",
+                title: "Toggle Keep Alive",
+                subtitle: keep_alive_subtitle.into(),
+                keywords: "keep alive caffeine sleep power clamshell",
+                shortcut: None,
+                kind: PaletteActionKind::ToggleKeepAlive,
+            },
+            QuickActionSpec {
+                id: "action:refresh-tickets",
+                title: "Refresh Tickets",
+                subtitle: "Sync open GitHub Issues across watched repositories".into(),
+                keywords: "tickets refresh sync github reload",
+                shortcut: Some("⌘R"),
+                kind: PaletteActionKind::RefreshTickets,
+            },
+            QuickActionSpec {
+                id: "action:reset-layout",
+                title: "Reset Panel Layout",
+                subtitle: "Restore default Sidebar, Right Drawer, and width overrides".into(),
+                keywords: "layout reset default panels",
+                shortcut: Some("⌘⇧0"),
+                kind: PaletteActionKind::ResetLayout,
+            },
+        ];
+
+        for spec in quick_actions {
+            items.push(PaletteItem {
+                id: spec.id.into(),
+                category: PaletteCategory::Action,
+                title: spec.title.into(),
+                subtitle: spec.subtitle,
+                keywords: spec.keywords.into(),
+                shortcut: spec.shortcut,
+                default_priority: action_priority,
+                kind: PaletteItemKind::Action(spec.kind),
+            });
+            action_priority = action_priority.saturating_add(1);
+        }
+
+        let theme_presets: [(ThemePreset, &str); 5] = [
+            (ThemePreset::Midnight, "Theme: Midnight"),
+            (ThemePreset::Nord, "Theme: Nord"),
+            (ThemePreset::Gruvbox, "Theme: Gruvbox"),
+            (ThemePreset::Catppuccin, "Theme: Catppuccin"),
+            (ThemePreset::SlateLight, "Theme: Slate Light"),
+        ];
+        for (preset, title) in theme_presets {
+            let is_current = self.theme_preset == preset;
+            items.push(PaletteItem {
+                id: format!("action:theme:{}", preset.as_str()),
+                category: PaletteCategory::Action,
+                title: title.into(),
+                subtitle: if is_current {
+                    "Active theme preset".into()
+                } else {
+                    "Switch cockpit color palette".into()
+                },
+                keywords: format!("theme color appearance {}", preset.as_str()),
+                shortcut: if is_current { Some("active") } else { None },
+                default_priority: action_priority,
+                kind: PaletteItemKind::Action(PaletteActionKind::SetTheme(preset)),
+            });
+            action_priority = action_priority.saturating_add(1);
+        }
+
+        items
+    }
+
+    /// Routes keyboard events while the Command Palette is open, guaranteeing zero keystroke leakage to the terminal PTY.
+    fn handle_command_palette_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let mods = KeyModifiers {
+            control: keystroke.modifiers.control,
+            alt: keystroke.modifiers.alt,
+            shift: keystroke.modifiers.shift,
+            platform: keystroke.modifiers.platform,
+        };
+
+        let Some(palette) = self.command_palette.as_mut() else {
+            return;
+        };
+        let result_count = palette.ranked_results().len();
+        let action = palette.input.handle_key(
+            keystroke.key.as_str(),
+            keystroke.key_char.as_deref(),
+            mods,
+            result_count,
+        );
+
+        match action {
+            PaletteKeyAction::PassThroughQuit => {}
+            PaletteKeyAction::Dismiss => {
+                cx.stop_propagation();
+                self.close_command_palette(window, cx);
+            }
+            PaletteKeyAction::SelectPrev | PaletteKeyAction::SelectNext => {
+                palette.scroll_selected_into_view();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            PaletteKeyAction::QueryChanged => {
+                palette.refresh_ranking();
+                palette.scroll_selected_into_view();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            PaletteKeyAction::PasteClipboard => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && palette.input.paste(&text)
+                {
+                    palette.refresh_ranking();
+                    palette.scroll_selected_into_view();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            PaletteKeyAction::CopySelected => {
+                cx.stop_propagation();
+                let copy_query = palette.input.is_all_selected();
+                let query_copy = palette.input.query().to_string();
+                let selected_item = palette.selected_item().map(|entry| entry.item.clone());
+                if copy_query && !query_copy.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(query_copy));
+                } else if let Some(item) = selected_item
+                    && let Some(text) = self.resolve_palette_copy_text(&item)
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if matches!(item.kind, PaletteItemKind::File { .. }) {
+                        self.close_command_palette(window, cx);
+                    }
+                }
+            }
+            PaletteKeyAction::ExecutePrimary => {
+                cx.stop_propagation();
+                let index = palette.input.selected_index();
+                self.execute_command_palette_index(index, false, window, cx);
+            }
+            PaletteKeyAction::ExecuteSecondary => {
+                cx.stop_propagation();
+                let index = palette.input.selected_index();
+                self.execute_command_palette_index(index, true, window, cx);
+            }
+            PaletteKeyAction::Consumed => {
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    /// Resolves clipboard copy text for `Cmd+C` on a Command Palette item (full path for Files, URL for Tickets, title otherwise).
+    fn resolve_palette_copy_text(&self, item: &PaletteItem) -> Option<String> {
+        match &item.kind {
+            PaletteItemKind::File {
+                root_dir,
+                relative_path,
+                ..
+            } => Some(join_workspace_path(root_dir, relative_path)),
+            PaletteItemKind::Ticket { ticket_id, .. } => self
+                .tickets
+                .records
+                .iter()
+                .find(|record| &record.id == ticket_id)
+                .map(|record| record.url.clone())
+                .or_else(|| Some(item.title.clone())),
+            _ => Some(item.title.clone()),
+        }
+    }
+
+    /// Dispatches the selected `PaletteItem` after the Command Palette modal has closed and restored `WKWebView`s.
+    fn execute_command_palette_item(
+        &mut self,
+        item: PaletteItem,
+        secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match item.kind {
+            PaletteItemKind::Session { session_id, .. } => {
+                self.focus_session_by_id(session_id, window, cx);
+            }
+            PaletteItemKind::File {
+                root_dir,
+                relative_path,
+                is_remote,
+                ..
+            } => {
+                if secondary {
+                    let full_path = join_workspace_path(&root_dir, &relative_path);
+                    if is_remote {
+                        let formatted = format_shell_path(&full_path)
+                            .unwrap_or_else(|_| shell_single_quote(&full_path));
+                        self.paste_text_to_active(&formatted, cx);
+                    } else if !(is_local_artifact_previewable(&full_path)
+                        && self.try_open_local_file_as_artifact(&full_path, cx))
+                    {
+                        self.open_local_path_in_system(&full_path, cx);
+                    }
+                } else {
+                    let formatted = format_shell_path(&relative_path)
+                        .unwrap_or_else(|_| shell_single_quote(&relative_path));
+                    self.paste_text_to_active(&formatted, cx);
+                }
+            }
+            PaletteItemKind::Ticket { ticket_id, .. } => {
+                if self
+                    .runtime
+                    .controller()
+                    .linked_sessions_by_ticket()
+                    .contains_key(&ticket_id)
+                {
+                    self.focus_ticket_by_id(&ticket_id, window, cx);
+                } else if let Some(record) = self
+                    .tickets
+                    .records
+                    .iter()
+                    .find(|candidate| candidate.id == ticket_id)
+                    .cloned()
+                {
+                    self.select_right_drawer_tab(RightDrawerTab::Tickets, window, cx);
+                    self.open_dispatch_launcher(record, window, cx);
+                }
+            }
+            PaletteItemKind::Artifact(action) => match action {
+                PaletteArtifactAction::FocusActive => {
+                    self.select_right_drawer_tab(RightDrawerTab::Artifact, window, cx);
+                }
+                PaletteArtifactAction::OpenRegisteredWasm { panel_id, .. } => {
+                    self.open_registered_wasm_panel(&panel_id, cx);
+                }
+                PaletteArtifactAction::OpenSampleWasm => self.open_sample_wasm_artifact(cx),
+                PaletteArtifactAction::OpenSampleHtml => self.open_sample_html_artifact(cx),
+                PaletteArtifactAction::OpenFilePicker => self.prompt_open_artifact_file(cx),
+                PaletteArtifactAction::OpenClipboard => self.open_clipboard_artifact(cx),
+                PaletteArtifactAction::ReloadActive => self.reload_artifact_panel(cx),
+                PaletteArtifactAction::CloseActive => self.close_artifact_panel(window, cx),
+            },
+            PaletteItemKind::Action(action) => match action {
+                PaletteActionKind::NewSession => self.spawn_new_session(window, cx),
+                PaletteActionKind::ToggleSidebar => self.toggle_sidebar_panel(window, cx),
+                PaletteActionKind::ToggleRightDrawer => self.toggle_right_drawer(window, cx),
+                PaletteActionKind::ToggleTicketsPanel => self.toggle_tickets_panel(window, cx),
+                PaletteActionKind::ToggleArtifactsPanel => self.toggle_artifact_panel(window, cx),
+                PaletteActionKind::ToggleBuddies => self.toggle_buddies_panel(window, cx),
+                PaletteActionKind::ToggleAmbientSliver => self.toggle_ambient_sliver(window, cx),
+                PaletteActionKind::NextAmbientPreset => self.next_ambient_preset(window, cx),
+                PaletteActionKind::SetTheme(preset) => self.apply_theme_preset(preset, cx),
+                PaletteActionKind::ToggleKeepAlive => self.toggle_keep_alive(cx),
+                PaletteActionKind::RefreshTickets => self.refresh_tickets(cx),
+                PaletteActionKind::JumpNextAttention => {
+                    self.jump_next_attention_session(window, cx);
+                }
+                PaletteActionKind::ResetLayout => self.reset_panel_layout(window, cx),
+            },
+        }
+    }
+
+    /// Pastes `text` into the active Session PTY via bracketed paste, updating snapshot dirtiness and surfacing errors cleanly.
+    fn paste_text_to_active(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
+        match self.runtime.send_paste_to_active(text) {
+            Ok(_) => {
+                self.last_error = None;
+                self.snapshot_dirty = true;
+                self.terminal_selection.clear();
+                self.reschedule_deadline_timer_if_sooner(cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Attempts to resolve and open a local `.html`/`.htm`/`.svg`/`.wasm` file inside the Artifacts tab, returning `false` when it should fall back to macOS `open`.
+    fn try_open_local_file_as_artifact(&mut self, full_path: &str, cx: &mut Context<Self>) -> bool {
+        let candidate_path = Path::new(full_path);
+        let is_wasm = candidate_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"));
+
+        let resolved_target = if is_wasm {
+            candidate_path
+                .parent()
+                .and_then(|parent| parent.to_str())
+                .and_then(|parent_str| {
+                    ArtifactResolver::resolve_user_input(parent_str)
+                        .ok()
+                        .map(|resolved| (resolved, parent_str.to_string()))
+                })
+        } else {
+            ArtifactResolver::resolve_user_input(full_path)
+                .ok()
+                .map(|resolved| (resolved, full_path.to_string()))
+        };
+
+        let Some((resolved, input_display)) = resolved_target else {
+            return false;
+        };
+        if !self.ensure_artifact_panel_open(cx) {
+            cx.notify();
+            return true;
+        }
+        match self.artifact_panel.open_artifact(resolved) {
+            Ok(()) => {
+                self.active_wasm_panel_id = None;
+                self.artifact_input.set_value(input_display);
+                self.sync_artifact_hot_reload_task(cx);
+            }
+            Err(err) => {
+                self.artifact_panel.set_error(err.to_string());
+                self.sync_artifact_hot_reload_task(cx);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// Launches macOS `open -- <path>` non-blockingly for a local file selected with `Shift+Enter`.
+    fn open_local_path_in_system(&mut self, full_path: &str, cx: &mut Context<Self>) {
+        if let Err(err) = Command::new("open")
+            .arg("--")
+            .arg(full_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            self.last_error = Some(format!("failed to open `{full_path}`: {err}"));
+            cx.notify();
+        }
+    }
+
+    /// Opens a previously registered custom Rust -> WASM Panel inside the Artifacts tab.
+    fn open_registered_wasm_panel(&mut self, panel_id: &str, cx: &mut Context<Self>) {
+        let Some(registered) = self.registered_wasm_panels.get(panel_id).cloned() else {
+            return;
+        };
+        if !self.ensure_artifact_panel_open(cx) {
+            cx.notify();
+            return;
+        }
+        match ArtifactResolver::resolve_target(&ArtifactTarget::WasmModuleDirectory(
+            registered.path.clone(),
+        )) {
+            Ok(resolved) => match self.artifact_panel.open_artifact(resolved) {
+                Ok(()) => {
+                    self.artifact_panel.set_custom_title(Some(registered.title));
+                    self.artifact_input.set_value(registered.path);
+                    self.active_wasm_panel_id = Some(panel_id.to_string());
+                    self.sync_artifact_hot_reload_task(cx);
+                }
+                Err(err) => {
+                    self.artifact_panel.set_error(err.to_string());
+                    self.sync_artifact_hot_reload_task(cx);
+                }
+            },
+            Err(err) => {
+                self.artifact_panel.set_error(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Toggles inline animated Buddy sprites (`PanelSlot::BuddiesSliver`) inside the Left Sidebar.
+    pub(crate) fn toggle_buddies_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.runtime.toggle_panel(PanelSlot::BuddiesSliver) {
+            Ok(_) => {
+                self.last_error = None;
+                self.buddy_picker = None;
+                self.focus_handle.focus(window);
+                self.reschedule_deadline_timer(cx);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Applies `preset` to the live cockpit theme and resets shaped terminal row caches.
+    pub(crate) fn apply_theme_preset(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
+        self.theme_preset = preset;
+        self.theme_colors = ThemeColors::from_preset(preset);
+        *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+        cx.notify();
+    }
 }
 
 impl Render for CockpitShell {
@@ -6075,10 +6989,15 @@ impl Render for CockpitShell {
         }
         let colors = self.theme_colors;
         let is_focused = self.focus_handle.is_focused(window);
-        let artifact_visible = self
-            .runtime
-            .controller()
-            .is_panel_visible(PanelSlot::Artifact);
+        let modal_occluded = self.has_open_modal_overlay();
+        if self.ambient_sliver.is_occluded() != modal_occluded {
+            self.ambient_sliver.set_occluded(modal_occluded);
+        }
+        let artifact_visible = !modal_occluded
+            && self
+                .runtime
+                .controller()
+                .is_panel_visible(PanelSlot::Artifact);
         if self.artifact_panel.is_visible() != artifact_visible {
             self.artifact_panel.set_visible(artifact_visible);
         }
@@ -6203,6 +7122,7 @@ impl Render for CockpitShell {
             .relative()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::handle_reset_layout))
+            .on_action(cx.listener(Self::handle_toggle_command_palette))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(
                 MouseButton::Left,
@@ -6323,6 +7243,15 @@ impl Render for CockpitShell {
             )
             .when_some(sidebar_context_menu, |el, (session_id, click_pos)| {
                 el.child(self.render_sidebar_context_menu(session_id, click_pos, viewport_size, cx))
+            })
+            .when_some(self.command_palette.as_ref(), |el, palette| {
+                el.child(render_command_palette(
+                    palette,
+                    viewport_width_px,
+                    f32::from(viewport_size.height),
+                    colors,
+                    cx,
+                ))
             })
             .when_some(resize_drag_capture, |el, capture| el.child(capture))
     }
@@ -6967,6 +7896,50 @@ const fn to_terminal_mouse_button(button: MouseButton) -> Option<TerminalMouseBu
         MouseButton::Right => Some(TerminalMouseButton::Right),
         _ => None,
     }
+}
+
+/// Formats a compact `"host · folder"` workspace label for the Command Palette footer and File subtitles.
+fn format_workspace_target_label(target: &FileIndexTarget) -> String {
+    let folder = Path::new(&target.root_dir)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(target.root_dir.as_str());
+    format!("{} · {folder}", target.host_id)
+}
+
+/// Projects indexed local or remote workspace files into searchable `PaletteItem` rows (`RULE-027`).
+fn build_file_palette_items(
+    target: &FileIndexTarget,
+    index: &WorkspaceFileIndex,
+) -> Vec<PaletteItem> {
+    let subtitle = format_workspace_target_label(target);
+    let is_remote = target.remote_ssh.is_some();
+    let host_keywords = if is_remote {
+        format!("file remote {}", target.host_id)
+    } else {
+        format!("file local {}", target.host_id)
+    };
+    index
+        .files
+        .iter()
+        .enumerate()
+        .map(|(idx, relative_path)| PaletteItem {
+            id: format!("file:{}:{relative_path}", target.host_id),
+            category: PaletteCategory::File,
+            title: relative_path.clone(),
+            subtitle: subtitle.clone(),
+            keywords: host_keywords.clone(),
+            shortcut: None,
+            default_priority: idx as u32,
+            kind: PaletteItemKind::File {
+                host_id: target.host_id.clone(),
+                root_dir: target.root_dir.clone(),
+                relative_path: relative_path.clone(),
+                is_remote,
+            },
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -7723,5 +8696,71 @@ mod tests {
             resolve_plain_command_shortcut("n", key_modifiers(false, false, false, false)),
             None
         );
+    }
+
+    #[test]
+    fn build_file_palette_items_projects_host_metadata_and_root_paths() {
+        let target = FileIndexTarget {
+            host_id: HostId::new("mini"),
+            root_dir: "/Volumes/Tabletop/Office/code-buddy".into(),
+            remote_ssh: Some(RemoteFileIndexTarget {
+                ssh_alias: "mini".into(),
+                host_config: None,
+            }),
+        };
+        let index = WorkspaceFileIndex {
+            files: vec!["crates/code-buddy-core/src/palette.rs".into()],
+            truncated: false,
+        };
+        assert_eq!(format_workspace_target_label(&target), "mini · code-buddy");
+
+        let items = build_file_palette_items(&target, &index);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].category, PaletteCategory::File);
+        assert_eq!(items[0].title, "crates/code-buddy-core/src/palette.rs");
+        assert_eq!(items[0].subtitle, "mini · code-buddy");
+        assert_eq!(
+            items[0].kind,
+            PaletteItemKind::File {
+                host_id: HostId::new("mini"),
+                root_dir: "/Volumes/Tabletop/Office/code-buddy".into(),
+                relative_path: "crates/code-buddy-core/src/palette.rs".into(),
+                is_remote: true,
+            }
+        );
+    }
+
+    #[test]
+    fn modal_occlusion_hides_both_ambient_and_artifact_hosts_without_losing_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "code-buddy-modal-occlusion-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+
+        let mut ambient = AmbientSliverHost::with_bundle_directory(
+            AmbientSliverState::default(),
+            true,
+            dir.clone(),
+        );
+        let mut artifact = ArtifactPanelHost::new();
+        artifact.set_visible(true);
+        assert!(ambient.toggle_visible()?);
+
+        ambient.set_occluded(true);
+        artifact.set_visible(false);
+        assert!(ambient.is_occluded());
+        assert!(ambient.is_visible());
+        assert!(!artifact.is_visible());
+
+        ambient.set_occluded(false);
+        artifact.set_visible(true);
+        assert!(!ambient.is_occluded());
+        assert!(ambient.is_visible());
+        assert!(artifact.is_visible());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

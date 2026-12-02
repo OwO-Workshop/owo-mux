@@ -10,6 +10,7 @@ mod error;
 mod host_config;
 mod input;
 mod json;
+mod palette;
 mod power;
 mod runtime;
 mod selection;
@@ -98,6 +99,12 @@ pub use input::{
 };
 pub use json::{
     JsonValue, MAX_CUSTOM_SPRITE_RGBA_BYTES, MAX_JSON_DEPTH, decode_base64, parse_json,
+};
+pub use palette::{
+    DEFAULT_MAX_PALETTE_RESULTS, FuzzyMatch, MAX_PALETTE_QUERY_CHARS, PaletteActionKind,
+    PaletteArtifactAction, PaletteCategory, PaletteInputState, PaletteItem, PaletteItemKind,
+    PaletteKeyAction, PalettePrefixFilter, ParsedPaletteQuery, RankedPaletteItem,
+    char_indices_to_byte_ranges, fuzzy_match, parse_palette_query, rank_palette_items,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use power::SimPowerAssertion;
