@@ -1,11 +1,18 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::selection::{
-    TerminalCellPoint, is_blank_cell, logical_line_row_bounds, snap_logical_line_point,
-};
-use crate::terminal::{CellSemanticContent, TerminalSnapshot};
+use crate::prompt_edit::plan_logical_line_click_bytes;
+use crate::selection::TerminalCellPoint;
+use crate::terminal::TerminalSnapshot;
 
+/// ASCII Control-A (`SOH`, `0x01`): readline/Emacs move cursor to start of line (`Cmd+Left`).
+const ASCII_CTRL_A: u8 = 0x01;
+/// ASCII Control-E (`ENQ`, `0x05`): readline/Emacs move cursor to end of line (`Cmd+Right`).
+const ASCII_CTRL_E: u8 = 0x05;
+/// ASCII Control-K (`VT`, `0x0B`): readline/Emacs kill from cursor to end of line (`Cmd+Delete`).
+const ASCII_CTRL_K: u8 = 0x0B;
+/// ASCII Control-U (`NAK`, `0x15`): readline/Emacs kill from cursor to start of line (`Cmd+Backspace`).
+const ASCII_CTRL_U: u8 = 0x15;
 /// ASCII Escape byte (`ESC`, 0x1B) used for CSI, SS3, and Meta prefixes.
 const ASCII_ESC: u8 = 0x1B;
 /// ASCII Delete byte (`DEL`, 0x7F) sent by macOS Backspace in terminals.
@@ -211,6 +218,34 @@ pub fn encode_key_input(
                 .or_else(|| (key.chars().count() == 1).then_some(key))?;
             Some(text.as_bytes().to_vec())
         }
+    }
+}
+
+/// Encodes macOS primary-screen `Cmd` line-editing shortcuts into readline/Emacs control bytes.
+///
+/// Maps unmodified `Cmd+Backspace` → `0x15` (`Ctrl+U`), `Cmd+Delete` → `0x0B` (`Ctrl+K`),
+/// `Cmd+Left` → `0x01` (`Ctrl+A`), and `Cmd+Right` → `0x05` (`Ctrl+E`) strictly when
+/// `!active_screen_is_alternate`, returning `None` on alternate screens (such as `vim`/`less`)
+/// or when extra modifiers are held.
+pub fn encode_primary_screen_cmd_shortcut(
+    input: &TerminalKeyInput,
+    active_screen_is_alternate: bool,
+) -> Option<Vec<u8>> {
+    if active_screen_is_alternate
+        || !input.modifiers.platform
+        || input.modifiers.control
+        || input.modifiers.alt
+        || input.modifiers.shift
+    {
+        return None;
+    }
+
+    match input.key.as_str() {
+        "backspace" => Some(vec![ASCII_CTRL_U]),
+        "delete" => Some(vec![ASCII_CTRL_K]),
+        "left" => Some(vec![ASCII_CTRL_A]),
+        "right" => Some(vec![ASCII_CTRL_E]),
+        _ => None,
     }
 }
 
@@ -561,7 +596,11 @@ pub fn encode_mouse_event_pure(
 }
 
 /// Repeats a 3-byte VT cursor arrow sequence (`ESC [ <code>` or `ESC O <code>`) `steps` times.
-fn repeat_arrow_sequence(code: u8, steps: usize, application_cursor_keys: bool) -> Vec<u8> {
+pub(crate) fn repeat_arrow_sequence(
+    code: u8,
+    steps: usize,
+    application_cursor_keys: bool,
+) -> Vec<u8> {
     let prefix = if application_cursor_keys { b'O' } else { b'[' };
     [ASCII_ESC, prefix, code].repeat(steps)
 }
@@ -582,9 +621,9 @@ pub fn encode_alt_scroll_bytes(delta_lines: isize, application_cursor_keys: bool
 /// Gesture that initiated a click-to-position cursor request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClickCursorTrigger {
-    /// Plain unmodified zero-drag single click (subject to OSC 133 prompt gating when shell integration is active).
+    /// Plain unmodified zero-drag single click (subject to OSC 133 / verified Layer 2 TUI prompt-box gating).
     PlainClick,
-    /// Explicit `Option+Click` override anywhere on the cursor's active logical line.
+    /// Explicit `Option+Click` override across a detected prompt region or the cursor's active logical line.
     OptionClick,
 }
 
@@ -603,13 +642,6 @@ pub struct ClickCursorContext {
     pub cursor_pending_wrap: bool,
 }
 
-/// Flattened non-spacer grapheme cell along the cursor's soft-wrapped logical line.
-struct LogicalLineCell {
-    point: TerminalCellPoint,
-    is_blank: bool,
-    semantic: CellSemanticContent,
-}
-
 /// Computes safe Left/Right arrow escape bytes to move the terminal cursor to `target` on the same logical line.
 ///
 /// Enforces every hard safety gate (`mouse_tracking == false`, primary screen, active live viewport,
@@ -622,183 +654,5 @@ pub fn plan_click_to_cursor_bytes(
     target: TerminalCellPoint,
     context: ClickCursorContext,
 ) -> Option<Vec<u8>> {
-    if context.mouse_tracking_enabled
-        || context.active_screen_is_alternate
-        || !context.viewport_is_active
-        || !snapshot.cursor.visible
-    {
-        return None;
-    }
-
-    let cursor_row = usize::from(snapshot.cursor.row);
-    let target_row = usize::from(target.row);
-    let cursor_row_cells = snapshot.row_cells(cursor_row)?;
-    let target_row_cells = snapshot.row_cells(target_row)?;
-    if usize::from(snapshot.cursor.col) >= cursor_row_cells.len()
-        || usize::from(target.col) >= target_row_cells.len()
-    {
-        return None;
-    }
-
-    let (top_row, bottom_row) = logical_line_row_bounds(snapshot, cursor_row);
-    if target_row < top_row || target_row > bottom_row {
-        return None;
-    }
-
-    let cursor_point = snap_logical_line_point(
-        snapshot,
-        TerminalCellPoint {
-            col: snapshot.cursor.col,
-            row: snapshot.cursor.row,
-        },
-        bottom_row,
-    )?;
-    let target_point = snap_logical_line_point(snapshot, target, bottom_row)?;
-
-    let mut flat_cells: Vec<LogicalLineCell> = Vec::new();
-    let mut exact_cursor_index: Option<usize> = None;
-    let mut exact_target_index: Option<usize> = None;
-
-    for row_idx in top_row..=bottom_row {
-        let Some(row_cells) = snapshot.row_cells(row_idx) else {
-            continue;
-        };
-        let Ok(row_u16) = u16::try_from(row_idx) else {
-            continue;
-        };
-        for (col_idx, cell) in row_cells.iter().enumerate() {
-            if cell.display_width == 0 {
-                continue;
-            }
-            let Ok(col_u16) = u16::try_from(col_idx) else {
-                continue;
-            };
-            let cell_point = TerminalCellPoint {
-                col: col_u16,
-                row: row_u16,
-            };
-            let current_index = flat_cells.len();
-            flat_cells.push(LogicalLineCell {
-                point: cell_point,
-                is_blank: is_blank_cell(snapshot, cell),
-                semantic: cell.semantic_content,
-            });
-            if cell_point == cursor_point {
-                exact_cursor_index = Some(current_index);
-            }
-            if cell_point == target_point {
-                exact_target_index = Some(current_index);
-            }
-        }
-    }
-
-    let last_flat_idx = flat_cells.len().checked_sub(1)?;
-    let cursor_cell_index =
-        resolve_flat_index(&flat_cells, cursor_point, exact_cursor_index, last_flat_idx);
-    let target_index =
-        resolve_flat_index(&flat_cells, target_point, exact_target_index, last_flat_idx);
-    let cursor_pos = if context.cursor_pending_wrap && cursor_cell_index == last_flat_idx {
-        cursor_cell_index.checked_add(1)?
-    } else {
-        cursor_cell_index
-    };
-
-    let (min_index, max_index) =
-        compute_editable_logical_bounds(&flat_cells, cursor_cell_index, cursor_pos, last_flat_idx);
-    let clamped_target = target_index.clamp(min_index, max_index);
-    if clamped_target == cursor_pos {
-        return None;
-    }
-
-    let (steps, direction_code) = if clamped_target < cursor_pos {
-        (cursor_pos - clamped_target, b'D')
-    } else {
-        (clamped_target - cursor_pos, b'C')
-    };
-
-    let capped_steps = steps.min(MAX_CLICK_CURSOR_ARROW_STEPS);
-    Some(repeat_arrow_sequence(
-        direction_code,
-        capped_steps,
-        context.application_cursor_keys,
-    ))
-}
-
-/// Resolves a snapped cell point into its flattened non-spacer index, falling back to nearest in reading order.
-fn resolve_flat_index(
-    flat_cells: &[LogicalLineCell],
-    point: TerminalCellPoint,
-    exact: Option<usize>,
-    last_flat_idx: usize,
-) -> usize {
-    if let Some(index) = exact {
-        return index;
-    }
-    match flat_cells.binary_search_by_key(&point, |cell| cell.point) {
-        Ok(index) => index,
-        Err(insert_pos) => insert_pos.min(last_flat_idx),
-    }
-}
-
-/// Computes the inclusive upper editable index from `last_non_blank`, clamped at `last_flat_idx` yet never below `cursor_pos`.
-fn max_editable_index(
-    last_non_blank: Option<usize>,
-    cursor_pos: usize,
-    last_flat_idx: usize,
-) -> usize {
-    last_non_blank.map_or(cursor_pos, |idx| {
-        idx.saturating_add(1).min(last_flat_idx).max(cursor_pos)
-    })
-}
-
-/// Computes inclusive `[min_index, max_index]` editable cursor bounds honoring OSC 133 `Input`/`Prompt` and trailing blanks.
-fn compute_editable_logical_bounds(
-    flat_cells: &[LogicalLineCell],
-    cursor_cell_index: usize,
-    cursor_pos: usize,
-    last_flat_idx: usize,
-) -> (usize, usize) {
-    if let Some(first_input) = flat_cells
-        .iter()
-        .position(|cell| cell.semantic == CellSemanticContent::Input)
-    {
-        let min_index = first_input.min(cursor_pos);
-        let last_non_blank_input = flat_cells
-            .iter()
-            .rposition(|cell| cell.semantic == CellSemanticContent::Input && !cell.is_blank);
-        let max_index = max_editable_index(last_non_blank_input, cursor_pos, last_flat_idx);
-        return (min_index, max_index);
-    }
-
-    if flat_cells
-        .iter()
-        .any(|cell| cell.semantic == CellSemanticContent::Prompt)
-    {
-        let last_prompt_before_cursor = flat_cells.get(..=cursor_cell_index).and_then(|prefix| {
-            prefix
-                .iter()
-                .rposition(|cell| cell.semantic == CellSemanticContent::Prompt)
-        });
-        let min_index = last_prompt_before_cursor
-            .map_or(0, |idx| idx.saturating_add(1).min(last_flat_idx))
-            .min(cursor_pos);
-        let first_prompt_after_cursor = flat_cells
-            .get(cursor_cell_index.saturating_add(1)..)
-            .and_then(|tail| {
-                tail.iter()
-                    .position(|cell| cell.semantic == CellSemanticContent::Prompt)
-            })
-            .map(|offset| cursor_cell_index.saturating_add(1).saturating_add(offset));
-        let search_end = first_prompt_after_cursor.unwrap_or(flat_cells.len());
-        let last_non_blank = flat_cells
-            .get(min_index..search_end)
-            .and_then(|slice| slice.iter().rposition(|cell| !cell.is_blank))
-            .map(|offset| min_index.saturating_add(offset));
-        let max_index = max_editable_index(last_non_blank, cursor_pos, last_flat_idx);
-        return (min_index, max_index);
-    }
-
-    let last_non_blank = flat_cells.iter().rposition(|cell| !cell.is_blank);
-    let max_index = max_editable_index(last_non_blank, cursor_pos, last_flat_idx);
-    (0, max_index)
+    plan_logical_line_click_bytes(snapshot, target, context)
 }

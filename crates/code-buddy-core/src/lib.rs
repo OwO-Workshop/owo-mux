@@ -13,6 +13,7 @@ mod icon_packs;
 mod input;
 mod json;
 mod power;
+mod prompt_edit;
 mod runtime;
 mod selection;
 mod session_backend;
@@ -109,7 +110,8 @@ pub use input::{
     MAX_CLICK_CURSOR_ARROW_STEPS, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
     TerminalMouseEvent, TerminalMouseFormat, TerminalMouseSurface, TerminalMouseTrackingMode,
     encode_alt_scroll_bytes, encode_key_input, encode_mouse_event_pure, encode_paste_bytes,
-    format_dropped_paths, format_shell_path, plan_click_to_cursor_bytes, shell_single_quote,
+    encode_primary_screen_cmd_shortcut, format_dropped_paths, format_shell_path,
+    plan_click_to_cursor_bytes, shell_single_quote,
 };
 pub use json::{
     JsonValue, MAX_CUSTOM_SPRITE_RGBA_BYTES, MAX_JSON_DEPTH, decode_base64, parse_json,
@@ -120,6 +122,13 @@ pub use power::{
     ClamshellBehavior, DEFAULT_KEEP_ALIVE_REASON, KeepAliveController, KeepAliveSummary,
     PowerAssertion, PowerAssertionHandle, PowerEnvironment, PowerSource,
     classify_clamshell_behavior, lid_safe_badge_label,
+};
+pub use prompt_edit::{
+    ClickCursorPlan, CursorSource, EffectiveCursor, PENDING_CURSOR_MOVE_TIMEOUT_MS,
+    PendingCursorMove, PendingCursorResolution, PromptRegion, PromptRegionLayer, PromptRowSpan,
+    PromptShellState, detect_active_prompt_region, detect_osc133_prompt_region,
+    detect_prompt_region, detect_tui_prompt_box_at, evaluate_pending_cursor_move,
+    locate_effective_cursor, plan_click_cursor_move, resolve_pending_cursor_move,
 };
 pub use runtime::{
     CockpitRuntime, PumpOutcome, TerminalFactory, WORKING_DIRECTORY_POLL_INTERVAL_MS,

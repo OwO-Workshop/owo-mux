@@ -25,13 +25,13 @@ use code_buddy_core::{
     TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command,
     apply_layout_to_runtime, apply_restored_session_metadata, artifact_kind_wire_name,
     capture_persisted_sessions, decode_working_directory_path, default_ambient_state_path,
-    default_sessions_state_path, execute_get_session_status, execute_list_sessions,
-    execute_read_terminal, execute_send_keys, execute_set_theme, extract_logical_line_at,
-    extract_word_at, file_url_to_renderable_path, format_dropped_paths, group_tickets,
-    is_renderable_artifact_path_candidate, is_safe_openable_url, is_ticket_sync_stale,
-    is_valid_agent_command, load_ambient_state, load_sessions_state, match_configured_repo_for_dir,
-    merge_repo_ticket_records, normalize_renderable_artifact_path, plan_worktree_dispatch,
-    resolve_active_session_repo, resolve_relative_artifact_path,
+    default_sessions_state_path, encode_primary_screen_cmd_shortcut, execute_get_session_status,
+    execute_list_sessions, execute_read_terminal, execute_send_keys, execute_set_theme,
+    extract_logical_line_at, extract_word_at, file_url_to_renderable_path, format_dropped_paths,
+    group_tickets, is_renderable_artifact_path_candidate, is_safe_openable_url,
+    is_ticket_sync_stale, is_valid_agent_command, load_ambient_state, load_sessions_state,
+    match_configured_repo_for_dir, merge_repo_ticket_records, normalize_renderable_artifact_path,
+    plan_worktree_dispatch, resolve_active_session_repo, resolve_relative_artifact_path,
     resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
     save_ambient_state_atomic, save_sessions_state_atomic, serialize_attention_result,
     serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
@@ -4546,6 +4546,7 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
+        self.runtime.cancel_pending_cursor_move();
         let active_id = self.runtime.controller().active_session_id();
         let had_open_overlay = self.has_open_overlay(active_id);
         let had_dismissible_state = had_open_overlay
@@ -4652,6 +4653,7 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
+        self.runtime.cancel_pending_cursor_move();
         let active_id = self.runtime.controller().active_session_id();
         let had_open_overlay = self.has_open_overlay(active_id);
         self.focus_terminal_from_pointer(window, cx);
@@ -4676,6 +4678,7 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
+        self.runtime.cancel_pending_cursor_move();
         let active_id = self.runtime.controller().active_session_id();
         let had_open_overlay = self.has_open_overlay(active_id);
         self.focus_terminal_from_pointer(window, cx);
@@ -5014,15 +5017,19 @@ impl CockpitShell {
         }
     }
 
-    /// Refreshes the active snapshot and dispatches safe click-to-position cursor arrows for `cell`.
+    /// Refreshes the active snapshot and dispatches safe immediate or 2-phase click-to-position cursor arrows for `cell`.
     fn dispatch_click_to_cursor(
         &mut self,
         cell: code_buddy_core::TerminalCellPoint,
         trigger: ClickCursorTrigger,
         cx: &mut Context<Self>,
     ) {
-        self.ensure_fresh_snapshot();
+        if !self.ensure_fresh_snapshot() {
+            cx.notify();
+            return;
+        }
         if let Some(snapshot) = self.cached_snapshot.as_deref() {
+            self.runtime.set_timestamp_ms(self.elapsed_ms());
             match self
                 .runtime
                 .click_to_position_active_cursor(cell, snapshot, trigger)
@@ -5030,6 +5037,9 @@ impl CockpitShell {
                 Ok(true) => {
                     self.last_error = None;
                     self.snapshot_dirty = true;
+                    if self.runtime.has_pending_cursor_move() {
+                        self.reschedule_deadline_timer_if_sooner(cx);
+                    }
                     cx.notify();
                 }
                 Ok(false) => {}
@@ -5265,6 +5275,7 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.runtime.cancel_pending_cursor_move();
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
 
@@ -5412,6 +5423,12 @@ impl CockpitShell {
             return;
         }
 
+        let dispatch_launcher_open = self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::Tickets)
+            && self.tickets.has_open_dispatch_launcher();
+
         if modifiers.platform {
             if self.handle_command_shortcut(
                 keystroke.key.as_str(),
@@ -5422,16 +5439,24 @@ impl CockpitShell {
                 cx,
             ) {
                 cx.stop_propagation();
+            } else if !self.is_artifact_input_focused()
+                && !dispatch_launcher_open
+                && !has_live_buddy_picker
+                && !self.has_open_overlay(self.runtime.controller().active_session_id())
+            {
+                let input = TerminalKeyInput {
+                    key: keystroke.key.clone(),
+                    key_char: keystroke.key_char.clone(),
+                    modifiers: to_key_modifiers(modifiers),
+                };
+                if encode_primary_screen_cmd_shortcut(&input, false).is_some() {
+                    self.send_terminal_key_input(&input, cx);
+                }
             }
             return;
         }
 
-        if self
-            .runtime
-            .controller()
-            .is_panel_visible(PanelSlot::Tickets)
-            && self.tickets.has_open_dispatch_launcher()
-        {
+        if dispatch_launcher_open {
             if !modifiers.control && !modifiers.alt && !modifiers.shift {
                 match keystroke.key.as_str() {
                     "enter" => {
@@ -5457,16 +5482,15 @@ impl CockpitShell {
         let input = TerminalKeyInput {
             key: keystroke.key.clone(),
             key_char: keystroke.key_char.clone(),
-            modifiers: KeyModifiers {
-                control: modifiers.control,
-                alt: modifiers.alt,
-                shift: modifiers.shift,
-                platform: modifiers.platform,
-            },
+            modifiers: to_key_modifiers(modifiers),
         };
+        self.send_terminal_key_input(&input, cx);
+    }
 
+    /// Writes a validated terminal keyboard input to the active Session, clearing selection and refreshing timers (`RULE-027`).
+    fn send_terminal_key_input(&mut self, input: &TerminalKeyInput, cx: &mut Context<Self>) {
         self.runtime.set_timestamp_ms(self.elapsed_ms());
-        match self.runtime.send_key_to_active(&input) {
+        match self.runtime.send_key_to_active(input) {
             Ok(true) => {
                 let cleared_error = self.last_error.take().is_some();
                 self.snapshot_dirty = true;
@@ -5631,6 +5655,7 @@ impl CockpitShell {
     /// Routes discrete line or smooth pixel scroll-wheel events to TUI wheel reporting (`64`/`65`),
     /// `DECSET 1007` (`ALT_SCROLL`) Up/Down arrows on the alternate screen, or local viewport scrollback.
     fn handle_scroll_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        self.runtime.cancel_pending_cursor_move();
         let delta_lines = match event.delta {
             ScrollDelta::Lines(point) => {
                 self.scroll_pixel_remainder = 0.0;
@@ -6410,6 +6435,7 @@ impl Render for CockpitShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, _window, cx| {
+                    shell.runtime.cancel_pending_cursor_move();
                     let mut changed = false;
                     if shell.keep_alive_popover_open {
                         shell.keep_alive_popover_open = false;
@@ -6439,6 +6465,7 @@ impl Render for CockpitShell {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|shell, _, _window, cx| {
+                    shell.runtime.cancel_pending_cursor_move();
                     let mut changed = false;
                     if shell.terminal_selection.dismiss_context_menu() {
                         changed = true;
