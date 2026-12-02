@@ -127,13 +127,16 @@ fn render_buddy_status_dot(
     )
 }
 
-/// Renders an animated Fitness Frenzy Buddy sprite at exact 1:1 Retina pixel scale with a corner status dot.
+/// Renders an animated Fitness Frenzy Buddy sprite at exact 1:1 Retina pixel scale with a corner status dot
+/// and click handler opening or toggling the floating Buddy character picker.
 fn render_inline_buddy_sprite(
     session_id: SessionId,
     status: SessionStatus,
     sprite_source: Option<ImageSource>,
     row_bg_hex: u32,
+    is_picker_target: bool,
     colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
 ) -> AnyElement {
     let sprite_element = match sprite_source {
         Some(source) => img(source)
@@ -143,9 +146,33 @@ fn render_inline_buddy_sprite(
     };
 
     div()
+        .id(SharedString::from(format!(
+            "sidebar-buddy-sprite-{}",
+            session_id.raw()
+        )))
         .relative()
         .flex_shrink_0()
         .size(px(BUDDY_SPRITE_LOGICAL_PX))
+        .rounded_md()
+        .cursor_pointer()
+        .when(is_picker_target, |el| {
+            el.bg(rgb(colors.bg_surface_active))
+                .border_1()
+                .border_color(rgb(colors.border_accent))
+        })
+        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                shell.toggle_buddy_character_picker(
+                    session_id,
+                    f32::from(event.position.y),
+                    window,
+                    cx,
+                );
+            }),
+        )
         .child(sprite_element)
         .child(render_buddy_status_dot(
             session_id, status, row_bg_hex, colors,
@@ -180,6 +207,7 @@ pub(crate) fn render_sidebar_panel(
     controller: &CockpitController,
     buddies_state: &mut BuddiesSliverState,
     active_rename: Option<&InlineSessionRename>,
+    active_picker_session_id: Option<SessionId>,
     now_ms: u64,
     keep_alive_props: KeepAlivePanelProps<'_>,
     ambient_props: AmbientFooterProps,
@@ -271,7 +299,9 @@ pub(crate) fn render_sidebar_panel(
                 session.status,
                 sprite_source,
                 row_bg_hex,
+                active_picker_session_id == Some(session_id),
                 colors,
+                cx,
             )
         } else {
             render_status_ring(session_id, session.status, colors)

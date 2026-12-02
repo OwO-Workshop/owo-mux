@@ -350,18 +350,19 @@ pub fn resolve_selected_copy_text(
     if text.is_empty() { None } else { Some(text) }
 }
 
-/// Clamps the right-click terminal context menu origin inside the active window viewport.
-pub fn clamp_context_menu_origin(
+/// Clamps a floating context menu origin with `menu_width` and `menu_height` inside the active window viewport (`RULE-027`).
+pub fn clamp_menu_origin(
     click_x: f32,
     click_y: f32,
+    menu_width: f32,
+    menu_height: f32,
     viewport_width: f32,
     viewport_height: f32,
 ) -> (f32, f32) {
-    let max_x = (viewport_width - TERMINAL_CONTEXT_MENU_WIDTH_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX)
+    let max_x = (viewport_width - menu_width - TERMINAL_CONTEXT_MENU_MARGIN_PX)
         .max(TERMINAL_CONTEXT_MENU_MARGIN_PX);
-    let max_y =
-        (viewport_height - TERMINAL_CONTEXT_MENU_HEIGHT_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX)
-            .max(TERMINAL_CONTEXT_MENU_MARGIN_PX);
+    let max_y = (viewport_height - menu_height - TERMINAL_CONTEXT_MENU_MARGIN_PX)
+        .max(TERMINAL_CONTEXT_MENU_MARGIN_PX);
     let clamped_x = if click_x.is_finite() {
         click_x.clamp(TERMINAL_CONTEXT_MENU_MARGIN_PX, max_x)
     } else {
@@ -373,6 +374,23 @@ pub fn clamp_context_menu_origin(
         TERMINAL_CONTEXT_MENU_MARGIN_PX
     };
     (clamped_x, clamped_y)
+}
+
+/// Clamps the right-click terminal context menu origin inside the active window viewport.
+pub fn clamp_context_menu_origin(
+    click_x: f32,
+    click_y: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> (f32, f32) {
+    clamp_menu_origin(
+        click_x,
+        click_y,
+        TERMINAL_CONTEXT_MENU_WIDTH_PX,
+        TERMINAL_CONTEXT_MENU_HEIGHT_PX,
+        viewport_width,
+        viewport_height,
+    )
 }
 
 /// Paints a `TerminalSnapshot` directly onto the GPUI Metal scene graph inside a strict clip mask.
@@ -811,5 +829,22 @@ mod tests {
         let (nan_x, nan_y) = clamp_context_menu_origin(f32::NAN, -20.0, 800.0, 600.0);
         assert_eq!(nan_x, TERMINAL_CONTEXT_MENU_MARGIN_PX);
         assert_eq!(nan_y, TERMINAL_CONTEXT_MENU_MARGIN_PX);
+    }
+
+    #[test]
+    fn clamp_menu_origin_respects_custom_menu_height_for_sidebar_context_menu() {
+        let (x, y) = clamp_menu_origin(
+            240.0,
+            840.0,
+            TERMINAL_CONTEXT_MENU_WIDTH_PX,
+            crate::theme::SIDEBAR_CONTEXT_MENU_HEIGHT_PX,
+            1360.0,
+            860.0,
+        );
+        assert_eq!(x, 240.0);
+        assert_eq!(
+            y,
+            860.0 - crate::theme::SIDEBAR_CONTEXT_MENU_HEIGHT_PX - TERMINAL_CONTEXT_MENU_MARGIN_PX
+        );
     }
 }
