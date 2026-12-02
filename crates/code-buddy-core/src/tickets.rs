@@ -35,16 +35,13 @@ pub const FALLBACK_BRANCH_SLUG: &str = "ticket";
 const MAX_DISPATCH_SESSION_TITLE_LEN: usize = 44;
 
 /// Maximum elapsed milliseconds during which a completed Ticket sync displays `"Updated just now"` (15 seconds avoids noisy 1 Hz timer repaints).
-pub const TICKET_SYNC_JUST_NOW_MAX_MS: u64 = 15_000;
+const TICKET_SYNC_JUST_NOW_MAX_MS: u64 = 15_000;
 
-/// Maximum elapsed milliseconds during which a completed Ticket sync displays `"Updated <1m ago"` (60 seconds).
-pub const TICKET_SYNC_UNDER_MINUTE_MAX_MS: u64 = 60_000;
-
-/// Milliseconds per minute used for coarse Ticket sync age buckets (`Updated Nm ago`).
-pub const TICKET_SYNC_MINUTE_MS: u64 = 60_000;
+/// Milliseconds per minute used for coarse Ticket sync age buckets (`<1m` boundary and `Updated Nm ago`).
+const TICKET_SYNC_MINUTE_MS: u64 = 60_000;
 
 /// Milliseconds per hour used for coarse Ticket sync age buckets (`Updated Nh ago`).
-pub const TICKET_SYNC_HOUR_MS: u64 = 3_600_000;
+const TICKET_SYNC_HOUR_MS: u64 = 3_600_000;
 
 /// Staleness threshold in milliseconds (>60 seconds) triggering one-shot Ticket auto-refresh on panel open, window focus, or stale `CurrentRepo` switch.
 pub const TICKET_SYNC_STALE_THRESHOLD_MS: u64 = 60_000;
@@ -68,15 +65,24 @@ pub enum TicketSyncPhase {
     #[default]
     Idle,
     /// Probing local/remote Session working directories to discover GitHub repositories.
-    DiscoveringRepos { target_count: usize },
+    DiscoveringRepos {
+        /// Number of directory targets queued for repository discovery.
+        target_count: usize,
+    },
     /// Progressively fetching open issues across multiple watched repositories.
     SyncingRepos {
+        /// Number of repositories completed so far in the current sweep.
         completed: usize,
+        /// Total number of repositories scheduled in the current sweep.
         total: usize,
+        /// Repository currently being fetched, if one is active.
         current_repo: Option<RepoSlug>,
     },
     /// Fetching open issues for a single active repository (for example on `CurrentRepo` switch).
-    SyncingRepo { repo: RepoSlug },
+    SyncingRepo {
+        /// Repository whose open issues are currently being fetched.
+        repo: RepoSlug,
+    },
 }
 
 impl TicketSyncPhase {
@@ -133,16 +139,6 @@ impl TicketSyncErrorKind {
             Self::Other => "Sync failed",
         }
     }
-
-    /// Lowercase wire identifier for machine-readable reporting (`PROG-012`).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::RateLimited => "rate_limited",
-            Self::AuthRequired => "auth_required",
-            Self::Network => "network",
-            Self::Other => "other",
-        }
-    }
 }
 
 /// Classifies a raw Ticket sync error message into a concise `TicketSyncErrorKind`.
@@ -166,7 +162,10 @@ pub fn classify_ticket_sync_error(error_message: &str) -> TicketSyncErrorKind {
     {
         return TicketSyncErrorKind::AuthRequired;
     }
-    if lower.contains("could not resolve host")
+    if lower.contains("error connecting to")
+        || lower.contains("check your internet connection")
+        || lower.contains("context deadline exceeded")
+        || lower.contains("could not resolve host")
         || lower.contains("no such host")
         || lower.contains("temporary failure in name resolution")
         || lower.contains("connection refused")
@@ -178,7 +177,9 @@ pub fn classify_ticket_sync_error(error_message: &str) -> TicketSyncErrorKind {
         || lower.contains("failed to connect")
         || lower.contains("tls handshake")
         || lower.contains("broken pipe")
-        || lower.contains("offline")
+        || lower.contains("you are offline")
+        || lower.contains("appears to be offline")
+        || lower.contains("network offline")
     {
         return TicketSyncErrorKind::Network;
     }
@@ -199,6 +200,8 @@ pub enum RelativeSyncAgeBucket {
 }
 
 /// Computes the coarse relative sync age bucket from monotonic timestamps (`last_synced_at_ms`, `now_ms`).
+///
+/// Deliberately clamps `now_ms < last_synced_at_ms` to `0` (`JustNow`) via `saturating_sub` (`PROG-072`).
 pub const fn relative_sync_age_bucket(
     last_synced_at_ms: u64,
     now_ms: u64,
@@ -206,7 +209,7 @@ pub const fn relative_sync_age_bucket(
     let elapsed_ms = now_ms.saturating_sub(last_synced_at_ms);
     if elapsed_ms < TICKET_SYNC_JUST_NOW_MAX_MS {
         RelativeSyncAgeBucket::JustNow
-    } else if elapsed_ms < TICKET_SYNC_UNDER_MINUTE_MAX_MS {
+    } else if elapsed_ms < TICKET_SYNC_MINUTE_MS {
         RelativeSyncAgeBucket::UnderMinute
     } else if elapsed_ms < TICKET_SYNC_HOUR_MS {
         RelativeSyncAgeBucket::Minutes(elapsed_ms / TICKET_SYNC_MINUTE_MS)
@@ -226,12 +229,14 @@ pub fn format_relative_sync_age(last_synced_at_ms: u64, now_ms: u64) -> String {
 }
 
 /// Returns the next monotonic millisecond timestamp when `format_relative_sync_age(last_synced_at_ms, t)` will change buckets.
+///
+/// Deliberately clamps arithmetic at `0` / `u64::MAX` via saturating ops so extreme timestamps never overflow (`PROG-072`).
 pub const fn next_relative_age_boundary_ms(last_synced_at_ms: u64, now_ms: u64) -> u64 {
     let elapsed_ms = now_ms.saturating_sub(last_synced_at_ms);
     let next_offset_ms = if elapsed_ms < TICKET_SYNC_JUST_NOW_MAX_MS {
         TICKET_SYNC_JUST_NOW_MAX_MS
-    } else if elapsed_ms < TICKET_SYNC_UNDER_MINUTE_MAX_MS {
-        TICKET_SYNC_UNDER_MINUTE_MAX_MS
+    } else if elapsed_ms < TICKET_SYNC_MINUTE_MS {
+        TICKET_SYNC_MINUTE_MS
     } else if elapsed_ms < TICKET_SYNC_HOUR_MS {
         let next_minute = (elapsed_ms / TICKET_SYNC_MINUTE_MS).saturating_add(1);
         next_minute.saturating_mul(TICKET_SYNC_MINUTE_MS)
@@ -243,6 +248,8 @@ pub const fn next_relative_age_boundary_ms(last_synced_at_ms: u64, now_ms: u64) 
 }
 
 /// Returns `true` when `last_synced_at_ms` is absent or at least `threshold_ms` older than `now_ms`.
+///
+/// Deliberately clamps `now_ms < synced_at_ms` to `0` via `saturating_sub` (`PROG-072`).
 pub const fn is_ticket_sync_stale(
     last_synced_at_ms: Option<u64>,
     now_ms: u64,
@@ -300,10 +307,13 @@ pub struct TicketsStatusBarView {
 }
 
 /// Projects live Tickets sync phase, age, scope, and errors into a pure `TicketsStatusBarView`.
+///
+/// Deliberately clamps `completed + 1` to `total` via `saturating_add` for 1-based step display (`PROG-072`).
 pub fn project_tickets_status_bar(input: &TicketsStatusBarInput<'_>) -> TicketsStatusBarView {
     if input.phase.is_syncing() {
-        let frame_step = (input.now_ms / TICKET_SPINNER_FRAME_DURATION_MS) as usize;
-        let spinner_glyph = TICKET_SPINNER_FRAMES[frame_step % TICKET_SPINNER_FRAMES.len()];
+        let frame_index = ((input.now_ms / TICKET_SPINNER_FRAME_DURATION_MS)
+            % (TICKET_SPINNER_FRAMES.len() as u64)) as usize;
+        let spinner_glyph = TICKET_SPINNER_FRAMES[frame_index];
         let label = match input.phase {
             TicketSyncPhase::Idle => String::new(),
             TicketSyncPhase::DiscoveringRepos { .. } => "Discovering repos…".to_string(),
@@ -377,7 +387,7 @@ pub fn project_tickets_status_bar(input: &TicketsStatusBarInput<'_>) -> TicketsS
 /// Computes the next monotonic millisecond wakeup deadline for the Tickets status bar and 5-minute visible auto-refresh.
 ///
 /// Strictly returns `None` whenever `!window_is_active || !tickets_visible` so occluded or hidden Tickets
-/// cause zero background wakeups (`#69`).
+/// cause zero background wakeups (`#69`). Deliberately clamps deadlines at `u64::MAX` via saturating ops (`PROG-072`).
 pub const fn tickets_next_deadline_ms(
     window_is_active: bool,
     tickets_visible: bool,

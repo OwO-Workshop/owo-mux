@@ -203,15 +203,34 @@ impl TicketsPanelState {
         generation
     }
 
-    /// Recomputes `loading` from full refresh, per-repo auto-fetch, and active-session lookup state.
+    /// Recomputes `loading` and non-sweep `sync_phase` from full refresh, per-repo auto-fetch, and active-session lookup state.
     pub(crate) fn update_loading_flag(&mut self, active_lookup_key: Option<&(HostId, String)>) {
         let active_lookup_in_flight =
             active_lookup_key.is_some_and(|key| self.in_flight_dir_lookups.contains(key));
+        let discovering_current_repo = self.filter == TicketFilter::CurrentRepo
+            && self.current_repo.is_none()
+            && active_lookup_in_flight;
         self.loading = self.refresh_in_flight
             || !self.in_flight_repo_fetches.is_empty()
-            || (self.filter == TicketFilter::CurrentRepo
-                && self.current_repo.is_none()
-                && active_lookup_in_flight);
+            || discovering_current_repo;
+        if !self.refresh_in_flight {
+            self.sync_phase = if let Some(repo) = self.in_flight_repo_fetches.iter().next().cloned()
+            {
+                TicketSyncPhase::SyncingRepo { repo }
+            } else if discovering_current_repo {
+                TicketSyncPhase::DiscoveringRepos { target_count: 1 }
+            } else {
+                TicketSyncPhase::Idle
+            };
+        }
+    }
+
+    /// Returns `true` when at least one configured or discovered repository is watched without heap allocations.
+    pub(crate) fn has_watched_repos(&self) -> bool {
+        !self.config.watched_repos.is_empty()
+            || !self.local_discovered_repo_paths.is_empty()
+            || !self.discovered_repos.is_empty()
+            || self.current_repo.is_some()
     }
 
     /// Returns `true` while any discovery, sweep, or single-repo Ticket fetch is active.
@@ -224,7 +243,9 @@ impl TicketsPanelState {
         self.fetched_repos.insert(repo.clone());
         self.repo_last_synced_ms.insert(repo.clone(), now_ms);
         self.last_synced_at_ms = Some(now_ms);
-        self.last_status_age_bucket = Some(RelativeSyncAgeBucket::JustNow);
+        if self.filter != TicketFilter::CurrentRepo || self.current_repo.as_ref() == Some(repo) {
+            self.last_status_age_bucket = Some(RelativeSyncAgeBucket::JustNow);
+        }
     }
 
     /// Returns the effective last-synced monotonic timestamp for the active scope (`CurrentRepo` uses that repo's timestamp).
@@ -1262,10 +1283,16 @@ mod tests {
         state.in_flight_dir_lookups.insert(active_key.clone());
         state.update_loading_flag(Some(&active_key));
         assert!(state.loading);
+        assert_eq!(
+            state.sync_phase,
+            TicketSyncPhase::DiscoveringRepos { target_count: 1 }
+        );
 
         state.current_repo = Some(RepoSlug::parse("constdecimalserrno/a")?);
         state.update_loading_flag(Some(&active_key));
         assert!(!state.loading);
+        assert_eq!(state.sync_phase, TicketSyncPhase::Idle);
+        assert!(state.has_watched_repos());
         Ok(())
     }
 
@@ -1329,6 +1356,14 @@ mod tests {
 
         state.status_error = Some("rate limit exceeded".into());
         assert!(!state.poll_status_bar_changed_if_visible(true, true, 121_000));
+
+        let other_repo = RepoSlug::parse("constdecimalserrno/other")?;
+        state.status_error = None;
+        state.filter = TicketFilter::CurrentRepo;
+        state.current_repo = Some(repo);
+        assert!(state.poll_status_bar_changed_if_visible(true, true, 61_000));
+        state.record_repo_synced(&other_repo, 62_000);
+        assert!(!state.poll_status_bar_changed_if_visible(true, true, 62_500));
         Ok(())
     }
 }

@@ -27,8 +27,8 @@ pub(crate) use buddies_sliver::{
 pub(crate) use sidebar::render_sidebar_panel;
 pub(crate) use tickets::{TicketsPanelState, render_tickets_tab_content};
 
-/// Diameter in logical pixels of the live active-artifact indicator dot on the Artifacts tab pill (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
-const ARTIFACT_ACTIVE_DOT_PX: f32 = 6.0;
+/// Diameter in logical pixels of the status indicator dot on right-drawer tab pills (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
+const DRAWER_TAB_INDICATOR_DOT_PX: f32 = 6.0;
 
 /// Converts validated logical `WebViewBounds` into a `wry::Rect` shared by docked `WKWebView` hosts (`RULE-027`).
 pub(super) fn to_wry_rect(bounds: WebViewBounds) -> Rect {
@@ -338,7 +338,7 @@ fn render_drawer_tab_button(
         .when_some(indicator_dot_color, |el, dot_color| {
             el.child(
                 div()
-                    .size(px(ARTIFACT_ACTIVE_DOT_PX))
+                    .size(px(DRAWER_TAB_INDICATOR_DOT_PX))
                     .rounded_full()
                     .bg(rgb(dot_color)),
             )

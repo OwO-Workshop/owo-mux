@@ -972,9 +972,27 @@ fn classify_ticket_sync_error_distinguishes_rate_limit_auth_network_and_other() 
         classify_ticket_sync_error("fatal: unable to access: Could not resolve host: github.com"),
         TicketSyncErrorKind::Network
     );
+    assert_eq!(
+        classify_ticket_sync_error(
+            "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com"
+        ),
+        TicketSyncErrorKind::Network
+    );
+    assert_eq!(
+        classify_ticket_sync_error(
+            "Get https://api.github.com/repos/a/b/issues: context deadline exceeded"
+        ),
+        TicketSyncErrorKind::Network
+    );
 
     assert_eq!(
         classify_ticket_sync_error("HTTP 500: Internal Server Error"),
+        TicketSyncErrorKind::Other
+    );
+    assert_eq!(
+        classify_ticket_sync_error(
+            "gh list_open owner/offline-notes: HTTP 500 Internal Server Error"
+        ),
         TicketSyncErrorKind::Other
     );
     assert_eq!(

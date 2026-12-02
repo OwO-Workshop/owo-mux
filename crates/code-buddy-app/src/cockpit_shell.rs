@@ -28,14 +28,14 @@ use code_buddy_core::{
     extract_logical_line_at, extract_word_at, format_dropped_paths, group_tickets,
     is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command, load_ambient_state,
     load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
-    merge_watched_repos, plan_worktree_dispatch, resolve_active_session_repo,
-    resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
-    save_ambient_state_atomic, save_sessions_state_atomic, serialize_attention_result,
-    serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
-    serialize_dispatch_launcher_payload, serialize_dispatch_result, serialize_keep_alive_payload,
-    serialize_layout_payload, serialize_panels_payload, serialize_tickets_payload,
-    serialize_tickets_state_payload, session_id_to_json, should_auto_refresh_visible_tickets,
-    take_matching_persisted_remote, tickets_next_deadline_ms,
+    plan_worktree_dispatch, resolve_active_session_repo, resolve_restored_working_directory,
+    resolve_smart_copy_target, resolve_target_session_id, save_ambient_state_atomic,
+    save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
+    serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
+    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
+    serialize_panels_payload, serialize_tickets_payload, serialize_tickets_state_payload,
+    session_id_to_json, should_auto_refresh_visible_tickets, take_matching_persisted_remote,
+    tickets_next_deadline_ms,
 };
 use gpui::{
     AnyElement, AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
@@ -629,7 +629,7 @@ impl CockpitShell {
             &self.tickets.sync_phase,
             self.tickets.effective_last_synced_at_ms(),
             self.tickets.status_error.is_some(),
-            !self.tickets.watched_repos().is_empty(),
+            self.tickets.has_watched_repos(),
             now_ms,
         );
         compute_next_shell_deadline_ms(
@@ -718,7 +718,7 @@ impl CockpitShell {
             &self.tickets.sync_phase,
             self.tickets.effective_last_synced_at_ms(),
             self.tickets.status_error.is_some(),
-            !self.tickets.watched_repos().is_empty(),
+            self.tickets.has_watched_repos(),
             now_ms,
         ) {
             self.refresh_tickets(cx);
@@ -2291,6 +2291,7 @@ impl CockpitShell {
             if let Err(err) = claim_result {
                 let _ = this.update(cx, |shell, cx| {
                     shell.tickets.status_error = Some(format!("Claim failed: {err}"));
+                    shell.reschedule_deadline_timer(cx);
                     cx.notify();
                 });
             }
@@ -3068,7 +3069,7 @@ impl CockpitShell {
             || self.tickets.refresh_in_flight
             || !self.tickets.in_flight_repo_fetches.is_empty()
             || self.tickets.status_error.is_some()
-            || self.tickets.watched_repos().is_empty()
+            || !self.tickets.has_watched_repos()
         {
             return;
         }
@@ -3091,12 +3092,22 @@ impl CockpitShell {
         let sweep_generation = self.tickets.refresh_sweep_generation;
         let discovery_targets = self.collect_discovery_targets();
         let repo_paths = self.tickets.config.repo_paths.clone();
-        let pinned_repos = self.tickets.config.watched_repos.clone();
-        let cached_discovered: Vec<RepoSlug> = self.tickets.watched_repos();
-        let initial_watched = merge_watched_repos(&pinned_repos, &cached_discovered);
+        let initial_watched = self.tickets.watched_repos();
+        self.tickets.refreshing_repos.clear();
+        self.tickets.status_error = None;
+
+        if discovery_targets.is_empty() && initial_watched.is_empty() {
+            self.tickets.refresh_task = None;
+            self.tickets.refresh_in_flight = false;
+            let active_key = self.active_session_lookup_key();
+            self.tickets.update_loading_flag(active_key.as_ref());
+            self.reschedule_deadline_timer(cx);
+            cx.notify();
+            return;
+        }
+
         let mut repo_generations: HashMap<RepoSlug, u64> =
             HashMap::with_capacity(initial_watched.len());
-        self.tickets.refreshing_repos.clear();
         for repo in &initial_watched {
             self.tickets.refreshing_repos.insert(repo.clone());
             let generation = self.tickets.bump_repo_fetch_generation(repo);
@@ -3105,19 +3116,16 @@ impl CockpitShell {
         let source = self.tickets.source.clone();
 
         self.tickets.refresh_in_flight = true;
-        self.tickets.status_error = None;
         self.tickets.sync_phase = if !discovery_targets.is_empty() {
             TicketSyncPhase::DiscoveringRepos {
                 target_count: discovery_targets.len(),
             }
-        } else if let Some(first_repo) = initial_watched.first() {
+        } else {
             TicketSyncPhase::SyncingRepos {
                 completed: 0,
                 total: initial_watched.len(),
-                current_repo: Some(first_repo.clone()),
+                current_repo: initial_watched.first().cloned(),
             }
-        } else {
-            TicketSyncPhase::DiscoveringRepos { target_count: 0 }
         };
         let active_key = self.active_session_lookup_key();
         self.tickets.update_loading_flag(active_key.as_ref());
@@ -3208,37 +3216,18 @@ impl CockpitShell {
                         .or_insert_with(|| shell.tickets.bump_repo_fetch_generation(repo));
                 }
 
-                if watched_repos.is_empty() {
-                    shell.tickets.refresh_in_flight = false;
-                    shell.tickets.refreshing_repos.clear();
-                    shell.tickets.sync_phase = shell
-                        .tickets
-                        .in_flight_repo_fetches
-                        .iter()
-                        .next()
-                        .cloned()
-                        .map_or(TicketSyncPhase::Idle, |repo| TicketSyncPhase::SyncingRepo {
-                            repo,
-                        });
+                if !watched_repos.is_empty() {
+                    shell.tickets.sync_phase = TicketSyncPhase::SyncingRepos {
+                        completed: 0,
+                        total: watched_repos.len(),
+                        current_repo: watched_repos.first().cloned(),
+                    };
                     shell.sync_active_session_repo_inner(false, false, cx);
-                    shell.sync_tickets_to_controller();
                     let active_key = shell.active_session_lookup_key();
                     shell.tickets.update_loading_flag(active_key.as_ref());
-                    shell.reschedule_deadline_timer(cx);
+                    shell.reschedule_deadline_timer_if_sooner(cx);
                     cx.notify();
-                    return None;
                 }
-
-                shell.tickets.sync_phase = TicketSyncPhase::SyncingRepos {
-                    completed: 0,
-                    total: watched_repos.len(),
-                    current_repo: watched_repos.first().cloned(),
-                };
-                shell.sync_active_session_repo_inner(false, false, cx);
-                let active_key = shell.active_session_lookup_key();
-                shell.tickets.update_loading_flag(active_key.as_ref());
-                shell.reschedule_deadline_timer_if_sooner(cx);
-                cx.notify();
                 Some((watched_repos, repo_generations))
             });
 
@@ -3277,12 +3266,14 @@ impl CockpitShell {
                                 );
                                 shell.sync_tickets_to_controller();
                             }
+                            shell.tickets.refreshing_repos.remove(repo);
                         }
                         Err(err) => {
-                            errors.push(err.to_string());
+                            if !is_stale {
+                                errors.push(err.to_string());
+                            }
                         }
                     }
-                    shell.tickets.refreshing_repos.remove(repo);
                     if let Some(upcoming_repo) = next_repo {
                         shell.tickets.sync_phase = TicketSyncPhase::SyncingRepos {
                             completed: index + 1,
@@ -3310,15 +3301,6 @@ impl CockpitShell {
                 shell.tickets.refresh_in_flight = false;
                 shell.tickets.refreshing_repos.clear();
                 shell.tickets.status_error = combined_error;
-                shell.tickets.sync_phase = shell
-                    .tickets
-                    .in_flight_repo_fetches
-                    .iter()
-                    .next()
-                    .cloned()
-                    .map_or(TicketSyncPhase::Idle, |repo| TicketSyncPhase::SyncingRepo {
-                        repo,
-                    });
                 // Do not auto-retry repos/probes immediately after a refresh pass (prevents retry storms on failure).
                 shell.sync_active_session_repo_inner(false, false, cx);
                 shell.sync_tickets_to_controller();
@@ -3565,6 +3547,7 @@ impl CockpitShell {
         );
 
         let previous_current_repo = self.tickets.current_repo.clone();
+        let previous_syncing = self.tickets.sync_phase.is_syncing();
         match resolution {
             ActiveRepoResolution::Resolved(Some(repo)) => {
                 let repo_changed = previous_current_repo.as_ref() != Some(&repo);
@@ -3606,7 +3589,9 @@ impl CockpitShell {
         }
         let active_key = self.active_session_lookup_key();
         self.tickets.update_loading_flag(active_key.as_ref());
-        if self.tickets.current_repo != previous_current_repo {
+        if self.tickets.current_repo != previous_current_repo
+            || self.tickets.sync_phase.is_syncing() != previous_syncing
+        {
             self.reschedule_deadline_timer(cx);
         }
     }
@@ -3680,6 +3665,7 @@ impl CockpitShell {
                 }
                 let active_key = shell.active_session_lookup_key();
                 shell.tickets.update_loading_flag(active_key.as_ref());
+                shell.reschedule_deadline_timer(cx);
                 cx.notify();
             });
         })
@@ -3692,9 +3678,6 @@ impl CockpitShell {
             return;
         }
         let generation = self.tickets.bump_repo_fetch_generation(&repo);
-        if !self.tickets.refresh_in_flight {
-            self.tickets.sync_phase = TicketSyncPhase::SyncingRepo { repo: repo.clone() };
-        }
         let active_key = self.active_session_lookup_key();
         self.tickets.update_loading_flag(active_key.as_ref());
         self.reschedule_deadline_timer_if_sooner(cx);
@@ -3730,21 +3713,13 @@ impl CockpitShell {
                         }
                     }
                     Err(err) => {
-                        if is_active_repo && !shell.tickets.refresh_in_flight {
+                        if is_current_generation
+                            && is_active_repo
+                            && !shell.tickets.refresh_in_flight
+                        {
                             shell.tickets.status_error = Some(err.to_string());
                         }
                     }
-                }
-                if !shell.tickets.refresh_in_flight {
-                    shell.tickets.sync_phase = shell
-                        .tickets
-                        .in_flight_repo_fetches
-                        .iter()
-                        .next()
-                        .cloned()
-                        .map_or(TicketSyncPhase::Idle, |next_repo| {
-                            TicketSyncPhase::SyncingRepo { repo: next_repo }
-                        });
                 }
                 let active_key = shell.active_session_lookup_key();
                 shell.tickets.update_loading_flag(active_key.as_ref());
@@ -5136,11 +5111,17 @@ impl CockpitShell {
                 self.sidebar_rename = None;
             } else {
                 if modifiers.platform {
-                    if modifiers.shift
-                        && !modifiers.control
-                        && !modifiers.alt
-                        && keystroke.key.eq_ignore_ascii_case("r")
-                    {
+                    if is_refresh_tickets_shortcut(
+                        keystroke.key.as_str(),
+                        KeyModifiers {
+                            control: modifiers.control,
+                            alt: modifiers.alt,
+                            shift: modifiers.shift,
+                            platform: modifiers.platform,
+                        },
+                        false,
+                        true,
+                    ) {
                         self.refresh_tickets(cx);
                         cx.stop_propagation();
                         return;
@@ -5426,9 +5407,7 @@ impl CockpitShell {
                 platform: true,
             },
             self.is_tickets_visible(),
-            self.is_artifact_input_focused()
-                || self.tickets.has_open_dispatch_launcher()
-                || self.sidebar_rename.is_some(),
+            self.is_artifact_input_focused() || self.tickets.has_open_dispatch_launcher(),
         ) {
             self.refresh_tickets(cx);
             return true;
