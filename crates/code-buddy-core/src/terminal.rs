@@ -1,6 +1,14 @@
 use crate::domain::SessionTelemetry;
 use crate::error::CoreError;
 #[cfg(any(test, feature = "sim"))]
+use crate::input::{
+    TerminalMouseAction, TerminalMouseButton, TerminalMouseFormat, TerminalMouseTrackingMode,
+    encode_mouse_event_pure,
+};
+use crate::input::{TerminalMouseEvent, TerminalMouseSurface};
+#[cfg(any(test, feature = "sim"))]
+use crate::selection::TerminalCellPoint;
+#[cfg(any(test, feature = "sim"))]
 use crate::state_detector::OscSignalScanner;
 
 /// Default foreground color for unstyled terminal cells (soft off-white).
@@ -135,6 +143,18 @@ pub struct TerminalCellStyle {
     pub invisible: bool,
 }
 
+/// Semantic content classification of a terminal cell from OSC 133 shell integration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CellSemanticContent {
+    /// Regular command output or unmarked cell.
+    #[default]
+    Output,
+    /// User-editable command input cell (following OSC 133;B).
+    Input,
+    /// Non-editable shell prompt cell (between OSC 133;A and OSC 133;B).
+    Prompt,
+}
+
 /// A single cell in a terminal viewport snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalCell {
@@ -143,6 +163,8 @@ pub struct TerminalCell {
     pub style: TerminalCellStyle,
     /// Display column width: `1` for narrow, `2` for wide CJK/emoji lead cell, `0` for spacer continuation.
     pub display_width: u8,
+    /// OSC 133 semantic content classification (`Output`, `Input`, or `Prompt`).
+    pub semantic_content: CellSemanticContent,
 }
 
 impl TerminalCell {
@@ -160,6 +182,7 @@ impl TerminalCell {
                 invisible: false,
             },
             display_width: 1,
+            semantic_content: CellSemanticContent::Output,
         }
     }
 }
@@ -310,6 +333,47 @@ pub trait TerminalBackend {
     /// Returns whether focus event reporting (`DECSET 1004`) is active.
     fn focus_reporting_enabled(&self) -> Result<bool, CoreError>;
 
+    /// Returns whether any DECSET mouse tracking mode (`9`, `1000`, `1002`, `1003`) is active.
+    fn mouse_tracking_enabled(&self) -> Result<bool, CoreError> {
+        Ok(false)
+    }
+
+    /// Returns whether the alternate screen buffer (`47`, `1047`, `1049`) is currently active.
+    fn active_screen_is_alternate(&self) -> Result<bool, CoreError> {
+        Ok(false)
+    }
+
+    /// Returns whether the viewport is pinned to the active area (not scrolled into scrollback).
+    fn viewport_is_active(&self) -> Result<bool, CoreError> {
+        Ok(true)
+    }
+
+    /// Returns whether the cursor is currently in an OSC 133 shell prompt or input area.
+    fn cursor_at_prompt(&self) -> Result<bool, CoreError> {
+        Ok(false)
+    }
+
+    /// Returns whether the cursor has a pending soft-wrap at the right margin (next print wraps).
+    fn cursor_pending_wrap(&self) -> Result<bool, CoreError> {
+        Ok(false)
+    }
+
+    /// Returns whether alternate-scroll mode (`DECSET 1007`) is active.
+    fn alt_scroll_enabled(&self) -> Result<bool, CoreError> {
+        Ok(false)
+    }
+
+    /// Encodes a mouse event into VT escape bytes for the terminal's active mouse protocol.
+    ///
+    /// Returns an empty `Vec` when mouse tracking is disabled or ignores the event.
+    fn encode_mouse_event(
+        &mut self,
+        _event: &TerminalMouseEvent,
+        _surface: TerminalMouseSurface,
+    ) -> Result<Vec<u8>, CoreError> {
+        Ok(Vec::new())
+    }
+
     /// Extracts trimmed visible text lines from the current viewport snapshot.
     fn visible_text(&mut self) -> Result<String, CoreError> {
         let snapshot = self.snapshot()?;
@@ -375,12 +439,26 @@ pub struct SimTerminalBackend {
     grid: Vec<TerminalRow>,
     cursor_col: u16,
     cursor_row: u16,
+    cursor_visible: bool,
     pending_wrap: bool,
     events: Vec<TerminalEvent>,
     signal_scanner: OscSignalScanner,
     bracketed_paste: bool,
     application_cursor_keys: bool,
     focus_reporting: bool,
+    mouse_tracking_mode: TerminalMouseTrackingMode,
+    mouse_format: TerminalMouseFormat,
+    alt_scroll: bool,
+    alternate_screen: bool,
+    scrollback_offset: usize,
+    current_semantic_content: CellSemanticContent,
+    last_mouse_motion_report: Option<(
+        TerminalCellPoint,
+        Option<TerminalMouseButton>,
+        bool,
+        bool,
+        bool,
+    )>,
 }
 
 #[cfg(any(test, feature = "sim"))]
@@ -393,12 +471,20 @@ impl SimTerminalBackend {
             grid,
             cursor_col: 0,
             cursor_row: 0,
+            cursor_visible: true,
             pending_wrap: false,
             events: Vec::new(),
             signal_scanner: OscSignalScanner::new(),
             bracketed_paste: false,
             application_cursor_keys: false,
             focus_reporting: false,
+            mouse_tracking_mode: TerminalMouseTrackingMode::None,
+            mouse_format: TerminalMouseFormat::X10,
+            alt_scroll: false,
+            alternate_screen: false,
+            scrollback_offset: 0,
+            current_semantic_content: CellSemanticContent::Output,
+            last_mouse_motion_report: None,
         }
     }
 
@@ -456,6 +542,7 @@ impl SimTerminalBackend {
             } else {
                 ch.to_string()
             };
+            cell.semantic_content = self.current_semantic_content;
         }
         // Saturate at u16::MAX before comparing against self.size.cols().
         let next_col = self.cursor_col.saturating_add(1);
@@ -466,7 +553,7 @@ impl SimTerminalBackend {
         }
     }
 
-    /// Updates tracked DEC private modes (`?1`, `?1004`, `?2004`) from a CSI parameter slice.
+    /// Updates tracked DEC private modes (cursor, focus, paste, screen, mouse, alt-scroll) from a CSI parameter slice.
     fn apply_dec_private_modes(&mut self, params: &[u8], enabled: bool) {
         let Some(rest) = params.strip_prefix(b"?") else {
             return;
@@ -477,11 +564,51 @@ impl SimTerminalBackend {
         for mode in list.split(';') {
             match mode {
                 "1" => self.application_cursor_keys = enabled,
+                "9" => {
+                    self.update_mouse_tracking_mode(TerminalMouseTrackingMode::X10, enabled);
+                }
+                "25" => self.cursor_visible = enabled,
+                "47" | "1047" | "1049" => {
+                    self.alternate_screen = enabled;
+                    if enabled {
+                        self.scrollback_offset = 0;
+                    }
+                }
+                "1000" => {
+                    self.update_mouse_tracking_mode(TerminalMouseTrackingMode::Normal, enabled);
+                }
+                "1002" => {
+                    self.update_mouse_tracking_mode(
+                        TerminalMouseTrackingMode::ButtonEvent,
+                        enabled,
+                    );
+                }
+                "1003" => {
+                    self.update_mouse_tracking_mode(TerminalMouseTrackingMode::AnyEvent, enabled);
+                }
                 "1004" => self.focus_reporting = enabled,
+                "1006" => {
+                    self.mouse_format = if enabled {
+                        TerminalMouseFormat::Sgr
+                    } else {
+                        TerminalMouseFormat::X10
+                    };
+                }
+                "1007" => self.alt_scroll = enabled,
                 "2004" => self.bracketed_paste = enabled,
                 _ => {}
             }
         }
+    }
+
+    /// Transitions the simulated mouse tracking mode and clears motion deduplication state.
+    fn update_mouse_tracking_mode(&mut self, mode: TerminalMouseTrackingMode, enabled: bool) {
+        if enabled {
+            self.mouse_tracking_mode = mode;
+        } else if self.mouse_tracking_mode == mode {
+            self.mouse_tracking_mode = TerminalMouseTrackingMode::None;
+        }
+        self.last_mouse_motion_report = None;
     }
 }
 
@@ -560,6 +687,24 @@ impl TerminalBackend for SimTerminalBackend {
                                     if let Some(clipboard_text) = parse_osc52_write_payload(value) {
                                         self.events
                                             .push(TerminalEvent::ClipboardWrite(clipboard_text));
+                                    }
+                                }
+                                "133" => {
+                                    let kind = value.split(';').next().unwrap_or("");
+                                    match kind {
+                                        "A" => {
+                                            self.current_semantic_content =
+                                                CellSemanticContent::Prompt;
+                                        }
+                                        "B" => {
+                                            self.current_semantic_content =
+                                                CellSemanticContent::Input;
+                                        }
+                                        "C" | "D" => {
+                                            self.current_semantic_content =
+                                                CellSemanticContent::Output;
+                                        }
+                                        _ => {}
                                     }
                                 }
                                 _ => {}
@@ -671,6 +816,7 @@ impl TerminalBackend for SimTerminalBackend {
         self.size = size;
         self.grid = new_grid;
         self.pending_wrap = false;
+        self.last_mouse_motion_report = None;
         // Clamp cursor into the resized viewport bounds.
         self.cursor_col = self.cursor_col.min(size.cols().saturating_sub(1));
         self.cursor_row = self.cursor_row.min(size.rows().saturating_sub(1));
@@ -689,13 +835,26 @@ impl TerminalBackend for SimTerminalBackend {
             cursor: TerminalCursor {
                 col: self.cursor_col,
                 row: self.cursor_row,
-                visible: true,
+                visible: self.cursor_visible,
             },
             palette: TerminalPalette::default(),
         })
     }
 
-    fn scroll_viewport(&mut self, _scroll: TerminalScroll) -> Result<(), CoreError> {
+    fn scroll_viewport(&mut self, scroll: TerminalScroll) -> Result<(), CoreError> {
+        match scroll {
+            TerminalScroll::Top => self.scrollback_offset = self.scrollback_offset.max(1),
+            TerminalScroll::Bottom => self.scrollback_offset = 0,
+            TerminalScroll::Delta(delta) if delta < 0 => {
+                self.scrollback_offset =
+                    self.scrollback_offset.saturating_add(delta.unsigned_abs());
+            }
+            TerminalScroll::Delta(delta) if delta > 0 => {
+                self.scrollback_offset =
+                    self.scrollback_offset.saturating_sub(delta.unsigned_abs());
+            }
+            TerminalScroll::Delta(_) => {}
+        }
         Ok(())
     }
 
@@ -713,6 +872,72 @@ impl TerminalBackend for SimTerminalBackend {
 
     fn focus_reporting_enabled(&self) -> Result<bool, CoreError> {
         Ok(self.focus_reporting)
+    }
+
+    fn mouse_tracking_enabled(&self) -> Result<bool, CoreError> {
+        Ok(self.mouse_tracking_mode != TerminalMouseTrackingMode::None)
+    }
+
+    fn active_screen_is_alternate(&self) -> Result<bool, CoreError> {
+        Ok(self.alternate_screen)
+    }
+
+    fn viewport_is_active(&self) -> Result<bool, CoreError> {
+        Ok(self.scrollback_offset == 0)
+    }
+
+    fn cursor_at_prompt(&self) -> Result<bool, CoreError> {
+        Ok(!self.alternate_screen
+            && matches!(
+                self.current_semantic_content,
+                CellSemanticContent::Prompt | CellSemanticContent::Input
+            ))
+    }
+
+    fn cursor_pending_wrap(&self) -> Result<bool, CoreError> {
+        Ok(self.pending_wrap)
+    }
+
+    fn alt_scroll_enabled(&self) -> Result<bool, CoreError> {
+        Ok(self.alt_scroll)
+    }
+
+    fn encode_mouse_event(
+        &mut self,
+        event: &TerminalMouseEvent,
+        _surface: TerminalMouseSurface,
+    ) -> Result<Vec<u8>, CoreError> {
+        if self.mouse_tracking_mode == TerminalMouseTrackingMode::None {
+            self.last_mouse_motion_report = None;
+            return Ok(Vec::new());
+        }
+        let clamped_cell = TerminalCellPoint {
+            col: event.cell.col.min(self.size.cols().saturating_sub(1)),
+            row: event.cell.row.min(self.size.rows().saturating_sub(1)),
+        };
+        let mut clamped_event = *event;
+        clamped_event.cell = clamped_cell;
+
+        let motion_key = (
+            clamped_cell,
+            event.button,
+            event.modifiers.shift,
+            event.modifiers.alt,
+            event.modifiers.control,
+        );
+        if event.action == TerminalMouseAction::Motion {
+            if self.last_mouse_motion_report == Some(motion_key) {
+                return Ok(Vec::new());
+            }
+        } else {
+            self.last_mouse_motion_report = None;
+        }
+        let encoded =
+            encode_mouse_event_pure(&clamped_event, self.mouse_tracking_mode, self.mouse_format);
+        if event.action == TerminalMouseAction::Motion && !encoded.is_empty() {
+            self.last_mouse_motion_report = Some(motion_key);
+        }
+        Ok(encoded)
     }
 }
 

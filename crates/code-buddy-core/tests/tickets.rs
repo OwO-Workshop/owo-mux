@@ -754,3 +754,60 @@ fn active_repo_resolution_and_current_repo_auto_fetch_work_for_unconfigured_loca
     let _ = remote_session;
     Ok(())
 }
+
+#[test]
+fn ticket_filter_parses_all_five_modes_and_filters_grouped_sections() -> Result<(), CoreError> {
+    assert_eq!(
+        TicketFilter::parse("all"),
+        Some(TicketFilter::AllWatchedRepos)
+    );
+    assert_eq!(
+        TicketFilter::parse("current-repo"),
+        Some(TicketFilter::CurrentRepo)
+    );
+    assert_eq!(
+        TicketFilter::parse("CURRENT_REPO"),
+        Some(TicketFilter::CurrentRepo)
+    );
+    assert_eq!(
+        TicketFilter::parse("frontier"),
+        Some(TicketFilter::Frontier)
+    );
+    assert_eq!(TicketFilter::parse("active"), Some(TicketFilter::Active));
+    assert_eq!(TicketFilter::parse("blocked"), Some(TicketFilter::Blocked));
+    assert_eq!(TicketFilter::parse("unknown"), None);
+
+    assert_eq!(TicketFilter::AllWatchedRepos.as_str(), "all");
+    assert_eq!(TicketFilter::CurrentRepo.as_str(), "current-repo");
+    assert_eq!(TicketFilter::Frontier.as_str(), "frontier");
+    assert_eq!(TicketFilter::Active.as_str(), "active");
+    assert_eq!(TicketFilter::Blocked.as_str(), "blocked");
+
+    let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+    let mut blocked = sample_ticket(&repo, 3, "Blocked ticket");
+    blocked.open_blocker_count = 1;
+    let records = vec![
+        sample_ticket(&repo, 1, "Frontier ticket"),
+        sample_ticket(&repo, 2, "Active ticket"),
+        blocked,
+    ];
+    let mut linked = HashMap::new();
+    linked.insert(repo.ticket_id(2), SessionId::new(10));
+
+    let frontier_only = group_tickets(&records, &linked, TicketFilter::Frontier, None);
+    assert_eq!(frontier_only.frontier.len(), 1);
+    assert!(frontier_only.active.is_empty());
+    assert!(frontier_only.blocked.is_empty());
+
+    let active_only = group_tickets(&records, &linked, TicketFilter::Active, None);
+    assert!(active_only.frontier.is_empty());
+    assert_eq!(active_only.active.len(), 1);
+    assert!(active_only.blocked.is_empty());
+
+    let blocked_only = group_tickets(&records, &linked, TicketFilter::Blocked, None);
+    assert!(blocked_only.frontier.is_empty());
+    assert!(blocked_only.active.is_empty());
+    assert_eq!(blocked_only.blocked.len(), 1);
+
+    Ok(())
+}

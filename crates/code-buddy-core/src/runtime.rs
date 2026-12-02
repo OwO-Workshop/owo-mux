@@ -6,7 +6,12 @@ use crate::domain::{
     TicketId,
 };
 use crate::error::CoreError;
-use crate::input::{TerminalKeyInput, encode_key_input, encode_paste_bytes};
+use crate::input::{
+    ClickCursorContext, ClickCursorTrigger, TerminalKeyInput, TerminalMouseEvent,
+    TerminalMouseSurface, encode_alt_scroll_bytes, encode_key_input, encode_paste_bytes,
+    plan_click_to_cursor_bytes,
+};
+use crate::selection::TerminalCellPoint;
 use crate::session_backend::{SessionBackend, SessionOutputEvent, SessionSpawnConfig};
 use crate::state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, SessionStateDetector, status_for_exit_code,
@@ -44,6 +49,7 @@ where
     terminals: HashMap<SessionId, T>,
     detectors: HashMap<SessionId, SessionStateDetector>,
     reported_focus: HashMap<SessionId, bool>,
+    shell_integration_sessions: HashSet<SessionId>,
     last_backend_working_directories: HashMap<SessionId, String>,
     osc_telemetry: HashMap<SessionId, SessionTelemetry>,
     footer_telemetry: HashMap<SessionId, SessionTelemetry>,
@@ -81,6 +87,7 @@ where
             terminals: HashMap::new(),
             detectors: HashMap::new(),
             reported_focus: HashMap::new(),
+            shell_integration_sessions: HashSet::new(),
             last_backend_working_directories: HashMap::new(),
             osc_telemetry: HashMap::new(),
             footer_telemetry: HashMap::new(),
@@ -229,6 +236,7 @@ where
         self.terminals.remove(&session_id);
         self.detectors.remove(&session_id);
         self.reported_focus.remove(&session_id);
+        self.shell_integration_sessions.remove(&session_id);
         self.last_backend_working_directories.remove(&session_id);
         self.osc_telemetry.remove(&session_id);
         self.footer_telemetry.remove(&session_id);
@@ -417,6 +425,150 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Returns whether the active Session's terminal currently has any DECSET mouse tracking mode enabled.
+    pub fn active_mouse_tracking_enabled(&self) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        match self.terminals.get(&active_id) {
+            Some(terminal) => terminal.mouse_tracking_enabled(),
+            None => Ok(false),
+        }
+    }
+
+    /// Returns whether the active Session's terminal currently has `DECSET 1007` (`ALT_SCROLL`) enabled.
+    pub fn active_alt_scroll_enabled(&self) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        match self.terminals.get(&active_id) {
+            Some(terminal) => terminal.alt_scroll_enabled(),
+            None => Ok(false),
+        }
+    }
+
+    /// Returns whether the active Session's terminal is currently on the alternate screen buffer.
+    pub fn active_screen_is_alternate(&self) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        match self.terminals.get(&active_id) {
+            Some(terminal) => terminal.active_screen_is_alternate(),
+            None => Ok(false),
+        }
+    }
+
+    /// Encodes a mouse event for the active Session and writes any resulting VT bytes to its PTY.
+    ///
+    /// Returns `Ok(true)` when non-empty mouse report bytes were written.
+    pub fn send_mouse_event_to_active(
+        &mut self,
+        event: &TerminalMouseEvent,
+        surface: TerminalMouseSurface,
+    ) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        let bytes = match self.terminals.get_mut(&active_id) {
+            Some(terminal) => terminal.encode_mouse_event(event, surface)?,
+            None => return Ok(false),
+        };
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        self.session_backend.write_input(active_id, &bytes)?;
+        Ok(true)
+    }
+
+    /// Encodes `steps` mouse scroll-wheel notches into a single batched PTY write for the active Session.
+    ///
+    /// Coalescing repeated wheel reports avoids saturating bounded remote tmux worker queues.
+    pub fn send_mouse_wheel_to_active(
+        &mut self,
+        event: &TerminalMouseEvent,
+        surface: TerminalMouseSurface,
+        steps: usize,
+    ) -> Result<bool, CoreError> {
+        if steps == 0 {
+            return Ok(false);
+        }
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        let single = match self.terminals.get_mut(&active_id) {
+            Some(terminal) => terminal.encode_mouse_event(event, surface)?,
+            None => return Ok(false),
+        };
+        if single.is_empty() {
+            return Ok(false);
+        }
+        let batched = single.repeat(steps);
+        self.session_backend.write_input(active_id, &batched)?;
+        Ok(true)
+    }
+
+    /// Translates vertical scroll wheel lines into `DECSET 1007` (`ALT_SCROLL`) Up/Down arrows on the alternate screen.
+    ///
+    /// Returns `Ok(true)` when `ALT_SCROLL` handled the scroll and wrote arrow bytes to the active PTY.
+    pub fn send_alt_scroll_to_active(&mut self, delta_lines: isize) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        let Some(terminal) = self.terminals.get(&active_id) else {
+            return Ok(false);
+        };
+        if terminal.mouse_tracking_enabled()?
+            || !terminal.active_screen_is_alternate()?
+            || !terminal.alt_scroll_enabled()?
+        {
+            return Ok(false);
+        }
+        let app_cursor = terminal.application_cursor_keys_enabled()?;
+        let bytes = encode_alt_scroll_bytes(delta_lines, app_cursor);
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        self.session_backend.write_input(active_id, &bytes)?;
+        Ok(true)
+    }
+
+    /// Synthesizes safe Left/Right cursor-movement arrows for a click on the active Session's prompt line.
+    ///
+    /// When the Session emits OSC 133 shell integration, `PlainClick` additionally requires
+    /// `cursor_at_prompt() == true` so clicking during a running command never injects arrows into stdin;
+    /// `OptionClick` acts as an explicit override while still enforcing all hard safety gates.
+    pub fn click_to_position_active_cursor(
+        &mut self,
+        target: TerminalCellPoint,
+        snapshot: &TerminalSnapshot,
+        trigger: ClickCursorTrigger,
+    ) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        let Some(terminal) = self.terminals.get(&active_id) else {
+            return Ok(false);
+        };
+        if trigger == ClickCursorTrigger::PlainClick
+            && self.shell_integration_sessions.contains(&active_id)
+            && !terminal.cursor_at_prompt()?
+        {
+            return Ok(false);
+        }
+        let context = ClickCursorContext {
+            mouse_tracking_enabled: terminal.mouse_tracking_enabled()?,
+            active_screen_is_alternate: terminal.active_screen_is_alternate()?,
+            viewport_is_active: terminal.viewport_is_active()?,
+            application_cursor_keys: terminal.application_cursor_keys_enabled()?,
+            cursor_pending_wrap: terminal.cursor_pending_wrap()?,
+        };
+        let Some(bytes) = plan_click_to_cursor_bytes(snapshot, target, context) else {
+            return Ok(false);
+        };
+        self.session_backend.write_input(active_id, &bytes)?;
+        Ok(true)
     }
 
     /// Updates viewport dimensions across every active terminal engine and live PTY backend.
@@ -1200,10 +1352,12 @@ where
                 TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandFinished {
                     ..
                 }) => {
+                    self.shell_integration_sessions.insert(session_id);
                     self.idle_shell_sessions.insert(session_id);
                     self.clear_session_telemetry(session_id).map(|_| ())
                 }
                 TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandExecuted) => {
+                    self.shell_integration_sessions.insert(session_id);
                     let clear_result = self.clear_session_telemetry(session_id).map(|_| ());
                     self.idle_shell_sessions.remove(&session_id);
                     if !is_exited {
@@ -1211,12 +1365,15 @@ where
                     }
                     clear_result
                 }
+                TerminalEvent::ShellIntegration(_) => {
+                    self.shell_integration_sessions.insert(session_id);
+                    Ok(())
+                }
                 TerminalEvent::TitleChanged(_)
                 | TerminalEvent::Bell
                 | TerminalEvent::DesktopNotification { .. }
                 | TerminalEvent::ProgressReport { .. }
-                | TerminalEvent::ProgramStatus(_)
-                | TerminalEvent::ShellIntegration(_) => Ok(()),
+                | TerminalEvent::ProgramStatus(_) => Ok(()),
             };
             if let Err(err) = result
                 && first_error.is_none()

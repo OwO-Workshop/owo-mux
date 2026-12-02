@@ -1,7 +1,7 @@
 use std::fmt;
 
 /// Unique identifier for a Host (`mbp`, `mini`, etc.).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HostId(String);
 
 impl HostId {

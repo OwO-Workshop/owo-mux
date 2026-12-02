@@ -1832,6 +1832,9 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         }
     }
 
+    /// Updates cached Layer-2 process liveness for `session_id` from a polled `list-panes` row.
+    ///
+    /// Ignores dead or unknown-command rows and skips locking writes when the value is unchanged.
     fn update_session_liveness(&self, session_id: SessionId, pane: &TmuxPaneInfo) {
         let mut changed = false;
         if let Some(liveness) = liveness_from_pane(pane)
@@ -2063,7 +2066,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     if bound.awaiting_capture_sync {
                         return;
                     }
-                    let clean_bytes = bound.passthrough.feed(&bytes);
+                    let clean_bytes = bound.passthrough.feed(bytes);
                     if !clean_bytes.is_empty() {
                         self.emit_output(session_id, clean_bytes);
                     }
@@ -2739,6 +2742,12 @@ impl MultiHostSessionBackend {
             .collect()
     }
 
+    /// Returns the live connection status for remote Host `host_id`, or `None` for local or unregistered Hosts.
+    pub fn remote_connection_status(&self, host_id: &HostId) -> Option<RemoteConnectionStatus> {
+        self.remotes
+            .get(host_id)
+            .map(RemoteTmuxSessionBackend::connection_status)
+    }
     fn backend_for_host(&self, host_id: &HostId) -> Option<&dyn SessionBackend> {
         if host_id == &self.local_host_id {
             Some(&self.local)

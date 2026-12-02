@@ -1151,6 +1151,49 @@ fn remote_and_multi_host_backends_expose_session_tmux_pane_id_for_adopted_and_sp
 }
 
 #[test]
+fn multi_host_backend_exposes_remote_connection_status_per_host() -> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+
+    let host_config = make_test_host_config()?;
+    let remote_backend = RemoteTmuxSessionBackend::with_transport(
+        host_config.clone(),
+        transport,
+        Duration::from_millis(25),
+        Duration::from_secs(30),
+    )?;
+
+    let local_host_id = HostId::new("mbp");
+    let mut multi =
+        MultiHostSessionBackend::new(local_host_id.clone(), LocalPtySessionBackend::new());
+    multi.add_remote_host(host_config.id.clone(), remote_backend);
+
+    assert_eq!(multi.remote_connection_status(&local_host_id), None);
+    assert_eq!(
+        multi.remote_connection_status(&HostId::new("missing")),
+        None
+    );
+
+    conn.send_wire("%begin 10 1 0\n%end 10 1 0\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 10 2 1\n%end 10 2 1\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 10 3 1\n%end 10 3 1\n");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut observed = None;
+    while Instant::now() < deadline {
+        observed = multi.remote_connection_status(&host_config.id);
+        if observed == Some(RemoteConnectionStatus::Connected) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(observed, Some(RemoteConnectionStatus::Connected));
+    Ok(())
+}
+
+#[test]
 fn local_tmux_version_parser_and_candidate_probe_enforce_minimum_3_2() -> Result<(), CoreError> {
     assert_eq!(parse_tmux_version("tmux 3.2\n"), Some((3, 2)));
     assert_eq!(parse_tmux_version("tmux 3.2a\n"), Some((3, 2)));

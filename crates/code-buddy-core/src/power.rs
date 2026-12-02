@@ -70,6 +70,16 @@ impl PowerSource {
             Self::Unknown => "Idle",
         }
     }
+
+    /// Lowercase machine-readable wire identifier for JSON state responses (`PROG-012`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ac => "ac",
+            Self::Battery => "battery",
+            Self::Ups => "ups",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// Snapshot of the local Host power supply and external display status.
@@ -92,6 +102,19 @@ pub enum ClamshellBehavior {
     IdleOnlyOnBattery,
     /// Keep Alive is on, but power source is unknown: lid-open idle sleep is blocked, and closing the lid may sleep local Sessions.
     IdleOnlyUnknownPower,
+}
+
+impl ClamshellBehavior {
+    /// Lowercase snake_case wire identifier for JSON state responses (`PROG-012`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IdleSleepAllowed => "idle_sleep_allowed",
+            Self::AppleClamshellSupported => "apple_clamshell_supported",
+            Self::IdleOnlyAcNoExternalDisplay => "idle_only_ac_no_external_display",
+            Self::IdleOnlyOnBattery => "idle_only_on_battery",
+            Self::IdleOnlyUnknownPower => "idle_only_unknown_power",
+        }
+    }
 }
 
 /// Honest status view-model rendered by the top-right Keep Alive button and popover.
