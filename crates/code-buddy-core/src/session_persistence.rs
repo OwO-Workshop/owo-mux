@@ -11,7 +11,7 @@ use crate::buddies::{BuddyStateController, parse_species_name};
 use crate::controller::CockpitController;
 use crate::domain::{BuddySpecies, HostId, SessionId, TicketId};
 use crate::error::CoreError;
-use crate::icon_packs::{BuddyIconId, IconPackId};
+use crate::icon_packs::BuddyIconId;
 use crate::json::{JsonValue, parse_json};
 use crate::runtime::CockpitRuntime;
 use crate::session_backend::SessionBackend;
@@ -382,13 +382,7 @@ where
         }
         let buddy = controller.buddy_for_session(session.id);
         let buddy_icon = buddies.icon_override(session.id);
-        let buddy_species = buddies.species_override(session.id).or_else(|| {
-            if buddy_icon.is_none() && buddies.active_pack() == IconPackId::FitnessFrenzy {
-                buddy.map(|entry| entry.species)
-            } else {
-                None
-            }
-        });
+        let buddy_species = buddies.species_override(session.id);
         let buddy_note = buddies
             .note_override(session.id)
             .map(ToString::to_string)

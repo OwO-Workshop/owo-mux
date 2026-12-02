@@ -15,11 +15,11 @@ use crate::theme;
 
 /// Width in logical pixels of the Keep Alive popover (wide enough to display honest clamshell copy without cramped line wraps).
 const KEEP_ALIVE_POPOVER_WIDTH_PX: f32 = 344.0;
-/// Number of character columns in the floating Buddy character picker grid (4 columns lay out all 13 built-in Buddies across 4 compact rows).
+/// Number of character columns in the floating Buddy character picker grid (4 columns lay out all 8 Fitness Frenzy and Code Buddy Standard characters across 2 compact rows).
 const BUDDY_PICKER_COLUMNS: usize = 4;
 /// Width in logical pixels of the floating Buddy character picker (matches the Keep Alive popover and fits 4 animated Buddy columns comfortably).
 const BUDDY_PICKER_WIDTH_PX: f32 = 344.0;
-/// Conservative logical height in pixels of the multi-pack Buddy character picker (3 pack tabs + wrap headroom + 4 rows of 4 sprites).
+/// Conservative logical height in pixels of the multi-pack Buddy character picker (3 pack tabs + wrap headroom + sprite grid rows).
 const BUDDY_PICKER_ESTIMATED_HEIGHT_PX: f32 = 424.0;
 /// Vertical alignment offset in logical pixels lifting the Buddy character picker header beside the clicked Sidebar row (24 px centers the header against a ~44 px Sidebar Session row).
 const BUDDY_PICKER_VERTICAL_ALIGN_OFFSET_PX: f32 = 24.0;
@@ -242,6 +242,15 @@ pub(crate) const fn buddy_picker_reset_label(active_pack: IconPackId) -> &'stati
         IconPackId::Agent => "Auto (Detect)",
         IconPackId::FitnessFrenzy | IconPackId::CodeBuddyStandard => "Pack Default",
     }
+}
+
+/// Returns `true` when the `"Use for All"` action should be shown instead of the muted `"Active pack"` badge.
+fn buddy_picker_show_use_for_all(
+    selected_pack: IconPackId,
+    active_pack: IconPackId,
+    has_any_overrides: bool,
+) -> bool {
+    selected_pack != active_pack || has_any_overrides
 }
 
 /// Applies a picker sprite action (`BuddySpriteCommand::Icon` or `BuddySpriteCommand::Clear`)
@@ -518,6 +527,7 @@ pub(crate) fn render_buddy_character_picker(
     let selected_pack = picker.selected_pack;
     let active_pack = buddies_state.controller.active_pack();
     let has_override = buddies_state.controller.has_sprite_override(session_id);
+    let has_any_overrides = buddies_state.controller.has_any_sprite_overrides();
     let session_title = controller
         .session(session_id)
         .map_or_else(|| session_id.to_string(), |session| session.title.clone());
@@ -587,43 +597,45 @@ pub(crate) fn render_buddy_character_picker(
         .justify_between()
         .gap_1p5()
         .child(pack_tabs)
-        .child(if selected_pack == active_pack {
-            div()
-                .flex_shrink_0()
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .text_size(px(BUDDY_META_FONT_PX))
-                .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
-                .text_color(rgb(colors.text_muted))
-                .child("Active pack")
-                .into_any_element()
-        } else {
-            div()
-                .id("buddy-picker-set-active-pack")
-                .flex_shrink_0()
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .cursor_pointer()
-                .bg(rgb(colors.bg_surface))
-                .border_1()
-                .border_color(rgb(colors.border_accent))
-                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                .text_size(px(BUDDY_META_FONT_PX))
-                .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors.text_primary))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |shell, _, _window, cx| {
-                        cx.stop_propagation();
-                        shell.set_active_icon_pack(selected_pack, cx);
-                    }),
-                )
-                .child("Use for All")
-                .into_any_element()
-        });
+        .child(
+            if buddy_picker_show_use_for_all(selected_pack, active_pack, has_any_overrides) {
+                div()
+                    .id("buddy-picker-set-active-pack")
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(colors.bg_surface))
+                    .border_1()
+                    .border_color(rgb(colors.border_accent))
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .text_size(px(BUDDY_META_FONT_PX))
+                    .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(colors.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, _window, cx| {
+                            cx.stop_propagation();
+                            shell.apply_icon_pack_to_all(selected_pack, cx);
+                        }),
+                    )
+                    .child("Use for All")
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .text_size(px(BUDDY_META_FONT_PX))
+                    .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+                    .text_color(rgb(colors.text_muted))
+                    .child("Active pack")
+                    .into_any_element()
+            },
+        );
 
     let mut grid = div().flex().flex_col().gap_1p5();
     if selected_pack == IconPackId::Agent {
@@ -1745,9 +1757,9 @@ mod tests {
         BuddyCharacterPickerViewport, KEEP_ALIVE_POPOVER_WIDTH_PX, SIDEBAR_POPOVER_EDGE_MARGIN_PX,
         SIDEBAR_POPOVER_HORIZONTAL_GAP_PX, active_builtin_icon_for_session,
         apply_buddy_picker_sprite, buddy_character_picker_anchor, buddy_picker_reset_label,
-        condensed_ambient_tooltip, condensed_unread_attention_tooltip, keep_alive_popover_anchor,
-        right_drawer_footer_label, select_buddy_picker_pack, should_poll_inline_buddies,
-        toggle_buddy_character_picker,
+        buddy_picker_show_use_for_all, condensed_ambient_tooltip,
+        condensed_unread_attention_tooltip, keep_alive_popover_anchor, right_drawer_footer_label,
+        select_buddy_picker_pack, should_poll_inline_buddies, toggle_buddy_character_picker,
     };
     use crate::panels::AmbientFooterProps;
     use crate::theme;
@@ -2914,5 +2926,45 @@ mod tests {
             250,
         ));
         Ok(())
+    }
+
+    #[test]
+    fn fitness_frenzy_picker_shows_8_pets_only_and_use_for_all_visibility_tracks_overrides() {
+        let icons = IconPackId::FitnessFrenzy.icons();
+        assert_eq!(icons.len(), 8);
+        for retired in [
+            BuddySpecies::LilCoach,
+            BuddySpecies::Bronze,
+            BuddySpecies::Silver,
+            BuddySpecies::Gold,
+            BuddySpecies::Diamond,
+        ] {
+            assert!(!icons.contains(&BuddyIconId::FitnessFrenzy(retired)));
+        }
+
+        let strip = crate::settings_window::pack_preview_strip(IconPackId::FitnessFrenzy);
+        assert_eq!(strip.icons.len(), 8);
+        assert_eq!(strip.overflow_count, 0);
+
+        assert!(buddy_picker_show_use_for_all(
+            IconPackId::CodeBuddyStandard,
+            IconPackId::FitnessFrenzy,
+            false
+        ));
+        assert!(buddy_picker_show_use_for_all(
+            IconPackId::CodeBuddyStandard,
+            IconPackId::FitnessFrenzy,
+            true
+        ));
+        assert!(buddy_picker_show_use_for_all(
+            IconPackId::FitnessFrenzy,
+            IconPackId::FitnessFrenzy,
+            true
+        ));
+        assert!(!buddy_picker_show_use_for_all(
+            IconPackId::FitnessFrenzy,
+            IconPackId::FitnessFrenzy,
+            false
+        ));
     }
 }
