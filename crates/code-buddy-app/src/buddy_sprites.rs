@@ -4,11 +4,13 @@ use std::io::Cursor;
 use std::sync::{Arc, OnceLock};
 
 use code_buddy_core::{
-    BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyPose, BuddySpecies, CustomSpriteGrid,
-    PETS_SHEET_FRAME_COUNT, ROBOT_SHEET_FRAME_COUNT, species_index,
+    BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyIconId, BuddyPose, BuddySpecies,
+    CustomSpriteGrid, PETS_SHEET_FRAME_COUNT, ROBOT_SHEET_FRAME_COUNT,
 };
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
+
+use crate::standard_pack::{STANDARD_SPRITE_PIXEL_DIM, render_standard_buddy_bgra};
 
 /// Logical display width and height of a Buddy pixel-art sprite in GPUI logical pixels.
 pub const BUDDY_SPRITE_LOGICAL_PX: f32 = 32.0;
@@ -29,9 +31,9 @@ const NATIVE_BLIT_SCALE: usize = 1;
 
 /// Number of bytes per RGBA/BGRA pixel.
 const RGBA_BYTES_PER_PIXEL: usize = 4;
-/// Total number of built-in animation slots across all species, poses, and frames.
+/// Total number of built-in animation slots across all registered Icon Packs, poses, and frames.
 const BUILTIN_SLOT_COUNT: usize =
-    BuddySpecies::ALL.len() * BuddyPose::ALL.len() * BUDDY_ANIMATION_FRAME_COUNT;
+    BuddyIconId::TOTAL_COUNT * BuddyPose::ALL.len() * BUDDY_ANIMATION_FRAME_COUNT;
 
 /// Embedded Fitness Frenzy `pets.png` sprite sheet (`64x144`, 8x8 tiles, 8 animation frames per row).
 const PETS_SHEET_PNG: &[u8] = include_bytes!("../assets/fitness-frenzy/pets.png");
@@ -293,10 +295,10 @@ pub fn decode_rgba_png(png_bytes: &[u8]) -> Result<RgbaSpriteBuffer, SpriteError
     })
 }
 
-/// Lazy, pre-upscaled GPUI `RenderImage` cache for built-in Fitness Frenzy Buddy sprites plus custom sprites.
+/// Lazy, pre-upscaled GPUI `RenderImage` cache for all registered Buddy Icon Packs plus custom sprites.
 pub struct BuddySpriteAtlas {
     builtin_frames: Vec<Option<Arc<RenderImage>>>,
-    warmed_poses: [[bool; BuddyPose::ALL.len()]; BuddySpecies::ALL.len()],
+    warmed_poses: [[bool; BuddyPose::ALL.len()]; BuddyIconId::TOTAL_COUNT],
     custom_cache: HashMap<u64, Arc<RenderImage>>,
     custom_order: VecDeque<u64>,
     evicted_custom_images: Vec<Arc<RenderImage>>,
@@ -313,22 +315,22 @@ impl BuddySpriteAtlas {
     pub fn new() -> Self {
         Self {
             builtin_frames: vec![None; BUILTIN_SLOT_COUNT],
-            warmed_poses: [[false; BuddyPose::ALL.len()]; BuddySpecies::ALL.len()],
+            warmed_poses: [[false; BuddyPose::ALL.len()]; BuddyIconId::TOTAL_COUNT],
             custom_cache: HashMap::new(),
             custom_order: VecDeque::new(),
             evicted_custom_images: Vec::new(),
         }
     }
 
-    /// Returns the cached pre-upscaled BGRA8 GPUI `RenderImage` for a built-in species, pose, and animation frame.
-    pub fn builtin_image(
+    /// Returns the cached 64x64 Retina BGRA8 GPUI `RenderImage` for any registered `BuddyIconId`, pose, and frame.
+    pub fn icon_image(
         &mut self,
-        species: BuddySpecies,
+        icon: BuddyIconId,
         pose: BuddyPose,
         frame_index: usize,
     ) -> Result<Arc<RenderImage>, SpriteError> {
-        let wrapped_frame = frame_index % species.frame_count();
-        let slot = (species_index(species) * BuddyPose::ALL.len() + pose.index())
+        let wrapped_frame = frame_index % icon.frame_count();
+        let slot = (icon.dense_index() * BuddyPose::ALL.len() + pose.index())
             * BUDDY_ANIMATION_FRAME_COUNT
             + wrapped_frame;
 
@@ -336,33 +338,52 @@ impl BuddySpriteAtlas {
             return Ok(Arc::clone(cached));
         }
 
-        let built = build_builtin_render_image(species, pose, wrapped_frame)?;
+        let built = build_icon_render_image(icon, pose, wrapped_frame)?;
         if let Some(entry) = self.builtin_frames.get_mut(slot) {
             *entry = Some(Arc::clone(&built));
         }
         Ok(built)
     }
 
-    /// Returns all animation frames for `(species, pose)` on the first call for that pair so callers
+    /// Returns the cached pre-upscaled BGRA8 GPUI `RenderImage` for a Pack 1 Fitness Frenzy species, pose, and frame.
+    pub fn builtin_image(
+        &mut self,
+        species: BuddySpecies,
+        pose: BuddyPose,
+        frame_index: usize,
+    ) -> Result<Arc<RenderImage>, SpriteError> {
+        self.icon_image(BuddyIconId::FitnessFrenzy(species), pose, frame_index)
+    }
+
+    /// Returns all animation frames for `(icon, pose)` on the first call for that pair so callers
     /// can eagerly populate the atlas once without redundant per-render lookups.
+    pub fn take_icon_pose_frames_to_warm(
+        &mut self,
+        icon: BuddyIconId,
+        pose: BuddyPose,
+    ) -> Result<Option<Vec<Arc<RenderImage>>>, SpriteError> {
+        let i_idx = icon.dense_index();
+        let p_idx = pose.index();
+        if self.warmed_poses[i_idx][p_idx] {
+            return Ok(None);
+        }
+
+        let frame_count = icon.frame_count();
+        let mut frames = Vec::with_capacity(frame_count);
+        for frame_index in 0..frame_count {
+            frames.push(self.icon_image(icon, pose, frame_index)?);
+        }
+        self.warmed_poses[i_idx][p_idx] = true;
+        Ok(Some(frames))
+    }
+
+    /// Returns all animation frames for a Pack 1 Fitness Frenzy `(species, pose)` on first call.
     pub fn take_pose_frames_to_warm(
         &mut self,
         species: BuddySpecies,
         pose: BuddyPose,
     ) -> Result<Option<Vec<Arc<RenderImage>>>, SpriteError> {
-        let s_idx = species_index(species);
-        let p_idx = pose.index();
-        if self.warmed_poses[s_idx][p_idx] {
-            return Ok(None);
-        }
-
-        let frame_count = species.frame_count();
-        let mut frames = Vec::with_capacity(frame_count);
-        for frame_index in 0..frame_count {
-            frames.push(self.builtin_image(species, pose, frame_index)?);
-        }
-        self.warmed_poses[s_idx][p_idx] = true;
-        Ok(Some(frames))
+        self.take_icon_pose_frames_to_warm(BuddyIconId::FitnessFrenzy(species), pose)
     }
 
     /// Returns a cached integer-upscaled BGRA8 GPUI `RenderImage` for a validated custom RGBA sprite grid.
@@ -422,6 +443,23 @@ impl BuddySpriteAtlas {
         }
         self.evicted_custom_images = still_in_use;
         droppable
+    }
+}
+
+/// Renders a 64x64 Retina BGRA8 `RenderImage` for any registered `BuddyIconId` pack variant.
+fn build_icon_render_image(
+    icon: BuddyIconId,
+    pose: BuddyPose,
+    frame_index: usize,
+) -> Result<Arc<RenderImage>, SpriteError> {
+    match icon {
+        BuddyIconId::FitnessFrenzy(species) => {
+            build_builtin_render_image(species, pose, frame_index)
+        }
+        BuddyIconId::CodeBuddyStandard(buddy) => {
+            let bgra = render_standard_buddy_bgra(buddy, pose, frame_index);
+            wrap_bgra_render_image(STANDARD_SPRITE_PIXEL_DIM, STANDARD_SPRITE_PIXEL_DIM, bgra)
+        }
     }
 }
 

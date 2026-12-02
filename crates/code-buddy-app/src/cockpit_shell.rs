@@ -11,30 +11,30 @@ use std::time::{Duration, Instant};
 
 use code_buddy_core::{
     ActiveRepoResolution, AmbientSliverState, ArtifactResolver, ArtifactStateSnapshot,
-    ArtifactTarget, BuddySpecies, ClickCursorTrigger, CockpitController, CockpitRuntime,
+    ArtifactTarget, BuddyIconId, ClickCursorTrigger, CockpitController, CockpitRuntime,
     CockpitStateSnapshot, CodeBuddyConfig, ControlCommand, ControlError, CoreError, CycleDirection,
     DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget, Host,
-    HostConnectionStatus, HostId, HostKind, JsonValue, KeepAliveController, KeyModifiers,
-    LayoutPreset, McpConfig, McpPolicy, PanelSlot, PersistedSession, PopoverAction, PumpOutcome,
-    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
-    SessionStatus, SmartCopyTarget, TerminalBackend, TerminalKeyInput, TerminalMouseAction,
-    TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
-    ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketsConfig,
-    TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command,
-    apply_layout_to_runtime, apply_restored_session_metadata, artifact_kind_wire_name,
-    capture_persisted_sessions, decode_working_directory_path, default_ambient_state_path,
-    default_sessions_state_path, execute_get_session_status, execute_list_sessions,
-    execute_read_terminal, execute_send_keys, execute_set_theme, extract_logical_line_at,
-    extract_word_at, format_dropped_paths, group_tickets, is_safe_openable_url,
-    is_valid_agent_command, load_ambient_state, load_sessions_state, match_configured_repo_for_dir,
-    merge_repo_ticket_records, merge_watched_repos, plan_worktree_dispatch,
-    resolve_active_session_repo, resolve_restored_working_directory, resolve_smart_copy_target,
-    resolve_target_session_id, save_ambient_state_atomic, save_sessions_state_atomic,
-    serialize_attention_result, serialize_close_result, serialize_cockpit_state,
-    serialize_cycle_result, serialize_dispatch_launcher_payload, serialize_dispatch_result,
-    serialize_keep_alive_payload, serialize_layout_payload, serialize_panels_payload,
-    serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
-    take_matching_persisted_remote,
+    HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
+    KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot, PersistedSession, PopoverAction,
+    PumpOutcome, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend,
+    SessionId, SessionStatus, SmartCopyTarget, TerminalBackend, TerminalKeyInput,
+    TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize,
+    TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
+    TicketsConfig, TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command,
+    apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
+    artifact_kind_wire_name, capture_persisted_sessions, decode_working_directory_path,
+    default_ambient_state_path, default_sessions_state_path, execute_get_session_status,
+    execute_list_sessions, execute_read_terminal, execute_send_keys, execute_set_theme,
+    extract_logical_line_at, extract_word_at, format_dropped_paths, group_tickets,
+    is_safe_openable_url, is_valid_agent_command, load_ambient_state, load_sessions_state,
+    match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
+    plan_worktree_dispatch, resolve_active_session_repo, resolve_restored_working_directory,
+    resolve_smart_copy_target, resolve_target_session_id, save_ambient_state_atomic,
+    save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
+    serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
+    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
+    serialize_panels_payload, serialize_tickets_payload, serialize_tickets_state_payload,
+    session_id_to_json, take_matching_persisted_remote,
 };
 use gpui::{
     AnyElement, AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
@@ -54,9 +54,10 @@ use crate::panels::{
     AmbientFooterProps, AmbientSliverHost, ArtifactInputAction, ArtifactInputState,
     ArtifactPanelHost, BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
     KeepAlivePanelProps, RightDrawerProps, SidebarRestoreChipState, TicketsPanelState,
-    render_ambient_sliver, render_buddy_character_picker, render_keep_alive_popover,
-    render_right_drawer, render_sidebar_panel, render_sidebar_restore_chip, select_buddy_species,
-    toggle_buddy_character_picker,
+    active_builtin_icon_for_session, render_ambient_sliver, render_buddy_character_picker,
+    render_keep_alive_popover, render_right_drawer, render_sidebar_panel,
+    render_sidebar_restore_chip, reset_buddy_to_pack_default, select_buddy_icon,
+    select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
@@ -2628,10 +2629,38 @@ impl CockpitShell {
         self.keep_alive_popover_open = false;
         self.terminal_selection.dismiss_context_menu();
         self.artifact_input.blur();
-        let _opened =
-            toggle_buddy_character_picker(&mut self.buddy_picker, session_id, anchor_y_px);
+        let initial_pack = active_builtin_icon_for_session(
+            self.runtime.controller(),
+            &self.buddies.controller,
+            session_id,
+        )
+        .map_or_else(|| self.buddies.controller.active_pack(), BuddyIconId::pack);
+        let _opened = toggle_buddy_character_picker(
+            &mut self.buddy_picker,
+            session_id,
+            anchor_y_px,
+            initial_pack,
+        );
         self.reschedule_deadline_timer_if_sooner(cx);
         self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Switches the preview pack tab inside the open Buddy character picker without closing it.
+    pub(crate) fn select_buddy_picker_pack(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
+        if select_buddy_picker_pack(&mut self.buddy_picker, pack) {
+            self.reschedule_deadline_timer_if_sooner(cx);
+            cx.notify();
+        }
+    }
+
+    /// Switches the workspace-wide active Icon Pack live, immediately re-skinning all non-overridden Sessions.
+    pub(crate) fn set_active_icon_pack(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
+        self.buddies.controller.set_active_pack(pack);
+        if let Some(picker) = self.buddy_picker.as_mut() {
+            picker.selected_pack = pack;
+        }
+        self.reschedule_deadline_timer_if_sooner(cx);
         cx.notify();
     }
 
@@ -2646,21 +2675,47 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Applies `species` to `session_id` (clearing any custom sprite override), persists `sessions.json`,
-    /// closes the Buddy character picker, and returns keyboard focus to the terminal.
-    pub(crate) fn set_buddy_species(
+    /// Applies any built-in `BuddyIconId` to `session_id` (clearing any custom sprite override),
+    /// persists `sessions.json`, closes the Buddy character picker, and returns focus to the terminal.
+    pub(crate) fn set_buddy_icon(
         &mut self,
         session_id: SessionId,
-        species: BuddySpecies,
+        icon: BuddyIconId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match select_buddy_species(
+        match select_buddy_icon(
             self.runtime.controller(),
             &mut self.buddies.controller,
             &mut self.buddy_picker,
             session_id,
-            species,
+            icon,
+        ) {
+            Ok(()) => {
+                self.last_error = None;
+                self.persist_sessions_now();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Resets `session_id` back to the active workspace pack's default icon (`"Pack Default"`),
+    /// persists `sessions.json`, closes the Buddy character picker, and returns focus to the terminal.
+    pub(crate) fn reset_buddy_icon_to_pack_default(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match reset_buddy_to_pack_default(
+            self.runtime.controller(),
+            &mut self.buddies.controller,
+            &mut self.buddy_picker,
+            session_id,
         ) {
             Ok(()) => {
                 self.last_error = None;
@@ -6972,6 +7027,7 @@ mod tests {
         let mut buddy_picker = Some(BuddyCharacterPickerState {
             session_id: s1,
             anchor_y_px: 96.0,
+            selected_pack: IconPackId::FitnessFrenzy,
         });
         let visible_after_collapse = runtime.toggle_panel(PanelSlot::Sidebar)?;
         dismiss_sidebar_overlays_if_hidden(
@@ -7044,6 +7100,7 @@ mod tests {
         let mut buddy_picker = Some(BuddyCharacterPickerState {
             session_id: SessionId::new(1),
             anchor_y_px: 120.0,
+            selected_pack: IconPackId::FitnessFrenzy,
         });
 
         assert_eq!(
@@ -7103,6 +7160,7 @@ mod tests {
                 working_directory: None,
                 linked_ticket_id: None,
                 buddy_species: None,
+                buddy_icon: None,
                 buddy_note: None,
                 active: false,
                 tmux_pane_id: Some("%5".into()),
@@ -7113,6 +7171,7 @@ mod tests {
                 working_directory: None,
                 linked_ticket_id: None,
                 buddy_species: None,
+                buddy_icon: None,
                 buddy_note: None,
                 active: true,
                 tmux_pane_id: Some("%0".into()),
@@ -7263,6 +7322,7 @@ mod tests {
                     working_directory: Some("/tmp".into()),
                     linked_ticket_id: None,
                     buddy_species: None,
+                    buddy_icon: None,
                     buddy_note: None,
                     active: true,
                     tmux_pane_id: Some("%0".into()),
@@ -7273,6 +7333,7 @@ mod tests {
                     working_directory: Some("/tmp".into()),
                     linked_ticket_id: None,
                     buddy_species: None,
+                    buddy_icon: None,
                     buddy_note: None,
                     active: false,
                     tmux_pane_id: None,
