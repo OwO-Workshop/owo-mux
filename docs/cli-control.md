@@ -225,6 +225,7 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     "syncing_repo": null,
     "watched_repos": ["constdecimalserrno/code-buddy"]
   },
+  "tmux_hosts_synced": true,
   "wasm_panels": []
 }
 ```

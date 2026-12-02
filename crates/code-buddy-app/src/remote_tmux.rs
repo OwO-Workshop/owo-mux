@@ -2779,6 +2779,16 @@ impl MultiHostSessionBackend {
         }
     }
 
+    /// Returns all configured `tmux`-backed Host identifiers (local when persistent `tmux` is active, plus all remote Hosts).
+    pub fn configured_tmux_host_ids(&self) -> Vec<HostId> {
+        let mut configured = Vec::new();
+        if self.uses_local_tmux() {
+            configured.push(self.local_host_id.clone());
+        }
+        configured.extend(self.remotes.keys().cloned());
+        configured
+    }
+
     /// Returns all `tmux`-backed Host identifiers (local and remote) that have completed at least one `list-panes` sync.
     pub fn synced_tmux_host_ids(&self) -> Vec<HostId> {
         let mut synced = Vec::new();

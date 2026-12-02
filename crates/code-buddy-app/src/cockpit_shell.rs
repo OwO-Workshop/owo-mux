@@ -11,12 +11,12 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use code_buddy_core::{
-    ActiveRepoResolution, AmbientSliverState, AppSettings, ArtifactResolver, ArtifactStateSnapshot,
-    ArtifactTarget, BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController,
-    CockpitRuntime, CockpitStateSnapshot, CodeBuddyConfig, ControlCommand, ControlError, CoreError,
-    CycleDirection, DefaultSidebarMode, DiscoveredArtifact, DiscoveredArtifactTarget,
-    DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget, Host,
-    HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
+    ActiveRepoResolution, AmbientPreset, AmbientSliverState, AppSettings, ArtifactResolver,
+    ArtifactStateSnapshot, ArtifactTarget, BuddyIconId, BuddySpriteCommand, ClickCursorTrigger,
+    CockpitController, CockpitRuntime, CockpitStateSnapshot, CodeBuddyConfig, ControlCommand,
+    ControlError, CoreError, CycleDirection, DefaultSidebarMode, DiscoveredArtifact,
+    DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget,
+    Host, HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
     KeyModifiers, LayoutPreset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy,
     PaletteActionKind, PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind,
     PaletteKeyAction, PalettePrefixFilter, PanelSlot, PersistedSession, PopoverAction, PumpOutcome,
@@ -139,6 +139,8 @@ const CONTROL_COMMAND_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
 const SESSIONS_CWD_SAVE_DEBOUNCE_MS: u64 = 1_000;
 /// Brief delay after replying to `quit` so the control socket flushes the JSON response before `[NSApp terminate:]` runs (`PROG-051`).
 const CONTROL_QUIT_FLUSH_DELAY: Duration = Duration::from_millis(50);
+/// Extra top inset in logical pixels above the terminal surface while the 56 px ambient bar is visible so row 0 stays crisp beneath the downward drop shadow.
+const AMBIENT_TERMINAL_TOP_INSET_PX: f32 = 4.0;
 
 type LiveRuntime = CockpitRuntime<MultiHostSessionBackend, GhosttyTerminalBackend>;
 
@@ -217,7 +219,7 @@ pub struct CockpitShell {
     next_session_label_number: u64,
     /// Docked WKWebView Artifact Panel host managing local HTML/WASM serving and hot-reload.
     artifact_panel: ArtifactPanelHost,
-    /// Optional top-middle Rust → WASM ambient visualization sliver host (lazily mounted).
+    /// Optional top-middle native GPUI ambient visualization bar host.
     ambient_sliver: AmbientSliverHost,
     /// Resolved path to `~/Library/Application Support/code-buddy/ambient.json`, if `$HOME` is set.
     ambient_state_path: Option<PathBuf>,
@@ -714,7 +716,7 @@ impl CockpitShell {
                 .is_empty()
     }
 
-    /// Computes the earliest upcoming monotonic millisecond deadline for Buddy frames, runtime timers, debounced saves, power probes, Tickets status/auto-refresh, or idle heartbeat.
+    /// Computes the earliest upcoming monotonic millisecond deadline for Buddy frames, ambient bar frames, runtime timers, debounced saves, power probes, Tickets status/auto-refresh, or idle heartbeat.
     fn compute_next_deadline_ms(&self, now_ms: u64) -> u64 {
         let buddy_deadline = self.buddies.next_frame_deadline_ms_with_kanban(
             self.runtime.controller(),
@@ -723,6 +725,7 @@ impl CockpitShell {
             self.kanban_buddies_visible(),
             now_ms,
         );
+        let ambient_deadline = self.ambient_sliver.next_frame_deadline_ms(now_ms);
         let runtime_deadline = self.runtime.next_timer_deadline_ms(now_ms);
         let sessions_flush_deadline = self
             .sessions_cwd_dirty_since_ms
@@ -744,6 +747,7 @@ impl CockpitShell {
         compute_next_shell_deadline_ms(
             now_ms,
             buddy_deadline,
+            ambient_deadline,
             runtime_deadline,
             sessions_flush_deadline,
             power_probe_deadline,
@@ -818,6 +822,10 @@ impl CockpitShell {
             self.kanban_buddies_visible(),
             now_ms,
         ) {
+            should_notify = true;
+        }
+
+        if self.ambient_sliver.advance_frame_if_due(now_ms) {
             should_notify = true;
         }
 
@@ -1173,7 +1181,7 @@ impl CockpitShell {
     }
 
     /// Resets Panel visibility to `LayoutPreset::Default`, expands the Left Sidebar, restores default right-drawer widths,
-    /// invalidates both docked `WKWebView` hosts, persists `sessions.json`, and clears transient overlays and `last_error` (`RULE-027`).
+    /// invalidates the docked Artifact `WKWebView` host, persists `sessions.json`, and clears transient overlays and `last_error` (`RULE-027`).
     fn apply_reset_layout(&mut self, cx: &mut Context<Self>) -> Result<JsonValue, ControlError> {
         let layout = apply_default_layout_reset(
             &mut self.runtime,
@@ -1182,7 +1190,6 @@ impl CockpitShell {
         )?;
         self.right_drawer_resize.reset_all();
         self.artifact_panel.invalidate_bounds();
-        self.ambient_sliver.invalidate_bounds();
         self.sync_right_drawer_side_effects(cx);
         self.dismiss_transient_overlays();
         self.persist_sessions_now();
@@ -1304,6 +1311,10 @@ impl CockpitShell {
             ControlCommand::GetState => {
                 let controller = self.runtime.controller();
                 let host_statuses = self.build_host_connection_statuses();
+                let configured_tmux_hosts =
+                    self.runtime.session_backend().configured_tmux_host_ids();
+                let tmux_hosts_synced =
+                    are_all_tmux_hosts_synced(&configured_tmux_hosts, &self.pruned_remote_hosts);
                 let keep_alive_summary = self
                     .keep_alive
                     .summary(controller.hosts(), controller.sessions());
@@ -1314,6 +1325,7 @@ impl CockpitShell {
                     buddies: &self.buddies.controller,
                     now_ms: self.elapsed_ms(),
                     host_statuses: &host_statuses,
+                    tmux_hosts_synced,
                     theme_preset: self.theme_preset,
                     theme_colors: self.theme_colors,
                     wasm_panels: &self.registered_wasm_panels,
@@ -2635,6 +2647,7 @@ impl CockpitShell {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
+        self.ambient_sliver.set_picker_open(false);
         match result {
             Ok(_) => {
                 if let Some(next_number) = self.next_session_label_number.checked_add(1) {
@@ -2682,6 +2695,7 @@ impl CockpitShell {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
+        self.ambient_sliver.set_picker_open(false);
         let was_active = self.runtime.controller().active_session_id() == Some(session_id);
         let close_result = self.runtime.close_session(session_id);
         let removed_from_controller = self.runtime.controller().session(session_id).is_none();
@@ -2718,6 +2732,7 @@ impl CockpitShell {
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
         self.keep_alive_popover_open = false;
+        self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
     }
 
@@ -2849,6 +2864,7 @@ impl CockpitShell {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.keep_alive_popover_open = false;
+        self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
         self.artifact_input.blur();
         let initial_pack = active_builtin_icon_for_session(
@@ -2885,6 +2901,24 @@ impl CockpitShell {
         self.app_settings.icon_pack = pack;
         if let Some(picker) = self.buddy_picker.as_mut() {
             picker.selected_pack = pack;
+        }
+        self.persist_settings_now();
+        self.persist_sessions_now();
+        self.reschedule_deadline_timer_if_sooner(cx);
+        cx.notify();
+    }
+
+    /// Switches the workspace-wide active Icon Pack and clears every per-Session sprite override
+    /// so all open Sessions immediately display `pack` while preserving custom Buddy notes.
+    pub(crate) fn apply_icon_pack_to_all(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
+        if !apply_icon_pack_to_all_state(
+            &mut self.buddies.controller,
+            &mut self.app_settings,
+            &mut self.buddy_picker,
+            &mut self.pending_remote_sessions,
+            pack,
+        ) {
+            return;
         }
         self.persist_settings_now();
         self.persist_sessions_now();
@@ -3140,6 +3174,7 @@ impl CockpitShell {
     fn sync_right_drawer_side_effects(&mut self, cx: &mut Context<Self>) {
         self.right_drawer_resize.end_drag();
         self.buddy_picker = None;
+        self.ambient_sliver.set_picker_open(false);
         let controller = self.runtime.controller();
         let artifact_visible = controller.is_panel_visible(PanelSlot::Artifact);
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
@@ -3174,7 +3209,7 @@ impl CockpitShell {
     }
 
     /// Runs shared side effects after any `SidebarMode` change: dismisses incompatible overlays, blurs Artifact URL input,
-    /// invalidates both docked `WKWebView` hosts, persists `sessions.json`, and reschedules the deadline timer (`RULE-027`).
+    /// invalidates the docked Artifact `WKWebView` host, persists `sessions.json`, and reschedules the deadline timer (`RULE-027`).
     fn finish_sidebar_mode_change(&mut self, cx: &mut Context<Self>) {
         dismiss_sidebar_overlays_for_mode(
             self.sidebar_mode,
@@ -3185,8 +3220,8 @@ impl CockpitShell {
         );
         self.artifact_input.blur();
         self.terminal_selection.dismiss_context_menu();
+        self.ambient_sliver.set_picker_open(false);
         self.artifact_panel.invalidate_bounds();
-        self.ambient_sliver.invalidate_bounds();
         self.persist_sessions_now();
         self.reschedule_deadline_timer(cx);
     }
@@ -4232,6 +4267,7 @@ impl CockpitShell {
             self.sidebar_rename = None;
             self.sidebar_context_menu = None;
             self.buddy_picker = None;
+            self.ambient_sliver.set_picker_open(false);
             self.trigger_keep_alive_environment_probe(cx);
             self.reschedule_deadline_timer_if_sooner(cx);
         } else if !self.keep_alive.is_enabled() {
@@ -4856,23 +4892,50 @@ impl CockpitShell {
         }
     }
 
-    /// Toggles the optional top-middle ambient Rust → WASM visualization sliver (`Cmd+Shift+V`),
-    /// tearing down WebKit completely when hidden and persisting visibility + preset.
+    /// Toggles the optional top-middle native ambient visualization bar (`Cmd+Shift+V`),
+    /// retiring GPU frame textures when hidden, updating the 24 FPS deadline timer, and persisting visibility + preset.
     pub(crate) fn toggle_ambient_sliver(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.ambient_sliver.toggle_visible() {
             Ok(_visible) => {
                 self.persist_ambient_state_now();
                 self.artifact_input.blur();
-                self.sidebar_rename = None;
-                self.sidebar_context_menu = None;
-                self.buddy_picker = None;
+                self.dismiss_transient_overlays();
                 self.last_error = None;
+                self.reschedule_deadline_timer(cx);
                 self.focus_handle.focus(window);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
             }
         }
+        cx.notify();
+    }
+
+    /// Toggles the floating ambient style picker and hide popover anchored beneath `#ambient-wasm-sliver`.
+    pub(crate) fn toggle_ambient_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_open = !self.ambient_sliver.is_picker_open();
+        self.artifact_input.blur();
+        self.dismiss_transient_overlays();
+        if next_open {
+            let _ = self.ambient_sliver.set_picker_open(true);
+        }
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Immediately switches the ambient visualization to `preset` and persists `ambient.json`.
+    pub(crate) fn select_ambient_preset(
+        &mut self,
+        preset: AmbientPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.ambient_sliver.preset() != preset;
+        self.ambient_sliver.set_preset(preset);
+        if changed {
+            self.persist_ambient_state_now();
+        }
+        self.focus_handle.focus(window);
         cx.notify();
     }
 
@@ -4886,30 +4949,6 @@ impl CockpitShell {
         self.buddy_picker = None;
         self.focus_handle.focus(window);
         cx.notify();
-    }
-
-    /// Cycles backward through the 4 slow ambient visualization presets and persists the selection.
-    pub(crate) fn prev_ambient_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let _preset = self.ambient_sliver.prev_preset();
-        self.persist_ambient_state_now();
-        self.artifact_input.blur();
-        self.sidebar_rename = None;
-        self.sidebar_context_menu = None;
-        self.buddy_picker = None;
-        self.focus_handle.focus(window);
-        cx.notify();
-    }
-
-    /// Synchronizes the native `WKWebView` child frame to GPUI's measured ambient sliver `bounds`.
-    pub(crate) fn sync_ambient_webview_bounds(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.ambient_sliver.sync_bounds(bounds, window) {
-            cx.notify();
-        }
     }
 
     /// Atomically persists the ambient sliver's visibility and chosen preset to `ambient.json`.
@@ -5081,6 +5120,7 @@ impl CockpitShell {
         if self.command_palette.is_some()
             || self.kanban_modal.is_visible()
             || self.keep_alive_popover_open
+            || self.ambient_sliver.is_picker_open()
             || self.sidebar_context_menu.is_some()
             || self.buddy_picker.is_some()
             || (self.is_tickets_visible() && self.tickets.has_open_dispatch_launcher())
@@ -5565,6 +5605,7 @@ impl CockpitShell {
     fn has_open_overlay(&self, active_id: Option<SessionId>) -> bool {
         self.has_open_modal_overlay()
             || self.keep_alive_popover_open
+            || self.ambient_sliver.is_picker_open()
             || self.sidebar_context_menu.is_some()
             || self.buddy_picker.is_some()
             || self
@@ -5596,6 +5637,7 @@ impl CockpitShell {
     fn focus_terminal_from_pointer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window);
         self.keep_alive_popover_open = false;
+        self.ambient_sliver.set_picker_open(false);
         self.artifact_input.blur();
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
@@ -5818,6 +5860,7 @@ impl CockpitShell {
         self.focus_handle.focus(window);
         self.keep_alive_popover_open = false;
         self.buddy_picker = None;
+        self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.end_drag();
         self.terminal_selection.dismiss_context_menu();
 
@@ -6067,6 +6110,26 @@ impl CockpitShell {
             }
         } else if self.buddy_picker.take().is_some() {
             cx.notify();
+        }
+
+        if self.ambient_sliver.is_picker_open() {
+            match route_floating_picker_key(
+                true,
+                keystroke.key.as_str(),
+                to_key_modifiers(modifiers),
+            ) {
+                BuddyPickerKeyOutcome::Dismissed => {
+                    self.ambient_sliver.set_picker_open(false);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                BuddyPickerKeyOutcome::Consumed => {
+                    cx.stop_propagation();
+                    return;
+                }
+                BuddyPickerKeyOutcome::PassThrough => {}
+            }
         }
 
         if self.sidebar_context_menu.is_some()
@@ -6463,6 +6526,7 @@ impl CockpitShell {
     fn render_terminal_panel(&self, is_focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.theme_colors;
         let selection_colors = terminal_selection_colors(colors);
+        let ambient_visible = self.ambient_sliver.is_visible();
         let shell_entity = cx.entity().clone();
         let has_active_session = self.runtime.controller().active_session_id().is_some();
         let active_drop_hosts: Vec<&str> = self
@@ -6533,6 +6597,7 @@ impl CockpitShell {
                     shell.focus_handle.focus(window);
                     shell.artifact_input.blur();
                     shell.terminal_selection.dismiss_context_menu();
+                    shell.ambient_sliver.set_picker_open(false);
                     shell.sidebar_rename = None;
                     shell.sidebar_context_menu = None;
                     cx.notify();
@@ -6559,6 +6624,9 @@ impl CockpitShell {
                     .flex_1()
                     .w_full()
                     .min_h_0()
+                    .when(ambient_visible, |el| {
+                        el.pt(px(AMBIENT_TERMINAL_TOP_INSET_PX))
+                    })
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -6984,7 +7052,7 @@ impl CockpitShell {
         self.command_palette.is_some() || self.kanban_modal.is_visible()
     }
 
-    /// Hides or restores docked native `WKWebView`s (`AmbientSliverHost` and `ArtifactPanelHost`)
+    /// Pauses the native ambient bar and hides/restores the docked Artifact `WKWebView`
     /// non-destructively whenever a full-window modal overlay opens or closes (`RULE-027`).
     pub(crate) fn sync_modal_webview_occlusion(&mut self) {
         let occluded = self.has_open_modal_overlay();
@@ -7020,7 +7088,7 @@ impl CockpitShell {
         }
     }
 
-    /// Smoothly zooms the 4-column Tickets Kanban board out from the Tickets drawer, occluding both native `WKWebView`s.
+    /// Smoothly zooms the 4-column Tickets Kanban board out from the Tickets drawer, pausing the ambient bar and occluding the Artifact `WKWebView`.
     pub(crate) fn open_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.runtime.cancel_pending_prompt_edits();
         self.command_palette = None;
@@ -7244,7 +7312,7 @@ impl CockpitShell {
             files_truncated,
         ));
         self.sync_modal_webview_occlusion();
-        if closed_kanban {
+        if closed_kanban || self.ambient_sliver.is_visible() {
             self.reschedule_deadline_timer(cx);
         }
         if should_fetch && let Some(target) = file_target {
@@ -7264,9 +7332,10 @@ impl CockpitShell {
         }
     }
 
-    /// Closes the Cmd+K Command Palette, restores `WKWebView` occlusion, and returns focus to the terminal.
+    /// Closes the Cmd+K Command Palette, restores modal occlusion, and returns focus to the terminal.
     pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_command_palette_state() {
+            self.reschedule_deadline_timer(cx);
             self.focus_handle.focus(window);
             cx.notify();
         }
@@ -7666,9 +7735,9 @@ impl CockpitShell {
             },
             QuickActionSpec {
                 id: "action:toggle-ambient",
-                title: "Toggle Ambient Sliver",
-                subtitle: "Show or hide the top-middle Rust -> WASM ambient visualization".into(),
-                keywords: "ambient sliver wasm visualization shader",
+                title: "Toggle Ambient Bar",
+                subtitle: "Show or hide the top-middle native ambient visualization bar".into(),
+                keywords: "ambient sliver bar visualization shader",
                 shortcut: Some("⌘⇧V"),
                 kind: PaletteActionKind::ToggleAmbientSliver,
             },
@@ -8189,6 +8258,7 @@ impl Render for CockpitShell {
         let colors = self.theme_colors;
         let is_focused = self.focus_handle.is_focused(window);
         let now_ms = self.elapsed_ms();
+        let mut kanban_finished_closing = false;
         if self.kanban_modal.is_animating() {
             let transitioned = if self.window_is_active {
                 self.kanban_modal.advance(now_ms)
@@ -8199,10 +8269,17 @@ impl Render for CockpitShell {
                 window.request_animation_frame();
             }
             if transitioned && !self.kanban_modal.is_visible() {
-                self.reschedule_deadline_timer(cx);
+                kanban_finished_closing = true;
             }
         }
         self.sync_modal_webview_occlusion();
+        if kanban_finished_closing {
+            self.reschedule_deadline_timer(cx);
+        }
+        self.ambient_sliver.prepare_frame_for_render(now_ms);
+        for retired in self.ambient_sliver.drain_droppable_frames() {
+            cx.drop_image(retired, Some(window));
+        }
         let controller = self.runtime.controller();
         let sidebar_visible = controller.is_panel_visible(PanelSlot::Sidebar);
         let sidebar_mode = self.sidebar_mode;
@@ -8361,6 +8438,9 @@ impl Render for CockpitShell {
                         shell.keep_alive_popover_open = false;
                         changed = true;
                     }
+                    if shell.ambient_sliver.set_picker_open(false) {
+                        changed = true;
+                    }
                     if shell.artifact_input.is_focused() {
                         shell.artifact_input.blur();
                         changed = true;
@@ -8399,6 +8479,9 @@ impl Render for CockpitShell {
                     if shell.buddy_picker.take().is_some() {
                         changed = true;
                     }
+                    if shell.ambient_sliver.set_picker_open(false) {
+                        changed = true;
+                    }
                     if changed {
                         cx.notify();
                     }
@@ -8420,6 +8503,8 @@ impl Render for CockpitShell {
             .child(
                 div()
                     .id("center-column")
+                    .relative()
+                    .overflow_hidden()
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -8427,9 +8512,18 @@ impl Render for CockpitShell {
                     .flex()
                     .flex_col()
                     .when(ambient_visible, |el| {
-                        el.child(render_ambient_sliver(&self.ambient_sliver, colors, cx))
+                        el.child(
+                            div()
+                                .id("ambient-sliver-spacer")
+                                .flex_shrink_0()
+                                .w_full()
+                                .h(px(crate::theme::AMBIENT_SLIVER_HEIGHT_PX)),
+                        )
                     })
-                    .child(self.render_terminal_panel(is_focused, cx)),
+                    .child(self.render_terminal_panel(is_focused, cx))
+                    .when(ambient_visible, |el| {
+                        el.child(render_ambient_sliver(&self.ambient_sliver, colors, cx))
+                    }),
             )
             .when_some(active_right_tab, |el, active_tab| {
                 let drawer_width_px = self.right_drawer_resize.resolved_width_px(
@@ -8560,6 +8654,16 @@ fn resolve_adopted_pane_title(
         return default_shell_label();
     }
     pane.display_title()
+}
+
+/// Returns `true` once every configured persistent `tmux` Host has completed initial `list-panes` pane adoption.
+fn are_all_tmux_hosts_synced(
+    configured_tmux_hosts: &[HostId],
+    adopted_synced_hosts: &HashSet<HostId>,
+) -> bool {
+    configured_tmux_hosts
+        .iter()
+        .all(|host_id| adopted_synced_hosts.contains(host_id))
 }
 
 /// Attaches durable `"tmux_pane_id"` (`String` or `Null`) onto a serialized Session JSON object.
@@ -8928,11 +9032,12 @@ fn is_refresh_tickets_shortcut(
     tickets_visible && !text_or_launcher_active
 }
 
-/// Computes the exact earliest next wakeup deadline across Buddy animation frames, runtime silence/telemetry timers,
+/// Computes the exact earliest next wakeup deadline across Buddy animation frames, ambient bar frames, runtime silence/telemetry timers,
 /// debounced session saves, active Keep Alive probes, Tickets status/auto-refresh deadlines, and the 0.5 Hz idle `UiHeartbeat` ceiling.
 fn compute_next_shell_deadline_ms(
     now_ms: u64,
     buddy_deadline_ms: Option<u64>,
+    ambient_deadline_ms: Option<u64>,
     runtime_deadline_ms: Option<u64>,
     sessions_flush_deadline_ms: Option<u64>,
     power_probe_deadline_ms: Option<u64>,
@@ -8941,6 +9046,7 @@ fn compute_next_shell_deadline_ms(
     let mut deadline = now_ms.saturating_add(UI_HEARTBEAT_IDLE_INTERVAL_MS);
     for candidate in [
         buddy_deadline_ms,
+        ambient_deadline_ms,
         runtime_deadline_ms,
         sessions_flush_deadline_ms,
         power_probe_deadline_ms,
@@ -9270,6 +9376,23 @@ enum BuddyPickerKeyOutcome {
     PassThrough,
 }
 
+/// Routes keyboard input while a floating picker popover (`buddy_picker` or `#ambient-style-popover`) is open:
+/// dismisses on unmodified `Escape`, lets `Cmd` shortcuts pass through, and consumes other keys so they never leak to a PTY (`RULE-027`).
+fn route_floating_picker_key(
+    is_open: bool,
+    key: &str,
+    modifiers: KeyModifiers,
+) -> BuddyPickerKeyOutcome {
+    if !is_open || modifiers.platform {
+        return BuddyPickerKeyOutcome::PassThrough;
+    }
+    if !modifiers.control && !modifiers.alt && !modifiers.shift && key == "escape" {
+        BuddyPickerKeyOutcome::Dismissed
+    } else {
+        BuddyPickerKeyOutcome::Consumed
+    }
+}
+
 /// Handles keyboard input while `buddy_picker` is open: dismisses on unmodified `Escape`,
 /// lets `Cmd` shortcuts pass through, and consumes other keystrokes so they never leak to a PTY.
 fn handle_buddy_picker_key(
@@ -9277,15 +9400,46 @@ fn handle_buddy_picker_key(
     key: &str,
     modifiers: KeyModifiers,
 ) -> BuddyPickerKeyOutcome {
-    if buddy_picker.is_none() || modifiers.platform {
-        return BuddyPickerKeyOutcome::PassThrough;
-    }
-    if !modifiers.control && !modifiers.alt && !modifiers.shift && key == "escape" {
+    let outcome = route_floating_picker_key(buddy_picker.is_some(), key, modifiers);
+    if outcome == BuddyPickerKeyOutcome::Dismissed {
         *buddy_picker = None;
-        BuddyPickerKeyOutcome::Dismissed
-    } else {
-        BuddyPickerKeyOutcome::Consumed
     }
+    outcome
+}
+
+/// Switches the active workspace Icon Pack to `pack`, clears all live and pending-remote Buddy sprite
+/// overrides so every Session flips to `pack` immediately, and keeps `app_settings` and `buddy_picker` in sync.
+///
+/// Returns `true` when any pack, settings, or override state changed.
+fn apply_icon_pack_to_all_state(
+    buddies: &mut code_buddy_core::BuddyStateController,
+    app_settings: &mut AppSettings,
+    buddy_picker: &mut Option<BuddyCharacterPickerState>,
+    pending_remote_sessions: &mut [PersistedSession],
+    pack: IconPackId,
+) -> bool {
+    let has_live_overrides = buddies.has_any_sprite_overrides();
+    let has_pending_overrides = pending_remote_sessions
+        .iter()
+        .any(|session| session.buddy_icon.is_some() || session.buddy_species.is_some());
+    if buddies.active_pack() == pack
+        && app_settings.icon_pack == pack
+        && !has_live_overrides
+        && !has_pending_overrides
+    {
+        return false;
+    }
+    buddies.set_active_pack(pack);
+    buddies.clear_all_sprite_overrides();
+    app_settings.icon_pack = pack;
+    if let Some(picker) = buddy_picker.as_mut() {
+        picker.selected_pack = pack;
+    }
+    for pending in pending_remote_sessions {
+        pending.buddy_icon = None;
+        pending.buddy_species = None;
+    }
+    true
 }
 
 /// Applies `direction` to `runtime`, focusing the previous or next Session with wraparound.
@@ -9869,6 +10023,64 @@ mod tests {
     }
 
     #[test]
+    fn are_all_tmux_hosts_synced_requires_every_configured_tmux_host() -> Result<(), CoreError> {
+        let mbp = HostId::new("mbp");
+        let mini = HostId::new("mini");
+
+        let empty_adopted = HashSet::new();
+        assert!(are_all_tmux_hosts_synced(&[], &empty_adopted));
+
+        let configured = vec![mbp.clone(), mini.clone()];
+        assert!(!are_all_tmux_hosts_synced(&configured, &empty_adopted));
+
+        let mut partial = HashSet::new();
+        partial.insert(mbp.clone());
+        assert!(!are_all_tmux_hosts_synced(&configured, &partial));
+
+        partial.insert(mini.clone());
+        assert!(are_all_tmux_hosts_synced(&configured, &partial));
+
+        struct IdleTmuxTransport;
+        impl crate::remote_tmux::TmuxTransport for IdleTmuxTransport {
+            fn connect(
+                &mut self,
+            ) -> Result<crate::remote_tmux::TmuxTransportConnection, CoreError> {
+                Err(CoreError::backend("idle test transport", "offline"))
+            }
+        }
+
+        let pty_only = MultiHostSessionBackend::new(
+            mbp.clone(),
+            crate::local_pty::LocalPtySessionBackend::new(),
+        );
+        assert!(pty_only.configured_tmux_host_ids().is_empty());
+
+        let local_cfg = code_buddy_core::LocalHostConfig::new(mbp.clone(), "MacBook Pro")
+            .map_err(CoreError::from)?;
+        let local_tmux = RemoteTmuxSessionBackend::with_local_transport(
+            &local_cfg,
+            IdleTmuxTransport,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )?;
+        let remote_cfg = code_buddy_core::RemoteHostConfig::new(mini.clone(), "Mac Mini", "mini")
+            .map_err(CoreError::from)?;
+        let remote_tmux = RemoteTmuxSessionBackend::with_transport(
+            remote_cfg,
+            IdleTmuxTransport,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )?;
+        let mut with_both = MultiHostSessionBackend::with_local_backend(
+            mbp.clone(),
+            LocalSessionBackend::Tmux(local_tmux),
+        );
+        with_both.add_remote_host(mini.clone(), remote_tmux);
+        assert_eq!(with_both.configured_tmux_host_ids(), vec![mbp, mini]);
+        Ok(())
+    }
+
+    #[test]
     fn restore_startup_sessions_skips_duplicate_local_spawn_when_local_tmux_is_active()
     -> Result<(), CoreError> {
         struct TempFileGuard(PathBuf);
@@ -10066,13 +10278,26 @@ mod tests {
     #[test]
     fn compute_next_shell_deadline_ms_selects_earliest_due_or_idle_heartbeat_ceiling() {
         assert_eq!(
-            compute_next_shell_deadline_ms(1_000, None, None, None, None, None),
+            compute_next_shell_deadline_ms(1_000, None, None, None, None, None, None),
             1_000 + UI_HEARTBEAT_IDLE_INTERVAL_MS
         );
         assert_eq!(
             compute_next_shell_deadline_ms(
                 1_000,
                 Some(1_125),
+                Some(1_041),
+                Some(4_500),
+                Some(2_000),
+                Some(3_000),
+                Some(1_250),
+            ),
+            1_041
+        );
+        assert_eq!(
+            compute_next_shell_deadline_ms(
+                1_000,
+                Some(1_125),
+                None,
                 Some(4_500),
                 Some(2_000),
                 Some(3_000),
@@ -10084,6 +10309,7 @@ mod tests {
             compute_next_shell_deadline_ms(
                 1_000,
                 None,
+                None,
                 Some(1_500),
                 Some(1_800),
                 None,
@@ -10092,7 +10318,7 @@ mod tests {
             1_250
         );
         assert_eq!(
-            compute_next_shell_deadline_ms(1_000, None, Some(9_000), None, Some(5_000), None),
+            compute_next_shell_deadline_ms(1_000, None, None, Some(9_000), None, Some(5_000), None),
             1_000 + UI_HEARTBEAT_IDLE_INTERVAL_MS
         );
     }
@@ -10226,40 +10452,63 @@ mod tests {
     #[test]
     fn modal_occlusion_hides_both_ambient_and_artifact_hosts_without_losing_state()
     -> Result<(), Box<dyn std::error::Error>> {
-        struct ScopedTempDir(PathBuf);
-        impl Drop for ScopedTempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let dir = ScopedTempDir(std::env::temp_dir().join(format!(
-            "code-buddy-modal-occlusion-test-{}",
-            std::process::id()
-        )));
-        std::fs::create_dir_all(&dir.0)?;
-
-        let mut ambient = AmbientSliverHost::with_bundle_directory(
-            AmbientSliverState::default(),
-            true,
-            dir.0.clone(),
-        );
+        let mut ambient = AmbientSliverHost::new(AmbientSliverState::default(), true);
         let mut artifact = ArtifactPanelHost::new();
         artifact.set_visible(true);
         assert!(ambient.toggle_visible()?);
+        assert!(ambient.should_animate_now());
 
         ambient.set_occluded(true);
         artifact.set_visible(false);
         assert!(ambient.is_occluded());
         assert!(ambient.is_visible());
+        assert!(!ambient.should_animate_now());
         assert!(!artifact.is_visible());
 
         ambient.set_occluded(false);
         artifact.set_visible(true);
         assert!(!ambient.is_occluded());
         assert!(ambient.is_visible());
+        assert!(ambient.should_animate_now());
         assert!(artifact.is_visible());
         Ok(())
+    }
+
+    #[test]
+    fn ambient_picker_key_handler_dismisses_on_escape_blocks_pty_typing_and_passes_cmd_shortcuts() {
+        let plain = key_modifiers(false, false, false, false);
+        let cmd_only = key_modifiers(true, false, false, false);
+        let cmd_shift = key_modifiers(true, false, false, true);
+        let shift_only = key_modifiers(false, false, false, true);
+
+        assert_eq!(
+            route_floating_picker_key(true, "escape", plain),
+            BuddyPickerKeyOutcome::Dismissed
+        );
+        assert_eq!(
+            route_floating_picker_key(false, "escape", plain),
+            BuddyPickerKeyOutcome::PassThrough
+        );
+        assert_eq!(
+            route_floating_picker_key(true, "escape", cmd_only),
+            BuddyPickerKeyOutcome::PassThrough
+        );
+        assert_eq!(
+            route_floating_picker_key(true, "v", cmd_shift),
+            BuddyPickerKeyOutcome::PassThrough
+        );
+        assert_eq!(
+            route_floating_picker_key(true, "escape", shift_only),
+            BuddyPickerKeyOutcome::Consumed
+        );
+        assert_eq!(
+            route_floating_picker_key(true, "backspace", plain),
+            BuddyPickerKeyOutcome::Consumed
+        );
+        assert_eq!(
+            route_floating_picker_key(true, "a", plain),
+            BuddyPickerKeyOutcome::Consumed
+        );
     }
 
     #[test]
@@ -10691,6 +10940,97 @@ mod tests {
                 settings_changed: true,
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn apply_icon_pack_to_all_state_clears_pinned_custom_and_pending_overrides_and_preserves_notes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
+        let s1 = controller.create_session(&HostId::new("mbp"), "one".into(), None)?;
+        let s2 = controller.create_session(&HostId::new("mbp"), "two".into(), None)?;
+        let s3 = controller.create_session(&HostId::new("mbp"), "three".into(), None)?;
+
+        let mut buddies = code_buddy_core::BuddyStateController::new();
+        buddies.set_species_override(s1, code_buddy_core::BuddySpecies::Diamond);
+        buddies.set_custom_sprite(s2, 4, 4, vec![255u8; 4 * 4 * 4])?;
+        buddies.set_note(s2, Some("keep note".into()))?;
+        buddies.set_icon_override(
+            s3,
+            BuddyIconId::CodeBuddyStandard(code_buddy_core::StandardBuddy::Orbit),
+        );
+
+        let mut app_settings = AppSettings::default();
+        let mut picker = Some(BuddyCharacterPickerState {
+            session_id: s1,
+            anchor_y_px: 120.0,
+            selected_pack: IconPackId::FitnessFrenzy,
+        });
+        let mut pending_remote = vec![PersistedSession {
+            host_id: HostId::new("mini"),
+            title: "Remote".into(),
+            working_directory: None,
+            linked_ticket_id: None,
+            buddy_species: Some(code_buddy_core::BuddySpecies::Gold),
+            buddy_icon: Some(BuddyIconId::FitnessFrenzy(
+                code_buddy_core::BuddySpecies::Gold,
+            )),
+            buddy_note: Some("remote note".into()),
+            active: false,
+            tmux_pane_id: Some("%4".into()),
+        }];
+
+        assert!(apply_icon_pack_to_all_state(
+            &mut buddies,
+            &mut app_settings,
+            &mut picker,
+            &mut pending_remote,
+            IconPackId::CodeBuddyStandard,
+        ));
+        assert_eq!(buddies.active_pack(), IconPackId::CodeBuddyStandard);
+        assert_eq!(app_settings.icon_pack, IconPackId::CodeBuddyStandard);
+        assert_eq!(
+            picker.map(|state| state.selected_pack),
+            Some(IconPackId::CodeBuddyStandard)
+        );
+        assert!(!buddies.has_any_sprite_overrides());
+        assert_eq!(buddies.note_override(s2), Some("keep note"));
+        assert_eq!(pending_remote[0].buddy_icon, None);
+        assert_eq!(pending_remote[0].buddy_species, None);
+        assert_eq!(pending_remote[0].buddy_note.as_deref(), Some("remote note"));
+
+        let projected = buddies.project_buddies(&controller, 0);
+        assert_eq!(
+            projected[0].icon,
+            BuddyIconId::CodeBuddyStandard(code_buddy_core::StandardBuddy::Squircle)
+        );
+        assert_eq!(
+            projected[1].icon,
+            BuddyIconId::CodeBuddyStandard(code_buddy_core::StandardBuddy::Pill)
+        );
+        assert!(projected[1].custom_sprite.is_none());
+        assert_eq!(
+            projected[2].icon,
+            BuddyIconId::CodeBuddyStandard(code_buddy_core::StandardBuddy::Spark)
+        );
+
+        assert!(!apply_icon_pack_to_all_state(
+            &mut buddies,
+            &mut app_settings,
+            &mut picker,
+            &mut pending_remote,
+            IconPackId::CodeBuddyStandard,
+        ));
+
+        buddies.set_species_override(s1, code_buddy_core::BuddySpecies::Cake);
+        assert!(apply_icon_pack_to_all_state(
+            &mut buddies,
+            &mut app_settings,
+            &mut picker,
+            &mut pending_remote,
+            IconPackId::CodeBuddyStandard,
+        ));
+        assert!(!buddies.has_any_sprite_overrides());
         Ok(())
     }
 }

@@ -5,21 +5,16 @@ use crate::domain::{BuddySpecies, Session};
 /// Number of animation frames per pose for every built-in `CodeBuddyStandard` companion.
 pub const STANDARD_BUDDY_FRAME_COUNT: usize = 8;
 
-/// Built-in Fitness Frenzy icons exposed via `IconPackId::FitnessFrenzy::icons()`.
-const FITNESS_FRENZY_ICONS: [BuddyIconId; BuddySpecies::ALL.len()] = [
+/// Built-in Fitness Frenzy icons exposed in the Choose Character picker via `IconPackId::FitnessFrenzy::icons()`.
+const FITNESS_FRENZY_ICONS: [BuddyIconId; BuddySpecies::DEFAULT_ROTATION.len()] = [
     BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo),
     BuddyIconId::FitnessFrenzy(BuddySpecies::Crypto),
-    BuddyIconId::FitnessFrenzy(BuddySpecies::LilCoach),
     BuddyIconId::FitnessFrenzy(BuddySpecies::Jumper),
     BuddyIconId::FitnessFrenzy(BuddySpecies::Shiney),
     BuddyIconId::FitnessFrenzy(BuddySpecies::MrMelts),
     BuddyIconId::FitnessFrenzy(BuddySpecies::Cake),
     BuddyIconId::FitnessFrenzy(BuddySpecies::Caky3),
     BuddyIconId::FitnessFrenzy(BuddySpecies::MiniCoach),
-    BuddyIconId::FitnessFrenzy(BuddySpecies::Bronze),
-    BuddyIconId::FitnessFrenzy(BuddySpecies::Silver),
-    BuddyIconId::FitnessFrenzy(BuddySpecies::Gold),
-    BuddyIconId::FitnessFrenzy(BuddySpecies::Diamond),
 ];
 
 /// Built-in Code Buddy Standard icons exposed via `IconPackId::CodeBuddyStandard::icons()`.
@@ -65,7 +60,7 @@ impl<'a> SessionIconContext<'a> {
 /// Registered animated Buddy icon packs selectable across the workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum IconPackId {
-    /// Original 13-pet pixel-art Fitness Frenzy sprite pack.
+    /// Original 8-pet pixel-art Fitness Frenzy sprite pack.
     #[default]
     FitnessFrenzy,
     /// Friendly anti-aliased geometric companions rendered via analytical SDFs (Grokbot / Muse vibe).

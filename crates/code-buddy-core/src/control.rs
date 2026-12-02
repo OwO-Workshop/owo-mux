@@ -2555,6 +2555,8 @@ pub struct CockpitStateSnapshot<'a> {
     pub now_ms: u64,
     /// Per-Host live connection statuses keyed by `HostId`.
     pub host_statuses: &'a BTreeMap<HostId, HostConnectionStatus>,
+    /// Whether every configured persistent `tmux` Host has completed initial `list-panes` adoption.
+    pub tmux_hosts_synced: bool,
     /// Active named theme preset.
     pub theme_preset: ThemePreset,
     /// Active resolved theme RGB palette.
@@ -3031,6 +3033,10 @@ pub fn serialize_cockpit_state(snapshot: &CockpitStateSnapshot<'_>) -> JsonValue
     out.insert(
         "tickets".into(),
         serialize_tickets_state_payload(snapshot.tickets),
+    );
+    out.insert(
+        "tmux_hosts_synced".into(),
+        JsonValue::Bool(snapshot.tmux_hosts_synced),
     );
     out.insert(
         "last_error".into(),
@@ -4372,7 +4378,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
     let mut tools = vec![
         tool_descriptor(
             "get_state",
-            "Inspect the complete live cockpit state (Hosts + connection status, Sessions, Panels, layout, theme, Keep Alive, active Artifact/WASM, Tickets + filter + Dispatch launcher, and last_error).",
+            "Inspect the complete live cockpit state (Hosts + connection status, tmux_hosts_synced readiness, Sessions, Panels, layout, theme, Keep Alive, active Artifact/WASM, Tickets + filter + Dispatch launcher, and last_error).",
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(
@@ -5128,6 +5134,8 @@ pub struct SimControlServer {
     keep_alive_error: Option<String>,
     /// Simulated per-Host connection status overrides keyed by `HostId`.
     host_connection_statuses: BTreeMap<HostId, HostConnectionStatus>,
+    /// Simulated readiness flag indicating all configured persistent `tmux` Hosts finished initial sync.
+    tmux_hosts_synced: bool,
     /// Currently active simulated color theme preset.
     theme_preset: ThemePreset,
     /// Resolved theme color tokens after applying any `set_theme` overrides.
@@ -5192,6 +5200,7 @@ impl SimControlServer {
             keep_alive_popover_open: false,
             keep_alive_error: None,
             host_connection_statuses: BTreeMap::new(),
+            tmux_hosts_synced: true,
             theme_preset: ThemePreset::Midnight,
             theme_colors: ThemeColors::default(),
             wasm_panels: BTreeMap::new(),
@@ -5215,6 +5224,11 @@ impl SimControlServer {
     /// Records a simulated remote Host connection status reported by `get_state`.
     pub fn set_host_connection_status(&mut self, host_id: HostId, status: HostConnectionStatus) {
         self.host_connection_statuses.insert(host_id, status);
+    }
+
+    /// Sets the simulated `tmux_hosts_synced` readiness flag reported by `get_state`.
+    pub fn set_tmux_hosts_synced(&mut self, synced: bool) {
+        self.tmux_hosts_synced = synced;
     }
 
     /// Updates the simulated AC/battery and external-display hardware environment.
@@ -5539,6 +5553,7 @@ impl ControlServer for SimControlServer {
                     buddies: &self.buddies,
                     now_ms: 0,
                     host_statuses: &host_statuses,
+                    tmux_hosts_synced: self.tmux_hosts_synced,
                     theme_preset: self.theme_preset,
                     theme_colors: self.theme_colors,
                     wasm_panels: &self.wasm_panels,

@@ -14,10 +14,10 @@ pub const SIDEBAR_META_FONT_PX: f32 = 10.0;
 pub const SIDEBAR_META_LINE_HEIGHT_PX: f32 = 12.0;
 /// Border width in logical pixels reserved around each inline Sidebar Buddy button so hover accent borders never shift or shrink the 32×32 Retina sprite.
 pub const SIDEBAR_BUDDY_BORDER_PX: f32 = 1.0;
-/// Fixed Panel header height in logical pixels shared by Sidebar and Right Drawer headers (56 px matches macOS toolbar height).
+/// Fixed Panel header height in logical pixels shared by Sidebar, Center Ambient bar, and Right Drawer headers (56 px matches macOS toolbar height).
 pub const PANEL_HEADER_HEIGHT_PX: f32 = 56.0;
-/// Fixed height in logical pixels of the optional top-middle ambient Rust → WASM visualization sliver (44 px leaves generous terminal height while keeping patterns legible).
-pub const AMBIENT_SLIVER_HEIGHT_PX: f32 = 44.0;
+/// Fixed height in logical pixels of the optional top-middle native ambient visualization bar (matches `PANEL_HEADER_HEIGHT_PX` so Left, Center, and Right headers share one aligned 56 px bottom hairline).
+pub const AMBIENT_SLIVER_HEIGHT_PX: f32 = PANEL_HEADER_HEIGHT_PX;
 /// Default collapsible Right Drawer width in logical pixels when showing Tickets (fits issue titles without cramping center terminal).
 pub const TICKETS_PANEL_WIDTH_PX: f32 = 296.0;
 /// Preferred collapsible Right Drawer width in logical pixels when showing Artifacts (456 px sits inside the 440–460 px reading band for HTML/WASM artifacts).
@@ -903,5 +903,11 @@ mod tests {
             ),
             TICKETS_PANEL_WIDTH_PX
         );
+    }
+
+    #[test]
+    fn ambient_sliver_height_matches_standardized_panel_header_height() {
+        assert_eq!(AMBIENT_SLIVER_HEIGHT_PX, PANEL_HEADER_HEIGHT_PX);
+        assert_eq!(AMBIENT_SLIVER_HEIGHT_PX, 56.0);
     }
 }
