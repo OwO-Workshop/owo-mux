@@ -30,8 +30,8 @@ pub(crate) use buddies_sliver::{
 pub(crate) use sidebar::render_sidebar_panel;
 pub(crate) use tickets::{TicketsPanelState, render_tickets_tab_content};
 
-/// Diameter in logical pixels of the live active-artifact indicator dot on the Artifacts tab pill (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
-const ARTIFACT_ACTIVE_DOT_PX: f32 = 6.0;
+/// Diameter in logical pixels of the status indicator dot on right-drawer tab pills (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
+const DRAWER_TAB_INDICATOR_DOT_PX: f32 = 6.0;
 
 /// Reusable theme-aware GPUI hover tooltip view shared across Sidebar, Buddy picker, and upcoming rail/palette controls (`RULE-027`).
 ///
@@ -207,6 +207,8 @@ pub(crate) struct RightDrawerProps<'a> {
     pub(crate) is_resizing: bool,
     /// Tickets panel caches, filter, and dispatch launcher state.
     pub(crate) tickets: &'a TicketsPanelState,
+    /// Current monotonic millisecond clock reading for relative sync age and spinner framing.
+    pub(crate) now_ms: u64,
     /// Native `WKWebView` Artifact host state.
     pub(crate) artifact_host: &'a ArtifactPanelHost,
     /// Inline URL / local path input state for the Artifacts tab.
@@ -222,13 +224,15 @@ pub(crate) fn render_right_drawer(
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let tickets_count = props.tickets.cached_grouped.total_count();
+    let tickets_syncing = props.tickets.is_syncing();
     let has_active_artifact = props.artifact_host.active_artifact().is_some();
     let tickets_active = props.active_tab == RightDrawerTab::Tickets;
     let artifacts_active = props.active_tab == RightDrawerTab::Artifact;
 
     let body = match props.active_tab {
         RightDrawerTab::Tickets => {
-            render_tickets_tab_content(controller, props.tickets, colors, cx).into_any_element()
+            render_tickets_tab_content(controller, props.tickets, props.now_ms, colors, cx)
+                .into_any_element()
         }
         RightDrawerTab::Artifact => {
             render_artifact_tab_content(props.artifact_host, props.artifact_input, colors, cx)
@@ -312,7 +316,7 @@ pub(crate) fn render_right_drawer(
                                     RightDrawerTab::Tickets,
                                     tickets_active,
                                     Some(tickets_count),
-                                    false,
+                                    tickets_syncing.then_some(colors.border_accent),
                                     colors,
                                     cx,
                                 ))
@@ -321,7 +325,7 @@ pub(crate) fn render_right_drawer(
                                     RightDrawerTab::Artifact,
                                     artifacts_active,
                                     None,
-                                    has_active_artifact,
+                                    has_active_artifact.then_some(colors.status_running),
                                     colors,
                                     cx,
                                 )),
@@ -360,7 +364,7 @@ fn render_drawer_tab_button(
     tab: RightDrawerTab,
     selected: bool,
     count_badge: Option<usize>,
-    show_live_dot: bool,
+    indicator_dot_color: Option<u32>,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -388,12 +392,12 @@ fn render_drawer_tab_button(
                 shell.select_right_drawer_tab(tab, window, cx);
             }),
         )
-        .when(show_live_dot, |el| {
+        .when_some(indicator_dot_color, |el, dot_color| {
             el.child(
                 div()
-                    .size(px(ARTIFACT_ACTIVE_DOT_PX))
+                    .size(px(DRAWER_TAB_INDICATOR_DOT_PX))
                     .rounded_full()
-                    .bg(rgb(colors.status_running)),
+                    .bg(rgb(dot_color)),
             )
         })
         .child(
