@@ -1,3 +1,4 @@
+use crate::agent_detect::{DetectedAgentKind, classify_statusline_footer_line};
 use crate::domain::SessionTelemetry;
 
 /// Number of bottom visible terminal rows scanned for Layer 2 footer telemetry (8 rows covers multi-line TUI footers without reaching deep scrollback).
@@ -22,10 +23,14 @@ const STATUSLINE_KEYWORDS: &[&str] = &[
     "claude",
     "codex",
     "agy",
+    "antigravity",
+    "openai",
     "opus",
     "sonnet",
     "haiku",
     "gpt-",
+    "o4-mini",
+    "o3-mini",
     "gemini",
     "tokens",
     "auto-compact",
@@ -33,13 +38,29 @@ const STATUSLINE_KEYWORDS: &[&str] = &[
     "shortcuts",
 ];
 
+/// Combined Layer 2 footer scan output extracted from a single `tail_visible_lines(8)` pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FooterScanResult {
+    /// Parsed context window utilization % and active subagent count.
+    pub telemetry: SessionTelemetry,
+    /// Coding agent matched strictly on `is_statusline_row` footer lines (Signal 3).
+    pub detected_agent: Option<DetectedAgentKind>,
+}
+
 /// Parses live context % and active subagent count from the bottom visible terminal rows.
 ///
-/// Scans bottom-up so the lowest (most recent) matching footer row wins independently for
-/// `context_used_percent` and `active_subagents`, supporting multi-row TUI footers while
-/// ignoring stale scrollback lines above the active footer.
+/// Delegates to `parse_footer_telemetry_and_agent` so telemetry and Signal 3 agent detection share one pass (`RULE-027`).
 pub fn parse_footer_telemetry(lines: &[String]) -> SessionTelemetry {
-    let mut telemetry = SessionTelemetry::default();
+    parse_footer_telemetry_and_agent(lines).telemetry
+}
+
+/// Parses live context %, active subagent count, and Signal 3 coding-agent hints from the bottom visible terminal rows.
+///
+/// Scans bottom-up so the lowest (most recent) matching footer row wins independently for
+/// `context_used_percent`, `active_subagents`, and `detected_agent`, piggybacking agent detection
+/// strictly on `is_statusline_row` lines so `cat`ing docs never triggers false positives.
+pub fn parse_footer_telemetry_and_agent(lines: &[String]) -> FooterScanResult {
+    let mut result = FooterScanResult::default();
 
     for line in lines.iter().rev() {
         let trimmed = line.trim();
@@ -48,19 +69,25 @@ pub fn parse_footer_telemetry(lines: &[String]) -> SessionTelemetry {
         }
         let lower = trimmed.to_ascii_lowercase();
         let statusline_row = is_statusline_row(&lower);
-        if telemetry.context_used_percent.is_none() {
-            telemetry.context_used_percent =
+        if result.telemetry.context_used_percent.is_none() {
+            result.telemetry.context_used_percent =
                 parse_context_used_percent_line(&lower, statusline_row);
         }
-        if telemetry.active_subagents.is_none() {
-            telemetry.active_subagents = parse_active_subagents_line(&lower, statusline_row);
+        if result.telemetry.active_subagents.is_none() {
+            result.telemetry.active_subagents = parse_active_subagents_line(&lower, statusline_row);
         }
-        if telemetry.context_used_percent.is_some() && telemetry.active_subagents.is_some() {
+        if result.detected_agent.is_none() && statusline_row {
+            result.detected_agent = classify_statusline_footer_line(&lower);
+        }
+        if result.telemetry.context_used_percent.is_some()
+            && result.telemetry.active_subagents.is_some()
+            && result.detected_agent.is_some()
+        {
             break;
         }
     }
 
-    telemetry
+    result
 }
 
 /// Converts a remaining/left context percentage (`0..=100`) into used context percentage (`100 - left_percent`).

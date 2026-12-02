@@ -42,15 +42,17 @@ const HEX_BYTE_FORMAT_LEN: usize = 3;
 const TMUX_DCS_PASSTHROUGH_PREFIX: &[u8] = b"\x1bPtmux;";
 /// Maximum bytes buffered while reassembling a split `\x1bPtmux;...\x1b\\` passthrough frame.
 const MAX_PASSTHROUGH_BUFFER_BYTES: usize = 16 * 1024;
-/// Expected number of tab-separated columns returned by `encode_list_panes()`.
-const PANE_LIST_COLUMN_COUNT: usize = 11;
+/// Minimum number of tab-separated columns accepted in a `list-panes` row (legacy 11-column format without `#{pane_title}`).
+const PANE_LIST_MIN_COLUMN_COUNT: usize = 11;
+/// Maximum number of tab-separated fields split from a `list-panes` row (`11` legacy fields plus optional trailing `#{pane_title}`).
+const PANE_LIST_MAX_COLUMN_COUNT: usize = 12;
 /// POSIX shell exit-code offset for signal-terminated processes (`128 + signal`).
 const SIGNAL_EXIT_CODE_OFFSET: i32 = 128;
-/// Format string used for `list-panes` and `new-window -P` so pane discovery and exit parsing stay in sync.
+/// Format string used for `list-panes` and `new-window -P` so pane discovery, exit parsing, and title-based agent detection stay in sync.
 const TMUX_PANE_FORMAT_STRING: &str = concat!(
     "#{session_id}\t#{session_name}\t#{window_id}\t#{window_name}\t",
     "#{pane_id}\t#{pane_current_path}\t#{pane_dead}\t#{pane_dead_status}\t",
-    "#{pane_dead_signal}\t#{pane_pid}\t#{pane_current_command}"
+    "#{pane_dead_signal}\t#{pane_pid}\t#{pane_current_command}\t#{pane_title}"
 );
 
 /// Typed wire-protocol and command-encoding errors for `tmux` Control Mode.
@@ -200,6 +202,7 @@ pub struct TmuxPaneInfo {
     pub dead_signal: Option<i32>,
     pub pane_pid: Option<u32>,
     pub current_command: Option<String>,
+    pub pane_title: Option<String>,
 }
 
 impl TmuxPaneInfo {
@@ -683,13 +686,16 @@ pub fn encode_detach_client() -> String {
 }
 
 /// Parses a single tab-delimited pane row returned by `encode_list_panes()` or `encode_new_window()`.
+///
+/// Accepts both legacy 11-column rows (`pane_title: None`) and 12-column rows carrying an optional
+/// trailing `#{pane_title}` column (preserving any tabs inside the title itself via `splitn`).
 pub fn parse_pane_row(line: &str) -> Result<TmuxPaneInfo, TmuxProtocolError> {
-    let columns: Vec<&str> = line.split('\t').collect();
-    if columns.len() != PANE_LIST_COLUMN_COUNT {
+    let columns: Vec<&str> = line.splitn(PANE_LIST_MAX_COLUMN_COUNT, '\t').collect();
+    if columns.len() < PANE_LIST_MIN_COLUMN_COUNT {
         return Err(TmuxProtocolError::InvalidPaneRow {
             line: line.to_string(),
             reason: format!(
-                "expected {PANE_LIST_COLUMN_COUNT} tab-separated columns, found {}",
+                "expected {PANE_LIST_MIN_COLUMN_COUNT} or {PANE_LIST_MAX_COLUMN_COUNT} tab-separated columns, found {}",
                 columns.len()
             ),
         });
@@ -739,6 +745,7 @@ pub fn parse_pane_row(line: &str) -> Result<TmuxPaneInfo, TmuxProtocolError> {
         dead_signal,
         pane_pid,
         current_command: non_empty_string(columns[10]),
+        pane_title: columns.get(11).copied().and_then(non_empty_string),
     })
 }
 

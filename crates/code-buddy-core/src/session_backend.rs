@@ -98,6 +98,16 @@ pub trait SessionBackend {
     fn session_working_directory(&self, _session_id: SessionId) -> Option<String> {
         None
     }
+
+    /// Inspects the OS-level or transport-reported foreground command (`proc_name(tcgetpgrp)` / `tmux #{pane_current_command}`) when supported.
+    fn session_foreground_command(&self, _session_id: SessionId) -> Option<String> {
+        None
+    }
+
+    /// Inspects the transport-reported terminal pane title (`tmux #{pane_title}`) when supported.
+    fn session_pane_title(&self, _session_id: SessionId) -> Option<String> {
+        None
+    }
 }
 
 /// Per-Session simulated state stored inside `SimSessionBackend`.
@@ -114,6 +124,10 @@ struct SimSessionRecord {
     liveness: Option<SessionProcessLiveness>,
     /// Injected OS/transport working directory returned by `session_working_directory`.
     working_directory: Option<String>,
+    /// Injected foreground command name returned by `session_foreground_command`.
+    foreground_command: Option<String>,
+    /// Injected transport pane title returned by `session_pane_title`.
+    pane_title: Option<String>,
 }
 
 /// In-memory `SessionBackend` sim shipped behind `test` / `feature = "sim"` (PROG-039, PROG-045).
@@ -203,6 +217,34 @@ impl SimSessionBackend {
         Ok(())
     }
 
+    /// Sets simulated foreground command name (`proc_name` / `#{pane_current_command}`) for agent detection tests.
+    pub fn set_foreground_command(
+        &mut self,
+        session_id: SessionId,
+        foreground_command: Option<String>,
+    ) -> Result<(), CoreError> {
+        let record = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        record.foreground_command = foreground_command;
+        Ok(())
+    }
+
+    /// Sets simulated transport pane title (`#{pane_title}`) for agent detection tests.
+    pub fn set_pane_title(
+        &mut self,
+        session_id: SessionId,
+        pane_title: Option<String>,
+    ) -> Result<(), CoreError> {
+        let record = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        record.pane_title = pane_title;
+        Ok(())
+    }
+
     /// Enqueues simulated output bytes as though emitted by the Session PTY.
     pub fn push_output(&mut self, session_id: SessionId, bytes: Vec<u8>) -> Result<(), CoreError> {
         self.require_session(session_id)?;
@@ -267,6 +309,8 @@ impl SessionBackend for SimSessionBackend {
                 current_size,
                 liveness: None,
                 working_directory: None,
+                foreground_command: None,
+                pane_title: None,
             },
         );
         Ok(())
@@ -321,5 +365,17 @@ impl SessionBackend for SimSessionBackend {
         self.sessions
             .get(&session_id)
             .and_then(|record| record.working_directory.clone())
+    }
+
+    fn session_foreground_command(&self, session_id: SessionId) -> Option<String> {
+        self.sessions
+            .get(&session_id)
+            .and_then(|record| record.foreground_command.clone())
+    }
+
+    fn session_pane_title(&self, session_id: SessionId) -> Option<String> {
+        self.sessions
+            .get(&session_id)
+            .and_then(|record| record.pane_title.clone())
     }
 }

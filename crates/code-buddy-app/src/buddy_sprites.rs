@@ -4,16 +4,21 @@ use std::io::Cursor;
 use std::sync::{Arc, OnceLock};
 
 use code_buddy_core::{
-    BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyIconId, BuddyPose, BuddySpecies,
-    CustomSpriteGrid, PETS_SHEET_FRAME_COUNT, ROBOT_SHEET_FRAME_COUNT, STANDARD_BUDDY_FRAME_COUNT,
+    AGENT_BUDDY_FRAME_COUNT, BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyIconId,
+    BuddyPose, BuddySpecies, CustomSpriteGrid, PETS_SHEET_FRAME_COUNT, ROBOT_SHEET_FRAME_COUNT,
+    STANDARD_BUDDY_FRAME_COUNT,
 };
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 
+use crate::agent_sprites::{AGENT_SPRITE_PIXEL_DIM, render_agent_buddy_bgra};
 use crate::standard_pack::{STANDARD_SPRITE_PIXEL_DIM, render_standard_buddy_bgra};
 
 const _: () = assert!(
-    STANDARD_BUDDY_FRAME_COUNT > 0 && STANDARD_BUDDY_FRAME_COUNT <= BUDDY_ANIMATION_FRAME_COUNT
+    STANDARD_BUDDY_FRAME_COUNT > 0
+        && STANDARD_BUDDY_FRAME_COUNT <= BUDDY_ANIMATION_FRAME_COUNT
+        && AGENT_BUDDY_FRAME_COUNT > 0
+        && AGENT_BUDDY_FRAME_COUNT <= BUDDY_ANIMATION_FRAME_COUNT
 );
 
 /// Logical display width and height of a Buddy pixel-art sprite in GPUI logical pixels.
@@ -468,6 +473,10 @@ fn build_icon_render_image(
         BuddyIconId::CodeBuddyStandard(buddy) => {
             let bgra = render_standard_buddy_bgra(buddy, pose, frame_index);
             wrap_bgra_render_image(STANDARD_SPRITE_PIXEL_DIM, STANDARD_SPRITE_PIXEL_DIM, bgra)
+        }
+        BuddyIconId::Agent(kind) => {
+            let bgra = render_agent_buddy_bgra(kind, pose, frame_index);
+            wrap_bgra_render_image(AGENT_SPRITE_PIXEL_DIM, AGENT_SPRITE_PIXEL_DIM, bgra)
         }
     }
 }

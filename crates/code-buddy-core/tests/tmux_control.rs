@@ -528,6 +528,7 @@ fn pane_list_parser_extracts_live_exited_and_signaled_panes() -> Result<(), Tmux
                 dead_signal: None,
                 pane_pid: Some(1234),
                 current_command: Some("zsh".into()),
+                pane_title: None,
             },
             TmuxPaneInfo {
                 session_id: "$1".into(),
@@ -541,6 +542,7 @@ fn pane_list_parser_extracts_live_exited_and_signaled_panes() -> Result<(), Tmux
                 dead_signal: None,
                 pane_pid: Some(5678),
                 current_command: Some("claude".into()),
+                pane_title: None,
             },
             TmuxPaneInfo {
                 session_id: "$1".into(),
@@ -554,6 +556,7 @@ fn pane_list_parser_extracts_live_exited_and_signaled_panes() -> Result<(), Tmux
                 dead_signal: Some(9),
                 pane_pid: Some(5679),
                 current_command: Some("codex".into()),
+                pane_title: None,
             },
         ]
     );

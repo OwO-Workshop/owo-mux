@@ -9416,6 +9416,7 @@ mod tests {
                     dead_signal: None,
                     pane_pid: Some(100),
                     current_command: Some("zsh".into()),
+                    pane_title: None,
                 },
             }
         };

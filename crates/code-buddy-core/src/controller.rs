@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::agent_detect::DetectedAgentKind;
 use crate::domain::{
     Buddy, BuddyId, BuddySpecies, Host, HostId, KeepAliveState, Panel, PanelId, PanelSlot,
     RightDrawerTab, Session, SessionId, SessionStatus, SessionTelemetry, Ticket, TicketId,
@@ -297,6 +298,7 @@ impl CockpitController {
             linked_ticket_id: None,
             unread_attention: false,
             telemetry: SessionTelemetry::default(),
+            detected_agent: DetectedAgentKind::Shell,
         });
         self.buddies.push(Buddy {
             id: buddy_id,
@@ -496,6 +498,21 @@ impl CockpitController {
             .find(|candidate| candidate.id == session_id)
             .ok_or(CoreError::UnknownSession(session_id))?;
         session.telemetry = telemetry;
+        Ok(())
+    }
+
+    /// Updates a Session's live auto-detected coding agent.
+    pub fn set_session_detected_agent(
+        &mut self,
+        session_id: SessionId,
+        detected_agent: DetectedAgentKind,
+    ) -> Result<(), CoreError> {
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        session.detected_agent = detected_agent;
         Ok(())
     }
 
