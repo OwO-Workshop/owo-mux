@@ -191,7 +191,9 @@ pub use terminal::{
     TerminalEvent, TerminalPalette, TerminalProgressState, TerminalRgb, TerminalRowMeta,
     TerminalScroll, TerminalSize, TerminalSnapshot,
 };
-pub use theme::{ThemeColors, ThemeOverrides, ThemePreset};
+pub use theme::{
+    ThemeColors, ThemeOverrides, ThemePreset, format_hex_rgb_color, parse_hex_rgb_color,
+};
 #[cfg(any(test, feature = "sim"))]
 pub use tickets::SimTicketSource;
 pub use tickets::{

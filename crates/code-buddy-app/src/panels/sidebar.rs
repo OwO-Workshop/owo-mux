@@ -20,7 +20,7 @@ use crate::panels::{
     simple_tooltip_builder, status_color,
 };
 use crate::sidebar_rename::InlineSessionRename;
-use crate::theme;
+use crate::theme::{self, session_status_label};
 
 /// Maximum width in logical pixels of the inline remote Host badge on a Sidebar Session row (56 px fits short aliases like `mini` without starving the title column).
 const HOST_BADGE_MAX_WIDTH_PX: f32 = 56.0;
@@ -109,16 +109,6 @@ const SHORTCUT_STRIP_ITEMS: [ShortcutStripItem; 4] = [
     },
 ];
 
-/// Maps a live `SessionStatus` to its plain lowercase Sidebar subtitle label.
-const fn session_status_label(status: SessionStatus) -> &'static str {
-    match status {
-        SessionStatus::Running => "working",
-        SessionStatus::NeedsAttention => "needs input",
-        SessionStatus::Stopped => "stopped",
-        SessionStatus::Error => "error",
-    }
-}
-
 /// Maps a `SessionStatus` to its plain Sidebar subtitle foreground color.
 const fn session_status_text_color(status: SessionStatus, colors: ThemeColors) -> u32 {
     match status {
@@ -163,10 +153,12 @@ fn build_sidebar_row_subtitle(
     colors: ThemeColors,
 ) -> SidebarRowSubtitle {
     let mut segments = Vec::with_capacity(MAX_SIDEBAR_SUBTITLE_SEGMENTS);
-    segments.push(SidebarMetaSegment {
-        text: SharedString::new_static(session_status_label(status)),
-        color: session_status_text_color(status, colors),
-    });
+    if let Some(label) = session_status_label(status) {
+        segments.push(SidebarMetaSegment {
+            text: SharedString::new_static(label),
+            color: session_status_text_color(status, colors),
+        });
+    }
     if let Some(percent) = context_used_percent {
         segments.push(SidebarMetaSegment {
             text: SharedString::from(format!("{percent}%")),
@@ -204,6 +196,9 @@ struct SessionItemPalette {
 }
 
 /// Resolves border and background colors for a Session item across both Expanded and Condensed Sidebar modes (`RULE-027`).
+///
+/// Prioritizes `Error` (red) and `NeedsAttention`/`unread_attention` (`status_attention`) borders
+/// ahead of active/picker accent borders so attention and error cues remain unmistakable even on the active Session.
 const fn resolve_session_item_palette(
     is_active: bool,
     unread_attention: bool,
@@ -211,12 +206,13 @@ const fn resolve_session_item_palette(
     is_picker_target: bool,
     colors: ThemeColors,
 ) -> SessionItemPalette {
-    let border_color = if is_active || is_picker_target {
-        Some(colors.border_accent)
-    } else if unread_attention {
-        Some(colors.status_attention)
-    } else if matches!(status, SessionStatus::Error) {
+    let needs_attention = unread_attention || matches!(status, SessionStatus::NeedsAttention);
+    let border_color = if matches!(status, SessionStatus::Error) {
         Some(colors.status_error)
+    } else if needs_attention {
+        Some(colors.status_attention)
+    } else if is_active || is_picker_target {
+        Some(colors.border_accent)
     } else {
         None
     };
@@ -252,7 +248,9 @@ fn format_condensed_session_tooltip(
     );
     let mut parts: Vec<&str> = Vec::with_capacity(subtitle.segments.len() + 1);
     let mut segments = subtitle.segments.iter().map(|seg| seg.text.as_ref());
-    if let Some(status_segment) = segments.next() {
+    if session_status_label(status).is_some()
+        && let Some(status_segment) = segments.next()
+    {
         parts.push(status_segment);
     }
     parts.push(host_id);
@@ -462,32 +460,33 @@ fn render_inline_buddy_sprite(
 
 /// Renders crisp unbordered small status + `·`-separated telemetry text and an optional pre-truncated Buddy note beneath a Sidebar Session title.
 fn render_sidebar_row_subtitle(subtitle: SidebarRowSubtitle, colors: ThemeColors) -> AnyElement {
-    let mut status_row = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_x_1()
-        .w_full()
-        .min_w_0();
-    for (i, segment) in subtitle.segments.into_iter().enumerate() {
-        if i > 0 {
-            status_row = status_row.child(
-                div()
-                    .text_color(rgb(colors.text_muted))
-                    .child(SIDEBAR_META_SEPARATOR),
-            );
-        }
-        status_row = status_row.child(div().text_color(rgb(segment.color)).child(segment.text));
-    }
-
     let mut container = div()
         .flex()
         .flex_col()
         .w_full()
         .min_w_0()
         .text_size(px(theme::SIDEBAR_META_FONT_PX))
-        .line_height(px(theme::SIDEBAR_META_LINE_HEIGHT_PX))
-        .child(status_row);
+        .line_height(px(theme::SIDEBAR_META_LINE_HEIGHT_PX));
+    if !subtitle.segments.is_empty() {
+        let mut status_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_1()
+            .w_full()
+            .min_w_0();
+        for (i, segment) in subtitle.segments.into_iter().enumerate() {
+            if i > 0 {
+                status_row = status_row.child(
+                    div()
+                        .text_color(rgb(colors.text_muted))
+                        .child(SIDEBAR_META_SEPARATOR),
+                );
+            }
+            status_row = status_row.child(div().text_color(rgb(segment.color)).child(segment.text));
+        }
+        container = container.child(status_row);
+    }
     if let Some(note) = subtitle.note {
         container = container.child(
             div()
@@ -1028,7 +1027,7 @@ pub(crate) fn render_sidebar_panel(
             .when(matching_buddy.is_none(), |el| el.py_1p5())
             .rounded_md()
             .cursor_pointer()
-            .border_1()
+            .border_2()
             .border_color(rgb(row_border_color))
             .bg(rgb(row_bg_hex))
             .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
@@ -1290,7 +1289,9 @@ pub(crate) fn render_sidebar_panel(
                             .cursor_pointer()
                             .text_xs()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(colors.bg_window))
+                            .text_color(rgb(theme::contrasting_foreground_for_bg(
+                                colors.status_attention,
+                            )))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|shell, _, window, cx| {
@@ -1317,20 +1318,23 @@ mod tests {
         BUDDY_SPRITE_TOOLTIP, SHORTCUT_STRIP_ITEMS, SIDEBAR_BUDDY_BUTTON_SIZE_PX,
         SessionItemPalette, ShortcutStripAction, build_sidebar_row_subtitle,
         format_condensed_session_tooltip, format_unread_attention_label, normalize_sidebar_note,
-        resolve_session_item_palette, session_status_label,
+        resolve_session_item_palette,
     };
     use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
-    use crate::theme;
+    use crate::theme::{self, session_status_label};
 
     #[test]
-    fn session_status_labels_map_to_plain_sidebar_words() {
-        assert_eq!(session_status_label(SessionStatus::Running), "working");
+    fn session_status_labels_omit_needs_input_and_map_remaining_statuses() {
         assert_eq!(
-            session_status_label(SessionStatus::NeedsAttention),
-            "needs input"
+            session_status_label(SessionStatus::Running),
+            Some("working")
         );
-        assert_eq!(session_status_label(SessionStatus::Stopped), "stopped");
-        assert_eq!(session_status_label(SessionStatus::Error), "error");
+        assert_eq!(session_status_label(SessionStatus::NeedsAttention), None);
+        assert_eq!(
+            session_status_label(SessionStatus::Stopped),
+            Some("stopped")
+        );
+        assert_eq!(session_status_label(SessionStatus::Error), Some("error"));
     }
 
     #[test]
@@ -1343,6 +1347,17 @@ mod tests {
         assert_eq!(local_plain.segments[0].text.as_ref(), "working");
         assert_eq!(local_plain.segments[0].color, colors.text_secondary);
         assert_eq!(local_plain.note, None);
+
+        let attention_plain = build_sidebar_row_subtitle(
+            SessionStatus::NeedsAttention,
+            None,
+            None,
+            false,
+            None,
+            colors,
+        );
+        assert!(attention_plain.segments.is_empty());
+        assert_eq!(attention_plain.note, None);
 
         let remote_full = build_sidebar_row_subtitle(
             SessionStatus::NeedsAttention,
@@ -1357,11 +1372,15 @@ mod tests {
             .iter()
             .map(|seg| seg.text.as_ref())
             .collect();
-        assert_eq!(texts, vec!["needs input", "42%", "⚡2", "lid-safe"]);
-        assert_eq!(remote_full.segments[0].color, colors.status_attention);
-        assert_eq!(remote_full.segments[1].color, colors.context_warn);
-        assert_eq!(remote_full.segments[2].color, colors.border_accent);
-        assert_eq!(remote_full.segments[3].color, colors.status_running);
+        assert_eq!(texts, vec!["42%", "⚡2", "lid-safe"]);
+        assert!(
+            texts
+                .iter()
+                .all(|seg| !seg.to_ascii_lowercase().contains("needs input"))
+        );
+        assert_eq!(remote_full.segments[0].color, colors.context_warn);
+        assert_eq!(remote_full.segments[1].color, colors.border_accent);
+        assert_eq!(remote_full.segments[2].color, colors.status_running);
         assert_eq!(remote_full.note.as_deref(), Some("running tests now"));
 
         let low_context =
@@ -1498,7 +1517,19 @@ mod tests {
                 true,
                 colors,
             ),
-            "Remote Fuzzer\nneeds input · mini · 42% · ⚡2 · lid-safe"
+            "Remote Fuzzer\nmini · 42% · ⚡2 · lid-safe"
+        );
+        assert_eq!(
+            format_condensed_session_tooltip(
+                "Waiting Local",
+                SessionStatus::NeedsAttention,
+                "mbp",
+                None,
+                None,
+                false,
+                colors,
+            ),
+            "Waiting Local\nmbp"
         );
         assert_eq!(
             format_condensed_session_tooltip(
@@ -1527,26 +1558,53 @@ mod tests {
     }
 
     #[test]
-    fn session_item_palette_prioritizes_active_picker_attention_error_and_idle() {
-        let colors = ThemeColors::from_preset(ThemePreset::Midnight);
+    fn session_item_palette_prioritizes_error_then_attention_then_active_picker_then_idle() {
+        let colors = ThemeColors::resolve(ThemePreset::MonochromeDark, Some(0x22D3EE));
         assert_eq!(
             resolve_session_item_palette(true, true, SessionStatus::Error, false, colors),
+            SessionItemPalette {
+                border_color: Some(colors.status_error),
+                bg_color: colors.bg_surface_active,
+            }
+        );
+        assert_eq!(
+            resolve_session_item_palette(true, false, SessionStatus::NeedsAttention, false, colors),
+            SessionItemPalette {
+                border_color: Some(colors.status_attention),
+                bg_color: colors.bg_surface_active,
+            }
+        );
+        assert_eq!(
+            resolve_session_item_palette(
+                false,
+                false,
+                SessionStatus::NeedsAttention,
+                false,
+                colors
+            ),
+            SessionItemPalette {
+                border_color: Some(colors.status_attention),
+                bg_color: colors.bg_panel,
+            }
+        );
+        assert_eq!(
+            resolve_session_item_palette(false, true, SessionStatus::Running, true, colors),
+            SessionItemPalette {
+                border_color: Some(colors.status_attention),
+                bg_color: colors.bg_panel,
+            }
+        );
+        assert_eq!(
+            resolve_session_item_palette(true, false, SessionStatus::Running, false, colors),
             SessionItemPalette {
                 border_color: Some(colors.border_accent),
                 bg_color: colors.bg_surface_active,
             }
         );
         assert_eq!(
-            resolve_session_item_palette(false, true, SessionStatus::Running, true, colors),
+            resolve_session_item_palette(false, false, SessionStatus::Running, true, colors),
             SessionItemPalette {
                 border_color: Some(colors.border_accent),
-                bg_color: colors.bg_panel,
-            }
-        );
-        assert_eq!(
-            resolve_session_item_palette(false, true, SessionStatus::NeedsAttention, false, colors),
-            SessionItemPalette {
-                border_color: Some(colors.status_attention),
                 bg_color: colors.bg_panel,
             }
         );

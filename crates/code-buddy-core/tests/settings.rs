@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use code_buddy_core::{
     AppSettings, DEFAULT_SETTINGS_RELATIVE_PATH, DefaultSidebarMode, IconPackId,
-    SETTINGS_SCHEMA_VERSION, SettingsPersistenceError, ThemePreset, default_config_path,
-    default_settings_path, load_app_settings, load_app_settings_or_default, parse_app_settings,
-    save_app_settings_atomic, serialize_app_settings,
+    SETTINGS_SCHEMA_VERSION, SettingsPersistenceError, ThemeColors, ThemePreset,
+    default_config_path, default_settings_path, load_app_settings, load_app_settings_or_default,
+    parse_app_settings, save_app_settings_atomic, serialize_app_settings,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -63,6 +63,7 @@ fn defaults_paths_and_theme_preset_metadata_match_contract() {
     let defaults = AppSettings::default();
     assert_eq!(defaults.icon_pack, IconPackId::FitnessFrenzy);
     assert_eq!(defaults.theme_preset, ThemePreset::Midnight);
+    assert_eq!(defaults.attention_color, None);
     assert!(defaults.show_inline_buddies);
     assert_eq!(defaults.default_sidebar_mode, DefaultSidebarMode::Expanded);
 
@@ -73,14 +74,75 @@ fn defaults_paths_and_theme_preset_metadata_match_contract() {
             ThemePreset::Nord,
             ThemePreset::Gruvbox,
             ThemePreset::Catppuccin,
+            ThemePreset::TokyoNight,
+            ThemePreset::MonochromeDark,
             ThemePreset::SlateLight,
+            ThemePreset::MonochromeLight,
         ]
     );
     assert_eq!(ThemePreset::Midnight.label(), "Midnight");
     assert_eq!(ThemePreset::Nord.label(), "Nord");
     assert_eq!(ThemePreset::Gruvbox.label(), "Gruvbox");
     assert_eq!(ThemePreset::Catppuccin.label(), "Catppuccin");
+    assert_eq!(ThemePreset::TokyoNight.label(), "Tokyo Night");
+    assert_eq!(ThemePreset::MonochromeDark.label(), "Monochrome Dark");
     assert_eq!(ThemePreset::SlateLight.label(), "Slate Light");
+    assert_eq!(ThemePreset::MonochromeLight.label(), "Monochrome Light");
+
+    assert_eq!(ThemePreset::TokyoNight.as_str(), "tokyo_night");
+    assert_eq!(ThemePreset::MonochromeDark.as_str(), "monochrome_dark");
+    assert_eq!(ThemePreset::MonochromeLight.as_str(), "monochrome_light");
+    assert_eq!(
+        ThemePreset::parse("tokyo_night").ok(),
+        Some(ThemePreset::TokyoNight)
+    );
+    assert_eq!(
+        ThemePreset::parse("Tokyo Night").ok(),
+        Some(ThemePreset::TokyoNight)
+    );
+    assert_eq!(
+        ThemePreset::parse("monochrome_dark").ok(),
+        Some(ThemePreset::MonochromeDark)
+    );
+    assert_eq!(
+        ThemePreset::parse("monochrome-dark").ok(),
+        Some(ThemePreset::MonochromeDark)
+    );
+    assert_eq!(
+        ThemePreset::parse("Monochrome Dark").ok(),
+        Some(ThemePreset::MonochromeDark)
+    );
+    assert_eq!(
+        ThemePreset::parse("monochrome_light").ok(),
+        Some(ThemePreset::MonochromeLight)
+    );
+    assert_eq!(
+        ThemePreset::parse("monochrome-light").ok(),
+        Some(ThemePreset::MonochromeLight)
+    );
+    assert_eq!(
+        ThemePreset::parse("Monochrome Light").ok(),
+        Some(ThemePreset::MonochromeLight)
+    );
+
+    for preset in ThemePreset::ALL {
+        let base = ThemeColors::from_preset(preset);
+        let err_r = (base.status_error >> 16) & 0xFF;
+        let err_g = (base.status_error >> 8) & 0xFF;
+        let err_b = base.status_error & 0xFF;
+        assert!(
+            err_r >= 0xB0 && err_r > err_g && err_r > err_b,
+            "expected unmistakably red status_error for {preset:?}, got #{:06X}",
+            base.status_error
+        );
+        let resolved = ThemeColors::resolve(preset, Some(0x22D3EE));
+        assert_eq!(resolved.status_attention, 0x22D3EE);
+        assert_eq!(resolved.status_error, base.status_error);
+        let json = resolved.to_json();
+        assert!(json.get("terminal_bg").is_some());
+        assert!(json.get("terminal_fg").is_some());
+        assert!(json.get("terminal_cursor").is_some());
+    }
 
     assert_eq!(
         DefaultSidebarMode::ALL,
@@ -119,23 +181,26 @@ fn settings_serialize_parse_and_atomic_save_round_trip_with_owner_only_permissio
         for theme_preset in ThemePreset::ALL {
             for show_inline_buddies in [true, false] {
                 for default_sidebar_mode in DefaultSidebarMode::ALL {
-                    let expected = AppSettings {
-                        icon_pack,
-                        theme_preset,
-                        show_inline_buddies,
-                        default_sidebar_mode,
-                    };
-                    let serialized = serialize_app_settings(&expected);
-                    assert!(serialized.ends_with('\n'));
-                    assert_eq!(parse_app_settings(&serialized)?, expected);
+                    for attention_color in [None, Some(0x22D3EE)] {
+                        let expected = AppSettings {
+                            icon_pack,
+                            theme_preset,
+                            attention_color,
+                            show_inline_buddies,
+                            default_sidebar_mode,
+                        };
+                        let serialized = serialize_app_settings(&expected);
+                        assert!(serialized.ends_with('\n'));
+                        assert_eq!(parse_app_settings(&serialized)?, expected);
 
-                    save_app_settings_atomic(&settings_path, &expected)?;
-                    assert_eq!(load_app_settings(&settings_path)?, Some(expected));
+                        save_app_settings_atomic(&settings_path, &expected)?;
+                        assert_eq!(load_app_settings(&settings_path)?, Some(expected));
 
-                    #[cfg(unix)]
-                    {
-                        let mode = fs::metadata(&settings_path)?.permissions().mode() & 0o777;
-                        assert_eq!(mode, 0o600);
+                        #[cfg(unix)]
+                        {
+                            let mode = fs::metadata(&settings_path)?.permissions().mode() & 0o777;
+                            assert_eq!(mode, 0o600);
+                        }
                     }
                 }
             }
@@ -163,8 +228,23 @@ fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() ->
         AppSettings {
             icon_pack: IconPackId::CodeBuddyStandard,
             theme_preset: ThemePreset::Gruvbox,
+            attention_color: None,
             show_inline_buddies: false,
             default_sidebar_mode: DefaultSidebarMode::Condensed,
+        }
+    );
+
+    let with_attention = r##"{
+        "version": 1,
+        "theme_preset": "monochrome_dark",
+        "attention_color": "#a78bfa"
+    }"##;
+    assert_eq!(
+        parse_app_settings(with_attention)?,
+        AppSettings {
+            theme_preset: ThemePreset::MonochromeDark,
+            attention_color: Some(0xA78BFA),
+            ..AppSettings::default()
         }
     );
 
@@ -181,6 +261,7 @@ fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() ->
         "version": 1,
         "icon_pack": null,
         "theme_preset": null,
+        "attention_color": null,
         "show_inline_buddies": null,
         "default_sidebar_mode": null
     }"#;
@@ -233,6 +314,18 @@ fn settings_parse_returns_typed_errors_and_loader_degrades_gracefully_on_missing
     ));
     assert!(matches!(
         parse_app_settings(r#"{"version": 1, "default_sidebar_mode": "floating"}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "attention_color": "not-hex"}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r##"{"version": 1, "attention_color": "#FFF"}"##),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "attention_color": 123456}"#),
         Err(SettingsPersistenceError::Parse(_))
     ));
 

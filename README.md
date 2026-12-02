@@ -158,7 +158,7 @@ code-buddy ctl sessions close [<id>]
 code-buddy ctl send [--session <id>] [--text <str>] [--paste] [--enter] [--key <name>]...
 code-buddy ctl read [--session <id>]
 code-buddy ctl panels list | toggle <slot> | set-layout [...] | reset-layout
-code-buddy ctl theme set <midnight|nord|gruvbox|catppuccin|slate-light>
+code-buddy ctl theme set <midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light>
 code-buddy ctl keep-alive status | toggle | popover (open | close | toggle)
 code-buddy ctl artifact open (--url <url> | --path <path>) [--title <t>] | reload [--panel <id>] | close
 code-buddy ctl wasm register --id <id> [--title <t>] --path <wasm_dir> [--no-open]

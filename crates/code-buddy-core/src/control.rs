@@ -4504,7 +4504,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "set_theme",
-            "Switch the live Code Buddy theme preset (midnight, nord, gruvbox, catppuccin, slate-light) and/or #RRGGBB color overrides.",
+            "Switch the live Code Buddy theme preset (midnight, nord, gruvbox, catppuccin, tokyo_night, monochrome_dark, slate-light, monochrome_light) and/or #RRGGBB color overrides.",
             json_object_schema(
                 &[
                     ("preset", SchemaType::Scalar("string"), "Theme preset name"),

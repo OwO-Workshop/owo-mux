@@ -530,14 +530,7 @@ fn control_session_json_exposes_nullable_context_and_subagent_fields() -> Result
 
 #[test]
 fn theme_presets_expose_high_contrast_context_warn_token() -> Result<(), CoreError> {
-    let presets = [
-        ThemePreset::Midnight,
-        ThemePreset::Nord,
-        ThemePreset::Gruvbox,
-        ThemePreset::Catppuccin,
-        ThemePreset::SlateLight,
-    ];
-    for preset in presets {
+    for preset in ThemePreset::ALL {
         let colors = ThemeColors::from_preset(preset);
         assert_ne!(
             colors.context_warn, colors.status_attention,
@@ -557,6 +550,11 @@ fn theme_presets_expose_high_contrast_context_warn_token() -> Result<(), CoreErr
             subagent_contrast >= 4.5,
             "expected WCAG AA (>= 4.5) contrast for border_accent on bg_window in {preset:?}, got {subagent_contrast:.2}"
         );
+        let terminal_contrast = wcag_contrast_ratio(colors.terminal_fg, colors.terminal_bg);
+        assert!(
+            terminal_contrast >= 7.0,
+            "expected WCAG AAA (>= 7.0) contrast for terminal_fg on terminal_bg in {preset:?}, got {terminal_contrast:.2}"
+        );
         assert!(
             colors.to_json().get("context_warn").is_some(),
             "expected context_warn in ThemeColors::to_json() for {preset:?}"
@@ -565,10 +563,11 @@ fn theme_presets_expose_high_contrast_context_warn_token() -> Result<(), CoreErr
 
     let sim = code_buddy_core::SimControlServer::new_with_local_session()?;
     let mut mcp = code_buddy_core::McpServer::new(code_buddy_core::McpPolicy::default(), sim);
-    let req = r##"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"set_theme","arguments":{"preset":"midnight","overrides":{"context_warn":"#FF7700"}}}}"##;
+    let req = r##"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"set_theme","arguments":{"preset":"monochrome_light","overrides":{"context_warn":"#FF7700","terminal_bg":"#F5F5F5"}}}}"##;
     let reply = mcp.handle_json_line(req);
     assert!(reply.is_some(), "expected JSON-RPC reply from set_theme");
     assert_eq!(mcp.backend().theme_colors().context_warn, 0xFF7700);
+    assert_eq!(mcp.backend().theme_colors().terminal_bg, 0xF5F5F5);
     Ok(())
 }
 
