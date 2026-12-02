@@ -46,7 +46,9 @@ use crate::panels::{
     SidebarRestoreChipState, TicketsPanelState, render_ambient_sliver, render_keep_alive_popover,
     render_right_drawer, render_sidebar_panel, render_sidebar_restore_chip,
 };
-use crate::remote_tmux::{MultiHostSessionBackend, RemoteTmuxSessionBackend};
+use crate::remote_tmux::{
+    DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteTmuxSessionBackend,
+};
 use crate::sidebar_rename::{InlineRenameOutcome, InlineSessionRename};
 use crate::terminal_canvas::{
     TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX, TerminalSelectionState,
@@ -236,9 +238,11 @@ impl CockpitShell {
                 CodeBuddyConfig::default()
             }
         };
-        let local_host = loaded_config.resolved_local_host().to_host();
+        let local_host_config = loaded_config.resolved_local_host();
+        let local_host = local_host_config.to_host();
+        let local_backend = LocalSessionBackend::from_config(&local_host_config);
         let multi_backend =
-            MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
+            MultiHostSessionBackend::with_local_backend(local_host.id.clone(), local_backend);
         let mut runtime = CockpitRuntime::new(
             local_host,
             multi_backend,
@@ -503,17 +507,18 @@ impl CockpitShell {
         let mut adopted_linked_ticket = false;
         let mut first_error: Option<CoreError> = None;
 
-        let synced_remote_hosts = self.runtime.session_backend().synced_remote_host_ids();
-        let discovered = self.runtime.session_backend_mut().drain_discovered_panes();
+        let local_host_id = self.runtime.local_host_id().clone();
+        let synced_tmux_hosts = self.runtime.session_backend().synced_tmux_host_ids();
+        let mut discovered = self.runtime.session_backend_mut().drain_discovered_panes();
+        sort_discovered_panes_by_persisted_order(&mut discovered, &self.pending_remote_sessions);
         for pane in discovered {
             let matched_persisted = take_matching_persisted_remote(
                 &mut self.pending_remote_sessions,
                 &pane.host_id,
                 &pane.pane.pane_id,
             );
-            let title = matched_persisted
-                .as_ref()
-                .map_or_else(|| pane.display_title(), |saved| saved.title.clone());
+            let title =
+                resolve_adopted_pane_title(&pane, &local_host_id, matched_persisted.as_ref());
             match self.runtime.adopt_session(
                 &pane.host_id,
                 title,
@@ -524,7 +529,7 @@ impl CockpitShell {
                     if let Err(err) = self
                         .runtime
                         .session_backend_mut()
-                        .adopt_remote_pane(session_id, &pane, viewport)
+                        .adopt_pane(session_id, &pane, viewport)
                     {
                         if let Some(saved) = matched_persisted {
                             self.pending_remote_sessions.push(saved);
@@ -577,7 +582,7 @@ impl CockpitShell {
         }
 
         let mut pruned_any = false;
-        for host_id in synced_remote_hosts {
+        for host_id in synced_tmux_hosts {
             if self.pruned_remote_hosts.insert(host_id.clone()) {
                 let before_len = self.pending_remote_sessions.len();
                 self.pending_remote_sessions
@@ -588,6 +593,13 @@ impl CockpitShell {
             }
         }
 
+        if adopted_any {
+            let next_after_adopted = u64::try_from(self.runtime.controller().sessions().len())
+                .ok()
+                .and_then(|count| count.checked_add(1))
+                .unwrap_or(self.next_session_label_number);
+            self.next_session_label_number = self.next_session_label_number.max(next_after_adopted);
+        }
         if adopted_linked_ticket {
             self.sync_tickets_to_controller();
         }
@@ -666,6 +678,13 @@ impl CockpitShell {
     fn elapsed_ms(&self) -> u64 {
         // Clamp monotonic uptime to u64::MAX (~584 million years) so elapsed timestamps never fail.
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Explicitly detaches all local and remote `tmux -C` clients cleanly before app exit so sessions survive restarts.
+    pub(crate) fn shutdown_sessions(&mut self) {
+        self.runtime
+            .session_backend_mut()
+            .shutdown_all_tmux_clients();
     }
 
     /// Explicitly stops the `0o600` control socket listener and unlinks `control.sock` before app exit.
@@ -794,6 +813,7 @@ impl CockpitShell {
                         .timer(CONTROL_QUIT_FLUSH_DELAY)
                         .await;
                     if let Err(err) = this.update(cx, |shell, _cx| {
+                        shell.shutdown_sessions();
                         shell.shutdown_control_socket();
                     }) {
                         eprintln!("code-buddy control quit socket cleanup skipped: {err}");
@@ -1027,25 +1047,37 @@ impl CockpitShell {
                 }
                 (result, changed)
             }
-            ControlCommand::ListSessions { host_id, status } => (
-                Ok(execute_list_sessions(
+            ControlCommand::ListSessions { host_id, status } => {
+                let mut payload = execute_list_sessions(
                     self.runtime.controller(),
                     &self.buddies.controller,
                     self.elapsed_ms(),
                     host_id.as_ref(),
                     status,
-                )),
-                false,
-            ),
-            ControlCommand::GetSessionStatus { session_id } => (
-                execute_get_session_status(
+                );
+                let backend = self.runtime.session_backend();
+                attach_tmux_pane_ids_to_session_list(&mut payload, |session_id| {
+                    backend.session_tmux_pane_id(session_id)
+                });
+                (Ok(payload), false)
+            }
+            ControlCommand::GetSessionStatus { session_id } => {
+                let result = execute_get_session_status(
                     self.runtime.controller(),
                     &self.buddies.controller,
                     self.elapsed_ms(),
                     session_id,
-                ),
-                false,
-            ),
+                )
+                .map(|mut payload| {
+                    let pane_id = self
+                        .runtime
+                        .session_backend()
+                        .session_tmux_pane_id(session_id);
+                    attach_tmux_pane_id_to_session_object(&mut payload, pane_id);
+                    payload
+                });
+                (result, false)
+            }
             ControlCommand::FocusSession { target, activate } => {
                 let resolved_id = match target {
                     FocusTarget::SessionId(session_id) => {
@@ -4347,10 +4379,81 @@ impl Drop for CockpitShell {
         if !self.persisted_on_shutdown {
             self.persist_sessions_now();
         }
+        self.shutdown_sessions();
     }
 }
 
-/// Restores persisted local Sessions in order on startup and returns unmatched remote metadata plus next default label counter.
+/// Orders discovered `tmux` panes to match their saved `sessions.json` order, keeping unmatched panes stably afterward.
+fn sort_discovered_panes_by_persisted_order(
+    discovered: &mut [DiscoveredRemotePane],
+    pending_persisted: &[PersistedSession],
+) {
+    discovered.sort_by_key(|pane| {
+        pending_persisted
+            .iter()
+            .position(|saved| {
+                saved.host_id == pane.host_id
+                    && saved.tmux_pane_id.as_deref() == Some(pane.pane.pane_id.as_str())
+            })
+            .unwrap_or(usize::MAX)
+    });
+}
+
+/// Resolves the Sidebar title for an adopted `tmux` pane, honoring persisted titles and clean local window names.
+fn resolve_adopted_pane_title(
+    pane: &DiscoveredRemotePane,
+    local_host_id: &HostId,
+    matched_persisted: Option<&PersistedSession>,
+) -> String {
+    if let Some(saved) = matched_persisted {
+        return saved.title.clone();
+    }
+    if &pane.host_id == local_host_id {
+        let window_name = pane.pane.window_name.trim();
+        if !window_name.is_empty() {
+            return window_name.to_string();
+        }
+        return default_shell_label();
+    }
+    pane.display_title()
+}
+
+/// Attaches durable `"tmux_pane_id"` (`String` or `Null`) onto a serialized Session JSON object.
+fn attach_tmux_pane_id_to_session_object(payload: &mut JsonValue, tmux_pane_id: Option<String>) {
+    if let JsonValue::Object(map) = payload {
+        map.insert(
+            "tmux_pane_id".into(),
+            match tmux_pane_id {
+                Some(pane_id) => JsonValue::String(pane_id),
+                None => JsonValue::Null,
+            },
+        );
+    }
+}
+
+/// Attaches durable `"tmux_pane_id"` onto each Session entry inside a `list_sessions` JSON payload.
+fn attach_tmux_pane_ids_to_session_list<F>(payload: &mut JsonValue, lookup: F)
+where
+    F: Fn(SessionId) -> Option<String>,
+{
+    let JsonValue::Object(root) = payload else {
+        return;
+    };
+    let Some(JsonValue::Array(sessions)) = root.get_mut("sessions") else {
+        return;
+    };
+    for entry in sessions {
+        let session_id = entry
+            .as_object()
+            .and_then(|map| map.get("session_id"))
+            .and_then(JsonValue::as_u64)
+            .map(SessionId::new);
+        let pane_id = session_id.and_then(&lookup);
+        attach_tmux_pane_id_to_session_object(entry, pane_id);
+    }
+}
+
+/// Restores persisted local Sessions in order on startup (or queues tmux metadata for adoption) and returns unmatched metadata plus next label counter.
 fn restore_startup_sessions(
     runtime: &mut LiveRuntime,
     buddies: &mut BuddiesSliverState,
@@ -4358,8 +4461,10 @@ fn restore_startup_sessions(
     home_dir: Option<&str>,
     last_error: &mut Option<String>,
 ) -> (Vec<PersistedSession>, u64) {
+    let uses_local_tmux = runtime.session_backend().uses_local_tmux();
     let mut pending_remote_sessions = Vec::new();
     let mut restored_local_count: u64 = 0;
+    let mut pending_local_count: u64 = 0;
     let mut max_seen_label_number: u64 = 0;
 
     let loaded_state = match sessions_state_path {
@@ -4394,8 +4499,13 @@ fn restore_startup_sessions(
             if let Some(label_num) = parse_trailing_session_number(&entry.title) {
                 max_seen_label_number = max_seen_label_number.max(label_num);
             }
-            if entry.host_id != local_host_id {
+            if entry.host_id != local_host_id || uses_local_tmux {
                 if entry.tmux_pane_id.is_some() && registered_host_ids.contains(&entry.host_id) {
+                    if entry.host_id == local_host_id
+                        && let Some(next_count) = pending_local_count.checked_add(1)
+                    {
+                        pending_local_count = next_count;
+                    }
                     pending_remote_sessions.push(entry);
                 }
                 continue;
@@ -4459,7 +4569,7 @@ fn restore_startup_sessions(
         }
     }
 
-    if restored_local_count == 0 {
+    if !uses_local_tmux && restored_local_count == 0 {
         let initial_title = default_shell_label();
         if let Err(err) = runtime.spawn_local_session(initial_title, None)
             && last_error.is_none()
@@ -4468,7 +4578,9 @@ fn restore_startup_sessions(
         }
     }
 
-    let highest_index = restored_local_count.max(max_seen_label_number);
+    let highest_index = restored_local_count
+        .max(pending_local_count)
+        .max(max_seen_label_number);
     let next_label_number = highest_index
         .checked_add(1)
         .unwrap_or(highest_index)
@@ -5002,6 +5114,208 @@ mod tests {
         );
         assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, 1_000));
 
+        Ok(())
+    }
+
+    #[test]
+    fn sort_discovered_panes_and_titles_preserve_persisted_order_and_clean_local_names() {
+        let mbp = HostId::new("mbp");
+        let mini = HostId::new("mini");
+        let persisted = vec![
+            PersistedSession {
+                host_id: mbp.clone(),
+                title: "Backend".into(),
+                working_directory: None,
+                linked_ticket_id: None,
+                buddy_species: None,
+                buddy_note: None,
+                active: false,
+                tmux_pane_id: Some("%5".into()),
+            },
+            PersistedSession {
+                host_id: mbp.clone(),
+                title: "Frontend".into(),
+                working_directory: None,
+                linked_ticket_id: None,
+                buddy_species: None,
+                buddy_note: None,
+                active: true,
+                tmux_pane_id: Some("%0".into()),
+            },
+        ];
+
+        let make_pane = |host_id: &HostId, session_name: &str, window_name: &str, pane_id: &str| {
+            crate::remote_tmux::DiscoveredRemotePane {
+                host_id: host_id.clone(),
+                pane: code_buddy_core::TmuxPaneInfo {
+                    session_id: "$0".into(),
+                    session_name: session_name.into(),
+                    window_id: "@0".into(),
+                    window_name: window_name.into(),
+                    pane_id: pane_id.into(),
+                    working_directory: None,
+                    is_dead: false,
+                    dead_status: None,
+                    dead_signal: None,
+                    pane_pid: Some(100),
+                    current_command: Some("zsh".into()),
+                },
+            }
+        };
+
+        let mut discovered = vec![
+            make_pane(&mbp, "code-buddy-local", "zsh", "%0"),
+            make_pane(&mbp, "code-buddy-local", "zsh", "%9"),
+            make_pane(&mbp, "code-buddy-local", "zsh", "%5"),
+        ];
+        sort_discovered_panes_by_persisted_order(&mut discovered, &persisted);
+        let ordered_ids: Vec<&str> = discovered
+            .iter()
+            .map(|entry| entry.pane.pane_id.as_str())
+            .collect();
+        assert_eq!(ordered_ids, vec!["%5", "%0", "%9"]);
+
+        assert_eq!(
+            resolve_adopted_pane_title(&discovered[0], &mbp, Some(&persisted[0])),
+            "Backend"
+        );
+        assert_eq!(
+            resolve_adopted_pane_title(&discovered[2], &mbp, None),
+            "zsh"
+        );
+        let remote_pane = make_pane(&mini, "work", "claude", "%3");
+        assert_eq!(
+            resolve_adopted_pane_title(&remote_pane, &mbp, None),
+            "work:claude"
+        );
+    }
+
+    #[test]
+    fn attach_tmux_pane_id_enriches_list_sessions_and_single_session_json() -> Result<(), CoreError>
+    {
+        let mut runtime = build_sim_runtime()?;
+        let s1 = runtime.spawn_local_session("Local".into(), None)?;
+        let s2 = runtime.spawn_local_session("Fallback".into(), None)?;
+        let buddies = code_buddy_core::BuddyStateController::new();
+
+        let mut list_payload = execute_list_sessions(runtime.controller(), &buddies, 0, None, None);
+        attach_tmux_pane_ids_to_session_list(&mut list_payload, |id| {
+            if id == s1 { Some("%0".into()) } else { None }
+        });
+
+        let sessions = list_payload
+            .as_object()
+            .and_then(|obj| obj.get("sessions"))
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| CoreError::backend("test", "missing sessions array"))?;
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(
+            sessions[0]
+                .as_object()
+                .and_then(|obj| obj.get("tmux_pane_id")),
+            Some(&JsonValue::String("%0".into()))
+        );
+        assert_eq!(
+            sessions[1]
+                .as_object()
+                .and_then(|obj| obj.get("tmux_pane_id")),
+            Some(&JsonValue::Null)
+        );
+
+        let mut single_payload = execute_get_session_status(runtime.controller(), &buddies, 0, s2)
+            .map_err(|err| CoreError::backend("test", err.to_string()))?;
+        attach_tmux_pane_id_to_session_object(&mut single_payload, Some("%7".into()));
+        assert_eq!(
+            single_payload
+                .as_object()
+                .and_then(|obj| obj.get("tmux_pane_id")),
+            Some(&JsonValue::String("%7".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_startup_sessions_skips_duplicate_local_spawn_when_local_tmux_is_active()
+    -> Result<(), CoreError> {
+        let local_cfg = code_buddy_core::LocalHostConfig::new(HostId::new("mbp"), "MacBook Pro")
+            .map_err(CoreError::from)?;
+        let (tx, _rx) = std::sync::mpsc::channel::<()>();
+        struct IdleLocalTransport(std::sync::mpsc::Sender<()>);
+        impl crate::remote_tmux::TmuxTransport for IdleLocalTransport {
+            fn connect(
+                &mut self,
+            ) -> Result<crate::remote_tmux::TmuxTransportConnection, CoreError> {
+                let _ = &self.0;
+                Err(CoreError::backend("idle test transport", "offline"))
+            }
+        }
+
+        let local_tmux = RemoteTmuxSessionBackend::with_local_transport(
+            &local_cfg,
+            IdleLocalTransport(tx),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )?;
+        let multi = MultiHostSessionBackend::with_local_backend(
+            local_cfg.id.clone(),
+            LocalSessionBackend::Tmux(local_tmux),
+        );
+        let size = TerminalSize::new(80, 24, 8, 16)?;
+        let mut runtime = CockpitRuntime::new(
+            local_cfg.to_host(),
+            multi,
+            size,
+            GhosttyTerminalBackend::new,
+        );
+        let mut buddies = BuddiesSliverState::new();
+        let mut last_error = None;
+
+        let temp_path = std::path::PathBuf::from(format!(
+            "/Volumes/Tabletop/.tmp/code-buddy/56-local-tmux-backend/test-restore-{}.json",
+            std::process::id()
+        ));
+        let saved_state = code_buddy_core::PersistedSessionsState {
+            sessions: vec![
+                PersistedSession {
+                    host_id: HostId::new("mbp"),
+                    title: "zsh #4".into(),
+                    working_directory: Some("/tmp".into()),
+                    linked_ticket_id: None,
+                    buddy_species: None,
+                    buddy_note: None,
+                    active: true,
+                    tmux_pane_id: Some("%0".into()),
+                },
+                PersistedSession {
+                    host_id: HostId::new("mbp"),
+                    title: "Legacy PTY".into(),
+                    working_directory: Some("/tmp".into()),
+                    linked_ticket_id: None,
+                    buddy_species: None,
+                    buddy_note: None,
+                    active: false,
+                    tmux_pane_id: None,
+                },
+            ],
+        };
+        save_sessions_state_atomic(&temp_path, &saved_state)
+            .map_err(|err| CoreError::backend("save test sessions", err.to_string()))?;
+
+        let (pending, next_label) = restore_startup_sessions(
+            &mut runtime,
+            &mut buddies,
+            Some(&temp_path),
+            Some("/tmp"),
+            &mut last_error,
+        );
+        let _ = std::fs::remove_file(&temp_path);
+
+        assert_eq!(last_error, None);
+        assert!(runtime.controller().sessions().is_empty());
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].host_id, HostId::new("mbp"));
+        assert_eq!(pending[0].tmux_pane_id.as_deref(), Some("%0"));
+        assert_eq!(next_label, 5);
         Ok(())
     }
 }

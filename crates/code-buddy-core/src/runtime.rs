@@ -156,7 +156,10 @@ where
         if let Some(prev_id) = previous_active {
             self.controller.focus_session(prev_id)?;
         }
+        let effectively_focused = self.is_session_effectively_focused(session_id);
         self.terminals.insert(session_id, terminal);
+        self.detectors
+            .insert(session_id, SessionStateDetector::new(effectively_focused));
         Ok(session_id)
     }
 

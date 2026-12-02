@@ -1,5 +1,6 @@
 use code_buddy_core::{
-    CockpitController, CockpitRuntime, CoreError, Host, HostId, SimSessionBackend,
+    CockpitController, CockpitRuntime, CoreError, Host, HostId, SILENCE_DEBOUNCE_MS,
+    SessionBackend, SessionProcessLiveness, SessionSpawnConfig, SessionStatus, SimSessionBackend,
     SimTerminalBackend, TerminalSize,
 };
 
@@ -83,5 +84,60 @@ fn runtime_adopt_session_preserves_active_focus_and_rolls_back_on_terminal_error
     ));
     assert!(failing_runtime.controller().sessions().is_empty());
     assert_eq!(failing_runtime.controller().active_session_id(), None);
+    Ok(())
+}
+
+#[test]
+fn runtime_adopt_session_registers_state_detector_for_layer2_liveness() -> Result<(), CoreError> {
+    let size = TerminalSize::new(80, 24, 8, 16)?;
+    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let mini_host = Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini");
+
+    let mut runtime = CockpitRuntime::new(
+        local_host,
+        SimSessionBackend::new(),
+        size,
+        |terminal_size| Ok(SimTerminalBackend::new(terminal_size)),
+    );
+    runtime.register_host(mini_host.clone())?;
+    runtime.set_window_focused(false)?;
+
+    let adopted_id = runtime.adopt_session(&mini_host.id, "mini:claude".into(), None)?;
+    runtime
+        .session_backend_mut()
+        .spawn_session(SessionSpawnConfig {
+            session_id: adopted_id,
+            host_id: mini_host.id,
+            title: None,
+            program: None,
+            args: Vec::new(),
+            working_directory: None,
+            initial_size: size,
+        })?;
+
+    runtime.session_backend_mut().set_liveness(
+        adopted_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+    let _ = runtime.pump_events_at(1_000)?;
+    assert_eq!(
+        runtime.controller().session(adopted_id).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+
+    runtime.session_backend_mut().set_liveness(
+        adopted_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: false,
+        }),
+    )?;
+    let _ = runtime.pump_events_at(2_000)?;
+    let _ = runtime.pump_events_at(2_000 + SILENCE_DEBOUNCE_MS + 1_000)?;
+    assert_eq!(
+        runtime.controller().session(adopted_id).map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
     Ok(())
 }
