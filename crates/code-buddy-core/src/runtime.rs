@@ -1062,6 +1062,11 @@ where
             .sum()
     }
 
+    /// Returns the monotonic sequence number of the latest discovered or promoted chat artifact (`0` when none).
+    pub const fn latest_discovered_artifact_seq(&self) -> u64 {
+        self.next_artifact_seq
+    }
+
     /// Clears all discovered chat artifacts for `session_id`, returning `true` when any item was removed.
     pub fn clear_session_artifacts(&mut self, session_id: SessionId) -> bool {
         self.discovered_artifacts

@@ -4,9 +4,10 @@ use code_buddy_core::{
     ArtifactStreamScanner, CockpitRuntime, ControlCommand, ControlServer, CoreError,
     DiscoveredArtifactKind, DiscoveredArtifactSource, DiscoveredArtifactTarget, Host, HostId,
     MAX_ARTIFACTS_PER_SESSION, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, MAX_OSC8_HYPERLINK_BYTES,
-    OscSignalScanner, RawArtifactCandidate, SILENCE_DEBOUNCE_MS, SimControlServer,
-    SimSessionBackend, SimTerminalBackend, TELEMETRY_POLL_INTERVAL_MS, TerminalEvent, TerminalSize,
-    line_may_contain_artifact, resolve_relative_artifact_path,
+    MAX_SAFE_ARTIFACT_FILENAME_CHARS, OscSignalScanner, RawArtifactCandidate, SILENCE_DEBOUNCE_MS,
+    SimControlServer, SimSessionBackend, SimTerminalBackend, TELEMETRY_POLL_INTERVAL_MS,
+    TerminalEvent, TerminalSize, line_may_contain_artifact, resolve_relative_artifact_path,
+    safe_artifact_filename,
 };
 
 type SimRuntime = CockpitRuntime<SimSessionBackend, SimTerminalBackend>;
@@ -469,5 +470,90 @@ fn handles_chunk_splits_tmux_dcs_osc8_2kib_line_cap_file_url_decoding_and_clear_
     assert!(runtime.clear_all_discovered_artifacts());
     assert_eq!(runtime.total_discovered_artifact_count(), 0);
     assert!(!runtime.clear_all_discovered_artifacts());
+    Ok(())
+}
+
+#[test]
+fn safe_artifact_filename_matches_artifact_sh_rules_including_truncation_and_reserved_names() {
+    assert_eq!(MAX_SAFE_ARTIFACT_FILENAME_CHARS, 40);
+    assert_eq!(
+        safe_artifact_filename("Audit Report: Q4!"),
+        "audit-report-q4"
+    );
+    assert_eq!(
+        safe_artifact_filename("  ---Hello___World 2026---  "),
+        "hello-world-2026"
+    );
+    assert_eq!(safe_artifact_filename(""), "artifact");
+    assert_eq!(safe_artifact_filename("   !!!📄   "), "artifact");
+    assert_eq!(safe_artifact_filename("latest"), "latest-artifact");
+    assert_eq!(safe_artifact_filename("LATEST"), "latest-artifact");
+    assert_eq!(
+        safe_artifact_filename("  ---Latest!!!  "),
+        "latest-artifact"
+    );
+
+    let exact_40 = "a".repeat(40);
+    assert_eq!(safe_artifact_filename(&exact_40), exact_40);
+    assert_eq!(safe_artifact_filename(&format!("{exact_40}z")), exact_40);
+
+    let boundary_dash = format!("{} next", "a".repeat(39));
+    assert_eq!(safe_artifact_filename(&boundary_dash), "a".repeat(39));
+
+    let leading_punct_cut = format!("!{}b", "a".repeat(39));
+    assert_eq!(safe_artifact_filename(&leading_punct_cut), "a".repeat(39));
+
+    let mixed_unicode = "Plan — Architecture (v2.1) 🚀";
+    assert_eq!(
+        safe_artifact_filename(mixed_unicode),
+        "plan-architecture-v2-1"
+    );
+}
+
+#[test]
+fn explicit_artifact_block_helper_and_distinct_titled_remote_pulls_preserve_older_chat_artifacts()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime(80, 24)?;
+    let session_id = runtime.spawn_local_session("mini-agent".into(), None)?;
+    runtime.focus_session(session_id)?;
+
+    assert_eq!(runtime.latest_discovered_artifact_seq(), 0);
+
+    runtime.session_backend_mut().push_output(
+        session_id,
+        concat!(
+            "Plain link https://example.com/plain\n",
+            "\u{1F4C4} Artifact - Q4 Audit\n",
+            "   artifact pull mini\n",
+            "\u{1F4C4} Artifact - Release Notes\n",
+            "   artifact pull mini\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(100)?;
+
+    assert_eq!(runtime.latest_discovered_artifact_seq(), 3);
+    let items = runtime.active_session_artifacts();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].title, "Release Notes");
+    assert!(items[0].is_explicit_artifact_block());
+    assert_eq!(items[1].title, "Q4 Audit");
+    assert!(items[1].is_explicit_artifact_block());
+    assert!(!items[2].is_explicit_artifact_block());
+
+    runtime.session_backend_mut().push_output(
+        session_id,
+        "\u{1F4C4} Artifact - Q4 Audit\n   artifact pull mini\n"
+            .as_bytes()
+            .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(200)?;
+
+    let updated = runtime.active_session_artifacts();
+    assert_eq!(updated.len(), 3);
+    assert_eq!(updated[0].title, "Q4 Audit");
+    assert_eq!(updated[1].title, "Release Notes");
+    assert_eq!(runtime.latest_discovered_artifact_seq(), 4);
     Ok(())
 }
