@@ -19,7 +19,7 @@ const KEEP_ALIVE_POPOVER_WIDTH_PX: f32 = 344.0;
 const BUDDY_PICKER_COLUMNS: usize = 4;
 /// Width in logical pixels of the floating Buddy character picker (matches the Keep Alive popover and fits 4 animated Buddy columns comfortably).
 const BUDDY_PICKER_WIDTH_PX: f32 = 344.0;
-/// Conservative logical height in pixels of the multi-pack Buddy character picker (3 pack tabs + wrap headroom + sprite grid rows).
+/// Conservative logical height in pixels of the multi-pack Buddy character picker (3 pack tabs + wrap headroom + up to 4 rows of 4 sprites for future packs).
 const BUDDY_PICKER_ESTIMATED_HEIGHT_PX: f32 = 424.0;
 /// Vertical alignment offset in logical pixels lifting the Buddy character picker header beside the clicked Sidebar row (24 px centers the header against a ~44 px Sidebar Session row).
 const BUDDY_PICKER_VERTICAL_ALIGN_OFFSET_PX: f32 = 24.0;
@@ -242,6 +242,18 @@ pub(crate) const fn buddy_picker_reset_label(active_pack: IconPackId) -> &'stati
         IconPackId::Agent => "Auto (Detect)",
         IconPackId::FitnessFrenzy | IconPackId::CodeBuddyStandard => "Pack Default",
     }
+}
+
+/// Returns `true` when at least one live Session in `controller` carries an explicit Buddy sprite override.
+fn has_any_live_sprite_overrides(
+    controller: &CockpitController,
+    buddies: &BuddyStateController,
+) -> bool {
+    buddies.has_any_sprite_overrides()
+        && controller
+            .sessions()
+            .iter()
+            .any(|session| buddies.has_sprite_override(session.id))
 }
 
 /// Returns `true` when the `"Use for All"` action should be shown instead of the muted `"Active pack"` badge.
@@ -527,7 +539,7 @@ pub(crate) fn render_buddy_character_picker(
     let selected_pack = picker.selected_pack;
     let active_pack = buddies_state.controller.active_pack();
     let has_override = buddies_state.controller.has_sprite_override(session_id);
-    let has_any_overrides = buddies_state.controller.has_any_sprite_overrides();
+    let has_any_overrides = has_any_live_sprite_overrides(controller, &buddies_state.controller);
     let session_title = controller
         .session(session_id)
         .map_or_else(|| session_id.to_string(), |session| session.title.clone());
@@ -1758,8 +1770,9 @@ mod tests {
         SIDEBAR_POPOVER_HORIZONTAL_GAP_PX, active_builtin_icon_for_session,
         apply_buddy_picker_sprite, buddy_character_picker_anchor, buddy_picker_reset_label,
         buddy_picker_show_use_for_all, condensed_ambient_tooltip,
-        condensed_unread_attention_tooltip, keep_alive_popover_anchor, right_drawer_footer_label,
-        select_buddy_picker_pack, should_poll_inline_buddies, toggle_buddy_character_picker,
+        condensed_unread_attention_tooltip, has_any_live_sprite_overrides,
+        keep_alive_popover_anchor, right_drawer_footer_label, select_buddy_picker_pack,
+        should_poll_inline_buddies, toggle_buddy_character_picker,
     };
     use crate::panels::AmbientFooterProps;
     use crate::theme;
@@ -2966,5 +2979,31 @@ mod tests {
             IconPackId::FitnessFrenzy,
             false
         ));
+    }
+
+    #[test]
+    fn has_any_live_sprite_overrides_ignores_closed_unpruned_sessions() -> TestResult {
+        let mut controller = build_controller_with_local_and_remote_hosts()?;
+        let s1 = controller.create_session(&HostId::new("mbp"), "one".into(), None)?;
+        let mut buddies = BuddiesSliverState::new();
+        assert!(!has_any_live_sprite_overrides(
+            &controller,
+            &buddies.controller
+        ));
+
+        buddies
+            .controller
+            .set_species_override(s1, BuddySpecies::Cake);
+        assert!(has_any_live_sprite_overrides(
+            &controller,
+            &buddies.controller
+        ));
+
+        controller.close_session(s1)?;
+        assert!(!has_any_live_sprite_overrides(
+            &controller,
+            &buddies.controller
+        ));
+        Ok(())
     }
 }
