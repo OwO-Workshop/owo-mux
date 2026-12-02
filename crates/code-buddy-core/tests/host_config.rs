@@ -516,14 +516,27 @@ fn parses_local_persistent_tmux_defaults_overrides_and_rejects_invalid_values()
         })
     ));
 
-    let whitespace_session = "[local]\ntmux_session = \"bad session\"\n";
-    assert!(matches!(
-        CodeBuddyConfig::parse_toml(whitespace_session),
-        Err(HostConfigError::InvalidField {
-            field: "tmux_session",
-            ..
-        })
-    ));
+    for traversal in [".", "..", "a\\\\b"] {
+        let bad = format!("[local]\ntmux_socket = \"{traversal}\"\n");
+        assert!(matches!(
+            CodeBuddyConfig::parse_toml(&bad),
+            Err(HostConfigError::InvalidField {
+                field: "tmux_socket",
+                ..
+            })
+        ));
+    }
+
+    for bad_session in ["bad session", "work:one", "work.one"] {
+        let bad = format!("[local]\ntmux_session = \"{bad_session}\"\n");
+        assert!(matches!(
+            CodeBuddyConfig::parse_toml(&bad),
+            Err(HostConfigError::InvalidField {
+                field: "tmux_session",
+                ..
+            })
+        ));
+    }
 
     let bad_bool = "[local]\npersistent_tmux = \"yes\"\n";
     assert!(matches!(

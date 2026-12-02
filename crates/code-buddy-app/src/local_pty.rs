@@ -22,7 +22,13 @@ const POSIX_EIO_ERRNO: i32 = 5;
 /// POSIX `ESRCH` (errno 3 on macOS/BSD), returned when signaling an already-exited child process.
 const POSIX_ESRCH_ERRNO: i32 = 3;
 /// Interactive shell executable basenames where `tcgetpgrp == shell_pid` or `pane_current_command` means the prompt is idle.
-pub(crate) const INTERACTIVE_SHELL_NAMES: [&str; 4] = ["zsh", "bash", "fish", "sh"];
+const INTERACTIVE_SHELL_NAMES: [&str; 4] = ["zsh", "bash", "fish", "sh"];
+/// Fallback UTF-8 locale applied when both `LANG` and `LC_ALL` are absent (`PROG-051`, `RULE-027`).
+pub(crate) const DEFAULT_UTF8_LANG: &str = "en_US.UTF-8";
+/// Truecolor hint advertised to local shells and isolated `tmux` servers (`PROG-051`, `RULE-027`).
+pub(crate) const DEFAULT_COLORTERM: &str = "truecolor";
+/// Terminal program identifier advertised to local shells and isolated `tmux` servers (`PROG-051`, `RULE-027`).
+pub(crate) const DEFAULT_TERM_PROGRAM: &str = "CodeBuddy";
 /// Parent-terminal env vars stripped so nested CLI agents (`claude`, `tmux`, etc.) launch cleanly.
 pub(crate) const SCRUBBED_PARENT_ENV_VARS: [&str; 5] = [
     "CLAUDECODE",
@@ -165,11 +171,11 @@ impl SessionBackend for LocalPtySessionBackend {
             command.env_remove(env_key);
         }
         if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
-            command.env("LANG", "en_US.UTF-8");
+            command.env("LANG", DEFAULT_UTF8_LANG);
         }
         command.env("TERM", "xterm-256color");
-        command.env("COLORTERM", "truecolor");
-        command.env("TERM_PROGRAM", "CodeBuddy");
+        command.env("COLORTERM", DEFAULT_COLORTERM);
+        command.env("TERM_PROGRAM", DEFAULT_TERM_PROGRAM);
 
         let mut child = pty_pair
             .slave

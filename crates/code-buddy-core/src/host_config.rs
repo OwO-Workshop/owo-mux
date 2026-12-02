@@ -144,14 +144,25 @@ impl LocalHostConfig {
         validate_host_id(host_id)?;
         validate_host_label(host_id, &self.label)?;
         validate_ssh_token(host_id, "tmux_socket", &self.tmux_socket, true)?;
-        if self.tmux_socket.contains('/') {
+        if self.tmux_socket == "."
+            || self.tmux_socket == ".."
+            || self.tmux_socket.contains('/')
+            || self.tmux_socket.contains('\\')
+        {
             return Err(HostConfigError::InvalidField {
                 host_id: host_id.to_string(),
                 field: "tmux_socket",
-                reason: "cannot contain '/'".into(),
+                reason: "must be a plain socket name without '/', '\\', '.', or '..'".into(),
             });
         }
         validate_ssh_token(host_id, "tmux_session", &self.tmux_session, true)?;
+        if self.tmux_session.contains(':') || self.tmux_session.contains('.') {
+            return Err(HostConfigError::InvalidField {
+                host_id: host_id.to_string(),
+                field: "tmux_session",
+                reason: "cannot contain ':' or '.' (tmux rewrites them to '_')".into(),
+            });
+        }
         Ok(())
     }
 }

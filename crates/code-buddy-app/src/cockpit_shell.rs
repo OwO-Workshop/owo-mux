@@ -516,7 +516,17 @@ impl CockpitShell {
                 &mut self.pending_remote_sessions,
                 &pane.host_id,
                 &pane.pane.pane_id,
-            );
+            )
+            .or_else(|| {
+                if pane.host_id == local_host_id {
+                    take_first_legacy_local_persisted(
+                        &mut self.pending_remote_sessions,
+                        &local_host_id,
+                    )
+                } else {
+                    None
+                }
+            });
             let title =
                 resolve_adopted_pane_title(&pane, &local_host_id, matched_persisted.as_ref());
             match self.runtime.adopt_session(
@@ -4383,6 +4393,17 @@ impl Drop for CockpitShell {
     }
 }
 
+/// Consumes the first pre-#56 legacy local persisted entry (`tmux_pane_id: None`) so upgrading to local `tmux` preserves saved tab metadata.
+fn take_first_legacy_local_persisted(
+    pending_persisted: &mut Vec<PersistedSession>,
+    local_host_id: &HostId,
+) -> Option<PersistedSession> {
+    let position = pending_persisted
+        .iter()
+        .position(|entry| &entry.host_id == local_host_id && entry.tmux_pane_id.is_none())?;
+    Some(pending_persisted.remove(position))
+}
+
 /// Orders discovered `tmux` panes to match their saved `sessions.json` order, keeping unmatched panes stably afterward.
 fn sort_discovered_panes_by_persisted_order(
     discovered: &mut [DiscoveredRemotePane],
@@ -4500,7 +4521,9 @@ fn restore_startup_sessions(
                 max_seen_label_number = max_seen_label_number.max(label_num);
             }
             if entry.host_id != local_host_id || uses_local_tmux {
-                if entry.tmux_pane_id.is_some() && registered_host_ids.contains(&entry.host_id) {
+                let keep_for_tmux_adoption = entry.tmux_pane_id.is_some()
+                    || (uses_local_tmux && entry.host_id == local_host_id);
+                if keep_for_tmux_adoption && registered_host_ids.contains(&entry.host_id) {
                     if entry.host_id == local_host_id
                         && let Some(next_count) = pending_local_count.checked_add(1)
                     {
@@ -5237,22 +5260,27 @@ mod tests {
     #[test]
     fn restore_startup_sessions_skips_duplicate_local_spawn_when_local_tmux_is_active()
     -> Result<(), CoreError> {
-        let local_cfg = code_buddy_core::LocalHostConfig::new(HostId::new("mbp"), "MacBook Pro")
-            .map_err(CoreError::from)?;
-        let (tx, _rx) = std::sync::mpsc::channel::<()>();
-        struct IdleLocalTransport(std::sync::mpsc::Sender<()>);
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        struct IdleLocalTransport;
         impl crate::remote_tmux::TmuxTransport for IdleLocalTransport {
             fn connect(
                 &mut self,
             ) -> Result<crate::remote_tmux::TmuxTransportConnection, CoreError> {
-                let _ = &self.0;
                 Err(CoreError::backend("idle test transport", "offline"))
             }
         }
 
+        let local_cfg = code_buddy_core::LocalHostConfig::new(HostId::new("mbp"), "MacBook Pro")
+            .map_err(CoreError::from)?;
         let local_tmux = RemoteTmuxSessionBackend::with_local_transport(
             &local_cfg,
-            IdleLocalTransport(tx),
+            IdleLocalTransport,
             Duration::from_secs(30),
             Duration::from_secs(30),
         )?;
@@ -5270,10 +5298,11 @@ mod tests {
         let mut buddies = BuddiesSliverState::new();
         let mut last_error = None;
 
-        let temp_path = std::path::PathBuf::from(format!(
-            "/Volumes/Tabletop/.tmp/code-buddy/56-local-tmux-backend/test-restore-{}.json",
+        let temp_path = std::env::temp_dir().join(format!(
+            "code-buddy-test-restore-{}.json",
             std::process::id()
         ));
+        let _temp_guard = TempFileGuard(temp_path.clone());
         let saved_state = code_buddy_core::PersistedSessionsState {
             sessions: vec![
                 PersistedSession {
@@ -5301,20 +5330,24 @@ mod tests {
         save_sessions_state_atomic(&temp_path, &saved_state)
             .map_err(|err| CoreError::backend("save test sessions", err.to_string()))?;
 
-        let (pending, next_label) = restore_startup_sessions(
+        let (mut pending, next_label) = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
             Some(&temp_path),
             Some("/tmp"),
             &mut last_error,
         );
-        let _ = std::fs::remove_file(&temp_path);
 
         assert_eq!(last_error, None);
         assert!(runtime.controller().sessions().is_empty());
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].host_id, HostId::new("mbp"));
+        assert_eq!(pending.len(), 2);
         assert_eq!(pending[0].tmux_pane_id.as_deref(), Some("%0"));
+        assert_eq!(pending[1].tmux_pane_id, None);
+        let legacy = take_first_legacy_local_persisted(&mut pending, &HostId::new("mbp"));
+        assert_eq!(
+            legacy.as_ref().map(|entry| entry.title.as_str()),
+            Some("Legacy PTY")
+        );
         assert_eq!(next_label, 5);
         Ok(())
     }

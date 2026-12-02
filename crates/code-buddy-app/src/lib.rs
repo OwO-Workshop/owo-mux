@@ -34,9 +34,7 @@ pub use macos_power::MacOsPowerAssertion;
 pub use remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, LocalTmuxTransport, MultiHostSessionBackend,
     RemoteConnectionStatus, RemoteTmuxOptions, RemoteTmuxSessionBackend, TmuxTransport,
-    TmuxTransportConnection, build_local_tmux_server_init_commands,
-    is_supported_local_tmux_version, parse_tmux_version, probe_local_tmux_binary,
-    probe_local_tmux_binary_from,
+    TmuxTransportConnection, parse_tmux_version, probe_local_tmux_binary_from,
 };
 pub use sidebar_rename::{InlineRenameOutcome, InlineSessionRename, MAX_SESSION_TITLE_CHARS};
 pub use worktree_dispatch::{

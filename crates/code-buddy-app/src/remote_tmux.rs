@@ -22,7 +22,8 @@ use code_buddy_core::{
 };
 
 use crate::local_pty::{
-    LocalPtySessionBackend, SCRUBBED_PARENT_ENV_VARS, is_idle_interactive_shell_command,
+    DEFAULT_COLORTERM, DEFAULT_TERM_PROGRAM, DEFAULT_UTF8_LANG, LocalPtySessionBackend,
+    SCRUBBED_PARENT_ENV_VARS, is_idle_interactive_shell_command,
 };
 
 /// Read buffer size (8 KiB) for streaming `tmux -C` stdout over SSH.
@@ -51,8 +52,10 @@ const BACKOFF_SLEEP_SLICE: Duration = Duration::from_millis(25);
 const SSH_DETACH_GRACE_PERIOD: Duration = Duration::from_millis(200);
 /// Poll slice while waiting for `ssh` exit during clean detach.
 const SSH_DETACH_POLL_SLICE: Duration = Duration::from_millis(20);
-/// Maximum diagnostic bytes captured from `ssh` stderr for connection failure messages.
+/// Maximum diagnostic bytes captured from child stderr for connection failure messages.
 const MAX_STDERR_DIAGNOSTIC_BYTES: usize = 1024;
+/// Chunk size read per iteration when draining bounded diagnostic stderr from transport children (`PROG-051`).
+const STDERR_READ_CHUNK_BYTES: usize = 256;
 /// ANSI sequence resetting SGR, clearing scrollback + visible screen, and homing cursor before full resync.
 const TERMINAL_FULL_RESYNC_PREFIX: &[u8] = b"\x1b[0m\x1b[3J\x1b[2J\x1b[H";
 /// Owner-only directory permissions (`0700`) for per-user OpenSSH `ControlPath` socket folders.
@@ -65,8 +68,12 @@ const LOCAL_TMUX_BINARY_CANDIDATES: [&str; 3] =
 const MIN_LOCAL_TMUX_VERSION: (u32, u32) = (3, 2);
 /// Scrollback buffer depth configured on the dedicated `code-buddy-local` `tmux` server (`PROG-051`).
 const LOCAL_TMUX_HISTORY_LIMIT: u32 = 50_000;
+/// Upper bound on synchronous local `tmux` version/bootstrap probes so a wedged socket falls back instead of hanging startup.
+const LOCAL_TMUX_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Grace period waiting for the worker thread to emit `detach-client` and exit before forcing transport teardown.
 const WORKER_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_millis(250);
+/// Initial FIFO drain slice in `finish_shutdown` before setting `shutdown_flag` so queued `CloseSession` commands complete first.
+const WORKER_FIFO_SHUTDOWN_SLICE: Duration = Duration::from_millis(120);
 /// Poll interval while waiting for graceful worker exit during `shutdown`.
 const WORKER_SHUTDOWN_POLL_SLICE: Duration = Duration::from_millis(10);
 
@@ -183,6 +190,7 @@ pub fn probe_local_tmux_binary_from<F>(
 where
     F: FnMut(&str) -> Result<String, CoreError>,
 {
+    let mut unsupported_version_diagnostic: Option<String> = None;
     let mut last_diagnostic = String::from("no tmux candidate found");
     for &candidate in candidates {
         match run_version_probe(candidate) {
@@ -191,10 +199,12 @@ where
                     return Ok((candidate.to_string(), version));
                 }
                 Some((major, minor)) => {
-                    last_diagnostic = format!(
+                    let message = format!(
                         "{candidate} is tmux {major}.{minor}, requires >= {}.{}",
                         MIN_LOCAL_TMUX_VERSION.0, MIN_LOCAL_TMUX_VERSION.1
                     );
+                    unsupported_version_diagnostic.get_or_insert(message.clone());
+                    last_diagnostic = message;
                 }
                 None => {
                     last_diagnostic = format!(
@@ -208,18 +218,73 @@ where
             }
         }
     }
-    Err(CoreError::backend("probe local tmux", last_diagnostic))
+    Err(CoreError::backend(
+        "probe local tmux",
+        unsupported_version_diagnostic.unwrap_or(last_diagnostic),
+    ))
+}
+
+/// Runs a short-lived subprocess with a hard wall-clock timeout so a wedged local `tmux` socket cannot hang startup.
+fn run_command_output_with_timeout(
+    command: &mut Command,
+    context: &str,
+    timeout: Duration,
+) -> Result<std::process::Output, CoreError> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| CoreError::backend(context, err.to_string()))?;
+
+    let deadline = Instant::now().checked_add(timeout);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = Vec::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_end(&mut stdout);
+                }
+                let mut stderr = Vec::new();
+                if let Some(mut err_stream) = child.stderr.take() {
+                    let _ = err_stream.read_to_end(&mut stderr);
+                }
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                if deadline.is_none_or(|limit| Instant::now() >= limit) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CoreError::backend(
+                        context,
+                        format!("timed out after {} ms", timeout.as_millis()),
+                    ));
+                }
+                thread::sleep(WORKER_SHUTDOWN_POLL_SLICE);
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CoreError::backend(context, err.to_string()));
+            }
+        }
+    }
 }
 
 /// Probes the standard macOS `tmux` locations (`Homebrew`, `/usr/local`, `PATH`) and verifies `tmux >= 3.2`.
 pub fn probe_local_tmux_binary() -> Result<(String, (u32, u32)), CoreError> {
     probe_local_tmux_binary_from(&LOCAL_TMUX_BINARY_CANDIDATES, |candidate| {
-        let output = Command::new(candidate)
-            .arg("-V")
-            .stdin(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|err| CoreError::backend(format!("run {candidate} -V"), err.to_string()))?;
+        let mut command = Command::new(candidate);
+        command.arg("-V");
+        let output = run_command_output_with_timeout(
+            &mut command,
+            &format!("run {candidate} -V"),
+            LOCAL_TMUX_PROBE_TIMEOUT,
+        )?;
         if !output.status.success() {
             return Err(CoreError::backend(
                 format!("run {candidate} -V"),
@@ -248,10 +313,10 @@ fn configure_local_tmux_command(command: &mut Command) {
         command.env_remove(env_key);
     }
     if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
-        command.env("LANG", "en_US.UTF-8");
+        command.env("LANG", DEFAULT_UTF8_LANG);
     }
-    command.env("COLORTERM", "truecolor");
-    command.env("TERM_PROGRAM", "CodeBuddy");
+    command.env("COLORTERM", DEFAULT_COLORTERM);
+    command.env("TERM_PROGRAM", DEFAULT_TERM_PROGRAM);
     if let Ok(home) = std::env::var("HOME") {
         let trimmed = home.trim();
         if !trimmed.is_empty() && std::path::Path::new(trimmed).is_dir() {
@@ -260,25 +325,91 @@ fn configure_local_tmux_command(command: &mut Command) {
     }
 }
 
+/// Wraps a spawned `tmux -C` or `ssh -T` child process into a `TmuxTransportConnection` with bounded stderr draining (`RULE-027`).
+fn transport_connection_from_child(
+    mut child: Child,
+    context: &str,
+    stderr_thread_name: String,
+    log_prefix: String,
+) -> Result<TmuxTransportConnection, CoreError> {
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| CoreError::backend(context, "child process missing piped stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| CoreError::backend(context, "child process missing piped stdout"))?;
+
+    if let Some(mut stderr) = child.stderr.take() {
+        let thread_log_prefix = log_prefix.clone();
+        if let Err(err) = thread::Builder::new()
+            .name(stderr_thread_name)
+            .spawn(move || {
+                let mut captured = Vec::new();
+                let mut chunk = [0_u8; STDERR_READ_CHUNK_BYTES];
+                loop {
+                    match stderr.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            let remaining =
+                                MAX_STDERR_DIAGNOSTIC_BYTES.saturating_sub(captured.len());
+                            if remaining > 0 {
+                                captured.extend_from_slice(&chunk[..count.min(remaining)]);
+                            }
+                        }
+                    }
+                }
+                let message = String::from_utf8_lossy(&captured);
+                let trimmed = message.trim();
+                if !trimmed.is_empty() {
+                    eprintln!("{thread_log_prefix} stderr: {trimmed}");
+                }
+            })
+        {
+            eprintln!("{log_prefix} failed to spawn stderr drain thread: {err}");
+        }
+    }
+
+    Ok(TmuxTransportConnection {
+        stdin: Box::new(stdin),
+        stdout: Box::new(stdout),
+        shutdown: Box::new(move || terminate_child_gracefully(child)),
+    })
+}
+
 /// Local non-SSH `TmuxTransport` driving an isolated `tmux -L <socket> -C` server on the local Host.
 pub struct LocalTmuxTransport {
+    /// Resolved local `tmux` executable path verified to be `>= 3.2`.
     tmux_binary: String,
+    /// Isolated `-L <socket>` server name.
     socket_name: String,
+    /// Target `tmux` session name attached or created inside `socket_name`.
     session_name: String,
+    /// Pre-opened initial `-C` stream handed out on the first `connect()` call and cleaned up on `Drop`.
     initial_connection: Option<TmuxTransportConnection>,
 }
 
 impl LocalTmuxTransport {
-    /// Probes for local `tmux >= 3.2`, ensures the isolated session starts cleanly, and opens the initial `-C` stream.
+    /// Validates `socket_name`/`session_name`, probes local `tmux >= 3.2`, bootstraps the isolated server, and opens `-C`.
     pub fn probe_and_connect(
         socket_name: impl Into<String>,
         session_name: impl Into<String>,
     ) -> Result<Self, CoreError> {
+        let socket_name = socket_name.into();
+        let session_name = session_name.into();
+        let validation_config = LocalHostConfig {
+            tmux_socket: socket_name.clone(),
+            tmux_session: session_name.clone(),
+            ..Default::default()
+        };
+        validation_config.validate().map_err(CoreError::from)?;
+
         let (tmux_binary, _version) = probe_local_tmux_binary()?;
         let mut transport = Self {
             tmux_binary,
-            socket_name: socket_name.into(),
-            session_name: session_name.into(),
+            socket_name,
+            session_name,
             initial_connection: None,
         };
         transport.ensure_session_started()?;
@@ -287,48 +418,75 @@ impl LocalTmuxTransport {
         Ok(transport)
     }
 
-    /// Ensures the isolated local `tmux` server and session exist, failing synchronously if `tmux` cannot start.
-    fn ensure_session_started(&self) -> Result<(), CoreError> {
+    /// Returns `true` when `self.session_name` already exists on `self.socket_name` using exact `=` matching.
+    fn has_existing_session(&self) -> Result<bool, CoreError> {
+        let exact_target = format!("={}", self.session_name);
         let mut check_cmd = Command::new(&self.tmux_binary);
-        check_cmd
-            .args([
-                "-L",
-                &self.socket_name,
-                "has-session",
-                "-t",
-                &self.session_name,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        check_cmd.args(["-L", &self.socket_name, "has-session", "-t", &exact_target]);
         configure_local_tmux_command(&mut check_cmd);
-        if check_cmd.status().is_ok_and(|status| status.success()) {
+        let output = run_command_output_with_timeout(
+            &mut check_cmd,
+            &format!("check local tmux session ({})", self.socket_name),
+            LOCAL_TMUX_PROBE_TIMEOUT,
+        )?;
+        Ok(output.status.success())
+    }
+
+    /// Ensures the isolated local `tmux` server and session exist with initial server options applied before `%0` spawns.
+    fn ensure_session_started(&self) -> Result<(), CoreError> {
+        if self.has_existing_session()? {
             return Ok(());
         }
 
+        let history_limit = LOCAL_TMUX_HISTORY_LIMIT.to_string();
         let mut start_cmd = Command::new(&self.tmux_binary);
-        start_cmd
-            .args([
-                "-L",
-                &self.socket_name,
-                "-f",
-                "/dev/null",
-                "new-session",
-                "-d",
-                "-s",
-                &self.session_name,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+        start_cmd.args([
+            "-L",
+            &self.socket_name,
+            "-f",
+            "/dev/null",
+            "start-server",
+            ";",
+            "set-option",
+            "-s",
+            "default-terminal",
+            "tmux-256color",
+            ";",
+            "set-option",
+            "-s",
+            "terminal-features",
+            "*:RGB:extkeys",
+            ";",
+            "set-option",
+            "-s",
+            "set-clipboard",
+            "on",
+            ";",
+            "set-option",
+            "-g",
+            "history-limit",
+            &history_limit,
+            ";",
+            "set-option",
+            "-g",
+            "remain-on-exit",
+            "on",
+            ";",
+            "new-session",
+            "-d",
+            "-s",
+            &self.session_name,
+        ]);
         configure_local_tmux_command(&mut start_cmd);
-        let output = start_cmd.output().map_err(|err| {
-            CoreError::backend(
-                format!("start local tmux server ({})", self.socket_name),
-                err.to_string(),
-            )
-        })?;
+        let output = run_command_output_with_timeout(
+            &mut start_cmd,
+            &format!("start local tmux server ({})", self.socket_name),
+            LOCAL_TMUX_PROBE_TIMEOUT,
+        )?;
         if !output.status.success() {
+            if self.has_existing_session().unwrap_or(false) {
+                return Ok(());
+            }
             let stderr = String::from_utf8_lossy(&output.stderr);
             let detail = stderr.trim();
             let message = if detail.is_empty() {
@@ -364,52 +522,28 @@ impl LocalTmuxTransport {
             .stderr(Stdio::piped());
         configure_local_tmux_command(&mut command);
 
-        let mut child = command.spawn().map_err(|err| {
+        let child = command.spawn().map_err(|err| {
             CoreError::backend(
                 format!("spawn local tmux -C ({})", self.socket_name),
                 err.to_string(),
             )
         })?;
 
-        let stdin = child.stdin.take().ok_or_else(|| {
-            CoreError::backend("local tmux stdin", "child process missing piped stdin")
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            CoreError::backend("local tmux stdout", "child process missing piped stdout")
-        })?;
+        transport_connection_from_child(
+            child,
+            "local tmux transport",
+            format!("code-buddy-local-tmux-stderr-{}", self.socket_name),
+            format!("code-buddy local tmux ({})", self.socket_name),
+        )
+    }
+}
 
-        if let Some(mut stderr) = child.stderr.take() {
-            let socket_label = self.socket_name.clone();
-            let _ = thread::Builder::new()
-                .name(format!("code-buddy-local-tmux-stderr-{socket_label}"))
-                .spawn(move || {
-                    let mut captured = Vec::new();
-                    let mut chunk = [0_u8; 256];
-                    loop {
-                        match stderr.read(&mut chunk) {
-                            Ok(0) | Err(_) => break,
-                            Ok(count) => {
-                                let remaining =
-                                    MAX_STDERR_DIAGNOSTIC_BYTES.saturating_sub(captured.len());
-                                if remaining > 0 {
-                                    captured.extend_from_slice(&chunk[..count.min(remaining)]);
-                                }
-                            }
-                        }
-                    }
-                    let message = String::from_utf8_lossy(&captured);
-                    let trimmed = message.trim();
-                    if !trimmed.is_empty() {
-                        eprintln!("code-buddy local tmux ({socket_label}) stderr: {trimmed}");
-                    }
-                });
+impl Drop for LocalTmuxTransport {
+    fn drop(&mut self) {
+        if let Some(conn) = self.initial_connection.take() {
+            drop(conn.stdin);
+            (conn.shutdown)();
         }
-
-        Ok(TmuxTransportConnection {
-            stdin: Box::new(stdin),
-            stdout: Box::new(stdout),
-            shutdown: Box::new(move || terminate_ssh_client_gracefully(child)),
-        })
     }
 }
 
@@ -418,6 +552,7 @@ impl TmuxTransport for LocalTmuxTransport {
         if let Some(conn) = self.initial_connection.take() {
             return Ok(conn);
         }
+        self.ensure_session_started()?;
         self.spawn_connection()
     }
 }
@@ -473,7 +608,7 @@ impl TmuxTransport for SshTmuxTransport {
         let ssh_args = build_ssh_control_args(&self.host, &socket_str, &remote_command)
             .map_err(CoreError::from)?;
 
-        let mut child = Command::new("ssh")
+        let child = Command::new("ssh")
             .args(&ssh_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -486,51 +621,17 @@ impl TmuxTransport for SshTmuxTransport {
                 )
             })?;
 
-        let stdin = child.stdin.take().ok_or_else(|| {
-            CoreError::backend("ssh transport stdin", "child process missing piped stdin")
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            CoreError::backend("ssh transport stdout", "child process missing piped stdout")
-        })?;
-
-        // Drain bounded stderr in the background so SSH never blocks on stderr pipe and errors stay visible.
-        if let Some(mut stderr) = child.stderr.take() {
-            let host_id = self.host.id.clone();
-            let _ = thread::Builder::new()
-                .name(format!("code-buddy-ssh-stderr-{host_id}"))
-                .spawn(move || {
-                    let mut captured = Vec::new();
-                    let mut chunk = [0_u8; 256];
-                    loop {
-                        match stderr.read(&mut chunk) {
-                            Ok(0) | Err(_) => break,
-                            Ok(count) => {
-                                let remaining =
-                                    MAX_STDERR_DIAGNOSTIC_BYTES.saturating_sub(captured.len());
-                                if remaining > 0 {
-                                    captured.extend_from_slice(&chunk[..count.min(remaining)]);
-                                }
-                            }
-                        }
-                    }
-                    let message = String::from_utf8_lossy(&captured);
-                    let trimmed = message.trim();
-                    if !trimmed.is_empty() {
-                        eprintln!("code-buddy ssh ({host_id}) stderr: {trimmed}");
-                    }
-                });
-        }
-
-        Ok(TmuxTransportConnection {
-            stdin: Box::new(stdin),
-            stdout: Box::new(stdout),
-            shutdown: Box::new(move || terminate_ssh_client_gracefully(child)),
-        })
+        transport_connection_from_child(
+            child,
+            "ssh transport",
+            format!("code-buddy-ssh-stderr-{}", self.host.id),
+            format!("code-buddy ssh ({})", self.host.id),
+        )
     }
 }
 
-/// Waits up to `SSH_DETACH_GRACE_PERIOD` for the local `ssh -T` client to exit after detach, then kills it.
-fn terminate_ssh_client_gracefully(mut child: Child) {
+/// Waits up to `SSH_DETACH_GRACE_PERIOD` for the local control client (`ssh -T` or `tmux -C`) to exit after detach, then kills it.
+fn terminate_child_gracefully(mut child: Child) {
     let deadline = Instant::now().checked_add(SSH_DETACH_GRACE_PERIOD);
     while deadline.is_some_and(|limit| Instant::now() < limit) {
         match child.try_wait() {
@@ -539,7 +640,7 @@ fn terminate_ssh_client_gracefully(mut child: Child) {
             Err(_) => break,
         }
     }
-    // Only terminates the local `ssh -T` client; remote `tmux` and `ControlPersist` stay alive.
+    // Only terminates the local client process; `tmux` server and SSH `ControlPersist` stay alive.
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -822,6 +923,8 @@ impl RemoteTmuxSessionBackend {
             session_by_pane: HashMap::new(),
             announced_panes: HashSet::new(),
             closed_panes: HashSet::new(),
+            idle_empty: false,
+            kill_bootstrap_pane_on_next_list: false,
             last_liveness_poll: Instant::now(),
         };
 
@@ -850,14 +953,30 @@ impl RemoteTmuxSessionBackend {
         })
     }
 
-    /// Idempotently detaches the `tmux -C` control client cleanly and joins the worker thread so sessions survive app exit.
-    pub fn shutdown(&mut self) {
+    /// Initiates FIFO worker shutdown (draining prior `CloseSession` commands before detaching).
+    pub(crate) fn begin_shutdown(&self) {
         if self.worker_handle.is_none() {
             return;
         }
+        let _ = self.command_tx.try_send(WorkerCommand::Shutdown);
+    }
+
+    /// Waits for clean worker exit after `begin_shutdown`, forcing transport teardown only if wedged, and joins the worker thread.
+    pub(crate) fn finish_shutdown(&mut self) {
+        if self.worker_handle.is_none() {
+            return;
+        }
+        let fifo_deadline = Instant::now().checked_add(WORKER_FIFO_SHUTDOWN_SLICE);
+        while !self.worker_exited.load(Ordering::Acquire)
+            && fifo_deadline.is_some_and(|limit| Instant::now() < limit)
+        {
+            thread::sleep(WORKER_SHUTDOWN_POLL_SLICE);
+        }
         self.shutdown_flag.store(true, Ordering::SeqCst);
         let _ = self.command_tx.try_send(WorkerCommand::Shutdown);
-        let deadline = Instant::now().checked_add(WORKER_SHUTDOWN_GRACE_PERIOD);
+        let remaining_grace =
+            WORKER_SHUTDOWN_GRACE_PERIOD.saturating_sub(WORKER_FIFO_SHUTDOWN_SLICE);
+        let deadline = Instant::now().checked_add(remaining_grace);
         while !self.worker_exited.load(Ordering::Acquire)
             && deadline.is_some_and(|limit| Instant::now() < limit)
         {
@@ -869,9 +988,20 @@ impl RemoteTmuxSessionBackend {
         {
             shutdown();
         }
-        if let Some(handle) = self.worker_handle.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.worker_handle.take()
+            && handle.join().is_err()
+        {
+            eprintln!(
+                "code-buddy tmux worker ({}) panicked on shutdown",
+                self.host_id
+            );
         }
+    }
+
+    /// Idempotently detaches the `tmux -C` control client cleanly and joins the worker thread so sessions survive app exit.
+    pub fn shutdown(&mut self) {
+        self.begin_shutdown();
+        self.finish_shutdown();
     }
 
     /// Returns the current connection / reconnect status of the remote SSH transport.
@@ -1112,12 +1242,27 @@ struct RemoteWorker<T: TmuxTransport> {
     session_by_pane: HashMap<String, SessionId>,
     announced_panes: HashSet<String>,
     closed_panes: HashSet<String>,
+    idle_empty: bool,
+    kill_bootstrap_pane_on_next_list: bool,
     last_liveness_poll: Instant,
 }
 
 impl<T: TmuxTransport> RemoteWorker<T> {
     fn run(mut self) {
         while !self.shutdown_flag.load(Ordering::SeqCst) {
+            if self.idle_empty && self.connection.is_none() {
+                self.pending_reconnect_reason = None;
+                self.set_status(RemoteConnectionStatus::Disconnected);
+                match self.worker_rx.recv_timeout(BACKOFF_SLEEP_SLICE) {
+                    Ok(WorkerInput::Command(WorkerCommand::Shutdown))
+                    | Err(RecvTimeoutError::Disconnected) => break,
+                    Ok(WorkerInput::Command(command)) => self.handle_command(command),
+                    Ok(WorkerInput::Wire { .. } | WorkerInput::Disconnected { .. })
+                    | Err(RecvTimeoutError::Timeout) => {}
+                }
+                continue;
+            }
+
             if let Some(reason) = self.pending_reconnect_reason.take() {
                 // Saturate attempt counter at u32::MAX for display-only reconnect telemetry.
                 self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
@@ -1174,7 +1319,23 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             }
         }
 
-        // Detach cleanly on shutdown so remote `tmux` sessions outlive local app restarts.
+        while let Ok(input) = self.worker_rx.try_recv() {
+            match input {
+                WorkerInput::Command(WorkerCommand::CloseSession { session_id }) => {
+                    self.handle_command(WorkerCommand::CloseSession { session_id });
+                }
+                WorkerInput::Command(WorkerCommand::SpawnSession { reply_tx, .. }) => {
+                    let _ = reply_tx.send(Err(CoreError::backend(
+                        "spawn tmux session",
+                        format!("host {} is shutting down", self.host_config.id),
+                    )));
+                }
+                WorkerInput::Command(WorkerCommand::Shutdown) => break,
+                _ => {}
+            }
+        }
+
+        // Detach cleanly on shutdown so `tmux` sessions outlive local app restarts.
         if let Some(mut conn) = self.connection.take() {
             let _ = conn.write_raw(&encode_detach_client());
             drop(conn);
@@ -1467,6 +1628,19 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         return;
                     }
                 };
+                let mut freshly_reconnected_from_idle = false;
+                if self.idle_empty {
+                    self.idle_empty = false;
+                    self.connection.take();
+                    self.kill_bootstrap_pane_on_next_list = true;
+                    if let Err(err) = self.establish_connection() {
+                        self.idle_empty = true;
+                        self.kill_bootstrap_pane_on_next_list = false;
+                        let _ = reply_tx.send(Err(err));
+                        return;
+                    }
+                    freshly_reconnected_from_idle = true;
+                }
                 let Some(conn) = self.connection.as_mut() else {
                     let _ = reply_tx.send(Err(CoreError::backend(
                         "spawn remote session",
@@ -1474,7 +1648,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     )));
                     return;
                 };
-                if !conn.handshake_confirmed {
+                if !freshly_reconnected_from_idle && !conn.handshake_confirmed {
                     let _ = reply_tx.send(Err(CoreError::backend(
                         "spawn remote session",
                         format!("remote host {} is still connecting", self.host_config.id),
@@ -1606,6 +1780,11 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 }
                 if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
                     pane_ids.remove(&session_id);
+                }
+                if self.options.kill_adopted_on_close && self.sessions_by_id.is_empty() {
+                    self.idle_empty = true;
+                    self.closed_panes.clear();
+                    self.announced_panes.clear();
                 }
                 // Only kill panes spawned by Code Buddy unless `kill_adopted_on_close` owns the server (`code-buddy-local`).
                 if !bound.adopted || self.options.kill_adopted_on_close {
@@ -1812,6 +1991,11 @@ impl<T: TmuxTransport> RemoteWorker<T> {
     fn reconcile_panes(&mut self, panes: Vec<TmuxPaneInfo>) {
         let mut live_pane_ids = HashSet::with_capacity(panes.len());
         let mut all_discovered_enqueued = true;
+        let kill_bootstrap_panes = self.kill_bootstrap_pane_on_next_list;
+        if kill_bootstrap_panes {
+            self.kill_bootstrap_pane_on_next_list = false;
+        }
+        let mut bootstrap_panes_to_kill = Vec::new();
 
         for pane in panes {
             live_pane_ids.insert(pane.pane_id.clone());
@@ -1835,8 +2019,15 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 continue;
             }
 
+            if kill_bootstrap_panes {
+                self.closed_panes.insert(pane.pane_id.clone());
+                bootstrap_panes_to_kill.push(pane.pane_id);
+                continue;
+            }
+
+            let adoptable = !pane.is_dead || self.options.configure_isolated_server;
             if self.host_config.adopt_existing_sessions
-                && !pane.is_dead
+                && adoptable
                 && !self.closed_panes.contains(&pane.pane_id)
                 && !self.announced_panes.contains(&pane.pane_id)
             {
@@ -1851,6 +2042,21 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 } else {
                     all_discovered_enqueued = false;
                 }
+            }
+        }
+
+        for pane_id in bootstrap_panes_to_kill {
+            let write_err = if let Some(conn) = self.connection.as_mut() {
+                encode_kill_pane(&pane_id)
+                    .map_err(CoreError::from)
+                    .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                    .err()
+            } else {
+                None
+            };
+            if let Some(err) = write_err {
+                self.mark_disconnected(err.to_string());
+                break;
             }
         }
 
@@ -2025,10 +2231,17 @@ impl LocalSessionBackend {
         }
     }
 
-    /// Detaches the local `tmux -C` client cleanly when active so local sessions outlive app exit.
-    pub fn shutdown_tmux(&mut self) {
+    /// Initiates FIFO shutdown on the local `tmux -C` backend when active.
+    pub(crate) fn begin_shutdown_tmux(&self) {
         if let Self::Tmux(backend) = self {
-            backend.shutdown();
+            backend.begin_shutdown();
+        }
+    }
+
+    /// Completes shutdown and joins the local `tmux -C` worker when active.
+    pub(crate) fn finish_shutdown_tmux(&mut self) {
+        if let Self::Tmux(backend) = self {
+            backend.finish_shutdown();
         }
     }
 }
@@ -2123,12 +2336,19 @@ impl MultiHostSessionBackend {
         self.remotes.insert(host_id, backend);
     }
 
-    /// Idempotently detaches all local and remote `tmux -C` clients cleanly so sessions survive app exit.
+    /// Idempotently detaches all local and remote `tmux -C` clients in parallel so sessions survive app exit without serializing timeouts.
     pub fn shutdown_all_tmux_clients(&mut self) {
-        self.local.shutdown_tmux();
-        for host_id in self.sorted_remote_host_ids() {
+        let host_ids = self.sorted_remote_host_ids();
+        self.local.begin_shutdown_tmux();
+        for host_id in &host_ids {
+            if let Some(remote) = self.remotes.get(host_id) {
+                remote.begin_shutdown();
+            }
+        }
+        self.local.finish_shutdown_tmux();
+        for host_id in host_ids {
             if let Some(remote) = self.remotes.get_mut(&host_id) {
-                remote.shutdown();
+                remote.finish_shutdown();
             }
         }
     }

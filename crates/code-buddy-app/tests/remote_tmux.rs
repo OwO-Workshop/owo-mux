@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use code_buddy_app::{
     GhosttyTerminalBackend, LocalPtySessionBackend, LocalSessionBackend, LocalTmuxTransport,
-    MultiHostSessionBackend, RemoteConnectionStatus, RemoteTmuxOptions, RemoteTmuxSessionBackend,
-    TmuxTransport, TmuxTransportConnection, parse_tmux_version, probe_local_tmux_binary_from,
+    MultiHostSessionBackend, RemoteConnectionStatus, RemoteTmuxSessionBackend, TmuxTransport,
+    TmuxTransportConnection, parse_tmux_version, probe_local_tmux_binary_from,
 };
 use code_buddy_core::{
     CockpitRuntime, CoreError, Host, HostId, LocalHostConfig, RemoteHostConfig,
@@ -1170,8 +1170,24 @@ fn local_tmux_version_parser_and_candidate_probe_enforce_minimum_3_2() -> Result
     assert_eq!(picked, "tmux");
     assert_eq!(version, (3, 2));
 
-    let too_old = probe_local_tmux_binary_from(&candidates, |_| Ok("tmux 3.1c\n".to_string()));
-    assert!(matches!(too_old, Err(CoreError::BackendFailure { .. })));
+    let too_old = probe_local_tmux_binary_from(&candidates, |bin| match bin {
+        "/opt/homebrew/bin/tmux" => Ok("tmux 3.1c\n".to_string()),
+        _ => Err(CoreError::backend("probe", "enoent")),
+    });
+    match too_old {
+        Err(CoreError::BackendFailure { message, .. }) => {
+            assert!(
+                message.contains("3.1") && message.contains("3.2"),
+                "expected version-too-old diagnostic to survive trailing ENOENT, got: {message}"
+            );
+        }
+        other => {
+            return Err(CoreError::backend(
+                "test",
+                format!("expected version-too-old error, got {other:?}"),
+            ));
+        }
+    }
 
     let all_missing =
         probe_local_tmux_binary_from(&candidates, |_| Err(CoreError::backend("probe", "enoent")));
@@ -1320,14 +1336,142 @@ fn sim_local_tmux_configures_isolated_server_tracks_liveness_kills_adopted_on_cl
 }
 
 #[test]
-fn local_session_backend_falls_back_to_pty_when_disabled_in_config() -> Result<(), CoreError> {
-    let cfg = LocalHostConfig {
+fn local_session_backend_falls_back_to_pty_when_disabled_or_start_fails() -> Result<(), CoreError> {
+    let disabled_cfg = LocalHostConfig {
         persistent_tmux: false,
         ..Default::default()
     };
-    let local_backend = LocalSessionBackend::from_config(&cfg);
-    let multi = MultiHostSessionBackend::with_local_backend(cfg.id, local_backend);
+    let local_backend = LocalSessionBackend::from_config(&disabled_cfg);
+    let multi = MultiHostSessionBackend::with_local_backend(disabled_cfg.id, local_backend);
     assert!(!multi.uses_local_tmux());
+
+    let invalid_cfg = LocalHostConfig {
+        persistent_tmux: true,
+        tmux_socket: "bad/socket".to_string(),
+        ..Default::default()
+    };
+    let fallback_backend = LocalSessionBackend::from_config(&invalid_cfg);
+    let fallback_multi =
+        MultiHostSessionBackend::with_local_backend(invalid_cfg.id, fallback_backend);
+    assert!(!fallback_multi.uses_local_tmux());
+    Ok(())
+}
+
+#[test]
+fn sim_local_tmux_adopts_dead_panes_on_startup_and_avoids_phantom_resurrection_after_closing_last_pane()
+-> Result<(), CoreError> {
+    let (transport, connect_count) = ScriptedTransport::new();
+    let conn1 = transport.push_connection()?;
+    let conn2 = transport.push_connection()?;
+
+    let local_config = LocalHostConfig::new(HostId::new("mbp"), "MacBook Pro")?;
+    let local_backend = RemoteTmuxSessionBackend::with_local_transport(
+        &local_config,
+        transport,
+        Duration::from_millis(25),
+        Duration::from_secs(30),
+    )?;
+    let mut multi = MultiHostSessionBackend::with_local_backend(
+        local_config.id.clone(),
+        LocalSessionBackend::Tmux(local_backend),
+    );
+
+    conn1.send_wire("%begin 100 1 0\n%end 100 1 0\n");
+    for seq in 2..=9_u64 {
+        let cmd = conn1.recv_command(Duration::from_secs(2))?;
+        if cmd.starts_with("list-panes ") {
+            conn1.send_wire(&format!(
+                "%begin 100 {seq} 1\n$0\tcode-buddy-local\t@0\tzsh\t%0\t/Users/dev\t1\t0\t\t4100\tzsh\n%end 100 {seq} 1\n"
+            ));
+            break;
+        }
+        conn1.send_wire(&format!("%begin 100 {seq} 1\n%end 100 {seq} 1\n"));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut discovered = Vec::new();
+    while Instant::now() < deadline {
+        discovered.extend(multi.drain_discovered_panes());
+        if !discovered.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(discovered.len(), 1);
+    assert!(discovered[0].pane.is_dead);
+
+    let session0 = SessionId::new(1);
+    let size = TerminalSize::new(80, 24, 8, 16)?;
+    multi.adopt_pane(session0, &discovered[0], size)?;
+    let _remain = conn1.recv_command(Duration::from_secs(2))?;
+    conn1.send_wire("%begin 101 10 1\n%end 101 10 1\n");
+    let _resize = conn1.recv_command(Duration::from_secs(2))?;
+    conn1.send_wire("%begin 101 11 1\n%end 101 11 1\n");
+    let _capture = conn1.recv_command(Duration::from_secs(2))?;
+    conn1.send_wire("%begin 101 12 1\n%end 101 12 1\n");
+
+    multi.close_session(session0)?;
+    let kill_cmd = conn1.recv_command(Duration::from_secs(2))?;
+    assert_eq!(kill_cmd, "kill-pane -t %0\n");
+    conn1.send_wire("%exit\n");
+    drop(conn1);
+
+    thread::sleep(Duration::from_millis(120));
+    assert!(multi.drain_discovered_panes().is_empty());
+    let connects_while_idle = *connect_count
+        .lock()
+        .map_err(|_| CoreError::backend("connect_count", "poisoned"))?;
+    assert_eq!(
+        connects_while_idle, 1,
+        "expected closing last local pane to stay idle without auto-reconnecting a phantom %0"
+    );
+
+    let responder = thread::spawn(move || -> Result<(), CoreError> {
+        conn2.send_wire("%begin 200 1 0\n%end 200 1 0\n");
+        let mut saw_list = false;
+        let mut saw_new_window = false;
+        let mut saw_kill_bootstrap = false;
+        for seq in 2..=14_u64 {
+            let cmd = conn2.recv_command(Duration::from_secs(2))?;
+            if cmd.starts_with("list-panes ") {
+                saw_list = true;
+                conn2.send_wire(&format!(
+                    "%begin 200 {seq} 1\n$0\tcode-buddy-local\t@0\tzsh\t%0\t/Users/dev\t0\t\t\t5100\tzsh\n%end 200 {seq} 1\n"
+                ));
+            } else if cmd.starts_with("new-window ") {
+                saw_new_window = true;
+                conn2.send_wire(&format!(
+                    "%begin 200 {seq} 1\n$0\tcode-buddy-local\t@1\tnew-tab\t%1\t/Users/dev\t0\t\t\t5101\tzsh\n%end 200 {seq} 1\n"
+                ));
+            } else if cmd == "kill-pane -t %0\n" {
+                saw_kill_bootstrap = true;
+                conn2.send_wire(&format!("%begin 200 {seq} 1\n%end 200 {seq} 1\n"));
+            } else {
+                conn2.send_wire(&format!("%begin 200 {seq} 1\n%end 200 {seq} 1\n"));
+            }
+            if saw_list && saw_new_window && saw_kill_bootstrap {
+                break;
+            }
+        }
+        assert!(saw_list && saw_new_window && saw_kill_bootstrap);
+        Ok(())
+    });
+
+    let session1 = SessionId::new(2);
+    multi.spawn_session(code_buddy_core::SessionSpawnConfig {
+        session_id: session1,
+        host_id: local_config.id.clone(),
+        title: Some("new-tab".into()),
+        program: None,
+        args: Vec::new(),
+        working_directory: None,
+        initial_size: size,
+    })?;
+    responder
+        .join()
+        .map_err(|_| CoreError::backend("responder", "panicked"))??;
+    assert_eq!(multi.session_tmux_pane_id(session1).as_deref(), Some("%1"));
+    assert!(multi.drain_discovered_panes().is_empty());
     Ok(())
 }
 
@@ -1355,15 +1499,11 @@ fn real_local_tmux_survives_detach_reattach_kills_on_close_tracks_liveness_and_a
     local_cfg.tmux_session = session_name.clone();
 
     let transport1 = LocalTmuxTransport::probe_and_connect(&socket_name, &session_name)?;
-    let local_tmux1 = RemoteTmuxSessionBackend::with_transport_and_options(
-        RemoteHostConfig::new(local_cfg.id.clone(), local_cfg.label.clone(), "local")?,
+    let local_tmux1 = RemoteTmuxSessionBackend::with_local_transport(
+        &local_cfg,
         transport1,
         Duration::from_millis(50),
         Duration::from_millis(150),
-        RemoteTmuxOptions {
-            kill_adopted_on_close: true,
-            configure_isolated_server: true,
-        },
     )?;
     let multi1 = MultiHostSessionBackend::with_local_backend(
         local_cfg.id.clone(),
@@ -1462,22 +1602,22 @@ fn real_local_tmux_survives_detach_reattach_kills_on_close_tracks_liveness_and_a
         .output()
         .map_err(|err| CoreError::backend("show-options allow-passthrough", err.to_string()))?;
     assert_eq!(String::from_utf8_lossy(&passthrough.stdout).trim(), "on");
-    let pane0_remain = Command::new(&tmux_bin)
+    let pane0_meta = Command::new(&tmux_bin)
         .args([
             "-L",
             &socket_name,
-            "show-options",
-            "-pv",
+            "display-message",
+            "-p",
             "-t",
             &pane0_id,
-            "remain-on-exit",
+            "#{history_limit}\t#{default-terminal}\t#{remain-on-exit}",
         ])
         .output()
-        .map_err(|err| CoreError::backend("show-options -pv remain-on-exit", err.to_string()))?;
+        .map_err(|err| CoreError::backend("display-message pane0", err.to_string()))?;
     assert_eq!(
-        String::from_utf8_lossy(&pane0_remain.stdout).trim(),
-        "on",
-        "expected initial pane %0 to have remain-on-exit on"
+        String::from_utf8_lossy(&pane0_meta.stdout).trim(),
+        "50000\ttmux-256color\ton",
+        "expected initial pane %0 to inherit history-limit 50000, default-terminal tmux-256color, and remain-on-exit on from creation"
     );
 
     thread::sleep(Duration::from_millis(150));
@@ -1531,15 +1671,11 @@ fn real_local_tmux_survives_detach_reattach_kills_on_close_tracks_liveness_and_a
     drop(runtime1);
 
     let transport2 = LocalTmuxTransport::probe_and_connect(&socket_name, &session_name)?;
-    let local_tmux2 = RemoteTmuxSessionBackend::with_transport_and_options(
-        RemoteHostConfig::new(local_cfg.id.clone(), local_cfg.label.clone(), "local")?,
+    let local_tmux2 = RemoteTmuxSessionBackend::with_local_transport(
+        &local_cfg,
         transport2,
         Duration::from_millis(50),
         Duration::from_millis(150),
-        RemoteTmuxOptions {
-            kill_adopted_on_close: true,
-            configure_isolated_server: true,
-        },
     )?;
     let multi2 = MultiHostSessionBackend::with_local_backend(
         local_cfg.id.clone(),
@@ -1609,7 +1745,6 @@ fn real_local_tmux_survives_detach_reattach_kills_on_close_tracks_liveness_and_a
     );
 
     runtime2.close_session(reattached_session1)?;
-    thread::sleep(Duration::from_millis(150));
     runtime2.session_backend_mut().shutdown_all_tmux_clients();
     drop(runtime2);
 
