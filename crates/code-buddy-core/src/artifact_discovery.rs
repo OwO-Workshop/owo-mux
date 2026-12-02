@@ -263,6 +263,22 @@ impl SessionArtifacts {
             .clone()
             .unwrap_or_else(|| derive_default_title(&target));
 
+        if !promote_existing
+            && candidate.source == DiscoveredArtifactSource::Text
+            && explicit_title.is_none()
+            && let DiscoveredArtifactTarget::RemotePull { host } = &target
+            && self.items.iter().any(|existing| {
+                matches!(
+                    &existing.target,
+                    DiscoveredArtifactTarget::RemotePull {
+                        host: existing_host
+                    } if existing_host.eq_ignore_ascii_case(host)
+                )
+            })
+        {
+            return false;
+        }
+
         if let Some(existing_idx) = self
             .items
             .iter()
@@ -289,7 +305,9 @@ impl SessionArtifacts {
                         .items
                         .first()
                         .is_some_and(|item| item.last_seen_seq == *next_seq && *next_seq > 0);
-                if !already_global_top {
+                let force_refresh_seq =
+                    changed || candidate.source == DiscoveredArtifactSource::ArtifactBlock;
+                if !already_global_top || force_refresh_seq {
                     *next_seq = next_seq.saturating_add(1);
                     let mut item = self.items.remove(existing_idx);
                     item.last_seen_seq = *next_seq;

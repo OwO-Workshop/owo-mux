@@ -2,7 +2,7 @@
 //!
 //! Enforces strict host allowlisting against configured `remote_host_configs`, POSIX single-quoting
 //! via `shell_single_quote`, 32 MiB streaming transfer limits, `0o700` temp cache isolation cleaned
-//! up on `Drop`, and loopback `ArtifactServer` serving via `ArtifactResolver`.
+//! up on `Drop` and explicit quit, and loopback `ArtifactServer` serving via `ArtifactResolver`.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -19,23 +19,27 @@ use code_buddy_core::{
     shell_single_quote,
 };
 
+/// Number of bytes per MiB (`1024 * 1024`), used for transfer cap calculations and human-readable errors (`PROG-051`).
+const BYTES_PER_MIB: usize = 1024 * 1024;
 /// Hard transfer cap in bytes for remote SSH Artifact pulls (32 MiB bounds memory/disk and aborts huge files cleanly).
-pub const MAX_REMOTE_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_REMOTE_ARTIFACT_BYTES: usize = 32 * BYTES_PER_MIB;
+/// Maximum byte length accepted for a remote artifact path (4 KiB matches `MAX_ARTIFACT_TARGET_BYTES`).
+pub const MAX_REMOTE_ARTIFACT_PATH_BYTES: usize = 4_096;
 /// Prefix used for process-scoped `0o700` remote Artifact temporary cache directories under `std::env::temp_dir()`.
-pub const REMOTE_ARTIFACT_CACHE_DIR_PREFIX: &str = "code-buddy-remote-artifacts";
+const REMOTE_ARTIFACT_CACHE_DIR_PREFIX: &str = "code-buddy-remote-artifacts";
 /// Home-relative directory where `artifact.sh` stores HTML artifacts on remote Hosts.
-pub const REMOTE_ARTIFACT_STORE_REL_DIR: &str = "context/artifacts";
+const REMOTE_ARTIFACT_STORE_REL_DIR: &str = "context/artifacts";
 /// Pointer filename maintained by `artifact.sh` for the most recently opened HTML artifact on a remote Host.
-pub const REMOTE_ARTIFACT_LATEST_FILENAME: &str = "latest.html";
-/// Maximum byte length accepted for a remote artifact path (matches `MAX_ARTIFACT_TARGET_BYTES`).
-const MAX_REMOTE_ARTIFACT_PATH_BYTES: usize = 4_096;
-/// Maximum character length preserved for a sanitized local cache filename stem.
-const MAX_LOCAL_CACHE_STEM_CHARS: usize = 64;
-/// Streaming read chunk size in bytes when copying SSH stdout to the `0o600` cache file (64 KiB).
+const REMOTE_ARTIFACT_LATEST_FILENAME: &str = "latest.html";
+/// Fallback local filename stem when a remote path has no ASCII stem after sanitization.
+const FALLBACK_LOCAL_FILENAME_STEM: &str = "artifact";
+/// Streaming read chunk size in bytes when copying SSH stdout to the `0o600` cache file (64 KiB matches OS pipe buffer size so oversized transfers abort quickly).
 const SSH_READ_CHUNK_BYTES: usize = 64 * 1024;
-/// Maximum stderr bytes retained from a failing SSH process to bound error banners and prevent pipe bloat.
+/// Buffer size in bytes per read when draining child stderr (2 KiB avoids large stack frames while draining fast).
+const SSH_STDERR_READ_CHUNK_BYTES: usize = 2_048;
+/// Maximum stderr bytes retained from a failing SSH process (8 KiB keeps error banners concise while preserving SSH diagnostics).
 const MAX_SSH_STDERR_BYTES: usize = 8 * 1024;
-/// Distinct POSIX exit code emitted by the remote fetch script when the target artifact file does not exist.
+/// Distinct POSIX exit code emitted by the remote fetch script when the target file does not exist (44 avoids colliding with OpenSSH 255 and shell 126/127).
 const REMOTE_NOT_FOUND_EXIT_CODE: i32 = 44;
 /// Sentinel marker written to remote stderr alongside exit code `44` when no matching file exists.
 const REMOTE_NOT_FOUND_MARKER: &str = "CB_REMOTE_ARTIFACT_NOT_FOUND";
@@ -43,7 +47,7 @@ const REMOTE_NOT_FOUND_MARKER: &str = "CB_REMOTE_ARTIFACT_NOT_FOUND";
 const CACHE_DIR_MODE: u32 = 0o700;
 /// Owner-only file permissions (`0o600`) enforced on cached remote artifact files.
 const CACHE_FILE_MODE: u32 = 0o600;
-/// Maximum unique-directory creation attempts before failing with an I/O error.
+/// Maximum unique-directory creation retries on `AlreadyExists` before failing (64 handles concurrent PID/counter collisions without looping forever).
 const MAX_CACHE_CREATE_ATTEMPTS: usize = 64;
 
 /// Process-wide monotonic counter isolating multiple `RemoteArtifactCache` instances (including parallel tests).
@@ -97,8 +101,8 @@ impl fmt::Display for RemoteArtifactError {
                 }
             }
             Self::TransferLimitExceeded { host, limit_bytes } => {
-                let limit_mib = limit_bytes / (1024 * 1024);
-                if limit_mib > 0 && limit_bytes.is_multiple_of(1024 * 1024) {
+                let limit_mib = limit_bytes / BYTES_PER_MIB;
+                if limit_mib > 0 && limit_bytes.is_multiple_of(BYTES_PER_MIB) {
                     write!(
                         f,
                         "Remote artifact from '{host}' exceeded the {limit_mib} MiB transfer limit."
@@ -163,7 +167,7 @@ pub struct FetchedRemoteArtifact {
     pub bytes_fetched: usize,
 }
 
-/// Process-scoped `0o700` temporary cache directory for SSH-pulled remote Artifacts, deleted cleanly on `Drop`.
+/// Process-scoped `0o700` temporary cache directory for SSH-pulled remote Artifacts, deleted on `Drop` and `cleanup()`.
 #[derive(Debug)]
 pub struct RemoteArtifactCache {
     /// Absolute path of the freshly created `0o700` cache root directory.
@@ -174,12 +178,14 @@ pub struct RemoteArtifactCache {
 
 impl RemoteArtifactCache {
     /// Creates a fresh owner-only (`0o700`) temporary cache directory under `std::env::temp_dir()`.
+    ///
+    /// Returns `RemoteArtifactError::CacheIo` if directory creation or `chmod 0700` fails.
     pub fn new() -> Result<Self, RemoteArtifactError> {
         Self::new_in(&std::env::temp_dir())
     }
 
-    /// Creates a fresh owner-only (`0o700`) temporary cache directory beneath `base_dir`.
-    pub fn new_in(base_dir: &Path) -> Result<Self, RemoteArtifactError> {
+    /// Creates a fresh owner-only (`0o700`) temporary cache directory beneath `base_dir`, removing partial dirs on permission error.
+    fn new_in(base_dir: &Path) -> Result<Self, RemoteArtifactError> {
         for _ in 0..MAX_CACHE_CREATE_ATTEMPTS {
             let instance_id = NEXT_CACHE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
             let candidate = base_dir.join(format!(
@@ -188,11 +194,15 @@ impl RemoteArtifactCache {
             ));
             match DirBuilder::new().mode(CACHE_DIR_MODE).create(&candidate) {
                 Ok(()) => {
-                    fs::set_permissions(&candidate, fs::Permissions::from_mode(CACHE_DIR_MODE))
-                        .map_err(|err| RemoteArtifactError::CacheIo {
+                    if let Err(err) =
+                        fs::set_permissions(&candidate, fs::Permissions::from_mode(CACHE_DIR_MODE))
+                    {
+                        remove_dir_logging_error(&candidate);
+                        return Err(RemoteArtifactError::CacheIo {
                             context: format!("chmod 0700 {}", candidate.display()),
                             message: err.to_string(),
-                        })?;
+                        });
+                    }
                     return Ok(Self {
                         root_dir: candidate,
                         next_fetch_id: AtomicU64::new(1),
@@ -219,7 +229,12 @@ impl RemoteArtifactCache {
         &self.root_dir
     }
 
-    /// Allocates a fresh owner-only (`0o700`) per-fetch subdirectory inside this cache.
+    /// Immediately deletes the `0o700` cache root directory on disk, safe to call before `[NSApp terminate:]` even while `Arc` clones exist.
+    pub fn cleanup(&self) {
+        remove_dir_logging_error(&self.root_dir);
+    }
+
+    /// Allocates a fresh owner-only (`0o700`) per-fetch subdirectory inside this cache, removing it if `chmod` fails.
     fn allocate_fetch_dir(&self) -> Result<PathBuf, RemoteArtifactError> {
         let fetch_id = self.next_fetch_id.fetch_add(1, Ordering::Relaxed);
         let dir = self.root_dir.join(format!("fetch-{fetch_id}"));
@@ -230,16 +245,17 @@ impl RemoteArtifactCache {
                 context: format!("create fetch dir {}", dir.display()),
                 message: err.to_string(),
             })?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(CACHE_DIR_MODE)).map_err(|err| {
-            RemoteArtifactError::CacheIo {
+        if let Err(err) = fs::set_permissions(&dir, fs::Permissions::from_mode(CACHE_DIR_MODE)) {
+            remove_dir_logging_error(&dir);
+            return Err(RemoteArtifactError::CacheIo {
                 context: format!("chmod 0700 {}", dir.display()),
                 message: err.to_string(),
-            }
-        })?;
+            });
+        }
         Ok(dir)
     }
 
-    /// Removes one previously allocated per-fetch subdirectory when superseded or closed.
+    /// Removes one previously allocated per-fetch subdirectory when superseded, failed, or closed.
     pub fn remove_fetch_dir(&self, fetch_dir: &Path) {
         if !fetch_dir.starts_with(&self.root_dir) || fetch_dir == self.root_dir {
             return;
@@ -250,7 +266,38 @@ impl RemoteArtifactCache {
 
 impl Drop for RemoteArtifactCache {
     fn drop(&mut self) {
-        remove_dir_logging_error(&self.root_dir);
+        self.cleanup();
+    }
+}
+
+/// RAII cleanup guard removing an in-progress `fetch-<id>` subdirectory on any early error return.
+struct FetchDirGuard<'a> {
+    /// Owning remote artifact cache performing bounded path-checked removal.
+    cache: &'a RemoteArtifactCache,
+    /// Per-fetch subdirectory path, taken via `disarm()` once fetch validation succeeds.
+    dir: Option<PathBuf>,
+}
+
+impl<'a> FetchDirGuard<'a> {
+    /// Wraps `dir` so dropping this guard deletes `dir` unless `disarm()` transfers ownership to the caller.
+    fn new(cache: &'a RemoteArtifactCache, dir: PathBuf) -> Self {
+        Self {
+            cache,
+            dir: Some(dir),
+        }
+    }
+
+    /// Releases ownership of `dir` after a fetch completes and passes validation.
+    fn disarm(mut self) -> PathBuf {
+        self.dir.take().unwrap_or_default()
+    }
+}
+
+impl Drop for FetchDirGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            self.cache.remove_fetch_dir(&dir);
+        }
     }
 }
 
@@ -272,7 +319,7 @@ impl RemoteArtifactFetchTracker {
         }
     }
 
-    /// Starts a new remote fetch generation, replacing any prior in-flight label.
+    /// Starts a new remote fetch generation, replacing any prior in-flight label, and returns its generation ID.
     ///
     /// Saturates at `u64::MAX` on purpose because `u64` headroom exceeds any app lifetime (`PROG-072`).
     pub fn begin_fetch(&mut self, label: impl Into<String>) -> u64 {
@@ -289,7 +336,7 @@ impl RemoteArtifactFetchTracker {
         self.in_flight_label = None;
     }
 
-    /// Marks `generation` complete and clears the loading banner if it is still the active generation.
+    /// Marks `generation` complete, clearing the loading banner and returning `true` only when it matches the active generation.
     pub fn finish_if_current(&mut self, generation: u64) -> bool {
         if self.generation != generation {
             return false;
@@ -302,18 +349,13 @@ impl RemoteArtifactFetchTracker {
     pub fn in_flight_label(&self) -> Option<&str> {
         self.in_flight_label.as_deref()
     }
-
-    /// Returns the current monotonic generation counter.
-    pub const fn current_generation(&self) -> u64 {
-        self.generation
-    }
 }
 
 /// Resolves `requested_host` strictly against configured `remote_host_configs`, rejecting untrusted hosts (`PROG-064`).
 ///
 /// Matches exact `HostId`, exact `ssh_alias`, then ASCII case-insensitive `HostId`/`ssh_alias` in
-/// deterministic `HostId` order. Callers MUST use the returned `RemoteHostConfig::ssh_alias` when
-/// invoking `ssh` and never pass untrusted terminal text directly.
+/// deterministic `HostId` order. Returns `RemoteArtifactError::UnconfiguredHost` if no configured
+/// host matches; callers MUST invoke `ssh` using the returned `RemoteHostConfig::ssh_alias`.
 pub fn resolve_allowlisted_remote_host<'a>(
     requested_host: &str,
     remote_host_configs: &'a HashMap<HostId, RemoteHostConfig>,
@@ -350,12 +392,16 @@ pub fn resolve_allowlisted_remote_host<'a>(
     })
 }
 
-/// Validates `request` and plans the POSIX remote fetch command and local filename (`PROG-064`, `RULE-027`).
+/// Validates `request` and plans the POSIX remote fetch command and local filename before spawning `ssh` (`PROG-064`, `RULE-027`).
+///
+/// Returns `RemoteArtifactError::InvalidRemotePath` if a `RemoteFile` path is empty, oversized,
+/// relative, trailing-slash, contains control characters, or lacks a renderable extension.
 pub fn build_remote_artifact_fetch_command(
     request: &RemoteArtifactRequest,
 ) -> Result<RemoteFetchCommandPlan, RemoteArtifactError> {
     match request {
         RemoteArtifactRequest::ArtifactPull { host, title } => {
+            let trimmed_host = host.trim();
             let trimmed_title = title
                 .as_deref()
                 .map(str::trim)
@@ -379,7 +425,7 @@ pub fn build_remote_artifact_fetch_command(
                     Ok(RemoteFetchCommandPlan {
                         remote_command,
                         local_filename: primary_filename,
-                        display_target: format!("{host}:~/{primary_rel}"),
+                        display_target: format!("{trimmed_host}:~/{primary_rel}"),
                     })
                 }
                 None => {
@@ -391,12 +437,13 @@ pub fn build_remote_artifact_fetch_command(
                     Ok(RemoteFetchCommandPlan {
                         remote_command,
                         local_filename: REMOTE_ARTIFACT_LATEST_FILENAME.to_string(),
-                        display_target: format!("{host}:~/{fallback_rel}"),
+                        display_target: format!("{trimmed_host}:~/{fallback_rel}"),
                     })
                 }
             }
         }
         RemoteArtifactRequest::RemoteFile { host, remote_path } => {
+            let trimmed_host = host.trim();
             let validated_path = validate_remote_artifact_path(remote_path)?;
             let local_filename = sanitize_local_cache_filename(validated_path)?;
             let target_expr = if let Some(home_suffix) = validated_path.strip_prefix("~/") {
@@ -412,7 +459,7 @@ pub fn build_remote_artifact_fetch_command(
             Ok(RemoteFetchCommandPlan {
                 remote_command,
                 local_filename,
-                display_target: format!("{host}:{validated_path}"),
+                display_target: format!("{trimmed_host}:{validated_path}"),
             })
         }
     }
@@ -427,6 +474,9 @@ pub fn build_remote_artifact_ssh_args(
 }
 
 /// Fetches a remote artifact over the allowlisted Host's warm OpenSSH `ControlPersist` socket (`#104`).
+///
+/// Returns typed `RemoteArtifactError` variants on unconfigured hosts, invalid paths, cache I/O
+/// errors, SSH spawn/exit failures, missing remote files, >32 MiB transfers, or invalid artifacts.
 pub fn fetch_remote_artifact(
     request: &RemoteArtifactRequest,
     remote_host_configs: &HashMap<HostId, RemoteHostConfig>,
@@ -446,6 +496,9 @@ pub fn fetch_remote_artifact(
 }
 
 /// Validates allowlist and path (`PROG-064`), streams up to `max_bytes` from `build_command`, caches in `0o600`, and resolves via `ArtifactResolver`.
+///
+/// Cleans up its `fetch-<id>` cache subdirectory via `FetchDirGuard` on every failure path and
+/// returns typed `RemoteArtifactError` variants without leaving partial files or hung children.
 pub fn fetch_remote_artifact_with_executor<F>(
     request: &RemoteArtifactRequest,
     remote_host_configs: &HashMap<HostId, RemoteHostConfig>,
@@ -464,30 +517,23 @@ where
 
     let fetch_dir = cache.allocate_fetch_dir()?;
     let local_path = fetch_dir.join(&plan.local_filename);
-    let mut output_file = match OpenOptions::new()
+    let fetch_guard = FetchDirGuard::new(cache, fetch_dir);
+
+    let mut output_file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(CACHE_FILE_MODE)
         .open(&local_path)
-    {
-        Ok(file) => file,
-        Err(err) => {
-            cache.remove_fetch_dir(&fetch_dir);
-            return Err(RemoteArtifactError::CacheIo {
-                context: format!("create cached file {}", local_path.display()),
-                message: err.to_string(),
-            });
-        }
-    };
-    if let Err(err) = fs::set_permissions(&local_path, fs::Permissions::from_mode(CACHE_FILE_MODE))
-    {
-        drop(output_file);
-        cache.remove_fetch_dir(&fetch_dir);
-        return Err(RemoteArtifactError::CacheIo {
+        .map_err(|err| RemoteArtifactError::CacheIo {
+            context: format!("create cached file {}", local_path.display()),
+            message: err.to_string(),
+        })?;
+    fs::set_permissions(&local_path, fs::Permissions::from_mode(CACHE_FILE_MODE)).map_err(
+        |err| RemoteArtifactError::CacheIo {
             context: format!("chmod 0600 {}", local_path.display()),
             message: err.to_string(),
-        });
-    }
+        },
+    )?;
 
     let mut command = build_command(host_config, &ssh_args);
     command
@@ -495,22 +541,15 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            drop(output_file);
-            cache.remove_fetch_dir(&fetch_dir);
-            return Err(RemoteArtifactError::SshSpawn {
-                host: host_name,
-                message: err.to_string(),
-            });
-        }
-    };
+    let mut child = command
+        .spawn()
+        .map_err(|err| RemoteArtifactError::SshSpawn {
+            host: host_name.clone(),
+            message: err.to_string(),
+        })?;
 
     let Some(mut stdout) = child.stdout.take() else {
         terminate_child(&mut child);
-        drop(output_file);
-        cache.remove_fetch_dir(&fetch_dir);
         return Err(RemoteArtifactError::SshSpawn {
             host: host_name,
             message: "missing piped stdout handle".into(),
@@ -518,8 +557,6 @@ where
     };
     let Some(stderr) = child.stderr.take() else {
         terminate_child(&mut child);
-        drop(output_file);
-        cache.remove_fetch_dir(&fetch_dir);
         return Err(RemoteArtifactError::SshSpawn {
             host: host_name,
             message: "missing piped stderr handle".into(),
@@ -529,10 +566,8 @@ where
     let (stream_result, stderr_bytes) = std::thread::scope(|scope| {
         let stderr_handle = scope.spawn(move || read_bounded_stderr(stderr, MAX_SSH_STDERR_BYTES));
         let copy_result = copy_bounded_stream(&mut stdout, &mut output_file, max_bytes, &host_name);
-        if matches!(
-            copy_result,
-            Err(RemoteArtifactError::TransferLimitExceeded { .. })
-        ) {
+        drop(stdout);
+        if copy_result.is_err() {
             terminate_child(&mut child);
         }
         let collected_stderr = match stderr_handle.join() {
@@ -545,39 +580,21 @@ where
         (copy_result, collected_stderr)
     });
 
-    if let Err(err) = output_file.flush() {
-        terminate_child(&mut child);
-        drop(output_file);
-        cache.remove_fetch_dir(&fetch_dir);
-        return Err(RemoteArtifactError::CacheIo {
+    let bytes_fetched = stream_result?;
+    output_file
+        .flush()
+        .map_err(|err| RemoteArtifactError::CacheIo {
             context: format!("flush {}", local_path.display()),
             message: err.to_string(),
-        });
-    }
+        })?;
     drop(output_file);
 
-    let bytes_fetched = match stream_result {
-        Ok(count) => count,
-        Err(err) => {
-            terminate_child(&mut child);
-            cache.remove_fetch_dir(&fetch_dir);
-            return Err(err);
-        }
-    };
-
-    let status = match child.wait() {
-        Ok(status) => status,
-        Err(err) => {
-            cache.remove_fetch_dir(&fetch_dir);
-            return Err(RemoteArtifactError::SshSpawn {
-                host: host_name,
-                message: err.to_string(),
-            });
-        }
-    };
+    let status = child.wait().map_err(|err| RemoteArtifactError::SshSpawn {
+        host: host_name.clone(),
+        message: err.to_string(),
+    })?;
 
     if !status.success() {
-        cache.remove_fetch_dir(&fetch_dir);
         let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         if status.code() == Some(REMOTE_NOT_FOUND_EXIT_CODE)
             || stderr_text.contains(REMOTE_NOT_FOUND_MARKER)
@@ -594,25 +611,18 @@ where
     }
 
     if bytes_fetched == 0 {
-        cache.remove_fetch_dir(&fetch_dir);
         return Err(RemoteArtifactError::InvalidFetchedArtifact {
             message: format!("remote artifact '{}' is empty", plan.display_target),
         });
     }
 
-    let resolved_artifact =
-        match ArtifactResolver::resolve_user_input(&local_path.to_string_lossy()) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                cache.remove_fetch_dir(&fetch_dir);
-                return Err(RemoteArtifactError::InvalidFetchedArtifact {
-                    message: err.to_string(),
-                });
-            }
-        };
+    let resolved_artifact = ArtifactResolver::resolve_user_input(&local_path.to_string_lossy())
+        .map_err(|err| RemoteArtifactError::InvalidFetchedArtifact {
+            message: err.to_string(),
+        })?;
 
     Ok(FetchedRemoteArtifact {
-        fetch_dir,
+        fetch_dir: fetch_guard.disarm(),
         local_path,
         resolved_artifact,
         display_target: plan.display_target,
@@ -645,7 +655,7 @@ pub fn select_auto_open_candidate<'a>(
         .max_by_key(|item| item.last_seen_seq)
 }
 
-/// Validates that `raw_path` is an absolute (`/`) or home-relative (`~/`) path with a renderable extension and no control bytes.
+/// Validates that `raw_path` is an absolute (`/`) or home-relative (`~/`) non-directory path with a renderable extension and no control bytes.
 fn validate_remote_artifact_path(raw_path: &str) -> Result<&str, RemoteArtifactError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
@@ -658,6 +668,12 @@ fn validate_remote_artifact_path(raw_path: &str) -> Result<&str, RemoteArtifactE
         return Err(RemoteArtifactError::InvalidRemotePath {
             path: trimmed.to_string(),
             reason: format!("path exceeds {MAX_REMOTE_ARTIFACT_PATH_BYTES} bytes"),
+        });
+    }
+    if trimmed.ends_with('/') {
+        return Err(RemoteArtifactError::InvalidRemotePath {
+            path: trimmed.to_string(),
+            reason: "path must name a file, not a directory".into(),
         });
     }
     if trimmed.bytes().any(|byte| byte.is_ascii_control()) {
@@ -688,7 +704,7 @@ fn validate_remote_artifact_path(raw_path: &str) -> Result<&str, RemoteArtifactE
     Ok(trimmed)
 }
 
-/// Derives a safe local cache filename preserving the validated lowercase renderable extension.
+/// Derives a safe local cache filename by reusing `safe_artifact_filename` (`RULE-027`) with the validated lowercase extension.
 fn sanitize_local_cache_filename(remote_path: &str) -> Result<String, RemoteArtifactError> {
     let path = Path::new(remote_path);
     let extension = path
@@ -704,28 +720,9 @@ fn sanitize_local_cache_filename(remote_path: &str) -> Result<String, RemoteArti
     let raw_stem = path
         .file_stem()
         .and_then(|stem| stem.to_str())
-        .unwrap_or("artifact");
-    let mut clean_stem = String::with_capacity(raw_stem.len().min(MAX_LOCAL_CACHE_STEM_CHARS));
-    let mut prev_was_dash = false;
-    for ch in raw_stem.chars() {
-        if clean_stem.len() >= MAX_LOCAL_CACHE_STEM_CHARS {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            clean_stem.push(ch);
-            prev_was_dash = false;
-        } else if !prev_was_dash {
-            clean_stem.push('-');
-            prev_was_dash = true;
-        }
-    }
-    let trimmed_stem = clean_stem.trim_matches('-');
-    let final_stem = if trimmed_stem.is_empty() {
-        "artifact"
-    } else {
-        trimmed_stem
-    };
-    Ok(format!("{final_stem}.{extension}"))
+        .unwrap_or(FALLBACK_LOCAL_FILENAME_STEM);
+    let safe_stem = safe_artifact_filename(raw_stem);
+    Ok(format!("{safe_stem}.{extension}"))
 }
 
 /// Streams bytes from `reader` into `writer` up to `max_bytes`, aborting immediately if exceeded (`PROG-072`).
@@ -777,7 +774,7 @@ fn copy_bounded_stream<R: Read, W: Write>(
 /// Reads child stderr up to `limit` bytes while draining any excess so the child process never blocks on a full pipe.
 fn read_bounded_stderr<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
     let mut captured = Vec::new();
-    let mut scratch = [0u8; 2048];
+    let mut scratch = [0u8; SSH_STDERR_READ_CHUNK_BYTES];
     loop {
         match reader.read(&mut scratch) {
             Ok(0) => break,
@@ -788,7 +785,12 @@ fn read_bounded_stderr<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
                 }
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(err) => {
+                if err.kind() != ErrorKind::BrokenPipe {
+                    eprintln!("code-buddy remote artifact stderr read failed: {err}");
+                }
+                break;
+            }
         }
     }
     captured

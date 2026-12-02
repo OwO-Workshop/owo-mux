@@ -555,5 +555,57 @@ fn explicit_artifact_block_helper_and_distinct_titled_remote_pulls_preserve_olde
     assert_eq!(updated[0].title, "Q4 Audit");
     assert_eq!(updated[1].title, "Release Notes");
     assert_eq!(runtime.latest_discovered_artifact_seq(), 4);
+
+    runtime.session_backend_mut().push_output(
+        session_id,
+        "\u{1F4C4} Artifact - Q4 Audit\n   artifact pull mini\n"
+            .as_bytes()
+            .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(300)?;
+    assert_eq!(runtime.active_session_artifacts().len(), 3);
+    assert_eq!(runtime.latest_discovered_artifact_seq(), 5);
+
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"https://example.com/upgraded\n".to_vec())?;
+    runtime.pump_events_detailed_at(400)?;
+    assert_eq!(runtime.latest_discovered_artifact_seq(), 6);
+    runtime.session_backend_mut().push_output(
+        session_id,
+        "\u{1F4C4} Artifact - Upgraded Title\n   https://example.com/upgraded\n"
+            .as_bytes()
+            .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(500)?;
+    assert_eq!(runtime.latest_discovered_artifact_seq(), 7);
+    assert_eq!(
+        runtime.active_session_artifacts()[0].title,
+        "Upgraded Title"
+    );
+    assert!(runtime.active_session_artifacts()[0].is_explicit_artifact_block());
+    Ok(())
+}
+
+#[test]
+fn layer2_viewport_scan_skips_phantom_untitled_remote_pull_when_titled_header_scrolls_off()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime(40, 3)?;
+    let session_id = runtime.spawn_local_session("mini-scroll".into(), None)?;
+    runtime.focus_session(session_id)?;
+
+    runtime.session_backend_mut().push_output(
+        session_id,
+        "\u{1F4C4} Artifact - Scrolled Audit\n   artifact pull mini\nline-1\nline-2\n"
+            .as_bytes()
+            .to_vec(),
+    )?;
+    runtime.pump_events_detailed_at(100)?;
+    runtime.pump_events_detailed_at(100 + TELEMETRY_POLL_INTERVAL_MS * 2)?;
+
+    let items = runtime.active_session_artifacts();
+    assert_eq!(items.len(), 1, "unexpected items: {items:?}");
+    assert_eq!(items[0].title, "Scrolled Audit");
+    assert!(items[0].is_explicit_artifact_block());
     Ok(())
 }

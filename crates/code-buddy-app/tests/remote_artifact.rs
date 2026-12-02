@@ -1,15 +1,17 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use code_buddy_app::remote_artifact::{
-    MAX_REMOTE_ARTIFACT_BYTES, RemoteArtifactCache, RemoteArtifactError,
-    RemoteArtifactFetchTracker, RemoteArtifactRequest, build_remote_artifact_fetch_command,
-    build_remote_artifact_ssh_args, fetch_remote_artifact_with_executor,
-    resolve_allowlisted_remote_host, select_auto_open_candidate,
+    MAX_REMOTE_ARTIFACT_BYTES, MAX_REMOTE_ARTIFACT_PATH_BYTES, RemoteArtifactCache,
+    RemoteArtifactError, RemoteArtifactFetchTracker, RemoteArtifactRequest,
+    build_remote_artifact_fetch_command, build_remote_artifact_ssh_args,
+    fetch_remote_artifact_with_executor, resolve_allowlisted_remote_host,
+    select_auto_open_candidate,
 };
 use code_buddy_core::{
     ArtifactKind, DiscoveredArtifact, DiscoveredArtifactKind, DiscoveredArtifactSource,
@@ -36,7 +38,14 @@ impl TempDirGuard {
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if let Err(err) = fs::remove_dir_all(&self.path)
+            && err.kind() != ErrorKind::NotFound
+        {
+            eprintln!(
+                "temp fixture cleanup failed for {}: {err}",
+                self.path.display()
+            );
+        }
     }
 }
 
@@ -45,6 +54,26 @@ fn configured_hosts() -> Result<HashMap<HostId, RemoteHostConfig>, Box<dyn std::
     let mini = RemoteHostConfig::new(HostId::new("mini"), "Mac mini", "mini-tailscale")?;
     configs.insert(mini.id.clone(), mini);
     Ok(configs)
+}
+
+fn local_sh_executor(
+    home_path: PathBuf,
+) -> impl Fn(&RemoteHostConfig, &[String]) -> Command + Clone {
+    move |_cfg: &RemoteHostConfig, ssh_args: &[String]| {
+        let remote_cmd = ssh_args.last().cloned().unwrap_or_default();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(remote_cmd).env("HOME", &home_path);
+        cmd
+    }
+}
+
+fn count_dir_entries(dir: &Path) -> Result<usize, std::io::Error> {
+    let mut count = 0usize;
+    for entry in fs::read_dir(dir)? {
+        let _ = entry?;
+        count += 1;
+    }
+    Ok(count)
 }
 
 fn make_discovered_artifact(
@@ -119,6 +148,7 @@ fn host_allowlist_resolves_configured_hosts_and_rejects_untrusted_hosts_without_
             "ssh executor must never run for untrusted host {untrusted:?}"
         );
     }
+    assert_eq!(count_dir_entries(cache.root_dir())?, 0);
     Ok(())
 }
 
@@ -156,9 +186,36 @@ fn ssh_args_and_path_quoting_use_control_persist_and_reject_unsafe_or_non_render
         Some(plan.remote_command.as_str())
     );
 
+    let suffix = ".html";
+    let exact_max_path = format!(
+        "/{}",
+        "a".repeat(MAX_REMOTE_ARTIFACT_PATH_BYTES - 1 - suffix.len())
+    ) + suffix;
+    assert_eq!(exact_max_path.len(), MAX_REMOTE_ARTIFACT_PATH_BYTES);
+    assert!(
+        build_remote_artifact_fetch_command(&RemoteArtifactRequest::RemoteFile {
+            host: "mini".into(),
+            remote_path: exact_max_path,
+        })
+        .is_ok()
+    );
+    let over_max_path = format!(
+        "/{}",
+        "a".repeat(MAX_REMOTE_ARTIFACT_PATH_BYTES - suffix.len())
+    ) + suffix;
+    assert_eq!(over_max_path.len(), MAX_REMOTE_ARTIFACT_PATH_BYTES + 1);
+    assert!(matches!(
+        build_remote_artifact_fetch_command(&RemoteArtifactRequest::RemoteFile {
+            host: "mini".into(),
+            remote_path: over_max_path,
+        }),
+        Err(RemoteArtifactError::InvalidRemotePath { .. })
+    ));
+
     for bad_path in [
         "",
         "relative/report.html",
+        "/tmp/dir.html/",
         "~otheruser/report.html",
         "~//etc/report.html",
         "/Users/dev/.ssh/id_rsa",
@@ -180,7 +237,7 @@ fn ssh_args_and_path_quoting_use_control_persist_and_reject_unsafe_or_non_render
 }
 
 #[test]
-fn artifact_pull_prefers_safe_name_falls_back_to_latest_and_handles_missing_files()
+fn artifact_pull_prefers_safe_name_falls_back_to_latest_and_handles_missing_and_error_states()
 -> Result<(), Box<dyn std::error::Error>> {
     let configs = configured_hosts()?;
     let fake_home = TempDirGuard::new("pull-home")?;
@@ -196,13 +253,7 @@ fn artifact_pull_prefers_safe_name_falls_back_to_latest_and_handles_missing_file
     )?;
 
     let cache = RemoteArtifactCache::new()?;
-    let home_path = fake_home.path.clone();
-    let run_remote_sh = move |_cfg: &RemoteHostConfig, ssh_args: &[String]| {
-        let remote_cmd = ssh_args.last().cloned().unwrap_or_default();
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg(remote_cmd).env("HOME", &home_path);
-        cmd
-    };
+    let run_remote_sh = local_sh_executor(fake_home.path.clone());
 
     let named = fetch_remote_artifact_with_executor(
         &RemoteArtifactRequest::ArtifactPull {
@@ -235,6 +286,9 @@ fn artifact_pull_prefers_safe_name_falls_back_to_latest_and_handles_missing_file
         "<html><body>Latest Pointer</body></html>"
     );
 
+    let entries_before_failures = count_dir_entries(cache.root_dir())?;
+    assert_eq!(entries_before_failures, 2);
+
     fs::remove_file(artifact_dir.join("latest.html"))?;
     let missing = fetch_remote_artifact_with_executor(
         &RemoteArtifactRequest::ArtifactPull {
@@ -244,17 +298,63 @@ fn artifact_pull_prefers_safe_name_falls_back_to_latest_and_handles_missing_file
         &configs,
         &cache,
         MAX_REMOTE_ARTIFACT_BYTES,
+        run_remote_sh.clone(),
+    );
+    assert_eq!(
+        missing,
+        Err(RemoteArtifactError::RemoteNotFound {
+            host: "mini".into(),
+            target: "mini:~/context/artifacts/still-missing.html".into(),
+        })
+    );
+
+    fs::write(artifact_dir.join("empty.html"), b"")?;
+    let empty_err = fetch_remote_artifact_with_executor(
+        &RemoteArtifactRequest::ArtifactPull {
+            host: "mini".into(),
+            title: Some("Empty".into()),
+        },
+        &configs,
+        &cache,
+        MAX_REMOTE_ARTIFACT_BYTES,
         run_remote_sh,
     );
     assert!(matches!(
-        missing,
-        Err(RemoteArtifactError::RemoteNotFound { .. })
+        empty_err,
+        Err(RemoteArtifactError::InvalidFetchedArtifact { .. })
     ));
+
+    let ssh_fail = fetch_remote_artifact_with_executor(
+        &RemoteArtifactRequest::ArtifactPull {
+            host: "mini".into(),
+            title: Some("Boom".into()),
+        },
+        &configs,
+        &cache,
+        MAX_REMOTE_ARTIFACT_BYTES,
+        |_cfg, _args| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg("echo 'Permission denied' >&2; exit 255");
+            cmd
+        },
+    );
+    assert_eq!(
+        ssh_fail,
+        Err(RemoteArtifactError::SshFailed {
+            host: "mini".into(),
+            stderr: "Permission denied".into(),
+        })
+    );
+    assert_eq!(
+        count_dir_entries(cache.root_dir())?,
+        entries_before_failures,
+        "failed fetches must not leak fetch-* directories"
+    );
     Ok(())
 }
 
 #[test]
-fn remote_file_pull_enforces_size_cap_boundaries_0700_permissions_injection_safety_and_drop_cleanup()
+fn remote_file_pull_enforces_size_cap_boundaries_0700_permissions_injection_safety_and_cleanup()
 -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(MAX_REMOTE_ARTIFACT_BYTES, 32 * 1024 * 1024);
     let configs = configured_hosts()?;
@@ -284,13 +384,7 @@ fn remote_file_pull_enforces_size_cap_boundaries_0700_permissions_injection_safe
         let dir_mode = fs::metadata(&cache_root)?.permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
 
-        let home_path = fake_home.path.clone();
-        let run_remote_sh = move |_cfg: &RemoteHostConfig, ssh_args: &[String]| {
-            let remote_cmd = ssh_args.last().cloned().unwrap_or_default();
-            let mut cmd = Command::new("/bin/sh");
-            cmd.arg("-c").arg(remote_cmd).env("HOME", &home_path);
-            cmd
-        };
+        let run_remote_sh = local_sh_executor(fake_home.path.clone());
 
         let fetched_svg = fetch_remote_artifact_with_executor(
             &RemoteArtifactRequest::RemoteFile {
@@ -323,6 +417,7 @@ fn remote_file_pull_enforces_size_cap_boundaries_0700_permissions_injection_safe
         assert_eq!(fetched_exact.bytes_fetched, test_limit);
         assert_eq!(fetched_exact.resolved_artifact.badge_label(), "PDF");
 
+        let count_before_over = count_dir_entries(&cache_root)?;
         let over_err = fetch_remote_artifact_with_executor(
             &RemoteArtifactRequest::RemoteFile {
                 host: "mini".into(),
@@ -340,11 +435,21 @@ fn remote_file_pull_enforces_size_cap_boundaries_0700_permissions_injection_safe
                 limit_bytes: test_limit,
             })
         );
+        assert_eq!(count_dir_entries(&cache_root)?, count_before_over);
     }
 
     assert!(
         !cache_root.exists(),
         "RemoteArtifactCache::drop must delete its 0700 temp directory"
+    );
+
+    let explicit_cache = RemoteArtifactCache::new()?;
+    let explicit_root = explicit_cache.root_dir().to_path_buf();
+    assert!(explicit_root.exists());
+    explicit_cache.cleanup();
+    assert!(
+        !explicit_root.exists(),
+        "RemoteArtifactCache::cleanup must delete its 0700 temp directory immediately"
     );
     Ok(())
 }
@@ -354,24 +459,24 @@ fn fetch_tracker_suppresses_stale_completions_and_clears_loading_on_invalidate()
     let mut tracker = RemoteArtifactFetchTracker::new();
     assert_eq!(tracker.in_flight_label(), None);
 
-    let gen1 = tracker.begin_fetch("Fetching 'Audit' from mini...");
+    let gen1 = tracker.begin_fetch("Pulling 'Audit' from mini…");
     assert_eq!(
         tracker.in_flight_label(),
-        Some("Fetching 'Audit' from mini...")
+        Some("Pulling 'Audit' from mini…")
     );
 
-    let gen2 = tracker.begin_fetch("Fetching 'Diagram' from mini...");
+    let gen2 = tracker.begin_fetch("Pulling 'Diagram' from mini…");
     assert!(gen2 > gen1);
     assert!(!tracker.finish_if_current(gen1));
     assert_eq!(
         tracker.in_flight_label(),
-        Some("Fetching 'Diagram' from mini...")
+        Some("Pulling 'Diagram' from mini…")
     );
 
     assert!(tracker.finish_if_current(gen2));
     assert_eq!(tracker.in_flight_label(), None);
 
-    let gen3 = tracker.begin_fetch("Fetching 'Report' from mini...");
+    let gen3 = tracker.begin_fetch("Pulling 'Report' from mini…");
     tracker.invalidate();
     assert_eq!(tracker.in_flight_label(), None);
     assert!(!tracker.finish_if_current(gen3));
