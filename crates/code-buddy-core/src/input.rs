@@ -6,6 +6,14 @@ use crate::selection::{
 };
 use crate::terminal::{CellSemanticContent, TerminalSnapshot};
 
+/// ASCII Control-A (`SOH`, `0x01`): readline/Emacs move cursor to start of line (`Cmd+Left`).
+const ASCII_CTRL_A: u8 = 0x01;
+/// ASCII Control-E (`ENQ`, `0x05`): readline/Emacs move cursor to end of line (`Cmd+Right`).
+const ASCII_CTRL_E: u8 = 0x05;
+/// ASCII Control-K (`VT`, `0x0B`): readline/Emacs kill from cursor to end of line (`Cmd+Delete`).
+const ASCII_CTRL_K: u8 = 0x0B;
+/// ASCII Control-U (`NAK`, `0x15`): readline/Emacs kill from cursor to start of line (`Cmd+Backspace`).
+const ASCII_CTRL_U: u8 = 0x15;
 /// ASCII Escape byte (`ESC`, 0x1B) used for CSI, SS3, and Meta prefixes.
 const ASCII_ESC: u8 = 0x1B;
 /// ASCII Delete byte (`DEL`, 0x7F) sent by macOS Backspace in terminals.
@@ -211,6 +219,34 @@ pub fn encode_key_input(
                 .or_else(|| (key.chars().count() == 1).then_some(key))?;
             Some(text.as_bytes().to_vec())
         }
+    }
+}
+
+/// Encodes macOS primary-screen `Cmd` line-editing shortcuts into readline/Emacs control bytes.
+///
+/// Maps unmodified `Cmd+Backspace` → `0x15` (`Ctrl+U`), `Cmd+Delete` → `0x0B` (`Ctrl+K`),
+/// `Cmd+Left` → `0x01` (`Ctrl+A`), and `Cmd+Right` → `0x05` (`Ctrl+E`) strictly when
+/// `!active_screen_is_alternate`, returning `None` on alternate screens (such as `vim`/`less`)
+/// or when extra modifiers are held.
+pub fn encode_primary_screen_cmd_shortcut(
+    input: &TerminalKeyInput,
+    active_screen_is_alternate: bool,
+) -> Option<Vec<u8>> {
+    if active_screen_is_alternate
+        || !input.modifiers.platform
+        || input.modifiers.control
+        || input.modifiers.alt
+        || input.modifiers.shift
+    {
+        return None;
+    }
+
+    match input.key.as_str() {
+        "backspace" => Some(vec![ASCII_CTRL_U]),
+        "delete" => Some(vec![ASCII_CTRL_K]),
+        "left" => Some(vec![ASCII_CTRL_A]),
+        "right" => Some(vec![ASCII_CTRL_E]),
+        _ => None,
     }
 }
 
@@ -561,7 +597,11 @@ pub fn encode_mouse_event_pure(
 }
 
 /// Repeats a 3-byte VT cursor arrow sequence (`ESC [ <code>` or `ESC O <code>`) `steps` times.
-fn repeat_arrow_sequence(code: u8, steps: usize, application_cursor_keys: bool) -> Vec<u8> {
+pub(crate) fn repeat_arrow_sequence(
+    code: u8,
+    steps: usize,
+    application_cursor_keys: bool,
+) -> Vec<u8> {
     let prefix = if application_cursor_keys { b'O' } else { b'[' };
     [ASCII_ESC, prefix, code].repeat(steps)
 }
@@ -604,10 +644,10 @@ pub struct ClickCursorContext {
 }
 
 /// Flattened non-spacer grapheme cell along the cursor's soft-wrapped logical line.
-struct LogicalLineCell {
-    point: TerminalCellPoint,
-    is_blank: bool,
-    semantic: CellSemanticContent,
+pub(crate) struct LogicalLineCell {
+    pub(crate) point: TerminalCellPoint,
+    pub(crate) is_blank: bool,
+    pub(crate) semantic: CellSemanticContent,
 }
 
 /// Computes safe Left/Right arrow escape bytes to move the terminal cursor to `target` on the same logical line.
@@ -725,7 +765,7 @@ pub fn plan_click_to_cursor_bytes(
 }
 
 /// Resolves a snapped cell point into its flattened non-spacer index, falling back to nearest in reading order.
-fn resolve_flat_index(
+pub(crate) fn resolve_flat_index(
     flat_cells: &[LogicalLineCell],
     point: TerminalCellPoint,
     exact: Option<usize>,
@@ -741,7 +781,7 @@ fn resolve_flat_index(
 }
 
 /// Computes the inclusive upper editable index from `last_non_blank`, clamped at `last_flat_idx` yet never below `cursor_pos`.
-fn max_editable_index(
+pub(crate) fn max_editable_index(
     last_non_blank: Option<usize>,
     cursor_pos: usize,
     last_flat_idx: usize,
@@ -752,7 +792,7 @@ fn max_editable_index(
 }
 
 /// Computes inclusive `[min_index, max_index]` editable cursor bounds honoring OSC 133 `Input`/`Prompt` and trailing blanks.
-fn compute_editable_logical_bounds(
+pub(crate) fn compute_editable_logical_bounds(
     flat_cells: &[LogicalLineCell],
     cursor_cell_index: usize,
     cursor_pos: usize,

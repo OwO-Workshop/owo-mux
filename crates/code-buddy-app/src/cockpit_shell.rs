@@ -23,11 +23,12 @@ use code_buddy_core::{
     TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command,
     apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
     artifact_kind_wire_name, capture_persisted_sessions, decode_working_directory_path,
-    default_ambient_state_path, default_sessions_state_path, execute_get_session_status,
-    execute_list_sessions, execute_read_terminal, execute_send_keys, execute_set_theme,
-    extract_logical_line_at, extract_word_at, format_dropped_paths, group_tickets,
-    is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command, load_ambient_state,
-    load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
+    default_ambient_state_path, default_sessions_state_path, encode_primary_screen_cmd_shortcut,
+    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
+    execute_set_theme, extract_logical_line_at, extract_word_at, format_dropped_paths,
+    group_tickets, is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command,
+    load_ambient_state, load_sessions_state, match_configured_repo_for_dir,
+    merge_repo_ticket_records,
     plan_worktree_dispatch, resolve_active_session_repo, resolve_restored_working_directory,
     resolve_smart_copy_target, resolve_target_session_id, save_ambient_state_atomic,
     save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
@@ -4365,6 +4366,7 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
+        self.runtime.cancel_pending_cursor_move();
         let active_id = self.runtime.controller().active_session_id();
         let had_open_overlay = self.has_open_overlay(active_id);
         let had_dismissible_state = had_open_overlay
@@ -4471,6 +4473,7 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
+        self.runtime.cancel_pending_cursor_move();
         let active_id = self.runtime.controller().active_session_id();
         let had_open_overlay = self.has_open_overlay(active_id);
         self.focus_terminal_from_pointer(window, cx);
@@ -4495,6 +4498,7 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
+        self.runtime.cancel_pending_cursor_move();
         let active_id = self.runtime.controller().active_session_id();
         let had_open_overlay = self.has_open_overlay(active_id);
         self.focus_terminal_from_pointer(window, cx);
@@ -4833,7 +4837,7 @@ impl CockpitShell {
         }
     }
 
-    /// Refreshes the active snapshot and dispatches safe click-to-position cursor arrows for `cell`.
+    /// Refreshes the active snapshot and dispatches safe immediate or 2-phase click-to-position cursor arrows for `cell`.
     fn dispatch_click_to_cursor(
         &mut self,
         cell: code_buddy_core::TerminalCellPoint,
@@ -4842,6 +4846,7 @@ impl CockpitShell {
     ) {
         self.ensure_fresh_snapshot();
         if let Some(snapshot) = self.cached_snapshot.as_deref() {
+            self.runtime.set_timestamp_ms(self.elapsed_ms());
             match self
                 .runtime
                 .click_to_position_active_cursor(cell, snapshot, trigger)
@@ -4849,6 +4854,9 @@ impl CockpitShell {
                 Ok(true) => {
                     self.last_error = None;
                     self.snapshot_dirty = true;
+                    if self.runtime.has_pending_cursor_move() {
+                        self.reschedule_deadline_timer_if_sooner(cx);
+                    }
                     cx.notify();
                 }
                 Ok(false) => {}
@@ -5231,6 +5239,12 @@ impl CockpitShell {
             return;
         }
 
+        let dispatch_launcher_open = self
+            .runtime
+            .controller()
+            .is_panel_visible(PanelSlot::Tickets)
+            && self.tickets.has_open_dispatch_launcher();
+
         if modifiers.platform {
             if self.handle_command_shortcut(
                 keystroke.key.as_str(),
@@ -5241,16 +5255,21 @@ impl CockpitShell {
                 cx,
             ) {
                 cx.stop_propagation();
+            } else if !self.is_artifact_input_focused() && !dispatch_launcher_open {
+                let key_modifiers = to_key_modifiers(modifiers);
+                if is_primary_screen_cmd_line_edit_shortcut(keystroke.key.as_str(), key_modifiers) {
+                    let input = TerminalKeyInput {
+                        key: keystroke.key.clone(),
+                        key_char: keystroke.key_char.clone(),
+                        modifiers: key_modifiers,
+                    };
+                    self.send_terminal_key_input(&input, cx);
+                }
             }
             return;
         }
 
-        if self
-            .runtime
-            .controller()
-            .is_panel_visible(PanelSlot::Tickets)
-            && self.tickets.has_open_dispatch_launcher()
-        {
+        if dispatch_launcher_open {
             if !modifiers.control && !modifiers.alt && !modifiers.shift {
                 match keystroke.key.as_str() {
                     "enter" => {
@@ -5276,16 +5295,15 @@ impl CockpitShell {
         let input = TerminalKeyInput {
             key: keystroke.key.clone(),
             key_char: keystroke.key_char.clone(),
-            modifiers: KeyModifiers {
-                control: modifiers.control,
-                alt: modifiers.alt,
-                shift: modifiers.shift,
-                platform: modifiers.platform,
-            },
+            modifiers: to_key_modifiers(modifiers),
         };
+        self.send_terminal_key_input(&input, cx);
+    }
 
+    /// Writes a validated terminal keyboard input to the active Session, clearing selection and refreshing timers (`RULE-027`).
+    fn send_terminal_key_input(&mut self, input: &TerminalKeyInput, cx: &mut Context<Self>) {
         self.runtime.set_timestamp_ms(self.elapsed_ms());
-        match self.runtime.send_key_to_active(&input) {
+        match self.runtime.send_key_to_active(input) {
             Ok(true) => {
                 let cleared_error = self.last_error.take().is_some();
                 self.snapshot_dirty = true;
@@ -6879,6 +6897,16 @@ fn is_copy_visible_screen_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
         && key.eq_ignore_ascii_case("c")
 }
 
+/// Returns `true` when `(key, modifiers)` is a macOS primary-screen `Cmd` line-editing shortcut (`RULE-027`).
+fn is_primary_screen_cmd_line_edit_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
+    let input = TerminalKeyInput {
+        key: key.to_string(),
+        key_char: None,
+        modifiers,
+    };
+    encode_primary_screen_cmd_shortcut(&input, false).is_some()
+}
+
 /// Returns `true` when a left mouse-down event is a plain single `Cmd+Click` gesture for opening URLs.
 const fn is_cmd_click_open_url_gesture(click_count: usize, modifiers: KeyModifiers) -> bool {
     click_count == 1
@@ -7137,6 +7165,29 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// Verifies macOS primary-screen `Cmd` line-editing shortcut matching in `cockpit_shell`.
+    #[test]
+    fn primary_screen_cmd_line_edit_shortcut_matches_only_unmodified_cmd_chords() {
+        let cmd_only = key_modifiers(true, false, false, false);
+        for key in ["backspace", "delete", "left", "right"] {
+            assert!(is_primary_screen_cmd_line_edit_shortcut(key, cmd_only));
+            assert!(!is_primary_screen_cmd_line_edit_shortcut(
+                key,
+                key_modifiers(true, false, false, true)
+            ));
+            assert!(!is_primary_screen_cmd_line_edit_shortcut(
+                key,
+                key_modifiers(true, false, true, false)
+            ));
+            assert!(!is_primary_screen_cmd_line_edit_shortcut(
+                key,
+                key_modifiers(false, false, false, false)
+            ));
+        }
+        assert!(!is_primary_screen_cmd_line_edit_shortcut("c", cmd_only));
+        assert!(!is_primary_screen_cmd_line_edit_shortcut("up", cmd_only));
     }
 
     /// Verifies `Cmd+Shift+V` resolves as the ambient sliver toggle while `Cmd+V`, plain `v`, and other chords do not.

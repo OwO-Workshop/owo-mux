@@ -10,7 +10,10 @@ use crate::error::CoreError;
 use crate::input::{
     ClickCursorContext, ClickCursorTrigger, TerminalKeyInput, TerminalMouseEvent,
     TerminalMouseSurface, encode_alt_scroll_bytes, encode_key_input, encode_paste_bytes,
-    plan_click_to_cursor_bytes,
+    encode_primary_screen_cmd_shortcut,
+};
+use crate::prompt_edit::{
+    ClickCursorPlan, PendingCursorMove, plan_click_cursor_move, resolve_pending_cursor_move,
 };
 use crate::selection::TerminalCellPoint;
 use crate::session_backend::{SessionBackend, SessionOutputEvent, SessionSpawnConfig};
@@ -80,6 +83,7 @@ where
     telemetry_dirty_sessions: HashSet<SessionId>,
     idle_shell_sessions: HashSet<SessionId>,
     last_foreground_job_active: HashMap<SessionId, bool>,
+    pending_cursor_move: Option<PendingCursorMove>,
     pending_clipboard_write: Option<String>,
     deferred_errors: Vec<CoreError>,
     terminal_factory: TerminalFactory<T>,
@@ -118,6 +122,7 @@ where
             telemetry_dirty_sessions: HashSet::new(),
             idle_shell_sessions: HashSet::new(),
             last_foreground_job_active: HashMap::new(),
+            pending_cursor_move: None,
             pending_clipboard_write: None,
             deferred_errors: Vec::new(),
             terminal_factory,
@@ -239,6 +244,7 @@ where
         self.terminals.insert(session_id, terminal);
         self.detectors
             .insert(session_id, SessionStateDetector::new(self.window_focused));
+        self.pending_cursor_move = None;
         // Isolate background focus-write failures so an unrelated dying PTY never aborts spawn.
         self.reconcile_all_focus_deferred();
         Ok(session_id)
@@ -267,6 +273,7 @@ where
         self.telemetry_dirty_sessions.remove(&session_id);
         self.idle_shell_sessions.remove(&session_id);
         self.last_foreground_job_active.remove(&session_id);
+        self.pending_cursor_move = None;
         let close_result = match self.session_backend.close_session(session_id) {
             Ok(()) | Err(CoreError::UnknownSession(_)) => Ok(()),
             Err(err) => Err(err),
@@ -278,6 +285,7 @@ where
     /// Focuses the given Session and emits DECSET 1004 focus transitions where enabled.
     pub fn focus_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
         self.controller.focus_session(session_id)?;
+        self.pending_cursor_move = None;
         self.reconcile_all_focus_deferred();
         Ok(())
     }
@@ -297,6 +305,7 @@ where
         one_based_index: usize,
     ) -> Result<SessionId, CoreError> {
         let target_id = self.controller.focus_session_by_number(one_based_index)?;
+        self.pending_cursor_move = None;
         self.reconcile_all_focus_deferred();
         Ok(target_id)
     }
@@ -304,6 +313,7 @@ where
     /// Advances focus to the next Session (`Cmd+Option+Down`).
     pub fn focus_next_session(&mut self) -> Option<SessionId> {
         let target_id = self.controller.focus_next_session()?;
+        self.pending_cursor_move = None;
         self.reconcile_all_focus_deferred();
         Some(target_id)
     }
@@ -311,6 +321,7 @@ where
     /// Moves focus to the previous Session (`Cmd+Option+Up`).
     pub fn focus_previous_session(&mut self) -> Option<SessionId> {
         let target_id = self.controller.focus_previous_session()?;
+        self.pending_cursor_move = None;
         self.reconcile_all_focus_deferred();
         Some(target_id)
     }
@@ -318,6 +329,7 @@ where
     /// Cycles focus to the next Session needing attention (`Cmd+Shift+U`).
     pub fn focus_next_attention_session(&mut self) -> Option<SessionId> {
         let target_id = self.controller.focus_next_attention_session()?;
+        self.pending_cursor_move = None;
         self.reconcile_all_focus_deferred();
         Some(target_id)
     }
@@ -326,6 +338,9 @@ where
     pub fn set_window_focused(&mut self, focused: bool) -> Result<(), CoreError> {
         if self.window_focused == focused {
             return Ok(());
+        }
+        if !focused {
+            self.pending_cursor_move = None;
         }
         self.window_focused = focused;
         self.reconcile_all_focus().map(|_| ())
@@ -369,7 +384,9 @@ where
 
     /// Focuses the Session linked to `ticket_id`.
     pub fn focus_ticket_session(&mut self, ticket_id: &TicketId) -> Result<SessionId, CoreError> {
-        self.controller.focus_ticket_session(ticket_id)
+        let target_id = self.controller.focus_ticket_session(ticket_id)?;
+        self.pending_cursor_move = None;
+        Ok(target_id)
     }
 
     /// Encodes a keyboard press for the active Session and writes the VT bytes to its PTY.
@@ -380,7 +397,7 @@ where
         Ok(self.send_key_to_session(active_id, input)? > 0)
     }
 
-    /// Encodes a keyboard press for `session_id` (respecting DECCKM application cursor mode) and writes it to its PTY.
+    /// Encodes a keyboard press for `session_id` (respecting DECCKM application cursor mode and primary-screen Cmd line edits) and writes it to its PTY.
     pub fn send_key_to_session(
         &mut self,
         session_id: SessionId,
@@ -389,11 +406,17 @@ where
         if self.controller.session(session_id).is_none() {
             return Err(CoreError::UnknownSession(session_id));
         }
-        let app_cursor = match self.terminals.get(&session_id) {
-            Some(terminal) => terminal.application_cursor_keys_enabled()?,
-            None => false,
+        self.pending_cursor_move = None;
+        let (app_cursor, active_screen_is_alternate) = match self.terminals.get(&session_id) {
+            Some(terminal) => (
+                terminal.application_cursor_keys_enabled()?,
+                terminal.active_screen_is_alternate()?,
+            ),
+            None => (false, false),
         };
-        let Some(bytes) = encode_key_input(input, app_cursor) else {
+        let Some(bytes) = encode_key_input(input, app_cursor)
+            .or_else(|| encode_primary_screen_cmd_shortcut(input, active_screen_is_alternate))
+        else {
             return Ok(0);
         };
         self.write_user_input(session_id, &bytes)?;
@@ -437,6 +460,7 @@ where
 
     /// Scrolls the active Session's terminal viewport.
     pub fn scroll_active_viewport(&mut self, scroll: TerminalScroll) -> Result<(), CoreError> {
+        self.pending_cursor_move = None;
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(());
         };
@@ -492,6 +516,7 @@ where
         event: &TerminalMouseEvent,
         surface: TerminalMouseSurface,
     ) -> Result<bool, CoreError> {
+        self.pending_cursor_move = None;
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(false);
         };
@@ -515,6 +540,7 @@ where
         surface: TerminalMouseSurface,
         steps: usize,
     ) -> Result<bool, CoreError> {
+        self.pending_cursor_move = None;
         if steps == 0 {
             return Ok(false);
         }
@@ -537,6 +563,7 @@ where
     ///
     /// Returns `Ok(true)` when `ALT_SCROLL` handled the scroll and wrote arrow bytes to the active PTY.
     pub fn send_alt_scroll_to_active(&mut self, delta_lines: isize) -> Result<bool, CoreError> {
+        self.pending_cursor_move = None;
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(false);
         };
@@ -558,29 +585,37 @@ where
         Ok(true)
     }
 
-    /// Synthesizes safe Left/Right cursor-movement arrows for a click on the active Session's prompt line.
+    /// Returns `true` when a 2-phase click-to-cursor move is awaiting the next PTY redraw.
+    pub const fn has_pending_cursor_move(&self) -> bool {
+        self.pending_cursor_move.is_some()
+    }
+
+    /// Cancels any in-flight 2-phase click-to-cursor move immediately without writing to the PTY.
+    pub fn cancel_pending_cursor_move(&mut self) {
+        self.pending_cursor_move = None;
+    }
+
+    /// Synthesizes safe immediate or 2-phase cursor-movement arrows for a click inside the active Session's prompt region.
     ///
-    /// When the Session emits OSC 133 shell integration, `PlainClick` additionally requires
-    /// `cursor_at_prompt() == true` so clicking during a running command never injects arrows into stdin;
-    /// `OptionClick` acts as an explicit override while still enforcing all hard safety gates.
+    /// Supports Layer 1 (OSC 133), Layer 2 (verified TUI prompt box with located hardware or unique
+    /// single-grapheme inverse software cursor, even after parent-shell `OSC 133;C`), and Layer 3
+    /// (`Option+Click` or non-OSC-133 same-logical-line fallback) while blocking `PlainClick` on
+    /// non-prompt running commands.
     pub fn click_to_position_active_cursor(
         &mut self,
         target: TerminalCellPoint,
         snapshot: &TerminalSnapshot,
         trigger: ClickCursorTrigger,
     ) -> Result<bool, CoreError> {
+        self.pending_cursor_move = None;
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(false);
         };
         let Some(terminal) = self.terminals.get(&active_id) else {
             return Ok(false);
         };
-        if trigger == ClickCursorTrigger::PlainClick
-            && self.shell_integration_sessions.contains(&active_id)
-            && !terminal.cursor_at_prompt()?
-        {
-            return Ok(false);
-        }
+        let shell_integration_active = self.shell_integration_sessions.contains(&active_id);
+        let cursor_at_prompt = terminal.cursor_at_prompt()?;
         let context = ClickCursorContext {
             mouse_tracking_enabled: terminal.mouse_tracking_enabled()?,
             active_screen_is_alternate: terminal.active_screen_is_alternate()?,
@@ -588,15 +623,44 @@ where
             application_cursor_keys: terminal.application_cursor_keys_enabled()?,
             cursor_pending_wrap: terminal.cursor_pending_wrap()?,
         };
-        let Some(bytes) = plan_click_to_cursor_bytes(snapshot, target, context) else {
+        let Some(plan) = plan_click_cursor_move(
+            active_id,
+            snapshot,
+            target,
+            trigger,
+            context,
+            shell_integration_active,
+            cursor_at_prompt,
+            self.last_timestamp_ms,
+        ) else {
             return Ok(false);
         };
-        self.session_backend.write_input(active_id, &bytes)?;
-        Ok(true)
+        match plan {
+            ClickCursorPlan::Immediate(bytes) => {
+                if bytes.is_empty() {
+                    return Ok(false);
+                }
+                self.session_backend.write_input(active_id, &bytes)?;
+                Ok(true)
+            }
+            ClickCursorPlan::TwoPhase {
+                initial_bytes,
+                pending,
+            } => {
+                if initial_bytes.is_empty() {
+                    return Ok(false);
+                }
+                self.session_backend
+                    .write_input(active_id, &initial_bytes)?;
+                self.pending_cursor_move = Some(pending);
+                Ok(true)
+            }
+        }
     }
 
     /// Updates viewport dimensions across every active terminal engine and live PTY backend.
     pub fn resize_viewport(&mut self, new_size: TerminalSize) -> Result<(), CoreError> {
+        self.pending_cursor_move = None;
         if self.viewport_size == new_size {
             return Ok(());
         }
@@ -725,6 +789,13 @@ where
                     self.reported_focus.remove(&session_id);
                     self.idle_shell_sessions.remove(&session_id);
                     self.last_foreground_job_active.remove(&session_id);
+                    if self
+                        .pending_cursor_move
+                        .as_ref()
+                        .is_some_and(|pending| pending.session_id == session_id)
+                    {
+                        self.pending_cursor_move = None;
+                    }
                     let telemetry_result = self.clear_session_telemetry(session_id);
                     let status_result = self.sync_session_status(session_id, status);
                     if matches!(telemetry_result, Ok(true)) || matches!(status_result, Ok(true)) {
@@ -757,6 +828,13 @@ where
                         None => SessionStatus::Error,
                     };
                     self.idle_shell_sessions.remove(&session_id);
+                    if self
+                        .pending_cursor_move
+                        .as_ref()
+                        .is_some_and(|pending| pending.session_id == session_id)
+                    {
+                        self.pending_cursor_move = None;
+                    }
                     let _ = self.clear_session_telemetry(session_id);
                     let _ = self.sync_session_status(session_id, status);
                     if first_error.is_none() {
@@ -774,6 +852,12 @@ where
             &mut outcome,
             &mut first_error,
         );
+
+        match self.advance_pending_cursor_move(&modified_sessions, now_ms) {
+            Ok(wrote_phase2) => outcome.active_terminal_dirty |= wrote_phase2,
+            Err(err) if first_error.is_none() => first_error = Some(err),
+            Err(_) => {}
+        }
 
         for session_id in modified_sessions {
             match self.reconcile_session_focus(session_id) {
@@ -855,7 +939,58 @@ where
             });
         }
 
+        if let Some(pending) = &self.pending_cursor_move {
+            earliest = Some(match earliest {
+                Some(current) => current.min(pending.deadline_ms),
+                None => pending.deadline_ms,
+            });
+        }
+
         earliest
+    }
+
+    /// Completes, expires, or cleanly aborts an in-flight Phase 2 cursor move once its Session redraws.
+    fn advance_pending_cursor_move(
+        &mut self,
+        modified_sessions: &[SessionId],
+        now_ms: u64,
+    ) -> Result<bool, CoreError> {
+        let Some(pending_ref) = self.pending_cursor_move.as_ref() else {
+            return Ok(false);
+        };
+        if now_ms >= pending_ref.deadline_ms
+            || self.controller.active_session_id() != Some(pending_ref.session_id)
+        {
+            self.pending_cursor_move = None;
+            return Ok(false);
+        }
+        if !modified_sessions.contains(&pending_ref.session_id) {
+            return Ok(false);
+        }
+
+        let Some(pending) = self.pending_cursor_move.take() else {
+            return Ok(false);
+        };
+        let Some(terminal) = self.terminals.get_mut(&pending.session_id) else {
+            return Ok(false);
+        };
+        let context = ClickCursorContext {
+            mouse_tracking_enabled: terminal.mouse_tracking_enabled()?,
+            active_screen_is_alternate: terminal.active_screen_is_alternate()?,
+            viewport_is_active: terminal.viewport_is_active()?,
+            application_cursor_keys: terminal.application_cursor_keys_enabled()?,
+            cursor_pending_wrap: terminal.cursor_pending_wrap()?,
+        };
+        let snapshot = terminal.snapshot_shared()?;
+        let Some(bytes) = resolve_pending_cursor_move(&pending, &snapshot, context, now_ms) else {
+            return Ok(false);
+        };
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        self.session_backend
+            .write_input(pending.session_id, &bytes)?;
+        Ok(true)
     }
 
     /// Immediately probes the active Session's OS/transport working directory without waiting for the poll interval.
@@ -1347,6 +1482,7 @@ where
 
     /// Writes raw user bytes to `session_id`, snapping scrollback to the live prompt and clearing `NeedsAttention`.
     fn write_user_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
+        self.pending_cursor_move = None;
         self.session_backend.write_input(session_id, bytes)?;
         if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
             self.idle_shell_sessions.remove(&session_id);
