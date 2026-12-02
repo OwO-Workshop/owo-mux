@@ -7,21 +7,21 @@ pub const STANDARD_SPRITE_PIXEL_DIM: u32 = 64;
 /// Number of BGRA channels per pixel.
 const BGRA_BYTES_PER_PIXEL: usize = 4;
 /// Canvas center coordinate in pixel space (`32.0` for 64x64).
-const CANVAS_CENTER_PX: f32 = 32.0;
+pub(crate) const CANVAS_CENTER_PX: f32 = 32.0;
 /// Anti-aliasing half-band width in pixels (`1.0` px smooth ramp across `[-0.5, +0.5]`).
 const AA_HALF_WIDTH_PX: f32 = 0.5;
 /// Crisp dark outline stroke thickness around companion bodies in pixels.
-const OUTLINE_WIDTH_PX: f32 = 1.5;
+pub(crate) const OUTLINE_WIDTH_PX: f32 = 1.5;
 /// Dark readability outline stroke thickness around top-right pose badges in pixels.
 const GLYPH_OUTLINE_WIDTH_PX: f32 = 1.35;
 /// Snoozing pose RGB dimming multiplier (~62% luminance so active Buddies pop).
-const SNOOZING_LUMA_SCALE: f32 = 0.62;
+pub(crate) const SNOOZING_LUMA_SCALE: f32 = 0.62;
 /// Frame index in `BuddyPose::Typing` where the companion performs a natural eye blink.
 const TYPING_BLINK_FRAME: usize = 6;
 /// Number of animation frames per cycle as `f32`.
 const FRAME_COUNT_F32: f32 = STANDARD_BUDDY_FRAME_COUNT as f32;
 /// Maximum 8-bit color channel value as `f32` for alpha conversion and clamping.
-const CHANNEL_MAX_F32: f32 = 255.0;
+pub(crate) const CHANNEL_MAX_F32: f32 = 255.0;
 /// Small positive threshold avoiding division by zero in compositing and segment SDFs.
 const EPSILON_F32: f32 = 1e-6;
 /// Local-space bounding-box half-extent skipping empty pixels outside companion geometry.
@@ -39,20 +39,20 @@ const ORBIT_RING_HALF_STROKE_PX: f32 = 1.4;
 /// Radius of `StandardBuddy::Orbit`'s orbiting satellite dot in pixels.
 const ORBIT_SATELLITE_RADIUS_PX: f32 = 2.7;
 /// Minimum X pixel coordinate for evaluating top-right pose badges.
-const BADGE_MIN_X_PX: f32 = 38.0;
+pub(crate) const BADGE_MIN_X_PX: f32 = 38.0;
 /// Maximum Y pixel coordinate for evaluating top-right pose badges.
-const BADGE_MAX_Y_PX: f32 = 30.0;
+pub(crate) const BADGE_MAX_Y_PX: f32 = 30.0;
 /// Signed-distance constants for regular hexagon folding (`-sqrt(3)/2`, `1/2`, `1/sqrt(3)`).
 const HEX_FOLD_X: f32 = -0.866_025_4;
 /// Y component of regular hexagon normal vector (`sin(30 deg)`).
 const HEX_FOLD_Y: f32 = 0.5;
 /// Tangent of 30 degrees (`tan(pi/6) = 1/sqrt(3)`) clamping regular hexagon edges.
-const HEX_FOLD_TAN: f32 = 0.577_350_26;
+pub(crate) const HEX_FOLD_TAN: f32 = 0.577_350_26;
 
 /// Dark ink RGB (`#151828`) used for eyes, mouths, and body outlines.
-const INK_COLOR: [f32; 3] = [21.0, 24.0, 40.0];
+pub(crate) const INK_COLOR: [f32; 3] = [21.0, 24.0, 40.0];
 /// Soft white highlight / sclera RGB (`#F8FAFC`).
-const WHITE_COLOR: [f32; 3] = [248.0, 250.0, 252.0];
+pub(crate) const WHITE_COLOR: [f32; 3] = [248.0, 250.0, 252.0];
 /// Warm amber RGB for the `BuddyPose::Waving` `!` badge (`#FBBF24`).
 const WAVING_AMBER_COLOR: [f32; 3] = [251.0, 191.0, 36.0];
 /// Alert-red RGB for the `BuddyPose::Alarmed` `?` badge (`#F85656`).

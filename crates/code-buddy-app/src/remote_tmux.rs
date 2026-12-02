@@ -19,13 +19,13 @@ use code_buddy_core::{
     TmuxPassthroughUnwrapper, build_remote_tmux_command, build_ssh_control_args,
     default_control_socket_path, encode_capture_pane, encode_detach_client, encode_kill_pane,
     encode_list_panes, encode_new_window, encode_refresh_client_pause_after,
-    encode_refresh_client_size, encode_send_keys_hex, encode_set_remain_on_exit, parse_pane_list,
-    parse_pane_row, validate_pane_id, validate_window_id,
+    encode_refresh_client_size, encode_send_keys_hex, encode_set_remain_on_exit,
+    is_idle_shell_command, parse_pane_list, parse_pane_row, validate_pane_id, validate_window_id,
 };
 
 use crate::local_pty::{
     DEFAULT_COLORTERM, DEFAULT_TERM_PROGRAM, DEFAULT_UTF8_LANG, LocalPtySessionBackend,
-    SCRUBBED_PARENT_ENV_VARS, is_idle_interactive_shell_command,
+    SCRUBBED_PARENT_ENV_VARS,
 };
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos, sync_thread_qos_for_active};
 use crate::wakeup::WakeupSignal;
@@ -566,6 +566,17 @@ impl TmuxTransport for LocalTmuxTransport {
     }
 }
 
+/// Atomically cached Layer-2 liveness and agent-detection metadata for a single remote `tmux` pane.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct PaneRuntimeMetadata {
+    /// Latest polled Layer-2 foreground job liveness (`false` when dead or at an idle shell).
+    liveness: Option<SessionProcessLiveness>,
+    /// Latest live `#{pane_current_command}` (`None` when `pane.is_dead`).
+    foreground_command: Option<String>,
+    /// Latest live `#{pane_title}` (`None` when `pane.is_dead`).
+    pane_title: Option<String>,
+}
+
 /// Derives Layer-2 `SessionProcessLiveness` from a polled `TmuxPaneInfo` snapshot (`RULE-027`).
 fn liveness_from_pane(pane: &TmuxPaneInfo) -> Option<SessionProcessLiveness> {
     if pane.is_dead {
@@ -576,8 +587,28 @@ fn liveness_from_pane(pane: &TmuxPaneInfo) -> Option<SessionProcessLiveness> {
     pane.current_command
         .as_deref()
         .map(|command| SessionProcessLiveness {
-            foreground_job_active: !is_idle_interactive_shell_command(command),
+            foreground_job_active: !is_idle_shell_command(command),
         })
+}
+
+/// Builds an atomic `PaneRuntimeMetadata` snapshot from a polled `TmuxPaneInfo` row.
+///
+/// Clears foreground command and pane title when `pane.is_dead` is `true` so exited panes
+/// under `remain-on-exit` never resurrect a stale agent icon.
+fn runtime_metadata_from_pane(pane: &TmuxPaneInfo) -> PaneRuntimeMetadata {
+    let liveness = liveness_from_pane(pane);
+    if pane.is_dead {
+        return PaneRuntimeMetadata {
+            liveness,
+            foreground_command: None,
+            pane_title: None,
+        };
+    }
+    PaneRuntimeMetadata {
+        liveness,
+        foreground_command: pane.current_command.clone(),
+        pane_title: pane.pane_title.clone(),
+    }
 }
 
 /// Real OpenSSH `ControlMaster`/`ControlPersist` transport (`ssh -T`, `Compression=no` on LAN).
@@ -784,9 +815,7 @@ pub struct RemoteTmuxSessionBackend {
     discovered_rx: Receiver<DiscoveredRemotePane>,
     known_sessions: Arc<Mutex<HashSet<SessionId>>>,
     session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
-    session_liveness: Arc<Mutex<HashMap<SessionId, SessionProcessLiveness>>>,
-    session_foreground_commands: Arc<Mutex<HashMap<SessionId, String>>>,
-    session_pane_titles: Arc<Mutex<HashMap<SessionId, String>>>,
+    session_runtime_metadata: Arc<Mutex<HashMap<SessionId, PaneRuntimeMetadata>>>,
     session_pane_ids: Arc<Mutex<HashMap<SessionId, String>>>,
     initial_list_synced: Arc<AtomicBool>,
     metadata_dirty: Arc<AtomicBool>,
@@ -948,9 +977,7 @@ impl RemoteTmuxSessionBackend {
             mpsc::sync_channel::<DiscoveredRemotePane>(MAX_QUEUED_DISCOVERED_PANES);
         let known_sessions = Arc::new(Mutex::new(HashSet::new()));
         let session_cwds = Arc::new(Mutex::new(HashMap::new()));
-        let session_liveness = Arc::new(Mutex::new(HashMap::new()));
-        let session_foreground_commands = Arc::new(Mutex::new(HashMap::new()));
-        let session_pane_titles = Arc::new(Mutex::new(HashMap::new()));
+        let session_runtime_metadata = Arc::new(Mutex::new(HashMap::new()));
         let session_pane_ids = Arc::new(Mutex::new(HashMap::new()));
         let initial_list_synced = Arc::new(AtomicBool::new(false));
         let metadata_dirty = Arc::new(AtomicBool::new(false));
@@ -989,9 +1016,7 @@ impl RemoteTmuxSessionBackend {
             discovered_tx,
             known_sessions: Arc::clone(&known_sessions),
             session_cwds: Arc::clone(&session_cwds),
-            session_liveness: Arc::clone(&session_liveness),
-            session_foreground_commands: Arc::clone(&session_foreground_commands),
-            session_pane_titles: Arc::clone(&session_pane_titles),
+            session_runtime_metadata: Arc::clone(&session_runtime_metadata),
             session_pane_ids: Arc::clone(&session_pane_ids),
             initial_list_synced: Arc::clone(&initial_list_synced),
             metadata_dirty: Arc::clone(&metadata_dirty),
@@ -1032,9 +1057,7 @@ impl RemoteTmuxSessionBackend {
             discovered_rx,
             known_sessions,
             session_cwds,
-            session_liveness,
-            session_foreground_commands,
-            session_pane_titles,
+            session_runtime_metadata,
             session_pane_ids,
             initial_list_synced,
             metadata_dirty,
@@ -1151,20 +1174,8 @@ impl RemoteTmuxSessionBackend {
             sessions.insert(session_id);
             pane_ids.insert(session_id, discovered.pane.pane_id.clone());
         }
-        if let Some(liveness) = liveness_from_pane(&discovered.pane)
-            && let Ok(mut map) = self.session_liveness.lock()
-        {
-            map.insert(session_id, liveness);
-        }
-        if let Some(cmd) = discovered.pane.current_command.as_ref()
-            && let Ok(mut map) = self.session_foreground_commands.lock()
-        {
-            map.insert(session_id, cmd.clone());
-        }
-        if let Some(title) = discovered.pane.pane_title.as_ref()
-            && let Ok(mut map) = self.session_pane_titles.lock()
-        {
-            map.insert(session_id, title.clone());
+        if let Ok(mut map) = self.session_runtime_metadata.lock() {
+            map.insert(session_id, runtime_metadata_from_pane(&discovered.pane));
         }
         self.metadata_dirty.store(true, Ordering::Release);
         let (output_tx, output_rx) =
@@ -1186,13 +1197,7 @@ impl RemoteTmuxSessionBackend {
             if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
                 pane_ids.remove(&session_id);
             }
-            if let Ok(mut map) = self.session_liveness.lock() {
-                map.remove(&session_id);
-            }
-            if let Ok(mut map) = self.session_foreground_commands.lock() {
-                map.remove(&session_id);
-            }
-            if let Ok(mut map) = self.session_pane_titles.lock() {
+            if let Ok(mut map) = self.session_runtime_metadata.lock() {
                 map.remove(&session_id);
             }
             return Err(err);
@@ -1342,14 +1347,8 @@ impl SessionBackend for RemoteTmuxSessionBackend {
         if let Ok(mut cwds) = self.session_cwds.lock() {
             cwds.remove(&session_id);
         }
-        if let Ok(mut liveness) = self.session_liveness.lock() {
-            liveness.remove(&session_id);
-        }
-        if let Ok(mut cmds) = self.session_foreground_commands.lock() {
-            cmds.remove(&session_id);
-        }
-        if let Ok(mut titles) = self.session_pane_titles.lock() {
-            titles.remove(&session_id);
+        if let Ok(mut metadata) = self.session_runtime_metadata.lock() {
+            metadata.remove(&session_id);
         }
         if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
             pane_ids.remove(&session_id);
@@ -1425,10 +1424,10 @@ impl SessionBackend for RemoteTmuxSessionBackend {
     }
 
     fn session_liveness(&self, session_id: SessionId) -> Option<SessionProcessLiveness> {
-        self.session_liveness
+        self.session_runtime_metadata
             .lock()
             .ok()
-            .and_then(|guard| guard.get(&session_id).copied())
+            .and_then(|guard| guard.get(&session_id).and_then(|meta| meta.liveness))
     }
 
     fn session_working_directory(&self, session_id: SessionId) -> Option<String> {
@@ -1439,17 +1438,19 @@ impl SessionBackend for RemoteTmuxSessionBackend {
     }
 
     fn session_foreground_command(&self, session_id: SessionId) -> Option<String> {
-        self.session_foreground_commands
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(&session_id).cloned())
+        self.session_runtime_metadata.lock().ok().and_then(|guard| {
+            guard
+                .get(&session_id)
+                .and_then(|meta| meta.foreground_command.clone())
+        })
     }
 
     fn session_pane_title(&self, session_id: SessionId) -> Option<String> {
-        self.session_pane_titles
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(&session_id).cloned())
+        self.session_runtime_metadata.lock().ok().and_then(|guard| {
+            guard
+                .get(&session_id)
+                .and_then(|meta| meta.pane_title.clone())
+        })
     }
 }
 
@@ -1471,9 +1472,7 @@ struct RemoteWorker<T: TmuxTransport> {
     discovered_tx: SyncSender<DiscoveredRemotePane>,
     known_sessions: Arc<Mutex<HashSet<SessionId>>>,
     session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
-    session_liveness: Arc<Mutex<HashMap<SessionId, SessionProcessLiveness>>>,
-    session_foreground_commands: Arc<Mutex<HashMap<SessionId, String>>>,
-    session_pane_titles: Arc<Mutex<HashMap<SessionId, String>>>,
+    session_runtime_metadata: Arc<Mutex<HashMap<SessionId, PaneRuntimeMetadata>>>,
     session_pane_ids: Arc<Mutex<HashMap<SessionId, String>>>,
     initial_list_synced: Arc<AtomicBool>,
     metadata_dirty: Arc<AtomicBool>,
@@ -1862,8 +1861,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         if let Some(dir) = pane.working_directory.as_deref() {
             self.update_session_working_directory(session_id, dir);
         }
-        self.update_session_liveness(session_id, pane);
-        self.update_session_agent_metadata(session_id, pane);
+        self.update_session_runtime_metadata(session_id, pane);
     }
 
     fn update_session_working_directory(&self, session_id: SessionId, dir: &str) {
@@ -1880,50 +1878,15 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         }
     }
 
-    /// Updates cached Layer-2 process liveness for `session_id` from a polled `list-panes` row.
-    ///
-    /// Ignores dead or unknown-command rows and skips locking writes when the value is unchanged.
-    fn update_session_liveness(&self, session_id: SessionId, pane: &TmuxPaneInfo) {
+    /// Atomically updates cached liveness, foreground command (`#{pane_current_command}`), and pane title (`#{pane_title}`).
+    fn update_session_runtime_metadata(&self, session_id: SessionId, pane: &TmuxPaneInfo) {
+        let next = runtime_metadata_from_pane(pane);
         let mut changed = false;
-        if let Some(liveness) = liveness_from_pane(pane)
-            && let Ok(mut map) = self.session_liveness.lock()
-            && map.get(&session_id).copied() != Some(liveness)
+        if let Ok(mut map) = self.session_runtime_metadata.lock()
+            && map.get(&session_id) != Some(&next)
         {
-            map.insert(session_id, liveness);
+            map.insert(session_id, next);
             changed = true;
-        }
-        if changed {
-            self.metadata_dirty.store(true, Ordering::Release);
-            self.signal_wakeup();
-        }
-    }
-
-    /// Updates cached foreground command (`#{pane_current_command}`) and pane title (`#{pane_title}`) for `session_id`.
-    fn update_session_agent_metadata(&self, session_id: SessionId, pane: &TmuxPaneInfo) {
-        let mut changed = false;
-        if let Ok(mut cmds) = self.session_foreground_commands.lock() {
-            match pane.current_command.as_deref() {
-                Some(cmd) if cmds.get(&session_id).map(String::as_str) != Some(cmd) => {
-                    cmds.insert(session_id, cmd.to_string());
-                    changed = true;
-                }
-                None if cmds.remove(&session_id).is_some() => {
-                    changed = true;
-                }
-                _ => {}
-            }
-        }
-        if let Ok(mut titles) = self.session_pane_titles.lock() {
-            match pane.pane_title.as_deref() {
-                Some(title) if titles.get(&session_id).map(String::as_str) != Some(title) => {
-                    titles.insert(session_id, title.to_string());
-                    changed = true;
-                }
-                None if titles.remove(&session_id).is_some() => {
-                    changed = true;
-                }
-                _ => {}
-            }
         }
         if changed {
             self.metadata_dirty.store(true, Ordering::Release);
@@ -2107,14 +2070,8 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 if let Ok(mut cwds) = self.session_cwds.lock() {
                     cwds.remove(&session_id);
                 }
-                if let Ok(mut liveness) = self.session_liveness.lock() {
-                    liveness.remove(&session_id);
-                }
-                if let Ok(mut cmds) = self.session_foreground_commands.lock() {
-                    cmds.remove(&session_id);
-                }
-                if let Ok(mut titles) = self.session_pane_titles.lock() {
-                    titles.remove(&session_id);
+                if let Ok(mut metadata) = self.session_runtime_metadata.lock() {
+                    metadata.remove(&session_id);
                 }
                 if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
                     pane_ids.remove(&session_id);
@@ -2354,8 +2311,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 if let Some(dir) = pane.working_directory.as_deref() {
                     self.update_session_working_directory(session_id, dir);
                 }
-                self.update_session_liveness(session_id, &pane);
-                self.update_session_agent_metadata(session_id, &pane);
+                self.update_session_runtime_metadata(session_id, &pane);
                 continue;
             }
 

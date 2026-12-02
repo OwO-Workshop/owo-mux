@@ -30,8 +30,7 @@ mod tmux_control;
 
 pub use agent_detect::{
     AGENT_BUDDY_FRAME_COUNT, CommandClassification, DetectedAgentKind, INTERACTIVE_SHELL_COMMANDS,
-    SessionAgentDetector, classify_foreground_command, classify_statusline_footer_line,
-    classify_title, is_idle_shell_command,
+    SessionAgentDetector, classify_foreground_command, classify_title, is_idle_shell_command,
 };
 pub use ambient::{
     AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_INTERVAL_MS, AMBIENT_FRAME_WIDTH, AMBIENT_PHASE_SPEED,

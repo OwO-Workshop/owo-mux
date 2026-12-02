@@ -19,8 +19,8 @@ const KEEP_ALIVE_POPOVER_WIDTH_PX: f32 = 344.0;
 const BUDDY_PICKER_COLUMNS: usize = 4;
 /// Width in logical pixels of the floating Buddy character picker (matches the Keep Alive popover and fits 4 animated Buddy columns comfortably).
 const BUDDY_PICKER_WIDTH_PX: f32 = 344.0;
-/// Conservative logical height in pixels of the multi-pack Buddy character picker (~384 px actual: 26 px padding/border + ~36 px header + ~34 px pack tabs + 16 px gaps + 4 rows x 61 px + 18 px row gaps, rounded up to 392 px for font metric headroom).
-const BUDDY_PICKER_ESTIMATED_HEIGHT_PX: f32 = 392.0;
+/// Conservative logical height in pixels of the multi-pack Buddy character picker (3 pack tabs + wrap headroom + 4 rows of 4 sprites).
+const BUDDY_PICKER_ESTIMATED_HEIGHT_PX: f32 = 424.0;
 /// Vertical alignment offset in logical pixels lifting the Buddy character picker header beside the clicked Sidebar row (24 px centers the header against a ~44 px Sidebar Session row).
 const BUDDY_PICKER_VERTICAL_ALIGN_OFFSET_PX: f32 = 24.0;
 /// Horizontal gap in logical pixels separating Sidebar-anchored popovers from the Left Sidebar right border (8 px matches panel gutter spacing).
@@ -437,7 +437,7 @@ pub(super) fn resolve_buddy_sprite_source(
 }
 
 /// Renders the compact floating multi-pack Buddy character picker beside the Sidebar with pack tabs,
-/// live animated previews, workspace pack switching, and a `"Pack Default"` reset action when overridden.
+/// live animated previews, workspace pack switching, and a `"Pack Default"` / `"Auto (Detect)"` reset action when overridden.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_buddy_character_picker(
     controller: &CockpitController,
@@ -562,89 +562,102 @@ pub(crate) fn render_buddy_character_picker(
 
     let mut grid = div().flex().flex_col().gap_1p5();
     if selected_pack == IconPackId::Agent {
-        let is_auto_active = active_pack == IconPackId::Agent && !has_override;
-        let auto_icon = BuddyIconId::Agent(detected_agent);
-        let auto_frame = frame_index_for_icon_at(auto_icon, BuddyPose::Typing, now_ms);
-        let auto_sprite = resolve_icon_sprite_source(
-            auto_icon,
-            BuddyPose::Typing,
-            auto_frame,
-            &mut buddies_state.sprites,
-        );
-        let auto_sprite_el = match auto_sprite {
-            Some(source) => img(source)
-                .size(px(BUDDY_SPRITE_LOGICAL_PX))
-                .into_any_element(),
-            None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
-        };
-        grid = grid.child(
-            div()
-                .id("buddy-picker-option-agent-auto-detect")
-                .w_full()
-                .px_2()
-                .py_1p5()
-                .rounded_md()
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap_2()
-                .border_1()
-                .border_color(if is_auto_active {
-                    rgb(colors.border_accent)
-                } else {
-                    rgb(colors.border_subtle)
-                })
-                .bg(if is_auto_active {
-                    rgb(colors.bg_surface_active)
-                } else {
-                    rgb(colors.bg_surface)
-                })
-                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |shell, _, window, cx| {
-                        cx.stop_propagation();
-                        if active_pack != IconPackId::Agent {
-                            shell.set_active_icon_pack(IconPackId::Agent, cx);
-                        }
-                        shell.apply_buddy_picker_sprite(
-                            session_id,
-                            BuddySpriteCommand::Clear,
-                            window,
-                            cx,
-                        );
-                    }),
-                )
-                .child(auto_sprite_el)
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(if is_auto_active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if is_auto_active {
-                                    rgb(colors.text_primary)
-                                } else {
-                                    rgb(colors.text_secondary)
-                                })
-                                .child("Auto (Detect)"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(BUDDY_META_FONT_PX))
-                                .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
-                                .text_color(rgb(colors.text_muted))
-                                .child(format!("Live · {}", detected_agent.label())),
-                        ),
-                ),
-        );
+        if active_pack == IconPackId::Agent {
+            let is_auto_active = !has_override;
+            let auto_icon = BuddyIconId::Agent(detected_agent);
+            let auto_frame = frame_index_for_icon_at(auto_icon, BuddyPose::Typing, now_ms);
+            let auto_sprite = resolve_icon_sprite_source(
+                auto_icon,
+                BuddyPose::Typing,
+                auto_frame,
+                &mut buddies_state.sprites,
+            );
+            let auto_sprite_el = match auto_sprite {
+                Some(source) => img(source)
+                    .size(px(BUDDY_SPRITE_LOGICAL_PX))
+                    .into_any_element(),
+                None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
+            };
+            grid = grid.child(
+                div()
+                    .id("buddy-picker-option-agent-auto-detect")
+                    .w_full()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_1()
+                    .border_color(if is_auto_active {
+                        rgb(colors.border_accent)
+                    } else {
+                        rgb(colors.border_subtle)
+                    })
+                    .bg(if is_auto_active {
+                        rgb(colors.bg_surface_active)
+                    } else {
+                        rgb(colors.bg_surface)
+                    })
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, window, cx| {
+                            cx.stop_propagation();
+                            shell.apply_buddy_picker_sprite(
+                                session_id,
+                                BuddySpriteCommand::Clear,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(auto_sprite_el)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if is_auto_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_auto_active {
+                                        rgb(colors.text_primary)
+                                    } else {
+                                        rgb(colors.text_secondary)
+                                    })
+                                    .child("Auto (Detect)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(BUDDY_META_FONT_PX))
+                                    .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+                                    .text_color(rgb(colors.text_muted))
+                                    .child(format!("Live · {}", detected_agent.label())),
+                            ),
+                    ),
+            );
+        } else {
+            grid = grid.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(colors.bg_window))
+                    .border_1()
+                    .border_color(rgb(colors.border_subtle))
+                    .text_size(px(BUDDY_META_FONT_PX))
+                    .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+                    .text_color(rgb(colors.text_muted))
+                    .child("Select \"Use for All\" above for live Auto (Detect), or pin an icon below."),
+            );
+        }
     }
     for chunk in selected_pack.icons().chunks(BUDDY_PICKER_COLUMNS) {
         let mut row = div().w_full().flex().gap_1p5();

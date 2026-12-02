@@ -68,8 +68,18 @@ impl DetectedAgentKind {
 
     /// Parses a case-insensitive agent slug, short alias, or display label.
     ///
+    /// Uses a zero-allocation fast path for canonical slugs so 60 Hz `frame_signature` polling stays allocation-free.
     /// Returns `Err(BuddyError::UnknownIconId)` when `raw` does not match any `DetectedAgentKind`.
     pub fn parse(raw: &str) -> Result<Self, BuddyError> {
+        match raw {
+            "claude_code" | "claude" => return Ok(Self::ClaudeCode),
+            "gemini_antigravity" | "gemini" | "antigravity" | "agy" => {
+                return Ok(Self::GeminiAntigravity);
+            }
+            "codex" | "openai" => return Ok(Self::Codex),
+            "shell" | "terminal" => return Ok(Self::Shell),
+            _ => {}
+        }
         let normalized = normalize_identifier(raw);
         match normalized.as_str() {
             "claudecode" | "claude" => Ok(Self::ClaudeCode),
@@ -132,72 +142,59 @@ pub fn classify_foreground_command(command: &str) -> CommandClassification {
     CommandClassification::Fallthrough
 }
 
+/// Token patterns matched for Signal 2 terminal titles (`(needle, require_right_boundary, agent)`).
+const TITLE_TOKEN_RULES: &[(&str, bool, DetectedAgentKind)] = &[
+    ("claude-code", true, DetectedAgentKind::ClaudeCode),
+    ("claude", true, DetectedAgentKind::ClaudeCode),
+    ("antigravity", true, DetectedAgentKind::GeminiAntigravity),
+    ("gemini-cli", true, DetectedAgentKind::GeminiAntigravity),
+    ("gemini", true, DetectedAgentKind::GeminiAntigravity),
+    ("agy", true, DetectedAgentKind::GeminiAntigravity),
+    ("codex-cli", true, DetectedAgentKind::Codex),
+    ("codex", true, DetectedAgentKind::Codex),
+];
+
+/// Token patterns matched for Signal 3 `is_statusline_row` footers (`(needle, require_right_boundary, agent)`).
+const FOOTER_TOKEN_RULES: &[(&str, bool, DetectedAgentKind)] = &[
+    ("claude-code", true, DetectedAgentKind::ClaudeCode),
+    ("claude", true, DetectedAgentKind::ClaudeCode),
+    ("opus", true, DetectedAgentKind::ClaudeCode),
+    ("sonnet", true, DetectedAgentKind::ClaudeCode),
+    ("haiku", true, DetectedAgentKind::ClaudeCode),
+    ("claude-opus", false, DetectedAgentKind::ClaudeCode),
+    ("claude-sonnet", false, DetectedAgentKind::ClaudeCode),
+    ("claude-haiku", false, DetectedAgentKind::ClaudeCode),
+    ("claude-3", false, DetectedAgentKind::ClaudeCode),
+    ("claude-4", false, DetectedAgentKind::ClaudeCode),
+    ("antigravity", true, DetectedAgentKind::GeminiAntigravity),
+    ("gemini", true, DetectedAgentKind::GeminiAntigravity),
+    ("agy", true, DetectedAgentKind::GeminiAntigravity),
+    ("gemini-", false, DetectedAgentKind::GeminiAntigravity),
+    ("codex", true, DetectedAgentKind::Codex),
+    ("openai", true, DetectedAgentKind::Codex),
+    ("o4-mini", true, DetectedAgentKind::Codex),
+    ("o3-mini", true, DetectedAgentKind::Codex),
+    ("codex-", false, DetectedAgentKind::Codex),
+    ("gpt-", false, DetectedAgentKind::Codex),
+];
+
 /// Classifies a terminal OSC 0/2 title or `tmux #{pane_title}` string for Signal 2.
 ///
-/// Uses path/slug connector-aware boundaries so repo directories (`3-key-claude`,
-/// `~/.gemini/config`) and filenames (`CLAUDE.md`) do not trigger false positives.
+/// Uses earliest-token-position precedence and connector-aware boundaries so repo directories
+/// (`3-key-claude`, `~/.gemini/config`), filenames (`CLAUDE.md`), and task summaries mentioning
+/// another agent after the host agent (`"✦ Antigravity — Fix Claude icon"`) classify accurately.
 pub fn classify_title(title: &str) -> Option<DetectedAgentKind> {
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if contains_isolated_token(&lower, "claude-code")
-        || contains_isolated_token(&lower, "claude code")
-        || contains_isolated_token(&lower, "claude")
-    {
-        return Some(DetectedAgentKind::ClaudeCode);
-    }
-    if contains_isolated_token(&lower, "antigravity")
-        || contains_isolated_token(&lower, "gemini-cli")
-        || contains_isolated_token(&lower, "gemini cli")
-        || contains_isolated_token(&lower, "gemini")
-        || contains_isolated_token(&lower, "agy")
-    {
-        return Some(DetectedAgentKind::GeminiAntigravity);
-    }
-    if contains_isolated_token(&lower, "openai codex")
-        || contains_isolated_token(&lower, "codex-cli")
-        || contains_isolated_token(&lower, "codex")
-    {
-        return Some(DetectedAgentKind::Codex);
-    }
-    None
+    match_earliest_agent_token(&lower, TITLE_TOKEN_RULES)
 }
 
 /// Classifies an already-lowercased TUI statusline footer row (`is_statusline_row == true`) for Signal 3.
-pub fn classify_statusline_footer_line(lower: &str) -> Option<DetectedAgentKind> {
-    if contains_isolated_token(lower, "claude-code")
-        || contains_isolated_token(lower, "claude code")
-        || contains_isolated_token(lower, "claude")
-        || contains_isolated_token(lower, "opus")
-        || contains_isolated_token(lower, "sonnet")
-        || contains_isolated_token(lower, "haiku")
-        || contains_prefix_token(lower, "claude-opus")
-        || contains_prefix_token(lower, "claude-sonnet")
-        || contains_prefix_token(lower, "claude-haiku")
-        || contains_prefix_token(lower, "claude-3")
-        || contains_prefix_token(lower, "claude-4")
-    {
-        return Some(DetectedAgentKind::ClaudeCode);
-    }
-    if contains_isolated_token(lower, "antigravity")
-        || contains_isolated_token(lower, "gemini")
-        || contains_isolated_token(lower, "agy")
-        || contains_prefix_token(lower, "gemini-")
-    {
-        return Some(DetectedAgentKind::GeminiAntigravity);
-    }
-    if contains_isolated_token(lower, "codex")
-        || contains_isolated_token(lower, "openai")
-        || contains_isolated_token(lower, "o4-mini")
-        || contains_isolated_token(lower, "o3-mini")
-        || contains_prefix_token(lower, "codex-")
-        || contains_prefix_token(lower, "gpt-")
-    {
-        return Some(DetectedAgentKind::Codex);
-    }
-    None
+pub(crate) fn classify_statusline_footer_line(lower: &str) -> Option<DetectedAgentKind> {
+    match_earliest_agent_token(lower, FOOTER_TOKEN_RULES)
 }
 
 /// Stateful per-Session multi-signal coding-agent classifier enforcing Signal 0..4 precedence.
@@ -321,34 +318,37 @@ fn normalize_command_basename(command: &str) -> String {
     unprefixed.to_ascii_lowercase()
 }
 
-/// Returns `true` when `needle` appears in `haystack` bounded on both sides by non-connector bytes.
-fn contains_isolated_token(haystack: &str, needle: &str) -> bool {
+/// Scans `haystack` for the earliest matching rule in `rules` respecting connector-aware token boundaries.
+fn match_earliest_agent_token(
+    haystack: &str,
+    rules: &[(&str, bool, DetectedAgentKind)],
+) -> Option<DetectedAgentKind> {
+    let mut best: Option<(usize, DetectedAgentKind)> = None;
+    for &(needle, require_right_boundary, kind) in rules {
+        if let Some(pos) = find_token(haystack, needle, require_right_boundary)
+            && best.is_none_or(|(best_pos, _)| pos < best_pos)
+        {
+            best = Some((pos, kind));
+        }
+    }
+    best.map(|(_, kind)| kind)
+}
+
+/// Returns the earliest byte offset of `needle` in `haystack` clear of left (and optionally right) connector bytes.
+fn find_token(haystack: &str, needle: &str, require_right_boundary: bool) -> Option<usize> {
     let bytes = haystack.as_bytes();
     let mut search_from = 0usize;
     while let Some(offset) = haystack[search_from..].find(needle) {
         let start = search_from + offset;
         let end = start + needle.len();
         search_from = end;
-        if is_token_boundary(bytes, start, true) && is_token_boundary(bytes, end, false) {
-            return true;
+        if is_token_boundary(bytes, start, true)
+            && (!require_right_boundary || is_token_boundary(bytes, end, false))
+        {
+            return Some(start);
         }
     }
-    false
-}
-
-/// Returns `true` when `prefix` appears in `haystack` bounded on the left by a non-connector byte.
-fn contains_prefix_token(haystack: &str, prefix: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let mut search_from = 0usize;
-    while let Some(offset) = haystack[search_from..].find(prefix) {
-        let start = search_from + offset;
-        let end = start + prefix.len();
-        search_from = end;
-        if is_token_boundary(bytes, start, true) {
-            return true;
-        }
-    }
-    false
+    None
 }
 
 /// Checks whether `index` sits on a left (`is_left == true`) or right boundary clear of identifier/path connectors.

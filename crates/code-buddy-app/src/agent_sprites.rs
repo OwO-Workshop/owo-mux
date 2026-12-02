@@ -3,8 +3,10 @@ use std::f32::consts::{FRAC_PI_6, TAU};
 use code_buddy_core::{AGENT_BUDDY_FRAME_COUNT, BuddyPose, DetectedAgentKind};
 
 use crate::standard_pack::{
-    aa_coverage, composite_over, composite_pose_badge, lerp, sd_circle, sd_four_point_star,
-    sd_regular_hexagon, sd_segment, to_u8_channel,
+    BADGE_MAX_Y_PX, BADGE_MIN_X_PX, CANVAS_CENTER_PX, CHANNEL_MAX_F32, HEX_FOLD_TAN, INK_COLOR,
+    OUTLINE_WIDTH_PX, SNOOZING_LUMA_SCALE, WHITE_COLOR, aa_coverage, composite_over,
+    composite_pose_badge, lerp, sd_circle, sd_four_point_star, sd_regular_hexagon, sd_segment,
+    to_u8_channel,
 };
 
 /// Target Retina physical pixel edge length (64x64 BGRA8, 1:1 at 2x scale for 32x32 logical display).
@@ -15,57 +17,63 @@ const PIXEL_GRID_DIM: usize = 32;
 const PIXEL_UPSCALE: usize = 2;
 /// Number of BGRA channels per pixel.
 const BGRA_BYTES_PER_PIXEL: usize = 4;
-/// Canvas center coordinate in 64x64 pixel space.
-const CANVAS_CENTER_PX: f32 = 32.0;
 /// Number of animation frames per cycle as `f32`.
 const FRAME_COUNT_F32: f32 = AGENT_BUDDY_FRAME_COUNT as f32;
-/// Maximum 8-bit channel value as `f32`.
-const CHANNEL_MAX_F32: f32 = 255.0;
-/// Snoozing luminance dimming multiplier matching Pack 1 and Pack 2 (~62%).
-const SNOOZING_LUMA_SCALE: f32 = 0.62;
-/// Minimum X pixel coordinate for top-right pose badge compositing.
-const BADGE_MIN_X_PX: f32 = 38.0;
-/// Maximum Y pixel coordinate for top-right pose badge compositing.
-const BADGE_MAX_Y_PX: f32 = 30.0;
-/// Crisp dark outline stroke thickness in pixels for analytical SDF agent icons.
-const SDF_OUTLINE_WIDTH_PX: f32 = 1.5;
 /// Frame index in `BuddyPose::Typing` where `ClaudeCode` blinks its pixel eyes.
 const CLAUDE_BLINK_FRAME: usize = 6;
+/// Local-space bounding-box half-extent in pixels for `GeminiAntigravity` star + orbiting sparkle (`PROG-051`).
+const GEMINI_BBOX_HALF_EXTENT_PX: f32 = 27.5;
+/// Local-space bounding-box half-extent in pixels for `Codex` hexagonal cube/knot (`PROG-051`).
+const CODEX_BBOX_HALF_EXTENT_PX: f32 = 24.5;
 
-/// Dark readability ink outline RGB (`#151828`) shared by analytical SDF agent icons.
-const INK_COLOR: [f32; 3] = [21.0, 24.0, 40.0];
-/// Bright crisp white RGB (`#F8FAFC`) for glints and orbiting sparkles.
-const WHITE_COLOR: [f32; 3] = [248.0, 250.0, 252.0];
-
-/// Terracotta/coral pixel critter palette (`ClaudeCode`).
+/// Dark espresso pixel outline RGBA for `ClaudeCode` (`#261612`).
 const CLAUDE_OUTLINE: [u8; 4] = [38, 22, 18, 255];
+/// Terracotta coral primary body RGBA for `ClaudeCode` (`#D97757`).
 const CLAUDE_BODY: [u8; 4] = [217, 119, 87, 255];
+/// Warm top rim highlight RGBA for `ClaudeCode` (`#F09E7E`).
 const CLAUDE_HIGHLIGHT: [u8; 4] = [240, 158, 126, 255];
+/// Deep terracotta shadow RGBA for `ClaudeCode` legs and belly (`#B05236`).
 const CLAUDE_SHADOW: [u8; 4] = [176, 82, 54, 255];
+/// Dark pixel eye ink RGBA for `ClaudeCode` (`#1C1210`).
 const CLAUDE_EYE: [u8; 4] = [28, 18, 16, 255];
+/// Bright eye glint and alarmed sclera RGBA for `ClaudeCode` (`#F8FAFC`).
 const CLAUDE_SCLERA: [u8; 4] = [248, 250, 252, 255];
 
-/// Retro pixel Terminal Buddy (`>_`) palette (`Shell`).
+/// Deep charcoal pixel outline RGBA for `Shell` (`#0C121E`).
 const SHELL_OUTLINE: [u8; 4] = [12, 18, 30, 255];
+/// Slate monitor casing bezel RGBA for `Shell` (`#384458`).
 const SHELL_BEZEL: [u8; 4] = [56, 68, 88, 255];
+/// Lit top bezel edge highlight RGBA for `Shell` (`#5C6C86`).
 const SHELL_BEZEL_TOP: [u8; 4] = [92, 108, 134, 255];
+/// Dark CRT terminal screen backdrop RGBA for `Shell` (`#121A2A`).
 const SHELL_SCREEN: [u8; 4] = [18, 26, 42, 255];
+/// Phosphor mint prompt glyph RGBA for `Shell` (`#34D399`).
 const SHELL_PROMPT: [u8; 4] = [52, 211, 153, 255];
+/// Bright phosphor pulse prompt RGBA for `Shell` (`#86EFAC`).
 const SHELL_PROMPT_BRIGHT: [u8; 4] = [134, 239, 172, 255];
+/// Dimmed off-phase cursor RGBA for `Shell` (`#1E5C4A`).
 const SHELL_CURSOR_DIM: [u8; 4] = [30, 92, 74, 255];
+/// Alert rose prompt glyph RGBA for `Shell` in `BuddyPose::Alarmed` (`#FB7185`).
 const SHELL_ALERT_PROMPT: [u8; 4] = [251, 113, 133, 255];
+/// Slate terminal buddy feet RGBA for `Shell` (`#4A5870`).
 const SHELL_FEET: [u8; 4] = [74, 88, 112, 255];
 
-/// Cyan -> blue -> violet palette stops for `GeminiAntigravity`.
+/// Upper-left cyan gradient stop RGB for `GeminiAntigravity` (`#22D3EE`).
 const GEMINI_CYAN: [f32; 3] = [34.0, 211.0, 238.0];
+/// Mid-diagonal blue gradient stop RGB for `GeminiAntigravity` (`#3B82F6`).
 const GEMINI_BLUE: [f32; 3] = [59.0, 130.0, 246.0];
+/// Lower-right violet gradient stop RGB for `GeminiAntigravity` (`#8B5CF6`).
 const GEMINI_VIOLET: [f32; 3] = [139.0, 92.0, 246.0];
+/// Orbiting ice-cyan mini-sparkle RGB for `GeminiAntigravity` (`#E0F2FE`).
 const GEMINI_SPARKLE: [f32; 3] = [224.0, 242.0, 254.0];
 
-/// Emerald / teal / ice palette stops for `Codex`.
+/// Top isometric ice-cyan facet RGB for `Codex` (`#CFFAFE`).
 const CODEX_ICE: [f32; 3] = [207.0, 250.0, 254.0];
+/// Left isometric emerald facet RGB for `Codex` (`#10B981`).
 const CODEX_EMERALD: [f32; 3] = [16.0, 185.0, 129.0];
+/// Right isometric teal facet RGB for `Codex` (`#0D9488`).
 const CODEX_TEAL: [f32; 3] = [13.0, 148.0, 136.0];
+/// Deep pine groove RGB tracing `Codex`'s interwoven knot lines (`#065F46`).
 const CODEX_DEEP: [f32; 3] = [6.0, 95.0, 70.0];
 
 /// Per-frame logical pixel hop offsets for pixel-grid sprites in `BuddyPose::Waving`.
@@ -86,9 +94,13 @@ const SDF_ALARMED_DY: [f32; AGENT_BUDDY_FRAME_COUNT] = [0.0, -1.2, 0.5, -1.0, 0.
 /// Precomputed pose badge drift and luminance parameters shared by all Pack 3 sprites.
 #[derive(Clone, Copy)]
 struct PoseBadgeParams {
+    /// Horizontal top-right badge drift offset in pixels.
     badge_dx: f32,
+    /// Vertical top-right badge bob or drift offset in pixels.
     badge_dy: f32,
+    /// Opacity multiplier for drifting `BuddyPose::Snoozing` `z` glyph.
     z_alpha: f32,
+    /// RGB luminance multiplier (`1.0` normally, `SNOOZING_LUMA_SCALE` when snoozing).
     luma_scale: f32,
 }
 
@@ -140,8 +152,65 @@ fn pose_badge_params(pose: BuddyPose, frame: usize) -> PoseBadgeParams {
     }
 }
 
+/// Shared 64x64 Retina BGRA8 rasterizer compositing a per-pixel sprite sampler with pose badges (`RULE-027`).
+fn render_bgra64_with_badge<F>(
+    pose: BuddyPose,
+    badge: PoseBadgeParams,
+    mut sample_pixel: F,
+) -> Vec<u8>
+where
+    F: FnMut(usize, usize, f32, f32, &mut f32, &mut f32, &mut f32, &mut f32),
+{
+    let dim = AGENT_SPRITE_PIXEL_DIM as usize;
+    let mut bgra = vec![0u8; dim * dim * BGRA_BYTES_PER_PIXEL];
+    let has_badge = pose != BuddyPose::Typing;
+
+    for py in 0..dim {
+        let fy = py as f32 + 0.5;
+        let row_base = py * dim * BGRA_BYTES_PER_PIXEL;
+        let in_badge_y = has_badge && fy <= BADGE_MAX_Y_PX;
+
+        for px in 0..dim {
+            let fx = px as f32 + 0.5;
+            let mut out_r = 0.0f32;
+            let mut out_g = 0.0f32;
+            let mut out_b = 0.0f32;
+            let mut out_a = 0.0f32;
+
+            sample_pixel(
+                px, py, fx, fy, &mut out_r, &mut out_g, &mut out_b, &mut out_a,
+            );
+
+            if in_badge_y && fx >= BADGE_MIN_X_PX {
+                composite_pose_badge(
+                    pose,
+                    fx,
+                    fy,
+                    badge.badge_dx,
+                    badge.badge_dy,
+                    badge.z_alpha,
+                    &mut out_r,
+                    &mut out_g,
+                    &mut out_b,
+                    &mut out_a,
+                );
+            }
+
+            if out_a > 0.0 {
+                let off = row_base + px * BGRA_BYTES_PER_PIXEL;
+                bgra[off] = to_u8_channel(out_b);
+                bgra[off + 1] = to_u8_channel(out_g);
+                bgra[off + 2] = to_u8_channel(out_r);
+                bgra[off + 3] = to_u8_channel(out_a * CHANNEL_MAX_F32);
+            }
+        }
+    }
+    bgra
+}
+
 /// Logical 32x32 RGBA pixel canvas used to author crisp pixel-art Pack 3 sprites before 2x Retina upscaling.
 struct PixelGrid32 {
+    /// Row-major 32x32 RGBA8 pixel buffer.
     rgba: [[u8; 4]; PIXEL_GRID_DIM * PIXEL_GRID_DIM],
 }
 
@@ -194,57 +263,16 @@ impl PixelGrid32 {
 
     /// Upscales the 32x32 grid 2x nearest-neighbor into 64x64 BGRA8, applying snooze dimming and top-right pose badges.
     fn finish_bgra64(&self, pose: BuddyPose, frame: usize) -> Vec<u8> {
-        let dim = AGENT_SPRITE_PIXEL_DIM as usize;
-        let mut bgra = vec![0u8; dim * dim * BGRA_BYTES_PER_PIXEL];
         let badge = pose_badge_params(pose, frame);
-        let has_badge = pose != BuddyPose::Typing;
-
-        for py in 0..dim {
-            let sy = py / PIXEL_UPSCALE;
-            let fy = py as f32 + 0.5;
-            let row_base = py * dim * BGRA_BYTES_PER_PIXEL;
-            let in_badge_y = has_badge && fy <= BADGE_MAX_Y_PX;
-
-            for px in 0..dim {
-                let sx = px / PIXEL_UPSCALE;
-                let fx = px as f32 + 0.5;
-                let src = self.rgba[sy * PIXEL_GRID_DIM + sx];
-                let in_badge_box = in_badge_y && fx >= BADGE_MIN_X_PX;
-
-                if src[3] == 0 && !in_badge_box {
-                    continue;
-                }
-
-                let mut out_r = f32::from(src[0]) * badge.luma_scale;
-                let mut out_g = f32::from(src[1]) * badge.luma_scale;
-                let mut out_b = f32::from(src[2]) * badge.luma_scale;
-                let mut out_a = f32::from(src[3]) / CHANNEL_MAX_F32;
-
-                if in_badge_box {
-                    composite_pose_badge(
-                        pose,
-                        fx,
-                        fy,
-                        badge.badge_dx,
-                        badge.badge_dy,
-                        badge.z_alpha,
-                        &mut out_r,
-                        &mut out_g,
-                        &mut out_b,
-                        &mut out_a,
-                    );
-                }
-
-                if out_a > 0.0 {
-                    let off = row_base + px * BGRA_BYTES_PER_PIXEL;
-                    bgra[off] = to_u8_channel(out_b);
-                    bgra[off + 1] = to_u8_channel(out_g);
-                    bgra[off + 2] = to_u8_channel(out_r);
-                    bgra[off + 3] = to_u8_channel(out_a * CHANNEL_MAX_F32);
-                }
+        render_bgra64_with_badge(pose, badge, |px, py, _, _, r, g, b, a| {
+            let src = self.rgba[(py / PIXEL_UPSCALE) * PIXEL_GRID_DIM + (px / PIXEL_UPSCALE)];
+            if src[3] > 0 {
+                *r = f32::from(src[0]) * badge.luma_scale;
+                *g = f32::from(src[1]) * badge.luma_scale;
+                *b = f32::from(src[2]) * badge.luma_scale;
+                *a = f32::from(src[3]) / CHANNEL_MAX_F32;
             }
-        }
-        bgra
+        })
     }
 }
 
@@ -282,15 +310,12 @@ fn render_claude_pixel_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
     grid.fill_rect(body_left, body_bot - 2, body_right, body_bot, CLAUDE_SHADOW);
 
     let (left_arm_y, right_arm_y) = match pose {
-        BuddyPose::Typing => {
-            let phase = frame % 4;
-            match phase {
-                0 => (body_top + 3, body_top + 4),
-                1 => (body_top + 2, body_top + 4),
-                2 => (body_top + 4, body_top + 3),
-                _ => (body_top + 4, body_top + 2),
-            }
-        }
+        BuddyPose::Typing => match frame % 4 {
+            0 => (body_top + 3, body_top + 4),
+            1 => (body_top + 2, body_top + 4),
+            2 => (body_top + 4, body_top + 3),
+            _ => (body_top + 4, body_top + 2),
+        },
         BuddyPose::Waving => (body_top + 1, body_top + 1),
         BuddyPose::Snoozing => (body_top + 5, body_top + 5),
         BuddyPose::Alarmed => (body_top + 1, body_top + 2),
@@ -313,13 +338,7 @@ fn render_claude_pixel_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
     let leg_xs = [body_left + 1, body_left + 5, body_left + 9, body_left + 13];
     for (leg_idx, &lx) in leg_xs.iter().enumerate() {
         let lift = match pose {
-            BuddyPose::Typing => {
-                if (frame + leg_idx).is_multiple_of(4) {
-                    1
-                } else {
-                    0
-                }
-            }
+            BuddyPose::Typing => i32::from((frame + leg_idx).is_multiple_of(4)),
             BuddyPose::Waving => i32::from(frame % 2 == 1),
             BuddyPose::Snoozing => 1,
             BuddyPose::Alarmed => i32::from((frame + leg_idx).is_multiple_of(2)),
@@ -460,12 +479,9 @@ fn render_shell_buddy_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
 
 /// Renders the cyan -> blue -> violet 4-point star with orbiting sparkle (`GeminiAntigravity`).
 fn render_gemini_star_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
-    let dim = AGENT_SPRITE_PIXEL_DIM as usize;
-    let mut bgra = vec![0u8; dim * dim * BGRA_BYTES_PER_PIXEL];
     let phase = (frame as f32 / FRAME_COUNT_F32) * TAU;
     let sin_p = phase.sin();
     let badge = pose_badge_params(pose, frame);
-    let has_badge = pose != BuddyPose::Typing;
 
     let (dx, dy, pulse) = match pose {
         BuddyPose::Typing => (0.0, sin_p * 1.8, 1.0 + 0.05 * sin_p),
@@ -488,113 +504,69 @@ fn render_gemini_star_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
         INK_COLOR[2] * badge.luma_scale,
     ];
 
-    for py in 0..dim {
-        let fy = py as f32 + 0.5;
-        let row_base = py * dim * BGRA_BYTES_PER_PIXEL;
-        let in_badge_y = has_badge && fy <= BADGE_MAX_Y_PX;
+    render_bgra64_with_badge(pose, badge, |_, _, fx, fy, out_r, out_g, out_b, out_a| {
+        let lx = fx - cx;
+        let ly = fy - cy;
+        if lx.abs() > GEMINI_BBOX_HALF_EXTENT_PX || ly.abs() > GEMINI_BBOX_HALF_EXTENT_PX {
+            return;
+        }
 
-        for px in 0..dim {
-            let fx = px as f32 + 0.5;
-            let lx = fx - cx;
-            let ly = fy - cy;
-            let in_badge_box = in_badge_y && fx >= BADGE_MIN_X_PX;
+        let star_d = sd_four_point_star(lx * inv_pulse, ly * inv_pulse, 19.5, 5.4) * pulse;
+        let outer_cov = aa_coverage(star_d - OUTLINE_WIDTH_PX);
+        if outer_cov > 0.0 {
+            let fill_cov = aa_coverage(star_d);
+            let grad_t = ((lx + ly + 32.0) / 64.0).clamp(0.0, 1.0);
+            let (mut r, mut g, mut b) = if grad_t < 0.5 {
+                let u = grad_t * 2.0;
+                (
+                    lerp(GEMINI_CYAN[0], GEMINI_BLUE[0], u),
+                    lerp(GEMINI_CYAN[1], GEMINI_BLUE[1], u),
+                    lerp(GEMINI_CYAN[2], GEMINI_BLUE[2], u),
+                )
+            } else {
+                let u = (grad_t - 0.5) * 2.0;
+                (
+                    lerp(GEMINI_BLUE[0], GEMINI_VIOLET[0], u),
+                    lerp(GEMINI_BLUE[1], GEMINI_VIOLET[1], u),
+                    lerp(GEMINI_BLUE[2], GEMINI_VIOLET[2], u),
+                )
+            };
 
-            if lx.abs() > 26.5 && ly.abs() > 26.5 && !in_badge_box {
-                continue;
-            }
+            let core_glow = (1.0 - (lx * lx + ly * ly).sqrt() / 12.0).clamp(0.0, 1.0) * 0.42;
+            r = lerp(r, WHITE_COLOR[0], core_glow) * badge.luma_scale;
+            g = lerp(g, WHITE_COLOR[1], core_glow) * badge.luma_scale;
+            b = lerp(b, WHITE_COLOR[2], core_glow) * badge.luma_scale;
 
-            let mut out_r = 0.0f32;
-            let mut out_g = 0.0f32;
-            let mut out_b = 0.0f32;
-            let mut out_a = 0.0f32;
+            let body_r = lerp(ink_dim[0], r, fill_cov);
+            let body_g = lerp(ink_dim[1], g, fill_cov);
+            let body_b = lerp(ink_dim[2], b, fill_cov);
+            composite_over(
+                out_r, out_g, out_b, out_a, body_r, body_g, body_b, outer_cov,
+            );
+        }
 
-            let star_d = sd_four_point_star(lx * inv_pulse, ly * inv_pulse, 19.5, 5.4) * pulse;
-            let outer_cov = aa_coverage(star_d - SDF_OUTLINE_WIDTH_PX);
-            if outer_cov > 0.0 {
-                let fill_cov = aa_coverage(star_d);
-                let grad_t = ((lx + ly + 32.0) / 64.0).clamp(0.0, 1.0);
-                let (mut r, mut g, mut b) = if grad_t < 0.5 {
-                    let u = grad_t * 2.0;
-                    (
-                        lerp(GEMINI_CYAN[0], GEMINI_BLUE[0], u),
-                        lerp(GEMINI_CYAN[1], GEMINI_BLUE[1], u),
-                        lerp(GEMINI_CYAN[2], GEMINI_BLUE[2], u),
-                    )
-                } else {
-                    let u = (grad_t - 0.5) * 2.0;
-                    (
-                        lerp(GEMINI_BLUE[0], GEMINI_VIOLET[0], u),
-                        lerp(GEMINI_BLUE[1], GEMINI_VIOLET[1], u),
-                        lerp(GEMINI_BLUE[2], GEMINI_VIOLET[2], u),
-                    )
-                };
-
-                let core_glow = (1.0 - (lx * lx + ly * ly).sqrt() / 12.0).clamp(0.0, 1.0) * 0.42;
-                r = lerp(r, WHITE_COLOR[0], core_glow) * badge.luma_scale;
-                g = lerp(g, WHITE_COLOR[1], core_glow) * badge.luma_scale;
-                b = lerp(b, WHITE_COLOR[2], core_glow) * badge.luma_scale;
-
-                let body_r = lerp(ink_dim[0], r, fill_cov);
-                let body_g = lerp(ink_dim[1], g, fill_cov);
-                let body_b = lerp(ink_dim[2], b, fill_cov);
-                composite_over(
-                    &mut out_r, &mut out_g, &mut out_b, &mut out_a, body_r, body_g, body_b,
-                    outer_cov,
-                );
-            }
-
-            let sx = lx - sparkle_x;
-            let sy = ly - sparkle_y;
-            if sx.abs() <= 7.5 && sy.abs() <= 7.5 {
-                let sp_d = sd_four_point_star(sx, sy, sparkle_r, sparkle_r * 0.28) + 1.9;
-                let sp_outer = aa_coverage(sp_d - 0.9);
-                if sp_outer > 0.0 {
-                    let sp_fill = aa_coverage(sp_d);
-                    let sr = lerp(ink_dim[0], GEMINI_SPARKLE[0] * badge.luma_scale, sp_fill);
-                    let sg = lerp(ink_dim[1], GEMINI_SPARKLE[1] * badge.luma_scale, sp_fill);
-                    let sb = lerp(ink_dim[2], GEMINI_SPARKLE[2] * badge.luma_scale, sp_fill);
-                    composite_over(
-                        &mut out_r, &mut out_g, &mut out_b, &mut out_a, sr, sg, sb, sp_outer,
-                    );
-                }
-            }
-
-            if in_badge_box {
-                composite_pose_badge(
-                    pose,
-                    fx,
-                    fy,
-                    badge.badge_dx,
-                    badge.badge_dy,
-                    badge.z_alpha,
-                    &mut out_r,
-                    &mut out_g,
-                    &mut out_b,
-                    &mut out_a,
-                );
-            }
-
-            if out_a > 0.0 {
-                let off = row_base + px * BGRA_BYTES_PER_PIXEL;
-                bgra[off] = to_u8_channel(out_b);
-                bgra[off + 1] = to_u8_channel(out_g);
-                bgra[off + 2] = to_u8_channel(out_r);
-                bgra[off + 3] = to_u8_channel(out_a * CHANNEL_MAX_F32);
+        let sx = lx - sparkle_x;
+        let sy = ly - sparkle_y;
+        if sx.abs() <= 7.5 && sy.abs() <= 7.5 {
+            let sp_d = sd_four_point_star(sx, sy, sparkle_r, sparkle_r * 0.28) + 1.9;
+            let sp_outer = aa_coverage(sp_d - 0.9);
+            if sp_outer > 0.0 {
+                let sp_fill = aa_coverage(sp_d);
+                let sr = lerp(ink_dim[0], GEMINI_SPARKLE[0] * badge.luma_scale, sp_fill);
+                let sg = lerp(ink_dim[1], GEMINI_SPARKLE[1] * badge.luma_scale, sp_fill);
+                let sb = lerp(ink_dim[2], GEMINI_SPARKLE[2] * badge.luma_scale, sp_fill);
+                composite_over(out_r, out_g, out_b, out_a, sr, sg, sb, sp_outer);
             }
         }
-    }
-    bgra
+    })
 }
 
 /// Renders the emerald/ice geometric hexagonal knot/cube with rotating highlight (`Codex`).
 fn render_codex_knot_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
-    let dim = AGENT_SPRITE_PIXEL_DIM as usize;
-    let mut bgra = vec![0u8; dim * dim * BGRA_BYTES_PER_PIXEL];
     let phase = (frame as f32 / FRAME_COUNT_F32) * TAU;
     let sin_p = phase.sin();
     let cos_p = phase.cos();
     let badge = pose_badge_params(pose, frame);
-    let has_badge = pose != BuddyPose::Typing;
 
     let (dx, dy) = match pose {
         BuddyPose::Typing => (0.0, sin_p * 1.6),
@@ -611,100 +583,62 @@ fn render_codex_knot_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
         INK_COLOR[2] * badge.luma_scale,
     ];
 
-    for py in 0..dim {
-        let fy = py as f32 + 0.5;
-        let row_base = py * dim * BGRA_BYTES_PER_PIXEL;
-        let in_badge_y = has_badge && fy <= BADGE_MAX_Y_PX;
-
-        for px in 0..dim {
-            let fx = px as f32 + 0.5;
-            let lx = fx - cx;
-            let ly = fy - cy;
-            let in_badge_box = in_badge_y && fx >= BADGE_MIN_X_PX;
-
-            if lx.abs() > 24.5 && ly.abs() > 24.5 && !in_badge_box {
-                continue;
-            }
-
-            let mut out_r = 0.0f32;
-            let mut out_g = 0.0f32;
-            let mut out_b = 0.0f32;
-            let mut out_a = 0.0f32;
-
-            let hex_d = sd_regular_hexagon(ly, lx, 16.5) - 2.0;
-            let outer_cov = aa_coverage(hex_d - SDF_OUTLINE_WIDTH_PX);
-            if outer_cov > 0.0 {
-                let fill_cov = aa_coverage(hex_d);
-
-                let (base_r, base_g, base_b) = if ly < -lx.abs() * 0.577 {
-                    (CODEX_ICE[0], CODEX_ICE[1], CODEX_ICE[2])
-                } else if lx < 0.0 {
-                    (CODEX_EMERALD[0], CODEX_EMERALD[1], CODEX_EMERALD[2])
-                } else {
-                    (CODEX_TEAL[0], CODEX_TEAL[1], CODEX_TEAL[2])
-                };
-
-                let beam_proj = lx * cos_p + ly * sin_p;
-                let sheen = (1.0 - (beam_proj - 6.0).abs() / 10.0).clamp(0.0, 1.0) * 0.48;
-                let mut r = lerp(base_r, WHITE_COLOR[0], sheen);
-                let mut g = lerp(base_g, WHITE_COLOR[1], sheen);
-                let mut b = lerp(base_b, WHITE_COLOR[2], sheen);
-
-                let inner_hex = sd_regular_hexagon(ly, lx, 8.2).abs() - 1.3;
-                let spoke_top = sd_segment(lx, ly, 0.0, 0.0, 0.0, 18.0) - 1.15;
-                let spoke_l = sd_segment(lx, ly, 0.0, 0.0, -15.6, -9.0) - 1.15;
-                let spoke_r = sd_segment(lx, ly, 0.0, 0.0, 15.6, -9.0) - 1.15;
-                let knot_groove = inner_hex.min(spoke_top).min(spoke_l).min(spoke_r);
-                let groove_cov = aa_coverage(knot_groove) * fill_cov;
-                if groove_cov > 0.0 {
-                    r = lerp(r, CODEX_DEEP[0], groove_cov * 0.72);
-                    g = lerp(g, CODEX_DEEP[1], groove_cov * 0.72);
-                    b = lerp(b, CODEX_DEEP[2], groove_cov * 0.72);
-                }
-
-                let hub_cov = aa_coverage(sd_circle(lx, ly, 3.6)) * fill_cov;
-                if hub_cov > 0.0 {
-                    r = lerp(r, WHITE_COLOR[0], hub_cov * 0.85);
-                    g = lerp(g, WHITE_COLOR[1], hub_cov * 0.85);
-                    b = lerp(b, WHITE_COLOR[2], hub_cov * 0.85);
-                }
-
-                r *= badge.luma_scale;
-                g *= badge.luma_scale;
-                b *= badge.luma_scale;
-
-                let body_r = lerp(ink_dim[0], r, fill_cov);
-                let body_g = lerp(ink_dim[1], g, fill_cov);
-                let body_b = lerp(ink_dim[2], b, fill_cov);
-                composite_over(
-                    &mut out_r, &mut out_g, &mut out_b, &mut out_a, body_r, body_g, body_b,
-                    outer_cov,
-                );
-            }
-
-            if in_badge_box {
-                composite_pose_badge(
-                    pose,
-                    fx,
-                    fy,
-                    badge.badge_dx,
-                    badge.badge_dy,
-                    badge.z_alpha,
-                    &mut out_r,
-                    &mut out_g,
-                    &mut out_b,
-                    &mut out_a,
-                );
-            }
-
-            if out_a > 0.0 {
-                let off = row_base + px * BGRA_BYTES_PER_PIXEL;
-                bgra[off] = to_u8_channel(out_b);
-                bgra[off + 1] = to_u8_channel(out_g);
-                bgra[off + 2] = to_u8_channel(out_r);
-                bgra[off + 3] = to_u8_channel(out_a * CHANNEL_MAX_F32);
-            }
+    render_bgra64_with_badge(pose, badge, |_, _, fx, fy, out_r, out_g, out_b, out_a| {
+        let lx = fx - cx;
+        let ly = fy - cy;
+        if lx.abs() > CODEX_BBOX_HALF_EXTENT_PX || ly.abs() > CODEX_BBOX_HALF_EXTENT_PX {
+            return;
         }
-    }
-    bgra
+
+        let hex_d = sd_regular_hexagon(ly, lx, 16.5) - 2.0;
+        let outer_cov = aa_coverage(hex_d - OUTLINE_WIDTH_PX);
+        if outer_cov <= 0.0 {
+            return;
+        }
+        let fill_cov = aa_coverage(hex_d);
+
+        let (base_r, base_g, base_b) = if ly < -lx.abs() * HEX_FOLD_TAN {
+            (CODEX_ICE[0], CODEX_ICE[1], CODEX_ICE[2])
+        } else if lx < 0.0 {
+            (CODEX_EMERALD[0], CODEX_EMERALD[1], CODEX_EMERALD[2])
+        } else {
+            (CODEX_TEAL[0], CODEX_TEAL[1], CODEX_TEAL[2])
+        };
+
+        let beam_proj = lx * cos_p + ly * sin_p;
+        let sheen = (1.0 - (beam_proj - 6.0).abs() / 10.0).clamp(0.0, 1.0) * 0.48;
+        let mut r = lerp(base_r, WHITE_COLOR[0], sheen);
+        let mut g = lerp(base_g, WHITE_COLOR[1], sheen);
+        let mut b = lerp(base_b, WHITE_COLOR[2], sheen);
+
+        let inner_hex = sd_regular_hexagon(ly, lx, 8.2).abs() - 1.3;
+        let spoke_top = sd_segment(lx, ly, 0.0, 0.0, 0.0, 18.0) - 1.15;
+        let spoke_l = sd_segment(lx, ly, 0.0, 0.0, -15.6, -9.0) - 1.15;
+        let spoke_r = sd_segment(lx, ly, 0.0, 0.0, 15.6, -9.0) - 1.15;
+        let knot_groove = inner_hex.min(spoke_top).min(spoke_l).min(spoke_r);
+        let groove_cov = aa_coverage(knot_groove) * fill_cov;
+        if groove_cov > 0.0 {
+            r = lerp(r, CODEX_DEEP[0], groove_cov * 0.72);
+            g = lerp(g, CODEX_DEEP[1], groove_cov * 0.72);
+            b = lerp(b, CODEX_DEEP[2], groove_cov * 0.72);
+        }
+
+        let hub_cov = aa_coverage(sd_circle(lx, ly, 3.6)) * fill_cov;
+        if hub_cov > 0.0 {
+            r = lerp(r, WHITE_COLOR[0], hub_cov * 0.85);
+            g = lerp(g, WHITE_COLOR[1], hub_cov * 0.85);
+            b = lerp(b, WHITE_COLOR[2], hub_cov * 0.85);
+        }
+
+        r *= badge.luma_scale;
+        g *= badge.luma_scale;
+        b *= badge.luma_scale;
+
+        let body_r = lerp(ink_dim[0], r, fill_cov);
+        let body_g = lerp(ink_dim[1], g, fill_cov);
+        let body_b = lerp(ink_dim[2], b, fill_cov);
+        composite_over(
+            out_r, out_g, out_b, out_a, body_r, body_g, body_b, outer_cov,
+        );
+    })
 }

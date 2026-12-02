@@ -7,8 +7,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use code_buddy_core::{
-    CoreError, DEFAULT_FALLBACK_LOGIN_SHELL, SessionBackend, SessionId, SessionOutputEvent,
-    SessionProcessLiveness, SessionSpawnConfig, TerminalSize, is_idle_shell_command,
+    CoreError, DEFAULT_FALLBACK_LOGIN_SHELL, INTERACTIVE_SHELL_COMMANDS, SessionBackend, SessionId,
+    SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig, TerminalSize,
+    is_idle_shell_command,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -41,8 +42,6 @@ const OSC7_CWD_FRESHNESS_WINDOW: Duration = Duration::from_secs(10);
 const POSIX_EIO_ERRNO: i32 = 5;
 /// POSIX `ESRCH` (errno 3 on macOS/BSD), returned when signaling an already-exited child process.
 const POSIX_ESRCH_ERRNO: i32 = 3;
-/// Interactive shell executable basenames where `tcgetpgrp == shell_pid` or `pane_current_command` means the prompt is idle.
-const INTERACTIVE_SHELL_NAMES: [&str; 4] = ["zsh", "bash", "fish", "sh"];
 /// Fallback UTF-8 locale applied when both `LANG` and `LC_ALL` are absent (`PROG-051`, `RULE-027`).
 pub(crate) const DEFAULT_UTF8_LANG: &str = "en_US.UTF-8";
 /// Truecolor hint advertised to local shells and isolated `tmux` servers (`PROG-051`, `RULE-027`).
@@ -57,11 +56,6 @@ pub(crate) const SCRUBBED_PARENT_ENV_VARS: [&str; 5] = [
     "TERM_PROGRAM_VERSION",
     "ITERM_SESSION_ID",
 ];
-
-/// Returns `true` when `command` names an idle interactive shell (`zsh`, `bash`, `fish`, `sh`, with optional leading `-` or path).
-pub(crate) fn is_idle_interactive_shell_command(command: &str) -> bool {
-    is_idle_shell_command(command)
-}
 
 /// Shared master PTY handle allowing safe resizing on the main thread and off-thread `tcgetpgrp` probing.
 type SharedMasterPty = Arc<Mutex<Box<dyn MasterPty + Send>>>;
@@ -702,9 +696,13 @@ impl Drop for LocalPtySessionBackend {
 
 /// Output returned by one background local PTY OS probe pass (`tcgetpgrp` + `proc_name` + `proc_pidinfo`).
 struct ProbeResult {
+    /// Session identifier that was probed.
     session_id: SessionId,
+    /// Probed Layer 2 foreground job liveness, when available.
     liveness: Option<SessionProcessLiveness>,
+    /// Probed current working directory, when available and not suppressed by fresh OSC 7.
     cwd: Option<String>,
+    /// Probed foreground process group executable name (`proc_name(tcgetpgrp)`), when available.
     foreground_command: Option<String>,
 }
 
@@ -917,7 +915,7 @@ fn probe_single_pty_target(snapshot: &ProbeSnapshot) -> ProbeResult {
                 }
                 foreground_command
                     .as_deref()
-                    .is_some_and(|name| !is_idle_interactive_shell_command(name))
+                    .is_some_and(|name| !is_idle_shell_command(name))
             })
         } else {
             fg_u32.is_some()
@@ -991,7 +989,7 @@ fn expand_tilde_with_home(raw: &str, home: Option<&str>) -> Result<String, CoreE
 /// Returns `true` when `program` is a known shell invoked interactively (including `-i -c` wrappers) where POSIX job control applies.
 fn is_interactive_shell_invocation(program: &str, args: &[String]) -> bool {
     let basename = program.rsplit('/').next().unwrap_or(program);
-    if !INTERACTIVE_SHELL_NAMES.contains(&basename) {
+    if !INTERACTIVE_SHELL_COMMANDS.contains(&basename) {
         return false;
     }
     let mut has_c_flag = false;

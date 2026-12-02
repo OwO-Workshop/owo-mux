@@ -2046,5 +2046,50 @@ fn remote_tmux_exposes_foreground_command_and_pane_title_on_adoption_and_live_re
             .map(|session| session.detected_agent),
         Some(code_buddy_core::DetectedAgentKind::Shell)
     );
+
+    let mut answered_dead = 0u32;
+    let dead_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dead_deadline {
+        if let Ok(cmd) = conn.recv_command(Duration::from_millis(60)) {
+            answered_dead += 1;
+            let seq = 50 + answered_dead;
+            if cmd.starts_with("list-panes ") {
+                conn.send_wire(&format!(
+                    "%begin 202 {seq} 1\n$0\tcode-buddy\t@0\tclaude[dead]\t%4\t/Volumes/Tabletop\t1\t0\t\t4242\tclaude\t✳ Claude Code\n%end 202 {seq} 1\n"
+                ));
+            } else {
+                conn.send_wire(&format!("%begin 202 {seq} 1\n%end 202 {seq} 1\n"));
+            }
+        }
+        runtime.pump_events_detailed_at(50_000 + u64::from(answered_dead) * 600)?;
+        if runtime
+            .session_backend()
+            .session_foreground_command(adopted_id)
+            .is_none()
+            && runtime
+                .session_backend()
+                .session_pane_title(adopted_id)
+                .is_none()
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        runtime
+            .session_backend()
+            .session_foreground_command(adopted_id),
+        None
+    );
+    assert_eq!(
+        runtime.session_backend().session_pane_title(adopted_id),
+        None
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_id)
+            .map(|session| session.detected_agent),
+        Some(code_buddy_core::DetectedAgentKind::Shell)
+    );
     Ok(())
 }

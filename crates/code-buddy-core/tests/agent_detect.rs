@@ -224,7 +224,7 @@ fn foreground_command_classifier_handles_agents_idle_shells_and_fallthrough_runt
 }
 
 #[test]
-fn title_classifier_detects_agent_titles_and_rejects_repo_and_path_false_positives() {
+fn title_classifier_detects_agent_titles_uses_earliest_match_and_rejects_false_positives() {
     assert_eq!(
         classify_title("✳ Claude Code"),
         Some(DetectedAgentKind::ClaudeCode)
@@ -244,6 +244,10 @@ fn title_classifier_detects_agent_titles_and_rejects_repo_and_path_false_positiv
 
     assert_eq!(
         classify_title("✦ Antigravity"),
+        Some(DetectedAgentKind::GeminiAntigravity)
+    );
+    assert_eq!(
+        classify_title("✦ Antigravity — Fix Claude icon"),
         Some(DetectedAgentKind::GeminiAntigravity)
     );
     assert_eq!(
@@ -316,10 +320,28 @@ fn footer_statusline_piggyback_detects_agents_strictly_on_statusline_rows_withou
     );
     assert_eq!(gemini_scan.telemetry.context_used_percent, Some(22));
 
+    let antigravity_bullet_lines = vec!["Antigravity • 20% used".into()];
+    let antigravity_bullet = parse_footer_telemetry_and_agent(&antigravity_bullet_lines);
+    assert_eq!(
+        antigravity_bullet.detected_agent,
+        Some(DetectedAgentKind::GeminiAntigravity)
+    );
+
+    let antigravity_opus_lines = vec!["Antigravity │ Opus 4.6 │ 22% left".into()];
+    let antigravity_opus = parse_footer_telemetry_and_agent(&antigravity_opus_lines);
+    assert_eq!(
+        antigravity_opus.detected_agent,
+        Some(DetectedAgentKind::GeminiAntigravity)
+    );
+
     let codex_lines = vec!["gpt-5.4 high · 84% left · ~/code-buddy".into()];
     let codex_scan = parse_footer_telemetry_and_agent(&codex_lines);
     assert_eq!(codex_scan.detected_agent, Some(DetectedAgentKind::Codex));
     assert_eq!(codex_scan.telemetry.context_used_percent, Some(16));
+
+    let o4_pipe_lines = vec!["o4-mini | 30% used".into()];
+    let o4_scan = parse_footer_telemetry_and_agent(&o4_pipe_lines);
+    assert_eq!(o4_scan.detected_agent, Some(DetectedAgentKind::Codex));
 
     let prose_doc_lines = vec![
         "Run claude, gemini, agy, or codex in your terminal.".into(),
@@ -342,7 +364,6 @@ fn session_agent_detector_enforces_precedence_fallthrough_and_idle_shell_reset()
     let mut detector = SessionAgentDetector::new();
     assert_eq!(detector.resolve(), DetectedAgentKind::Shell);
 
-    // Signal 3 (footer) < Signal 2 (title) < Signal 1 (command)
     detector.on_foreground_liveness(true);
     assert_eq!(
         detector.on_footer_agent(Some(DetectedAgentKind::Codex)),
@@ -357,7 +378,6 @@ fn session_agent_detector_enforces_precedence_fallthrough_and_idle_shell_reset()
         DetectedAgentKind::GeminiAntigravity
     );
 
-    // Generic runtime or tool subcommand falls through without flickering.
     assert_eq!(
         detector.on_foreground_command(Some("git")),
         DetectedAgentKind::GeminiAntigravity
@@ -371,7 +391,6 @@ fn session_agent_detector_enforces_precedence_fallthrough_and_idle_shell_reset()
         DetectedAgentKind::GeminiAntigravity
     );
 
-    // Signal 0: idle shell reset clears all cached hints -> Shell.
     assert_eq!(
         detector.on_foreground_liveness(false),
         DetectedAgentKind::Shell
@@ -381,7 +400,6 @@ fn session_agent_detector_enforces_precedence_fallthrough_and_idle_shell_reset()
         DetectedAgentKind::Shell
     );
 
-    // Versioned binary (2.1.74) falls through to title/footer cleanly.
     assert_eq!(
         detector.on_foreground_command(Some("2.1.74")),
         DetectedAgentKind::Shell
@@ -414,7 +432,6 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
     );
     let initial_sig = buddies.frame_signature(runtime.controller(), 0);
 
-    // 1. Start Claude under versioned macOS binary `2.1.74` with OSC 2 title.
     runtime.session_backend_mut().set_liveness(
         s1,
         Some(SessionProcessLiveness {
@@ -443,8 +460,6 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
         BuddyIconId::Agent(DetectedAgentKind::ClaudeCode)
     );
 
-    // 2. While Claude runs `git` and then waits idle at its own prompt (foreground_job_active == true),
-    //    it must NOT flicker to Shell, and keeps ClaudeCode even in Snoozing pose!
     runtime
         .session_backend_mut()
         .set_foreground_command(s1, Some("git".into()))?;
@@ -464,7 +479,6 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
         BuddyIconId::Agent(DetectedAgentKind::ClaudeCode)
     );
 
-    // 3. Exit Claude back to idle zsh -> morphs cleanly back to Shell.
     runtime.session_backend_mut().set_liveness(
         s1,
         Some(SessionProcessLiveness {
@@ -481,7 +495,6 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
         Some(DetectedAgentKind::Shell)
     );
 
-    // 4. Launch Codex under `node` and detect via Signal 3 footer statusline piggyback.
     runtime.session_backend_mut().set_liveness(
         s1,
         Some(SessionProcessLiveness {
@@ -502,7 +515,6 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
         Some(DetectedAgentKind::Codex)
     );
 
-    // 5. OSC 133 CommandFinished resets back to Shell.
     runtime
         .session_backend_mut()
         .push_output(s1, b"\x1b]133;D;0\x07".to_vec())?;
@@ -512,7 +524,6 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
         Some(DetectedAgentKind::Shell)
     );
 
-    // 6. Adopted remote tmux pane with `node` + `pane_title = "✦ Antigravity"` detects GeminiAntigravity immediately.
     runtime
         .session_backend_mut()
         .spawn_session(code_buddy_core::SessionSpawnConfig {
@@ -542,7 +553,6 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
         Some(DetectedAgentKind::GeminiAntigravity)
     );
 
-    // 7. Override precedence: CustomGrid > manual pin > auto-detect.
     buddies.set_icon_override(s2, BuddyIconId::Agent(DetectedAgentKind::Codex));
     assert_eq!(
         buddies.project_buddies(runtime.controller(), 0)[1].icon,
@@ -565,7 +575,6 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
         BuddyIconId::Agent(DetectedAgentKind::GeminiAntigravity)
     );
 
-    // 8. Control wire serialization (`list_sessions`, `get_session_status`, `get_state`) exposes `detected_agent`.
     let status_payload = execute_get_session_status(runtime.controller(), &buddies, 0, s2)?;
     assert_eq!(
         status_payload
@@ -656,6 +665,112 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
             .and_then(|o| o.get("detected_agent"))
             .and_then(|v| v.as_str()),
         Some("gemini_antigravity")
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_signal0_resets_resist_stale_pane_title_lagging_liveness_dead_panes_and_post_enter_lag()
+-> TestResult {
+    let mut runtime = build_sim_runtime()?;
+    let s1 = runtime.spawn_local_session("edge-cases".into(), None)?;
+
+    runtime.session_backend_mut().set_liveness(
+        s1,
+        Some(SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+    runtime
+        .session_backend_mut()
+        .set_foreground_command(s1, Some("node".into()))?;
+    runtime
+        .session_backend_mut()
+        .set_pane_title(s1, Some("✳ Claude Code".into()))?;
+    runtime.pump_events_detailed_at(500)?;
+    assert_eq!(
+        runtime.controller().session(s1).map(|s| s.detected_agent),
+        Some(DetectedAgentKind::ClaudeCode)
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(s1, b"\x1b]133;D;0\x07".to_vec())?;
+    runtime.pump_events_detailed_at(600)?;
+    assert_eq!(
+        runtime.controller().session(s1).map(|s| s.detected_agent),
+        Some(DetectedAgentKind::Shell)
+    );
+
+    runtime.pump_events_detailed_at(1_200)?;
+    assert_eq!(
+        runtime.controller().session(s1).map(|s| s.detected_agent),
+        Some(DetectedAgentKind::Shell)
+    );
+
+    runtime.session_backend_mut().set_liveness(
+        s1,
+        Some(SessionProcessLiveness {
+            foreground_job_active: false,
+        }),
+    )?;
+    runtime.pump_events_detailed_at(1_800)?;
+    assert_eq!(
+        runtime.controller().session(s1).map(|s| s.detected_agent),
+        Some(DetectedAgentKind::Shell)
+    );
+
+    runtime.session_backend_mut().set_liveness(
+        s1,
+        Some(SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+    runtime
+        .session_backend_mut()
+        .set_foreground_command(s1, Some("cargo".into()))?;
+    runtime.pump_events_detailed_at(2_400)?;
+    assert_eq!(
+        runtime.controller().session(s1).map(|s| s.detected_agent),
+        Some(DetectedAgentKind::Shell)
+    );
+
+    runtime.session_backend_mut().set_liveness(
+        s1,
+        Some(SessionProcessLiveness {
+            foreground_job_active: false,
+        }),
+    )?;
+    runtime
+        .session_backend_mut()
+        .set_foreground_command(s1, Some("claude".into()))?;
+    runtime.pump_events_detailed_at(3_000)?;
+    assert_eq!(
+        runtime.controller().session(s1).map(|s| s.detected_agent),
+        Some(DetectedAgentKind::Shell)
+    );
+
+    runtime
+        .session_backend_mut()
+        .set_foreground_command(s1, Some("zsh".into()))?;
+    runtime.pump_events_detailed_at(3_600)?;
+    runtime.set_timestamp_ms(3_700);
+    runtime.send_raw_input(s1, b"claude\r")?;
+    runtime
+        .session_backend_mut()
+        .push_output(s1, b"\x1b]2;\xe2\x9c\xb3 Claude Code\x07".to_vec())?;
+    runtime.pump_events_detailed_at(4_200)?;
+    assert_eq!(
+        runtime.controller().session(s1).map(|s| s.detected_agent),
+        Some(DetectedAgentKind::ClaudeCode)
+    );
+
+    runtime.session_backend_mut().push_exit(s1, Some(0))?;
+    let exit_outcome = runtime.pump_events_detailed_at(4_300)?;
+    assert!(exit_outcome.chrome_dirty);
+    assert_eq!(
+        runtime.controller().session(s1).map(|s| s.detected_agent),
+        Some(DetectedAgentKind::Shell)
     );
     Ok(())
 }

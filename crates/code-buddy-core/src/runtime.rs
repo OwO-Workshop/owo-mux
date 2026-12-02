@@ -39,6 +39,9 @@ use crate::tickets::decode_working_directory_path;
 const LIVENESS_POLL_INTERVAL_MS: u64 = 500;
 /// Minimum interval between OS/transport working-directory polls (`proc_pidinfo` / remote `tmux`).
 pub const WORKING_DIRECTORY_POLL_INTERVAL_MS: u64 = 1_000;
+/// Short grace window after pressing Enter during which an unchanged pre-Enter `foreground_job_active == false`
+/// reading does not wipe a freshly emitted OSC 2 agent title before the async probe catches up (`PROG-051`).
+const AGENT_POST_ENTER_LIVENESS_GRACE_MS: u64 = 1_200;
 
 /// Factory function creating a `TerminalBackend` sized to the current viewport.
 pub type TerminalFactory<T> = fn(TerminalSize) -> Result<T, CoreError>;
@@ -85,6 +88,8 @@ where
     reported_focus: HashMap<SessionId, bool>,
     shell_integration_sessions: HashSet<SessionId>,
     last_backend_working_directories: HashMap<SessionId, String>,
+    last_backend_pane_titles: HashMap<SessionId, String>,
+    agent_enter_grace_until_ms: HashMap<SessionId, u64>,
     osc_telemetry: HashMap<SessionId, SessionTelemetry>,
     footer_telemetry: HashMap<SessionId, SessionTelemetry>,
     telemetry_dirty_sessions: HashSet<SessionId>,
@@ -130,6 +135,8 @@ where
             reported_focus: HashMap::new(),
             shell_integration_sessions: HashSet::new(),
             last_backend_working_directories: HashMap::new(),
+            last_backend_pane_titles: HashMap::new(),
+            agent_enter_grace_until_ms: HashMap::new(),
             osc_telemetry: HashMap::new(),
             footer_telemetry: HashMap::new(),
             telemetry_dirty_sessions: HashSet::new(),
@@ -291,6 +298,8 @@ where
         self.reported_focus.remove(&session_id);
         self.shell_integration_sessions.remove(&session_id);
         self.last_backend_working_directories.remove(&session_id);
+        self.last_backend_pane_titles.remove(&session_id);
+        self.agent_enter_grace_until_ms.remove(&session_id);
         self.osc_telemetry.remove(&session_id);
         self.footer_telemetry.remove(&session_id);
         self.telemetry_dirty_sessions.remove(&session_id);
@@ -814,6 +823,7 @@ where
                     self.reported_focus.remove(&session_id);
                     self.idle_shell_sessions.remove(&session_id);
                     self.last_foreground_job_active.remove(&session_id);
+                    self.agent_enter_grace_until_ms.remove(&session_id);
                     if self
                         .pending_cursor_move
                         .as_ref()
@@ -862,6 +872,7 @@ where
                         None => SessionStatus::Error,
                     };
                     self.idle_shell_sessions.remove(&session_id);
+                    self.agent_enter_grace_until_ms.remove(&session_id);
                     if self
                         .pending_cursor_move
                         .as_ref()
@@ -935,6 +946,18 @@ where
         }
     }
 
+    /// Returns `true` when `session_id` still needs a Layer 2 footer scan for either telemetry or Signal 3 agent detection (`RULE-027`).
+    fn needs_footer_scan(&self, session_id: SessionId) -> bool {
+        let osc_complete = self.osc_telemetry.get(&session_id).is_some_and(|osc| {
+            osc.context_used_percent.is_some() && osc.active_subagents.is_some()
+        });
+        let agent_known = self
+            .agent_detectors
+            .get(&session_id)
+            .is_some_and(SessionAgentDetector::has_detected_agent);
+        !(osc_complete && agent_known)
+    }
+
     /// Returns `true` when at least one dirty Session is actually eligible for a Layer 2 footer telemetry scan.
     fn has_actionable_telemetry_dirty(&self) -> bool {
         self.telemetry_dirty_sessions.iter().any(|session_id| {
@@ -943,12 +966,7 @@ where
                     .detectors
                     .get(session_id)
                     .is_some_and(SessionStateDetector::is_exited)
-                && !(self.osc_telemetry.get(session_id).is_some_and(|osc| {
-                    osc.context_used_percent.is_some() && osc.active_subagents.is_some()
-                }) && self
-                    .agent_detectors
-                    .get(session_id)
-                    .is_some_and(SessionAgentDetector::has_detected_agent))
+                && self.needs_footer_scan(*session_id)
                 && self
                     .terminals
                     .get(session_id)
@@ -1431,17 +1449,26 @@ where
             } else {
                 None
             };
+            let in_enter_grace = self
+                .agent_enter_grace_until_ms
+                .get(&session_id)
+                .is_some_and(|&until| now_ms < until);
+            let mut liveness_is_stale_pre_enter_false = false;
             if let Some(liveness) = liveness {
                 let previous_foreground_active = self
                     .last_foreground_job_active
                     .insert(session_id, liveness.foreground_job_active);
                 if liveness.foreground_job_active {
+                    self.agent_enter_grace_until_ms.remove(&session_id);
                     if previous_foreground_active == Some(false)
                         && self.idle_shell_sessions.remove(&session_id)
                     {
                         self.telemetry_dirty_sessions.insert(session_id);
                     }
+                } else if previous_foreground_active == Some(false) && in_enter_grace {
+                    liveness_is_stale_pre_enter_false = true;
                 } else {
+                    self.agent_enter_grace_until_ms.remove(&session_id);
                     self.idle_shell_sessions.insert(session_id);
                     match self.clear_session_telemetry(session_id) {
                         Ok(updated) => changed |= updated,
@@ -1451,23 +1478,53 @@ where
                 }
             }
             if should_poll_liveness {
-                let fg_command = self.session_backend.session_foreground_command(session_id);
-                let pane_title = self.session_backend.session_pane_title(session_id);
-                let detected_agent = {
-                    let detector = self.agent_detectors.entry(session_id).or_default();
-                    if let Some(liveness) = liveness {
-                        let _ = detector.on_foreground_liveness(liveness.foreground_job_active);
+                if liveness.is_some_and(|live| !live.foreground_job_active)
+                    && !liveness_is_stale_pre_enter_false
+                {
+                    match self.reset_session_detected_agent(session_id) {
+                        Ok(updated) => changed |= updated,
+                        Err(err) if first_error.is_none() => first_error = Some(err),
+                        Err(_) => {}
                     }
-                    let _ = detector.on_foreground_command(fg_command.as_deref());
-                    if let Some(title) = pane_title.as_deref() {
-                        let _ = detector.on_title(title);
+                } else if !self.idle_shell_sessions.contains(&session_id) {
+                    let fg_command = self.session_backend.session_foreground_command(session_id);
+                    let pane_title = self.session_backend.session_pane_title(session_id);
+                    let title_changed = match pane_title.as_deref() {
+                        Some(title) => {
+                            let is_new = self
+                                .last_backend_pane_titles
+                                .get(&session_id)
+                                .map(String::as_str)
+                                != Some(title);
+                            if is_new {
+                                self.last_backend_pane_titles
+                                    .insert(session_id, title.to_string());
+                            }
+                            is_new
+                        }
+                        None => {
+                            self.last_backend_pane_titles.remove(&session_id);
+                            false
+                        }
+                    };
+                    let detected_agent = {
+                        let detector = self.agent_detectors.entry(session_id).or_default();
+                        if liveness.is_some_and(|live| live.foreground_job_active) {
+                            let _ = detector.on_foreground_liveness(true);
+                        }
+                        if !liveness_is_stale_pre_enter_false {
+                            let _ = detector.on_foreground_command(fg_command.as_deref());
+                        }
+                        if title_changed && let Some(title) = pane_title.as_deref() {
+                            let _ = detector.on_title(title);
+                        }
+                        detector.resolve()
+                    };
+                    match self.sync_session_detected_agent(session_id, detected_agent) {
+                        Ok(updated) => changed |= updated,
+                        Err(err) if first_error.is_none() => first_error = Some(err),
+                        Err(_) => {}
                     }
-                    detector.resolve()
-                };
-                match self.sync_session_detected_agent(session_id, detected_agent) {
-                    Ok(updated) => changed |= updated,
-                    Err(err) if first_error.is_none() => first_error = Some(err),
-                    Err(_) => {}
                 }
             }
 
@@ -1669,14 +1726,7 @@ where
         {
             return Ok(false);
         }
-        let osc_complete = self.osc_telemetry.get(&session_id).is_some_and(|osc| {
-            osc.context_used_percent.is_some() && osc.active_subagents.is_some()
-        });
-        let agent_known = self
-            .agent_detectors
-            .get(&session_id)
-            .is_some_and(SessionAgentDetector::has_detected_agent);
-        if osc_complete && agent_known {
+        if !self.needs_footer_scan(session_id) {
             self.telemetry_dirty_sessions.remove(&session_id);
             return Ok(false);
         }
@@ -1776,6 +1826,11 @@ where
         self.session_backend.write_input(session_id, bytes)?;
         if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
             self.idle_shell_sessions.remove(&session_id);
+            self.agent_enter_grace_until_ms.insert(
+                session_id,
+                self.last_timestamp_ms
+                    .saturating_add(AGENT_POST_ENTER_LIVENESS_GRACE_MS),
+            );
             let _ = self
                 .agent_detectors
                 .entry(session_id)
@@ -1892,6 +1947,7 @@ where
                 }) => {
                     self.shell_integration_sessions.insert(session_id);
                     self.idle_shell_sessions.insert(session_id);
+                    self.agent_enter_grace_until_ms.remove(&session_id);
                     let telemetry_changed = self.clear_session_telemetry(session_id)?;
                     let agent_changed = self.reset_session_detected_agent(session_id)?;
                     Ok(telemetry_changed || agent_changed)
