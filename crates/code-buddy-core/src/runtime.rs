@@ -18,10 +18,11 @@ use crate::input::{
     encode_primary_screen_cmd_shortcut,
 };
 use crate::prompt_edit::{
-    ClickCursorPlan, PendingCursorMove, PendingCursorResolution, PromptShellState,
-    evaluate_pending_cursor_move, plan_click_cursor_move,
+    ClickCursorPlan, MultiRowDeleteJob, PendingCursorMove, PendingCursorResolution,
+    PromptShellState, SelectionDeletePlan, SelectionDeleteStep, advance_selection_delete,
+    evaluate_pending_cursor_move, plan_click_cursor_move, plan_selection_delete_with_text,
 };
-use crate::selection::TerminalCellPoint;
+use crate::selection::{TerminalCellPoint, TerminalSelection};
 use crate::session_backend::{SessionBackend, SessionOutputEvent, SessionSpawnConfig};
 use crate::state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, SessionStateDetector, status_for_exit_code,
@@ -100,6 +101,7 @@ where
     idle_shell_sessions: HashSet<SessionId>,
     last_foreground_job_active: HashMap<SessionId, bool>,
     pending_cursor_move: Option<PendingCursorMove>,
+    pending_selection_delete: Option<MultiRowDeleteJob>,
     pending_clipboard_write: Option<String>,
     deferred_errors: Vec<CoreError>,
     terminal_factory: TerminalFactory<T>,
@@ -147,6 +149,7 @@ where
             idle_shell_sessions: HashSet::new(),
             last_foreground_job_active: HashMap::new(),
             pending_cursor_move: None,
+            pending_selection_delete: None,
             pending_clipboard_write: None,
             deferred_errors: Vec::new(),
             terminal_factory,
@@ -273,7 +276,7 @@ where
             .insert(session_id, SessionStateDetector::new(self.window_focused));
         self.agent_detectors
             .insert(session_id, SessionAgentDetector::new());
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
         // Isolate background focus-write failures so an unrelated dying PTY never aborts spawn.
         self.reconcile_all_focus_deferred();
         Ok(session_id)
@@ -308,7 +311,7 @@ where
         self.artifact_dirty_sessions.remove(&session_id);
         self.idle_shell_sessions.remove(&session_id);
         self.last_foreground_job_active.remove(&session_id);
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
         let close_result = match self.session_backend.close_session(session_id) {
             Ok(()) | Err(CoreError::UnknownSession(_)) => Ok(()),
             Err(err) => Err(err),
@@ -320,7 +323,7 @@ where
     /// Focuses the given Session and emits DECSET 1004 focus transitions where enabled.
     pub fn focus_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
         self.controller.focus_session(session_id)?;
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
         self.reconcile_all_focus_deferred();
         Ok(())
     }
@@ -340,7 +343,7 @@ where
         one_based_index: usize,
     ) -> Result<SessionId, CoreError> {
         let target_id = self.controller.focus_session_by_number(one_based_index)?;
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
         self.reconcile_all_focus_deferred();
         Ok(target_id)
     }
@@ -348,7 +351,7 @@ where
     /// Advances focus to the next Session (`Cmd+Option+Down`).
     pub fn focus_next_session(&mut self) -> Option<SessionId> {
         let target_id = self.controller.focus_next_session()?;
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
         self.reconcile_all_focus_deferred();
         Some(target_id)
     }
@@ -356,7 +359,7 @@ where
     /// Moves focus to the previous Session (`Cmd+Option+Up`).
     pub fn focus_previous_session(&mut self) -> Option<SessionId> {
         let target_id = self.controller.focus_previous_session()?;
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
         self.reconcile_all_focus_deferred();
         Some(target_id)
     }
@@ -364,7 +367,7 @@ where
     /// Cycles focus to the next Session needing attention (`Cmd+Shift+U`).
     pub fn focus_next_attention_session(&mut self) -> Option<SessionId> {
         let target_id = self.controller.focus_next_attention_session()?;
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
         self.reconcile_all_focus_deferred();
         Some(target_id)
     }
@@ -375,7 +378,7 @@ where
             return Ok(());
         }
         if !focused {
-            self.cancel_pending_cursor_move();
+            self.cancel_pending_prompt_edits();
         }
         self.window_focused = focused;
         self.reconcile_all_focus().map(|_| ())
@@ -420,7 +423,7 @@ where
     /// Focuses the Session linked to `ticket_id`.
     pub fn focus_ticket_session(&mut self, ticket_id: &TicketId) -> Result<SessionId, CoreError> {
         let target_id = self.controller.focus_ticket_session(ticket_id)?;
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
         Ok(target_id)
     }
 
@@ -441,7 +444,7 @@ where
         if self.controller.session(session_id).is_none() {
             return Err(CoreError::UnknownSession(session_id));
         }
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
         let (app_cursor, active_screen_is_alternate) = match self.terminals.get(&session_id) {
             Some(terminal) => (
                 terminal.application_cursor_keys_enabled()?,
@@ -495,7 +498,7 @@ where
 
     /// Scrolls the active Session's terminal viewport.
     pub fn scroll_active_viewport(&mut self, scroll: TerminalScroll) -> Result<(), CoreError> {
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(());
         };
@@ -551,7 +554,7 @@ where
         event: &TerminalMouseEvent,
         surface: TerminalMouseSurface,
     ) -> Result<bool, CoreError> {
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(false);
         };
@@ -575,7 +578,7 @@ where
         surface: TerminalMouseSurface,
         steps: usize,
     ) -> Result<bool, CoreError> {
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
         if steps == 0 {
             return Ok(false);
         }
@@ -598,7 +601,7 @@ where
     ///
     /// Returns `Ok(true)` when `ALT_SCROLL` handled the scroll and wrote arrow bytes to the active PTY.
     pub fn send_alt_scroll_to_active(&mut self, delta_lines: isize) -> Result<bool, CoreError> {
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(false);
         };
@@ -630,6 +633,101 @@ where
         self.pending_cursor_move = None;
     }
 
+    /// Returns `true` when a 3-phase closed-loop multi-row selection delete is awaiting the next PTY redraw.
+    pub const fn has_pending_selection_delete(&self) -> bool {
+        self.pending_selection_delete.is_some()
+    }
+
+    /// Cancels any in-flight 3-phase multi-row selection delete immediately without writing to the PTY.
+    pub fn cancel_pending_selection_delete(&mut self) {
+        self.pending_selection_delete = None;
+    }
+
+    /// Cancels every in-flight prompt-editing state machine (2-phase cursor move and 3-phase selection delete).
+    pub fn cancel_pending_prompt_edits(&mut self) {
+        self.pending_cursor_move = None;
+        self.pending_selection_delete = None;
+    }
+
+    /// Cancels any in-flight prompt-editing state machine owned by `session_id` (`RULE-027`).
+    fn cancel_pending_prompt_edits_for_session(&mut self, session_id: SessionId) {
+        if self
+            .pending_cursor_move
+            .as_ref()
+            .is_some_and(|pending| pending.session_id == session_id)
+        {
+            self.cancel_pending_cursor_move();
+        }
+        if self
+            .pending_selection_delete
+            .as_ref()
+            .is_some_and(|pending| pending.session_id == session_id)
+        {
+            self.cancel_pending_selection_delete();
+        }
+    }
+
+    /// Plans and executes an atomic single-line or 3-phase closed-loop multi-row selection delete for the active Session.
+    ///
+    /// Returns `Ok(true)` when the selection lay safely inside an editable prompt and initial bytes were written,
+    /// or `Ok(false)` when refused (read-only output, collapsed paste/image chip, unsafe terminal mode, or step cap exceeded).
+    pub fn delete_active_selection(
+        &mut self,
+        selection: &TerminalSelection,
+        snapshot: &TerminalSnapshot,
+    ) -> Result<bool, CoreError> {
+        Ok(self.cut_active_selection(selection, snapshot)?.is_some())
+    }
+
+    /// Plans and executes a `Cmd+X` cut on the active Session's selection, returning the exact clamped editable text
+    /// that was deleted (or `Ok(None)` as a strict no-op when deletion is refused).
+    pub fn cut_active_selection(
+        &mut self,
+        selection: &TerminalSelection,
+        snapshot: &TerminalSnapshot,
+    ) -> Result<Option<String>, CoreError> {
+        self.cancel_pending_prompt_edits();
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(None);
+        };
+        let Some(terminal) = self.terminals.get(&active_id) else {
+            return Ok(None);
+        };
+        let shell_state = PromptShellState {
+            shell_integration_active: self.shell_integration_sessions.contains(&active_id),
+            cursor_at_prompt: terminal.cursor_at_prompt()?,
+        };
+        let context = build_click_cursor_context(terminal)?;
+        let Some((plan, cut_text)) = plan_selection_delete_with_text(
+            active_id,
+            snapshot,
+            selection,
+            context,
+            shell_state,
+            self.last_timestamp_ms,
+        ) else {
+            return Ok(None);
+        };
+        match plan {
+            SelectionDeletePlan::Immediate(bytes) => {
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                self.session_backend.write_input(active_id, &bytes)?;
+                Ok(Some(cut_text))
+            }
+            SelectionDeletePlan::ClosedLoop(job) => {
+                if job.initial_bytes.is_empty() {
+                    return Ok(None);
+                }
+                self.session_backend
+                    .write_input(active_id, &job.initial_bytes)?;
+                self.pending_selection_delete = Some(job);
+                Ok(Some(cut_text))
+            }
+        }
+    }
+
     /// Synthesizes safe immediate or 2-phase cursor-movement arrows for a click inside the active Session's prompt region.
     ///
     /// Supports Layer 1 (OSC 133), Layer 2 (verified TUI prompt box with located hardware or unique
@@ -642,7 +740,7 @@ where
         snapshot: &TerminalSnapshot,
         trigger: ClickCursorTrigger,
     ) -> Result<bool, CoreError> {
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
         let Some(active_id) = self.controller.active_session_id() else {
             return Ok(false);
         };
@@ -693,7 +791,7 @@ where
         if self.viewport_size == new_size {
             return Ok(());
         }
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
 
         let session_ids: Vec<SessionId> = self
             .controller
@@ -824,13 +922,7 @@ where
                     self.idle_shell_sessions.remove(&session_id);
                     self.last_foreground_job_active.remove(&session_id);
                     self.agent_enter_grace_until_ms.remove(&session_id);
-                    if self
-                        .pending_cursor_move
-                        .as_ref()
-                        .is_some_and(|pending| pending.session_id == session_id)
-                    {
-                        self.cancel_pending_cursor_move();
-                    }
+                    self.cancel_pending_prompt_edits_for_session(session_id);
                     let telemetry_result = self.clear_session_telemetry(session_id);
                     let agent_result = self.reset_session_detected_agent(session_id);
                     let status_result = self.sync_session_status(session_id, status);
@@ -873,13 +965,7 @@ where
                     };
                     self.idle_shell_sessions.remove(&session_id);
                     self.agent_enter_grace_until_ms.remove(&session_id);
-                    if self
-                        .pending_cursor_move
-                        .as_ref()
-                        .is_some_and(|pending| pending.session_id == session_id)
-                    {
-                        self.cancel_pending_cursor_move();
-                    }
+                    self.cancel_pending_prompt_edits_for_session(session_id);
                     let _ = self.clear_session_telemetry(session_id);
                     let _ = self.reset_session_detected_agent(session_id);
                     let _ = self.sync_session_status(session_id, status);
@@ -901,6 +987,12 @@ where
 
         match self.advance_pending_cursor_move(&modified_sessions, now_ms) {
             Ok(wrote_phase2) => outcome.active_terminal_dirty |= wrote_phase2,
+            Err(err) if first_error.is_none() => first_error = Some(err),
+            Err(_) => {}
+        }
+
+        match self.advance_pending_selection_delete(&modified_sessions, now_ms) {
+            Ok(wrote_step) => outcome.active_terminal_dirty |= wrote_step,
             Err(err) if first_error.is_none() => first_error = Some(err),
             Err(_) => {}
         }
@@ -1002,7 +1094,7 @@ where
     }
 
     /// Returns the earliest monotonic millisecond timestamp when any silence-debounce, dirty footer telemetry,
-    /// active wrapped-artifact, or pending cursor-move timer becomes due.
+    /// active wrapped-artifact, pending cursor-move, or pending selection-delete timer becomes due.
     pub fn next_timer_deadline_ms(&self, now_ms: u64) -> Option<u64> {
         let mut earliest: Option<u64> = None;
 
@@ -1039,6 +1131,14 @@ where
             earliest = Some(match earliest {
                 Some(current) => current.min(pending.deadline_ms),
                 None => pending.deadline_ms,
+            });
+        }
+
+        if let Some(pending) = &self.pending_selection_delete {
+            let next_deadline = pending.next_deadline_ms();
+            earliest = Some(match earliest {
+                Some(current) => current.min(next_deadline),
+                None => next_deadline,
             });
         }
 
@@ -1088,6 +1188,51 @@ where
                 self.cancel_pending_cursor_move();
                 Ok(false)
             }
+        }
+    }
+
+    /// Advances an in-flight 3-phase multi-row selection delete once its Session redraws, expiring or aborting safely on divergence.
+    fn advance_pending_selection_delete(
+        &mut self,
+        modified_sessions: &[SessionId],
+        now_ms: u64,
+    ) -> Result<bool, CoreError> {
+        let Some(job_ref) = self.pending_selection_delete.as_ref() else {
+            return Ok(false);
+        };
+        if now_ms >= job_ref.deadline_ms
+            || self.controller.active_session_id() != Some(job_ref.session_id)
+        {
+            self.cancel_pending_selection_delete();
+            return Ok(false);
+        }
+        if !modified_sessions.contains(&job_ref.session_id) && !job_ref.is_settle_due(now_ms) {
+            return Ok(false);
+        }
+
+        let Some(mut job) = self.pending_selection_delete.take() else {
+            return Ok(false);
+        };
+        let Some(terminal) = self.terminals.get_mut(&job.session_id) else {
+            return Ok(false);
+        };
+        let context = build_click_cursor_context(terminal)?;
+        let snapshot = terminal.snapshot_shared()?;
+        match advance_selection_delete(&mut job, &snapshot, context, now_ms) {
+            SelectionDeleteStep::WriteBytes(bytes) => {
+                if bytes.is_empty() {
+                    self.pending_selection_delete = Some(job);
+                    return Ok(false);
+                }
+                self.session_backend.write_input(job.session_id, &bytes)?;
+                self.pending_selection_delete = Some(job);
+                Ok(true)
+            }
+            SelectionDeleteStep::Waiting => {
+                self.pending_selection_delete = Some(job);
+                Ok(false)
+            }
+            SelectionDeleteStep::Complete | SelectionDeleteStep::Abort => Ok(false),
         }
     }
 
@@ -1822,7 +1967,7 @@ where
 
     /// Writes raw user bytes to `session_id`, snapping scrollback to the live prompt and clearing `NeedsAttention`.
     fn write_user_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
-        self.cancel_pending_cursor_move();
+        self.cancel_pending_prompt_edits();
         self.session_backend.write_input(session_id, bytes)?;
         if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
             self.idle_shell_sessions.remove(&session_id);

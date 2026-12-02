@@ -5034,6 +5034,89 @@ impl CockpitShell {
         }
     }
 
+    /// Shared executor for editable terminal selection deletion (`Backspace`/`Delete`) and cut (`Cmd+X`) (`RULE-027`).
+    ///
+    /// Returns `true` when the keystroke was handled (either deleted/cut or surfaced an error) and `false` when
+    /// deletion was refused so `Backspace`/`Delete` can fall through to normal single-key PTY input.
+    fn execute_selected_terminal_delete(
+        &mut self,
+        copy_to_clipboard: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let closed_menu = self.terminal_selection.dismiss_context_menu();
+        if self.command_palette.is_some()
+            || self.kanban_modal.is_visible()
+            || self.keep_alive_popover_open
+            || self.sidebar_context_menu.is_some()
+            || self.buddy_picker.is_some()
+            || (self.is_tickets_visible() && self.tickets.has_open_dispatch_launcher())
+        {
+            if closed_menu {
+                cx.notify();
+            }
+            return false;
+        }
+        let active_id = self.runtime.controller().active_session_id();
+        let Some(selection) = self.terminal_selection.selection_for(active_id) else {
+            if closed_menu {
+                cx.notify();
+            }
+            return false;
+        };
+        if !self.ensure_fresh_snapshot() {
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
+        let Some(snapshot) = self.cached_snapshot.clone() else {
+            if closed_menu {
+                cx.notify();
+            }
+            return false;
+        };
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
+        match self.runtime.cut_active_selection(&selection, &snapshot) {
+            Ok(Some(cut_text)) => {
+                if copy_to_clipboard {
+                    self.copy_text_to_clipboard(cut_text, cx);
+                }
+                self.last_error = None;
+                self.snapshot_dirty = true;
+                self.terminal_selection.clear();
+                if self.runtime.has_pending_selection_delete() {
+                    self.reschedule_deadline_timer_if_sooner(cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+            Ok(None) => {
+                if closed_menu {
+                    cx.notify();
+                }
+                false
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.stop_propagation();
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    /// Attempts to delete the active editable terminal selection (`Backspace` / `Delete`), returning `true` if handled
+    /// or `false` to fall through to normal single-key PTY input when refused (read-only output, collapsed chips, etc.).
+    fn try_delete_selected_terminal_text(&mut self, cx: &mut Context<Self>) -> bool {
+        self.execute_selected_terminal_delete(false, cx)
+    }
+
+    /// Cuts the active editable terminal selection (`Cmd+X`): copies the exact clamped editable text to the clipboard
+    /// and deletes the range, remaining a strict no-op on read-only output, collapsed chips, or refused modes.
+    fn cut_selected_terminal_text(&mut self, cx: &mut Context<Self>) {
+        let _ = self.execute_selected_terminal_delete(true, cx);
+    }
+
     /// Copies the active selection when non-empty, otherwise copies the trimmed visible terminal screen (`Cmd+Shift+C`).
     fn copy_visible_or_selected_terminal_text(&mut self, cx: &mut Context<Self>) {
         let active_selection = self
@@ -5103,7 +5186,7 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
-        self.runtime.cancel_pending_cursor_move();
+        self.runtime.cancel_pending_prompt_edits();
         let active_id = self.runtime.controller().active_session_id();
         let had_open_overlay = self.has_open_overlay(active_id);
         let had_dismissible_state = had_open_overlay
@@ -5210,7 +5293,7 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
-        self.runtime.cancel_pending_cursor_move();
+        self.runtime.cancel_pending_prompt_edits();
         let active_id = self.runtime.controller().active_session_id();
         let had_open_overlay = self.has_open_overlay(active_id);
         self.focus_terminal_from_pointer(window, cx);
@@ -5235,7 +5318,7 @@ impl CockpitShell {
         if cx.has_active_drag() {
             return;
         }
-        self.runtime.cancel_pending_cursor_move();
+        self.runtime.cancel_pending_prompt_edits();
         let active_id = self.runtime.controller().active_session_id();
         let had_open_overlay = self.has_open_overlay(active_id);
         self.focus_terminal_from_pointer(window, cx);
@@ -5830,7 +5913,7 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.runtime.cancel_pending_cursor_move();
+        self.runtime.cancel_pending_prompt_edits();
         if self.command_palette.is_some() {
             self.handle_command_palette_key_down(event, window, cx);
             return;
@@ -6048,6 +6131,9 @@ impl CockpitShell {
             key_char: keystroke.key_char.clone(),
             modifiers: to_key_modifiers(modifiers),
         };
+        if is_selection_delete_key(&input) && self.try_delete_selected_terminal_text(cx) {
+            return;
+        }
         self.send_terminal_key_input(&input, cx);
     }
 
@@ -6208,6 +6294,7 @@ impl CockpitShell {
                         cx.notify();
                     }
                 }
+                PlainCommandShortcut::Cut => self.cut_selected_terminal_text(cx),
                 PlainCommandShortcut::Paste => self.paste_clipboard_to_active(cx),
             }
             return true;
@@ -6219,7 +6306,7 @@ impl CockpitShell {
     /// Routes discrete line or smooth pixel scroll-wheel events to TUI wheel reporting (`64`/`65`),
     /// `DECSET 1007` (`ALT_SCROLL`) Up/Down arrows on the alternate screen, or local viewport scrollback.
     fn handle_scroll_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
-        self.runtime.cancel_pending_cursor_move();
+        self.runtime.cancel_pending_prompt_edits();
         let delta_lines = match event.delta {
             ScrollDelta::Lines(point) => {
                 self.scroll_pixel_remainder = 0.0;
@@ -6900,6 +6987,7 @@ impl CockpitShell {
 
     /// Smoothly zooms the 4-column Tickets Kanban board out from the Tickets drawer, occluding both native `WKWebView`s.
     pub(crate) fn open_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.runtime.cancel_pending_prompt_edits();
         self.command_palette = None;
         self.dismiss_transient_overlays();
         self.artifact_input.blur();
@@ -7037,6 +7125,7 @@ impl CockpitShell {
 
     /// Opens the Cmd+K Command Palette, occludes native `WKWebView`s non-destructively, and launches off-thread file indexing with stale-while-revalidate caching.
     pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.runtime.cancel_pending_prompt_edits();
         let closed_kanban = self.kanban_modal.is_visible();
         if closed_kanban {
             self.kanban_modal = KanbanModalState::Closed;
@@ -8179,7 +8268,7 @@ impl Render for CockpitShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, _window, cx| {
-                    shell.runtime.cancel_pending_cursor_move();
+                    shell.runtime.cancel_pending_prompt_edits();
                     let mut changed = false;
                     if shell.keep_alive_popover_open {
                         shell.keep_alive_popover_open = false;
@@ -8209,7 +8298,7 @@ impl Render for CockpitShell {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|shell, _, _window, cx| {
-                    shell.runtime.cancel_pending_cursor_move();
+                    shell.runtime.cancel_pending_prompt_edits();
                     let mut changed = false;
                     if shell.terminal_selection.dismiss_context_menu() {
                         changed = true;
@@ -8657,6 +8746,8 @@ enum PlainCommandShortcut {
     SelectAll,
     /// Copies the active terminal selection (`Cmd+C`).
     Copy,
+    /// Cuts the active editable terminal prompt selection (`Cmd+X`); no-op on read-only output.
+    Cut,
     /// Pastes clipboard text into the active terminal (`Cmd+V`).
     Paste,
 }
@@ -8675,9 +8766,19 @@ fn resolve_plain_command_shortcut(
         "b" => Some(PlainCommandShortcut::ToggleRightDrawer),
         "a" => Some(PlainCommandShortcut::SelectAll),
         "c" => Some(PlainCommandShortcut::Copy),
+        "x" => Some(PlainCommandShortcut::Cut),
         "v" => Some(PlainCommandShortcut::Paste),
         _ => None,
     }
+}
+
+/// Returns `true` strictly for unmodified `Backspace` or unmodified `Delete` so normal typing after `Cmd+C` never deletes selections.
+fn is_selection_delete_key(input: &TerminalKeyInput) -> bool {
+    !input.modifiers.platform
+        && !input.modifiers.control
+        && !input.modifiers.alt
+        && !input.modifiers.shift
+        && matches!(input.key.as_str(), "backspace" | "delete")
 }
 
 /// Returns `true` when a `Cmd`-modified keystroke should pass through to global macOS GPUI bindings while the Kanban modal is open (plain `Cmd+Q`).
@@ -9947,9 +10048,43 @@ mod tests {
             Some(PlainCommandShortcut::Copy)
         );
         assert_eq!(
+            resolve_plain_command_shortcut("x", cmd_only),
+            Some(PlainCommandShortcut::Cut)
+        );
+        assert_eq!(
             resolve_plain_command_shortcut("v", cmd_only),
             Some(PlainCommandShortcut::Paste)
         );
+
+        assert!(is_selection_delete_key(&TerminalKeyInput {
+            key: "backspace".into(),
+            key_char: None,
+            modifiers: key_modifiers(false, false, false, false),
+        }));
+        assert!(is_selection_delete_key(&TerminalKeyInput {
+            key: "delete".into(),
+            key_char: None,
+            modifiers: key_modifiers(false, false, false, false),
+        }));
+        for (key, mods) in [
+            ("backspace", key_modifiers(true, false, false, false)),
+            ("backspace", key_modifiers(false, true, false, false)),
+            ("backspace", key_modifiers(false, false, true, false)),
+            ("backspace", key_modifiers(false, false, false, true)),
+            ("delete", key_modifiers(true, false, false, false)),
+            ("delete", key_modifiers(false, false, false, true)),
+            ("a", key_modifiers(false, false, false, false)),
+            ("x", key_modifiers(true, false, false, false)),
+        ] {
+            assert!(
+                !is_selection_delete_key(&TerminalKeyInput {
+                    key: key.into(),
+                    key_char: None,
+                    modifiers: mods,
+                }),
+                "unexpected selection-delete trigger for {key} {mods:?}"
+            );
+        }
 
         assert_eq!(
             resolve_plain_command_shortcut("n", key_modifiers(true, true, false, false)),
