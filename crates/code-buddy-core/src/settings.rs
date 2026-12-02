@@ -1,0 +1,284 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use crate::icon_packs::IconPackId;
+use crate::json::{JsonValue, parse_json};
+use crate::session_persistence::write_text_file_atomic;
+use crate::theme::ThemePreset;
+
+/// Relative path under `$HOME` for the persisted application settings file on macOS.
+pub const DEFAULT_SETTINGS_RELATIVE_PATH: &str =
+    "Library/Application Support/code-buddy/settings.json";
+/// Current schema version written to and accepted from `settings.json`.
+pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+
+/// Preferred Left Sessions Sidebar layout mode persisted in `settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DefaultSidebarMode {
+    /// Full-width Sessions rail with titles, metadata, and optional inline Buddies.
+    #[default]
+    Expanded,
+    /// Compact icon-only Sessions rail mode.
+    Condensed,
+    /// Left Sessions Sidebar hidden on startup (restorable via the floating chip or `Cmd+\`).
+    Hidden,
+}
+
+impl DefaultSidebarMode {
+    /// Canonical ordered list of all selectable default Sidebar modes.
+    pub const ALL: [Self; 3] = [Self::Expanded, Self::Condensed, Self::Hidden];
+
+    /// Stable lowercase wire identifier persisted in `settings.json`.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Expanded => "expanded",
+            Self::Condensed => "condensed",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    /// Human-readable segmented-control label rendered in the Settings window.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Expanded => "Expanded",
+            Self::Condensed => "Condensed",
+            Self::Hidden => "Hidden",
+        }
+    }
+
+    /// Returns whether the Left Sessions Sidebar panel is visible under this mode.
+    pub const fn is_sidebar_visible(self) -> bool {
+        match self {
+            Self::Expanded | Self::Condensed => true,
+            Self::Hidden => false,
+        }
+    }
+
+    /// Parses a case-insensitive persisted Sidebar mode identifier.
+    pub fn parse(raw: &str) -> Result<Self, SettingsPersistenceError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "expanded" => Ok(Self::Expanded),
+            "condensed" => Ok(Self::Condensed),
+            "hidden" => Ok(Self::Hidden),
+            _ => Err(SettingsPersistenceError::Parse(format!(
+                "unknown default_sidebar_mode `{raw}` (expected expanded, condensed, or hidden)"
+            ))),
+        }
+    }
+}
+
+/// User-configured application preferences persisted atomically to `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSettings {
+    /// Active workspace-wide Buddy Icon Pack applied to non-overridden Sessions.
+    pub icon_pack: IconPackId,
+    /// Active cockpit color Theme Preset applied to both main and Settings windows.
+    pub theme_preset: ThemePreset,
+    /// Whether inline animated Buddy sprites are displayed beside Sidebar Session rows.
+    pub show_inline_buddies: bool,
+    /// Preferred initial Left Sessions Sidebar display mode (`Expanded`, `Condensed`, or `Hidden`).
+    pub default_sidebar_mode: DefaultSidebarMode,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            icon_pack: IconPackId::default(),
+            theme_preset: ThemePreset::default(),
+            show_inline_buddies: true,
+            default_sidebar_mode: DefaultSidebarMode::default(),
+        }
+    }
+}
+
+/// Typed domain errors returned while loading, parsing, or atomically saving `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsPersistenceError {
+    /// Input JSON was malformed or violated the `settings.json` schema.
+    Parse(String),
+    /// Schema `version` number is not supported by this build.
+    UnsupportedVersion(u64),
+    /// Filesystem I/O failed while reading or atomically writing `settings.json`.
+    Io {
+        /// Short operation label identifying which filesystem step failed.
+        context: String,
+        /// Underlying OS error string captured for user/log display.
+        message: String,
+    },
+}
+
+impl SettingsPersistenceError {
+    /// Constructs an `Io` error from a step label and underlying `std::io::Error`.
+    fn io(context: impl Into<String>, err: &std::io::Error) -> Self {
+        Self::Io {
+            context: context.into(),
+            message: err.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for SettingsPersistenceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(message) => write!(f, "invalid settings.json: {message}"),
+            Self::UnsupportedVersion(version) => {
+                write!(f, "unsupported settings.json schema version {version}")
+            }
+            Self::Io { context, message } => {
+                write!(f, "settings.json I/O failed ({context}): {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SettingsPersistenceError {}
+
+/// Computes the canonical macOS Application Support path for `settings.json` under `home_dir`.
+pub fn default_settings_path(home_dir: &Path) -> PathBuf {
+    home_dir.join(DEFAULT_SETTINGS_RELATIVE_PATH)
+}
+
+/// Serializes `settings` into compact RFC 8259 JSON with a trailing newline.
+pub fn serialize_app_settings(settings: &AppSettings) -> String {
+    let mut root = BTreeMap::new();
+    root.insert(
+        "version".into(),
+        JsonValue::Integer(i64::from(SETTINGS_SCHEMA_VERSION)),
+    );
+    root.insert(
+        "icon_pack".into(),
+        JsonValue::String(settings.icon_pack.slug().to_string()),
+    );
+    root.insert(
+        "theme_preset".into(),
+        JsonValue::String(settings.theme_preset.as_str().to_string()),
+    );
+    root.insert(
+        "show_inline_buddies".into(),
+        JsonValue::Bool(settings.show_inline_buddies),
+    );
+    root.insert(
+        "default_sidebar_mode".into(),
+        JsonValue::String(settings.default_sidebar_mode.slug().to_string()),
+    );
+    let mut serialized = JsonValue::Object(root).to_json_string();
+    serialized.push('\n');
+    serialized
+}
+
+/// Parses and validates a `settings.json` document into `AppSettings`.
+///
+/// Unknown root keys are ignored for forward compatibility and omitted or `null` fields fall back
+/// to `AppSettings::default()`, while wrong types or unrecognized values return typed errors.
+pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenceError> {
+    let parsed =
+        parse_json(input).map_err(|err| SettingsPersistenceError::Parse(err.to_string()))?;
+    let Some(root) = parsed.as_object() else {
+        return Err(SettingsPersistenceError::Parse(
+            "root value must be a JSON object".into(),
+        ));
+    };
+
+    let version = root
+        .get("version")
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| {
+            SettingsPersistenceError::Parse("missing or invalid integer `version` field".into())
+        })?;
+    if version != u64::from(SETTINGS_SCHEMA_VERSION) {
+        return Err(SettingsPersistenceError::UnsupportedVersion(version));
+    }
+
+    let defaults = AppSettings::default();
+
+    let icon_pack = match root.get("icon_pack") {
+        None | Some(JsonValue::Null) => defaults.icon_pack,
+        Some(JsonValue::String(raw)) => IconPackId::parse(raw)
+            .map_err(|err| SettingsPersistenceError::Parse(err.to_string()))?,
+        Some(_) => {
+            return Err(SettingsPersistenceError::Parse(
+                "`icon_pack` must be a string or null".into(),
+            ));
+        }
+    };
+
+    let theme_preset = match root.get("theme_preset") {
+        None | Some(JsonValue::Null) => defaults.theme_preset,
+        Some(JsonValue::String(raw)) => ThemePreset::parse(raw)
+            .map_err(|err| SettingsPersistenceError::Parse(err.to_string()))?,
+        Some(_) => {
+            return Err(SettingsPersistenceError::Parse(
+                "`theme_preset` must be a string or null".into(),
+            ));
+        }
+    };
+
+    let show_inline_buddies = match root.get("show_inline_buddies") {
+        None | Some(JsonValue::Null) => defaults.show_inline_buddies,
+        Some(JsonValue::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(SettingsPersistenceError::Parse(
+                "`show_inline_buddies` must be a boolean or null".into(),
+            ));
+        }
+    };
+
+    let default_sidebar_mode = match root.get("default_sidebar_mode") {
+        None | Some(JsonValue::Null) => defaults.default_sidebar_mode,
+        Some(JsonValue::String(raw)) => DefaultSidebarMode::parse(raw)?,
+        Some(_) => {
+            return Err(SettingsPersistenceError::Parse(
+                "`default_sidebar_mode` must be a string or null".into(),
+            ));
+        }
+    };
+
+    Ok(AppSettings {
+        icon_pack,
+        theme_preset,
+        show_inline_buddies,
+        default_sidebar_mode,
+    })
+}
+
+/// Loads and parses `settings.json`, returning `Ok(None)` when the file does not exist (`PROG-074`).
+pub fn load_app_settings(path: &Path) -> Result<Option<AppSettings>, SettingsPersistenceError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(SettingsPersistenceError::io(
+                format!("read {}", path.display()),
+                &err,
+            ));
+        }
+    };
+    parse_app_settings(&raw).map(Some)
+}
+
+/// Loads `settings.json` with graceful fallback to `AppSettings::default()` on missing or corrupt files (`PROG-074`).
+///
+/// Missing files return `(AppSettings::default(), None)`; unreadable, corrupt, or unsupported files
+/// return `(AppSettings::default(), Some(error))` so callers can log the warning without failing startup.
+pub fn load_app_settings_or_default(
+    path: &Path,
+) -> (AppSettings, Option<SettingsPersistenceError>) {
+    match load_app_settings(path) {
+        Ok(Some(settings)) => (settings, None),
+        Ok(None) => (AppSettings::default(), None),
+        Err(err) => (AppSettings::default(), Some(err)),
+    }
+}
+
+/// Writes `settings` atomically to `path` via a same-directory temporary file (`0o600`), `sync_all`, and `rename`.
+pub fn save_app_settings_atomic(
+    path: &Path,
+    settings: &AppSettings,
+) -> Result<(), SettingsPersistenceError> {
+    let payload = serialize_app_settings(settings);
+    write_text_file_atomic(path, &payload)
+        .map_err(|(context, err)| SettingsPersistenceError::io(context, &err))
+}

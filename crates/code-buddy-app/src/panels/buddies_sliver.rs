@@ -384,7 +384,7 @@ pub(crate) struct KeepAlivePanelProps<'a> {
 }
 
 /// Resolves and pre-warms any registered pack's BGRA8 `RenderImage` frame into a synchronous GPUI `ImageSource::Render` (`RULE-027`).
-fn resolve_icon_sprite_source(
+pub(crate) fn resolve_icon_sprite_source(
     icon: BuddyIconId,
     pose: BuddyPose,
     frame_index: usize,

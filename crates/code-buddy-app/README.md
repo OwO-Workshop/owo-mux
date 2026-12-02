@@ -31,6 +31,7 @@ Native macOS Apple Silicon GPUI desktop shell (full-height Terminal, Left Sideba
 - `Cmd+C` / `Cmd+Shift+C` / `Cmd+V` — copy active terminal selection / copy selection or full visible screen / paste (with bracketed paste)
 - `Cmd+Backspace` / `Cmd+Delete` / `Cmd+Left` / `Cmd+Right` — primary-screen line-editing shortcuts (`Ctrl+U` / `Ctrl+K` / `Ctrl+A` / `Ctrl+E`; ignored on alternate screen)
 - `Cmd+Click` — open safe `http(s)://` URL or OSC 8 hyperlink under the terminal cursor
+- `Cmd+,` — open or focus the native macOS Settings window (`Esc` / `Cmd+W` closes Settings without quitting)
 - `Cmd+Q` — quit Code Buddy
 
 ## Running locally
