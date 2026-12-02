@@ -3,7 +3,7 @@
 use code_buddy_core::{
     CockpitRuntime, CoreError, Host, HostId, KeyModifiers, SessionBackend, SessionId,
     SessionStatus, SimSessionBackend, SimTerminalBackend, TerminalKeyInput, TerminalSize,
-    WORKING_DIRECTORY_POLL_INTERVAL_MS,
+    WORKING_DIRECTORY_POLL_INTERVAL_MS, compute_redraw_bounce_size,
 };
 
 type SimRuntime = CockpitRuntime<SimSessionBackend, SimTerminalBackend>;
@@ -820,5 +820,88 @@ fn set_timestamp_ms_anchors_user_input_and_scrolled_up_telemetry_skips_timer_dea
         runtime.next_timer_deadline_ms(60_000).is_some(),
         "scrolling back to bottom must re-enable the pending dirty footer telemetry deadline"
     );
+    Ok(())
+}
+
+#[test]
+fn compute_redraw_bounce_size_handles_standard_and_ultra_narrow_terminals_safely()
+-> Result<(), CoreError> {
+    let standard = TerminalSize::new(100, 32, 8, 19)?;
+    let standard_bounce = compute_redraw_bounce_size(standard);
+    assert_eq!(standard_bounce, Some(TerminalSize::new(99, 32, 8, 19)?));
+
+    let min_col_bounce = TerminalSize::new(3, 24, 8, 19)?;
+    assert_eq!(
+        compute_redraw_bounce_size(min_col_bounce),
+        Some(TerminalSize::new(2, 24, 8, 19)?)
+    );
+
+    let narrow_tall = TerminalSize::new(2, 24, 8, 19)?;
+    assert_eq!(
+        compute_redraw_bounce_size(narrow_tall),
+        Some(TerminalSize::new(2, 23, 8, 19)?)
+    );
+
+    let one_col_tall = TerminalSize::new(1, 3, 8, 19)?;
+    assert_eq!(
+        compute_redraw_bounce_size(one_col_tall),
+        Some(TerminalSize::new(1, 2, 8, 19)?)
+    );
+
+    let tiny_2x2 = TerminalSize::new(2, 2, 8, 19)?;
+    assert_eq!(compute_redraw_bounce_size(tiny_2x2), None);
+
+    let tiny_1x1 = TerminalSize::new(1, 1, 8, 19)?;
+    assert_eq!(compute_redraw_bounce_size(tiny_1x1), None);
+    Ok(())
+}
+
+#[test]
+fn hard_redraw_active_session_bounces_resize_restores_exact_size_and_refreshes_metadata()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    assert!(!runtime.hard_redraw_active_session()?);
+    assert_eq!(runtime.session_backend().metadata_refresh_count(), 1);
+
+    let session_id = runtime.spawn_local_session("Claude".into(), Some("/repo".into()))?;
+    let expected_size = runtime.viewport_size();
+    let expected_bounce = compute_redraw_bounce_size(expected_size);
+    assert!(expected_bounce.is_some());
+
+    assert!(runtime.hard_redraw_active_session()?);
+    assert_eq!(runtime.session_backend().metadata_refresh_count(), 2);
+    assert_eq!(runtime.session_backend().redraw_count(session_id), Some(1));
+    assert_eq!(
+        runtime.session_backend().recorded_size(session_id),
+        Some(expected_size)
+    );
+    assert_eq!(
+        runtime.session_backend().resize_history(session_id),
+        Some(
+            expected_bounce
+                .into_iter()
+                .chain(std::iter::once(expected_size))
+                .collect::<Vec<_>>()
+                .as_slice()
+        )
+    );
+    assert_eq!(runtime.viewport_size(), expected_size);
+
+    let tiny_size = TerminalSize::new(2, 2, 8, 19)?;
+    runtime.resize_viewport(tiny_size)?;
+    assert!(runtime.hard_redraw_active_session()?);
+    assert_eq!(
+        runtime.session_backend().recorded_size(session_id),
+        Some(tiny_size)
+    );
+    assert_eq!(runtime.session_backend().redraw_count(session_id), Some(2));
+
+    runtime
+        .session_backend_mut()
+        .push_exit(session_id, Some(0))?;
+    runtime.pump_events()?;
+    assert!(!runtime.hard_redraw_active_session()?);
+    assert_eq!(runtime.session_backend().redraw_count(session_id), Some(2));
+    assert_eq!(runtime.session_backend().metadata_refresh_count(), 4);
     Ok(())
 }

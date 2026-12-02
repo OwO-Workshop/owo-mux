@@ -14,6 +14,61 @@ pub const DEFAULT_SETTINGS_RELATIVE_PATH: &str =
     "Library/Application Support/code-buddy/settings.json";
 /// Current schema version written to and accepted from `settings.json`.
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+/// Default terminal font size in logical pixels (`13 px` standard Retina monospace size).
+pub const DEFAULT_TERMINAL_FONT_SIZE_PX: u8 = 13;
+/// Minimum allowed terminal font size in logical pixels.
+pub const MIN_TERMINAL_FONT_SIZE_PX: u8 = 9;
+/// Maximum allowed terminal font size in logical pixels.
+pub const MAX_TERMINAL_FONT_SIZE_PX: u8 = 28;
+/// Step increment in logical pixels applied by `Cmd+` / `Cmd-` terminal font zoom.
+pub const TERMINAL_FONT_SIZE_STEP_PX: u8 = 1;
+/// Baseline line height in logical pixels paired with `DEFAULT_TERMINAL_FONT_SIZE_PX` (`13 px -> 19 px`).
+const DEFAULT_TERMINAL_LINE_HEIGHT_PX: f32 = 19.0;
+/// Minimum extra vertical leading in logical pixels above any terminal font size.
+const MIN_LINE_HEIGHT_LEAD_PX: f32 = 2.0;
+
+/// Clamps `font_size_px` into the supported `[MIN_TERMINAL_FONT_SIZE_PX, MAX_TERMINAL_FONT_SIZE_PX]` range.
+pub const fn clamp_terminal_font_size_px(font_size_px: u8) -> u8 {
+    if font_size_px < MIN_TERMINAL_FONT_SIZE_PX {
+        MIN_TERMINAL_FONT_SIZE_PX
+    } else if font_size_px > MAX_TERMINAL_FONT_SIZE_PX {
+        MAX_TERMINAL_FONT_SIZE_PX
+    } else {
+        font_size_px
+    }
+}
+
+/// Adjusts `current_px` by signed `delta` and clamps the result into `9..=28 px` without overflow.
+pub const fn step_terminal_font_size_px(current_px: u8, delta: i8) -> u8 {
+    let base = clamp_terminal_font_size_px(current_px) as i16;
+    let next = base + (delta as i16);
+    let min = MIN_TERMINAL_FONT_SIZE_PX as i16;
+    let max = MAX_TERMINAL_FONT_SIZE_PX as i16;
+    if next < min {
+        MIN_TERMINAL_FONT_SIZE_PX
+    } else if next > max {
+        MAX_TERMINAL_FONT_SIZE_PX
+    } else {
+        next as u8
+    }
+}
+
+/// Derives proportional terminal line height in logical pixels from `font_size_px` (`13.0 -> 19.0`),
+/// clamping non-finite or out-of-range inputs cleanly and preserving at least `2.0 px` vertical leading.
+pub fn terminal_line_height_for_font_size(font_size_px: f32) -> f32 {
+    let safe_font = if font_size_px.is_finite() {
+        font_size_px.clamp(
+            f32::from(MIN_TERMINAL_FONT_SIZE_PX),
+            f32::from(MAX_TERMINAL_FONT_SIZE_PX),
+        )
+    } else {
+        f32::from(DEFAULT_TERMINAL_FONT_SIZE_PX)
+    };
+    let ratio = DEFAULT_TERMINAL_LINE_HEIGHT_PX / f32::from(DEFAULT_TERMINAL_FONT_SIZE_PX);
+    (safe_font * ratio)
+        .round()
+        .max(safe_font + MIN_LINE_HEIGHT_LEAD_PX)
+}
 
 /// Preferred Left Sessions Sidebar layout mode persisted in `settings.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -83,6 +138,8 @@ pub struct AppSettings {
     pub show_inline_buddies: bool,
     /// Preferred initial Left Sessions Sidebar display mode (`Expanded`, `Condensed`, or `Hidden`).
     pub default_sidebar_mode: DefaultSidebarMode,
+    /// Active terminal monospace font size in logical pixels (`9..=28`, default `13`).
+    pub terminal_font_size_px: u8,
 }
 
 impl Default for AppSettings {
@@ -93,6 +150,7 @@ impl Default for AppSettings {
             attention_color: None,
             show_inline_buddies: true,
             default_sidebar_mode: DefaultSidebarMode::default(),
+            terminal_font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
         }
     }
 }
@@ -173,6 +231,12 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
     root.insert(
         "default_sidebar_mode".into(),
         JsonValue::String(settings.default_sidebar_mode.slug().to_string()),
+    );
+    root.insert(
+        "terminal_font_size_px".into(),
+        JsonValue::Integer(i64::from(clamp_terminal_font_size_px(
+            settings.terminal_font_size_px,
+        ))),
     );
     let mut serialized = JsonValue::Object(root).to_json_string();
     serialized.push('\n');
@@ -260,12 +324,32 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         }
     };
 
+    let terminal_font_size_px = match root.get("terminal_font_size_px") {
+        None | Some(JsonValue::Null) => defaults.terminal_font_size_px,
+        Some(JsonValue::Integer(raw)) => {
+            let min = i64::from(MIN_TERMINAL_FONT_SIZE_PX);
+            let max = i64::from(MAX_TERMINAL_FONT_SIZE_PX);
+            (*raw).clamp(min, max) as u8
+        }
+        Some(JsonValue::Float(raw)) if raw.is_finite() => {
+            let min = f64::from(MIN_TERMINAL_FONT_SIZE_PX);
+            let max = f64::from(MAX_TERMINAL_FONT_SIZE_PX);
+            raw.round().clamp(min, max) as u8
+        }
+        Some(_) => {
+            return Err(SettingsPersistenceError::Parse(
+                "`terminal_font_size_px` must be a number or null".into(),
+            ));
+        }
+    };
+
     Ok(AppSettings {
         icon_pack,
         theme_preset,
         attention_color,
         show_inline_buddies,
         default_sidebar_mode,
+        terminal_font_size_px,
     })
 }
 

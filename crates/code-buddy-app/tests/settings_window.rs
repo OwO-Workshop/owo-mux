@@ -175,6 +175,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         attention_color: Some(0x22D3EE),
         show_inline_buddies: false,
         default_sidebar_mode: DefaultSidebarMode::Hidden,
+        terminal_font_size_px: 16,
     };
     let (preset, colors) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &custom_settings)?;
@@ -203,6 +204,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         attention_color: None,
         show_inline_buddies: true,
         default_sidebar_mode: DefaultSidebarMode::Condensed,
+        terminal_font_size_px: 13,
     };
     let (preset2, colors2) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &condensed_settings)?;

@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use code_buddy_core::{
-    AppSettings, DEFAULT_SETTINGS_RELATIVE_PATH, DefaultSidebarMode, IconPackId,
-    SETTINGS_SCHEMA_VERSION, SettingsPersistenceError, ThemeColors, ThemePreset,
-    default_config_path, default_settings_path, load_app_settings, load_app_settings_or_default,
-    parse_app_settings, save_app_settings_atomic, serialize_app_settings,
+    AppSettings, DEFAULT_SETTINGS_RELATIVE_PATH, DEFAULT_TERMINAL_FONT_SIZE_PX, DefaultSidebarMode,
+    IconPackId, MAX_TERMINAL_FONT_SIZE_PX, MIN_TERMINAL_FONT_SIZE_PX, SETTINGS_SCHEMA_VERSION,
+    SettingsPersistenceError, TERMINAL_FONT_SIZE_STEP_PX, ThemeColors, ThemePreset,
+    clamp_terminal_font_size_px, default_config_path, default_settings_path, load_app_settings,
+    load_app_settings_or_default, parse_app_settings, save_app_settings_atomic,
+    serialize_app_settings, step_terminal_font_size_px, terminal_line_height_for_font_size,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -66,6 +68,14 @@ fn defaults_paths_and_theme_preset_metadata_match_contract() {
     assert_eq!(defaults.attention_color, None);
     assert!(defaults.show_inline_buddies);
     assert_eq!(defaults.default_sidebar_mode, DefaultSidebarMode::Expanded);
+    assert_eq!(
+        defaults.terminal_font_size_px,
+        DEFAULT_TERMINAL_FONT_SIZE_PX
+    );
+    assert_eq!(DEFAULT_TERMINAL_FONT_SIZE_PX, 13);
+    assert_eq!(MIN_TERMINAL_FONT_SIZE_PX, 9);
+    assert_eq!(MAX_TERMINAL_FONT_SIZE_PX, 28);
+    assert_eq!(TERMINAL_FONT_SIZE_STEP_PX, 1);
 
     assert_eq!(
         ThemePreset::ALL,
@@ -188,6 +198,7 @@ fn settings_serialize_parse_and_atomic_save_round_trip_with_owner_only_permissio
                             attention_color,
                             show_inline_buddies,
                             default_sidebar_mode,
+                            terminal_font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
                         };
                         let serialized = serialize_app_settings(&expected);
                         assert!(serialized.ends_with('\n'));
@@ -231,6 +242,7 @@ fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() ->
             attention_color: None,
             show_inline_buddies: false,
             default_sidebar_mode: DefaultSidebarMode::Condensed,
+            terminal_font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
         }
     );
 
@@ -358,6 +370,91 @@ fn settings_parse_returns_typed_errors_and_loader_degrades_gracefully_on_missing
     let (io_settings, io_err) = load_app_settings_or_default(dir.path());
     assert_eq!(io_settings, AppSettings::default());
     assert!(matches!(io_err, Some(SettingsPersistenceError::Io { .. })));
+
+    Ok(())
+}
+
+#[test]
+fn terminal_font_size_clamps_steps_scales_line_height_and_persists_cleanly() -> TestResult {
+    assert_eq!(clamp_terminal_font_size_px(0), MIN_TERMINAL_FONT_SIZE_PX);
+    assert_eq!(clamp_terminal_font_size_px(8), MIN_TERMINAL_FONT_SIZE_PX);
+    assert_eq!(clamp_terminal_font_size_px(9), MIN_TERMINAL_FONT_SIZE_PX);
+    assert_eq!(clamp_terminal_font_size_px(13), 13);
+    assert_eq!(clamp_terminal_font_size_px(28), MAX_TERMINAL_FONT_SIZE_PX);
+    assert_eq!(clamp_terminal_font_size_px(29), MAX_TERMINAL_FONT_SIZE_PX);
+    assert_eq!(
+        clamp_terminal_font_size_px(u8::MAX),
+        MAX_TERMINAL_FONT_SIZE_PX
+    );
+
+    assert_eq!(step_terminal_font_size_px(13, 1), 14);
+    assert_eq!(step_terminal_font_size_px(13, -1), 12);
+    assert_eq!(step_terminal_font_size_px(MIN_TERMINAL_FONT_SIZE_PX, -1), 9);
+    assert_eq!(step_terminal_font_size_px(MAX_TERMINAL_FONT_SIZE_PX, 1), 28);
+    assert_eq!(step_terminal_font_size_px(9, i8::MIN), 9);
+    assert_eq!(step_terminal_font_size_px(28, i8::MAX), 28);
+
+    assert_eq!(terminal_line_height_for_font_size(13.0), 19.0);
+    assert_eq!(terminal_line_height_for_font_size(9.0), 13.0);
+    assert_eq!(terminal_line_height_for_font_size(28.0), 41.0);
+    assert_eq!(terminal_line_height_for_font_size(f32::NAN), 19.0);
+    assert_eq!(terminal_line_height_for_font_size(f32::INFINITY), 19.0);
+    assert_eq!(terminal_line_height_for_font_size(2.0), 13.0);
+    assert_eq!(terminal_line_height_for_font_size(99.0), 41.0);
+    for size in MIN_TERMINAL_FONT_SIZE_PX..=MAX_TERMINAL_FONT_SIZE_PX {
+        let font = f32::from(size);
+        let line_height = terminal_line_height_for_font_size(font);
+        assert!(line_height >= font + 2.0);
+    }
+
+    let parsed_valid = parse_app_settings(r#"{"version": 1, "terminal_font_size_px": 18}"#)?;
+    assert_eq!(parsed_valid.terminal_font_size_px, 18);
+
+    let parsed_float = parse_app_settings(r#"{"version": 1, "terminal_font_size_px": 15.6}"#)?;
+    assert_eq!(parsed_float.terminal_font_size_px, 16);
+
+    let parsed_low = parse_app_settings(r#"{"version": 1, "terminal_font_size_px": 3}"#)?;
+    assert_eq!(parsed_low.terminal_font_size_px, MIN_TERMINAL_FONT_SIZE_PX);
+
+    let parsed_negative = parse_app_settings(r#"{"version": 1, "terminal_font_size_px": -10}"#)?;
+    assert_eq!(
+        parsed_negative.terminal_font_size_px,
+        MIN_TERMINAL_FONT_SIZE_PX
+    );
+
+    let parsed_high = parse_app_settings(r#"{"version": 1, "terminal_font_size_px": 99}"#)?;
+    assert_eq!(parsed_high.terminal_font_size_px, MAX_TERMINAL_FONT_SIZE_PX);
+
+    let parsed_null = parse_app_settings(r#"{"version": 1, "terminal_font_size_px": null}"#)?;
+    assert_eq!(
+        parsed_null.terminal_font_size_px,
+        DEFAULT_TERMINAL_FONT_SIZE_PX
+    );
+
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "terminal_font_size_px": "16px"}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "terminal_font_size_px": true}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+
+    let custom = AppSettings {
+        terminal_font_size_px: 20,
+        ..AppSettings::default()
+    };
+    let serialized = serialize_app_settings(&custom);
+    assert_eq!(parse_app_settings(&serialized)?, custom);
+
+    let unclamped = AppSettings {
+        terminal_font_size_px: 50,
+        ..AppSettings::default()
+    };
+    assert_eq!(
+        parse_app_settings(&serialize_app_settings(&unclamped))?.terminal_font_size_px,
+        MAX_TERMINAL_FONT_SIZE_PX
+    );
 
     Ok(())
 }

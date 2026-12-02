@@ -17,10 +17,11 @@ use code_buddy_core::{
     SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig, TerminalSize, TmuxCommandBlock,
     TmuxControlEvent, TmuxControlParser, TmuxFlowController, TmuxPaneInfo,
     TmuxPassthroughUnwrapper, build_remote_tmux_command, build_ssh_control_args,
-    default_control_socket_path, encode_capture_pane, encode_detach_client, encode_kill_pane,
-    encode_list_panes, encode_new_window, encode_refresh_client_pause_after,
-    encode_refresh_client_size, encode_send_keys_hex, encode_set_remain_on_exit,
-    is_idle_shell_command, parse_pane_list, parse_pane_row, validate_pane_id, validate_window_id,
+    compute_redraw_bounce_size, default_control_socket_path, encode_capture_pane,
+    encode_detach_client, encode_kill_pane, encode_list_panes, encode_new_window,
+    encode_refresh_client_pause_after, encode_refresh_client_size, encode_send_keys_hex,
+    encode_set_remain_on_exit, is_idle_shell_command, parse_pane_list, parse_pane_row,
+    validate_pane_id, validate_window_id,
 };
 
 use crate::local_pty::{
@@ -710,6 +711,13 @@ enum WorkerCommand {
         session_id: SessionId,
         size: TerminalSize,
     },
+    /// Bounces `refresh-client -C` (`bounce -> size`) and captures pane contents to eliminate TUI desync/ghosting.
+    ForceRedrawSession {
+        session_id: SessionId,
+        size: TerminalSize,
+    },
+    /// Triggers an immediate `list-panes -s` metadata poll for titles, CWDs, and agent detection.
+    RefreshMetadata,
     /// Detaches an adopted pane or kills a Code Buddy-spawned pane and cleans up local tracking.
     CloseSession { session_id: SessionId },
     /// Detaches the control client cleanly and exits the worker loop.
@@ -1332,6 +1340,25 @@ impl SessionBackend for RemoteTmuxSessionBackend {
             "resize remote tmux session",
             WorkerCommand::ResizeSession { session_id, size },
         )
+    }
+
+    fn force_redraw_session(
+        &mut self,
+        session_id: SessionId,
+        size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        self.require_known_session(session_id)?;
+        self.enqueue_command(
+            "force redraw remote tmux session",
+            WorkerCommand::ForceRedrawSession { session_id, size },
+        )
+    }
+
+    fn refresh_metadata(&mut self) {
+        let _ = self.enqueue_command(
+            "refresh remote tmux metadata",
+            WorkerCommand::RefreshMetadata,
+        );
     }
 
     fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
@@ -2058,6 +2085,54 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     self.mark_disconnected(err.to_string());
                 }
             }
+            WorkerCommand::ForceRedrawSession { session_id, size } => {
+                let Some(bound) = self.sessions_by_id.get_mut(&session_id) else {
+                    return;
+                };
+                if bound.exited {
+                    return;
+                }
+                bound.size = size;
+                bound.passthrough.clear();
+                bound.awaiting_capture_sync = true;
+                bound.needs_resync = false;
+                let window_id = bound.window_id.clone();
+                let pane_id = bound.pane_id.clone();
+                let write_err = if let Some(conn) = self.connection.as_mut() {
+                    let bounce_step = match compute_redraw_bounce_size(size) {
+                        Some(bounce) => encode_refresh_client_size(Some(&window_id), bounce)
+                            .map_err(CoreError::from)
+                            .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore)),
+                        None => Ok(()),
+                    };
+                    bounce_step
+                        .and_then(|()| {
+                            encode_refresh_client_size(Some(&window_id), size)
+                                .map_err(CoreError::from)
+                        })
+                        .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                        .and_then(|()| encode_capture_pane(&pane_id).map_err(CoreError::from))
+                        .and_then(|cmd| {
+                            conn.write_command(
+                                &cmd,
+                                PendingCommand::CapturePane {
+                                    session_id,
+                                    clear_first: true,
+                                },
+                            )
+                        })
+                        .err()
+                } else {
+                    bound.awaiting_capture_sync = false;
+                    None
+                };
+                if let Some(err) = write_err {
+                    self.mark_disconnected(err.to_string());
+                }
+            }
+            WorkerCommand::RefreshMetadata => {
+                self.trigger_liveness_poll();
+            }
             WorkerCommand::CloseSession { session_id } => {
                 let Some(bound) = self.sessions_by_id.remove(&session_id) else {
                     return;
@@ -2478,7 +2553,11 @@ fn format_capture_pane_replay(lines: &[String], clear_first: bool) -> Vec<u8> {
         end -= 1;
     }
     if end == 0 {
-        return Vec::new();
+        return if clear_first {
+            TERMINAL_FULL_RESYNC_PREFIX.to_vec()
+        } else {
+            Vec::new()
+        };
     }
     let mut output = Vec::new();
     if clear_first {
@@ -2590,6 +2669,24 @@ impl SessionBackend for LocalSessionBackend {
         match self {
             Self::Tmux(backend) => backend.resize_session(session_id, size),
             Self::Pty(backend) => backend.resize_session(session_id, size),
+        }
+    }
+
+    fn force_redraw_session(
+        &mut self,
+        session_id: SessionId,
+        size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        match self {
+            Self::Tmux(backend) => backend.force_redraw_session(session_id, size),
+            Self::Pty(backend) => backend.force_redraw_session(session_id, size),
+        }
+    }
+
+    fn refresh_metadata(&mut self) {
+        match self {
+            Self::Tmux(backend) => backend.refresh_metadata(),
+            Self::Pty(backend) => backend.refresh_metadata(),
         }
     }
 
@@ -2872,6 +2969,27 @@ impl SessionBackend for MultiHostSessionBackend {
             .clone();
         self.backend_for_host_mut(&host_id)?
             .resize_session(session_id, size)
+    }
+
+    fn force_redraw_session(
+        &mut self,
+        session_id: SessionId,
+        size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        let host_id = self
+            .session_hosts
+            .get(&session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?
+            .clone();
+        self.backend_for_host_mut(&host_id)?
+            .force_redraw_session(session_id, size)
+    }
+
+    fn refresh_metadata(&mut self) {
+        self.local.refresh_metadata();
+        for remote in self.remotes.values_mut() {
+            remote.refresh_metadata();
+        }
     }
 
     fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {

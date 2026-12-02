@@ -830,6 +830,33 @@ where
         }
     }
 
+    /// Cancels pending prompt edits, refreshes backend metadata/poll throttles, and forces a clean hard redraw
+    /// of the active non-exited Session at the current viewport dimensions.
+    ///
+    /// Returns `Ok(true)` when a redraw was dispatched to the active live Session, or `Ok(false)` when no
+    /// live active Session exists.
+    pub fn hard_redraw_active_session(&mut self) -> Result<bool, CoreError> {
+        self.cancel_pending_prompt_edits();
+        self.last_liveness_poll_ms = None;
+        self.last_working_directory_poll_ms = None;
+        self.last_telemetry_poll_ms = None;
+        self.session_backend.refresh_metadata();
+
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        let is_exited = self
+            .detectors
+            .get(&active_id)
+            .is_some_and(SessionStateDetector::is_exited);
+        if is_exited {
+            return Ok(false);
+        }
+        self.session_backend
+            .force_redraw_session(active_id, self.viewport_size)?;
+        Ok(true)
+    }
+
     /// Advances the runtime's monotonic timestamp without draining events so user input sees current time.
     pub fn set_timestamp_ms(&mut self, now_ms: u64) {
         self.last_timestamp_ms = self.last_timestamp_ms.max(now_ms);

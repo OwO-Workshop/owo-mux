@@ -2093,3 +2093,119 @@ fn remote_tmux_exposes_foreground_command_and_pane_title_on_adoption_and_live_re
     );
     Ok(())
 }
+
+#[test]
+fn remote_tmux_force_redraw_bounces_resize_resyncs_capture_and_refreshes_metadata()
+-> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+
+    let mut host_config = RemoteHostConfig::new(HostId::new("mini"), "Mac Mini", "mini")?;
+    host_config.adopt_existing_sessions = true;
+
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        host_config,
+        transport,
+        Duration::from_millis(20),
+        Duration::from_secs(60),
+    )?;
+
+    let pause_cmd = conn.recv_command(Duration::from_secs(2))?;
+    assert!(pause_cmd.starts_with("refresh-client -f pause-after="));
+    conn.send_wire("%begin 300 1 1\n%end 300 1 1\n");
+
+    let list_cmd = conn.recv_command(Duration::from_secs(2))?;
+    assert!(list_cmd.starts_with("list-panes "));
+    conn.send_wire(
+        "%begin 300 2 1\n$0\tcode-buddy\t@2\tclaude\t%7\t/Volumes/Tabletop\t0\t\t\t5150\tclaude\tClaude Code\n%end 300 2 1\n",
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut discovered = Vec::new();
+    while Instant::now() < deadline && discovered.is_empty() {
+        discovered = backend.drain_discovered_panes();
+        if discovered.is_empty() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(discovered.len(), 1);
+
+    let session_id = SessionId::new(77);
+    let target_size = TerminalSize::new(100, 32, 8, 19)?;
+    backend.adopt_pane(session_id, &discovered[0], target_size)?;
+
+    let adopt_resize = conn.recv_command(Duration::from_secs(2))?;
+    assert_eq!(adopt_resize, "refresh-client -C @2:100x32\n");
+    conn.send_wire("%begin 300 3 1\n%end 300 3 1\n");
+
+    let adopt_capture = conn.recv_command(Duration::from_secs(2))?;
+    assert!(adopt_capture.starts_with("capture-pane -t %7 "));
+    conn.send_wire("%begin 300 4 1\ninitial line\n%end 300 4 1\n");
+
+    let _ = backend.poll_events();
+
+    backend.force_redraw_session(session_id, target_size)?;
+
+    let bounce_cmd = conn.recv_command(Duration::from_secs(2))?;
+    assert_eq!(bounce_cmd, "refresh-client -C @2:99x32\n");
+    conn.send_wire("%begin 300 5 1\n%end 300 5 1\n");
+
+    let restore_cmd = conn.recv_command(Duration::from_secs(2))?;
+    assert_eq!(restore_cmd, "refresh-client -C @2:100x32\n");
+    conn.send_wire("%begin 300 6 1\n%end 300 6 1\n");
+
+    let resync_capture = conn.recv_command(Duration::from_secs(2))?;
+    assert!(resync_capture.starts_with("capture-pane -t %7 "));
+    conn.send_wire("%begin 300 7 1\nclean repainted row\n%end 300 7 1\n");
+
+    let replay_deadline = Instant::now() + Duration::from_secs(2);
+    let mut replayed = Vec::new();
+    while Instant::now() < replay_deadline && replayed.is_empty() {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Output {
+                session_id: evt_id,
+                bytes,
+            } = event
+                && evt_id == session_id
+            {
+                replayed.extend_from_slice(&bytes);
+            }
+        }
+        if replayed.is_empty() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let replay_text = String::from_utf8_lossy(&replayed);
+    assert!(
+        replay_text.contains("\x1b[0m\x1b[3J\x1b[2J\x1b[H"),
+        "expected full resync clear prefix in replay, got {replay_text:?}"
+    );
+    assert!(
+        replay_text.contains("clean repainted row"),
+        "expected captured row in replay, got {replay_text:?}"
+    );
+
+    backend.refresh_metadata();
+    let refresh_list = conn.recv_command(Duration::from_secs(2))?;
+    assert!(refresh_list.starts_with("list-panes "));
+    conn.send_wire(
+        "%begin 300 8 1\n$0\tcode-buddy\t@2\tcodex\t%7\t/Volumes/Tabletop/Office/code-buddy\t0\t\t\t5150\tcodex\tCodex\n%end 300 8 1\n",
+    );
+
+    let meta_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < meta_deadline {
+        if backend.session_foreground_command(session_id).as_deref() == Some("codex") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        backend.session_foreground_command(session_id).as_deref(),
+        Some("codex")
+    );
+    assert_eq!(
+        backend.session_working_directory(session_id).as_deref(),
+        Some("/Volumes/Tabletop/Office/code-buddy")
+    );
+    Ok(())
+}

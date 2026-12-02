@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use code_buddy_core::{
     CoreError, DEFAULT_FALLBACK_LOGIN_SHELL, INTERACTIVE_SHELL_COMMANDS, SessionBackend, SessionId,
     SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig, TerminalSize,
-    is_idle_shell_command,
+    compute_redraw_bounce_size, is_idle_shell_command,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -525,6 +525,52 @@ impl SessionBackend for LocalPtySessionBackend {
         master
             .resize(to_pty_size(size))
             .map_err(|err| CoreError::backend("resize local pty", err.to_string()))
+    }
+
+    fn force_redraw_session(
+        &mut self,
+        session_id: SessionId,
+        size: TerminalSize,
+    ) -> Result<(), CoreError> {
+        let session = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        let master = session.master.lock().map_err(|_| {
+            CoreError::backend("force redraw local pty", "pty master lock poisoned")
+        })?;
+        if let Some(bounce) = compute_redraw_bounce_size(size) {
+            let _ = master.resize(to_pty_size(bounce));
+        }
+        let restore_result = master
+            .resize(to_pty_size(size))
+            .map_err(|err| CoreError::backend("force redraw local pty", err.to_string()));
+        drop(master);
+
+        let (lock, cvar) = &*self.probe_state;
+        if let Ok(mut guard) = lock.lock() {
+            if let Some(target) = guard
+                .targets
+                .iter_mut()
+                .find(|target| target.session_id == session_id)
+            {
+                target.warmup_until = Instant::now().checked_add(PROBE_WARMUP_DURATION);
+                target.osc7_fresh_until = None;
+            }
+            guard.priority_session = Some(session_id);
+            cvar.notify_one();
+        }
+        restore_result
+    }
+
+    fn refresh_metadata(&mut self) {
+        let (lock, cvar) = &*self.probe_state;
+        if let Ok(mut guard) = lock.lock() {
+            for target in &mut guard.targets {
+                target.osc7_fresh_until = None;
+            }
+            cvar.notify_one();
+        }
     }
 
     fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {

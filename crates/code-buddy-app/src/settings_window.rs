@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use code_buddy_core::{
     AppSettings, BuddyIconId, BuddyPose, BuddyStateController, CockpitRuntime, CoreError,
-    DefaultSidebarMode, IconPackId, KeyModifiers, PanelSlot, SessionBackend,
+    DEFAULT_TERMINAL_FONT_SIZE_PX, DefaultSidebarMode, IconPackId, KeyModifiers,
+    MAX_TERMINAL_FONT_SIZE_PX, MIN_TERMINAL_FONT_SIZE_PX, PanelSlot, SessionBackend,
     TYPING_FRAME_DURATION_MS, TerminalBackend, ThemeColors, ThemePreset, frame_index_for_icon_at,
 };
 use gpui::{
@@ -96,6 +97,10 @@ const SETTINGS_TOGGLE_TRACK_WIDTH_PX: f32 = 38.0;
 const SETTINGS_TOGGLE_TRACK_HEIGHT_PX: f32 = 20.0;
 /// Diameter in logical pixels of the circular knob inside the pill toggle switch (14 px leaves a 3 px inset inside the 20 px track).
 const SETTINGS_TOGGLE_KNOB_PX: f32 = 14.0;
+/// Width in logical pixels of the terminal font-size readout pill inside the Settings `INTERFACE` row (`46 px` holds `28 px` cleanly without layout jitter).
+const SETTINGS_FONT_SIZE_READOUT_WIDTH_PX: f32 = 46.0;
+/// Width and height in logical pixels of the compact `-` / `+` font-size stepper buttons.
+const SETTINGS_STEPPER_BUTTON_SIZE_PX: f32 = 22.0;
 /// Animation tick interval for live Settings character strip previews (matches 8 FPS `TYPING_FRAME_DURATION_MS`).
 const SETTINGS_ANIMATION_INTERVAL: Duration = Duration::from_millis(TYPING_FRAME_DURATION_MS);
 
@@ -161,6 +166,8 @@ pub struct SettingsSnapshot {
     pub show_inline_buddies: bool,
     /// Persisted preferred Left Sessions Sidebar mode (`Expanded`, `Condensed`, or `Hidden`).
     pub default_sidebar_mode: DefaultSidebarMode,
+    /// Active terminal monospace font size in logical pixels (`9..=28`).
+    pub terminal_font_size_px: u8,
     /// Count of live Sessions currently carrying an explicit Buddy sprite override.
     pub session_override_count: usize,
 }
@@ -987,9 +994,187 @@ impl SettingsWindow {
                                     ),
                             )
                             .child(sidebar_mode_buttons),
-                    ),
+                    )
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(render_terminal_font_size_row(
+                        snapshot.terminal_font_size_px,
+                        colors,
+                        cx,
+                    )),
             )
     }
+}
+
+/// Renders the compact Terminal Font Size stepper (`-` / `{size} px` / `+` / `Reset`) inside Settings `INTERFACE`.
+fn render_terminal_font_size_row(
+    font_size_px: u8,
+    colors: ThemeColors,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    let can_decrease = font_size_px > MIN_TERMINAL_FONT_SIZE_PX;
+    let can_increase = font_size_px < MAX_TERMINAL_FONT_SIZE_PX;
+    let can_reset = font_size_px != DEFAULT_TERMINAL_FONT_SIZE_PX;
+
+    let stepper = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .p_0p5()
+                .gap_0p5()
+                .rounded_md()
+                .bg(rgb(colors.bg_window))
+                .border_1()
+                .border_color(rgb(colors.border_subtle))
+                .child(
+                    div()
+                        .id("settings-terminal-font-decrease")
+                        .size(px(SETTINGS_STEPPER_BUTTON_SIZE_PX))
+                        .rounded_sm()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if can_decrease {
+                            rgb(colors.text_primary)
+                        } else {
+                            rgb(colors.text_muted)
+                        })
+                        .when(can_decrease, |el| {
+                            el.cursor_pointer()
+                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                .tooltip(simple_tooltip_builder("Zoom Out Terminal (⌘-)", colors))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(cockpit) = view.cockpit.upgrade() {
+                                            cockpit.update(cx, |shell, cx| {
+                                                shell.zoom_out_terminal_font(None, cx);
+                                            });
+                                        }
+                                    }),
+                                )
+                        })
+                        .child("−"),
+                )
+                .child(
+                    div()
+                        .w(px(SETTINGS_FONT_SIZE_READOUT_WIDTH_PX))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_primary))
+                        .child(format!("{font_size_px} px")),
+                )
+                .child(
+                    div()
+                        .id("settings-terminal-font-increase")
+                        .size(px(SETTINGS_STEPPER_BUTTON_SIZE_PX))
+                        .rounded_sm()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if can_increase {
+                            rgb(colors.text_primary)
+                        } else {
+                            rgb(colors.text_muted)
+                        })
+                        .when(can_increase, |el| {
+                            el.cursor_pointer()
+                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                .tooltip(simple_tooltip_builder("Zoom In Terminal (⌘+)", colors))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(cockpit) = view.cockpit.upgrade() {
+                                            cockpit.update(cx, |shell, cx| {
+                                                shell.zoom_in_terminal_font(None, cx);
+                                            });
+                                        }
+                                    }),
+                                )
+                        })
+                        .child("+"),
+                ),
+        )
+        .child(
+            div()
+                .id("settings-terminal-font-reset")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(if can_reset {
+                    rgb(colors.border_accent)
+                } else {
+                    rgb(colors.border_subtle)
+                })
+                .bg(rgb(colors.bg_window))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if can_reset {
+                    rgb(colors.text_primary)
+                } else {
+                    rgb(colors.text_muted)
+                })
+                .when(can_reset, |el| {
+                    el.cursor_pointer()
+                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                        .tooltip(simple_tooltip_builder(
+                            "Reset Terminal Font Size (⌘0)",
+                            colors,
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|view, _, _window, cx| {
+                                cx.stop_propagation();
+                                if let Some(cockpit) = view.cockpit.upgrade() {
+                                    cockpit.update(cx, |shell, cx| {
+                                        shell.reset_terminal_font_size(None, cx);
+                                    });
+                                }
+                            }),
+                        )
+                })
+                .child("Reset"),
+        );
+
+    div()
+        .px_3()
+        .py_2p5()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text_primary))
+                        .child("Terminal Font Size"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(colors.text_muted))
+                        .child("Scale terminal text with ⌘+, ⌘−, and ⌘0"),
+                ),
+        )
+        .child(stepper)
 }
 
 impl Render for SettingsWindow {

@@ -306,6 +306,17 @@ impl ShapedRowCache {
     }
 }
 
+/// Dynamic monospace typography and cell advance metrics passed to `paint_terminal_snapshot`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerminalCanvasMetrics {
+    /// Active terminal font size in logical pixels.
+    pub font_size_px: f32,
+    /// Active terminal row line height in logical pixels.
+    pub line_height_px: f32,
+    /// Measured monospace cell advance width in logical pixels.
+    pub cell_width: Pixels,
+}
+
 /// Cached pixel metrics for painting one terminal frame.
 #[derive(Clone, Copy)]
 struct GridRenderMetrics {
@@ -383,8 +394,13 @@ fn clamp_dimension(raw: f32, min: u16, max: u16) -> u16 {
     raw as u16
 }
 
-/// Measures the monospace cell advance width for the terminal font on the active window.
-pub fn measure_cell_width(window: &mut Window) -> Pixels {
+/// Measures the monospace cell advance width for the terminal font at `font_size_px` on the active window.
+pub fn measure_cell_width(window: &mut Window, font_size_px: f32) -> Pixels {
+    let safe_font_size = if font_size_px.is_finite() && font_size_px >= 1.0 {
+        font_size_px
+    } else {
+        TERMINAL_FONT_SIZE_PX
+    };
     let font = terminal_font(false, false);
     let run = TextRun {
         len: 1,
@@ -394,17 +410,15 @@ pub fn measure_cell_width(window: &mut Window) -> Pixels {
         underline: None,
         strikethrough: None,
     };
-    let shaped = window.text_system().shape_line(
-        SharedString::from("M"),
-        px(TERMINAL_FONT_SIZE_PX),
-        &[run],
-        None,
-    );
+    let shaped =
+        window
+            .text_system()
+            .shape_line(SharedString::from("M"), px(safe_font_size), &[run], None);
     let measured = f32::from(shaped.width);
     if measured.is_finite() && measured >= 1.0 {
         shaped.width
     } else {
-        px(FALLBACK_CELL_WIDTH_PX)
+        px((FALLBACK_CELL_WIDTH_PX * (safe_font_size / TERMINAL_FONT_SIZE_PX)).max(1.0))
     }
 }
 
@@ -433,6 +447,7 @@ pub struct TerminalContextMenuState {
 pub struct TerminalSelectionState {
     canvas_bounds: Option<Bounds<Pixels>>,
     cell_width_px: f32,
+    line_height_px: f32,
     selection: Option<(SessionId, TerminalSelection)>,
     drag_anchor: Option<(SessionId, TerminalCellPoint)>,
     drag_mode: TerminalSelectionMode,
@@ -447,6 +462,7 @@ impl TerminalSelectionState {
         Self {
             canvas_bounds: None,
             cell_width_px: initial_cell_width_px,
+            line_height_px: TERMINAL_LINE_HEIGHT_PX,
             selection: None,
             drag_anchor: None,
             drag_mode: TerminalSelectionMode::Character,
@@ -456,10 +472,25 @@ impl TerminalSelectionState {
         }
     }
 
-    /// Caches the latest painted terminal canvas bounds and measured monospace cell width.
-    pub fn update_geometry(&mut self, bounds: Bounds<Pixels>, cell_width_px: f32) {
+    /// Returns the latest painted terminal canvas bounds, if measured.
+    pub const fn canvas_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.canvas_bounds
+    }
+
+    /// Caches the latest painted terminal canvas bounds, measured monospace cell width, and active line height.
+    pub fn update_geometry(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        cell_width_px: f32,
+        line_height_px: f32,
+    ) {
         self.canvas_bounds = Some(bounds);
         self.cell_width_px = cell_width_px;
+        self.line_height_px = if line_height_px.is_finite() && line_height_px >= 1.0 {
+            line_height_px
+        } else {
+            TERMINAL_LINE_HEIGHT_PX
+        };
     }
 
     /// Returns the active selection when it belongs to `active_session_id`.
@@ -550,7 +581,7 @@ impl TerminalSelectionState {
             width_px: clamp_surface_pixel_u32(width_f32),
             height_px: clamp_surface_pixel_u32(height_f32),
             cell_width_px: clamp_surface_pixel_u32(self.cell_width_px),
-            cell_height_px: clamp_surface_pixel_u32(TERMINAL_LINE_HEIGHT_PX),
+            cell_height_px: clamp_surface_pixel_u32(self.line_height_px),
             padding_px: TERMINAL_PADDING_PX as u32,
         };
         Some((surface, surface_x_px, surface_y_px, cell))
@@ -660,7 +691,7 @@ impl TerminalSelectionState {
                 bounds_origin_y: f32::from(bounds.origin.y),
                 padding_px: TERMINAL_PADDING_PX,
                 cell_width_px: self.cell_width_px,
-                line_height_px: TERMINAL_LINE_HEIGHT_PX,
+                line_height_px: self.line_height_px,
                 cols: snapshot.cols,
                 rows: snapshot.rows,
             },
@@ -853,7 +884,7 @@ pub fn paint_terminal_snapshot(
     session_id: Option<SessionId>,
     snapshot: &TerminalSnapshot,
     theme_colors: ThemeColors,
-    cell_width: Pixels,
+    canvas_metrics: TerminalCanvasMetrics,
     is_focused: bool,
     selection: Option<(TerminalSelection, TerminalSelectionColors)>,
     shaped_cache: &mut ShapedRowCache,
@@ -869,11 +900,23 @@ pub fn paint_terminal_snapshot(
 
         window.paint_quad(fill(bounds, default_bg));
 
+        let safe_font_size_px =
+            if canvas_metrics.font_size_px.is_finite() && canvas_metrics.font_size_px >= 1.0 {
+                canvas_metrics.font_size_px
+            } else {
+                TERMINAL_FONT_SIZE_PX
+            };
+        let safe_line_height_px =
+            if canvas_metrics.line_height_px.is_finite() && canvas_metrics.line_height_px >= 1.0 {
+                canvas_metrics.line_height_px
+            } else {
+                TERMINAL_LINE_HEIGHT_PX
+            };
         let metrics = GridRenderMetrics {
             origin_x: bounds.origin.x + px(TERMINAL_PADDING_PX),
-            cell_width,
-            line_height: px(TERMINAL_LINE_HEIGHT_PX),
-            font_size: px(TERMINAL_FONT_SIZE_PX),
+            cell_width: canvas_metrics.cell_width,
+            line_height: px(safe_line_height_px),
+            font_size: px(safe_font_size_px),
         };
         let origin_y = bounds.origin.y + px(TERMINAL_PADDING_PX);
         let cell_width_bits = f32::from(metrics.cell_width).to_bits();
@@ -1534,7 +1577,7 @@ mod tests {
             Point::new(px(100.0), px(50.0)),
             Size::new(px(120.0), px(80.0)),
         );
-        state.update_geometry(bounds, 8.0);
+        state.update_geometry(bounds, 8.0, TERMINAL_LINE_HEIGHT_PX);
 
         let cell_2_0_pos = Point::new(
             px(100.0 + TERMINAL_PADDING_PX + 18.0),
@@ -1607,6 +1650,45 @@ mod tests {
                 TerminalSelectionMode::Word,
             ))
         );
+    }
+
+    #[test]
+    fn selection_geometry_hit_tests_and_reports_surface_with_zoomed_line_height() {
+        let snapshot = sample_snapshot();
+        let mut state = TerminalSelectionState::new(12.0);
+        let bounds = Bounds::new(
+            Point::new(px(40.0), px(20.0)),
+            Size::new(px(300.0), px(200.0)),
+        );
+        let zoomed_cell_width = 12.0;
+        let zoomed_line_height = 29.0;
+        state.update_geometry(bounds, zoomed_cell_width, zoomed_line_height);
+        assert_eq!(state.canvas_bounds(), Some(bounds));
+
+        let row_1_point = Point::new(
+            px(40.0 + TERMINAL_PADDING_PX + 26.0),
+            px(20.0 + TERMINAL_PADDING_PX + 32.0),
+        );
+        assert_eq!(
+            state.hit_test(row_1_point, &snapshot),
+            Some(TerminalCellPoint { col: 2, row: 1 })
+        );
+
+        let surface_hit = state.mouse_surface_and_position(row_1_point, &snapshot);
+        assert!(surface_hit.is_some());
+        if let Some((surface, _, _, cell)) = surface_hit {
+            assert_eq!(surface.cell_width_px, 12);
+            assert_eq!(surface.cell_height_px, 29);
+            assert_eq!(cell, TerminalCellPoint { col: 2, row: 1 });
+        }
+
+        let metrics = TerminalCanvasMetrics {
+            font_size_px: 20.0,
+            line_height_px: zoomed_line_height,
+            cell_width: px(zoomed_cell_width),
+        };
+        assert_eq!(metrics.font_size_px, 20.0);
+        assert_eq!(metrics.line_height_px, 29.0);
     }
 
     #[test]
