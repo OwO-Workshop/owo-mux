@@ -210,9 +210,14 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
         "title": "Build: Full cockpit state inspection & CLI parity"
       }
     ],
+    "last_synced_at_ms": 14250,
     "loading": false,
     "refresh_in_flight": false,
     "status_error": null,
+    "sync_completed": 0,
+    "sync_phase": "idle",
+    "sync_total": 0,
+    "syncing_repo": null,
     "watched_repos": ["constdecimalserrno/code-buddy"]
   },
   "wasm_panels": []
