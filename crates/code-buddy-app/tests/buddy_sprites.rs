@@ -87,12 +87,10 @@ fn lil_coach_keys_out_purple_backdrop_and_switches_between_idle_and_run_rows() -
                 "LilCoach {pose:?} frame {frame_index} leaked unkeyed purple backdrop pixels"
             );
 
-            // Corners must be transparent (alpha 0).
             assert_eq!(sprite.rgba[3], 0);
         }
     }
 
-    // Typing uses RUN row (y=35..54) while Snoozing uses IDLE row (y=11..30) — distinct silhouettes.
     let run_sprite = render_buddy_base_sprite(BuddySpecies::LilCoach, BuddyPose::Typing, 0)?;
     let idle_sprite = render_buddy_base_sprite(BuddySpecies::LilCoach, BuddyPose::Snoozing, 0)?;
     let run_mask: Vec<bool> = run_sprite
@@ -114,7 +112,6 @@ fn lil_coach_keys_out_purple_backdrop_and_switches_between_idle_and_run_rows() -
         "LilCoach Typing (RUN) and Snoozing (IDLE) must come from distinct animation rows"
     );
 
-    // 7-frame wrap continuity: frame 6 -> frame 0 must never stall on identical Alarmed/Waving frames.
     for pose in [BuddyPose::Waving, BuddyPose::Alarmed] {
         let last_frame = render_buddy_base_sprite(BuddySpecies::LilCoach, pose, 6)?;
         let first_frame = render_buddy_base_sprite(BuddySpecies::LilCoach, pose, 0)?;
@@ -134,7 +131,6 @@ fn poses_composite_real_misc_markers_and_dim_snoozing_buddies() -> TestResult {
     let snoozing = render_buddy_base_sprite(BuddySpecies::Mumbo, BuddyPose::Snoozing, 0)?;
     let alarmed = render_buddy_base_sprite(BuddySpecies::Mumbo, BuddyPose::Alarmed, 0)?;
 
-    // Waving composites yellow mark__! from misc_sprite_sheet.png in top-right corner (x >= 26, y <= 15).
     let count_marker_yellow = |rgba: &[u8]| -> usize {
         let mut count = 0usize;
         for y in 0..=15 {
@@ -154,7 +150,6 @@ fn poses_composite_real_misc_markers_and_dim_snoozing_buddies() -> TestResult {
         "Waving pose must composite real yellow mark__! pixels"
     );
 
-    // Alarmed composites alert-red tinted mark__? from misc_sprite_sheet.png in top-right corner (x >= 20, y <= 14).
     let count_marker_red = |rgba: &[u8]| -> usize {
         let mut count = 0usize;
         for y in 0..=14 {
@@ -174,7 +169,6 @@ fn poses_composite_real_misc_markers_and_dim_snoozing_buddies() -> TestResult {
         "Alarmed pose must composite real red-tinted mark__? pixels"
     );
 
-    // Snoozing preserves silhouette of pets.png pets while dimming RGB luminance so active buddies stand out.
     let typing_luma: u64 = typing
         .rgba
         .as_chunks::<4>()
@@ -221,7 +215,6 @@ fn png_decoder_rejects_corrupted_and_oversized_bytes() -> TestResult {
     let invalid = decode_rgba_png(b"not a png");
     assert!(matches!(invalid, Err(SpriteError::PngDecode(_))));
 
-    // Crafted IHDR claiming MAX_UPSCALED_SPRITE_DIM + 1 width must fail before allocating decode buffers (PROG-064).
     let oversized_dim = MAX_UPSCALED_SPRITE_DIM + 1;
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&oversized_dim.to_be_bytes());
@@ -313,7 +306,6 @@ fn nearest_neighbor_upscaler_and_bgra_render_image_enforce_both_sides_of_boundar
         })
     );
 
-    // Two-sided MAX_UPSCALED_SPRITE_DIM boundary on upscaler (PROG-020).
     let passing_max = upscale_nearest_rgba(&[255; 4], 1, 1, MAX_UPSCALED_SPRITE_DIM)?;
     assert_eq!(passing_max.width, MAX_UPSCALED_SPRITE_DIM);
     assert_eq!(passing_max.height, MAX_UPSCALED_SPRITE_DIM);
@@ -325,7 +317,6 @@ fn nearest_neighbor_upscaler_and_bgra_render_image_enforce_both_sides_of_boundar
         })
     );
 
-    // Direct BGRA RenderImage error paths and upper boundary.
     assert_eq!(
         build_render_image_from_rgba(&[], 0, 4, 1).err(),
         Some(SpriteError::InvalidDimensions {
@@ -369,12 +360,9 @@ fn nearest_neighbor_upscaler_and_bgra_render_image_enforce_both_sides_of_boundar
 
 #[test]
 fn direct_bgra_render_image_swizzles_rb_channels_and_upscales_nearest_neighbor() -> TestResult {
-    // 1. Scale=2 R<->B swizzle check on 2x2 RGBA -> 4x4 BGRA.
     let src_rgba = [
-        0x11, 0x22, 0x33, 0xFF, // top-left
-        0xAA, 0xBB, 0xCC, 0x80, // top-right
-        0x44, 0x55, 0x66, 0xEE, // bottom-left
-        0x77, 0x88, 0x99, 0x00, // bottom-right
+        0x11, 0x22, 0x33, 0xFF, 0xAA, 0xBB, 0xCC, 0x80, 0x44, 0x55, 0x66, 0xEE, 0x77, 0x88, 0x99,
+        0x00,
     ];
     let img = build_render_image_from_rgba(&src_rgba, 2, 2, BUDDY_SPRITE_UPSCALE_FACTOR)?;
     assert_eq!(img.frame_count(), 1);
@@ -394,7 +382,6 @@ fn direct_bgra_render_image_swizzles_rb_channels_and_upscales_nearest_neighbor()
         }
     }
 
-    // 2. Scale=1 128x128 custom sprite direct BGRA swizzle parity.
     let dim = 128u32;
     let mut pattern = Vec::with_capacity((dim * dim * 4) as usize);
     for idx in 0..(dim * dim) {
@@ -432,7 +419,6 @@ fn sprite_atlas_caches_lazily_warms_once_and_evicts_custom_sprites_lru() -> Test
             let warmed = atlas.take_pose_frames_to_warm(species, pose)?;
             let warmed_frames = warmed.ok_or("expected initial warm frames")?;
             assert_eq!(warmed_frames.len(), species.frame_count());
-            // Second warm call is a no-op (prevents redundant per-render asset lookups).
             assert!(atlas.take_pose_frames_to_warm(species, pose)?.is_none());
 
             for frame_index in 0..species.frame_count() {
@@ -446,7 +432,6 @@ fn sprite_atlas_caches_lazily_warms_once_and_evicts_custom_sprites_lru() -> Test
         }
     }
 
-    // Out-of-bounds frame indices wrap cleanly per species frame_count without panicking (RULE-025).
     let wrapped_robot = atlas.builtin_image(BuddySpecies::LilCoach, BuddyPose::Waving, 42)?;
     let expected_robot = atlas.builtin_image(
         BuddySpecies::LilCoach,
@@ -463,7 +448,6 @@ fn sprite_atlas_caches_lazily_warms_once_and_evicts_custom_sprites_lru() -> Test
     )?;
     assert!(Arc::ptr_eq(&wrapped_pet, &expected_pet));
 
-    // Custom RGBA grid caches by content hash, refreshes LRU recency on hit, and defers GPU drop while external Arcs live.
     let first_grid = CustomSpriteGrid::new(4, 4, vec![1u8; 4 * 4 * 4])?;
     let second_grid = CustomSpriteGrid::new(4, 4, vec![2u8; 4 * 4 * 4])?;
     let first_img = atlas.custom_image(&first_grid)?;
