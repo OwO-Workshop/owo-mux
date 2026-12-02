@@ -70,7 +70,7 @@ fn sample_palette_items() -> Vec<PaletteItem> {
             id: "session:2".into(),
             category: PaletteCategory::Session,
             title: "mini worker".into(),
-            subtitle: "mini · needs input · /Users/mini/code-buddy".into(),
+            subtitle: "mini · /Users/mini/code-buddy".into(),
             keywords: "mini remote ssh".into(),
             shortcut: None,
             default_priority: 1,

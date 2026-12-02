@@ -268,7 +268,7 @@ code-buddy ctl panels list
 code-buddy ctl panels toggle <sidebar|buddies|terminal|tickets|artifact>
 code-buddy ctl panels set-layout [--preset <default|focus|review>] [--sidebar <bool>] [--buddies <bool>] [--tickets <bool>] [--artifact <bool>]
 code-buddy ctl panels reset-layout
-code-buddy ctl theme set <midnight|nord|gruvbox|catppuccin|slate-light>
+code-buddy ctl theme set <midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light>
 ```
 
 - `panels list` -> `{"panels": [...], "wasm_panels": [...]}`

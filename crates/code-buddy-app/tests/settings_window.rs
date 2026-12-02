@@ -1,8 +1,8 @@
 use code_buddy_app::build_app_menus;
 use code_buddy_app::settings_window::{
-    SETTINGS_PREVIEW_MAX_ICONS, SETTINGS_WINDOW_HEIGHT_PX, SETTINGS_WINDOW_WIDTH_PX,
-    SettingsWindowKeyAction, apply_startup_app_settings, pack_preview_strip,
-    resolve_settings_window_key,
+    ATTENTION_COLOR_SWATCHES, SETTINGS_PREVIEW_MAX_ICONS, SETTINGS_WINDOW_HEIGHT_PX,
+    SETTINGS_WINDOW_WIDTH_PX, SettingsWindowKeyAction, apply_startup_app_settings,
+    pack_preview_strip, resolve_settings_window_key,
 };
 use code_buddy_core::{
     AppSettings, BuddyIconId, BuddyStateController, CockpitRuntime, DefaultSidebarMode, Host,
@@ -171,7 +171,8 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
 
     let custom_settings = AppSettings {
         icon_pack: IconPackId::CodeBuddyStandard,
-        theme_preset: ThemePreset::Catppuccin,
+        theme_preset: ThemePreset::MonochromeDark,
+        attention_color: Some(0x22D3EE),
         show_inline_buddies: false,
         default_sidebar_mode: DefaultSidebarMode::Hidden,
     };
@@ -179,8 +180,16 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         apply_startup_app_settings(&mut runtime, &mut buddies, &custom_settings)?;
 
     assert_eq!(buddies.active_pack(), IconPackId::CodeBuddyStandard);
-    assert_eq!(preset, ThemePreset::Catppuccin);
-    assert_eq!(colors, ThemeColors::from_preset(ThemePreset::Catppuccin));
+    assert_eq!(preset, ThemePreset::MonochromeDark);
+    assert_eq!(
+        colors,
+        ThemeColors::resolve(ThemePreset::MonochromeDark, Some(0x22D3EE))
+    );
+    assert_eq!(colors.status_attention, 0x22D3EE);
+    assert_eq!(
+        colors.status_error,
+        ThemeColors::from_preset(ThemePreset::MonochromeDark).status_error
+    );
     assert!(
         !runtime
             .controller()
@@ -190,15 +199,28 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
 
     let condensed_settings = AppSettings {
         icon_pack: IconPackId::FitnessFrenzy,
-        theme_preset: ThemePreset::SlateLight,
+        theme_preset: ThemePreset::MonochromeLight,
+        attention_color: None,
         show_inline_buddies: true,
         default_sidebar_mode: DefaultSidebarMode::Condensed,
     };
     let (preset2, colors2) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &condensed_settings)?;
     assert_eq!(buddies.active_pack(), IconPackId::FitnessFrenzy);
-    assert_eq!(preset2, ThemePreset::SlateLight);
-    assert_eq!(colors2, ThemeColors::from_preset(ThemePreset::SlateLight));
+    assert_eq!(preset2, ThemePreset::MonochromeLight);
+    assert_eq!(
+        colors2,
+        ThemeColors::from_preset(ThemePreset::MonochromeLight)
+    );
+
+    assert_eq!(ATTENTION_COLOR_SWATCHES[0].color, None);
+    assert!(ATTENTION_COLOR_SWATCHES.len() >= 7);
+    let mut seen_slugs = std::collections::HashSet::new();
+    for swatch in ATTENTION_COLOR_SWATCHES {
+        assert!(!swatch.slug.is_empty());
+        assert!(!swatch.label.is_empty());
+        assert!(seen_slugs.insert(swatch.slug));
+    }
     assert!(
         runtime
             .controller()

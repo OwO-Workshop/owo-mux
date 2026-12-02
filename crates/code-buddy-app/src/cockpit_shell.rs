@@ -23,13 +23,13 @@ use code_buddy_core::{
     RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
     SessionStatus, SidebarMode, SmartCopyTarget, TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend,
     TerminalKeyInput, TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent, TerminalScroll,
-    TerminalSize, TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
-    TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command,
-    apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
-    artifact_kind_wire_name, capture_persisted_sessions, decode_working_directory_path,
-    default_ambient_state_path, default_sessions_state_path, default_settings_path,
-    encode_primary_screen_cmd_shortcut, execute_get_session_status, execute_list_sessions,
-    execute_read_terminal, execute_send_keys, execute_set_theme, extract_logical_line_at,
+    TerminalSize, TerminalSnapshot, ThemeColors, ThemeOverrides, ThemePreset, TicketFilter,
+    TicketId, TicketRecord, TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, UiHeartbeat,
+    apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
+    apply_restored_session_metadata, artifact_kind_wire_name, capture_persisted_sessions,
+    decode_working_directory_path, default_ambient_state_path, default_sessions_state_path,
+    default_settings_path, encode_primary_screen_cmd_shortcut, execute_get_session_status,
+    execute_list_sessions, execute_read_terminal, execute_send_keys, extract_logical_line_at,
     extract_word_at, file_url_to_renderable_path, format_dropped_paths, format_shell_path,
     group_tickets, is_renderable_artifact_path_candidate, is_safe_openable_url,
     is_ticket_sync_stale, is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
@@ -1551,15 +1551,16 @@ impl CockpitShell {
                 let changed = result.is_ok();
                 (result, changed)
             }
-            ControlCommand::SetTheme { preset, overrides } => (
-                Ok(execute_set_theme(
-                    &mut self.theme_preset,
-                    &mut self.theme_colors,
-                    preset,
-                    &overrides,
-                )),
-                true,
-            ),
+            ControlCommand::SetTheme { preset, overrides } => {
+                let changed = self.apply_theme_update(preset, None, Some(&overrides), cx);
+                let mut out = BTreeMap::new();
+                out.insert(
+                    "preset".into(),
+                    JsonValue::String(self.theme_preset.as_str().into()),
+                );
+                out.insert("colors".into(), self.theme_colors.to_json());
+                (Ok(JsonValue::Object(out)), changed)
+            }
             ControlCommand::GetKeepAliveStatus => {
                 let controller = self.runtime.controller();
                 let summary = self
@@ -2902,6 +2903,7 @@ impl CockpitShell {
         SettingsSnapshot {
             icon_pack: self.buddies.controller.active_pack(),
             theme_preset: self.theme_preset,
+            attention_color: self.app_settings.attention_color,
             theme_colors: self.theme_colors,
             show_inline_buddies: controller.is_panel_visible(PanelSlot::BuddiesSliver),
             default_sidebar_mode: self.app_settings.default_sidebar_mode,
@@ -2917,20 +2919,51 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Switches the cockpit Theme Preset live across both windows and persists `settings.json` atomically.
-    pub(crate) fn set_theme_preset(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
-        let next_colors = ThemeColors::from_preset(preset);
-        if self.theme_preset == preset
-            && self.theme_colors == next_colors
-            && self.app_settings.theme_preset == preset
-        {
-            return;
-        }
-        self.theme_preset = preset;
+    /// Unified live theme mutation shared by Settings, Command Palette, and `ControlCommand::SetTheme` (`RULE-027`).
+    ///
+    /// Updates `theme_preset`, `theme_colors` (applying `attention_color` and optional MCP token `overrides`),
+    /// and `app_settings`, resets `shaped_row_cache`, persists `settings.json`, and notifies observers
+    /// (including any open `SettingsWindow`). Returns `true` when any theme state changed.
+    fn apply_theme_update(
+        &mut self,
+        next_preset: Option<ThemePreset>,
+        next_attention_color: Option<Option<u32>>,
+        overrides: Option<&ThemeOverrides>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((resolved_preset, resolved_attention, next_colors)) = resolve_next_theme_state(
+            self.theme_preset,
+            self.app_settings.theme_preset,
+            self.app_settings.attention_color,
+            self.theme_colors,
+            next_preset,
+            next_attention_color,
+            overrides,
+        ) else {
+            return false;
+        };
+        self.theme_preset = resolved_preset;
         self.theme_colors = next_colors;
-        self.app_settings.theme_preset = preset;
+        self.app_settings.theme_preset = resolved_preset;
+        self.app_settings.attention_color = resolved_attention;
+        *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
         self.persist_settings_now();
         cx.notify();
+        true
+    }
+
+    /// Switches the cockpit Theme Preset live across both windows and persists `settings.json` atomically.
+    pub(crate) fn set_theme_preset(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
+        self.apply_theme_update(Some(preset), None, None, cx);
+    }
+
+    /// Sets or clears the custom Needs-Attention highlight color live across both windows and persists `settings.json`.
+    pub(crate) fn set_attention_color(
+        &mut self,
+        attention_color: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_theme_update(None, Some(attention_color), None, cx);
     }
 
     /// Toggles inline Sidebar Buddy sprites live from current cockpit visibility and persists `settings.json`.
@@ -6457,6 +6490,7 @@ impl CockpitShell {
                         bounds,
                         session_id,
                         &snapshot,
+                        colors,
                         cell_width,
                         is_focused,
                         selection.map(|active| (active, selection_colors)),
@@ -6478,9 +6512,9 @@ impl CockpitShell {
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(rgb(colors.bg_window))
+            .bg(rgb(colors.terminal_bg))
             .border_2()
-            .border_color(rgb(colors.bg_window))
+            .border_color(rgb(colors.terminal_bg))
             .overflow_hidden()
             .can_drop(move |dragged, _window, _cx| {
                 has_active_session
@@ -7378,24 +7412,21 @@ impl CockpitShell {
 
         for (index, session) in controller.sessions().iter().enumerate() {
             let is_active = active_session_id == Some(session.id);
-            let status_text = match session.status {
-                SessionStatus::Running => "working",
-                SessionStatus::NeedsAttention => "needs input",
-                SessionStatus::Stopped => "stopped",
-                SessionStatus::Error => "error",
-            };
-            let cwd_suffix = session
+            let cwd = session
                 .working_directory
                 .as_deref()
-                .and_then(decode_working_directory_path)
-                .map(|dir| format!(" · {dir}"))
-                .unwrap_or_default();
+                .and_then(decode_working_directory_path);
+            let (subtitle, keywords) = format_command_palette_session_meta(
+                session.host_id.as_str(),
+                session.status,
+                cwd.as_deref(),
+            );
             items.push(PaletteItem {
                 id: format!("session:{}", session.id.raw()),
                 category: PaletteCategory::Session,
                 title: session.title.clone(),
-                subtitle: format!("{} · {status_text}{cwd_suffix}", session.host_id),
-                keywords: format!("session {} {status_text}", session.host_id),
+                subtitle,
+                keywords,
                 shortcut: None,
                 default_priority: u32::try_from(index).unwrap_or(u32::MAX),
                 kind: PaletteItemKind::Session {
@@ -7688,25 +7719,22 @@ impl CockpitShell {
             action_priority = action_priority.saturating_add(1);
         }
 
-        let theme_presets: [(ThemePreset, &str); 5] = [
-            (ThemePreset::Midnight, "Theme: Midnight"),
-            (ThemePreset::Nord, "Theme: Nord"),
-            (ThemePreset::Gruvbox, "Theme: Gruvbox"),
-            (ThemePreset::Catppuccin, "Theme: Catppuccin"),
-            (ThemePreset::SlateLight, "Theme: Slate Light"),
-        ];
-        for (preset, title) in theme_presets {
+        for preset in ThemePreset::ALL {
             let is_current = self.theme_preset == preset;
             items.push(PaletteItem {
                 id: format!("action:theme:{}", preset.as_str()),
                 category: PaletteCategory::Action,
-                title: title.into(),
+                title: format!("Theme: {}", preset.label()),
                 subtitle: if is_current {
                     "Active theme preset".into()
                 } else {
                     "Switch cockpit color palette".into()
                 },
-                keywords: format!("theme color appearance {}", preset.as_str()),
+                keywords: format!(
+                    "theme color appearance {} {}",
+                    preset.as_str(),
+                    preset.label()
+                ),
                 shortcut: if is_current { Some("active") } else { None },
                 default_priority: action_priority,
                 kind: PaletteItemKind::Action(PaletteActionKind::SetTheme(preset)),
@@ -7911,7 +7939,7 @@ impl CockpitShell {
                 PaletteActionKind::ToggleBuddies => self.toggle_buddies_panel(window, cx),
                 PaletteActionKind::ToggleAmbientSliver => self.toggle_ambient_sliver(window, cx),
                 PaletteActionKind::NextAmbientPreset => self.next_ambient_preset(window, cx),
-                PaletteActionKind::SetTheme(preset) => self.apply_theme_preset(preset, cx),
+                PaletteActionKind::SetTheme(preset) => self.set_theme_preset(preset, cx),
                 PaletteActionKind::ToggleKeepAlive => self.toggle_keep_alive(cx),
                 PaletteActionKind::RefreshTickets => self.refresh_tickets(cx),
                 PaletteActionKind::JumpNextAttention => {
@@ -8082,14 +8110,56 @@ impl CockpitShell {
         }
         cx.notify();
     }
+}
 
-    /// Applies `preset` to the live cockpit theme and resets shaped terminal row caches.
-    pub(crate) fn apply_theme_preset(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
-        self.theme_preset = preset;
-        self.theme_colors = ThemeColors::from_preset(preset);
-        *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
-        cx.notify();
+/// Pure transition computing the next `(preset, attention_color, colors)` when Settings, Command Palette,
+/// or `ControlCommand::SetTheme` mutates live theme state, returning `None` on no-op updates (`RULE-024`, `RULE-027`).
+fn resolve_next_theme_state(
+    current_preset: ThemePreset,
+    persisted_preset: ThemePreset,
+    current_attention_color: Option<u32>,
+    current_colors: ThemeColors,
+    next_preset: Option<ThemePreset>,
+    next_attention_color: Option<Option<u32>>,
+    overrides: Option<&ThemeOverrides>,
+) -> Option<(ThemePreset, Option<u32>, ThemeColors)> {
+    let resolved_preset = next_preset.unwrap_or(current_preset);
+    let resolved_attention = next_attention_color.unwrap_or(current_attention_color);
+    let mut next_colors = if next_preset.is_some() || next_attention_color.is_some() {
+        ThemeColors::resolve(resolved_preset, resolved_attention)
+    } else {
+        current_colors
+    };
+    if let Some(token_overrides) = overrides {
+        next_colors = next_colors.with_overrides(token_overrides);
     }
+    let changed = current_preset != resolved_preset
+        || current_colors != next_colors
+        || persisted_preset != resolved_preset
+        || current_attention_color != resolved_attention;
+    changed.then_some((resolved_preset, resolved_attention, next_colors))
+}
+
+/// Formats a Command Palette Session item's `(subtitle, keywords)` without emitting `"needs input"` text (`RULE-027`).
+fn format_command_palette_session_meta(
+    host_id: &str,
+    status: SessionStatus,
+    cwd: Option<&str>,
+) -> (String, String) {
+    let mut subtitle_parts = Vec::with_capacity(3);
+    subtitle_parts.push(host_id);
+    if let Some(status_label) = crate::theme::session_status_label(status) {
+        subtitle_parts.push(status_label);
+    }
+    if let Some(dir) = cwd {
+        subtitle_parts.push(dir);
+    }
+    let subtitle = subtitle_parts.join(" · ");
+    let keywords = match crate::theme::session_status_label(status) {
+        Some(status_label) => format!("session {host_id} {status_label}"),
+        None => format!("session {host_id} attention waiting"),
+    };
+    (subtitle, keywords)
 }
 
 impl Render for CockpitShell {
@@ -10456,5 +10526,108 @@ mod tests {
             key_modifiers(false, false, false, false)
         ));
         assert!(!should_pass_through_kanban_platform_key("w", cmd_only));
+    }
+
+    #[test]
+    fn command_palette_session_meta_omits_needs_input_text_and_keeps_other_statuses() {
+        let (attn_sub, attn_kw) = format_command_palette_session_meta(
+            "mini",
+            SessionStatus::NeedsAttention,
+            Some("/Users/mini/code-buddy"),
+        );
+        assert_eq!(attn_sub, "mini · /Users/mini/code-buddy");
+        assert!(!attn_sub.to_ascii_lowercase().contains("needs input"));
+        assert!(!attn_kw.to_ascii_lowercase().contains("needs input"));
+
+        let (attn_no_cwd, _) =
+            format_command_palette_session_meta("mbp", SessionStatus::NeedsAttention, None);
+        assert_eq!(attn_no_cwd, "mbp");
+
+        let (running_sub, running_kw) = format_command_palette_session_meta(
+            "mbp",
+            SessionStatus::Running,
+            Some("/Volumes/Tabletop/Office/code-buddy"),
+        );
+        assert_eq!(
+            running_sub,
+            "mbp · working · /Volumes/Tabletop/Office/code-buddy"
+        );
+        assert_eq!(running_kw, "session mbp working");
+
+        let (error_sub, error_kw) =
+            format_command_palette_session_meta("mini", SessionStatus::Error, None);
+        assert_eq!(error_sub, "mini · error");
+        assert_eq!(error_kw, "session mini error");
+    }
+
+    #[test]
+    fn resolve_next_theme_state_preserves_attention_override_and_detects_noops() {
+        let initial_colors = ThemeColors::from_preset(ThemePreset::Midnight);
+        assert_eq!(
+            resolve_next_theme_state(
+                ThemePreset::Midnight,
+                ThemePreset::Midnight,
+                None,
+                initial_colors,
+                Some(ThemePreset::Midnight),
+                None,
+                None,
+            ),
+            None
+        );
+
+        let updated = resolve_next_theme_state(
+            ThemePreset::Midnight,
+            ThemePreset::Midnight,
+            None,
+            initial_colors,
+            None,
+            Some(Some(0x22D3EE)),
+            None,
+        );
+        assert_eq!(
+            updated,
+            Some((
+                ThemePreset::Midnight,
+                Some(0x22D3EE),
+                ThemeColors::resolve(ThemePreset::Midnight, Some(0x22D3EE)),
+            ))
+        );
+
+        let after_preset_switch = resolve_next_theme_state(
+            ThemePreset::Midnight,
+            ThemePreset::Midnight,
+            Some(0x22D3EE),
+            ThemeColors::resolve(ThemePreset::Midnight, Some(0x22D3EE)),
+            Some(ThemePreset::MonochromeLight),
+            None,
+            None,
+        );
+        assert_eq!(
+            after_preset_switch,
+            Some((
+                ThemePreset::MonochromeLight,
+                Some(0x22D3EE),
+                ThemeColors::resolve(ThemePreset::MonochromeLight, Some(0x22D3EE)),
+            ))
+        );
+
+        let reset_default = resolve_next_theme_state(
+            ThemePreset::MonochromeLight,
+            ThemePreset::MonochromeLight,
+            Some(0x22D3EE),
+            ThemeColors::resolve(ThemePreset::MonochromeLight, Some(0x22D3EE)),
+            None,
+            Some(None),
+            None,
+        );
+        assert_eq!(
+            reset_default,
+            Some((
+                ThemePreset::MonochromeLight,
+                None,
+                ThemeColors::from_preset(ThemePreset::MonochromeLight),
+            ))
+        );
     }
 }

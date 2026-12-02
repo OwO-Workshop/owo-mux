@@ -15,7 +15,7 @@ use gpui::{
 
 use crate::buddy_sprites::BuddySpriteAtlas;
 use crate::cockpit_shell::{CockpitShell, to_key_modifiers};
-use crate::panels::resolve_icon_sprite_source;
+use crate::panels::{resolve_icon_sprite_source, simple_tooltip_builder};
 
 /// Default width in logical pixels of the native macOS Settings window (520 px fits 8 preview sprites and 5 theme swatches cleanly).
 pub const SETTINGS_WINDOW_WIDTH_PX: f32 = 520.0;
@@ -25,12 +25,71 @@ pub const SETTINGS_WINDOW_HEIGHT_PX: f32 = 480.0;
 pub const SETTINGS_PREVIEW_MAX_ICONS: usize = 8;
 /// Logical width and height in pixels of each animated Buddy preview sprite (28 px keeps 8 sprites plus an overflow badge on one row with comfortable gaps).
 pub const SETTINGS_PREVIEW_SPRITE_PX: f32 = 28.0;
-/// Logical height in pixels of each Theme preset miniature preview swatch (28 px gives clear 16:9-like window proportions inside 86 px cards).
+/// Logical width in pixels of each wrapping Theme preset swatch card inside the 520 px Settings window (114 px fits 4 cards per row cleanly with 8 px gaps).
+const SETTINGS_THEME_CARD_WIDTH_PX: f32 = 114.0;
+/// Logical height in pixels of each Theme preset miniature preview swatch (28 px gives clear 16:9-like window proportions inside 114 px cards).
 const SETTINGS_THEME_SWATCH_HEIGHT_PX: f32 = 28.0;
 /// Logical width in pixels of the miniature sidebar bar inside each Theme preset preview swatch (14 px matches ~18% sidebar-to-window ratio).
 const SETTINGS_THEME_SWATCH_SIDEBAR_PX: f32 = 14.0;
 /// Diameter in logical pixels of the miniature status dots inside each Theme preset preview swatch (6 px keeps 3 dots legible inside a 28 px tall swatch).
 const SETTINGS_THEME_SWATCH_DOT_PX: f32 = 6.0;
+/// Diameter in logical pixels of each circular Needs-Attention color swatch button in Settings (18 px is easy to click while keeping all swatches on one compact row).
+const SETTINGS_ATTENTION_SWATCH_PX: f32 = 18.0;
+
+/// Curated Needs-Attention border highlight swatch offered inside the Settings window (`RULE-027`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttentionColorSwatch {
+    /// Stable lowercase slug used for GPUI element IDs.
+    pub slug: &'static str,
+    /// Human-readable swatch name rendered in hover tooltips.
+    pub label: &'static str,
+    /// Explicit `0xRRGGBB` override, or `None` to inherit the active palette's default `status_attention`.
+    pub color: Option<u32>,
+}
+
+/// Ordered Needs-Attention color swatch choices rendered in the Settings window's `THEME` section.
+pub const ATTENTION_COLOR_SWATCHES: [AttentionColorSwatch; 8] = [
+    AttentionColorSwatch {
+        slug: "palette-default",
+        label: "Palette Default",
+        color: None,
+    },
+    AttentionColorSwatch {
+        slug: "amber",
+        label: "Amber",
+        color: Some(0xFBBF24),
+    },
+    AttentionColorSwatch {
+        slug: "cyan",
+        label: "Cyan",
+        color: Some(0x22D3EE),
+    },
+    AttentionColorSwatch {
+        slug: "violet",
+        label: "Violet",
+        color: Some(0xA78BFA),
+    },
+    AttentionColorSwatch {
+        slug: "emerald",
+        label: "Emerald",
+        color: Some(0x34D399),
+    },
+    AttentionColorSwatch {
+        slug: "coral",
+        label: "Coral",
+        color: Some(0xFF7A59),
+    },
+    AttentionColorSwatch {
+        slug: "crisp-white",
+        label: "Crisp White",
+        color: Some(0xF5F5F5),
+    },
+    AttentionColorSwatch {
+        slug: "crisp-ink",
+        label: "Crisp Ink",
+        color: Some(0x18181B),
+    },
+];
 /// Width in logical pixels of the pill toggle switch track (38 px matches standard macOS compact switch width).
 const SETTINGS_TOGGLE_TRACK_WIDTH_PX: f32 = 38.0;
 /// Height in logical pixels of the pill toggle switch track (20 px aligns vertically with single-line `text_sm` row titles).
@@ -94,6 +153,8 @@ pub struct SettingsSnapshot {
     pub icon_pack: IconPackId,
     /// Active cockpit Theme Preset.
     pub theme_preset: ThemePreset,
+    /// Optional user-selected Needs-Attention highlight override (`None` = active palette default).
+    pub attention_color: Option<u32>,
     /// Resolved live RGB palette applied to both cockpit and Settings windows.
     pub theme_colors: ThemeColors,
     /// Whether inline Sidebar Buddy sprites are currently visible.
@@ -122,7 +183,7 @@ where
     )?;
     Ok((
         settings.theme_preset,
-        ThemeColors::from_preset(settings.theme_preset),
+        ThemeColors::resolve(settings.theme_preset, settings.attention_color),
     ))
 }
 
@@ -511,14 +572,16 @@ impl SettingsWindow {
             .child(cards)
     }
 
-    /// Renders the 5 live Theme Preset swatch cards (iterating `ThemePreset::ALL`).
+    /// Renders the wrapping Theme Preset swatch cards (`ThemePreset::ALL`) and Needs-Attention highlight color picker.
     fn render_theme_section(
         &self,
         snapshot: SettingsSnapshot,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = snapshot.theme_colors;
-        let mut swatches = div().w_full().flex().gap_2();
+        let palette_default_attention =
+            ThemeColors::from_preset(snapshot.theme_preset).status_attention;
+        let mut swatches = div().w_full().flex().flex_wrap().gap_2();
 
         for preset in ThemePreset::ALL {
             let is_active = preset == snapshot.theme_preset;
@@ -529,8 +592,7 @@ impl SettingsWindow {
                         "settings-theme-{}",
                         preset.as_str()
                     )))
-                    .flex_1()
-                    .min_w_0()
+                    .w(px(SETTINGS_THEME_CARD_WIDTH_PX))
                     .p_2()
                     .rounded_lg()
                     .cursor_pointer()
@@ -569,7 +631,7 @@ impl SettingsWindow {
                             .overflow_hidden()
                             .border_1()
                             .border_color(rgb(palette.border_subtle))
-                            .bg(rgb(palette.bg_window))
+                            .bg(rgb(palette.terminal_bg))
                             .flex()
                             .flex_row()
                             .child(
@@ -614,12 +676,141 @@ impl SettingsWindow {
             );
         }
 
+        let mut attention_row = div().flex().flex_wrap().items_center().gap_1p5();
+        for swatch in ATTENTION_COLOR_SWATCHES {
+            let is_selected = snapshot.attention_color == swatch.color;
+            let fill_color = swatch.color.unwrap_or(palette_default_attention);
+            let tooltip_text = match swatch.color {
+                Some(_) => swatch.label.to_string(),
+                None => format!("{} ({})", swatch.label, snapshot.theme_preset.label()),
+            };
+            attention_row = attention_row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "settings-attention-color-{}",
+                        swatch.slug
+                    )))
+                    .p_0p5()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .border_2()
+                    .border_color(if is_selected {
+                        rgb(colors.border_accent)
+                    } else {
+                        rgb(colors.bg_surface)
+                    })
+                    .hover(|style| style.border_color(rgb(colors.text_secondary)))
+                    .tooltip(simple_tooltip_builder(tooltip_text, colors))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.set_attention_color(swatch.color, cx);
+                                });
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .size(px(SETTINGS_ATTENTION_SWATCH_PX))
+                            .rounded_full()
+                            .bg(rgb(fill_color))
+                            .border_1()
+                            .border_color(rgb(colors.border_subtle))
+                            .when(swatch.color.is_none(), |el| {
+                                el.flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(crate::theme::contrasting_foreground_for_bg(
+                                        fill_color,
+                                    )))
+                                    .child("•")
+                            }),
+                    ),
+            );
+        }
+
+        let attention_card = div()
+            .px_3()
+            .py_2p5()
+            .rounded_lg()
+            .bg(rgb(colors.bg_surface))
+            .border_1()
+            .border_color(rgb(colors.border_subtle))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.text_primary))
+                                    .child("Attention Color"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(colors.text_muted))
+                                    .child("Border cue when a Session waits for you"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(colors.bg_panel))
+                            .border_2()
+                            .border_color(rgb(colors.status_attention))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(swatch_dot(colors.status_attention))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(colors.text_primary))
+                                    .child("Preview"),
+                            ),
+                    ),
+            )
+            .child(attention_row)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(swatch_dot(colors.status_error))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(colors.text_muted))
+                            .child("Errors always highlight red"),
+                    ),
+            );
+
         div()
             .flex()
             .flex_col()
             .gap_2()
             .child(section_heading("THEME", colors))
             .child(swatches)
+            .child(attention_card)
     }
 
     /// Renders the Interface preferences section (inline Sidebar Buddies toggle and default Sidebar mode selector).

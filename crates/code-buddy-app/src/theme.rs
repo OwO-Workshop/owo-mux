@@ -1,4 +1,4 @@
-use code_buddy_core::{RightDrawerTab, SidebarMode, TerminalRgb, ThemeColors};
+use code_buddy_core::{RightDrawerTab, SessionStatus, SidebarMode, TerminalRgb, ThemeColors};
 
 /// Fixed Sidebar Panel width in logical pixels (264 px fits 34 px inline Buddy button, title, host badge, and close button without cramping).
 pub const SIDEBAR_WIDTH_PX: f32 = 264.0;
@@ -97,6 +97,16 @@ const BT601_GREEN_WEIGHT: u32 = 587;
 const BT601_BLUE_WEIGHT: u32 = 114;
 /// Denominator scaling BT.601 channel weights back into the `0..=255` luma range.
 const BT601_WEIGHT_DENOMINATOR: u32 = 1_000;
+
+/// Maps a live `SessionStatus` to its plain lowercase subtitle label, omitting text for `NeedsAttention` (signaled via border/ring color) (`RULE-027`).
+pub const fn session_status_label(status: SessionStatus) -> Option<&'static str> {
+    match status {
+        SessionStatus::Running => Some("working"),
+        SessionStatus::NeedsAttention => None,
+        SessionStatus::Stopped => Some("stopped"),
+        SessionStatus::Error => Some("error"),
+    }
+}
 
 /// Returns the logical pixel width occupied by the Left Sessions Sidebar in `mode`.
 pub const fn sidebar_width_px(mode: SidebarMode) -> f32 {
@@ -308,14 +318,50 @@ pub struct TerminalSelectionColors {
     pub foreground: TerminalRgb,
 }
 
+/// Computes integer BT.601 perceived luma (`0..=255`) for an RGB color (`RULE-027`).
+pub const fn bt601_luma(color: TerminalRgb) -> u32 {
+    (BT601_RED_WEIGHT * (color.r as u32)
+        + BT601_GREEN_WEIGHT * (color.g as u32)
+        + BT601_BLUE_WEIGHT * (color.b as u32))
+        / BT601_WEIGHT_DENOMINATOR
+}
+
+/// Returns `true` when `color` is a light surface/fill (`bt601_luma >= SELECTION_BRIGHT_LUMA_THRESHOLD`).
+pub const fn is_light_rgb(color: TerminalRgb) -> bool {
+    bt601_luma(color) >= SELECTION_BRIGHT_LUMA_THRESHOLD
+}
+
+/// Computes WCAG 2.1 sRGB relative luminance (`0.0..=1.0`) for `color` (`RULE-027`).
+fn relative_luminance(color: TerminalRgb) -> f64 {
+    fn linearize(channel: u8) -> f64 {
+        let s = f64::from(channel) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * linearize(color.r) + 0.7152 * linearize(color.g) + 0.0722 * linearize(color.b)
+}
+
+/// Returns whichever of `SELECTION_DARK_FG` (`#0F172A`) or `SELECTION_LIGHT_FG` (`#FFFFFF`) maximizes WCAG contrast against `bg_rgb` (`RULE-027`).
+pub fn contrasting_foreground_for_bg(bg_rgb: u32) -> u32 {
+    let bg_lum = relative_luminance(rgb_from_u32(bg_rgb));
+    let dark_lum = relative_luminance(SELECTION_DARK_FG);
+    let light_lum = relative_luminance(SELECTION_LIGHT_FG);
+    let contrast_dark = (bg_lum.max(dark_lum) + 0.05) / (bg_lum.min(dark_lum) + 0.05);
+    let contrast_light = (bg_lum.max(light_lum) + 0.05) / (bg_lum.min(light_lum) + 0.05);
+    if contrast_dark >= contrast_light {
+        SELECTION_DARK_FG.to_u32()
+    } else {
+        SELECTION_LIGHT_FG.to_u32()
+    }
+}
+
 /// Computes high-contrast background and foreground RGB colors for terminal text selection from `colors`.
 pub const fn terminal_selection_colors(colors: ThemeColors) -> TerminalSelectionColors {
     let background = rgb_from_u32(colors.accent_primary);
-    let luma = (BT601_RED_WEIGHT * (background.r as u32)
-        + BT601_GREEN_WEIGHT * (background.g as u32)
-        + BT601_BLUE_WEIGHT * (background.b as u32))
-        / BT601_WEIGHT_DENOMINATOR;
-    let foreground = if luma >= SELECTION_BRIGHT_LUMA_THRESHOLD {
+    let foreground = if is_light_rgb(background) {
         SELECTION_DARK_FG
     } else {
         SELECTION_LIGHT_FG
@@ -326,7 +372,8 @@ pub const fn terminal_selection_colors(colors: ThemeColors) -> TerminalSelection
     }
 }
 
-const fn rgb_from_u32(packed: u32) -> TerminalRgb {
+/// Unpacks a 24-bit `0xRRGGBB` integer into a `TerminalRgb` struct (`RULE-027`).
+pub const fn rgb_from_u32(packed: u32) -> TerminalRgb {
     TerminalRgb {
         r: ((packed >> 16) & 0xFF) as u8,
         g: ((packed >> 8) & 0xFF) as u8,
@@ -339,18 +386,6 @@ mod tests {
     use super::*;
     use code_buddy_core::{RightDrawerTab, SidebarMode, ThemePreset};
 
-    fn relative_luminance(rgb: TerminalRgb) -> f64 {
-        fn linear(channel: u8) -> f64 {
-            let s = f64::from(channel) / 255.0;
-            if s <= 0.03928 {
-                s / 12.92
-            } else {
-                ((s + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
-    }
-
     fn wcag_contrast_ratio(a: TerminalRgb, b: TerminalRgb) -> f64 {
         let la = relative_luminance(a);
         let lb = relative_luminance(b);
@@ -360,20 +395,32 @@ mod tests {
 
     #[test]
     fn terminal_selection_colors_keep_legible_contrast_for_every_preset() {
-        let presets = [
-            ThemePreset::Midnight,
-            ThemePreset::Nord,
-            ThemePreset::Gruvbox,
-            ThemePreset::Catppuccin,
-            ThemePreset::SlateLight,
-        ];
-        for preset in presets {
+        for preset in ThemePreset::ALL {
             let colors = ThemeColors::from_preset(preset);
             let selection = terminal_selection_colors(colors);
             let ratio = wcag_contrast_ratio(selection.background, selection.foreground);
             assert!(
                 ratio >= 3.5,
                 "expected high-contrast selection colors for {preset:?}, got ratio {ratio:.2} (colors={selection:?})"
+            );
+            let badge_fg = rgb_from_u32(contrasting_foreground_for_bg(colors.status_attention));
+            let badge_bg = rgb_from_u32(colors.status_attention);
+            let badge_ratio = wcag_contrast_ratio(badge_bg, badge_fg);
+            assert!(
+                badge_ratio >= 4.5,
+                "expected high-contrast badge foreground for {preset:?} status_attention, got ratio {badge_ratio:.2}"
+            );
+        }
+
+        for custom_bg in [
+            0xFBBF24, 0x22D3EE, 0xA78BFA, 0x34D399, 0xFF7A59, 0xF5F5F5, 0x18181B,
+        ] {
+            let fg = rgb_from_u32(contrasting_foreground_for_bg(custom_bg));
+            let bg = rgb_from_u32(custom_bg);
+            let ratio = wcag_contrast_ratio(bg, fg);
+            assert!(
+                ratio >= 4.5,
+                "expected WCAG AA contrast for custom attention color #{custom_bg:06X}, got {ratio:.2}"
             );
         }
     }
