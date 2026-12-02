@@ -52,6 +52,37 @@ Code Buddy follows the pull-only workflow (`mini` builds and publishes into giti
 
 `./scripts/ship.sh` builds with `RUSTFLAGS="-C target-cpu=apple-m1"` by default (preserving any caller `RUSTFLAGS`) so `mini` M4 release builds run safely across all Apple Silicon Macs (`mbp` M1–M4). When Xcode's Metal Toolchain is installed (`xcodebuild -downloadComponent MetalToolchain`), `ship.sh` automatically passes `-p code-buddy-app --no-default-features` to precompile and embed GPUI's `.metallib` shaders; otherwise it warns and falls back to `runtime-shaders` (set `CODE_BUDDY_PRECOMPILED_SHADERS=1` to require precompiled shaders).
 
+## Download & Releases
+
+Signed and Apple-notarized Apple Silicon (macOS 13+) installers are published on [GitHub Releases](https://github.com/constdecimalserrno/code-buddy/releases) for every `v*` tag (`CodeBuddy-<tag>-arm64.dmg` and `SHA256SUMS.txt`):
+
+1. Download `CodeBuddy-<tag>-arm64.dmg` (and optionally `SHA256SUMS.txt`) from the latest release.
+2. Open the `.dmg` and drag **Code Buddy.app** into **Applications**.
+3. Verify integrity and Apple notarization if desired:
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt
+spctl --assess --type open --context context:primary-signature --verbose=2 CodeBuddy-<tag>-arm64.dmg
+codesign --verify --deep --strict "/Applications/Code Buddy.app"
+```
+
+### Cutting a Signed Release (Maintainers)
+
+1. Run the interactive local signing wizard once to validate your Developer ID `.p12` and App Store Connect `.p8` key and upload the 6 required GitHub Actions secrets (never printed or written to `.env`):
+
+```bash
+./scripts/setup-signing-wizard.sh --check   # inspect which secrets are already set (read-only)
+./scripts/setup-signing-wizard.sh           # guided upload via gh secret set
+```
+
+2. Tag and push to trigger `.github/workflows/release-dmg.yml` on `macos-15` (which runs CI + packaging tests, signs with Developer ID, notarizes and staples the `.dmg`, and publishes the GitHub Release; tag pushes always fail closed with `--require-signing`):
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+For local ad-hoc development `.app` / `.dmg` packaging without Apple credentials, use `./scripts/package-dmg.sh` below.
+
 ## macOS App Bundle & `.dmg` Packaging
 
 Package an Apple Silicon `Code Buddy.app` (`dev.constdecimalserrno.code-buddy`), compressed `CodeBuddy-<version>-arm64.dmg` (with Terminal Buddy vector `AppIcon.icns`, Retina `.background/background.tiff`, `/Applications` symlink, and volume icon), and `SHA256SUMS.txt` into gitignored `dist/`:
