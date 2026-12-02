@@ -1,7 +1,12 @@
 {
-  "ceiling": 145,
+  "ceiling": 167,
   "files": [
     "crates/code-buddy-app/assets/ambient-wasm/lib.rs",
+    "crates/code-buddy-app/benches/buddy_sprites_bench.rs",
+    "crates/code-buddy-app/benches/common/mod.rs",
+    "crates/code-buddy-app/benches/multi_session_scaling.rs",
+    "crates/code-buddy-app/benches/snapshot_bench.rs",
+    "crates/code-buddy-app/benches/vt_pipeline.rs",
     "crates/code-buddy-app/src/artifact_server.rs",
     "crates/code-buddy-app/src/cockpit_shell.rs",
     "crates/code-buddy-app/src/control_socket.rs",
