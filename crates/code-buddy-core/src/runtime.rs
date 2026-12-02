@@ -632,6 +632,24 @@ where
         self.pending_selection_delete = None;
     }
 
+    /// Cancels any in-flight prompt-editing state machine owned by `session_id` (`RULE-027`).
+    fn cancel_pending_prompt_edits_for_session(&mut self, session_id: SessionId) {
+        if self
+            .pending_cursor_move
+            .as_ref()
+            .is_some_and(|pending| pending.session_id == session_id)
+        {
+            self.cancel_pending_cursor_move();
+        }
+        if self
+            .pending_selection_delete
+            .as_ref()
+            .is_some_and(|pending| pending.session_id == session_id)
+        {
+            self.cancel_pending_selection_delete();
+        }
+    }
+
     /// Plans and executes an atomic single-line or 3-phase closed-loop multi-row selection delete for the active Session.
     ///
     /// Returns `Ok(true)` when the selection lay safely inside an editable prompt and initial bytes were written,
@@ -886,20 +904,7 @@ where
                     self.reported_focus.remove(&session_id);
                     self.idle_shell_sessions.remove(&session_id);
                     self.last_foreground_job_active.remove(&session_id);
-                    if self
-                        .pending_cursor_move
-                        .as_ref()
-                        .is_some_and(|pending| pending.session_id == session_id)
-                    {
-                        self.cancel_pending_cursor_move();
-                    }
-                    if self
-                        .pending_selection_delete
-                        .as_ref()
-                        .is_some_and(|pending| pending.session_id == session_id)
-                    {
-                        self.cancel_pending_selection_delete();
-                    }
+                    self.cancel_pending_prompt_edits_for_session(session_id);
                     let telemetry_result = self.clear_session_telemetry(session_id);
                     let status_result = self.sync_session_status(session_id, status);
                     if matches!(telemetry_result, Ok(true)) || matches!(status_result, Ok(true)) {
@@ -934,20 +939,7 @@ where
                         None => SessionStatus::Error,
                     };
                     self.idle_shell_sessions.remove(&session_id);
-                    if self
-                        .pending_cursor_move
-                        .as_ref()
-                        .is_some_and(|pending| pending.session_id == session_id)
-                    {
-                        self.cancel_pending_cursor_move();
-                    }
-                    if self
-                        .pending_selection_delete
-                        .as_ref()
-                        .is_some_and(|pending| pending.session_id == session_id)
-                    {
-                        self.cancel_pending_selection_delete();
-                    }
+                    self.cancel_pending_prompt_edits_for_session(session_id);
                     let _ = self.clear_session_telemetry(session_id);
                     let _ = self.sync_session_status(session_id, status);
                     if first_error.is_none() {
@@ -1065,7 +1057,7 @@ where
     }
 
     /// Returns the earliest monotonic millisecond timestamp when any silence-debounce, dirty footer telemetry,
-    /// active wrapped-artifact, or pending cursor-move timer becomes due.
+    /// active wrapped-artifact, pending cursor-move, or pending selection-delete timer becomes due.
     pub fn next_timer_deadline_ms(&self, now_ms: u64) -> Option<u64> {
         let mut earliest: Option<u64> = None;
 
@@ -1106,9 +1098,10 @@ where
         }
 
         if let Some(pending) = &self.pending_selection_delete {
+            let next_deadline = pending.next_deadline_ms();
             earliest = Some(match earliest {
-                Some(current) => current.min(pending.deadline_ms),
-                None => pending.deadline_ms,
+                Some(current) => current.min(next_deadline),
+                None => next_deadline,
             });
         }
 
@@ -1176,7 +1169,7 @@ where
             self.cancel_pending_selection_delete();
             return Ok(false);
         }
-        if !modified_sessions.contains(&job_ref.session_id) {
+        if !modified_sessions.contains(&job_ref.session_id) && !job_ref.is_settle_due(now_ms) {
             return Ok(false);
         }
 
@@ -1348,6 +1341,11 @@ where
             .values()
             .map(SessionArtifacts::len)
             .sum()
+    }
+
+    /// Returns the monotonic sequence number of the latest discovered or promoted chat artifact (`0` when none).
+    pub const fn latest_discovered_artifact_seq(&self) -> u64 {
+        self.next_artifact_seq
     }
 
     /// Clears all discovered chat artifacts for `session_id`, returning `true` when any item was removed.

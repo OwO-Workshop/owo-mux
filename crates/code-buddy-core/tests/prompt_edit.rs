@@ -2185,109 +2185,511 @@ fn runtime_drives_3_phase_selection_delete_cmd_x_and_cancels_mid_flight() -> Res
         written_before_noop
     );
 
-    let (mut rt2, sid2) = build_sim_runtime(44, 10)?;
+    let (mut tui_runtime, tui_session_id) = build_sim_runtime(44, 10)?;
     let tui_frame = format!(
         "\x1b[2J\x1b[?25l\x1b[1;1Houtput above\x1b[2;1H{rule}\x1b[3;1H❯ alpha \x1b[7mb\x1b[27meta\x1b[4;1H  gamma\x1b[5;1H{rule}"
     );
-    rt2.session_backend_mut()
-        .push_output(sid2, tui_frame.into_bytes())?;
-    rt2.pump_events_at(100)?;
-    let tui_snap = rt2
+    tui_runtime
+        .session_backend_mut()
+        .push_output(tui_session_id, tui_frame.into_bytes())?;
+    tui_runtime.pump_events_at(100)?;
+    let tui_snap = tui_runtime
         .active_snapshot()?
         .ok_or_else(|| CoreError::backend("test", "missing tui snap"))?;
 
-    assert!(rt2.delete_active_selection(&char_selection(2, 8, 3, 6), &tui_snap)?);
-    assert!(rt2.has_pending_selection_delete());
+    assert!(tui_runtime.delete_active_selection(&char_selection(2, 8, 3, 6), &tui_snap)?);
+    assert!(tui_runtime.has_pending_selection_delete());
     assert!(
-        rt2.next_timer_deadline_ms(100)
+        tui_runtime
+            .next_timer_deadline_ms(100)
             .is_some_and(|d| d <= 100 + SELECTION_DELETE_TIMEOUT_MS)
     );
     assert_eq!(
-        rt2.session_backend().written_input(sid2),
+        tui_runtime.session_backend().written_input(tui_session_id),
         Some(b"\x1b[B".as_slice())
     );
 
     let after_down = format!(
         "\x1b[2J\x1b[?25l\x1b[1;1Houtput above\x1b[2;1H{rule}\x1b[3;1H❯ alpha beta\x1b[4;1H  gamma\x1b[7m \x1b[27m\x1b[5;1H{rule}"
     );
-    rt2.session_backend_mut()
-        .push_output(sid2, after_down.into_bytes())?;
-    rt2.pump_events_at(140)?;
+    tui_runtime
+        .session_backend_mut()
+        .push_output(tui_session_id, after_down.into_bytes())?;
+    tui_runtime.pump_events_at(140)?;
     let mut expected_after_phase2 = b"\x1b[B".to_vec();
     expected_after_phase2.extend_from_slice(&[0x7F; 9]);
     assert_eq!(
-        rt2.session_backend().written_input(sid2),
+        tui_runtime.session_backend().written_input(tui_session_id),
         Some(expected_after_phase2.as_slice())
     );
-    assert!(rt2.has_pending_selection_delete());
+    assert!(tui_runtime.has_pending_selection_delete());
 
     let shifted_partial = format!(
         "\x1b[2J\x1b[?25l\x1b[1;1Houtput above\x1b[3;1H{rule}\x1b[4;1H❯ alpha b\x1b[7m \x1b[27m\x1b[5;1H{rule}"
     );
-    rt2.session_backend_mut()
-        .push_output(sid2, shifted_partial.into_bytes())?;
-    rt2.pump_events_at(190)?;
+    tui_runtime
+        .session_backend_mut()
+        .push_output(tui_session_id, shifted_partial.into_bytes())?;
+    tui_runtime.pump_events_at(190)?;
     let mut expected_after_phase3 = expected_after_phase2.clone();
     expected_after_phase3.push(0x7F);
     assert_eq!(
-        rt2.session_backend().written_input(sid2),
+        tui_runtime.session_backend().written_input(tui_session_id),
         Some(expected_after_phase3.as_slice())
     );
 
     let shifted_done = format!(
         "\x1b[2J\x1b[?25l\x1b[1;1Houtput above\x1b[3;1H{rule}\x1b[4;1H❯ alpha \x1b[7m \x1b[27m\x1b[5;1H{rule}"
     );
-    rt2.session_backend_mut()
-        .push_output(sid2, shifted_done.into_bytes())?;
-    rt2.pump_events_at(230)?;
-    assert!(!rt2.has_pending_selection_delete());
+    tui_runtime
+        .session_backend_mut()
+        .push_output(tui_session_id, shifted_done.into_bytes())?;
+    tui_runtime.pump_events_at(230)?;
+    assert!(!tui_runtime.has_pending_selection_delete());
     assert_eq!(
-        rt2.session_backend().written_input(sid2),
+        tui_runtime.session_backend().written_input(tui_session_id),
         Some(expected_after_phase3.as_slice())
     );
 
-    let (mut rt3, sid3) = build_sim_runtime(44, 10)?;
-    let sid3_other = rt3.spawn_local_session("other".into(), None)?;
-    rt3.focus_session(sid3)?;
+    let (mut cancel_runtime, cancel_session_id) = build_sim_runtime(44, 10)?;
+    let other_session_id = cancel_runtime.spawn_local_session("other".into(), None)?;
+    cancel_runtime.focus_session(cancel_session_id)?;
     let cancel_frame = format!(
         "\x1b[2J\x1b[?25l\x1b[2;1H{rule}\x1b[3;1H❯ alpha \x1b[7mb\x1b[27meta\x1b[4;1H  gamma\x1b[5;1H{rule}"
     );
-    rt3.session_backend_mut()
-        .push_output(sid3, cancel_frame.into_bytes())?;
-    rt3.pump_events_at(100)?;
-    let cancel_snap = rt3
+    cancel_runtime
+        .session_backend_mut()
+        .push_output(cancel_session_id, cancel_frame.into_bytes())?;
+    cancel_runtime.pump_events_at(100)?;
+    let cancel_snap = cancel_runtime
         .active_snapshot()?
         .ok_or_else(|| CoreError::backend("test", "missing cancel snap"))?;
 
-    assert!(rt3.delete_active_selection(&char_selection(2, 8, 3, 6), &cancel_snap)?);
-    assert!(rt3.has_pending_selection_delete());
-    rt3.send_key_to_active(&TerminalKeyInput {
+    assert!(cancel_runtime.delete_active_selection(&char_selection(2, 8, 3, 6), &cancel_snap)?);
+    assert!(cancel_runtime.has_pending_selection_delete());
+    cancel_runtime.send_key_to_active(&TerminalKeyInput {
         key: "a".into(),
         key_char: Some("a".into()),
         modifiers: KeyModifiers::default(),
     })?;
-    assert!(!rt3.has_pending_selection_delete());
+    assert!(!cancel_runtime.has_pending_selection_delete());
 
-    assert!(rt3.delete_active_selection(&char_selection(2, 8, 3, 6), &cancel_snap)?);
-    assert!(rt3.has_pending_selection_delete());
-    rt3.focus_session(sid3_other)?;
-    assert!(!rt3.has_pending_selection_delete());
-    rt3.focus_session(sid3)?;
+    assert!(cancel_runtime.delete_active_selection(&char_selection(2, 8, 3, 6), &cancel_snap)?);
+    assert!(cancel_runtime.has_pending_selection_delete());
+    cancel_runtime.focus_session(other_session_id)?;
+    assert!(!cancel_runtime.has_pending_selection_delete());
+    cancel_runtime.focus_session(cancel_session_id)?;
 
-    assert!(rt3.delete_active_selection(&char_selection(2, 8, 3, 6), &cancel_snap)?);
-    assert!(rt3.has_pending_selection_delete());
-    rt3.scroll_active_viewport(TerminalScroll::Bottom)?;
-    assert!(!rt3.has_pending_selection_delete());
+    assert!(cancel_runtime.delete_active_selection(&char_selection(2, 8, 3, 6), &cancel_snap)?);
+    assert!(cancel_runtime.has_pending_selection_delete());
+    cancel_runtime.scroll_active_viewport(TerminalScroll::Bottom)?;
+    assert!(!cancel_runtime.has_pending_selection_delete());
 
-    assert!(rt3.delete_active_selection(&char_selection(2, 8, 3, 6), &cancel_snap)?);
-    assert!(rt3.has_pending_selection_delete());
-    rt3.set_window_focused(false)?;
-    assert!(!rt3.has_pending_selection_delete());
-    rt3.set_window_focused(true)?;
+    assert!(cancel_runtime.delete_active_selection(&char_selection(2, 8, 3, 6), &cancel_snap)?);
+    assert!(cancel_runtime.has_pending_selection_delete());
+    cancel_runtime.set_window_focused(false)?;
+    assert!(!cancel_runtime.has_pending_selection_delete());
+    cancel_runtime.set_window_focused(true)?;
 
-    assert!(rt3.delete_active_selection(&char_selection(2, 8, 3, 6), &cancel_snap)?);
-    assert!(rt3.has_pending_selection_delete());
-    rt3.resize_viewport(TerminalSize::new(50, 12, 8, 16)?)?;
-    assert!(!rt3.has_pending_selection_delete());
+    assert!(cancel_runtime.delete_active_selection(&char_selection(2, 8, 3, 6), &cancel_snap)?);
+    assert!(cancel_runtime.has_pending_selection_delete());
+    cancel_runtime.resize_viewport(TerminalSize::new(50, 12, 8, 16)?)?;
+    assert!(!cancel_runtime.has_pending_selection_delete());
+    Ok(())
+}
+
+#[test]
+fn handles_partial_drain_quiescence_rprompt_trailing_start_reflow_chips_and_phase3_caps()
+-> Result<(), CoreError> {
+    let rule = "─".repeat(40);
+
+    let initial_partial_drain = snapshot_from_lines(
+        &[
+            rule.as_str(),
+            "❯ alpha beta",
+            "  gamma delta",
+            rule.as_str(),
+        ],
+        40,
+        TerminalCursor {
+            col: 13,
+            row: 2,
+            visible: true,
+        },
+    );
+    let Some(SelectionDeletePlan::ClosedLoop(mut drain_job)) = plan_selection_delete(
+        SessionId::new(10),
+        &initial_partial_drain,
+        &char_selection(1, 8, 2, 12),
+        safe_context(),
+        shell_running_cmd(),
+        100,
+    ) else {
+        return Err(CoreError::backend("test", "expected drain ClosedLoop job"));
+    };
+    assert_eq!(drain_job.n_lower, 15);
+    let mid_drain_chunk = snapshot_from_lines(
+        &[rule.as_str(), "❯ alpha beta", "  gamma ", rule.as_str()],
+        40,
+        TerminalCursor {
+            col: 8,
+            row: 2,
+            visible: true,
+        },
+    );
+    assert_eq!(
+        advance_selection_delete(&mut drain_job, &mid_drain_chunk, safe_context(), 110),
+        SelectionDeleteStep::Waiting
+    );
+    assert_eq!(
+        advance_selection_delete(&mut drain_job, &mid_drain_chunk, safe_context(), 130),
+        SelectionDeleteStep::Waiting
+    );
+    assert_eq!(
+        advance_selection_delete(&mut drain_job, &mid_drain_chunk, safe_context(), 135),
+        SelectionDeleteStep::WriteBytes(vec![0x7F; 10])
+    );
+
+    let mut rprompt_empty = snapshot_from_lines(
+        &["$             12:00"],
+        24,
+        TerminalCursor {
+            col: 2,
+            row: 0,
+            visible: true,
+        },
+    );
+    for col in 0..2 {
+        if let Some(cell) = rprompt_empty.row_cells_mut(0).and_then(|r| r.get_mut(col)) {
+            cell.semantic_content = CellSemanticContent::Prompt;
+        }
+    }
+    for col in 14..19 {
+        if let Some(cell) = rprompt_empty.row_cells_mut(0).and_then(|r| r.get_mut(col)) {
+            cell.semantic_content = CellSemanticContent::Prompt;
+        }
+    }
+    assert_eq!(
+        plan_selection_delete(
+            SessionId::new(11),
+            &rprompt_empty,
+            &char_selection(0, 2, 0, 20),
+            safe_context(),
+            shell_at_prompt(),
+            100,
+        ),
+        None
+    );
+
+    let trailing_start_snap = snapshot_from_lines(
+        &[rule.as_str(), "❯ alpha", "  beta", rule.as_str()],
+        40,
+        TerminalCursor {
+            col: 6,
+            row: 2,
+            visible: true,
+        },
+    );
+    let Some(SelectionDeletePlan::ClosedLoop(mut trailing_start_job)) = plan_selection_delete(
+        SessionId::new(12),
+        &trailing_start_snap,
+        &char_selection(1, 20, 2, 5),
+        safe_context(),
+        shell_running_cmd(),
+        100,
+    ) else {
+        return Err(CoreError::backend(
+            "test",
+            "expected trailing-start ClosedLoop job",
+        ));
+    };
+    assert_eq!(trailing_start_job.n_lower, 4);
+    let after_trailing_start_burst = snapshot_from_lines(
+        &[rule.as_str(), "❯ alpha", "  ", rule.as_str()],
+        40,
+        TerminalCursor {
+            col: 2,
+            row: 2,
+            visible: true,
+        },
+    );
+    assert_eq!(
+        advance_selection_delete(
+            &mut trailing_start_job,
+            &after_trailing_start_burst,
+            safe_context(),
+            120,
+        ),
+        SelectionDeleteStep::WriteBytes(vec![0x7F; 1])
+    );
+    let after_trailing_start_done = snapshot_from_lines(
+        &[rule.as_str(), "❯ alpha", rule.as_str()],
+        40,
+        TerminalCursor {
+            col: 7,
+            row: 1,
+            visible: true,
+        },
+    );
+    assert_eq!(
+        advance_selection_delete(
+            &mut trailing_start_job,
+            &after_trailing_start_done,
+            safe_context(),
+            140,
+        ),
+        SelectionDeleteStep::Complete
+    );
+
+    let trailing_space_newline_snap = snapshot_from_lines(
+        &[rule.as_str(), "❯ alpha  ", "  beta", rule.as_str()],
+        40,
+        TerminalCursor {
+            col: 6,
+            row: 2,
+            visible: true,
+        },
+    );
+    let Some(SelectionDeletePlan::ClosedLoop(mut trailing_space_job)) = plan_selection_delete(
+        SessionId::new(13),
+        &trailing_space_newline_snap,
+        &char_selection(1, 7, 2, 5),
+        safe_context(),
+        shell_running_cmd(),
+        100,
+    ) else {
+        return Err(CoreError::backend(
+            "test",
+            "expected trailing-space newline ClosedLoop job",
+        ));
+    };
+    let cursor_at_row2_col2 = snapshot_from_lines(
+        &[rule.as_str(), "❯ alpha  ", "  ", rule.as_str()],
+        40,
+        TerminalCursor {
+            col: 2,
+            row: 2,
+            visible: true,
+        },
+    );
+    assert_eq!(
+        advance_selection_delete(
+            &mut trailing_space_job,
+            &cursor_at_row2_col2,
+            safe_context(),
+            120,
+        ),
+        SelectionDeleteStep::WriteBytes(vec![0x7F; 1])
+    );
+    let exposed_two_spaces = snapshot_from_lines(
+        &[rule.as_str(), "❯ alpha  ", rule.as_str()],
+        40,
+        TerminalCursor {
+            col: 9,
+            row: 1,
+            visible: true,
+        },
+    );
+    assert_eq!(
+        advance_selection_delete(
+            &mut trailing_space_job,
+            &exposed_two_spaces,
+            safe_context(),
+            140,
+        ),
+        SelectionDeleteStep::WriteBytes(vec![0x7F; 2])
+    );
+    let converged_after_spaces = snapshot_from_lines(
+        &[rule.as_str(), "❯ alpha", rule.as_str()],
+        40,
+        TerminalCursor {
+            col: 7,
+            row: 1,
+            visible: true,
+        },
+    );
+    assert_eq!(
+        advance_selection_delete(
+            &mut trailing_space_job,
+            &converged_after_spaces,
+            safe_context(),
+            160,
+        ),
+        SelectionDeleteStep::Complete
+    );
+
+    let wrapped_chip_snap = snapshot_from_lines(
+        &[
+            rule.as_str(),
+            "❯ intro [Pasted ",
+            "  text #1 +42 lines] tail",
+            "  third line",
+            rule.as_str(),
+        ],
+        40,
+        TerminalCursor {
+            col: 12,
+            row: 3,
+            visible: true,
+        },
+    );
+    assert_eq!(
+        plan_selection_delete(
+            SessionId::new(14),
+            &wrapped_chip_snap,
+            &char_selection(2, 2, 3, 11),
+            safe_context(),
+            shell_running_cmd(),
+            100,
+        ),
+        None
+    );
+
+    let traversed_chip_snap = snapshot_from_lines(
+        &[
+            rule.as_str(),
+            "❯ [Image #1]",
+            "  second line",
+            "  third line",
+            rule.as_str(),
+        ],
+        40,
+        TerminalCursor {
+            col: 12,
+            row: 1,
+            visible: true,
+        },
+    );
+    assert_eq!(
+        plan_selection_delete(
+            SessionId::new(15),
+            &traversed_chip_snap,
+            &char_selection(2, 2, 3, 11),
+            safe_context(),
+            shell_running_cmd(),
+            100,
+        ),
+        None
+    );
+
+    let mut round_cap_snap = snapshot_from_lines(
+        &[
+            rule.as_str(),
+            "❯ a",
+            "  bcdefghijklmnopqrstuv",
+            rule.as_str(),
+        ],
+        40,
+        TerminalCursor {
+            col: 23,
+            row: 2,
+            visible: true,
+        },
+    );
+    let Some(SelectionDeletePlan::ClosedLoop(mut round_cap_job)) = plan_selection_delete(
+        SessionId::new(16),
+        &round_cap_snap,
+        &char_selection(1, 3, 2, 22),
+        safe_context(),
+        shell_running_cmd(),
+        100,
+    ) else {
+        return Err(CoreError::backend("test", "expected round-cap job"));
+    };
+    let mut now_ms = 110u64;
+    let mut remaining_chars = 20usize;
+    let first_remaining = format!("❯ a{}", "z".repeat(remaining_chars));
+    round_cap_snap = snapshot_from_lines(
+        &[rule.as_str(), first_remaining.as_str(), rule.as_str()],
+        40,
+        TerminalCursor {
+            col: u16::try_from(3 + remaining_chars).unwrap_or(0),
+            row: 1,
+            visible: true,
+        },
+    );
+    assert_eq!(
+        advance_selection_delete(&mut round_cap_job, &round_cap_snap, safe_context(), now_ms),
+        SelectionDeleteStep::Waiting
+    );
+    now_ms += 25;
+    assert_eq!(
+        advance_selection_delete(&mut round_cap_job, &round_cap_snap, safe_context(), now_ms),
+        SelectionDeleteStep::WriteBytes(vec![0x7F; remaining_chars])
+    );
+    for _round in 1..16 {
+        remaining_chars -= 1;
+        now_ms += 1;
+        let line = format!("❯ a{}", "z".repeat(remaining_chars));
+        let snap = snapshot_from_lines(
+            &[rule.as_str(), line.as_str(), rule.as_str()],
+            40,
+            TerminalCursor {
+                col: u16::try_from(3 + remaining_chars).unwrap_or(0),
+                row: 1,
+                visible: true,
+            },
+        );
+        let step = advance_selection_delete(&mut round_cap_job, &snap, safe_context(), now_ms);
+        assert_eq!(step, SelectionDeleteStep::Waiting);
+        now_ms += 25;
+        let settled = advance_selection_delete(&mut round_cap_job, &snap, safe_context(), now_ms);
+        assert_eq!(
+            settled,
+            SelectionDeleteStep::WriteBytes(vec![0x7F; remaining_chars])
+        );
+    }
+    remaining_chars -= 1;
+    let line_17 = format!("❯ a{}", "z".repeat(remaining_chars));
+    let snap_17 = snapshot_from_lines(
+        &[rule.as_str(), line_17.as_str(), rule.as_str()],
+        40,
+        TerminalCursor {
+            col: u16::try_from(3 + remaining_chars).unwrap_or(0),
+            row: 1,
+            visible: true,
+        },
+    );
+    now_ms += 1;
+    let _ = advance_selection_delete(&mut round_cap_job, &snap_17, safe_context(), now_ms);
+    now_ms += 25;
+    assert!(now_ms < round_cap_job.deadline_ms);
+    assert_eq!(
+        advance_selection_delete(&mut round_cap_job, &snap_17, safe_context(), now_ms),
+        SelectionDeleteStep::Abort
+    );
+
+    let growth_initial = snapshot_from_lines(
+        &[rule.as_str(), "❯ hello world", "  foo", rule.as_str()],
+        40,
+        TerminalCursor {
+            col: 5,
+            row: 2,
+            visible: true,
+        },
+    );
+    let Some(SelectionDeletePlan::ClosedLoop(mut growth_job)) = plan_selection_delete(
+        SessionId::new(17),
+        &growth_initial,
+        &char_selection(1, 8, 2, 4),
+        safe_context(),
+        shell_running_cmd(),
+        100,
+    ) else {
+        return Err(CoreError::backend("test", "expected growth-abort job"));
+    };
+    let grown_snap = snapshot_from_lines(
+        &[rule.as_str(), "❯ hello world", "  foo extra", rule.as_str()],
+        40,
+        TerminalCursor {
+            col: 11,
+            row: 2,
+            visible: true,
+        },
+    );
+    assert_eq!(
+        advance_selection_delete(&mut growth_job, &grown_snap, safe_context(), 130),
+        SelectionDeleteStep::Abort
+    );
     Ok(())
 }

@@ -24,6 +24,10 @@ pub const SELECTION_DELETE_TIMEOUT_MS: u64 = 500;
 /// 16 rounds bounds worst-case redraw churn while comfortably covering multi-paragraph wrap deltas.
 const MAX_SELECTION_DELETE_PHASE3_ROUNDS: usize = 16;
 
+/// Quiescence settle delay in milliseconds before Phase 3 emits follow-up `0x7F` bytes when a redraw
+/// accounts for fewer visible deletes than `last_burst_len`, preventing mid-burst partial-frame double-deletes.
+const PHASE3_QUIESCENCE_SETTLE_MS: u64 = 25;
+
 /// ASCII Delete byte (`DEL`, `0x7F`) sent to erase one grapheme backward in shells and TUI composers.
 const ASCII_DEL: u8 = 0x7F;
 
@@ -1064,37 +1068,9 @@ pub fn detect_prompt_region(
 pub fn detect_active_prompt_region(
     snapshot: &TerminalSnapshot,
 ) -> Option<(PromptRegion, EffectiveCursor)> {
-    if snapshot.cursor.visible {
-        if let Some(region) = detect_osc133_prompt_region(snapshot, snapshot.cursor.row)
-            && let Some(cursor) = locate_effective_cursor(snapshot, &region)
-        {
-            return Some((region, cursor));
-        }
-        if let Some(region) = detect_tui_prompt_box_at(snapshot, snapshot.cursor.row)
-            && let Some(cursor) = locate_effective_cursor(snapshot, &region)
-        {
-            return Some((region, cursor));
-        }
-        return None;
-    }
-
-    for row_idx in (0..snapshot.row_count()).rev() {
-        let Some(cells) = snapshot.row_cells(row_idx) else {
-            continue;
-        };
-        if !cells.iter().any(|cell| cell.style.inverse) {
-            continue;
-        }
-        let Ok(row_u16) = u16::try_from(row_idx) else {
-            continue;
-        };
-        if let Some(region) = detect_tui_prompt_box_at(snapshot, row_u16)
-            && let Some(cursor) = locate_effective_cursor(snapshot, &region)
-        {
-            return Some((region, cursor));
-        }
-    }
-    None
+    detect_active_prompt_region_for_layer(snapshot, PromptRegionLayer::Osc133).or_else(|| {
+        detect_active_prompt_region_for_layer(snapshot, PromptRegionLayer::TuiPromptBox)
+    })
 }
 
 /// Locates the active editing cursor inside `region`.
@@ -1196,23 +1172,24 @@ fn resolve_flat_index(
     }
 }
 
-/// Computes the inclusive upper editable index from `last_non_blank`, clamped at `last_flat_idx` yet never below `cursor_pos`.
+/// Computes the upper editable cursor index from `last_non_blank`, clamped at `upper_limit` yet never below `cursor_pos`.
 fn max_editable_index(
     last_non_blank: Option<usize>,
     cursor_pos: usize,
-    last_flat_idx: usize,
+    upper_limit: usize,
 ) -> usize {
     last_non_blank.map_or(cursor_pos, |idx| {
-        idx.saturating_add(1).min(last_flat_idx).max(cursor_pos)
+        idx.saturating_add(1).min(upper_limit).max(cursor_pos)
     })
 }
 
-/// Computes inclusive `[min_index, max_index]` editable cursor bounds honoring OSC 133 `Input`/`Prompt` and trailing blanks.
+/// Computes `[min_index, max_index]` editable cursor bounds honoring OSC 133 `Input`/`Prompt`, trailing blanks, and `upper_limit`.
 fn compute_editable_logical_bounds(
     flat_cells: &[LogicalLineCell],
     cursor_cell_index: usize,
     cursor_pos: usize,
     last_flat_idx: usize,
+    upper_limit: usize,
 ) -> (usize, usize) {
     if let Some(first_input) = flat_cells
         .iter()
@@ -1222,7 +1199,7 @@ fn compute_editable_logical_bounds(
         let last_non_blank_input = flat_cells
             .iter()
             .rposition(|cell| cell.semantic == CellSemanticContent::Input && !cell.is_blank);
-        let max_index = max_editable_index(last_non_blank_input, cursor_pos, last_flat_idx);
+        let max_index = max_editable_index(last_non_blank_input, cursor_pos, upper_limit);
         return (min_index, max_index);
     }
 
@@ -1250,13 +1227,89 @@ fn compute_editable_logical_bounds(
             .get(min_index..search_end)
             .and_then(|slice| slice.iter().rposition(|cell| !cell.is_blank))
             .map(|offset| min_index.saturating_add(offset));
-        let max_index = max_editable_index(last_non_blank, cursor_pos, last_flat_idx);
+        let max_index = max_editable_index(last_non_blank, cursor_pos, upper_limit);
         return (min_index, max_index);
     }
 
     let last_non_blank = flat_cells.iter().rposition(|cell| !cell.is_blank);
-    let max_index = max_editable_index(last_non_blank, cursor_pos, last_flat_idx);
+    let max_index = max_editable_index(last_non_blank, cursor_pos, upper_limit);
     (0, max_index)
+}
+
+/// Flattens non-spacer cells across `top_row..=bottom_row` inside `region` and resolves the cursor's logical position (`RULE-027`).
+fn flatten_logical_line_cells(
+    snapshot: &TerminalSnapshot,
+    region: &PromptRegion,
+    cursor: EffectiveCursor,
+    top_row: usize,
+    bottom_row: usize,
+    cursor_pending_wrap: bool,
+) -> Option<(Vec<LogicalLineCell>, usize, usize)> {
+    let cursor_point = snap_logical_line_point(snapshot, cursor.point, bottom_row)?;
+    let mut flat_cells: Vec<LogicalLineCell> = Vec::new();
+    let mut exact_cursor_index: Option<usize> = None;
+
+    for row_idx in top_row..=bottom_row {
+        let Some(row_cells) = snapshot.row_cells(row_idx) else {
+            continue;
+        };
+        let Ok(row_u16) = u16::try_from(row_idx) else {
+            continue;
+        };
+        let Some(last_col) = row_cells.len().checked_sub(1) else {
+            continue;
+        };
+        let (col_start, col_end) = if region.layer == PromptRegionLayer::TuiPromptBox {
+            let Some(span) = region.row_span(row_u16) else {
+                continue;
+            };
+            (
+                usize::from(span.min_col),
+                usize::from(span.max_col).min(last_col),
+            )
+        } else {
+            (0, last_col)
+        };
+        if col_start > col_end {
+            continue;
+        }
+        for col_idx in col_start..=col_end {
+            let Some(cell) = row_cells.get(col_idx) else {
+                continue;
+            };
+            if cell.display_width == 0 {
+                continue;
+            }
+            let Ok(col_u16) = u16::try_from(col_idx) else {
+                continue;
+            };
+            let cell_point = TerminalCellPoint {
+                col: col_u16,
+                row: row_u16,
+            };
+            let current_index = flat_cells.len();
+            flat_cells.push(LogicalLineCell {
+                point: cell_point,
+                is_blank: is_blank_cell(snapshot, cell),
+                semantic: cell.semantic_content,
+            });
+            if cell_point == cursor_point {
+                exact_cursor_index = Some(current_index);
+            }
+        }
+    }
+
+    let last_flat_idx = flat_cells.len().checked_sub(1)?;
+    let cursor_cell_index =
+        resolve_flat_index(&flat_cells, cursor_point, exact_cursor_index, last_flat_idx);
+    let effective_pending_wrap =
+        matches!(cursor.source, CursorSource::Hardware) && cursor_pending_wrap;
+    let cursor_pos = if effective_pending_wrap && cursor_cell_index == last_flat_idx {
+        cursor_cell_index.checked_add(1)?
+    } else {
+        cursor_cell_index
+    };
+    Some((flat_cells, cursor_cell_index, cursor_pos))
 }
 
 /// Computes pure horizontal `Left`/`Right` arrows on the cursor's soft-wrapped logical line within `region` (`RULE-027`).
@@ -1282,7 +1335,6 @@ fn plan_horizontal_move_in_region(
     } else {
         target.col
     };
-    let cursor_point = snap_logical_line_point(snapshot, cursor.point, bottom_row)?;
     let target_point = snap_logical_line_point(
         snapshot,
         TerminalCellPoint {
@@ -1292,76 +1344,16 @@ fn plan_horizontal_move_in_region(
         bottom_row,
     )?;
 
-    let mut flat_cells: Vec<LogicalLineCell> = Vec::new();
-    let mut exact_cursor_index: Option<usize> = None;
-    let mut exact_target_index: Option<usize> = None;
-
-    for row_idx in top_row..=bottom_row {
-        let Some(row_cells) = snapshot.row_cells(row_idx) else {
-            continue;
-        };
-        let Ok(row_u16) = u16::try_from(row_idx) else {
-            continue;
-        };
-        let (col_start, col_end) = if region.layer == PromptRegionLayer::TuiPromptBox {
-            let Some(span) = region.row_span(row_u16) else {
-                continue;
-            };
-            let Some(last_col) = row_cells.len().checked_sub(1) else {
-                continue;
-            };
-            (
-                usize::from(span.min_col),
-                usize::from(span.max_col).min(last_col),
-            )
-        } else {
-            let Some(last_col) = row_cells.len().checked_sub(1) else {
-                continue;
-            };
-            (0, last_col)
-        };
-
-        for col_idx in col_start..=col_end {
-            let Some(cell) = row_cells.get(col_idx) else {
-                continue;
-            };
-            if cell.display_width == 0 {
-                continue;
-            }
-            let Ok(col_u16) = u16::try_from(col_idx) else {
-                continue;
-            };
-            let cell_point = TerminalCellPoint {
-                col: col_u16,
-                row: row_u16,
-            };
-            let current_index = flat_cells.len();
-            flat_cells.push(LogicalLineCell {
-                point: cell_point,
-                is_blank: is_blank_cell(snapshot, cell),
-                semantic: cell.semantic_content,
-            });
-            if cell_point == cursor_point {
-                exact_cursor_index = Some(current_index);
-            }
-            if cell_point == target_point {
-                exact_target_index = Some(current_index);
-            }
-        }
-    }
-
+    let (flat_cells, cursor_cell_index, cursor_pos) = flatten_logical_line_cells(
+        snapshot,
+        region,
+        cursor,
+        top_row,
+        bottom_row,
+        context.cursor_pending_wrap,
+    )?;
     let last_flat_idx = flat_cells.len().checked_sub(1)?;
-    let cursor_cell_index =
-        resolve_flat_index(&flat_cells, cursor_point, exact_cursor_index, last_flat_idx);
-    let target_index =
-        resolve_flat_index(&flat_cells, target_point, exact_target_index, last_flat_idx);
-    let effective_pending_wrap =
-        matches!(cursor.source, CursorSource::Hardware) && context.cursor_pending_wrap;
-    let cursor_pos = if effective_pending_wrap && cursor_cell_index == last_flat_idx {
-        cursor_cell_index.checked_add(1)?
-    } else {
-        cursor_cell_index
-    };
+    let target_index = resolve_flat_index(&flat_cells, target_point, None, last_flat_idx);
 
     let (min_index, max_index) = if region.layer == PromptRegionLayer::TuiPromptBox {
         let last_non_blank = flat_cells.iter().rposition(|cell| !cell.is_blank);
@@ -1370,7 +1362,13 @@ fn plan_horizontal_move_in_region(
             max_editable_index(last_non_blank, cursor_pos, last_flat_idx),
         )
     } else {
-        compute_editable_logical_bounds(&flat_cells, cursor_cell_index, cursor_pos, last_flat_idx)
+        compute_editable_logical_bounds(
+            &flat_cells,
+            cursor_cell_index,
+            cursor_pos,
+            last_flat_idx,
+            last_flat_idx,
+        )
     };
 
     let clamped_target = target_index.clamp(min_index, max_index);
@@ -1389,6 +1387,48 @@ fn plan_horizontal_move_in_region(
         direction_code,
         capped_steps,
         context.application_cursor_keys,
+    ))
+}
+
+/// Computes safe vertical `Up`/`Down` arrow bytes and step count between `cursor_row` and `target_row` inside `region` (`RULE-027`).
+///
+/// Refuses to cross any soft-wrapped boundary (`meta.wrapped == true`), never emits `Up` from `box_top`
+/// or `Down` from `box_bottom`, and enforces `max_steps` all-or-nothing.
+fn plan_vertical_arrows_in_region(
+    snapshot: &TerminalSnapshot,
+    region: &PromptRegion,
+    cursor_row: u16,
+    target_row: u16,
+    max_steps: usize,
+    application_cursor_keys: bool,
+) -> Option<(Vec<u8>, usize)> {
+    let cursor_row_usize = usize::from(cursor_row);
+    let target_row_usize = usize::from(target_row);
+    let span_low = cursor_row_usize.min(target_row_usize);
+    let span_high = cursor_row_usize.max(target_row_usize);
+    if (span_low..span_high).any(|r| snapshot.row_meta(r).is_some_and(|meta| meta.wrapped)) {
+        return None;
+    }
+
+    let (direction_code, step_count) = if target_row < cursor_row {
+        if cursor_row <= region.box_top {
+            return None;
+        }
+        (b'A', usize::from(cursor_row.checked_sub(target_row)?))
+    } else {
+        if cursor_row >= region.box_bottom {
+            return None;
+        }
+        (b'B', usize::from(target_row.checked_sub(cursor_row)?))
+    };
+
+    if step_count == 0 || step_count > max_steps {
+        return None;
+    }
+
+    Some((
+        repeat_arrow_sequence(direction_code, step_count, application_cursor_keys),
+        step_count,
     ))
 }
 
@@ -1462,30 +1502,14 @@ pub fn plan_click_cursor_move(
         return None;
     }
 
-    let cursor_row = usize::from(cursor.point.row);
-    let span_low = cursor_row.min(target_row);
-    let span_high = cursor_row.max(target_row);
-    if (span_low..span_high).any(|r| snapshot.row_meta(r).is_some_and(|meta| meta.wrapped)) {
-        return None;
-    }
-
-    let (direction_code, dy) = if target.row < cursor.point.row {
-        if cursor.point.row <= region.box_top {
-            return None;
-        }
-        (b'A', usize::from(cursor.point.row - target.row))
-    } else {
-        if cursor.point.row >= region.box_bottom {
-            return None;
-        }
-        (b'B', usize::from(target.row - cursor.point.row))
-    };
-
-    if dy == 0 || dy > MAX_CLICK_CURSOR_ARROW_STEPS {
-        return None;
-    }
-
-    let initial_bytes = repeat_arrow_sequence(direction_code, dy, context.application_cursor_keys);
+    let (initial_bytes, _) = plan_vertical_arrows_in_region(
+        snapshot,
+        &region,
+        cursor.point.row,
+        target.row,
+        MAX_CLICK_CURSOR_ARROW_STEPS,
+        context.application_cursor_keys,
+    )?;
     Some(ClickCursorPlan::TwoPhase {
         initial_bytes,
         pending: PendingCursorMove {
@@ -1575,14 +1599,43 @@ pub enum SelectionDeletePhase {
 /// Canonical per-row editable grapheme prefix from `region.box_top` up to a cursor or selection boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PromptPrefix {
+    /// Editable grapheme strings per viewport row starting at `region.box_top`.
     rows: Vec<Vec<String>>,
+}
+
+/// Token stream element used for reflow-tolerant prefix comparison without charging synthetic spaces as deletions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlatPrefixToken<'a> {
+    /// Visible cell grapheme from the terminal grid.
+    Cell(&'a str),
+    /// Synthetic space injected between two non-empty rows when testing word-wrap reflow.
+    SyntheticSpace,
+    /// Hard empty-line boundary that never reflows across paragraphs.
+    HardBreak,
+}
+
+impl FlatPrefixToken<'_> {
+    /// Returns `true` when two flattened tokens represent the same logical grapheme (allowing a word-wrap `SyntheticSpace` to match a reflowed space cell).
+    fn matches(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Cell(a), Self::Cell(b)) => a == b,
+            (Self::SyntheticSpace, Self::SyntheticSpace)
+            | (Self::SyntheticSpace, Self::Cell(" "))
+            | (Self::Cell(" "), Self::SyntheticSpace)
+            | (Self::HardBreak, Self::HardBreak) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Result of comparing a live `prefix_before_cursor` against the invariant `anchor_prefix`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrefixComparison {
+    /// Live prefix matches `anchor_prefix` exactly (or after valid word-wrap reflow).
     Matched,
+    /// Live prefix strictly extends `anchor_prefix` by this conservative lower-bound step count.
     Remaining(usize),
+    /// Live prefix overshot or diverged from `anchor_prefix`; abort immediately.
     Diverged,
 }
 
@@ -1601,20 +1654,73 @@ pub struct MultiRowDeleteJob {
     pub phase: SelectionDeletePhase,
     /// Initial VT byte burst to write immediately when arming this job (Phase 1 move or Phase 2 burst if already at `sel_end + 1`).
     pub initial_bytes: Vec<u8>,
+    /// Invariant editable prefix from `box_top` to `sel_start` (exclusive) that Phase 3 converges onto.
     anchor_prefix: PromptPrefix,
+    /// Expected editable prefix from `box_top` to `sel_end` (inclusive) verifying Phase 1 cursor arrival at `sel_end + 1`.
     target_end_prefix: PromptPrefix,
+    /// Row offset (`clamped_end.row - box_top`) of the target end row relative to `box_top`.
     target_row_offset: u16,
+    /// Expected column of `sel_end + 1` inside the box, or `None` when `clamped_end` sits at `span.max_col`.
     target_col: Option<u16>,
+    /// Cursor `(rel_row, col)` immediately before the latest Phase 1 arrow burst, used to ignore spinner ticks.
     pre_move_cursor_rel: (u16, u16),
+    /// Live prefix snapshot observed right before the latest `0x7F` burst, used to detect progress and ignore spinner ticks.
     pre_burst_prefix: Option<PromptPrefix>,
-    total_del_sent: usize,
+    /// Latest live prefix observed during an incomplete-drain quiescence wait.
+    last_observed_prefix: Option<PromptPrefix>,
+    /// Monotonic millisecond quiescence deadline before emitting a Phase 3 follow-up after a partial redraw.
+    pending_settle_until_ms: Option<u64>,
+    /// Number of `0x7F` bytes emitted in the most recent Phase 2 or Phase 3 burst.
+    last_burst_len: usize,
+    /// Cumulative `0x7F` backspace bytes emitted across Phase 2 and Phase 3.
+    total_delete_bytes_sent: usize,
+    /// Cumulative arrow + `0x7F` steps emitted across all phases, capped at `MAX_SELECTION_DELETE_STEPS`.
+    total_steps_sent: usize,
+    /// Count of Phase 3 follow-up convergence rounds emitted so far, capped at `MAX_SELECTION_DELETE_PHASE3_ROUNDS`.
     phase3_rounds: usize,
 }
 
 impl MultiRowDeleteJob {
     /// Returns the total count of `0x7F` backspace bytes emitted so far by this job.
     pub const fn total_del_sent(&self) -> usize {
-        self.total_del_sent
+        self.total_delete_bytes_sent
+    }
+
+    /// Returns the earliest upcoming monotonic millisecond deadline for either quiescence settle or job timeout.
+    pub fn next_deadline_ms(&self) -> u64 {
+        match self.pending_settle_until_ms {
+            Some(settle_ms) => settle_ms.min(self.deadline_ms),
+            None => self.deadline_ms,
+        }
+    }
+
+    /// Returns `true` when an armed Phase 3 partial-drain quiescence timer has elapsed at `now_ms`.
+    pub fn is_settle_due(&self, now_ms: u64) -> bool {
+        self.pending_settle_until_ms
+            .is_some_and(|settle_ms| now_ms >= settle_ms)
+    }
+
+    /// Transitions from Phase 1 into Phase 3 by validating step budgets and emitting the Phase 2 `n_lower × 0x7F` burst (`RULE-027`).
+    fn begin_phase2_burst(&mut self, live_prefix: PromptPrefix) -> SelectionDeleteStep {
+        let Some(next_total_del) = self.total_delete_bytes_sent.checked_add(self.n_lower) else {
+            return SelectionDeleteStep::Abort;
+        };
+        let Some(next_total_steps) = self.total_steps_sent.checked_add(self.n_lower) else {
+            return SelectionDeleteStep::Abort;
+        };
+        if next_total_del > MAX_SELECTION_DELETE_STEPS
+            || next_total_steps > MAX_SELECTION_DELETE_STEPS
+        {
+            return SelectionDeleteStep::Abort;
+        }
+        self.phase = SelectionDeletePhase::Phase3Converging;
+        self.pre_burst_prefix = Some(live_prefix);
+        self.last_observed_prefix = None;
+        self.pending_settle_until_ms = None;
+        self.last_burst_len = self.n_lower;
+        self.total_delete_bytes_sent = next_total_del;
+        self.total_steps_sent = next_total_steps;
+        SelectionDeleteStep::WriteBytes(vec![ASCII_DEL; self.n_lower])
     }
 }
 
@@ -1632,7 +1738,7 @@ pub enum SelectionDeletePlan {
 pub enum SelectionDeleteStep {
     /// Emit these VT bytes to the PTY and keep waiting for the next redraw.
     WriteBytes(Vec<u8>),
-    /// Unrelated redraw arrived before the previous move/burst rendered; keep waiting until `deadline_ms`.
+    /// Unrelated redraw or partial-drain quiescence wait; keep waiting until the next redraw or deadline.
     Waiting,
     /// Live `prefix_before_cursor` converged to invariant `anchor_prefix`; job finished cleanly.
     Complete,
@@ -1640,23 +1746,20 @@ pub enum SelectionDeleteStep {
     Abort,
 }
 
-/// Returns `true` when `text` contains any collapsed paste or image chip marker.
-fn contains_collapsed_chip_marker(text: &str) -> bool {
-    COLLAPSED_CHIP_MARKERS
-        .iter()
-        .any(|marker| text.contains(marker))
-}
-
-/// Returns `true` when any editable row in `start_row..=end_row` (or their wrapped concatenation) contains a collapsed paste/image chip.
+/// Returns `true` when any collapsed paste or image chip inside `region` intersects `target_start_row..=target_end_row`
+/// (including chips wrapped across an adjacent row boundary outside `target_start_row..=target_end_row`).
 fn region_rows_contain_collapsed_chip(
     snapshot: &TerminalSnapshot,
     region: &PromptRegion,
-    start_row: u16,
-    end_row: u16,
+    target_start_row: u16,
+    target_end_row: u16,
 ) -> bool {
     let mut joined_tight = String::new();
     let mut joined_spaced = String::new();
-    for row in start_row..=end_row {
+    let mut target_tight_range: Option<(usize, usize)> = None;
+    let mut target_spaced_range: Option<(usize, usize)> = None;
+
+    for row in region.box_top..=region.box_bottom {
         let Some(span) = region.row_span(row) else {
             continue;
         };
@@ -1680,16 +1783,66 @@ fn region_rows_contain_collapsed_chip(
             }
         }
         let trimmed = row_text.trim_end_matches(' ');
-        if contains_collapsed_chip_marker(trimmed) {
+        let in_target = row >= target_start_row && row <= target_end_row;
+        if in_target
+            && COLLAPSED_CHIP_MARKERS
+                .iter()
+                .any(|marker| trimmed.contains(marker))
+        {
             return true;
         }
+
+        let tight_start = joined_tight.len();
+        joined_tight.push_str(trimmed);
+        let tight_end = joined_tight.len();
+
         if !joined_spaced.is_empty() && !trimmed.is_empty() {
             joined_spaced.push(' ');
         }
-        joined_tight.push_str(trimmed);
+        let spaced_start = joined_spaced.len();
         joined_spaced.push_str(trimmed);
+        let spaced_end = joined_spaced.len();
+
+        if in_target {
+            target_tight_range = Some(match target_tight_range {
+                Some((start, _)) => (start, tight_end),
+                None => (tight_start, tight_end),
+            });
+            target_spaced_range = Some(match target_spaced_range {
+                Some((start, _)) => (start, spaced_end),
+                None => (spaced_start, spaced_end),
+            });
+        }
     }
-    contains_collapsed_chip_marker(&joined_tight) || contains_collapsed_chip_marker(&joined_spaced)
+
+    let chip_intersects = |haystack: &str, range: Option<(usize, usize)>| -> bool {
+        let Some((range_start, range_end)) = range else {
+            return false;
+        };
+        if range_start >= range_end {
+            return false;
+        }
+        for marker in COLLAPSED_CHIP_MARKERS {
+            let mut search_from = 0usize;
+            while let Some(rel_idx) = haystack.get(search_from..).and_then(|s| s.find(marker)) {
+                let chip_start = search_from.saturating_add(rel_idx);
+                let chip_end = haystack
+                    .get(chip_start..)
+                    .and_then(|tail| tail.find(']'))
+                    .map_or(chip_start.saturating_add(marker.len()), |close_off| {
+                        chip_start.saturating_add(close_off).saturating_add(1)
+                    });
+                if chip_start < range_end && chip_end > range_start {
+                    return true;
+                }
+                search_from = chip_start.saturating_add(marker.len());
+            }
+        }
+        false
+    };
+
+    chip_intersects(&joined_tight, target_tight_range)
+        || chip_intersects(&joined_spaced, target_spaced_range)
 }
 
 /// Returns `true` when `ch` is a recognized leading shell or TUI prompt glyph in Layer 3 fallback lines.
@@ -1697,7 +1850,7 @@ const fn is_fallback_shell_prompt_glyph(ch: char) -> bool {
     matches!(ch, '❯' | '›' | '>' | '$' | '%' | '#')
 }
 
-/// Returns the first editable cell index on a Layer 3 fallback logical line after an optional leading shell prompt glyph (`$ `, `❯ `, `> `, `› `, `% `, `# `).
+/// Returns the first editable column on a Layer 3 fallback logical line after an optional leading shell prompt glyph (`$ `, `❯ `, `> `, `› `, `% `, `# `).
 fn find_shell_fallback_prompt_editable_start(
     snapshot: &TerminalSnapshot,
     row_index: usize,
@@ -1745,6 +1898,30 @@ fn find_shell_fallback_prompt_editable_start(
         return 0;
     }
     after_glyph.saturating_add(1).min(cells.len())
+}
+
+/// Snaps a selection end point backward onto a wide glyph's lead cell on the same row without jumping forward across soft-wrap margins.
+fn snap_end_point_backward(
+    snapshot: &TerminalSnapshot,
+    point: TerminalCellPoint,
+) -> Option<TerminalCellPoint> {
+    let cells = snapshot.row_cells(usize::from(point.row))?;
+    let last_col = cells.len().checked_sub(1)?;
+    let col = usize::from(point.col).min(last_col);
+    let snapped_col = if cells.get(col).is_some_and(|cell| cell.display_width == 0)
+        && col > 0
+        && cells
+            .get(col - 1)
+            .is_some_and(|lead| lead.display_width == 2)
+    {
+        col - 1
+    } else {
+        col
+    };
+    Some(TerminalCellPoint {
+        col: u16::try_from(snapped_col).ok()?,
+        row: point.row,
+    })
 }
 
 /// Returns `true` when any selected cell in `raw_start..=raw_end` touches non-blank content outside `region`'s editable contract.
@@ -1818,7 +1995,8 @@ fn extract_prompt_prefix(
     if !region.contains_row(boundary.row) {
         return None;
     }
-    let mut rows = Vec::with_capacity(usize::from(boundary.row - region.box_top) + 1);
+    let row_count = usize::from(boundary.row.checked_sub(region.box_top)?).checked_add(1)?;
+    let mut rows = Vec::with_capacity(row_count);
     for row in region.box_top..=boundary.row {
         let span = region.row_span(row)?;
         let cells = snapshot.row_cells(usize::from(row))?;
@@ -1863,20 +2041,52 @@ fn extract_prompt_prefix(
     Some(PromptPrefix { rows })
 }
 
-/// Extracts the live `PromptPrefix` strictly before `cursor` (accounting for hardware `pending_wrap`).
+/// Extracts the live `PromptPrefix` strictly before `cursor` (accounting for hardware `pending_wrap` only at the rightmost cell).
 fn extract_live_cursor_prefix(
     snapshot: &TerminalSnapshot,
     region: &PromptRegion,
     cursor: EffectiveCursor,
     cursor_pending_wrap: bool,
 ) -> Option<PromptPrefix> {
-    let inclusive = matches!(cursor.source, CursorSource::Hardware) && cursor_pending_wrap;
-    extract_prompt_prefix(snapshot, region, cursor.point, inclusive)
+    let at_right_edge = if matches!(cursor.source, CursorSource::Hardware) && cursor_pending_wrap {
+        let span = region.row_span(cursor.point.row)?;
+        let cells = snapshot.row_cells(usize::from(cursor.point.row))?;
+        let last_col = cells.len().checked_sub(1)?;
+        let right_edge = usize::from(span.max_col).min(last_col);
+        let cursor_col = usize::from(cursor.point.col);
+        let width = cells
+            .get(cursor_col)
+            .map_or(1usize, |cell| usize::from(cell.display_width.max(1)));
+        cursor_col.saturating_add(width) > right_edge
+    } else {
+        false
+    };
+    extract_prompt_prefix(snapshot, region, cursor.point, at_right_edge)
 }
 
-/// Monotonic size measure `(rows + graphemes, utf8_bytes)` that strictly decreases on every valid `0x7F` step.
+/// Counts visible graphemes across all rows of `prefix`.
+fn prefix_grapheme_count(prefix: &PromptPrefix) -> usize {
+    prefix.rows.iter().map(Vec::len).sum()
+}
+
+/// Counts non-trailing-space visible graphemes across all rows of `prefix`.
+fn prefix_trimmed_grapheme_count(prefix: &PromptPrefix) -> usize {
+    prefix
+        .rows
+        .iter()
+        .map(|row| {
+            let mut end = row.len();
+            while end > 0 && row[end - 1] == " " {
+                end -= 1;
+            }
+            end
+        })
+        .sum()
+}
+
+/// Monotonic size measure `(rows + graphemes, utf8_bytes)` used when row count stays constant across a Phase 3 tick.
 fn prefix_measure(prefix: &PromptPrefix) -> (usize, usize) {
-    let graphemes: usize = prefix.rows.iter().map(Vec::len).sum();
+    let graphemes = prefix_grapheme_count(prefix);
     let bytes: usize = prefix
         .rows
         .iter()
@@ -1886,23 +2096,46 @@ fn prefix_measure(prefix: &PromptPrefix) -> (usize, usize) {
     (graphemes.saturating_add(prefix.rows.len()), bytes)
 }
 
-/// Flattens `rows` for reflow-tolerant comparison while preserving hard empty-line boundaries.
-fn flatten_prefix_rows(rows: &[Vec<String>], insert_space_between_non_empty: bool) -> Vec<&str> {
-    let mut flat: Vec<&str> = Vec::new();
+/// Returns `true` when `live` strictly progressed toward `anchor` compared to `previous` without growing or inserting text.
+///
+/// Handles the case where deleting a newline exposes previously-trimmed trailing spaces on the new boundary row.
+fn prefix_strictly_progressed(live: &PromptPrefix, previous: &PromptPrefix) -> bool {
+    if live.rows.len() > previous.rows.len() {
+        return false;
+    }
+    if live.rows.len() < previous.rows.len() {
+        return prefix_trimmed_grapheme_count(live) <= prefix_trimmed_grapheme_count(previous);
+    }
+    prefix_measure(live) < prefix_measure(previous)
+}
+
+/// Flattens `rows` into typed tokens for reflow-tolerant comparison while preserving hard empty-line boundaries
+/// and treating a trailing empty final row after a non-empty row as a wrap boundary rather than a hard blank line.
+fn flatten_prefix_rows(
+    rows: &[Vec<String>],
+    insert_space_between_non_empty: bool,
+) -> Vec<FlatPrefixToken<'_>> {
+    let mut flat: Vec<FlatPrefixToken<'_>> = Vec::new();
+    let last_idx = rows.len().saturating_sub(1);
     for (idx, row) in rows.iter().enumerate() {
         if idx > 0 {
             let prev = &rows[idx - 1];
-            if prev.is_empty() || row.is_empty() {
-                flat.push("\n");
+            let is_trailing_empty_final = idx == last_idx && row.is_empty() && !prev.is_empty();
+            if is_trailing_empty_final {
+                if insert_space_between_non_empty && prev.last().map(String::as_str) != Some(" ") {
+                    flat.push(FlatPrefixToken::SyntheticSpace);
+                }
+            } else if prev.is_empty() || row.is_empty() {
+                flat.push(FlatPrefixToken::HardBreak);
             } else if insert_space_between_non_empty
                 && prev.last().map(String::as_str) != Some(" ")
                 && row.first().map(String::as_str) != Some(" ")
             {
-                flat.push(" ");
+                flat.push(FlatPrefixToken::SyntheticSpace);
             }
         }
         for grapheme in row {
-            flat.push(grapheme.as_str());
+            flat.push(FlatPrefixToken::Cell(grapheme.as_str()));
         }
     }
     flat
@@ -1920,11 +2153,11 @@ fn compare_prefix(live: &PromptPrefix, anchor: &PromptPrefix) -> PrefixCompariso
     if live.rows.len() >= anchor.rows.len() {
         let earlier_rows_match = (0..last_anchor_idx).all(|i| live.rows[i] == anchor.rows[i]);
         if earlier_rows_match {
-            let live_r = &live.rows[last_anchor_idx];
-            let anchor_r = &anchor.rows[last_anchor_idx];
+            let live_row = &live.rows[last_anchor_idx];
+            let anchor_row = &anchor.rows[last_anchor_idx];
             if live.rows.len() == anchor.rows.len() {
-                if live_r.starts_with(anchor_r) {
-                    let remaining = live_r.len().saturating_sub(anchor_r.len());
+                if live_row.starts_with(anchor_row) {
+                    let remaining = live_row.len().saturating_sub(anchor_row.len());
                     return if remaining == 0 {
                         PrefixComparison::Matched
                     } else {
@@ -1932,17 +2165,17 @@ fn compare_prefix(live: &PromptPrefix, anchor: &PromptPrefix) -> PrefixCompariso
                     };
                 }
             } else {
-                let row_r_extra = if live_r.starts_with(anchor_r) {
-                    Some(live_r.len().saturating_sub(anchor_r.len()))
-                } else if live_r.len() < anchor_r.len()
-                    && anchor_r.starts_with(live_r)
-                    && anchor_r[live_r.len()..].iter().all(|g| g == " ")
+                let row_extra = if live_row.starts_with(anchor_row) {
+                    Some(live_row.len().saturating_sub(anchor_row.len()))
+                } else if live_row.len() < anchor_row.len()
+                    && anchor_row.starts_with(live_row)
+                    && anchor_row[live_row.len()..].iter().all(|g| g == " ")
                 {
                     Some(0)
                 } else {
                     None
                 };
-                if let Some(extra_on_anchor_row) = row_r_extra {
+                if let Some(extra_on_anchor_row) = row_extra {
                     let lower_visible: usize = live.rows[(last_anchor_idx + 1)..]
                         .iter()
                         .map(Vec::len)
@@ -1958,23 +2191,32 @@ fn compare_prefix(live: &PromptPrefix, anchor: &PromptPrefix) -> PrefixCompariso
         }
     }
 
-    if anchor.rows.len() > 1 && live.rows.len() < anchor.rows.len() {
+    if anchor.rows.len() > 1 {
         for insert_space in [true, false] {
             let flat_anchor = flatten_prefix_rows(&anchor.rows, insert_space);
             let flat_live = flatten_prefix_rows(&live.rows, insert_space);
-            if flat_live == flat_anchor {
-                return PrefixComparison::Matched;
-            }
-            if flat_live.starts_with(&flat_anchor) {
-                let remaining = flat_live[flat_anchor.len()..]
+            if flat_live.len() >= flat_anchor.len()
+                && flat_anchor
                     .iter()
-                    .filter(|&&tok| tok != "\n")
+                    .zip(flat_live.iter())
+                    .all(|(a, b)| a.matches(*b))
+            {
+                let tail = &flat_live[flat_anchor.len()..];
+                let remaining_cells = tail
+                    .iter()
+                    .filter(|tok| matches!(tok, FlatPrefixToken::Cell(_)))
                     .count();
-                return if remaining == 0 {
-                    PrefixComparison::Matched
-                } else {
-                    PrefixComparison::Remaining(remaining)
-                };
+                if remaining_cells > 0 {
+                    return PrefixComparison::Remaining(remaining_cells);
+                }
+                let remaining_breaks = tail
+                    .iter()
+                    .filter(|tok| matches!(tok, FlatPrefixToken::HardBreak))
+                    .count();
+                if remaining_breaks > 0 {
+                    return PrefixComparison::Remaining(remaining_breaks);
+                }
+                return PrefixComparison::Matched;
             }
         }
     }
@@ -2024,9 +2266,11 @@ fn detect_active_prompt_region_for_layer(
     }
 }
 
-/// Returns `true` when `live_prefix` confirms cursor arrival at `sel_end + 1` (including wrapped right-margin ends).
+/// Returns `true` when `live_prefix` confirms cursor arrival at `sel_end + 1` (including soft-wrapped right-margin ends).
 fn live_cursor_matches_target_end(
     job: &MultiRowDeleteJob,
+    snapshot: &TerminalSnapshot,
+    region: &PromptRegion,
     live_prefix: &PromptPrefix,
     live_rel_row: u16,
     cursor_col: u16,
@@ -2040,6 +2284,10 @@ fn live_cursor_matches_target_end(
         };
     }
     if job.target_col.is_none()
+        && let Some(target_row) = region.box_top.checked_add(job.target_row_offset)
+        && snapshot
+            .row_meta(usize::from(target_row))
+            .is_some_and(|meta| meta.wrapped)
         && live_prefix.rows.len() == job.target_end_prefix.rows.len().saturating_add(1)
         && live_prefix.rows[..job.target_end_prefix.rows.len()] == job.target_end_prefix.rows[..]
         && live_prefix.rows.last().is_some_and(Vec::is_empty)
@@ -2049,15 +2297,16 @@ fn live_cursor_matches_target_end(
     false
 }
 
-/// Computes horizontal `Left`/`Right` arrow bytes on `row` inside `region` from `cursor` to `target_col` (or row end when `None`), enforcing `MAX_SELECTION_DELETE_STEPS` all-or-nothing.
+/// Computes horizontal `Left`/`Right` arrow bytes and step count on `row` inside `region` from `cursor` to `target_col` (or row end when `None`), enforcing `max_steps` all-or-nothing.
 fn plan_single_row_horizontal_arrows_for_delete(
     snapshot: &TerminalSnapshot,
     region: &PromptRegion,
     cursor: EffectiveCursor,
     row: u16,
     target_col: Option<u16>,
+    max_steps: usize,
     context: ClickCursorContext,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, usize)> {
     if cursor.point.row != row {
         return None;
     }
@@ -2125,16 +2374,15 @@ fn plan_single_row_horizontal_arrows_for_delete(
     } else {
         (target_pos - cursor_pos, b'C')
     };
-    if steps > MAX_SELECTION_DELETE_STEPS {
+    if steps > max_steps {
         return None;
     }
     if steps == 0 {
-        return Some(Vec::new());
+        return Some((Vec::new(), 0));
     }
-    Some(repeat_arrow_sequence(
-        direction_code,
+    Some((
+        repeat_arrow_sequence(direction_code, steps, context.application_cursor_keys),
         steps,
-        context.application_cursor_keys,
     ))
 }
 
@@ -2155,113 +2403,34 @@ fn plan_single_logical_line_selection_delete(
         return None;
     }
 
-    let cursor_point = snap_logical_line_point(snapshot, cursor.point, logical_bottom)?;
     let snapped_start = snap_logical_line_point(snapshot, raw_start, logical_bottom)?;
-    let snapped_end = snap_logical_line_point(snapshot, raw_end, logical_bottom)?;
-
-    let mut flat_cells: Vec<LogicalLineCell> = Vec::new();
-    let mut flat_texts: Vec<String> = Vec::new();
-    let mut exact_cursor_index: Option<usize> = None;
-
-    for row_idx in logical_top..=logical_bottom {
-        let Some(row_cells) = snapshot.row_cells(row_idx) else {
-            continue;
-        };
-        let Ok(row_u16) = u16::try_from(row_idx) else {
-            continue;
-        };
-        let Some(last_col) = row_cells.len().checked_sub(1) else {
-            continue;
-        };
-        let (col_start, col_end) = if region.layer == PromptRegionLayer::TuiPromptBox {
-            let Some(span) = region.row_span(row_u16) else {
-                continue;
-            };
-            (
-                usize::from(span.min_col),
-                usize::from(span.max_col).min(last_col),
-            )
-        } else {
-            (0, last_col)
-        };
-        if col_start > col_end {
-            continue;
-        }
-        for col_idx in col_start..=col_end {
-            let Some(cell) = row_cells.get(col_idx) else {
-                continue;
-            };
-            if cell.display_width == 0 {
-                continue;
-            }
-            let Ok(col_u16) = u16::try_from(col_idx) else {
-                continue;
-            };
-            let cell_point = TerminalCellPoint {
-                col: col_u16,
-                row: row_u16,
-            };
-            let current_index = flat_cells.len();
-            flat_cells.push(LogicalLineCell {
-                point: cell_point,
-                is_blank: is_blank_cell(snapshot, cell),
-                semantic: cell.semantic_content,
-            });
-            let mut grapheme = String::new();
-            snapshot.push_cell_text(cell, &mut grapheme);
-            flat_texts.push(grapheme);
-            if cell_point == cursor_point {
-                exact_cursor_index = Some(current_index);
-            }
-        }
-    }
-
+    let snapped_end = snap_end_point_backward(snapshot, raw_end)?;
+    let (flat_cells, cursor_cell_index, cursor_pos) = flatten_logical_line_cells(
+        snapshot,
+        region,
+        cursor,
+        logical_top,
+        logical_bottom,
+        context.cursor_pending_wrap,
+    )?;
     let last_flat_idx = flat_cells.len().checked_sub(1)?;
-    let cursor_cell_index =
-        resolve_flat_index(&flat_cells, cursor_point, exact_cursor_index, last_flat_idx);
-    let effective_pending_wrap =
-        matches!(cursor.source, CursorSource::Hardware) && context.cursor_pending_wrap;
-    let cursor_pos = if effective_pending_wrap && cursor_cell_index == last_flat_idx {
-        cursor_cell_index.checked_add(1)?
-    } else {
-        cursor_cell_index
-    };
+    let upper_cursor_limit = flat_cells.len();
 
     let (min_index, max_cursor_index) = match region.layer {
         PromptRegionLayer::TuiPromptBox => {
             let last_non_blank = flat_cells.iter().rposition(|cell| !cell.is_blank);
-            let max_cur =
-                last_non_blank.map_or(cursor_pos, |idx| idx.saturating_add(1).max(cursor_pos));
-            (0, max_cur)
+            (
+                0,
+                max_editable_index(last_non_blank, cursor_pos, upper_cursor_limit),
+            )
         }
-        PromptRegionLayer::Osc133 => {
-            if let Some(first_input) = flat_cells
-                .iter()
-                .position(|cell| cell.semantic == CellSemanticContent::Input)
-            {
-                let min_idx = first_input.min(cursor_pos);
-                let last_non_blank_input = flat_cells.iter().rposition(|cell| {
-                    cell.semantic == CellSemanticContent::Input && !cell.is_blank
-                });
-                let max_cur = last_non_blank_input
-                    .map_or(cursor_pos, |idx| idx.saturating_add(1).max(cursor_pos));
-                (min_idx, max_cur)
-            } else {
-                let (min_idx, bounded_max) = compute_editable_logical_bounds(
-                    &flat_cells,
-                    cursor_cell_index,
-                    cursor_pos,
-                    last_flat_idx,
-                );
-                let last_non_blank = flat_cells
-                    .get(min_idx..)
-                    .and_then(|slice| slice.iter().rposition(|cell| !cell.is_blank))
-                    .map(|off| min_idx.saturating_add(off));
-                let max_cur =
-                    last_non_blank.map_or(bounded_max, |idx| idx.saturating_add(1).max(cursor_pos));
-                (min_idx, max_cur)
-            }
-        }
+        PromptRegionLayer::Osc133 => compute_editable_logical_bounds(
+            &flat_cells,
+            cursor_cell_index,
+            cursor_pos,
+            last_flat_idx,
+            upper_cursor_limit,
+        ),
         PromptRegionLayer::LogicalLineFallback => {
             let prompt_start_col = find_shell_fallback_prompt_editable_start(snapshot, logical_top);
             let prompt_min_idx = flat_cells
@@ -2276,9 +2445,10 @@ fn plan_single_logical_line_selection_delete(
                 .get(prompt_min_idx..)
                 .and_then(|slice| slice.iter().rposition(|cell| !cell.is_blank))
                 .map(|off| prompt_min_idx.saturating_add(off));
-            let max_cur =
-                last_non_blank.map_or(cursor_pos, |idx| idx.saturating_add(1).max(cursor_pos));
-            (prompt_min_idx, max_cur)
+            (
+                prompt_min_idx,
+                max_editable_index(last_non_blank, cursor_pos, upper_cursor_limit),
+            )
         }
     };
 
@@ -2308,7 +2478,8 @@ fn plan_single_logical_line_selection_delete(
         (target_cursor_pos - cursor_pos, b'C')
     };
 
-    if arrow_steps > MAX_SELECTION_DELETE_STEPS || delete_count > MAX_SELECTION_DELETE_STEPS {
+    let total_steps = arrow_steps.checked_add(delete_count)?;
+    if total_steps > MAX_SELECTION_DELETE_STEPS {
         return None;
     }
 
@@ -2321,8 +2492,13 @@ fn plan_single_logical_line_selection_delete(
     bytes.resize(final_len, ASCII_DEL);
 
     let mut cut_text = String::new();
-    for text in &flat_texts[clamped_start..=clamped_end] {
-        cut_text.push_str(text);
+    for entry in &flat_cells[clamped_start..=clamped_end] {
+        if let Some(cell) = snapshot
+            .row_cells(usize::from(entry.point.row))
+            .and_then(|cells| cells.get(usize::from(entry.point.col)))
+        {
+            snapshot.push_cell_text(cell, &mut cut_text);
+        }
     }
 
     Some((SelectionDeletePlan::Immediate(bytes), cut_text))
@@ -2376,20 +2552,45 @@ fn plan_multi_row_selection_delete(
     if region.layer == PromptRegionLayer::LogicalLineFallback {
         return None;
     }
-    if region_rows_contain_collapsed_chip(snapshot, region, raw_start.row, raw_end.row) {
+    let chip_scan_start = raw_start.row.min(cursor.point.row);
+    let chip_scan_end = raw_end.row.max(cursor.point.row);
+    if region_rows_contain_collapsed_chip(snapshot, region, chip_scan_start, chip_scan_end) {
         return None;
     }
 
     let start_span = region.row_span(raw_start.row)?;
-    let start_col = raw_start.col.clamp(start_span.min_col, start_span.max_col);
-    let clamped_start = snap_logical_line_point(
-        snapshot,
+    let mut start_col = raw_start.col.clamp(start_span.min_col, start_span.max_col);
+    if let Some(start_last_editable) = last_editable_col_on_row(snapshot, start_span, cursor) {
+        if start_col > start_last_editable {
+            let start_row_cells = snapshot.row_cells(usize::from(raw_start.row))?;
+            let last_width = u16::from(
+                start_row_cells
+                    .get(usize::from(start_last_editable))?
+                    .display_width
+                    .max(1),
+            );
+            start_col = start_last_editable
+                .checked_add(last_width)?
+                .min(start_span.max_col.saturating_add(1));
+        }
+    } else {
+        start_col = start_span.min_col;
+    }
+    let clamped_start = if start_col <= start_span.max_col {
+        snap_logical_line_point(
+            snapshot,
+            TerminalCellPoint {
+                col: start_col,
+                row: raw_start.row,
+            },
+            usize::from(raw_start.row),
+        )?
+    } else {
         TerminalCellPoint {
             col: start_col,
             row: raw_start.row,
-        },
-        usize::from(raw_start.row),
-    )?;
+        }
+    };
 
     let mut end_row = raw_end.row;
     let mut clamped_end: Option<TerminalCellPoint> = None;
@@ -2408,13 +2609,12 @@ fn plan_multi_row_selection_delete(
         if let Some(row_last_editable) = last_editable_col_on_row(snapshot, span, cursor) {
             let candidate_col = row_raw_end_col.min(row_last_editable);
             if candidate_col >= row_min_col {
-                clamped_end = snap_logical_line_point(
+                clamped_end = snap_end_point_backward(
                     snapshot,
                     TerminalCellPoint {
                         col: candidate_col,
                         row: end_row,
                     },
-                    usize::from(end_row),
                 );
                 break;
             }
@@ -2430,6 +2630,10 @@ fn plan_multi_row_selection_delete(
         return None;
     }
 
+    let box_top_min_col = region
+        .row_span(region.box_top)
+        .map_or(0usize, |span| usize::from(span.min_col));
+
     let mut n_lower: usize = 0;
     let mut cut_lines: Vec<String> = Vec::new();
     let mut current_cut_line = String::new();
@@ -2442,41 +2646,63 @@ fn plan_multi_row_selection_delete(
         } else {
             usize::from(span.min_col)
         };
-        let row_col_end = if row == clamped_end.row {
-            usize::from(clamped_end.col).min(last_col)
-        } else {
-            match last_editable_col_on_row(snapshot, span, cursor) {
-                Some(last_edit) => usize::from(last_edit).min(last_col),
-                None => {
-                    if row < clamped_end.row
-                        && !snapshot
-                            .row_meta(usize::from(row))
-                            .is_some_and(|meta| meta.wrapped)
-                    {
-                        cut_lines.push(current_cut_line.clone());
-                        current_cut_line.clear();
-                    }
-                    continue;
-                }
-            }
-        };
-        if row_col_start <= row_col_end {
-            for col_idx in row_col_start..=row_col_end {
-                if let Some(cell) = cells.get(col_idx)
-                    && cell.display_width > 0
-                {
-                    n_lower = n_lower.checked_add(1)?;
-                    snapshot.push_cell_text(cell, &mut current_cut_line);
-                }
-            }
-        }
         let joins_next = row < clamped_end.row
             && snapshot
                 .row_meta(usize::from(row))
                 .is_some_and(|meta| meta.wrapped);
+        let row_last_edit = last_editable_col_on_row(snapshot, span, cursor);
+        let n_lower_col_end = if row == clamped_end.row {
+            Some(usize::from(clamped_end.col).min(last_col))
+        } else {
+            row_last_edit.map(|last_edit| usize::from(last_edit).min(last_col))
+        };
+        let cut_col_end = if row == clamped_end.row {
+            Some(usize::from(clamped_end.col).min(last_col))
+        } else if joins_next {
+            Some(usize::from(span.max_col).min(last_col))
+        } else {
+            row_last_edit.map(|last_edit| usize::from(last_edit).min(last_col))
+        };
+
+        let n_lower_col_start = if row > clamped_start.row
+            && region.layer == PromptRegionLayer::TuiPromptBox
+            && row_col_start < box_top_min_col
+        {
+            let first_non_blank =
+                (row_col_start..=usize::from(span.max_col).min(last_col)).find(|&c| {
+                    cells.get(c).is_some_and(|cell| {
+                        cell.display_width > 0 && !is_blank_cell(snapshot, cell)
+                    })
+                });
+            first_non_blank.map_or(row_col_start, |first| first.min(box_top_min_col))
+        } else {
+            row_col_start
+        };
+
+        if let Some(col_end) = n_lower_col_end
+            && n_lower_col_start <= col_end
+        {
+            for col_idx in n_lower_col_start..=col_end {
+                if let Some(cell) = cells.get(col_idx)
+                    && cell.display_width > 0
+                {
+                    n_lower = n_lower.checked_add(1)?;
+                }
+            }
+        }
+        if let Some(col_end) = cut_col_end
+            && row_col_start <= col_end
+        {
+            for col_idx in row_col_start..=col_end {
+                if let Some(cell) = cells.get(col_idx)
+                    && cell.display_width > 0
+                {
+                    snapshot.push_cell_text(cell, &mut current_cut_line);
+                }
+            }
+        }
         if !joins_next {
-            cut_lines.push(current_cut_line.clone());
-            current_cut_line.clear();
+            cut_lines.push(std::mem::take(&mut current_cut_line));
         }
     }
 
@@ -2516,54 +2742,58 @@ fn plan_multi_row_selection_delete(
         target_col,
         pre_move_cursor_rel: (live_rel_row, cursor.point.col),
         pre_burst_prefix: None,
-        total_del_sent: 0,
+        last_observed_prefix: None,
+        pending_settle_until_ms: None,
+        last_burst_len: 0,
+        total_delete_bytes_sent: 0,
+        total_steps_sent: 0,
         phase3_rounds: 0,
     };
 
-    if live_cursor_matches_target_end(&job, &live_prefix, live_rel_row, cursor.point.col) {
+    if live_cursor_matches_target_end(
+        &job,
+        snapshot,
+        region,
+        &live_prefix,
+        live_rel_row,
+        cursor.point.col,
+    ) {
         job.phase = SelectionDeletePhase::Phase3Converging;
         job.initial_bytes = vec![ASCII_DEL; n_lower];
         job.pre_burst_prefix = Some(live_prefix);
-        job.total_del_sent = n_lower;
+        job.last_burst_len = n_lower;
+        job.total_delete_bytes_sent = n_lower;
+        job.total_steps_sent = n_lower;
     } else if cursor.point.row == clamped_end.row {
-        let horiz = plan_single_row_horizontal_arrows_for_delete(
+        let remaining_step_budget = MAX_SELECTION_DELETE_STEPS.checked_sub(n_lower)?;
+        let (horizontal_bytes, step_count) = plan_single_row_horizontal_arrows_for_delete(
             snapshot,
             region,
             cursor,
             clamped_end.row,
             target_col,
+            remaining_step_budget,
             context,
         )?;
-        if horiz.is_empty() {
+        if horizontal_bytes.is_empty() {
             return None;
         }
         job.phase = SelectionDeletePhase::Phase1VerifyArrival;
-        job.initial_bytes = horiz;
+        job.initial_bytes = horizontal_bytes;
+        job.total_steps_sent = step_count;
     } else {
-        let cursor_row = usize::from(cursor.point.row);
-        let end_row_usize = usize::from(clamped_end.row);
-        let span_low = cursor_row.min(end_row_usize);
-        let span_high = cursor_row.max(end_row_usize);
-        if (span_low..span_high).any(|r| snapshot.row_meta(r).is_some_and(|meta| meta.wrapped)) {
-            return None;
-        }
-        let (direction_code, dy) = if clamped_end.row < cursor.point.row {
-            if cursor.point.row <= region.box_top {
-                return None;
-            }
-            (b'A', usize::from(cursor.point.row - clamped_end.row))
-        } else {
-            if cursor.point.row >= region.box_bottom {
-                return None;
-            }
-            (b'B', usize::from(clamped_end.row - cursor.point.row))
-        };
-        if dy == 0 || dy > MAX_SELECTION_DELETE_STEPS {
-            return None;
-        }
+        let remaining_step_budget = MAX_SELECTION_DELETE_STEPS.checked_sub(n_lower)?;
+        let (vertical_bytes, step_count) = plan_vertical_arrows_in_region(
+            snapshot,
+            region,
+            cursor.point.row,
+            clamped_end.row,
+            remaining_step_budget,
+            context.application_cursor_keys,
+        )?;
         job.phase = SelectionDeletePhase::Phase1VerticalMove;
-        job.initial_bytes =
-            repeat_arrow_sequence(direction_code, dy, context.application_cursor_keys);
+        job.initial_bytes = vertical_bytes;
+        job.total_steps_sent = step_count;
     }
 
     let cut_text = cut_lines.join("\n");
@@ -2688,47 +2918,54 @@ pub fn advance_selection_delete(
                 }
                 return SelectionDeleteStep::Abort;
             }
-            if live_cursor_matches_target_end(job, &live_prefix, live_rel_row, cursor.point.col) {
-                let Some(next_total) = job.total_del_sent.checked_add(job.n_lower) else {
-                    return SelectionDeleteStep::Abort;
-                };
-                if next_total > MAX_SELECTION_DELETE_STEPS {
-                    return SelectionDeleteStep::Abort;
-                }
-                job.phase = SelectionDeletePhase::Phase3Converging;
-                job.pre_burst_prefix = Some(live_prefix);
-                job.total_del_sent = next_total;
-                return SelectionDeleteStep::WriteBytes(vec![ASCII_DEL; job.n_lower]);
+            if live_cursor_matches_target_end(
+                job,
+                snapshot,
+                &region,
+                &live_prefix,
+                live_rel_row,
+                cursor.point.col,
+            ) {
+                return job.begin_phase2_burst(live_prefix);
             }
-            let Some(horiz) = plan_single_row_horizontal_arrows_for_delete(
+            let Some(remaining_step_budget) = MAX_SELECTION_DELETE_STEPS
+                .checked_sub(job.total_steps_sent)
+                .and_then(|rem| rem.checked_sub(job.n_lower))
+            else {
+                return SelectionDeleteStep::Abort;
+            };
+            let Some((horizontal_bytes, step_count)) = plan_single_row_horizontal_arrows_for_delete(
                 snapshot,
                 &region,
                 cursor,
                 cursor.point.row,
                 job.target_col,
+                remaining_step_budget,
                 context,
             ) else {
                 return SelectionDeleteStep::Abort;
             };
-            if horiz.is_empty() {
+            if horizontal_bytes.is_empty() {
                 return SelectionDeleteStep::Abort;
             }
+            let Some(next_total_steps) = job.total_steps_sent.checked_add(step_count) else {
+                return SelectionDeleteStep::Abort;
+            };
             job.phase = SelectionDeletePhase::Phase1VerifyArrival;
             job.pre_move_cursor_rel = (live_rel_row, cursor.point.col);
-            SelectionDeleteStep::WriteBytes(horiz)
+            job.total_steps_sent = next_total_steps;
+            SelectionDeleteStep::WriteBytes(horizontal_bytes)
         }
         SelectionDeletePhase::Phase1VerifyArrival => {
-            if live_cursor_matches_target_end(job, &live_prefix, live_rel_row, cursor.point.col) {
-                let Some(next_total) = job.total_del_sent.checked_add(job.n_lower) else {
-                    return SelectionDeleteStep::Abort;
-                };
-                if next_total > MAX_SELECTION_DELETE_STEPS {
-                    return SelectionDeleteStep::Abort;
-                }
-                job.phase = SelectionDeletePhase::Phase3Converging;
-                job.pre_burst_prefix = Some(live_prefix);
-                job.total_del_sent = next_total;
-                return SelectionDeleteStep::WriteBytes(vec![ASCII_DEL; job.n_lower]);
+            if live_cursor_matches_target_end(
+                job,
+                snapshot,
+                &region,
+                &live_prefix,
+                live_rel_row,
+                cursor.point.col,
+            ) {
+                return job.begin_phase2_burst(live_prefix);
             }
             if (live_rel_row, cursor.point.col) == job.pre_move_cursor_rel {
                 return SelectionDeleteStep::Waiting;
@@ -2744,22 +2981,53 @@ pub fn advance_selection_delete(
                         if &live_prefix == prev {
                             return SelectionDeleteStep::Waiting;
                         }
-                        if prefix_measure(&live_prefix) >= prefix_measure(prev) {
+                        if !prefix_strictly_progressed(&live_prefix, prev) {
                             return SelectionDeleteStep::Abort;
+                        }
+                        let visible_dropped = prefix_grapheme_count(prev)
+                            .saturating_sub(prefix_grapheme_count(&live_prefix));
+                        let rows_dropped = prev.rows.len().saturating_sub(live_prefix.rows.len());
+                        let accounted_steps = visible_dropped.saturating_add(rows_dropped);
+                        if accounted_steps < job.last_burst_len {
+                            if job.last_observed_prefix.as_ref() != Some(&live_prefix) {
+                                job.last_observed_prefix = Some(live_prefix);
+                                job.pending_settle_until_ms = Some(
+                                    now_ms
+                                        .saturating_add(PHASE3_QUIESCENCE_SETTLE_MS)
+                                        .min(job.deadline_ms),
+                                );
+                                return SelectionDeleteStep::Waiting;
+                            }
+                            if job
+                                .pending_settle_until_ms
+                                .is_some_and(|settle_ms| now_ms < settle_ms)
+                            {
+                                return SelectionDeleteStep::Waiting;
+                            }
                         }
                     }
                     if delta == 0 || job.phase3_rounds >= MAX_SELECTION_DELETE_PHASE3_ROUNDS {
                         return SelectionDeleteStep::Abort;
                     }
-                    let Some(next_total) = job.total_del_sent.checked_add(delta) else {
+                    let Some(next_total_del) = job.total_delete_bytes_sent.checked_add(delta)
+                    else {
                         return SelectionDeleteStep::Abort;
                     };
-                    if next_total > MAX_SELECTION_DELETE_STEPS {
+                    let Some(next_total_steps) = job.total_steps_sent.checked_add(delta) else {
+                        return SelectionDeleteStep::Abort;
+                    };
+                    if next_total_del > MAX_SELECTION_DELETE_STEPS
+                        || next_total_steps > MAX_SELECTION_DELETE_STEPS
+                    {
                         return SelectionDeleteStep::Abort;
                     }
-                    job.total_del_sent = next_total;
+                    job.total_delete_bytes_sent = next_total_del;
+                    job.total_steps_sent = next_total_steps;
                     job.phase3_rounds += 1;
+                    job.last_burst_len = delta;
                     job.pre_burst_prefix = Some(live_prefix);
+                    job.last_observed_prefix = None;
+                    job.pending_settle_until_ms = None;
                     SelectionDeleteStep::WriteBytes(vec![ASCII_DEL; delta])
                 }
             }
