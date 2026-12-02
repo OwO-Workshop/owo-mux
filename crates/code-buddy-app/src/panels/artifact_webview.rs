@@ -1,10 +1,14 @@
 use std::path::{Path, PathBuf};
 
 use code_buddy_core::{
-    ArtifactError, ArtifactResolver, CoreError, ResolvedArtifact, ThemeColors, WebViewBounds,
-    is_allowed_navigation_url,
+    ArtifactError, ArtifactResolver, CoreError, DiscoveredArtifact, DiscoveredArtifactKind,
+    DiscoveredArtifactTarget, HostId, ResolvedArtifact, ThemeColors, WebViewBounds,
+    is_allowed_navigation_url, is_safe_openable_url,
 };
-use gpui::{Bounds, Context, MouseButton, Pixels, Window, canvas, div, prelude::*, px, rgb};
+use gpui::{
+    AnyElement, Bounds, Context, FontWeight, MouseButton, Pixels, Window, canvas, div, prelude::*,
+    px, rgb,
+};
 use wry::{NewWindowResponse, WebView, WebViewBuilder};
 
 use crate::artifact_server::{
@@ -22,6 +26,75 @@ const ARTIFACT_INPUT_CARET_HEIGHT_PX: f32 = 13.0;
 const SAMPLE_WASM_DIRECTORY_NAME: &str = "code-buddy-sample-wasm";
 /// Folder name under `std::env::temp_dir()` for the editable sample local HTML/CSS/SVG Artifact.
 const SAMPLE_HTML_DIRECTORY_NAME: &str = "code-buddy-sample-html";
+/// Maximum logical pixel height of the expandable discovered-artifacts tray rendered strictly above an open `WKWebView`.
+const ARTIFACT_LIST_TRAY_MAX_HEIGHT_PX: f32 = 160.0;
+
+/// Active filter scope for the Discovered Artifacts list inside the Artifacts tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ArtifactListScope {
+    /// Displays artifacts discovered in the currently active Session.
+    #[default]
+    ThisSession,
+    /// Displays artifacts discovered across all open Sessions ordered newest-first.
+    AllSessions,
+}
+
+/// Pure-Rust UI state for the Discovered Artifacts list and compact open-WebView tray.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ArtifactListViewState {
+    /// Active scope toggle (`This Session` or `All Sessions`).
+    pub(crate) scope: ArtifactListScope,
+    /// Whether the compact `List (N)` tray above an active `WKWebView` is currently expanded.
+    pub(crate) tray_open: bool,
+}
+
+impl ArtifactListViewState {
+    /// Switches the active scope between `This Session` and `All Sessions`.
+    pub(crate) fn set_scope(&mut self, scope: ArtifactListScope) {
+        self.scope = scope;
+    }
+
+    /// Toggles the compact tray above an open `WKWebView` and returns the new open state.
+    pub(crate) fn toggle_tray(&mut self) -> bool {
+        self.tray_open = !self.tray_open;
+        self.tray_open
+    }
+
+    /// Collapses the compact tray (for example after opening an item in `WKWebView`).
+    pub(crate) fn collapse_tray(&mut self) {
+        self.tray_open = false;
+    }
+}
+
+/// Borrowed discovered-artifact slices and UI state passed into `render_artifact_tab_content`.
+#[derive(Clone, Copy)]
+pub(crate) struct ArtifactListProps<'a> {
+    /// Current scope toggle and open-WebView tray state.
+    pub(crate) view_state: ArtifactListViewState,
+    /// Discovered artifacts for the currently active Session ordered newest-first.
+    pub(crate) this_session: &'a [DiscoveredArtifact],
+    /// Discovered artifacts across all open Sessions ordered newest-first.
+    pub(crate) all_sessions: &'a [DiscoveredArtifact],
+    /// Local Host identifier used to show remote Host badges clearly.
+    pub(crate) local_host_id: &'a HostId,
+}
+
+/// Builds a user-facing banner notice explaining that remote-Host file/pull items require SSH pull (`#104`).
+pub(crate) fn format_remote_artifact_notice(
+    host_id: &HostId,
+    target: &DiscoveredArtifactTarget,
+) -> String {
+    match target {
+        DiscoveredArtifactTarget::RemotePull { host } => format!(
+            "Remote artifact on '{host}' requires SSH pull (coming in #104). Run `artifact pull {host}` locally or open a URL."
+        ),
+        DiscoveredArtifactTarget::FilePath(path) => format!(
+            "Remote file on '{}' ({path}) requires SSH pull (coming in #104).",
+            host_id.as_str()
+        ),
+        DiscoveredArtifactTarget::Url(url) => format!("Unable to open remote URL {url}."),
+    }
+}
 
 /// Outcome produced by routing a keystroke to the inline Artifact URL / local path input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -570,11 +643,12 @@ impl Default for ArtifactPanelHost {
 pub(crate) fn render_artifact_tab_content(
     host: &ArtifactPanelHost,
     input: &ArtifactInputState,
+    list: ArtifactListProps<'_>,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let active_artifact = host.active_artifact();
-    let badge_text = active_artifact.map_or("Idle", |artifact| artifact.kind().badge_label());
+    let badge_text = active_artifact.map_or("Idle", ResolvedArtifact::badge_label);
     let title_text = host
         .custom_title()
         .map(ToString::to_string)
@@ -591,6 +665,8 @@ pub(crate) fn render_artifact_tab_content(
     let input_selected_all = input.is_all_selected();
     let input_value = input.value().to_string();
     let input_is_empty = input_value.is_empty();
+    let this_session_count = list.this_session.len();
+    let tray_open = has_active_artifact && list.view_state.tray_open;
     let shell_entity = cx.entity().clone();
 
     let webview_slot = canvas(
@@ -673,6 +749,19 @@ pub(crate) fn render_artifact_tab_content(
                                 .flex()
                                 .items_center()
                                 .gap_1()
+                                .when(has_active_artifact, |el| {
+                                    el.child(artifact_toolbar_button(
+                                        "artifact-list-toggle-button",
+                                        format!("List ({this_session_count})"),
+                                        tray_open,
+                                        colors.text_primary,
+                                        colors,
+                                        cx.listener(|shell, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            shell.toggle_artifact_list_tray(cx);
+                                        }),
+                                    ))
+                                })
                                 .child(artifact_toolbar_button(
                                     "artifact-reload-button",
                                     "Reload",
@@ -857,6 +946,9 @@ pub(crate) fn render_artifact_tab_content(
                     )
                 }),
         )
+        .when(tray_open, |el| {
+            el.child(render_discovered_artifact_tray(list, colors, cx))
+        })
         .child(if has_active_artifact {
             div()
                 .flex_1()
@@ -864,45 +956,412 @@ pub(crate) fn render_artifact_tab_content(
                 .min_h_0()
                 .bg(rgb(colors.bg_window))
                 .child(webview_slot)
+                .into_any_element()
         } else {
+            render_discovered_artifact_full_list(list, colors, cx).into_any_element()
+        })
+}
+
+/// Renders the bounded scrollable discovered-artifacts tray strictly above an active `WKWebView`.
+fn render_discovered_artifact_tray(
+    list: ArtifactListProps<'_>,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let visible_items = visible_artifacts_for_scope(list);
+    let show_host_badge = list.view_state.scope == ArtifactListScope::AllSessions;
+    div()
+        .id("artifact-discovered-tray")
+        .flex_shrink_0()
+        .w_full()
+        .max_h(px(ARTIFACT_LIST_TRAY_MAX_HEIGHT_PX))
+        .bg(rgb(colors.bg_window))
+        .border_b_1()
+        .border_color(rgb(colors.border_subtle))
+        .flex()
+        .flex_col()
+        .child(render_discovered_scope_bar(
+            list.view_state.scope,
+            list.this_session.len(),
+            list.all_sessions.len(),
+            !visible_items.is_empty(),
+            colors,
+            cx,
+        ))
+        .child(render_discovered_items_scroll_region(
+            "artifact-discovered-tray-scroll",
+            visible_items,
+            show_host_badge,
+            list.local_host_id,
+            true,
+            colors,
+            cx,
+        ))
+}
+
+/// Renders the full-height Discovered Artifacts list when `WKWebView` is unmounted.
+fn render_discovered_artifact_full_list(
+    list: ArtifactListProps<'_>,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let visible_items = visible_artifacts_for_scope(list);
+    let show_host_badge = list.view_state.scope == ArtifactListScope::AllSessions;
+    div()
+        .id("artifact-discovered-full-list")
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .bg(rgb(colors.bg_window))
+        .flex()
+        .flex_col()
+        .child(render_discovered_scope_bar(
+            list.view_state.scope,
+            list.this_session.len(),
+            list.all_sessions.len(),
+            !visible_items.is_empty(),
+            colors,
+            cx,
+        ))
+        .child(render_discovered_items_scroll_region(
+            "artifact-discovered-full-scroll",
+            visible_items,
+            show_host_badge,
+            list.local_host_id,
+            false,
+            colors,
+            cx,
+        ))
+}
+
+/// Selects the active slice of discovered artifacts matching `list.view_state.scope`.
+fn visible_artifacts_for_scope(list: ArtifactListProps<'_>) -> &[DiscoveredArtifact] {
+    match list.view_state.scope {
+        ArtifactListScope::ThisSession => list.this_session,
+        ArtifactListScope::AllSessions => list.all_sessions,
+    }
+}
+
+/// Renders the `This Session (N) | All Sessions (M)` scope toggle bar and right-aligned `Clear` action.
+fn render_discovered_scope_bar(
+    scope: ArtifactListScope,
+    this_session_count: usize,
+    all_sessions_count: usize,
+    can_clear: bool,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let this_active = scope == ArtifactListScope::ThisSession;
+    let all_active = scope == ArtifactListScope::AllSessions;
+
+    div()
+        .flex_shrink_0()
+        .px_3()
+        .py_1p5()
+        .border_b_1()
+        .border_color(rgb(colors.border_subtle))
+        .bg(rgb(colors.bg_panel))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(artifact_scope_pill(
+                    "artifact-scope-this-session",
+                    format!("This Session ({this_session_count})"),
+                    this_active,
+                    colors,
+                    cx.listener(|shell, _, _window, cx| {
+                        cx.stop_propagation();
+                        shell.set_artifact_list_scope(ArtifactListScope::ThisSession, cx);
+                    }),
+                ))
+                .child(artifact_scope_pill(
+                    "artifact-scope-all-sessions",
+                    format!("All Sessions ({all_sessions_count})"),
+                    all_active,
+                    colors,
+                    cx.listener(|shell, _, _window, cx| {
+                        cx.stop_propagation();
+                        shell.set_artifact_list_scope(ArtifactListScope::AllSessions, cx);
+                    }),
+                )),
+        )
+        .when(can_clear, |el| {
+            el.child(artifact_toolbar_button(
+                "artifact-discovered-clear",
+                "Clear",
+                false,
+                colors.text_muted,
+                colors,
+                cx.listener(|shell, _, _window, cx| {
+                    cx.stop_propagation();
+                    shell.clear_discovered_artifacts(cx);
+                }),
+            ))
+        })
+}
+
+/// Renders a compact scope toggle pill inside the Discovered Artifacts header bar.
+fn artifact_scope_pill(
+    id: &'static str,
+    label: String,
+    active: bool,
+    colors: ThemeColors,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .cursor_pointer()
+        .bg(if active {
+            rgb(colors.bg_surface_active)
+        } else {
+            rgb(colors.bg_window)
+        })
+        .border_1()
+        .border_color(if active {
+            rgb(colors.border_accent)
+        } else {
+            rgb(colors.border_subtle)
+        })
+        .hover(move |style| style.bg(rgb(colors.bg_surface_hover)))
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if active {
+            rgb(colors.text_primary)
+        } else {
+            rgb(colors.text_secondary)
+        })
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(label)
+}
+
+/// Renders the scrollable list of discovered artifacts or an informative empty state.
+fn render_discovered_items_scroll_region(
+    id: &'static str,
+    items: &[DiscoveredArtifact],
+    show_host_badge: bool,
+    local_host_id: &HostId,
+    compact_tray: bool,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    if items.is_empty() {
+        return div()
+            .id(id)
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .px_4()
+            .py_4()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(colors.text_primary))
+                    .child(if compact_tray {
+                        "No discovered artifacts in this scope"
+                    } else {
+                        "No discovered artifacts yet (WebKit unmounted)"
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(colors.text_muted))
+                    .child(
+                        "URLs, OSC 8 links, artifact.sh blocks, and .html/.svg/image/.pdf paths appear here automatically.",
+                    ),
+            )
+            .into_any_element();
+    }
+
+    let rows: Vec<AnyElement> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            render_discovered_artifact_row(idx, item, show_host_badge, local_host_id, colors, cx)
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .id(id)
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .children(rows)
+        .into_any_element()
+}
+
+/// Renders one clickable discovered-artifact row with kind badge, optional Host badge, title, muted target, and external `↗` action (`RULE-027`).
+fn render_discovered_artifact_row(
+    index: usize,
+    item: &DiscoveredArtifact,
+    show_host_badge: bool,
+    local_host_id: &HostId,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let kind_color = match item.kind {
+        DiscoveredArtifactKind::Url => colors.accent_primary,
+        DiscoveredArtifactKind::Html => colors.status_running,
+        DiscoveredArtifactKind::Svg | DiscoveredArtifactKind::Image => colors.context_warn,
+        DiscoveredArtifactKind::Pdf => colors.status_attention,
+        DiscoveredArtifactKind::RemotePull => colors.border_accent,
+    };
+    let host_badge = if item.is_remote_file || (show_host_badge && &item.host_id != local_host_id) {
+        Some(item.host_id.as_str().to_string())
+    } else {
+        None
+    };
+    let external_url = match &item.target {
+        DiscoveredArtifactTarget::Url(url) if is_safe_openable_url(url) => Some(url.clone()),
+        _ => None,
+    };
+    let target_label = item.target.display_target();
+    let title_label = item.title.clone();
+    let item_for_click = item.clone();
+
+    div()
+        .id(("discovered-artifact-row", index))
+        .w_full()
+        .px_2()
+        .py_1p5()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(rgb(colors.bg_panel))
+        .border_1()
+        .border_color(rgb(colors.border_subtle))
+        .hover(move |style| style.bg(rgb(colors.bg_surface_hover)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.open_discovered_artifact(item_for_click.clone(), window, cx);
+            }),
+        )
+        .child(
             div()
                 .flex_1()
-                .w_full()
-                .min_h_0()
+                .min_w_0()
                 .flex()
                 .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .px_5()
-                .bg(rgb(colors.bg_window))
+                .gap_0p5()
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(colors.text_primary))
-                        .child("WebKit unmounted"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(colors.text_muted))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
                         .child(
-                            "Enter an http(s) URL or local path above, pick a file/folder with Open File, or try Sample HTML / Sample WASM.",
+                            div()
+                                .flex_shrink_0()
+                                .px_1()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(colors.bg_surface_active))
+                                .border_1()
+                                .border_color(rgb(kind_color))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.text_primary))
+                                .child(item.kind.badge_label()),
+                        )
+                        .when_some(host_badge, |el, host_label| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(colors.bg_surface))
+                                    .border_1()
+                                    .border_color(rgb(colors.border_subtle))
+                                    .text_xs()
+                                    .text_color(rgb(colors.text_secondary))
+                                    .child(host_label),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text_primary))
+                                .child(title_label),
                         ),
                 )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(colors.text_muted))
+                        .child(target_label),
+                ),
+        )
+        .when_some(external_url, |el, url| {
+            el.child(
+                div()
+                    .id(("discovered-artifact-external", index))
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(colors.bg_surface))
+                    .border_1()
+                    .border_color(rgb(colors.border_subtle))
+                    .hover(move |style| style.bg(rgb(colors.bg_surface_active)))
+                    .text_xs()
+                    .text_color(rgb(colors.text_secondary))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        cx.open_url(&url);
+                    })
+                    .child("↗"),
+            )
         })
 }
 
 /// Renders a compact toolbar button inside the Artifacts header with primary or subtle surface styling.
 fn artifact_toolbar_button(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     primary: bool,
     text_color: u32,
     colors: ThemeColors,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let label = label.into();
     let background = if primary {
         colors.accent_primary
     } else {
@@ -1182,5 +1641,70 @@ mod tests {
             ArtifactInputAction::Cancel
         );
         assert!(!input.is_focused());
+    }
+
+    #[test]
+    fn artifact_list_view_state_toggles_scope_tray_and_formats_remote_notice() {
+        let mut view = ArtifactListViewState::default();
+        assert_eq!(view.scope, ArtifactListScope::ThisSession);
+        assert!(!view.tray_open);
+
+        assert!(view.toggle_tray());
+        assert!(view.tray_open);
+        view.set_scope(ArtifactListScope::AllSessions);
+        assert_eq!(view.scope, ArtifactListScope::AllSessions);
+        view.collapse_tray();
+        assert!(!view.tray_open);
+
+        let pull_notice = format_remote_artifact_notice(
+            &HostId::new("mini"),
+            &DiscoveredArtifactTarget::RemotePull {
+                host: "mini".into(),
+            },
+        );
+        assert!(pull_notice.contains("mini"));
+        assert!(pull_notice.contains("#104"));
+
+        let file_notice = format_remote_artifact_notice(
+            &HostId::new("mini"),
+            &DiscoveredArtifactTarget::FilePath("/Volumes/Tabletop/out.html".into()),
+        );
+        assert!(file_notice.contains("mini"));
+        assert!(file_notice.contains("/Volumes/Tabletop/out.html"));
+    }
+
+    #[test]
+    fn host_opens_single_file_pdf_and_svg_via_loopback_server_never_raw_file_url()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = TestFixtureDir::new("renderable-single-file")?;
+        let pdf_path = fixture.path.join("report.pdf");
+        fs::write(&pdf_path, b"%PDF-1.7\n")?;
+
+        let mut host = ArtifactPanelHost::new();
+        host.open_user_input(&pdf_path.to_string_lossy())?;
+        assert!(host.is_server_running());
+        assert!(host.active_url().is_some_and(|url| {
+            url.starts_with("http://127.0.0.1:") && url.ends_with("/report.pdf")
+        }));
+        assert_eq!(
+            host.active_artifact().map(ResolvedArtifact::badge_label),
+            Some("PDF")
+        );
+
+        let svg_path = fixture.path.join("diagram.svg");
+        fs::write(
+            &svg_path,
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+        )?;
+        host.open_user_input(&svg_path.to_string_lossy())?;
+        assert!(host.active_url().is_some_and(|url| {
+            url.starts_with("http://127.0.0.1:") && url.ends_with("/diagram.svg")
+        }));
+        assert_eq!(
+            host.active_artifact().map(ResolvedArtifact::badge_label),
+            Some("SVG")
+        );
+        host.close();
+        Ok(())
     }
 }

@@ -1,6 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::artifact_discovery::{
+    ArtifactStreamScanner, DiscoveredArtifact, DiscoveryContext, RawArtifactCandidate,
+    SessionArtifacts, parse_osc8_artifact_candidate, scan_snapshot_wrapped_artifacts,
+};
 use crate::controller::CockpitController;
 use crate::domain::{
     Host, HostId, PanelSlot, RightDrawerTab, SessionId, SessionStatus, SessionTelemetry, Ticket,
@@ -78,6 +82,10 @@ where
     osc_telemetry: HashMap<SessionId, SessionTelemetry>,
     footer_telemetry: HashMap<SessionId, SessionTelemetry>,
     telemetry_dirty_sessions: HashSet<SessionId>,
+    artifact_scanners: HashMap<SessionId, ArtifactStreamScanner>,
+    discovered_artifacts: HashMap<SessionId, SessionArtifacts>,
+    artifact_dirty_sessions: HashSet<SessionId>,
+    next_artifact_seq: u64,
     idle_shell_sessions: HashSet<SessionId>,
     last_foreground_job_active: HashMap<SessionId, bool>,
     pending_clipboard_write: Option<String>,
@@ -116,6 +124,10 @@ where
             osc_telemetry: HashMap::new(),
             footer_telemetry: HashMap::new(),
             telemetry_dirty_sessions: HashSet::new(),
+            artifact_scanners: HashMap::new(),
+            discovered_artifacts: HashMap::new(),
+            artifact_dirty_sessions: HashSet::new(),
+            next_artifact_seq: 0,
             idle_shell_sessions: HashSet::new(),
             last_foreground_job_active: HashMap::new(),
             pending_clipboard_write: None,
@@ -265,6 +277,9 @@ where
         self.osc_telemetry.remove(&session_id);
         self.footer_telemetry.remove(&session_id);
         self.telemetry_dirty_sessions.remove(&session_id);
+        self.artifact_scanners.remove(&session_id);
+        self.discovered_artifacts.remove(&session_id);
+        self.artifact_dirty_sessions.remove(&session_id);
         self.idle_shell_sessions.remove(&session_id);
         self.last_foreground_job_active.remove(&session_id);
         let close_result = match self.session_backend.close_session(session_id) {
@@ -832,6 +847,20 @@ where
         })
     }
 
+    /// Returns `true` when at least one dirty non-exited Session is eligible for a focused Layer 2 wrapped-artifact scan.
+    fn has_actionable_artifact_dirty(&self) -> bool {
+        if !self.window_focused {
+            return false;
+        }
+        self.artifact_dirty_sessions.iter().any(|session_id| {
+            !self
+                .detectors
+                .get(session_id)
+                .is_some_and(SessionStateDetector::is_exited)
+                && self.terminals.contains_key(session_id)
+        })
+    }
+
     /// Returns the earliest monotonic millisecond timestamp when any silence-debounce or dirty footer telemetry timer becomes due.
     pub fn next_timer_deadline_ms(&self, now_ms: u64) -> Option<u64> {
         let mut earliest: Option<u64> = None;
@@ -845,7 +874,7 @@ where
             }
         }
 
-        if self.has_actionable_telemetry_dirty() {
+        if self.has_actionable_telemetry_dirty() || self.has_actionable_artifact_dirty() {
             let telemetry_deadline = self.last_telemetry_poll_ms.map_or(now_ms, |last| {
                 last.saturating_add(TELEMETRY_POLL_INTERVAL_MS)
             });
@@ -961,6 +990,69 @@ where
     /// Takes the latest pending write-only OSC 52 clipboard payload emitted by the active Session.
     pub fn take_pending_clipboard_write(&mut self) -> Option<String> {
         self.pending_clipboard_write.take()
+    }
+
+    /// Returns discovered chat artifacts for `session_id` ordered newest-first.
+    pub fn session_artifacts(&self, session_id: SessionId) -> &[DiscoveredArtifact] {
+        self.discovered_artifacts
+            .get(&session_id)
+            .map_or(&[], SessionArtifacts::items)
+    }
+
+    /// Returns discovered chat artifacts for the currently active Session ordered newest-first.
+    pub fn active_session_artifacts(&self) -> &[DiscoveredArtifact] {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return &[];
+        };
+        self.session_artifacts(active_id)
+    }
+
+    /// Returns the number of discovered chat artifacts tracked for the currently active Session.
+    pub fn active_session_artifact_count(&self) -> usize {
+        self.active_session_artifacts().len()
+    }
+
+    /// Returns discovered chat artifacts across all open Sessions ordered newest-first by sequence number.
+    pub fn all_discovered_artifacts(&self) -> Vec<DiscoveredArtifact> {
+        let mut all: Vec<DiscoveredArtifact> = self
+            .discovered_artifacts
+            .values()
+            .flat_map(|store| store.items().iter().cloned())
+            .collect();
+        all.sort_by_key(|item| std::cmp::Reverse(item.last_seen_seq));
+        all
+    }
+
+    /// Returns the total count of discovered chat artifacts across all open Sessions.
+    pub fn total_discovered_artifact_count(&self) -> usize {
+        self.discovered_artifacts
+            .values()
+            .map(SessionArtifacts::len)
+            .sum()
+    }
+
+    /// Clears all discovered chat artifacts for `session_id`, returning `true` when any item was removed.
+    pub fn clear_session_artifacts(&mut self, session_id: SessionId) -> bool {
+        self.discovered_artifacts
+            .get_mut(&session_id)
+            .is_some_and(SessionArtifacts::clear)
+    }
+
+    /// Clears all discovered chat artifacts for the currently active Session.
+    pub fn clear_active_session_artifacts(&mut self) -> bool {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return false;
+        };
+        self.clear_session_artifacts(active_id)
+    }
+
+    /// Clears all discovered chat artifacts across every open Session.
+    pub fn clear_all_discovered_artifacts(&mut self) -> bool {
+        let mut cleared_any = false;
+        for store in self.discovered_artifacts.values_mut() {
+            cleared_any |= store.clear();
+        }
+        cleared_any
     }
 
     /// Returns a mutable reference to the active Session's terminal backend, if any Session is focused.
@@ -1090,8 +1182,8 @@ where
         let telemetry_interval_elapsed = self
             .last_telemetry_poll_ms
             .is_none_or(|last| now_ms.saturating_sub(last) >= TELEMETRY_POLL_INTERVAL_MS);
-        let should_poll_telemetry =
-            telemetry_interval_elapsed && self.has_actionable_telemetry_dirty();
+        let should_poll_telemetry = telemetry_interval_elapsed
+            && (self.has_actionable_telemetry_dirty() || self.has_actionable_artifact_dirty());
         let any_silence_timer_due = self
             .detectors
             .values()
@@ -1170,6 +1262,18 @@ where
             {
                 ran_telemetry_poll = true;
                 match self.poll_session_footer_telemetry(session_id) {
+                    Ok(updated) => changed |= updated,
+                    Err(err) if first_error.is_none() => first_error = Some(err),
+                    Err(_) => {}
+                }
+            }
+
+            if self.window_focused
+                && telemetry_interval_elapsed
+                && self.artifact_dirty_sessions.contains(&session_id)
+            {
+                ran_telemetry_poll = true;
+                match self.poll_session_artifact_viewport(session_id) {
                     Ok(updated) => changed |= updated,
                     Err(err) if first_error.is_none() => first_error = Some(err),
                     Err(_) => {}
@@ -1345,6 +1449,56 @@ where
         self.sync_session_telemetry(session_id)
     }
 
+    /// Scans soft-wrapped logical viewport lines of a dirty focused Session for Layer 2 chat artifacts.
+    fn poll_session_artifact_viewport(&mut self, session_id: SessionId) -> Result<bool, CoreError> {
+        if !self.window_focused || !self.artifact_dirty_sessions.remove(&session_id) {
+            return Ok(false);
+        }
+        let Some(terminal) = self.terminals.get_mut(&session_id) else {
+            return Ok(false);
+        };
+        let snapshot = terminal.snapshot_shared()?;
+        let mut candidates = Vec::new();
+        scan_snapshot_wrapped_artifacts(&snapshot, &mut candidates);
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.record_discovered_candidates(session_id, candidates, false))
+    }
+
+    /// Records extracted artifact candidates into `session_id`'s bounded deduplicated ring buffer.
+    fn record_discovered_candidates(
+        &mut self,
+        session_id: SessionId,
+        candidates: Vec<RawArtifactCandidate>,
+        promote_existing: bool,
+    ) -> bool {
+        let Some((session_host_id, working_directory)) = self
+            .controller
+            .session(session_id)
+            .map(|session| (session.host_id.clone(), session.working_directory.clone()))
+        else {
+            return false;
+        };
+        let store = self.discovered_artifacts.entry(session_id).or_default();
+        let context = DiscoveryContext {
+            session_id,
+            session_host_id: &session_host_id,
+            local_host_id: &self.local_host_id,
+            working_directory: working_directory.as_deref(),
+        };
+        let mut changed = false;
+        for candidate in candidates {
+            changed |= store.record(
+                candidate,
+                context,
+                &mut self.next_artifact_seq,
+                promote_existing,
+            );
+        }
+        changed
+    }
+
     /// Writes raw user bytes to `session_id`, snapping scrollback to the live prompt and clearing `NeedsAttention`.
     fn write_user_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
         self.session_backend.write_input(session_id, bytes)?;
@@ -1380,11 +1534,26 @@ where
             .detectors
             .get(&session_id)
             .is_some_and(SessionStateDetector::is_exited);
-        if !bytes.is_empty() && !is_exited && !self.idle_shell_sessions.contains(&session_id) {
-            self.telemetry_dirty_sessions.insert(session_id);
+        if !bytes.is_empty() && !is_exited {
+            self.artifact_dirty_sessions.insert(session_id);
+            if !self.idle_shell_sessions.contains(&session_id) {
+                self.telemetry_dirty_sessions.insert(session_id);
+            }
         }
         let mut chrome_changed = false;
         let mut first_error: Option<CoreError> = None;
+
+        if !bytes.is_empty() {
+            let mut stream_candidates = Vec::new();
+            self.artifact_scanners
+                .entry(session_id)
+                .or_default()
+                .feed(bytes, &mut stream_candidates);
+            if !stream_candidates.is_empty() {
+                chrome_changed |=
+                    self.record_discovered_candidates(session_id, stream_candidates, true);
+            }
+        }
 
         // Record Layer 3 byte activity before Layer 1 terminal events so completion markers win the chunk.
         if let Some(detector) = self.detectors.get_mut(&session_id) {
@@ -1460,6 +1629,13 @@ where
                 TerminalEvent::ShellIntegration(_) => {
                     self.shell_integration_sessions.insert(session_id);
                     Ok(false)
+                }
+                TerminalEvent::HyperlinkDiscovered(uri) => {
+                    if let Some(candidate) = parse_osc8_artifact_candidate(&uri) {
+                        Ok(self.record_discovered_candidates(session_id, vec![candidate], true))
+                    } else {
+                        Ok(false)
+                    }
                 }
                 TerminalEvent::TitleChanged(_)
                 | TerminalEvent::Bell

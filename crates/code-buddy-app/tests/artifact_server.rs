@@ -326,3 +326,35 @@ fn idle_blocking_accept_shuts_down_promptly_on_drop() -> Result<(), Box<dyn std:
     assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err());
     Ok(())
 }
+
+#[test]
+fn serves_single_file_svg_png_and_pdf_via_loopback_with_strict_confinement()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = TempDir::new("single-renderable-server")?;
+    fixture.write("sibling.txt", b"do not expose")?;
+    let server = ArtifactServer::start()?;
+
+    let cases = [
+        ("diagram.svg", &b"<svg></svg>"[..], "image/svg+xml"),
+        ("chart.png", &b"\x89PNG\r\n\x1a\n"[..], "image/png"),
+        ("spec.pdf", &b"%PDF-1.7\n"[..], "application/pdf"),
+    ];
+
+    for (filename, payload, expected_mime) in cases {
+        let path = fixture.write(filename, payload)?;
+        let resolved = ArtifactResolver::resolve_user_input(&path.to_string_lossy())?;
+        let entry_url = server.mount(resolved)?;
+        let entry_path = entry_url
+            .strip_prefix(&server.base_url())
+            .ok_or("entry URL missing server base prefix")?;
+        let response = send_http_request(&server, "GET", entry_path)?;
+        assert_eq!(response.status_line, "HTTP/1.1 200 OK");
+        assert_eq!(response.header("content-type"), Some(expected_mime));
+        assert_eq!(response.body, payload);
+
+        let sibling = send_http_request(&server, "GET", "/sibling.txt")?;
+        assert_eq!(sibling.status_line, "HTTP/1.1 404 Not Found");
+    }
+
+    Ok(())
+}

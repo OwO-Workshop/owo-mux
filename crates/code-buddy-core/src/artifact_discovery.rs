@@ -1,0 +1,1154 @@
+use std::path::Path;
+
+use crate::artifacts::{
+    expand_tilde_path, is_renderable_artifact_file, is_renderable_file_extension,
+    percent_decode_path,
+};
+use crate::domain::{HostId, SessionId};
+use crate::selection::{
+    find_next_url_scheme, is_likely_file_path, is_safe_openable_url, scan_url_end,
+    split_path_line_col_suffix, strip_ascii_prefix_ignore_case, strip_http_scheme_prefix,
+    trim_path_wrappers, trim_trailing_url_punctuation,
+};
+use crate::simd;
+use crate::terminal::TerminalSnapshot;
+
+/// Maximum number of deduplicated discovered artifacts retained per Session.
+pub const MAX_ARTIFACTS_PER_SESSION: usize = 64;
+/// Maximum byte length buffered per line by `ArtifactStreamScanner` before truncating until newline.
+pub const MAX_STREAM_LINE_BYTES: usize = 2_048;
+/// Maximum subsequent non-empty lines checked for a target paired with a `📄 Artifact - <title>` header.
+const PENDING_ARTIFACT_HEADER_MAX_LINES: u8 = 2;
+/// Maximum Unicode scalar count preserved for a discovered artifact's display title.
+const MAX_ARTIFACT_TITLE_CHARS: usize = 120;
+/// Maximum byte length accepted for a discovered URL or file path target (4 KiB).
+const MAX_ARTIFACT_TARGET_BYTES: usize = 4_096;
+/// ASCII Escape byte (`ESC`).
+const ASCII_ESC: u8 = 0x1B;
+/// ASCII Bell byte (`BEL`), terminating OSC sequences.
+const ASCII_BEL: u8 = 0x07;
+/// ASCII Cancel byte (`CAN`), aborting control sequences per ECMA-48.
+const ASCII_CAN: u8 = 0x18;
+/// ASCII Substitute byte (`SUB`), aborting control sequences per ECMA-48.
+const ASCII_SUB: u8 = 0x1A;
+/// Exclusive upper bound of ASCII C0 control characters (`0x00..0x20`).
+const ASCII_CONTROL_LIMIT: u8 = 0x20;
+/// Lower bound of CSI parameter/intermediate bytes (`0x20..=0x3F`).
+const CSI_PARAM_MIN: u8 = 0x20;
+/// Upper bound of CSI parameter/intermediate bytes (`0x20..=0x3F`).
+const CSI_PARAM_MAX: u8 = 0x3F;
+/// Lower bound of CSI final bytes (`0x40..=0x7E`).
+const CSI_FINAL_MIN: u8 = 0x40;
+/// Upper bound of CSI final bytes (`0x40..=0x7E`).
+const CSI_FINAL_MAX: u8 = 0x7E;
+
+/// Visual and wire classification of a chat-discovered Artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiscoveredArtifactKind {
+    /// Live `http://` or `https://` URL (including `localhost:<port>` / `127.0.0.1:<port>`).
+    Url,
+    /// Renderable `.html` or `.htm` file path.
+    Html,
+    /// Renderable `.svg` vector image file path.
+    Svg,
+    /// Renderable raster image file path (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`).
+    Image,
+    /// Renderable `.pdf` document file path.
+    Pdf,
+    /// Remote-Host `artifact pull <host>` target emitted by `artifact.sh`.
+    RemotePull,
+}
+
+impl DiscoveredArtifactKind {
+    /// Short uppercase badge text displayed in the Artifacts list UI.
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Url => "URL",
+            Self::Html => "HTML",
+            Self::Svg => "SVG",
+            Self::Image => "IMG",
+            Self::Pdf => "PDF",
+            Self::RemotePull => "PULL",
+        }
+    }
+
+    /// Lowercase wire name serialized in `control.rs` `get_state` JSON payloads.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Url => "url",
+            Self::Html => "html",
+            Self::Svg => "svg",
+            Self::Image => "image",
+            Self::Pdf => "pdf",
+            Self::RemotePull => "remote_pull",
+        }
+    }
+}
+
+/// Discovery provenance priority used when upgrading titles on deduplicated re-sightings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DiscoveredArtifactSource {
+    /// Extracted from terminal text lines or soft-wrapped viewport rows.
+    Text = 0,
+    /// Emitted natively via an OSC 8 terminal hyperlink escape sequence.
+    Osc8 = 1,
+    /// Emitted via an explicit `📄 Artifact - <title>` block (highest priority).
+    ArtifactBlock = 2,
+}
+
+impl DiscoveredArtifactSource {
+    /// Lowercase wire name serialized in `control.rs` `get_state` JSON payloads.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Osc8 => "osc8",
+            Self::ArtifactBlock => "artifact_block",
+        }
+    }
+}
+
+/// Concrete openable target of a chat-discovered Artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscoveredArtifactTarget {
+    /// Live `http://` or `https://` URL openable directly in `WKWebView` or external browser.
+    Url(String),
+    /// Local or remote-Host filesystem path to a renderable artifact file.
+    FilePath(String),
+    /// Remote-Host `artifact pull <host>` reference emitted by `artifact.sh`.
+    RemotePull { host: String },
+}
+
+impl DiscoveredArtifactTarget {
+    /// Returns a human-readable muted subtitle string for the Artifacts list row.
+    pub fn display_target(&self) -> String {
+        match self {
+            Self::Url(url) => url.clone(),
+            Self::FilePath(path) => path.clone(),
+            Self::RemotePull { host } => format!("artifact pull {host}"),
+        }
+    }
+}
+
+/// Deduplicated chat Artifact tracked for a Session and surfaced in the Artifacts tab and `get_state`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredArtifact {
+    /// Normalized deduplication key unique within a Session's ring buffer.
+    pub dedup_key: String,
+    /// Session that emitted this Artifact.
+    pub session_id: SessionId,
+    /// Host associated with this Artifact (the Session's Host, or target host for `RemotePull`).
+    pub host_id: HostId,
+    /// `true` when opening requires remote SSH pull (`#104`) instead of direct local loopback serving.
+    pub is_remote_file: bool,
+    /// Format classification driving the row badge.
+    pub kind: DiscoveredArtifactKind,
+    /// Highest-priority provenance observed for this Artifact.
+    pub source: DiscoveredArtifactSource,
+    /// Human-readable title (`📄 Artifact - <title>`, filename, or concise host/path).
+    pub title: String,
+    /// Openable target payload.
+    pub target: DiscoveredArtifactTarget,
+    /// Monotonic discovery/promotion sequence number for newest-first ordering across Sessions.
+    pub last_seen_seq: u64,
+}
+
+/// Intermediate parser output emitted by Layer 1 streaming, OSC 8, or Layer 2 viewport scans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawArtifactCandidate {
+    /// Classification of the extracted target.
+    pub kind: DiscoveredArtifactKind,
+    /// Provenance priority of this sighting.
+    pub source: DiscoveredArtifactSource,
+    /// Explicit human title when paired with a `📄 Artifact - <title>` block, or `None` to derive one.
+    pub title: Option<String>,
+    /// Extracted target value.
+    pub target: DiscoveredArtifactTarget,
+}
+
+/// Session metadata needed to contextualize a `RawArtifactCandidate` into a `DiscoveredArtifact`.
+#[derive(Debug, Clone, Copy)]
+pub struct DiscoveryContext<'a> {
+    /// Owning Session identifier.
+    pub session_id: SessionId,
+    /// Host executing `session_id`.
+    pub session_host_id: &'a HostId,
+    /// Identifier of the local Host running Code Buddy.
+    pub local_host_id: &'a HostId,
+    /// Session's latest known working directory for resolving relative paths, if available.
+    pub working_directory: Option<&'a str>,
+}
+
+/// Per-Session deduplicated bounded ring buffer storing up to `MAX_ARTIFACTS_PER_SESSION` items newest-first.
+#[derive(Debug, Clone, Default)]
+pub struct SessionArtifacts {
+    items: Vec<DiscoveredArtifact>,
+}
+
+impl SessionArtifacts {
+    /// Returns discovered artifacts for this Session ordered newest-first.
+    pub fn items(&self) -> &[DiscoveredArtifact] {
+        &self.items
+    }
+
+    /// Returns the number of discovered artifacts currently stored for this Session.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Returns `true` when no discovered artifacts are stored for this Session.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Clears all discovered artifacts for this Session, returning `true` when any item was removed.
+    pub fn clear(&mut self) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        self.items.clear();
+        true
+    }
+
+    /// Inserts or updates a candidate in the bounded ring buffer, returning `true` if visible state changed.
+    ///
+    /// Layer 1 streaming and OSC 8 pass `promote_existing = true` so re-sightings move to the top;
+    /// Layer 2 viewport scans pass `promote_existing = false` so static on-screen URLs never churn order.
+    pub fn record(
+        &mut self,
+        candidate: RawArtifactCandidate,
+        context: DiscoveryContext<'_>,
+        next_seq: &mut u64,
+        promote_existing: bool,
+    ) -> bool {
+        let session_is_remote = context.session_host_id != context.local_host_id;
+        let (target, host_id, is_remote_file) = match candidate.target {
+            DiscoveredArtifactTarget::Url(url) => (
+                DiscoveredArtifactTarget::Url(url),
+                context.session_host_id.clone(),
+                false,
+            ),
+            DiscoveredArtifactTarget::FilePath(path) => {
+                let resolved = resolve_relative_artifact_path(&path, context.working_directory);
+                (
+                    DiscoveredArtifactTarget::FilePath(resolved),
+                    context.session_host_id.clone(),
+                    session_is_remote,
+                )
+            }
+            DiscoveredArtifactTarget::RemotePull { host } => {
+                let target_host_id = HostId::new(host.clone());
+                (
+                    DiscoveredArtifactTarget::RemotePull { host },
+                    target_host_id,
+                    true,
+                )
+            }
+        };
+
+        let dedup_key = compute_dedup_key(&target, is_remote_file);
+        let derived_title = candidate
+            .title
+            .as_deref()
+            .and_then(sanitize_title)
+            .unwrap_or_else(|| derive_default_title(&target));
+        let explicit_title = candidate.title.as_deref().and_then(sanitize_title);
+
+        if let Some(existing_idx) = self
+            .items
+            .iter()
+            .position(|entry| entry.dedup_key == dedup_key)
+        {
+            let mut changed = false;
+            if let Some(existing) = self.items.get_mut(existing_idx) {
+                if candidate.source > existing.source {
+                    existing.source = candidate.source;
+                    if let Some(title) = explicit_title {
+                        existing.title = title;
+                    } else {
+                        existing.title = derived_title;
+                    }
+                    changed = true;
+                } else if candidate.source == existing.source
+                    && let Some(title) = explicit_title
+                    && existing.title != title
+                {
+                    existing.title = title;
+                    changed = true;
+                }
+            }
+
+            if promote_existing {
+                *next_seq = next_seq.saturating_add(1);
+                let mut item = self.items.remove(existing_idx);
+                let moved = existing_idx != 0;
+                item.last_seen_seq = *next_seq;
+                self.items.insert(0, item);
+                return changed || moved;
+            }
+            return changed;
+        }
+
+        *next_seq = next_seq.saturating_add(1);
+        let entry = DiscoveredArtifact {
+            dedup_key,
+            session_id: context.session_id,
+            host_id,
+            is_remote_file,
+            kind: candidate.kind,
+            source: candidate.source,
+            title: derived_title,
+            target,
+            last_seen_seq: *next_seq,
+        };
+        self.items.insert(0, entry);
+        if self.items.len() > MAX_ARTIFACTS_PER_SESSION {
+            self.items.truncate(MAX_ARTIFACTS_PER_SESSION);
+        }
+        true
+    }
+}
+
+/// ANSI stripping state for `ArtifactStreamScanner` across arbitrary PTY chunk boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum StripState {
+    #[default]
+    Ground,
+    Escape,
+    Csi,
+    Osc,
+    OscEscape,
+    StringControl,
+    StringEscape,
+    Charset,
+}
+
+/// Pending `📄 Artifact - <title>` header waiting for its paired target line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingArtifactHeader {
+    title: String,
+    remaining_lines: u8,
+}
+
+/// Chunk-safe, NEON-accelerated per-Session streaming scanner for chat Artifacts (`#68`, `#69`).
+///
+/// Uses `simd::find_any_of_2` to bulk-copy non-escape text into a bounded 2 KiB line buffer and
+/// runs a zero-allocation fast-reject pre-filter before parsing any URL, path, or `artifact.sh` block.
+#[derive(Debug, Clone, Default)]
+pub struct ArtifactStreamScanner {
+    strip_state: StripState,
+    line_buffer: Vec<u8>,
+    line_truncated: bool,
+    pending_header: Option<PendingArtifactHeader>,
+}
+
+impl ArtifactStreamScanner {
+    /// Creates a new streaming artifact scanner starting in ground state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds raw PTY output bytes across chunk boundaries and appends discovered candidates to `out`.
+    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<RawArtifactCandidate>) {
+        let mut cursor = 0usize;
+        while cursor < bytes.len() {
+            match self.strip_state {
+                StripState::Ground => {
+                    let remaining = &bytes[cursor..];
+                    match simd::find_any_of_2(remaining, ASCII_ESC, b'\n') {
+                        Some(match_offset) => {
+                            self.append_plain_bytes(&remaining[..match_offset]);
+                            cursor += match_offset;
+                            if bytes[cursor] == ASCII_ESC {
+                                self.strip_state = StripState::Escape;
+                            } else {
+                                self.flush_line(out);
+                            }
+                            cursor += 1;
+                        }
+                        None => {
+                            self.append_plain_bytes(remaining);
+                            break;
+                        }
+                    }
+                }
+                StripState::Osc | StripState::StringControl => {
+                    let remaining = &bytes[cursor..];
+                    match simd::find_lt_u8(remaining, ASCII_CONTROL_LIMIT) {
+                        Some(match_offset) => {
+                            cursor += match_offset;
+                            self.step_control_byte(bytes[cursor], out);
+                            cursor += 1;
+                        }
+                        None => break,
+                    }
+                }
+                StripState::Escape
+                | StripState::Csi
+                | StripState::OscEscape
+                | StripState::StringEscape
+                | StripState::Charset => {
+                    self.step_control_byte(bytes[cursor], out);
+                    cursor += 1;
+                }
+            }
+        }
+    }
+
+    /// Appends plain visible bytes to the bounded 2 KiB line buffer, dropping overflow safely.
+    fn append_plain_bytes(&mut self, slice: &[u8]) {
+        if self.line_truncated || slice.is_empty() {
+            return;
+        }
+        let Some(remaining_cap) = MAX_STREAM_LINE_BYTES.checked_sub(self.line_buffer.len()) else {
+            self.line_truncated = true;
+            return;
+        };
+        if slice.len() <= remaining_cap {
+            self.line_buffer.extend_from_slice(slice);
+        } else {
+            self.line_buffer.extend_from_slice(&slice[..remaining_cap]);
+            self.line_truncated = true;
+        }
+    }
+
+    /// Advances the ANSI escape stripper by one control byte.
+    fn step_control_byte(&mut self, byte: u8, out: &mut Vec<RawArtifactCandidate>) {
+        match self.strip_state {
+            StripState::Ground => {}
+            StripState::Escape => {
+                self.enter_escape(byte);
+            }
+            StripState::Csi => {
+                if (CSI_PARAM_MIN..=CSI_PARAM_MAX).contains(&byte) {
+                    return;
+                }
+                if (CSI_FINAL_MIN..=CSI_FINAL_MAX).contains(&byte) {
+                    self.strip_state = StripState::Ground;
+                } else if byte == ASCII_ESC {
+                    self.strip_state = StripState::Escape;
+                } else if byte == b'\n' {
+                    self.strip_state = StripState::Ground;
+                    self.flush_line(out);
+                } else {
+                    self.strip_state = StripState::Ground;
+                }
+            }
+            StripState::Osc => match byte {
+                ASCII_BEL | ASCII_CAN | ASCII_SUB => self.strip_state = StripState::Ground,
+                ASCII_ESC => self.strip_state = StripState::OscEscape,
+                b'\n' => {
+                    self.strip_state = StripState::Ground;
+                    self.flush_line(out);
+                }
+                _ => {}
+            },
+            StripState::OscEscape => {
+                if byte == b'\\' {
+                    self.strip_state = StripState::Ground;
+                } else {
+                    self.enter_escape(byte);
+                }
+            }
+            StripState::StringControl => match byte {
+                ASCII_CAN | ASCII_SUB => self.strip_state = StripState::Ground,
+                ASCII_ESC => self.strip_state = StripState::StringEscape,
+                _ => {}
+            },
+            StripState::StringEscape => {
+                if byte == b'\\' {
+                    self.strip_state = StripState::Ground;
+                } else {
+                    self.enter_escape(byte);
+                }
+            }
+            StripState::Charset => {
+                self.strip_state = StripState::Ground;
+            }
+        }
+    }
+
+    /// Dispatches the byte immediately following `ESC` into the matching escape sub-state.
+    fn enter_escape(&mut self, byte: u8) {
+        self.strip_state = match byte {
+            b'[' => StripState::Csi,
+            b']' => StripState::Osc,
+            b'P' | b'_' | b'^' | b'X' => StripState::StringControl,
+            b'(' | b')' | b'*' | b'+' => StripState::Charset,
+            ASCII_ESC => StripState::Escape,
+            _ => StripState::Ground,
+        };
+    }
+
+    /// Fast-filters and parses the completed line buffer, resetting it for the next line.
+    fn flush_line(&mut self, out: &mut Vec<RawArtifactCandidate>) {
+        if self.line_buffer.is_empty() {
+            self.line_truncated = false;
+            return;
+        }
+        let raw_line = std::mem::take(&mut self.line_buffer);
+        self.line_truncated = false;
+
+        let needs_parse = self.pending_header.is_some() || line_may_contain_artifact(&raw_line);
+        if !needs_parse {
+            return;
+        }
+
+        let text = String::from_utf8_lossy(&raw_line);
+        for segment in text.split('\r') {
+            if !segment.is_empty() {
+                extract_artifacts_from_line(segment, &mut self.pending_header, out);
+            }
+        }
+    }
+}
+
+/// Zero-allocation pre-filter rejecting terminal lines that cannot contain URLs, `artifact.sh` blocks, or renderable paths.
+pub fn line_may_contain_artifact(line: &[u8]) -> bool {
+    contains_bytes(line, b"://")
+        || contains_ascii_ignore_case(line, b"localhost:")
+        || contains_bytes(line, b"127.0.0.1:")
+        || contains_bytes(line, b"Artifact -")
+        || contains_ascii_ignore_case(line, b"artifact pull")
+        || contains_ascii_ignore_case(line, b"artifact.sh pull")
+        || contains_renderable_extension_hint(line)
+}
+
+/// Parses an OSC 8 hyperlink URI into a `RawArtifactCandidate`, filtering placeholders and non-renderable `file://` targets.
+pub fn parse_osc8_artifact_candidate(uri: &str) -> Option<RawArtifactCandidate> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ARTIFACT_TARGET_BYTES {
+        return None;
+    }
+    if strip_http_scheme_prefix(trimmed).is_some() {
+        if !is_safe_openable_url(trimmed) || is_placeholder_url(trimmed) {
+            return None;
+        }
+        return Some(RawArtifactCandidate {
+            kind: DiscoveredArtifactKind::Url,
+            source: DiscoveredArtifactSource::Osc8,
+            title: None,
+            target: DiscoveredArtifactTarget::Url(trimmed.to_string()),
+        });
+    }
+    let path = file_url_to_renderable_path(trimmed)?;
+    let kind = kind_for_renderable_path(&path)?;
+    Some(RawArtifactCandidate {
+        kind,
+        source: DiscoveredArtifactSource::Osc8,
+        title: None,
+        target: DiscoveredArtifactTarget::FilePath(path),
+    })
+}
+
+/// Layer 2 viewport scanner extracting soft-wrapped logical-line artifacts from a dirty `TerminalSnapshot`.
+pub fn scan_snapshot_wrapped_artifacts(
+    snapshot: &TerminalSnapshot,
+    out: &mut Vec<RawArtifactCandidate>,
+) {
+    let row_count = snapshot.row_count();
+    if row_count == 0 {
+        return;
+    }
+    let mut pending_header: Option<PendingArtifactHeader> = None;
+    let mut logical_line = String::with_capacity(usize::from(snapshot.cols));
+
+    for row_index in 0..row_count {
+        let Some(cells) = snapshot.row_cells(row_index) else {
+            break;
+        };
+        let Some(meta) = snapshot.row_meta(row_index) else {
+            break;
+        };
+        for cell in cells {
+            if cell.display_width == 0 {
+                continue;
+            }
+            snapshot.push_cell_text(cell, &mut logical_line);
+        }
+
+        let joins_next = row_index + 1 < row_count && meta.wrapped;
+        if !joins_next {
+            let trimmed = logical_line.trim_end_matches(' ');
+            if !trimmed.is_empty()
+                && (pending_header.is_some() || line_may_contain_artifact(trimmed.as_bytes()))
+            {
+                extract_artifacts_from_line(trimmed, &mut pending_header, out);
+            }
+            logical_line.clear();
+        }
+    }
+}
+
+/// Returns `true` when `raw_path` (with optional `:line[:col]` suffix) is a valid renderable artifact file path (`RULE-027`).
+pub fn is_renderable_artifact_path_candidate(raw_path: &str) -> bool {
+    normalize_renderable_artifact_path(raw_path).is_some()
+}
+
+/// Normalizes a renderable artifact file path (stripping optional `:line[:col]`), rejecting placeholders, `~otheruser/`, and non-renderable extensions (`RULE-027`).
+pub fn normalize_renderable_artifact_path(raw_path: &str) -> Option<String> {
+    normalize_renderable_path_candidate(raw_path)
+}
+
+/// Converts a `file://` URL into a local filesystem path when it targets a renderable artifact extension (`RULE-027`).
+pub fn file_url_to_renderable_path(uri: &str) -> Option<String> {
+    let rest = strip_ascii_prefix_ignore_case(uri.trim(), "file://")?;
+    let raw_path = if rest.starts_with('/') {
+        rest
+    } else {
+        let local_rest = strip_ascii_prefix_ignore_case(rest, "localhost/")?;
+        &rest[rest.len() - local_rest.len() - 1..]
+    };
+    let path_without_query = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
+    let decoded = percent_decode_path(path_without_query, uri).ok()?;
+    if decoded.is_empty() || decoded.contains('\0') || decoded.contains('\\') {
+        return None;
+    }
+    normalize_renderable_path_candidate(&decoded)
+}
+
+/// Resolves a relative artifact path against `working_directory` without disk I/O, preserving absolute and `~/` paths.
+pub fn resolve_relative_artifact_path(path: &str, working_directory: Option<&str>) -> String {
+    let trimmed = path.trim();
+    if trimmed.starts_with('/') || trimmed.starts_with("~/") {
+        return trimmed.to_string();
+    }
+    let Some(cwd) = working_directory
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+    else {
+        return trimmed.to_string();
+    };
+
+    let mut segments: Vec<&str> = Vec::new();
+    let is_absolute = cwd.starts_with('/');
+    for segment in cwd.split('/').chain(trimmed.split('/')) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if segments.last().is_some_and(|prev| *prev != "..") {
+                    segments.pop();
+                } else if !is_absolute {
+                    segments.push("..");
+                }
+            }
+            other => segments.push(other),
+        }
+    }
+    if is_absolute {
+        format!("/{}", segments.join("/"))
+    } else {
+        segments.join("/")
+    }
+}
+
+/// Extracts artifacts from a single stripped logical line, updating `pending_header` for two-line `artifact.sh` blocks.
+fn extract_artifacts_from_line(
+    line: &str,
+    pending_header: &mut Option<PendingArtifactHeader>,
+    out: &mut Vec<RawArtifactCandidate>,
+) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    if let Some(header_title) = parse_artifact_block_header(trimmed) {
+        *pending_header = Some(PendingArtifactHeader {
+            title: header_title,
+            remaining_lines: PENDING_ARTIFACT_HEADER_MAX_LINES,
+        });
+        return;
+    }
+
+    if let Some(header) = pending_header.clone() {
+        if let Some(paired) = parse_artifact_block_target(trimmed, &header.title) {
+            *pending_header = None;
+            out.push(paired);
+            return;
+        }
+        if header.remaining_lines <= 1 {
+            *pending_header = None;
+        } else {
+            *pending_header = Some(PendingArtifactHeader {
+                title: header.title,
+                remaining_lines: header.remaining_lines - 1,
+            });
+        }
+    }
+
+    if let Some(host) = parse_artifact_pull_command(trimmed) {
+        out.push(RawArtifactCandidate {
+            kind: DiscoveredArtifactKind::RemotePull,
+            source: DiscoveredArtifactSource::Text,
+            title: None,
+            target: DiscoveredArtifactTarget::RemotePull { host },
+        });
+        return;
+    }
+
+    extract_inline_tokens(trimmed, out);
+}
+
+/// Parses an explicit `📄 Artifact - <title>` header line emitted by `artifact.sh` or an agent reply.
+fn parse_artifact_block_header(trimmed: &str) -> Option<String> {
+    let marker_idx = trimmed.find("Artifact -")?;
+    let prefix = &trimmed[..marker_idx];
+    let valid_prefix = prefix.chars().all(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '\u{1F4C4}' | '\u{FE0F}' | '│' | '|' | '>' | '•' | '-' | '*'
+            )
+    });
+    if !valid_prefix {
+        return None;
+    }
+    let after_marker = &trimmed[marker_idx + "Artifact -".len()..];
+    if !after_marker.is_empty() && !after_marker.starts_with(char::is_whitespace) {
+        return None;
+    }
+    sanitize_title(after_marker)
+}
+
+/// Parses the paired target line following a `📄 Artifact - <title>` header.
+fn parse_artifact_block_target(trimmed: &str, title: &str) -> Option<RawArtifactCandidate> {
+    let cleaned = strip_leading_quote_chrome(trimmed);
+
+    if let Some(host) = parse_artifact_pull_command(cleaned) {
+        return Some(RawArtifactCandidate {
+            kind: DiscoveredArtifactKind::RemotePull,
+            source: DiscoveredArtifactSource::ArtifactBlock,
+            title: Some(title.to_string()),
+            target: DiscoveredArtifactTarget::RemotePull { host },
+        });
+    }
+
+    if let Some(open_arg) = strip_opener_command(cleaned) {
+        if let Some(url) = extract_single_http_or_localhost_url(open_arg) {
+            return Some(RawArtifactCandidate {
+                kind: DiscoveredArtifactKind::Url,
+                source: DiscoveredArtifactSource::ArtifactBlock,
+                title: Some(title.to_string()),
+                target: DiscoveredArtifactTarget::Url(url),
+            });
+        }
+        if let Some(path) = parse_opener_path_argument(open_arg) {
+            let kind = kind_for_renderable_path(&path).unwrap_or(DiscoveredArtifactKind::Html);
+            return Some(RawArtifactCandidate {
+                kind,
+                source: DiscoveredArtifactSource::ArtifactBlock,
+                title: Some(title.to_string()),
+                target: DiscoveredArtifactTarget::FilePath(path),
+            });
+        }
+    }
+
+    let mut inline = Vec::new();
+    extract_inline_tokens(cleaned, &mut inline);
+    let mut first = inline.into_iter().next()?;
+    first.source = DiscoveredArtifactSource::ArtifactBlock;
+    first.title = Some(title.to_string());
+    Some(first)
+}
+
+/// Strips optional leading chat/quote/box prefixes from a target line.
+fn strip_leading_quote_chrome(text: &str) -> &str {
+    text.trim_start_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '│' | '|' | '>' | '•' | '$')
+    })
+}
+
+/// Strips a leading `open ` or `xdg-open ` command prefix, returning the raw target argument.
+fn strip_opener_command(text: &str) -> Option<&str> {
+    if let Some(rest) = text.strip_prefix("open ") {
+        return Some(rest.trim());
+    }
+    if let Some(rest) = text.strip_prefix("xdg-open ") {
+        return Some(rest.trim());
+    }
+    None
+}
+
+/// Parses a quoted or unquoted path argument following `open` / `xdg-open` inside an Artifact block.
+fn parse_opener_path_argument(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(quoted) = trimmed.strip_prefix('"') {
+        quoted.split('"').next()?
+    } else if let Some(quoted) = trimmed.strip_prefix('\'') {
+        quoted.split('\'').next()?
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+    normalize_renderable_path_candidate(candidate)
+}
+
+/// Parses `artifact pull <host>` or `artifact.sh pull <host>`, rejecting placeholder hosts like `<host>`.
+fn parse_artifact_pull_command(text: &str) -> Option<String> {
+    let cleaned = strip_leading_quote_chrome(text);
+    let rest = strip_ascii_prefix_ignore_case(cleaned, "artifact pull ")
+        .or_else(|| strip_ascii_prefix_ignore_case(cleaned, "artifact.sh pull "))?;
+    let host = rest
+        .split_whitespace()
+        .next()?
+        .trim_matches(['`', '"', '\'']);
+    if is_valid_pull_host(host) {
+        Some(host.to_string())
+    } else {
+        None
+    }
+}
+
+/// Validates a remote SSH host alias extracted from `artifact pull <host>`.
+fn is_valid_pull_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 128 || host.contains("...") {
+        return false;
+    }
+    let mut chars = host.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+}
+
+/// Extracts all valid URLs, `localhost:<port>` addresses, and renderable file paths from a line.
+fn extract_inline_tokens(line: &str, out: &mut Vec<RawArtifactCandidate>) {
+    for token in line.split_whitespace() {
+        if token.len() > MAX_ARTIFACT_TARGET_BYTES {
+            continue;
+        }
+        let count_before = out.len();
+        extract_urls_from_token(token, out);
+        if out.len() > count_before {
+            continue;
+        }
+        if let Some(url) = extract_bare_localhost_url(token) {
+            out.push(RawArtifactCandidate {
+                kind: DiscoveredArtifactKind::Url,
+                source: DiscoveredArtifactSource::Text,
+                title: None,
+                target: DiscoveredArtifactTarget::Url(url),
+            });
+            continue;
+        }
+        if let Some((path, kind)) = extract_renderable_path_from_token(token) {
+            out.push(RawArtifactCandidate {
+                kind,
+                source: DiscoveredArtifactSource::Text,
+                title: None,
+                target: DiscoveredArtifactTarget::FilePath(path),
+            });
+        }
+    }
+}
+
+/// Extracts an `http(s)://` or bare `localhost:<port>` URL from a single argument token.
+fn extract_single_http_or_localhost_url(token: &str) -> Option<String> {
+    let mut out = Vec::new();
+    extract_urls_from_token(token, &mut out);
+    if let Some(RawArtifactCandidate {
+        target: DiscoveredArtifactTarget::Url(url),
+        ..
+    }) = out.into_iter().next()
+    {
+        return Some(url);
+    }
+    extract_bare_localhost_url(token)
+}
+
+/// Extracts all valid `http://`, `https://`, and renderable `file://` URLs embedded in `token` using `selection.rs` helpers (`RULE-027`).
+fn extract_urls_from_token(token: &str, out: &mut Vec<RawArtifactCandidate>) {
+    let mut search_from = 0usize;
+    while search_from < token.len() {
+        let Some(scheme_start) = find_next_url_scheme(token, search_from) else {
+            break;
+        };
+        let Some(candidate_slice) = token.get(scheme_start..) else {
+            break;
+        };
+        let raw_end_rel = scan_url_end(candidate_slice);
+        let Some(raw_candidate) = candidate_slice.get(..raw_end_rel) else {
+            break;
+        };
+        let trimmed_url = trim_trailing_url_punctuation(raw_candidate);
+        if !trimmed_url.is_empty() && trimmed_url.len() <= MAX_ARTIFACT_TARGET_BYTES {
+            if strip_http_scheme_prefix(trimmed_url).is_some() {
+                if is_safe_openable_url(trimmed_url)
+                    && !is_placeholder_url(trimmed_url)
+                    && !has_template_suffix(candidate_slice, raw_end_rel)
+                {
+                    out.push(RawArtifactCandidate {
+                        kind: DiscoveredArtifactKind::Url,
+                        source: DiscoveredArtifactSource::Text,
+                        title: None,
+                        target: DiscoveredArtifactTarget::Url(trimmed_url.to_string()),
+                    });
+                }
+            } else if let Some(path) = file_url_to_renderable_path(trimmed_url)
+                && let Some(kind) = kind_for_renderable_path(&path)
+            {
+                out.push(RawArtifactCandidate {
+                    kind,
+                    source: DiscoveredArtifactSource::Text,
+                    title: None,
+                    target: DiscoveredArtifactTarget::FilePath(path),
+                });
+            }
+        }
+        let advance = raw_end_rel.max(1);
+        search_from = scheme_start.saturating_add(advance);
+    }
+}
+
+/// Detects bare `localhost:<port>[/...]` or `127.0.0.1:<port>[/...]` tokens and normalizes to `http://`.
+fn extract_bare_localhost_url(token: &str) -> Option<String> {
+    if token.contains("://") {
+        return None;
+    }
+    let (trimmed, _, _) = trim_path_wrappers(token, 0)?;
+    let (host, rest) = if let Some(tail) = strip_ascii_prefix_ignore_case(trimmed, "localhost:") {
+        ("localhost", tail)
+    } else {
+        let tail = trimmed.strip_prefix("127.0.0.1:")?;
+        ("127.0.0.1", tail)
+    };
+
+    let raw_end = scan_url_end(rest);
+    let tail = trim_trailing_url_punctuation(rest.get(..raw_end)?);
+    if has_template_suffix(rest, raw_end) {
+        return None;
+    }
+    let port_end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+    let port_str = &tail[..port_end];
+    if port_str.is_empty() || !port_str.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let normalized = format!("http://{host}:{tail}");
+    if normalized.len() <= MAX_ARTIFACT_TARGET_BYTES
+        && is_safe_openable_url(&normalized)
+        && !is_placeholder_url(&normalized)
+    {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
+/// Extracts a renderable local file path from `token`, reusing `selection.rs` wrapper and path classification helpers (`RULE-027`).
+fn extract_renderable_path_from_token(token: &str) -> Option<(String, DiscoveredArtifactKind)> {
+    let raw_slice = if let Some((lhs, rhs)) = token.split_once('=')
+        && !lhs.contains('/')
+    {
+        rhs
+    } else {
+        token
+    };
+    let (trimmed, _, _) = trim_path_wrappers(raw_slice, 0)?;
+    if !is_likely_file_path(trimmed) {
+        return None;
+    }
+    let normalized = normalize_renderable_path_candidate(trimmed)?;
+    let kind = kind_for_renderable_path(&normalized)?;
+    Some((normalized, kind))
+}
+
+/// Normalizes a candidate file path (stripping optional `:line[:col]`), rejecting placeholders, `~otheruser/`, and non-renderable extensions.
+fn normalize_renderable_path_candidate(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ARTIFACT_TARGET_BYTES
+        || trimmed.contains("://")
+        || trimmed.contains("...")
+        || trimmed.contains('\u{2026}')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | '*' | '?' | '"'))
+    {
+        return None;
+    }
+    if trimmed.starts_with('~') && !trimmed.starts_with("~/") {
+        return None;
+    }
+    let (base_path, _) = split_path_line_col_suffix(trimmed);
+    if base_path.is_empty() || !is_renderable_artifact_file(Path::new(base_path)) {
+        return None;
+    }
+    Some(base_path.to_string())
+}
+
+/// Maps a renderable file path's extension to its `DiscoveredArtifactKind`.
+fn kind_for_renderable_path(path: &str) -> Option<DiscoveredArtifactKind> {
+    let ext = Path::new(path).extension().and_then(|val| val.to_str())?;
+    if !is_renderable_file_extension(ext) {
+        return None;
+    }
+    if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
+        Some(DiscoveredArtifactKind::Html)
+    } else if ext.eq_ignore_ascii_case("svg") {
+        Some(DiscoveredArtifactKind::Svg)
+    } else if ext.eq_ignore_ascii_case("pdf") {
+        Some(DiscoveredArtifactKind::Pdf)
+    } else {
+        Some(DiscoveredArtifactKind::Image)
+    }
+}
+
+/// Returns `true` when `slice` immediately continues with `<...>` or `{...}` template syntax at `end_idx`.
+fn has_template_suffix(slice: &str, end_idx: usize) -> bool {
+    slice
+        .get(end_idx..)
+        .and_then(|tail| tail.chars().next())
+        .is_some_and(|ch| matches!(ch, '<' | '{'))
+}
+
+/// Rejects placeholder/template URLs such as `https://...`, `https://example.com/{id}`, or `http://localhost:0`.
+fn is_placeholder_url(url: &str) -> bool {
+    if url.contains("...")
+        || url.contains('\u{2026}')
+        || url.contains('{')
+        || url.contains('}')
+        || url.contains('<')
+        || url.contains('>')
+    {
+        return true;
+    }
+    let Some(rest) = strip_http_scheme_prefix(url) else {
+        return true;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.starts_with('[') {
+        return false;
+    }
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return true;
+    }
+    if let Some(port_str) = port
+        && port_str.parse::<u16>().ok() == Some(0)
+    {
+        return true;
+    }
+    false
+}
+
+/// Computes a stable deduplication key for a normalized target.
+fn compute_dedup_key(target: &DiscoveredArtifactTarget, is_remote_file: bool) -> String {
+    match target {
+        DiscoveredArtifactTarget::Url(url) => normalize_url_dedup_key(url),
+        DiscoveredArtifactTarget::FilePath(path) => {
+            if !is_remote_file
+                && path.starts_with("~/")
+                && let Ok(expanded) = expand_tilde_path(path)
+            {
+                return format!("file:{}", expanded.to_string_lossy());
+            }
+            format!("file:{path}")
+        }
+        DiscoveredArtifactTarget::RemotePull { host } => {
+            format!("pull:{}", host.to_ascii_lowercase())
+        }
+    }
+}
+
+/// Normalizes scheme and host casing plus bare-origin trailing slash so equivalent URLs deduplicate cleanly.
+fn normalize_url_dedup_key(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let scheme = url[..scheme_end].to_ascii_lowercase();
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest[..authority_end].to_ascii_lowercase();
+    let tail = &rest[authority_end..];
+    let normalized_tail = if tail == "/" { "" } else { tail };
+    format!("{scheme}://{authority}{normalized_tail}")
+}
+
+/// Trims control characters and caps display title length to `MAX_ARTIFACT_TITLE_CHARS`.
+fn sanitize_title(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_ARTIFACT_TITLE_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Derives a concise display title when no explicit `📄 Artifact - <title>` header was provided.
+fn derive_default_title(target: &DiscoveredArtifactTarget) -> String {
+    match target {
+        DiscoveredArtifactTarget::Url(url) => {
+            let without_scheme = strip_http_scheme_prefix(url).unwrap_or(url);
+            let trimmed = without_scheme.trim_end_matches('/');
+            let display: String = trimmed.chars().take(MAX_ARTIFACT_TITLE_CHARS).collect();
+            if display.is_empty() {
+                url.clone()
+            } else {
+                display
+            }
+        }
+        DiscoveredArtifactTarget::FilePath(path) => Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| path.clone(), ToOwned::to_owned),
+        DiscoveredArtifactTarget::RemotePull { host } => format!("Remote artifact ({host})"),
+    }
+}
+
+/// Allocation-free exact byte substring search.
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// Allocation-free ASCII case-insensitive byte substring search.
+fn contains_ascii_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_lower))
+}
+
+/// Allocation-free pre-filter scanning for any renderable file extension dot-suffix in `line`.
+fn contains_renderable_extension_hint(line: &[u8]) -> bool {
+    const EXT_HINTS: &[&[u8]] = &[
+        b".html", b".htm", b".svg", b".png", b".jpg", b".jpeg", b".webp", b".gif", b".pdf",
+    ];
+    let mut cursor = 0usize;
+    while let Some(rel_dot) = simd::find_byte(&line[cursor..], b'.') {
+        let dot_pos = cursor + rel_dot;
+        let tail = &line[dot_pos..];
+        if EXT_HINTS
+            .iter()
+            .any(|ext| tail.len() >= ext.len() && tail[..ext.len()].eq_ignore_ascii_case(ext))
+        {
+            return true;
+        }
+        cursor = dot_pos + 1;
+    }
+    false
+}

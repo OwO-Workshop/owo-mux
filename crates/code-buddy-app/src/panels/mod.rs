@@ -17,7 +17,9 @@ use crate::theme;
 
 pub(crate) use ambient_sliver::{AmbientFooterProps, AmbientSliverHost, render_ambient_sliver};
 pub(crate) use artifact_webview::{
-    ArtifactInputAction, ArtifactInputState, ArtifactPanelHost, render_artifact_tab_content,
+    ArtifactInputAction, ArtifactInputState, ArtifactListProps, ArtifactListScope,
+    ArtifactListViewState, ArtifactPanelHost, format_remote_artifact_notice,
+    render_artifact_tab_content,
 };
 pub(crate) use buddies_sliver::{
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
@@ -154,6 +156,8 @@ pub(crate) struct RightDrawerProps<'a> {
     pub(crate) artifact_host: &'a ArtifactPanelHost,
     /// Inline URL / local path input state for the Artifacts tab.
     pub(crate) artifact_input: &'a ArtifactInputState,
+    /// Discovered chat artifacts and filter/tray state for the Artifacts tab and tab pill badge.
+    pub(crate) artifact_list: ArtifactListProps<'a>,
 }
 
 /// Renders the unified collapsible right-hand drawer with a draggable left-edge resize handle
@@ -165,6 +169,7 @@ pub(crate) fn render_right_drawer(
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let tickets_count = props.tickets.cached_grouped.total_count();
+    let active_discovered_count = props.artifact_list.this_session.len();
     let has_active_artifact = props.artifact_host.active_artifact().is_some();
     let tickets_active = props.active_tab == RightDrawerTab::Tickets;
     let artifacts_active = props.active_tab == RightDrawerTab::Artifact;
@@ -173,10 +178,14 @@ pub(crate) fn render_right_drawer(
         RightDrawerTab::Tickets => {
             render_tickets_tab_content(controller, props.tickets, colors, cx).into_any_element()
         }
-        RightDrawerTab::Artifact => {
-            render_artifact_tab_content(props.artifact_host, props.artifact_input, colors, cx)
-                .into_any_element()
-        }
+        RightDrawerTab::Artifact => render_artifact_tab_content(
+            props.artifact_host,
+            props.artifact_input,
+            props.artifact_list,
+            colors,
+            cx,
+        )
+        .into_any_element(),
     };
 
     let resize_handle = div()
@@ -263,7 +272,8 @@ pub(crate) fn render_right_drawer(
                                     "right-drawer-tab-artifacts",
                                     RightDrawerTab::Artifact,
                                     artifacts_active,
-                                    None,
+                                    (active_discovered_count > 0)
+                                        .then_some(active_discovered_count),
                                     has_active_artifact,
                                     colors,
                                     cx,

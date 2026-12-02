@@ -94,7 +94,7 @@ impl fmt::Display for ArtifactError {
             Self::UnsupportedFileType { path } => {
                 write!(
                     f,
-                    "unsupported artifact file type (expected .html or .htm): {}",
+                    "unsupported artifact file type (expected .html, .htm, .svg, .png, .jpg, .jpeg, .webp, .gif, or .pdf): {}",
                     path.display()
                 )
             }
@@ -158,6 +158,19 @@ impl ResolvedArtifact {
             Self::LocalFile { .. } => ArtifactKind::LocalHtmlFile,
             Self::LocalDirectory { .. } => ArtifactKind::LocalHtmlDirectory,
             Self::WasmModule { .. } => ArtifactKind::WasmModuleDirectory,
+        }
+    }
+
+    /// Returns a concise type badge label reflecting the resolved file format (`URL`, `HTML`, `SVG`, `IMG`, `PDF`, `HTML Dir`, or `WASM`).
+    pub fn badge_label(&self) -> &'static str {
+        match self {
+            Self::Url { .. } => "URL",
+            Self::LocalFile {
+                entry_relative_path,
+                ..
+            } => badge_label_for_filename(entry_relative_path),
+            Self::LocalDirectory { .. } => "HTML Dir",
+            Self::WasmModule { .. } => "WASM",
         }
     }
 
@@ -246,7 +259,7 @@ impl ArtifactResolver {
             });
         }
 
-        let path = PathBuf::from(trimmed);
+        let path = expand_tilde_path(trimmed)?;
         let metadata = fs::metadata(&path).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 ArtifactError::PathNotFound { path: path.clone() }
@@ -289,7 +302,7 @@ impl ArtifactResolver {
             });
         }
 
-        let path = PathBuf::from(trimmed);
+        let path = expand_tilde_path(trimmed)?;
         let canonical_path = canonicalize_path(&path)?;
         if canonical_path.is_file() {
             return resolve_canonical_html_file(canonical_path);
@@ -510,6 +523,8 @@ pub fn mime_type_for_path(path: &Path) -> &'static str {
         "image/webp"
     } else if extension.eq_ignore_ascii_case("ico") {
         "image/x-icon"
+    } else if extension.eq_ignore_ascii_case("pdf") {
+        "application/pdf"
     } else if extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md") {
         "text/plain; charset=utf-8"
     } else {
@@ -760,13 +775,13 @@ fn resolve_local_html_file(raw_path: &str) -> Result<ResolvedArtifact, ArtifactE
         return Err(ArtifactError::EmptyInput);
     }
 
-    let path = PathBuf::from(trimmed);
+    let path = expand_tilde_path(trimmed)?;
     let canonical_file = canonicalize_path(&path)?;
     resolve_canonical_html_file(canonical_file)
 }
 
 fn resolve_canonical_html_file(canonical_file: PathBuf) -> Result<ResolvedArtifact, ArtifactError> {
-    if !canonical_file.is_file() || !is_html_file(&canonical_file) {
+    if !canonical_file.is_file() || !is_renderable_artifact_file(&canonical_file) {
         return Err(ArtifactError::UnsupportedFileType {
             path: canonical_file,
         });
@@ -822,7 +837,7 @@ fn validate_directory_with_index(raw_path: &str) -> Result<PathBuf, ArtifactErro
         return Err(ArtifactError::EmptyInput);
     }
 
-    let path = PathBuf::from(trimmed);
+    let path = expand_tilde_path(trimmed)?;
     let canonical_dir = canonicalize_path(&path)?;
     validate_index_inside_directory(&canonical_dir)?;
     Ok(canonical_dir)
@@ -897,12 +912,79 @@ fn canonicalize_asset(candidate: &Path, request_path: &str) -> Result<PathBuf, A
     })
 }
 
-fn is_html_file(path: &Path) -> bool {
+/// Expands a leading `~/` (or bare `~`) path against `$HOME`, rejecting `~otheruser/` paths (`RULE-027`).
+pub fn expand_tilde_path(raw: &str) -> Result<PathBuf, ArtifactError> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    expand_tilde_path_with_home(raw, home.as_deref())
+}
+
+/// Pure testable seam expanding leading `~/` against `home` while rejecting `~otheruser/` (`PROG-039`).
+pub fn expand_tilde_path_with_home(
+    raw: &str,
+    home: Option<&Path>,
+) -> Result<PathBuf, ArtifactError> {
+    if raw == "~" || raw.starts_with("~/") {
+        let Some(home_dir) = home.filter(|dir| !dir.as_os_str().is_empty()) else {
+            return Err(ArtifactError::Io {
+                context: "expand home directory".into(),
+                message: "HOME environment variable is not set".into(),
+            });
+        };
+        if raw == "~" {
+            return Ok(home_dir.to_path_buf());
+        }
+        return Ok(home_dir.join(&raw[2..]));
+    }
+    if raw.starts_with('~') {
+        return Err(ArtifactError::PathTraversal {
+            requested_path: raw.to_string(),
+        });
+    }
+    Ok(PathBuf::from(raw))
+}
+
+/// Returns `true` when `extension` is a single-file format renderable inside the docked Artifact `WKWebView` (`RULE-027`).
+pub fn is_renderable_file_extension(extension: &str) -> bool {
+    extension.eq_ignore_ascii_case("html")
+        || extension.eq_ignore_ascii_case("htm")
+        || extension.eq_ignore_ascii_case("svg")
+        || extension.eq_ignore_ascii_case("png")
+        || extension.eq_ignore_ascii_case("jpg")
+        || extension.eq_ignore_ascii_case("jpeg")
+        || extension.eq_ignore_ascii_case("webp")
+        || extension.eq_ignore_ascii_case("gif")
+        || extension.eq_ignore_ascii_case("pdf")
+}
+
+/// Returns `true` when `path` carries a single-file extension renderable via loopback `ArtifactServer`.
+pub fn is_renderable_artifact_file(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
-        })
+        .is_some_and(is_renderable_file_extension)
+}
+
+/// Maps a local Artifact filename's extension to its short header badge label.
+fn badge_label_for_filename(filename: &str) -> &'static str {
+    let Some(extension) = Path::new(filename)
+        .extension()
+        .and_then(|value| value.to_str())
+    else {
+        return "HTML";
+    };
+    if extension.eq_ignore_ascii_case("svg") {
+        "SVG"
+    } else if extension.eq_ignore_ascii_case("pdf") {
+        "PDF"
+    } else if extension.eq_ignore_ascii_case("png")
+        || extension.eq_ignore_ascii_case("jpg")
+        || extension.eq_ignore_ascii_case("jpeg")
+        || extension.eq_ignore_ascii_case("webp")
+        || extension.eq_ignore_ascii_case("gif")
+    {
+        "IMG"
+    } else {
+        "HTML"
+    }
 }
 
 fn directory_contains_wasm(root_dir: &Path) -> Result<bool, ArtifactError> {
@@ -1061,7 +1143,10 @@ fn strip_matching_quotes(value: &str) -> &str {
     value
 }
 
-fn percent_decode_path(encoded: &str, original_request: &str) -> Result<String, ArtifactError> {
+pub(crate) fn percent_decode_path(
+    encoded: &str,
+    original_request: &str,
+) -> Result<String, ArtifactError> {
     let bytes = encoded.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;

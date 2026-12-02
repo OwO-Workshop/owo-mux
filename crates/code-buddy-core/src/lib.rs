@@ -1,6 +1,7 @@
 //! Pure-Rust domain model, state machine, and port traits for Code Buddy.
 
 mod ambient;
+mod artifact_discovery;
 mod artifacts;
 mod buddies;
 mod control;
@@ -30,10 +31,20 @@ pub use ambient::{
     default_ambient_state_path, fast_sin, load_ambient_state, parse_ambient_state,
     render_ambient_frame, render_ambient_pixel, save_ambient_state_atomic, serialize_ambient_state,
 };
+pub use artifact_discovery::{
+    ArtifactStreamScanner, DiscoveredArtifact, DiscoveredArtifactKind, DiscoveredArtifactSource,
+    DiscoveredArtifactTarget, DiscoveryContext, MAX_ARTIFACTS_PER_SESSION, MAX_STREAM_LINE_BYTES,
+    RawArtifactCandidate, SessionArtifacts, file_url_to_renderable_path,
+    is_renderable_artifact_path_candidate, line_may_contain_artifact,
+    normalize_renderable_artifact_path, parse_osc8_artifact_candidate,
+    resolve_relative_artifact_path, scan_snapshot_wrapped_artifacts,
+};
 pub use artifacts::{
     ArtifactError, ArtifactKind, ArtifactResolver, DEFAULT_ENTRY_FILENAME, DirectoryFingerprint,
     ResolvedArtifact, ResolvedAsset, WebViewBounds, compute_artifact_fingerprint,
-    encode_url_path_segments, is_allowed_navigation_url, mime_type_for_path,
+    encode_url_path_segments, expand_tilde_path, expand_tilde_path_with_home,
+    is_allowed_navigation_url, is_renderable_artifact_file, is_renderable_file_extension,
+    mime_type_for_path,
 };
 pub use buddies::{
     ALARMED_FRAME_DURATION_MS, BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyError,
@@ -128,9 +139,9 @@ pub use session_persistence::{
     serialize_sessions_state, take_matching_persisted_remote,
 };
 pub use state_detector::{
-    FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, OSC_7501_CAPABILITY_RESPONSE, OUTPUT_ACTIVITY_WINDOW_MS,
-    OUTPUT_BURST_THRESHOLD_BYTES, OscSignalScanner, POST_ENTER_GRACE_MS, SILENCE_DEBOUNCE_MS,
-    SessionStateDetector,
+    FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, MAX_OSC8_HYPERLINK_BYTES, OSC_7501_CAPABILITY_RESPONSE,
+    OUTPUT_ACTIVITY_WINDOW_MS, OUTPUT_BURST_THRESHOLD_BYTES, OscSignalScanner, POST_ENTER_GRACE_MS,
+    SILENCE_DEBOUNCE_MS, SessionStateDetector,
 };
 pub use telemetry::{
     FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS, parse_footer_telemetry,
