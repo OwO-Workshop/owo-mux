@@ -26,10 +26,6 @@ const AMBIENT_BAR_TOOLTIP: &str = "Click to change ambient style or hide";
 const AMBIENT_POPOVER_WIDTH_PX: f32 = 224.0;
 /// Vertical gap in logical pixels separating the floating style popover from the 56 px ambient bar bottom hairline.
 const AMBIENT_POPOVER_TOP_GAP_PX: f32 = 6.0;
-/// Height in logical pixels of each stepped translucent fade band beneath the ambient bar (4 × 3 px = 12 px soft terminal edge feather).
-const AMBIENT_FEATHER_STRIP_HEIGHT_PX: f32 = 3.0;
-/// Descending alpha ramp (`0..=255`) for the 4-band soft translucent edge feather cast below the 56 px ambient bar over `#center-terminal-panel`.
-const AMBIENT_FEATHER_BAND_ALPHAS: [u8; 4] = [0x52, 0x34, 0x1A, 0x0A];
 /// Tight downward contact drop-shadow tint beneath `#ambient-wasm-sliver` (`#000000` at 35% opacity).
 const AMBIENT_SHADOW_PRIMARY_RGBA: u32 = 0x0000_0059;
 /// Vertical offset in logical pixels of the primary downward contact shadow beneath `#ambient-wasm-sliver`.
@@ -74,9 +70,9 @@ pub struct AmbientSliverHost {
     last_frame_at_ms: Option<u64>,
     /// Cached BGRA8 GPUI `RenderImage` painted into `#ambient-wasm-sliver`.
     cached_frame: Option<Arc<RenderImage>>,
-    /// Preset that produced `cached_frame`, detecting immediate re-render needs on preset change.
-    cached_preset: Option<AmbientPreset>,
-    /// Superseded `RenderImage`s held until GPUI releases its previous scene-graph clone for safe `cx.drop_image`.
+    /// Tracks whether `cached_frame` was actually presented to GPUI so unpresented frames drop without growing `retired_frames`.
+    cached_frame_presented: bool,
+    /// Superseded presented `RenderImage`s held until GPUI releases its previous scene-graph clone for safe `cx.drop_image`.
     retired_frames: Vec<Arc<RenderImage>>,
 }
 
@@ -92,7 +88,7 @@ impl AmbientSliverHost {
             phase_ms: 0,
             last_frame_at_ms: None,
             cached_frame: None,
-            cached_preset: None,
+            cached_frame_presented: false,
             retired_frames: Vec::new(),
         }
     }
@@ -154,7 +150,6 @@ impl AmbientSliverHost {
         if visible {
             self.last_frame_at_ms = None;
         } else {
-            self.picker_open = false;
             self.close_runtime();
         }
         Ok(())
@@ -162,15 +157,16 @@ impl AmbientSliverHost {
 
     /// Switches the active preset and immediately refreshes the cached frame while visible.
     pub fn set_preset(&mut self, preset: AmbientPreset) {
+        let changed = self.state.preset() != preset;
         self.state.set_preset(preset);
-        if self.state.is_visible() && self.cached_preset != Some(preset) {
+        if self.state.is_visible() && (changed || self.cached_frame.is_none()) {
             self.render_and_store_frame();
         }
     }
 
     /// Cycles forward to the next ambient preset and returns it.
     pub fn next_preset(&mut self) -> AmbientPreset {
-        let next = self.state.next_preset();
+        let next = self.state.preset().next();
         self.set_preset(next);
         next
     }
@@ -178,7 +174,7 @@ impl AmbientSliverHost {
     /// Cycles backward to the previous ambient preset and returns it.
     #[allow(dead_code)]
     pub fn prev_preset(&mut self) -> AmbientPreset {
-        let prev = self.state.prev_preset();
+        let prev = self.state.preset().prev();
         self.set_preset(prev);
         prev
     }
@@ -231,19 +227,14 @@ impl AmbientSliverHost {
         true
     }
 
-    /// Toggles the floating style/hide popover beneath the ambient bar and returns whether it is now open.
-    pub fn toggle_picker(&mut self) -> bool {
-        let desired = !self.is_picker_open();
-        self.set_picker_open(desired);
-        self.is_picker_open()
-    }
-
     /// Retires the cached `RenderImage` and clears transient playback/popover state while retaining persisted settings.
     pub fn close_runtime(&mut self) {
-        if let Some(previous) = self.cached_frame.take() {
+        if let Some(previous) = self.cached_frame.take()
+            && self.cached_frame_presented
+        {
             self.retired_frames.push(previous);
         }
-        self.cached_preset = None;
+        self.cached_frame_presented = false;
         self.last_frame_at_ms = None;
         self.picker_open = false;
     }
@@ -253,7 +244,7 @@ impl AmbientSliverHost {
         if !self.should_animate_now() {
             return None;
         }
-        if self.cached_frame.is_none() || self.cached_preset != Some(self.state.preset()) {
+        if self.cached_frame.is_none() {
             return Some(now_ms);
         }
         let interval_ms = u64::from(AMBIENT_FRAME_INTERVAL_MS);
@@ -263,18 +254,19 @@ impl AmbientSliverHost {
         }
     }
 
-    /// Ensures a `RenderImage` frame is ready for painting when visible without advancing `phase_ms` while paused.
-    pub fn ensure_frame_ready(&mut self, now_ms: u64) {
+    /// Ensures a `RenderImage` frame is ready for painting and marks it presented to GPUI's scene graph.
+    pub fn prepare_frame_for_render(&mut self, now_ms: u64) {
         if !self.state.is_visible() {
             return;
         }
-        if self.cached_frame.is_none() || self.cached_preset != Some(self.state.preset()) {
-            self.render_and_store_frame();
-            if self.should_animate_now() {
-                self.last_frame_at_ms = Some(now_ms);
-            }
-        } else if self.should_animate_now() && self.last_frame_at_ms.is_none() {
+        if !self.prime_initial_frame_if_missing(now_ms)
+            && self.should_animate_now()
+            && self.last_frame_at_ms.is_none()
+        {
             self.last_frame_at_ms = Some(now_ms);
+        }
+        if self.cached_frame.is_some() {
+            self.cached_frame_presented = true;
         }
     }
 
@@ -283,11 +275,7 @@ impl AmbientSliverHost {
         if !self.state.is_visible() {
             return false;
         }
-        if self.cached_frame.is_none() || self.cached_preset != Some(self.state.preset()) {
-            self.render_and_store_frame();
-            if self.should_animate_now() {
-                self.last_frame_at_ms = Some(now_ms);
-            }
+        if self.prime_initial_frame_if_missing(now_ms) {
             return true;
         }
         if !self.should_animate_now() {
@@ -323,16 +311,30 @@ impl AmbientSliverHost {
         droppable
     }
 
-    /// Renders the current `(preset, phase_ms)` into a BGRA8 `RenderImage` and retires the previous texture if present.
+    /// Populates the initial `cached_frame` when missing and anchors `last_frame_at_ms` if animating (`RULE-027`).
+    fn prime_initial_frame_if_missing(&mut self, now_ms: u64) -> bool {
+        if self.cached_frame.is_some() {
+            return false;
+        }
+        self.render_and_store_frame();
+        if self.should_animate_now() {
+            self.last_frame_at_ms = Some(now_ms);
+        }
+        self.cached_frame.is_some()
+    }
+
+    /// Renders the current `(preset, phase_ms)` into a BGRA8 `RenderImage`, retiring the previous frame only if GPUI presented it.
     fn render_and_store_frame(&mut self) {
         let preset = self.state.preset();
         let Some(next_frame) = build_ambient_frame_image(preset, self.phase_ms) else {
             return;
         };
-        if let Some(previous) = self.cached_frame.replace(next_frame) {
+        if let Some(previous) = self.cached_frame.replace(next_frame)
+            && self.cached_frame_presented
+        {
             self.retired_frames.push(previous);
         }
-        self.cached_preset = Some(preset);
+        self.cached_frame_presented = false;
     }
 }
 
@@ -364,11 +366,6 @@ fn build_ambient_frame_image(preset: AmbientPreset, phase_ms: u64) -> Option<Arc
     Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
 }
 
-/// Combines a 24-bit `0xRRGGBB` color with an 8-bit `alpha` into GPUI's `0xRRGGBBAA` `rgba(...)` format.
-const fn rgba_with_alpha(rgb_hex: u32, alpha: u8) -> u32 {
-    ((rgb_hex & 0x00FF_FFFF) << 8) | (alpha as u32)
-}
-
 /// Returns the stable GPUI element identifier for a preset option row inside `#ambient-style-popover`.
 const fn ambient_preset_row_id(preset: AmbientPreset) -> &'static str {
     match preset {
@@ -397,12 +394,12 @@ fn ambient_bar_drop_shadows() -> Vec<BoxShadow> {
     ]
 }
 
-/// Renders the full-width `56 px` native GPUI ambient top bar, its downward drop shadow and soft
-/// translucent bottom edge feather over `#center-terminal-panel`, and the click-to-pick style/hide popover.
+/// Renders the full-width `56 px` native GPUI ambient top bar, its downward drop shadow over
+/// `#center-terminal-panel`, and the click-to-pick style/hide popover.
 ///
-/// Mounted after `#center-terminal-panel` inside `.relative()` `center-column` so the drop shadow,
-/// translucent bottom fade, and anchored popover layer cleanly over the terminal top edge while
-/// leaving pointer events on the fade lip unobstructed.
+/// Mounted after `#center-terminal-panel` inside `.relative().overflow_hidden()` `#center-column`
+/// so the downward `BoxShadow` and anchored popover layer cleanly over the terminal top edge
+/// without bleeding horizontally into neighboring panels.
 pub(crate) fn render_ambient_sliver(
     host: &AmbientSliverHost,
     colors: ThemeColors,
@@ -441,20 +438,6 @@ pub(crate) fn render_ambient_sliver(
                 }),
         );
 
-    let mut feather = div()
-        .id("ambient-bottom-feather")
-        .w_full()
-        .flex()
-        .flex_col();
-    for alpha in AMBIENT_FEATHER_BAND_ALPHAS {
-        feather = feather.child(
-            div()
-                .w_full()
-                .h(px(AMBIENT_FEATHER_STRIP_HEIGHT_PX))
-                .bg(rgba(rgba_with_alpha(colors.bg_window, alpha))),
-        );
-    }
-
     let popover = picker_open.then(|| render_ambient_style_popover(active_preset, colors, cx));
 
     div()
@@ -466,7 +449,6 @@ pub(crate) fn render_ambient_sliver(
         .flex()
         .flex_col()
         .child(bar)
-        .child(feather)
         .when_some(popover, |el, card| {
             el.child(
                 div()
@@ -719,14 +701,15 @@ mod tests {
     }
 
     #[test]
-    fn host_retires_superseded_frames_and_drains_only_unheld_render_images() -> TestResult {
+    fn host_retires_presented_frames_only_and_bounds_retired_queue_when_render_pauses() -> TestResult
+    {
         let interval = u64::from(AMBIENT_FRAME_INTERVAL_MS);
         let mut host = AmbientSliverHost::new(
             AmbientSliverState::new(true, AmbientPreset::AuroraDrift),
             true,
         );
 
-        host.ensure_frame_ready(100);
+        host.prepare_frame_for_render(100);
         let held_first_frame = host
             .current_frame()
             .ok_or("expected initial RenderImage frame")?;
@@ -736,15 +719,26 @@ mod tests {
         assert_eq!(Arc::strong_count(&held_first_frame), 2);
         assert!(host.drain_droppable_frames().is_empty());
 
+        for step in 2..=100 {
+            assert!(host.advance_frame_if_due(100 + interval * step));
+        }
+        assert_eq!(
+            host.retired_frames.len(),
+            1,
+            "unpresented frames during display sleep must not accumulate in retired_frames"
+        );
+
         drop(held_first_frame);
         let drained = host.drain_droppable_frames();
         assert_eq!(drained.len(), 1);
         assert!(host.drain_droppable_frames().is_empty());
 
+        host.prepare_frame_for_render(10_000);
         host.set_preset(AmbientPreset::LavaFlow);
         assert_eq!(host.preset(), AmbientPreset::LavaFlow);
         assert_eq!(host.drain_droppable_frames().len(), 1);
 
+        host.prepare_frame_for_render(10_000);
         host.set_visible(false)?;
         assert!(host.current_frame().is_none());
         assert_eq!(host.drain_droppable_frames().len(), 1);
@@ -752,17 +746,16 @@ mod tests {
     }
 
     #[test]
-    fn picker_popover_toggles_only_when_visible_and_auto_dismisses_on_hide_blur_or_occlusion()
+    fn picker_popover_opens_only_when_visible_and_auto_dismisses_on_hide_blur_or_occlusion()
     -> TestResult {
         let mut host = AmbientSliverHost::new(AmbientSliverState::default(), true);
         assert!(!host.is_picker_open());
-        assert!(!host.toggle_picker());
         assert!(!host.set_picker_open(true));
 
         assert!(host.toggle_visible()?);
-        assert!(host.toggle_picker());
+        assert!(host.set_picker_open(true));
         assert!(host.is_picker_open());
-        assert!(!host.toggle_picker());
+        assert!(host.set_picker_open(false));
         assert!(!host.is_picker_open());
 
         assert!(host.set_picker_open(true));
@@ -775,7 +768,7 @@ mod tests {
 
         host.set_occluded(true);
         assert!(!host.is_picker_open());
-        assert!(!host.toggle_picker());
+        assert!(!host.set_picker_open(true));
         host.set_occluded(false);
         assert!(!host.is_picker_open());
 
@@ -791,9 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn rgba_with_alpha_packs_rgb_and_alpha_and_preset_row_ids_are_unique() {
-        assert_eq!(rgba_with_alpha(0x000B_1020, 0x52), 0x0B10_2052);
-        assert_eq!(rgba_with_alpha(0xFFFF_FFFF, 0x0A), 0xFFFF_FF0A);
+    fn preset_row_ids_are_unique_across_all_ambient_presets() {
         let ids: Vec<&str> = AmbientPreset::ALL
             .iter()
             .map(|preset| ambient_preset_row_id(*preset))

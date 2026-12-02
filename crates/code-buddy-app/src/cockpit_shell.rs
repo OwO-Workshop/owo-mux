@@ -2641,6 +2641,7 @@ impl CockpitShell {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
+        self.ambient_sliver.set_picker_open(false);
         match result {
             Ok(_) => {
                 if let Some(next_number) = self.next_session_label_number.checked_add(1) {
@@ -2688,6 +2689,7 @@ impl CockpitShell {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
+        self.ambient_sliver.set_picker_open(false);
         let was_active = self.runtime.controller().active_session_id() == Some(session_id);
         let close_result = self.runtime.close_session(session_id);
         let removed_from_controller = self.runtime.controller().session(session_id).is_none();
@@ -3115,6 +3117,7 @@ impl CockpitShell {
     fn sync_right_drawer_side_effects(&mut self, cx: &mut Context<Self>) {
         self.right_drawer_resize.end_drag();
         self.buddy_picker = None;
+        self.ambient_sliver.set_picker_open(false);
         let controller = self.runtime.controller();
         let artifact_visible = controller.is_panel_visible(PanelSlot::Artifact);
         let tickets_visible = controller.is_panel_visible(PanelSlot::Tickets);
@@ -3160,6 +3163,7 @@ impl CockpitShell {
         );
         self.artifact_input.blur();
         self.terminal_selection.dismiss_context_menu();
+        self.ambient_sliver.set_picker_open(false);
         self.artifact_panel.invalidate_bounds();
         self.persist_sessions_now();
         self.reschedule_deadline_timer(cx);
@@ -4852,13 +4856,12 @@ impl CockpitShell {
 
     /// Toggles the floating ambient style picker and hide popover anchored beneath `#ambient-wasm-sliver`.
     pub(crate) fn toggle_ambient_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_open = !self.ambient_sliver.is_picker_open();
         self.artifact_input.blur();
-        self.sidebar_rename = None;
-        self.sidebar_context_menu = None;
-        self.buddy_picker = None;
-        self.keep_alive_popover_open = false;
-        self.terminal_selection.dismiss_context_menu();
-        let _opened = self.ambient_sliver.toggle_picker();
+        self.dismiss_transient_overlays();
+        if next_open {
+            let _ = self.ambient_sliver.set_picker_open(true);
+        }
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -5800,6 +5803,7 @@ impl CockpitShell {
         self.focus_handle.focus(window);
         self.keep_alive_popover_open = false;
         self.buddy_picker = None;
+        self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.end_drag();
         self.terminal_selection.dismiss_context_menu();
 
@@ -6051,15 +6055,24 @@ impl CockpitShell {
             cx.notify();
         }
 
-        if should_dismiss_ambient_picker_on_key(
-            self.ambient_sliver.is_picker_open(),
-            keystroke.key.as_str(),
-            to_key_modifiers(modifiers),
-        ) {
-            self.ambient_sliver.set_picker_open(false);
-            cx.stop_propagation();
-            cx.notify();
-            return;
+        if self.ambient_sliver.is_picker_open() {
+            match route_floating_picker_key(
+                true,
+                keystroke.key.as_str(),
+                to_key_modifiers(modifiers),
+            ) {
+                BuddyPickerKeyOutcome::Dismissed => {
+                    self.ambient_sliver.set_picker_open(false);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                BuddyPickerKeyOutcome::Consumed => {
+                    cx.stop_propagation();
+                    return;
+                }
+                BuddyPickerKeyOutcome::PassThrough => {}
+            }
         }
 
         if self.sidebar_context_menu.is_some()
@@ -6981,7 +6994,7 @@ impl CockpitShell {
         self.command_palette.is_some() || self.kanban_modal.is_visible()
     }
 
-    /// Hides or restores docked native `WKWebView`s (`AmbientSliverHost` and `ArtifactPanelHost`)
+    /// Pauses the native ambient bar and hides/restores the docked Artifact `WKWebView`
     /// non-destructively whenever a full-window modal overlay opens or closes (`RULE-027`).
     pub(crate) fn sync_modal_webview_occlusion(&mut self) {
         let occluded = self.has_open_modal_overlay();
@@ -7017,7 +7030,7 @@ impl CockpitShell {
         }
     }
 
-    /// Smoothly zooms the 4-column Tickets Kanban board out from the Tickets drawer, occluding both native `WKWebView`s.
+    /// Smoothly zooms the 4-column Tickets Kanban board out from the Tickets drawer, pausing the ambient bar and occluding the Artifact `WKWebView`.
     pub(crate) fn open_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.runtime.cancel_pending_prompt_edits();
         self.command_palette = None;
@@ -8153,7 +8166,7 @@ impl Render for CockpitShell {
         if kanban_finished_closing {
             self.reschedule_deadline_timer(cx);
         }
-        self.ambient_sliver.ensure_frame_ready(now_ms);
+        self.ambient_sliver.prepare_frame_for_render(now_ms);
         for retired in self.ambient_sliver.drain_droppable_frames() {
             cx.drop_image(retired, Some(window));
         }
@@ -8381,6 +8394,7 @@ impl Render for CockpitShell {
                 div()
                     .id("center-column")
                     .relative()
+                    .overflow_hidden()
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -8898,20 +8912,6 @@ fn is_refresh_tickets_shortcut(
     tickets_visible && !text_or_launcher_active
 }
 
-/// Returns `true` when an unmodified `Escape` press should dismiss the open ambient style/hide popover.
-fn should_dismiss_ambient_picker_on_key(
-    picker_open: bool,
-    key: &str,
-    modifiers: KeyModifiers,
-) -> bool {
-    picker_open
-        && !modifiers.platform
-        && !modifiers.control
-        && !modifiers.alt
-        && !modifiers.shift
-        && key == "escape"
-}
-
 /// Computes the exact earliest next wakeup deadline across Buddy animation frames, ambient bar frames, runtime silence/telemetry timers,
 /// debounced session saves, active Keep Alive probes, Tickets status/auto-refresh deadlines, and the 0.5 Hz idle `UiHeartbeat` ceiling.
 fn compute_next_shell_deadline_ms(
@@ -9256,6 +9256,23 @@ enum BuddyPickerKeyOutcome {
     PassThrough,
 }
 
+/// Routes keyboard input while a floating picker popover (`buddy_picker` or `#ambient-style-popover`) is open:
+/// dismisses on unmodified `Escape`, lets `Cmd` shortcuts pass through, and consumes other keys so they never leak to a PTY (`RULE-027`).
+fn route_floating_picker_key(
+    is_open: bool,
+    key: &str,
+    modifiers: KeyModifiers,
+) -> BuddyPickerKeyOutcome {
+    if !is_open || modifiers.platform {
+        return BuddyPickerKeyOutcome::PassThrough;
+    }
+    if !modifiers.control && !modifiers.alt && !modifiers.shift && key == "escape" {
+        BuddyPickerKeyOutcome::Dismissed
+    } else {
+        BuddyPickerKeyOutcome::Consumed
+    }
+}
+
 /// Handles keyboard input while `buddy_picker` is open: dismisses on unmodified `Escape`,
 /// lets `Cmd` shortcuts pass through, and consumes other keystrokes so they never leak to a PTY.
 fn handle_buddy_picker_key(
@@ -9263,15 +9280,11 @@ fn handle_buddy_picker_key(
     key: &str,
     modifiers: KeyModifiers,
 ) -> BuddyPickerKeyOutcome {
-    if buddy_picker.is_none() || modifiers.platform {
-        return BuddyPickerKeyOutcome::PassThrough;
-    }
-    if !modifiers.control && !modifiers.alt && !modifiers.shift && key == "escape" {
+    let outcome = route_floating_picker_key(buddy_picker.is_some(), key, modifiers);
+    if outcome == BuddyPickerKeyOutcome::Dismissed {
         *buddy_picker = None;
-        BuddyPickerKeyOutcome::Dismissed
-    } else {
-        BuddyPickerKeyOutcome::Consumed
     }
+    outcome
 }
 
 /// Applies `direction` to `runtime`, focusing the previous or next Session with wraparound.
@@ -10249,24 +10262,40 @@ mod tests {
     }
 
     #[test]
-    fn ambient_picker_key_handler_dismisses_only_on_unmodified_escape() {
+    fn ambient_picker_key_handler_dismisses_on_escape_blocks_pty_typing_and_passes_cmd_shortcuts() {
         let plain = key_modifiers(false, false, false, false);
         let cmd_only = key_modifiers(true, false, false, false);
         let cmd_shift = key_modifiers(true, false, false, true);
         let shift_only = key_modifiers(false, false, false, true);
 
-        assert!(should_dismiss_ambient_picker_on_key(true, "escape", plain));
-        assert!(!should_dismiss_ambient_picker_on_key(
-            false, "escape", plain
-        ));
-        assert!(!should_dismiss_ambient_picker_on_key(
-            true, "escape", cmd_only
-        ));
-        assert!(!should_dismiss_ambient_picker_on_key(
-            true, "escape", shift_only
-        ));
-        assert!(!should_dismiss_ambient_picker_on_key(true, "v", cmd_shift));
-        assert!(!should_dismiss_ambient_picker_on_key(true, "a", plain));
+        assert_eq!(
+            route_floating_picker_key(true, "escape", plain),
+            BuddyPickerKeyOutcome::Dismissed
+        );
+        assert_eq!(
+            route_floating_picker_key(false, "escape", plain),
+            BuddyPickerKeyOutcome::PassThrough
+        );
+        assert_eq!(
+            route_floating_picker_key(true, "escape", cmd_only),
+            BuddyPickerKeyOutcome::PassThrough
+        );
+        assert_eq!(
+            route_floating_picker_key(true, "v", cmd_shift),
+            BuddyPickerKeyOutcome::PassThrough
+        );
+        assert_eq!(
+            route_floating_picker_key(true, "escape", shift_only),
+            BuddyPickerKeyOutcome::Consumed
+        );
+        assert_eq!(
+            route_floating_picker_key(true, "backspace", plain),
+            BuddyPickerKeyOutcome::Consumed
+        );
+        assert_eq!(
+            route_floating_picker_key(true, "a", plain),
+            BuddyPickerKeyOutcome::Consumed
+        );
     }
 
     #[test]
