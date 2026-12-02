@@ -24,6 +24,8 @@ use code_buddy_core::{
     validate_unix_socket_path, validate_wasm_panel_id,
 };
 
+use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
+
 /// Strict POSIX directory permissions for the control socket's dedicated parent folder (`rwx------`).
 const CONTROL_DIR_MODE: u32 = 0o700;
 /// Strict POSIX file permissions for `control.sock` (`rw-------`, user-only).
@@ -2064,6 +2066,7 @@ fn accept_loop(
     active_clients: Arc<AtomicUsize>,
     health_overflow_clients: Arc<AtomicUsize>,
 ) {
+    apply_thread_qos(ThreadQosClass::Utility);
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _addr)) => {
@@ -2079,6 +2082,7 @@ fn accept_loop(
                     let spawn_result = thread::Builder::new()
                         .name("code-buddy-control-client".into())
                         .spawn(move || {
+                            apply_thread_qos(ThreadQosClass::Utility);
                             let _guard = slot_guard;
                             handle_client_stream(
                                 stream,
@@ -2105,6 +2109,7 @@ fn accept_loop(
                     let spawn_result = thread::Builder::new()
                         .name("code-buddy-health-overflow".into())
                         .spawn(move || {
+                            apply_thread_qos(ThreadQosClass::Utility);
                             let _guard = overflow_guard;
                             handle_health_overflow_stream(
                                 stream,

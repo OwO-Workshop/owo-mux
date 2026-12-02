@@ -138,23 +138,30 @@ impl PowerAssertion for MacOsPowerAssertion {
     }
 
     fn probe_environment(&self) -> Result<PowerEnvironment, CoreError> {
-        #[cfg(target_os = "macos")]
-        {
-            let source = macos_ffi::probe_power_source()?;
-            let external_display_connected = macos_ffi::probe_external_display_connected()?;
-            Ok(PowerEnvironment {
-                source,
-                external_display_connected,
-            })
-        }
+        probe_macos_power_environment()
+    }
+}
 
-        #[cfg(not(target_os = "macos"))]
-        {
-            Err(CoreError::backend(
-                "probe_environment",
-                "MacOsPowerAssertion is only supported on macOS",
-            ))
-        }
+/// Probes live macOS AC/battery power source and external display status via IOKit and CoreGraphics.
+///
+/// Safe to invoke from a background `QOS_CLASS_UTILITY` worker thread so Mach IPC never blocks GPUI frames.
+pub fn probe_macos_power_environment() -> Result<PowerEnvironment, CoreError> {
+    #[cfg(target_os = "macos")]
+    {
+        let source = macos_ffi::probe_power_source()?;
+        let external_display_connected = macos_ffi::probe_external_display_connected()?;
+        Ok(PowerEnvironment {
+            source,
+            external_display_connected,
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(CoreError::backend(
+            "probe_environment",
+            "MacOsPowerAssertion is only supported on macOS",
+        ))
     }
 }
 
@@ -251,6 +258,7 @@ mod macos_ffi {
     struct OwnedCfRef(CFTypeRef);
 
     impl OwnedCfRef {
+        /// Wraps a newly created CoreFoundation object pointer, failing if `ptr` is null.
         fn from_raw(ptr: CFTypeRef, context: &str) -> Result<Self, CoreError> {
             if ptr.is_null() {
                 return Err(CoreError::backend(
@@ -261,6 +269,7 @@ mod macos_ffi {
             Ok(Self(ptr))
         }
 
+        /// Returns the borrowed raw `CFTypeRef` for FFI calls without transferring ownership.
         fn as_raw(&self) -> CFTypeRef {
             self.0
         }
@@ -275,6 +284,7 @@ mod macos_ffi {
         }
     }
 
+    /// Allocates an owned UTF-8 `CFStringRef` copy of `text`, failing if length overflows `CFIndex` or allocation returns null.
     fn create_cf_string(text: &str, context: &str) -> Result<OwnedCfRef, CoreError> {
         let len = isize::try_from(text.len())
             .map_err(|_| CoreError::backend(context, "string length exceeds CFIndex range"))?;
@@ -291,6 +301,7 @@ mod macos_ffi {
         OwnedCfRef::from_raw(raw, context)
     }
 
+    /// Truncates `input` on a valid UTF-8 character boundary so its byte length never exceeds `max_bytes`.
     fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
         if input.len() <= max_bytes {
             return input;
@@ -302,6 +313,7 @@ mod macos_ffi {
         &input[..cutoff]
     }
 
+    /// Acquires an unprivileged IOKit `PreventUserIdleSystemSleep` assertion and returns its numeric handle.
     pub(super) fn create_idle_sleep_assertion(reason: &str) -> Result<u32, CoreError> {
         let assertion_type = create_cf_string(
             IOPM_ASSERT_PREVENT_USER_IDLE_SYSTEM_SLEEP,
@@ -339,6 +351,7 @@ mod macos_ffi {
         Ok(assertion_id)
     }
 
+    /// Releases a previously acquired IOKit power assertion, treating `kIOReturnNotFound` as already released.
     pub(super) fn release_assertion(assertion_id: u32) -> Result<(), CoreError> {
         // SAFETY: `assertion_id` was returned by `IOPMAssertionCreateWithDescription` and tracked as active.
         let status = unsafe { IOPMAssertionRelease(assertion_id) };
@@ -353,6 +366,7 @@ mod macos_ffi {
         ))
     }
 
+    /// Queries IOKit's active power source (`Ac`, `Battery`, `Ups`, or `Unknown`).
     pub(super) fn probe_power_source() -> Result<PowerSource, CoreError> {
         // SAFETY: `IOPSCopyPowerSourcesInfo` takes no arguments and returns an owned CFTypeRef or null on failure.
         let raw_snapshot = unsafe { IOPSCopyPowerSourcesInfo() };
@@ -400,6 +414,7 @@ mod macos_ffi {
         })
     }
 
+    /// Queries CoreGraphics online displays and returns `true` when at least one non-builtin display is active.
     pub(super) fn probe_external_display_connected() -> Result<bool, CoreError> {
         let mut display_count: u32 = 0;
         // SAFETY: Passing `max_displays = 0` and a null output pointer queries the online display count per `CGDirectDisplay.h`.

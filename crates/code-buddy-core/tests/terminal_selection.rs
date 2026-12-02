@@ -2,10 +2,12 @@
 
 use code_buddy_core::{
     CellGlyph, CockpitRuntime, CoreError, Host, HostId, MAX_OSC52_CLIPBOARD_BYTES,
-    SimSessionBackend, SimTerminalBackend, TerminalBackend, TerminalCell, TerminalCellPoint,
-    TerminalCellStyle, TerminalCursor, TerminalEvent, TerminalGridGeometry, TerminalPalette,
-    TerminalRowMeta, TerminalSelection, TerminalSelectionMode, TerminalSize, TerminalSnapshot,
-    extract_selected_text, hit_test_terminal_cell,
+    SimSessionBackend, SimTerminalBackend, SmartCopyTarget, TerminalBackend, TerminalCell,
+    TerminalCellPoint, TerminalCellStyle, TerminalCursor, TerminalEvent, TerminalGridGeometry,
+    TerminalPalette, TerminalRowMeta, TerminalScroll, TerminalSelection, TerminalSelectionMode,
+    TerminalSize, TerminalSnapshot, extract_logical_line_at, extract_selected_text,
+    extract_smart_target_at, extract_word_at, hit_test_terminal_cell, is_safe_openable_url,
+    resolve_smart_copy_target,
 };
 
 fn make_snapshot_from_rows(rows: Vec<(&str, bool)>, cols: usize) -> TerminalSnapshot {
@@ -555,6 +557,392 @@ fn cockpit_runtime_only_accepts_osc52_clipboard_writes_from_effectively_focused_
     runtime.pump_events_at(250)?;
     runtime.focus_session(session_a)?;
     assert_eq!(runtime.take_pending_clipboard_write(), None);
+
+    Ok(())
+}
+
+#[test]
+fn smart_copy_extractors_extract_word_and_logical_line_across_soft_wraps_and_bounds() {
+    let snapshot = make_snapshot_from_rows(
+        vec![
+            ("alpha beta", true),
+            (" gamma_42 ", false),
+            ("", false),
+            ("hi   ok", false),
+        ],
+        10,
+    );
+
+    assert_eq!(
+        extract_word_at(&snapshot, TerminalCellPoint { col: 1, row: 0 }).as_deref(),
+        Some("alpha")
+    );
+    assert_eq!(
+        extract_word_at(&snapshot, TerminalCellPoint { col: 3, row: 1 }).as_deref(),
+        Some("gamma_42")
+    );
+    assert_eq!(
+        extract_word_at(&snapshot, TerminalCellPoint { col: 3, row: 3 }),
+        None
+    );
+    assert_eq!(
+        extract_word_at(&snapshot, TerminalCellPoint { col: 0, row: 2 }),
+        None
+    );
+    assert_eq!(
+        extract_word_at(&snapshot, TerminalCellPoint { col: 99, row: 0 }),
+        None
+    );
+    assert_eq!(
+        extract_word_at(&snapshot, TerminalCellPoint { col: 0, row: 99 }),
+        None
+    );
+
+    assert_eq!(
+        extract_logical_line_at(&snapshot, TerminalCellPoint { col: 0, row: 0 }).as_deref(),
+        Some("alpha beta gamma_42")
+    );
+    assert_eq!(
+        extract_logical_line_at(&snapshot, TerminalCellPoint { col: 5, row: 1 }).as_deref(),
+        Some("alpha beta gamma_42")
+    );
+    assert_eq!(
+        extract_logical_line_at(&snapshot, TerminalCellPoint { col: 0, row: 2 }),
+        None
+    );
+    assert_eq!(
+        extract_logical_line_at(&snapshot, TerminalCellPoint { col: 0, row: 99 }),
+        None
+    );
+
+    let wrapped_word_snapshot =
+        make_snapshot_from_rows(vec![("ok alpha_w", true), ("rap_42 end", false)], 10);
+    assert_eq!(
+        extract_word_at(&wrapped_word_snapshot, TerminalCellPoint { col: 5, row: 0 }).as_deref(),
+        Some("alpha_wrap_42")
+    );
+    assert_eq!(
+        extract_word_at(&wrapped_word_snapshot, TerminalCellPoint { col: 2, row: 1 }).as_deref(),
+        Some("alpha_wrap_42")
+    );
+
+    let cjk_snapshot = TerminalSnapshot {
+        cols: 6,
+        rows: 1,
+        cells: vec![
+            TerminalCell {
+                glyph: CellGlyph::from_char('a'),
+                style: TerminalCellStyle::default(),
+                display_width: 1,
+                ..TerminalCell::blank()
+            },
+            TerminalCell {
+                glyph: CellGlyph::from_char('漢'),
+                style: TerminalCellStyle::default(),
+                display_width: 2,
+                ..TerminalCell::blank()
+            },
+            TerminalCell {
+                glyph: CellGlyph::EMPTY,
+                style: TerminalCellStyle::default(),
+                display_width: 0,
+                ..TerminalCell::blank()
+            },
+            TerminalCell {
+                glyph: CellGlyph::from_char('z'),
+                style: TerminalCellStyle::default(),
+                display_width: 1,
+                ..TerminalCell::blank()
+            },
+            TerminalCell::blank(),
+            TerminalCell::blank(),
+        ],
+        row_meta: vec![TerminalRowMeta::default()],
+        graphemes: Vec::new(),
+        cursor: TerminalCursor {
+            col: 0,
+            row: 0,
+            visible: true,
+        },
+        palette: TerminalPalette::default(),
+    };
+    assert_eq!(
+        extract_word_at(&cjk_snapshot, TerminalCellPoint { col: 2, row: 0 }).as_deref(),
+        Some("a漢z")
+    );
+}
+
+#[test]
+fn smart_copy_target_detects_urls_paths_osc8_priority_and_rejects_false_positives() {
+    let url_snapshot = make_snapshot_from_rows(
+        vec![
+            ("see (https://example.com/a?x=1&y=2).", false),
+            (
+                "[docs](https://en.wikipedia.org/wiki/Rust_(lang)), ok",
+                false,
+            ),
+            ("open file:///Users/dev/report.html;", false),
+        ],
+        54,
+    );
+    let wrapped_url_snapshot = make_snapshot_from_rows(
+        vec![("go https://wrap", true), ("ped.dev/path/1 ok", false)],
+        15,
+    );
+
+    assert_eq!(
+        extract_smart_target_at(&url_snapshot, TerminalCellPoint { col: 10, row: 0 }),
+        Some(SmartCopyTarget::Url(
+            "https://example.com/a?x=1&y=2".to_string()
+        ))
+    );
+    assert_eq!(
+        extract_smart_target_at(&url_snapshot, TerminalCellPoint { col: 15, row: 1 }),
+        Some(SmartCopyTarget::Url(
+            "https://en.wikipedia.org/wiki/Rust_(lang)".to_string()
+        ))
+    );
+    assert_eq!(
+        extract_smart_target_at(&url_snapshot, TerminalCellPoint { col: 2, row: 1 }),
+        None
+    );
+    assert_eq!(
+        extract_smart_target_at(&url_snapshot, TerminalCellPoint { col: 10, row: 2 }),
+        Some(SmartCopyTarget::Url(
+            "file:///Users/dev/report.html".to_string()
+        ))
+    );
+    assert_eq!(
+        extract_smart_target_at(&wrapped_url_snapshot, TerminalCellPoint { col: 2, row: 1 }),
+        Some(SmartCopyTarget::Url(
+            "https://wrapped.dev/path/1".to_string()
+        ))
+    );
+
+    let path_snapshot = make_snapshot_from_rows(
+        vec![
+            ("at \"crates/code-buddy-core/src/selection.rs:42\",", false),
+            ("run ./scripts/ci.sh or ~/Documents/notes.md.", false),
+            ("edit /etc/hosts and lib.rs:10:5 --cfg=../Cargo.toml", false),
+            (
+                "ratio 12/12 date 2026/12/01 opt yes/no time 12:34 //x",
+                false,
+            ),
+            ("click here", false),
+        ],
+        54,
+    );
+
+    assert_eq!(
+        extract_smart_target_at(&path_snapshot, TerminalCellPoint { col: 15, row: 0 }),
+        Some(SmartCopyTarget::Path(
+            "crates/code-buddy-core/src/selection.rs:42".to_string()
+        ))
+    );
+    assert_eq!(
+        extract_smart_target_at(&path_snapshot, TerminalCellPoint { col: 8, row: 1 }),
+        Some(SmartCopyTarget::Path("./scripts/ci.sh".to_string()))
+    );
+    assert_eq!(
+        extract_smart_target_at(&path_snapshot, TerminalCellPoint { col: 28, row: 1 }),
+        Some(SmartCopyTarget::Path("~/Documents/notes.md".to_string()))
+    );
+    assert_eq!(
+        extract_smart_target_at(&path_snapshot, TerminalCellPoint { col: 8, row: 2 }),
+        Some(SmartCopyTarget::Path("/etc/hosts".to_string()))
+    );
+    assert_eq!(
+        extract_smart_target_at(&path_snapshot, TerminalCellPoint { col: 23, row: 2 }),
+        Some(SmartCopyTarget::Path("lib.rs:10:5".to_string()))
+    );
+    assert_eq!(
+        extract_smart_target_at(&path_snapshot, TerminalCellPoint { col: 42, row: 2 }),
+        Some(SmartCopyTarget::Path("../Cargo.toml".to_string()))
+    );
+    assert_eq!(
+        extract_smart_target_at(&path_snapshot, TerminalCellPoint { col: 34, row: 2 }),
+        None
+    );
+
+    for col in [7u16, 20, 35, 46, 51] {
+        assert_eq!(
+            extract_smart_target_at(&path_snapshot, TerminalCellPoint { col, row: 3 }),
+            None,
+            "unexpected path match at col {col}"
+        );
+    }
+
+    let edge_snapshot = make_snapshot_from_rows(
+        vec![
+            ("ip 127.0.0.1:8080 proto HTTP/1.1 frac 12/31.5", false),
+            ("path=\"/etc/hosts\" real /tmp/a=b/foo.rs ok", false),
+            ("nothttp://example.com my_file:///etc/passwd", false),
+            (
+                "http://(https://example.com) ~/日本語 /tmp/メモ.md:10",
+                false,
+            ),
+        ],
+        54,
+    );
+    for col in [5u16, 26, 40] {
+        assert_eq!(
+            extract_smart_target_at(&edge_snapshot, TerminalCellPoint { col, row: 0 }),
+            None,
+            "unexpected false positive on row 0 col {col}"
+        );
+    }
+    assert_eq!(
+        extract_smart_target_at(&edge_snapshot, TerminalCellPoint { col: 1, row: 1 }),
+        None
+    );
+    assert_eq!(
+        extract_smart_target_at(&edge_snapshot, TerminalCellPoint { col: 8, row: 1 }),
+        Some(SmartCopyTarget::Path("/etc/hosts".to_string()))
+    );
+    assert_eq!(
+        extract_smart_target_at(&edge_snapshot, TerminalCellPoint { col: 34, row: 1 }),
+        Some(SmartCopyTarget::Path("/tmp/a=b/foo.rs".to_string()))
+    );
+    assert_eq!(
+        extract_smart_target_at(&edge_snapshot, TerminalCellPoint { col: 10, row: 2 }),
+        None
+    );
+    assert_eq!(
+        extract_smart_target_at(&edge_snapshot, TerminalCellPoint { col: 30, row: 2 }),
+        None
+    );
+    assert_eq!(
+        extract_smart_target_at(&edge_snapshot, TerminalCellPoint { col: 14, row: 3 }),
+        Some(SmartCopyTarget::Url("https://example.com".to_string()))
+    );
+    assert_eq!(
+        extract_smart_target_at(&edge_snapshot, TerminalCellPoint { col: 31, row: 3 }),
+        Some(SmartCopyTarget::Path("~/日本語".to_string()))
+    );
+    assert_eq!(
+        extract_smart_target_at(&edge_snapshot, TerminalCellPoint { col: 40, row: 3 }),
+        Some(SmartCopyTarget::Path("/tmp/メモ.md:10".to_string()))
+    );
+
+    assert_eq!(
+        resolve_smart_copy_target(
+            &path_snapshot,
+            TerminalCellPoint { col: 1, row: 4 },
+            Some("https://github.com/constdecimalserrno/code-buddy/issues/48"),
+        ),
+        Some(SmartCopyTarget::Url(
+            "https://github.com/constdecimalserrno/code-buddy/issues/48".to_string()
+        ))
+    );
+    assert_eq!(
+        resolve_smart_copy_target(
+            &path_snapshot,
+            TerminalCellPoint { col: 15, row: 0 },
+            Some("   \n\x07 "),
+        ),
+        Some(SmartCopyTarget::Path(
+            "crates/code-buddy-core/src/selection.rs:42".to_string()
+        ))
+    );
+
+    assert!(is_safe_openable_url("https://example.com/a?b=1"));
+    assert!(is_safe_openable_url("http://127.0.0.1:8080/health"));
+    assert!(is_safe_openable_url("https://[::1]:8080/health"));
+    assert!(is_safe_openable_url("HTTPS://Example.ORG"));
+    assert!(!is_safe_openable_url("file:///Users/dev/report.html"));
+    assert!(!is_safe_openable_url("javascript:alert(1)"));
+    assert!(!is_safe_openable_url("ssh://mini"));
+    assert!(!is_safe_openable_url("https://"));
+    assert!(!is_safe_openable_url("http:///no-host"));
+    assert!(!is_safe_openable_url("https://\\"));
+    assert!(!is_safe_openable_url("https://[::1"));
+    assert!(!is_safe_openable_url("https://[]:80"));
+    assert!(!is_safe_openable_url("https://example.com:notaport"));
+    assert!(!is_safe_openable_url("https://..."));
+    assert!(!is_safe_openable_url("https://example.com/\"q\""));
+    assert!(!is_safe_openable_url("https://example.com/bad path"));
+    assert!(!is_safe_openable_url("https://example.com/\x1b]0;x"));
+}
+
+#[test]
+fn cockpit_runtime_delegates_active_hyperlink_and_output_block_queries() -> Result<(), CoreError> {
+    struct SmartCopyTestBackend {
+        inner: SimTerminalBackend,
+    }
+
+    impl TerminalBackend for SmartCopyTestBackend {
+        fn feed_bytes(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
+            self.inner.feed_bytes(bytes)
+        }
+        fn resize(&mut self, size: TerminalSize) -> Result<(), CoreError> {
+            self.inner.resize(size)
+        }
+        fn size(&self) -> TerminalSize {
+            self.inner.size()
+        }
+        fn snapshot(&mut self) -> Result<TerminalSnapshot, CoreError> {
+            self.inner.snapshot()
+        }
+        fn scroll_viewport(&mut self, scroll: TerminalScroll) -> Result<(), CoreError> {
+            self.inner.scroll_viewport(scroll)
+        }
+        fn drain_events(&mut self) -> Vec<TerminalEvent> {
+            self.inner.drain_events()
+        }
+        fn bracketed_paste_enabled(&self) -> Result<bool, CoreError> {
+            self.inner.bracketed_paste_enabled()
+        }
+        fn application_cursor_keys_enabled(&self) -> Result<bool, CoreError> {
+            self.inner.application_cursor_keys_enabled()
+        }
+        fn focus_reporting_enabled(&self) -> Result<bool, CoreError> {
+            self.inner.focus_reporting_enabled()
+        }
+        fn hyperlink_at(&self, col: u16, row: u16) -> Result<Option<String>, CoreError> {
+            if (col, row) == (2, 1) {
+                Ok(Some("https://example.com/osc8".to_string()))
+            } else {
+                Ok(None)
+            }
+        }
+        fn output_block_at(&self, row: Option<u16>) -> Result<Option<String>, CoreError> {
+            match row {
+                Some(0) | None => Ok(Some("line 1\nline 2".to_string())),
+                Some(_) => Ok(None),
+            }
+        }
+    }
+
+    let host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let size = TerminalSize::new(40, 10, 8, 16)?;
+    let mut runtime = CockpitRuntime::new(host, SimSessionBackend::new(), size, |sz| {
+        Ok(SmartCopyTestBackend {
+            inner: SimTerminalBackend::new(sz),
+        })
+    });
+
+    assert_eq!(runtime.active_hyperlink_at(2, 1)?, None);
+    assert_eq!(runtime.active_output_block_at(None)?, None);
+
+    runtime.spawn_local_session("shell 1".into(), None)?;
+    assert_eq!(
+        runtime.active_hyperlink_at(2, 1)?.as_deref(),
+        Some("https://example.com/osc8")
+    );
+    assert_eq!(runtime.active_hyperlink_at(0, 0)?, None);
+    assert_eq!(
+        runtime.active_output_block_at(Some(0))?.as_deref(),
+        Some("line 1\nline 2")
+    );
+    assert_eq!(
+        runtime.active_output_block_at(None)?.as_deref(),
+        Some("line 1\nline 2")
+    );
+    assert_eq!(runtime.active_output_block_at(Some(4))?, None);
+
+    let sim_terminal = SimTerminalBackend::new(size);
+    assert_eq!(sim_terminal.hyperlink_at(0, 0)?, None);
+    assert_eq!(sim_terminal.output_block_at(None)?, None);
 
     Ok(())
 }

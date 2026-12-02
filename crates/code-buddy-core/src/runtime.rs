@@ -638,6 +638,11 @@ where
         }
     }
 
+    /// Advances the runtime's monotonic timestamp without draining events so user input sees current time.
+    pub fn set_timestamp_ms(&mut self, now_ms: u64) {
+        self.last_timestamp_ms = self.last_timestamp_ms.max(now_ms);
+    }
+
     /// Drains pending Session events using the last recorded monotonic timestamp.
     pub fn pump_events(&mut self) -> Result<bool, CoreError> {
         self.pump_events_at(self.last_timestamp_ms)
@@ -645,8 +650,8 @@ where
 
     /// Drains pending Session output/exit/error events and advances liveness & debounce timers at `now_ms`.
     ///
-    /// Processes the entire polled batch so a failure on one Session never drops events for others.
-    /// Returns `Ok(true)` when at least one event or timer transition updated state, or `Err` with the first error.
+    /// Coalesces consecutive `Output` chunks per Session, reconciles focus once per modified Session
+    /// per tick, and processes the entire polled batch so one Session's error never drops siblings.
     pub fn pump_events_at(&mut self, now_ms: u64) -> Result<bool, CoreError> {
         self.pump_events_detailed_at(now_ms)
             .map(PumpOutcome::any_event_or_change)
@@ -661,33 +666,55 @@ where
         self.last_timestamp_ms = now_ms;
 
         let mut first_error: Option<CoreError> = self.deferred_errors.drain(..).next();
-        let events = self.session_backend.poll_events();
         let active_session_id = self.controller.active_session_id();
+        let events = self
+            .session_backend
+            .poll_events_prioritized(active_session_id);
         let mut outcome = PumpOutcome::default();
+        let mut modified_sessions: Vec<SessionId> = Vec::new();
+        let mut pending_output: Option<(SessionId, Vec<u8>)> = None;
 
         for event in events {
-            let step_result = match event {
+            match event {
                 SessionOutputEvent::Output { session_id, bytes } => {
-                    let is_active = active_session_id == Some(session_id);
                     if !bytes.is_empty() {
-                        if is_active {
+                        if active_session_id == Some(session_id) {
                             outcome.active_terminal_dirty = true;
                         } else {
                             outcome.background_output = true;
                         }
                     }
-                    match self.apply_session_output(session_id, &bytes, now_ms) {
-                        Ok(chrome_changed) => {
-                            outcome.chrome_dirty |= chrome_changed;
-                            Ok(())
+                    match &mut pending_output {
+                        Some((pending_id, buffer)) if *pending_id == session_id => {
+                            buffer.extend_from_slice(&bytes);
                         }
-                        Err(err) => Err(err),
+                        Some(_) => {
+                            let flushed = pending_output.replace((session_id, bytes));
+                            self.flush_pending_output(
+                                flushed,
+                                &mut modified_sessions,
+                                now_ms,
+                                &mut outcome,
+                                &mut first_error,
+                            );
+                        }
+                        None => {
+                            pending_output = Some((session_id, bytes));
+                        }
                     }
                 }
                 SessionOutputEvent::Exited {
                     session_id,
                     exit_code,
                 } => {
+                    let flushed = pending_output.take();
+                    self.flush_pending_output(
+                        flushed,
+                        &mut modified_sessions,
+                        now_ms,
+                        &mut outcome,
+                        &mut first_error,
+                    );
                     if active_session_id == Some(session_id) {
                         outcome.active_terminal_dirty = true;
                     }
@@ -703,12 +730,24 @@ where
                     if matches!(telemetry_result, Ok(true)) || matches!(status_result, Ok(true)) {
                         outcome.chrome_dirty = true;
                     }
-                    telemetry_result.map(|_| ()).and(status_result.map(|_| ()))
+                    if let Err(err) = telemetry_result.map(|_| ()).and(status_result.map(|_| ()))
+                        && first_error.is_none()
+                    {
+                        first_error = Some(err);
+                    }
                 }
                 SessionOutputEvent::Error {
                     session_id,
                     message,
                 } => {
+                    let flushed = pending_output.take();
+                    self.flush_pending_output(
+                        flushed,
+                        &mut modified_sessions,
+                        now_ms,
+                        &mut outcome,
+                        &mut first_error,
+                    );
                     if active_session_id == Some(session_id) {
                         outcome.active_terminal_dirty = true;
                     }
@@ -720,14 +759,27 @@ where
                     self.idle_shell_sessions.remove(&session_id);
                     let _ = self.clear_session_telemetry(session_id);
                     let _ = self.sync_session_status(session_id, status);
-                    Err(CoreError::backend(format!("session {session_id}"), message))
+                    if first_error.is_none() {
+                        first_error =
+                            Some(CoreError::backend(format!("session {session_id}"), message));
+                    }
                 }
-            };
+            }
+        }
 
-            if let Err(err) = step_result
-                && first_error.is_none()
-            {
-                first_error = Some(err);
+        self.flush_pending_output(
+            pending_output.take(),
+            &mut modified_sessions,
+            now_ms,
+            &mut outcome,
+            &mut first_error,
+        );
+
+        for session_id in modified_sessions {
+            match self.reconcile_session_focus(session_id) {
+                Ok(updated) => outcome.chrome_dirty |= updated,
+                Err(err) if first_error.is_none() => first_error = Some(err),
+                Err(_) => {}
             }
         }
 
@@ -741,6 +793,69 @@ where
             Some(err) => Err(err),
             None => Ok(outcome),
         }
+    }
+
+    /// Flushes a coalesced per-Session output batch into its terminal engine and records its modification.
+    fn flush_pending_output(
+        &mut self,
+        pending: Option<(SessionId, Vec<u8>)>,
+        modified_sessions: &mut Vec<SessionId>,
+        now_ms: u64,
+        outcome: &mut PumpOutcome,
+        first_error: &mut Option<CoreError>,
+    ) {
+        if let Some((session_id, bytes)) = pending {
+            record_modified_session(modified_sessions, session_id);
+            match self.apply_session_output(session_id, &bytes, now_ms) {
+                Ok(chrome_changed) => outcome.chrome_dirty |= chrome_changed,
+                Err(err) if first_error.is_none() => *first_error = Some(err),
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Returns `true` when at least one dirty Session is actually eligible for a Layer 2 footer telemetry scan.
+    fn has_actionable_telemetry_dirty(&self) -> bool {
+        self.telemetry_dirty_sessions.iter().any(|session_id| {
+            !self.idle_shell_sessions.contains(session_id)
+                && !self
+                    .detectors
+                    .get(session_id)
+                    .is_some_and(SessionStateDetector::is_exited)
+                && !self.osc_telemetry.get(session_id).is_some_and(|osc| {
+                    osc.context_used_percent.is_some() && osc.active_subagents.is_some()
+                })
+                && self
+                    .terminals
+                    .get(session_id)
+                    .is_some_and(|terminal| matches!(terminal.is_viewport_at_bottom(), Ok(true)))
+        })
+    }
+
+    /// Returns the earliest monotonic millisecond timestamp when any silence-debounce or dirty footer telemetry timer becomes due.
+    pub fn next_timer_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+
+        for detector in self.detectors.values() {
+            if let Some(deadline) = detector.next_tick_deadline_ms() {
+                earliest = Some(match earliest {
+                    Some(current) => current.min(deadline),
+                    None => deadline,
+                });
+            }
+        }
+
+        if self.has_actionable_telemetry_dirty() {
+            let telemetry_deadline = self.last_telemetry_poll_ms.map_or(now_ms, |last| {
+                last.saturating_add(TELEMETRY_POLL_INTERVAL_MS)
+            });
+            earliest = Some(match earliest {
+                Some(current) => current.min(telemetry_deadline),
+                None => telemetry_deadline,
+            });
+        }
+
+        earliest
     }
 
     /// Immediately probes the active Session's OS/transport working directory without waiting for the poll interval.
@@ -783,6 +898,28 @@ where
             return Ok(None);
         };
         self.session_visible_text(active_id).map(Some)
+    }
+
+    /// Returns the native OSC 8 hyperlink URI attached to viewport cell `(col, row)` in the active Session, if any.
+    pub fn active_hyperlink_at(&self, col: u16, row: u16) -> Result<Option<String>, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(None);
+        };
+        match self.terminals.get(&active_id) {
+            Some(terminal) => terminal.hyperlink_at(col, row),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns the OSC 133 command output block at viewport `row` (or latest marked output when `None`) in the active Session, if any.
+    pub fn active_output_block_at(&self, row: Option<u16>) -> Result<Option<String>, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(None);
+        };
+        match self.terminals.get(&active_id) {
+            Some(terminal) => terminal.output_block_at(row),
+            None => Ok(None),
+        }
     }
 
     /// Extracts trimmed visible text from `session_id`'s terminal viewport.
@@ -940,24 +1077,40 @@ where
             return Ok(false);
         }
 
+        let metadata_dirty = self.session_backend.take_metadata_dirty();
         // Clamp elapsed interval at zero if callers pass a non-advancing timestamp.
-        let should_poll_liveness = self
-            .last_liveness_poll_ms
-            .is_none_or(|last| now_ms.saturating_sub(last) >= LIVENESS_POLL_INTERVAL_MS);
-        if should_poll_liveness {
-            self.last_liveness_poll_ms = Some(now_ms);
-        }
-
-        let should_poll_working_directory = self
-            .last_working_directory_poll_ms
-            .is_none_or(|last| now_ms.saturating_sub(last) >= WORKING_DIRECTORY_POLL_INTERVAL_MS);
-        if should_poll_working_directory {
-            self.last_working_directory_poll_ms = Some(now_ms);
-        }
-
+        let should_poll_liveness = metadata_dirty
+            || self
+                .last_liveness_poll_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= LIVENESS_POLL_INTERVAL_MS);
+        let should_poll_working_directory = metadata_dirty
+            || self.last_working_directory_poll_ms.is_none_or(|last| {
+                now_ms.saturating_sub(last) >= WORKING_DIRECTORY_POLL_INTERVAL_MS
+            });
         let telemetry_interval_elapsed = self
             .last_telemetry_poll_ms
             .is_none_or(|last| now_ms.saturating_sub(last) >= TELEMETRY_POLL_INTERVAL_MS);
+        let should_poll_telemetry =
+            telemetry_interval_elapsed && self.has_actionable_telemetry_dirty();
+        let any_silence_timer_due = self
+            .detectors
+            .values()
+            .any(|detector| detector.is_tick_due(now_ms));
+
+        if !should_poll_liveness
+            && !should_poll_working_directory
+            && !should_poll_telemetry
+            && !any_silence_timer_due
+        {
+            return Ok(false);
+        }
+
+        if should_poll_liveness {
+            self.last_liveness_poll_ms = Some(now_ms);
+        }
+        if should_poll_working_directory {
+            self.last_working_directory_poll_ms = Some(now_ms);
+        }
 
         let session_ids: Vec<SessionId> = self
             .controller
@@ -1227,7 +1380,7 @@ where
             .detectors
             .get(&session_id)
             .is_some_and(SessionStateDetector::is_exited);
-        if !bytes.is_empty() && !is_exited {
+        if !bytes.is_empty() && !is_exited && !self.idle_shell_sessions.contains(&session_id) {
             self.telemetry_dirty_sessions.insert(session_id);
         }
         let mut chrome_changed = false;
@@ -1260,6 +1413,11 @@ where
                 .map(|()| false),
                 TerminalEvent::WorkingDirectoryChanged(pwd) => {
                     if let Some(normalized) = decode_working_directory_path(&pwd) {
+                        self.session_backend.notify_osc7_working_directory(
+                            session_id,
+                            &normalized,
+                            now_ms,
+                        );
                         self.sync_session_working_directory(session_id, normalized)
                     } else {
                         Ok(false)
@@ -1316,16 +1474,17 @@ where
             }
         }
 
-        match self.reconcile_session_focus(session_id) {
-            Ok(updated) => chrome_changed |= updated,
-            Err(err) if first_error.is_none() => first_error = Some(err),
-            Err(_) => {}
-        }
-
         match first_error {
             Some(err) => Err(err),
             None => Ok(chrome_changed),
         }
+    }
+}
+
+/// Inserts `session_id` into `modified` at most once per pump tick without hashing overhead.
+fn record_modified_session(modified: &mut Vec<SessionId>, session_id: SessionId) {
+    if !modified.contains(&session_id) {
+        modified.push(session_id);
     }
 }
 

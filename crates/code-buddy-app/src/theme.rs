@@ -42,6 +42,16 @@ pub const KEEP_ALIVE_STATUS_DOT_PX: f32 = 7.0;
 pub const TERMINAL_CONTEXT_MENU_WIDTH_PX: f32 = 160.0;
 /// Approximate height of the two-item terminal Copy/Paste context menu used for viewport edge clamping (two 28 px rows plus 16 px padding/border).
 pub const TERMINAL_CONTEXT_MENU_HEIGHT_PX: f32 = 72.0;
+/// Width of the smart terminal right-click context menu in logical pixels (252 px fits "Copy Last Output" alongside "(requires OSC 133)" without wrapping).
+pub const TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX: f32 = 252.0;
+/// Logical height of one compact `py_1` + `text_xs` terminal context menu item row (18 px line box plus 8 px vertical padding).
+pub const TERMINAL_CONTEXT_MENU_ROW_HEIGHT_PX: f32 = 26.0;
+/// Logical height of one horizontal divider (`h_px` + `my_1`) separating context menu sections (1 px rule plus 8 px vertical margin).
+pub const TERMINAL_CONTEXT_MENU_SEPARATOR_HEIGHT_PX: f32 = 9.0;
+/// Vertical chrome height (`py_1` padding plus 1 px top/bottom border) around floating context menu items (8 px padding plus 2 px border).
+pub const TERMINAL_CONTEXT_MENU_VERTICAL_PADDING_PX: f32 = 10.0;
+/// Approximate height of the three-item Sidebar Session context menu (`Rename` / `Change Character…` / `Close`) used for viewport edge clamping (three 28 px rows plus 16 px padding/border).
+pub const SIDEBAR_CONTEXT_MENU_HEIGHT_PX: f32 = 100.0;
 /// Minimum margin from window edges when clamping floating terminal context menus (8 px keeps drop shadow visible).
 pub const TERMINAL_CONTEXT_MENU_MARGIN_PX: f32 = 8.0;
 

@@ -252,6 +252,81 @@ pub fn hit_test_terminal_cell(
     Some(TerminalCellPoint { col, row })
 }
 
+/// Smart-detected URL or file path target under a clicked terminal cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmartCopyTarget {
+    /// Native OSC 8 hyperlink URI or text-detected URL (`https://`, `http://`, `file://`).
+    Url(String),
+    /// Detected POSIX, home (`~/`), relative (`./`, `../`, `a/b.rs`), or `file.ext:line[:col]` path.
+    Path(String),
+}
+
+/// Maximum ASCII file extension length recognized for path classification (12 covers `.webmanifest`/`.applescript` while rejecting dot-separated identifiers).
+const MAX_PATH_EXTENSION_LEN: usize = 12;
+/// Minimum slash-separated segments required to classify a relative token as a file path (at least `dir/file`).
+const MIN_RELATIVE_PATH_SEGMENTS: usize = 2;
+/// Minimum slash-separated segments required to classify an extensionless relative token as a directory path (avoids `yes/no` / `read/write` false positives).
+const MIN_EXTENSIONLESS_PATH_SEGMENTS: usize = 3;
+
+/// Returns `true` only for safe browser-openable `http://` or `https://` URLs with a valid host
+/// (reg-name or bracketed IPv6, optional numeric port) and no whitespace, control, or shell-unsafe delimiter chars.
+pub fn is_safe_openable_url(url: &str) -> bool {
+    let Some(rest) = strip_http_scheme_prefix(url) else {
+        return false;
+    };
+    if rest.is_empty()
+        || url.chars().any(|ch| {
+            ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '"' | '\'' | '`' | '<' | '>' | '\\')
+        })
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    is_valid_url_host_port(host_port)
+}
+
+/// Validates a URL `host[:port]` authority component (bracketed IPv6 literal or DNS/IPv4 reg-name with optional `u16` port).
+fn is_valid_url_host_port(host_port: &str) -> bool {
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty()
+            || !ipv6
+                .chars()
+                .all(|ch| ch.is_ascii_hexdigit() || ch == ':' || ch == '.')
+            || !ipv6.contains(':')
+        {
+            return false;
+        }
+        return tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok());
+    }
+
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if let Some(port_str) = port
+        && (port_str.is_empty() || port_str.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    !host.is_empty()
+        && host.chars().any(|ch| ch.is_ascii_alphanumeric())
+        && host
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+}
+
 /// Extracts clean clipboard text for `selection` from `snapshot`.
 ///
 /// Skips wide-character spacer cells (`display_width == 0`), substitutes `' '` for empty or
@@ -261,6 +336,93 @@ pub fn extract_selected_text(snapshot: &TerminalSnapshot, selection: &TerminalSe
     let Some((start, end)) = selection.normalized_bounds(snapshot) else {
         return String::new();
     };
+    extract_text_for_bounds(snapshot, start, end)
+}
+
+/// Extracts the non-blank word/token under `cell` across soft-wrapped rows, returning `None` when
+/// `cell` is out of bounds or sits on blank/whitespace/concealed content.
+pub fn extract_word_at(snapshot: &TerminalSnapshot, cell: TerminalCellPoint) -> Option<String> {
+    if !is_point_in_bounds(snapshot, cell) {
+        return None;
+    }
+    let (start, end) = expand_word_bounds(snapshot, cell)?;
+    let text = extract_text_for_bounds(snapshot, start, end);
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Extracts the full soft-wrapped logical line containing `cell.row` with trailing spaces trimmed,
+/// returning `None` when `cell.row` is out of bounds or the logical line is blank.
+pub fn extract_logical_line_at(
+    snapshot: &TerminalSnapshot,
+    cell: TerminalCellPoint,
+) -> Option<String> {
+    if usize::from(cell.row) >= snapshot.row_meta.len() {
+        return None;
+    }
+    let anchor = TerminalCellPoint {
+        col: 0,
+        row: cell.row,
+    };
+    let text = extract_selected_text(
+        snapshot,
+        &TerminalSelection::new(anchor, anchor, TerminalSelectionMode::Line),
+    );
+    (!text.is_empty()).then_some(text)
+}
+
+/// Resolves the smart copy target under `cell`, preferring a valid native OSC 8 `osc8_hyperlink`
+/// before falling back to pure text URL/path extraction on `snapshot`.
+pub fn resolve_smart_copy_target(
+    snapshot: &TerminalSnapshot,
+    cell: TerminalCellPoint,
+    osc8_hyperlink: Option<&str>,
+) -> Option<SmartCopyTarget> {
+    if let Some(raw_uri) = osc8_hyperlink {
+        let trimmed = raw_uri.trim();
+        if !trimmed.is_empty()
+            && !trimmed
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Some(SmartCopyTarget::Url(trimmed.to_string()));
+        }
+    }
+    extract_smart_target_at(snapshot, cell)
+}
+
+/// Extracts a URL (`https://`, `http://`, `file://`) or POSIX/relative/home file path covering `cell`
+/// across its soft-wrapped logical line, stripping surrounding punctuation, quotes, and brackets.
+pub fn extract_smart_target_at(
+    snapshot: &TerminalSnapshot,
+    cell: TerminalCellPoint,
+) -> Option<SmartCopyTarget> {
+    let (line_text, clicked_byte_offset) = flatten_logical_line_with_offset(snapshot, cell)?;
+    let clicked_char = line_text.get(clicked_byte_offset..)?.chars().next()?;
+    if clicked_char.is_whitespace() || clicked_char.is_control() {
+        return None;
+    }
+
+    let (token_start, token_end) = whitespace_token_span(&line_text, clicked_byte_offset);
+    let token = line_text.get(token_start..token_end)?;
+    let rel_offset = clicked_byte_offset.checked_sub(token_start)?;
+
+    if let Some(url) = extract_url_in_token(token, rel_offset) {
+        return Some(SmartCopyTarget::Url(url));
+    }
+
+    extract_path_in_token(token, rel_offset).map(SmartCopyTarget::Path)
+}
+
+/// Extracts clipboard text covering pre-validated inclusive `(start, end)` bounds (`RULE-027`).
+fn extract_text_for_bounds(
+    snapshot: &TerminalSnapshot,
+    start: TerminalCellPoint,
+    end: TerminalCellPoint,
+) -> String {
     let start_row = usize::from(start.row);
     let end_row = usize::from(end.row);
 
@@ -299,6 +461,346 @@ pub fn extract_selected_text(snapshot: &TerminalSnapshot, selection: &TerminalSe
         Some(end_index) => logical_lines[..=end_index].join("\n"),
         None => String::new(),
     }
+}
+
+/// Returns `true` when `point` refers to an existing cell inside `snapshot`.
+fn is_point_in_bounds(snapshot: &TerminalSnapshot, point: TerminalCellPoint) -> bool {
+    snapshot
+        .row_cells(usize::from(point.row))
+        .and_then(|cells| cells.get(usize::from(point.col)))
+        .is_some()
+}
+
+/// Flattens the logical soft-wrapped line containing `cell` into a plain UTF-8 string and returns
+/// the byte offset corresponding to `cell`, snapping wide-glyph spacers onto their lead cell.
+fn flatten_logical_line_with_offset(
+    snapshot: &TerminalSnapshot,
+    cell: TerminalCellPoint,
+) -> Option<(String, usize)> {
+    let row_index = usize::from(cell.row);
+    let (top_row, bottom_row) = logical_line_row_bounds(snapshot, row_index);
+    let target = snap_logical_line_point(snapshot, cell, bottom_row)?;
+    let target_row = usize::from(target.row);
+    let target_col = usize::from(target.col);
+
+    let mut text = String::new();
+    let mut clicked_offset: Option<usize> = None;
+
+    for r in top_row..=bottom_row {
+        let Some(cells) = snapshot.row_cells(r) else {
+            continue;
+        };
+        for (c, entry) in cells.iter().enumerate() {
+            if entry.display_width == 0 {
+                continue;
+            }
+            if r == target_row && c == target_col {
+                clicked_offset = Some(text.len());
+            }
+            snapshot.push_cell_text(entry, &mut text);
+        }
+    }
+
+    clicked_offset.map(|offset| (text, offset))
+}
+
+/// Finds the contiguous non-whitespace byte span `[start, end)` containing `offset`.
+fn whitespace_token_span(line: &str, offset: usize) -> (usize, usize) {
+    let start = line
+        .get(..offset)
+        .and_then(|prefix| {
+            prefix
+                .char_indices()
+                .rev()
+                .find(|(_, ch)| ch.is_whitespace() || ch.is_control())
+                .map(|(idx, ch)| idx + ch.len_utf8())
+        })
+        .unwrap_or(0);
+    let end = line
+        .get(offset..)
+        .and_then(|suffix| {
+            suffix
+                .char_indices()
+                .find(|(_, ch)| ch.is_whitespace() || ch.is_control())
+                .map(|(idx, _)| offset + idx)
+        })
+        .unwrap_or(line.len());
+    (start, end)
+}
+
+/// Extracts an embedded `https://`, `http://`, or `file://` URL covering `rel_offset` inside `token`,
+/// respecting balanced parentheses/brackets and trimming trailing sentence punctuation.
+fn extract_url_in_token(token: &str, rel_offset: usize) -> Option<String> {
+    let mut search_from = 0usize;
+    while search_from <= rel_offset && search_from < token.len() {
+        let Some(scheme_start) = find_next_url_scheme(token, search_from) else {
+            break;
+        };
+        if scheme_start > rel_offset {
+            break;
+        }
+        let candidate_slice = token.get(scheme_start..)?;
+        let raw_end_rel = scan_url_end(candidate_slice);
+        let trimmed_url = trim_trailing_url_punctuation(candidate_slice.get(..raw_end_rel)?);
+        let url_end = scheme_start + trimmed_url.len();
+        if rel_offset >= scheme_start && rel_offset < url_end && is_valid_extracted_url(trimmed_url)
+        {
+            return Some(trimmed_url.to_string());
+        }
+        search_from = scheme_start + 1;
+    }
+    None
+}
+
+/// Returns the byte offset of the earliest standalone `https://`, `http://`, or `file://` scheme
+/// at or after `start_from`, rejecting mid-word matches such as `nothttp://` or `my_file://`.
+fn find_next_url_scheme(token: &str, start_from: usize) -> Option<usize> {
+    let slice = token.get(start_from..)?;
+    slice.char_indices().find_map(|(rel_idx, _)| {
+        let abs_idx = start_from + rel_idx;
+        let tail = token.get(abs_idx..)?;
+        let starts_scheme = strip_http_scheme_prefix(tail).is_some()
+            || strip_ascii_prefix_ignore_case(tail, "file://").is_some();
+        if !starts_scheme {
+            return None;
+        }
+        let prev_char = token
+            .get(..abs_idx)
+            .and_then(|prefix| prefix.chars().next_back());
+        let valid_boundary = prev_char
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric() && !matches!(ch, '+' | '-' | '.' | '_'));
+        valid_boundary.then_some(abs_idx)
+    })
+}
+
+/// Scans from the start of a URL scheme to the exclusive end byte offset, stopping at hard URL
+/// terminators or unmatched closing brackets/parentheses.
+fn scan_url_end(text: &str) -> usize {
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    for (idx, ch) in text.char_indices() {
+        if ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '\'' | '`' | '<' | '>') {
+            return idx;
+        }
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => {
+                if paren_depth == 0 {
+                    return idx;
+                }
+                paren_depth -= 1;
+            }
+            '[' => bracket_depth += 1,
+            ']' => {
+                if bracket_depth == 0 {
+                    return idx;
+                }
+                bracket_depth -= 1;
+            }
+            '{' => brace_depth += 1,
+            '}' => {
+                if brace_depth == 0 {
+                    return idx;
+                }
+                brace_depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// Trims trailing sentence punctuation characters that commonly follow a URL in prose or logs.
+fn trim_trailing_url_punctuation(url: &str) -> &str {
+    url.trim_end_matches(['.', ',', ';', ':', '!', '?'])
+}
+
+/// Validates that an extracted `http://`, `https://`, or `file://` URL has a non-empty target.
+fn is_valid_extracted_url(url: &str) -> bool {
+    if is_safe_openable_url(url) {
+        return true;
+    }
+    if let Some(rest) = strip_ascii_prefix_ignore_case(url, "file://") {
+        return !rest.is_empty() && !url.chars().any(|ch| ch.is_whitespace() || ch.is_control());
+    }
+    false
+}
+
+/// Strips an ASCII case-insensitive `https://` or `http://` prefix, returning the remainder.
+fn strip_http_scheme_prefix(text: &str) -> Option<&str> {
+    strip_ascii_prefix_ignore_case(text, "https://")
+        .or_else(|| strip_ascii_prefix_ignore_case(text, "http://"))
+}
+
+/// Strips an ASCII case-insensitive `prefix` from `text`, returning the remaining tail slice.
+fn strip_ascii_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| text.get(prefix.len()..))
+        .flatten()
+}
+
+/// Extracts a cleaned POSIX, home, relative, or `file.ext:line[:col]` path covering `rel_offset` in `token`.
+fn extract_path_in_token(token: &str, rel_offset: usize) -> Option<String> {
+    if let Some((lhs, rhs)) = token.split_once('=')
+        && !lhs.contains('/')
+    {
+        let rhs_start = lhs.len() + 1;
+        if rel_offset < rhs_start {
+            return None;
+        }
+        return trim_path_wrappers(rhs, rhs_start)
+            .filter(|(candidate, start, end)| {
+                rel_offset >= *start && rel_offset < *end && is_likely_file_path(candidate)
+            })
+            .map(|(candidate, _, _)| candidate.to_string());
+    }
+
+    trim_path_wrappers(token, 0)
+        .filter(|(candidate, start, end)| {
+            rel_offset >= *start && rel_offset < *end && is_likely_file_path(candidate)
+        })
+        .map(|(candidate, _, _)| candidate.to_string())
+}
+
+/// Strips surrounding quotes, brackets, and trailing punctuation from `slice`, returning the trimmed
+/// slice alongside its absolute `[start, end)` offsets within the parent token.
+fn trim_path_wrappers(slice: &str, base_offset: usize) -> Option<(&str, usize, usize)> {
+    let mut start = 0usize;
+    let mut end = slice.len();
+
+    while let Some(ch) = slice.get(start..end)?.chars().next() {
+        if matches!(
+            ch,
+            '(' | '[' | '{' | '<' | '"' | '\'' | '`' | ',' | ';' | ':'
+        ) {
+            start += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    while let Some(ch) = slice.get(start..end)?.chars().next_back() {
+        if matches!(
+            ch,
+            ')' | ']' | '}' | '>' | '"' | '\'' | '`' | ',' | ';' | '!' | '?' | ':' | '.'
+        ) {
+            end -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    let trimmed = slice.get(start..end)?;
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some((trimmed, base_offset + start, base_offset + end))
+}
+
+/// Classifies whether `candidate` is a valid POSIX/home/relative file path or `file.ext:line[:col]` reference.
+fn is_likely_file_path(candidate: &str) -> bool {
+    if candidate.is_empty()
+        || candidate.contains("://")
+        || candidate
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return false;
+    }
+
+    let (base_path, has_line_col) = split_path_line_col_suffix(candidate);
+    if base_path.is_empty() {
+        return false;
+    }
+
+    if let Some(rest) = base_path.strip_prefix("~/") {
+        return is_valid_path_body(rest);
+    }
+    if let Some(rest) = base_path.strip_prefix("./") {
+        return is_valid_path_body(rest);
+    }
+    if let Some(rest) = base_path.strip_prefix("../") {
+        return is_valid_path_body(rest);
+    }
+    if let Some(rest) = base_path.strip_prefix('/') {
+        return !rest.starts_with('/') && !rest.starts_with('*') && is_valid_path_body(rest);
+    }
+
+    if base_path.contains('/') {
+        if base_path.contains("//") {
+            return false;
+        }
+        let segments: Vec<&str> = base_path
+            .trim_end_matches('/')
+            .split('/')
+            .filter(|seg| !seg.is_empty())
+            .collect();
+        if segments.len() < MIN_RELATIVE_PATH_SEGMENTS {
+            return false;
+        }
+        if segments
+            .iter()
+            .all(|seg| seg.chars().all(|ch| ch.is_ascii_digit()))
+        {
+            return false;
+        }
+        if has_line_col {
+            return true;
+        }
+        if let Some(last) = segments.last()
+            && has_file_extension(last)
+        {
+            return true;
+        }
+        return segments.len() >= MIN_EXTENSIONLESS_PATH_SEGMENTS
+            && segments
+                .iter()
+                .any(|seg| seg.chars().any(char::is_alphabetic));
+    }
+
+    has_line_col && has_file_extension(base_path)
+}
+
+/// Strips an optional `:line` or `:line:col` numeric suffix from `candidate`, returning `(base_path, had_suffix)`.
+fn split_path_line_col_suffix(candidate: &str) -> (&str, bool) {
+    let Some((prefix, last)) = candidate.rsplit_once(':') else {
+        return (candidate, false);
+    };
+    if last.is_empty() || !last.chars().all(|ch| ch.is_ascii_digit()) {
+        return (candidate, false);
+    }
+    if let Some((base, line)) = prefix.rsplit_once(':')
+        && !line.is_empty()
+        && line.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return (base, true);
+    }
+    (prefix, true)
+}
+
+/// Returns `true` when `segment` has a non-empty alphanumeric filename stem and a short ASCII extension
+/// containing at least one letter (preventing `127.0.0.1:8080` or `HTTP/1.1` false positives).
+fn has_file_extension(segment: &str) -> bool {
+    let Some((stem, ext)) = segment.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= MAX_PATH_EXTENSION_LEN
+        && stem.chars().any(char::is_alphanumeric)
+        && ext.chars().all(|ch| ch.is_ascii_alphanumeric())
+        && ext.chars().any(|ch| ch.is_ascii_alphabetic())
+}
+
+/// Returns `true` when `body` contains at least one path-bearing alphanumeric, underscore, or dot character.
+fn is_valid_path_body(body: &str) -> bool {
+    !body.is_empty()
+        && body
+            .chars()
+            .any(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.')
 }
 
 /// Snaps a zero-width spacer tail column left onto its preceding 2-column wide lead cell.

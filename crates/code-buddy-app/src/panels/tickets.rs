@@ -232,7 +232,7 @@ impl TicketsPanelState {
         }
     }
 
-    /// Rebuilds the cached Frontier / Active / Blocked sections so 60 Hz renders stay allocation-free.
+    /// Rebuilds the cached Frontier / Active / Blocked sections so 120 Hz renders stay allocation-free.
     pub(crate) fn rebuild_grouped(&mut self, controller: &CockpitController) {
         let linked = controller.linked_sessions_by_ticket();
         self.cached_grouped = group_tickets(
