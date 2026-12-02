@@ -8,25 +8,29 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use code_buddy_core::{
-    ActiveRepoResolution, AmbientSliverState, ArtifactResolver, ArtifactTarget, ClickCursorTrigger,
-    CockpitController, CockpitRuntime, CodeBuddyConfig, ControlCommand, ControlError, CoreError,
-    CycleDirection, DispatchPlan, DispatchRequest, FocusTarget, Host, HostId, HostKind, JsonValue,
-    KeepAliveController, KeyModifiers, LayoutPreset, McpConfig, McpPolicy, PanelSlot,
-    PersistedSession, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab,
-    SessionBackend, SessionId, SessionStatus, TerminalBackend, TerminalKeyInput,
-    TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize,
-    TerminalSnapshot, ThemeColors, ThemePreset, TicketFilter, TicketId, TicketRecord,
-    TicketsConfig, UiHeartbeat, apply_buddy_note_command, apply_buddy_sprite_command,
-    apply_layout_to_runtime, apply_restored_session_metadata, artifact_kind_wire_name,
-    capture_persisted_sessions, decode_working_directory_path, default_ambient_state_path,
-    default_sessions_state_path, execute_get_session_status, execute_list_sessions,
-    execute_read_terminal, execute_send_keys, execute_set_theme, format_dropped_paths,
-    group_tickets, load_ambient_state, load_sessions_state, match_configured_repo_for_dir,
+    ActiveRepoResolution, AmbientSliverState, ArtifactResolver, ArtifactStateSnapshot,
+    ArtifactTarget, ClickCursorTrigger, CockpitController, CockpitRuntime, CockpitStateSnapshot,
+    CodeBuddyConfig, ControlCommand, ControlError, CoreError, CycleDirection,
+    DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget, Host,
+    HostConnectionStatus, HostId, HostKind, JsonValue, KeepAliveController, KeyModifiers,
+    LayoutPreset, McpConfig, McpPolicy, PanelSlot, PersistedSession, PopoverAction,
+    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
+    SessionStatus, TerminalBackend, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
+    TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot, ThemeColors, ThemePreset,
+    TicketFilter, TicketId, TicketRecord, TicketsConfig, TicketsStateSnapshot, UiHeartbeat,
+    apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
+    apply_restored_session_metadata, artifact_kind_wire_name, capture_persisted_sessions,
+    decode_working_directory_path, default_ambient_state_path, default_sessions_state_path,
+    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
+    execute_set_theme, format_dropped_paths, group_tickets, is_valid_agent_command,
+    load_ambient_state, load_sessions_state, match_configured_repo_for_dir,
     merge_repo_ticket_records, merge_watched_repos, plan_worktree_dispatch,
     resolve_active_session_repo, resolve_restored_working_directory, resolve_target_session_id,
     save_ambient_state_atomic, save_sessions_state_atomic, serialize_attention_result,
-    serialize_close_result, serialize_cycle_result, serialize_panels_payload,
-    serialize_tickets_payload, session_id_to_json, take_matching_persisted_remote,
+    serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
+    serialize_dispatch_launcher_payload, serialize_dispatch_result, serialize_keep_alive_payload,
+    serialize_layout_payload, serialize_panels_payload, serialize_tickets_payload,
+    serialize_tickets_state_payload, session_id_to_json, take_matching_persisted_remote,
 };
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ExternalPaths,
@@ -48,7 +52,8 @@ use crate::panels::{
     render_right_drawer, render_sidebar_panel, render_sidebar_restore_chip,
 };
 use crate::remote_tmux::{
-    DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteTmuxSessionBackend,
+    DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
+    RemoteTmuxSessionBackend,
 };
 use crate::sidebar_rename::{InlineRenameOutcome, InlineSessionRename};
 use crate::terminal_canvas::{
@@ -742,22 +747,35 @@ impl CockpitShell {
         Ok(())
     }
 
-    /// Restores the default Panel visibility layout and right-drawer widths (`Cmd+Shift+0`) so hidden Sidebar/Buddies can always return.
-    pub(crate) fn reset_panel_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(err) = apply_layout_to_runtime(
+    /// Dismisses transient Sidebar overlays (Keep Alive popover, inline rename, and context menu) (`RULE-027`).
+    fn dismiss_sidebar_overlays(&mut self) {
+        self.keep_alive_popover_open = false;
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
+    }
+
+    /// Resets Panel visibility to `LayoutPreset::Default`, restores default right-drawer widths, and clears transient overlays and `last_error` (`RULE-027`).
+    fn apply_reset_layout(&mut self) -> Result<JsonValue, ControlError> {
+        let layout = apply_layout_to_runtime(
             &mut self.runtime,
             Some(LayoutPreset::Default),
             None,
             None,
             None,
             None,
-        ) {
+        )?;
+        self.right_drawer_resize.reset_all();
+        self.sync_right_drawer_side_effects();
+        self.dismiss_sidebar_overlays();
+        self.last_error = None;
+        Ok(layout)
+    }
+
+    /// Restores the default Panel visibility layout and right-drawer widths (`Cmd+Shift+0`) so hidden Sidebar/Buddies can always return.
+    pub(crate) fn reset_panel_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = self.apply_reset_layout() {
             self.last_error = Some(err.to_string());
         } else {
-            self.right_drawer_resize.reset_all();
-            self.sync_right_drawer_side_effects();
-            self.keep_alive_popover_open = false;
-            self.last_error = None;
             self.focus_handle.focus(window);
         }
         cx.notify();
@@ -796,7 +814,7 @@ impl CockpitShell {
         ui_changed
     }
 
-    /// Routes one validated `ControlCommand` to either async `dispatch_ticket`/`quit` execution or synchronous handling.
+    /// Routes one validated `ControlCommand` to async (`dispatch_ticket`, `confirm_ticket_launcher`, `quit`) or synchronous handling.
     fn execute_control_command(
         &mut self,
         command: ControlCommand,
@@ -814,6 +832,9 @@ impl CockpitShell {
                     ticket_id, host_id, agent, reply, timed_out, cx,
                 );
                 false
+            }
+            ControlCommand::ConfirmTicketLauncher => {
+                self.execute_control_confirm_launcher(reply, timed_out, cx)
             }
             ControlCommand::Quit => {
                 self.control_rx = None;
@@ -853,6 +874,32 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) -> (Result<JsonValue, ControlError>, bool) {
         match command {
+            ControlCommand::GetState => {
+                let controller = self.runtime.controller();
+                let host_statuses = self.build_host_connection_statuses();
+                let keep_alive_summary = self
+                    .keep_alive
+                    .summary(controller.hosts(), controller.sessions());
+                let artifact = self.build_artifact_state_snapshot();
+                let tickets = self.build_tickets_state_snapshot();
+                let snapshot = CockpitStateSnapshot {
+                    controller,
+                    buddies: &self.buddies.controller,
+                    now_ms: self.elapsed_ms(),
+                    host_statuses: &host_statuses,
+                    theme_preset: self.theme_preset,
+                    theme_colors: self.theme_colors,
+                    wasm_panels: &self.registered_wasm_panels,
+                    active_wasm_panel_id: self.active_wasm_panel_id.as_deref(),
+                    keep_alive_summary: &keep_alive_summary,
+                    keep_alive_popover_open: self.keep_alive_popover_open,
+                    keep_alive_error: self.keep_alive_error.as_deref(),
+                    artifact: &artifact,
+                    tickets: &tickets,
+                    last_error: self.last_error.as_deref(),
+                };
+                (Ok(serialize_cockpit_state(&snapshot)), false)
+            }
             ControlCommand::ListPanels => (
                 Ok(serialize_panels_payload(
                     self.runtime.controller().panels(),
@@ -861,6 +908,49 @@ impl CockpitShell {
                 )),
                 false,
             ),
+            ControlCommand::TogglePanel { slot } => match self.runtime.toggle_panel(slot) {
+                Ok(visible) => {
+                    self.sync_right_drawer_side_effects();
+                    if !self
+                        .runtime
+                        .controller()
+                        .is_panel_visible(PanelSlot::Sidebar)
+                    {
+                        self.dismiss_sidebar_overlays();
+                    }
+                    self.last_error = None;
+                    let mut out = BTreeMap::new();
+                    out.insert("slot".into(), JsonValue::String(slot.as_str().into()));
+                    out.insert("visible".into(), JsonValue::Bool(visible));
+                    out.insert(
+                        "layout".into(),
+                        serialize_layout_payload(self.runtime.controller()),
+                    );
+                    (Ok(JsonValue::Object(out)), true)
+                }
+                Err(err) => (Err(ControlError::Core(err)), false),
+            },
+            ControlCommand::ResetLayout => match self.apply_reset_layout() {
+                Ok(layout) => (Ok(layout), true),
+                Err(err) => (Err(err), false),
+            },
+            ControlCommand::CloseArtifact => {
+                let had_active_artifact = self.artifact_panel.active_artifact().is_some();
+                let ui_changed = had_active_artifact
+                    || self.artifact_panel.error_message().is_some()
+                    || self.artifact_input.is_focused()
+                    || self.active_wasm_panel_id.is_some();
+                self.artifact_panel.close();
+                self.active_wasm_panel_id = None;
+                self.artifact_input.blur();
+                let mut out = BTreeMap::new();
+                out.insert("closed".into(), JsonValue::Bool(true));
+                out.insert(
+                    "had_active_artifact".into(),
+                    JsonValue::Bool(had_active_artifact),
+                );
+                (Ok(JsonValue::Object(out)), ui_changed)
+            }
             ControlCommand::OpenArtifact { target, title } => {
                 let resolved = match ArtifactResolver::resolve_user_input(&target) {
                     Ok(resolved) => resolved,
@@ -1034,6 +1124,26 @@ impl CockpitShell {
                 )),
                 true,
             ),
+            ControlCommand::GetKeepAliveStatus => {
+                let controller = self.runtime.controller();
+                let summary = self
+                    .keep_alive
+                    .summary(controller.hosts(), controller.sessions());
+                (
+                    Ok(serialize_keep_alive_payload(
+                        &summary,
+                        self.keep_alive_popover_open,
+                        self.keep_alive_error.as_deref(),
+                    )),
+                    false,
+                )
+            }
+            ControlCommand::ToggleKeepAlive => (self.apply_keep_alive_toggle(), true),
+            ControlCommand::SetKeepAlivePopover { action } => {
+                let result = self.apply_keep_alive_popover(action);
+                let changed = result.is_ok();
+                (result, changed)
+            }
             ControlCommand::SetBuddySprite { session_id, sprite } => {
                 let result = apply_buddy_sprite_command(
                     self.runtime.controller(),
@@ -1251,6 +1361,201 @@ impl CockpitShell {
                 )),
                 false,
             ),
+            ControlCommand::SetTicketFilter { filter } => {
+                self.apply_ticket_filter(filter, cx);
+                (
+                    Ok(serialize_tickets_state_payload(
+                        &self.build_tickets_state_snapshot(),
+                    )),
+                    true,
+                )
+            }
+            ControlCommand::FocusTicket {
+                ticket_id,
+                activate,
+            } => {
+                let has_linked = self
+                    .runtime
+                    .controller()
+                    .linked_sessions_by_ticket()
+                    .contains_key(&ticket_id);
+                if !has_linked {
+                    return (
+                        Err(ControlError::Core(CoreError::UnknownTicket(ticket_id))),
+                        false,
+                    );
+                }
+                if activate && let Err(err) = self.ensure_window_activatable(cx) {
+                    return (Err(err), false);
+                }
+                let previous_active = self.runtime.controller().active_session_id();
+                match self.runtime.focus_ticket_session(&ticket_id) {
+                    Ok(target_id) => {
+                        self.tickets.status_error = None;
+                        self.finish_control_focus_transition(
+                            previous_active != Some(target_id),
+                            activate,
+                            cx,
+                        )
+                        .map(|()| {
+                            let mut out = BTreeMap::new();
+                            out.insert("focused".into(), JsonValue::Bool(true));
+                            out.insert(
+                                "ticket_id".into(),
+                                JsonValue::String(ticket_id.as_str().into()),
+                            );
+                            out.insert("active_session_id".into(), session_id_to_json(target_id));
+                            out.insert("activated".into(), JsonValue::Bool(activate));
+                            JsonValue::Object(out)
+                        })
+                        .map_or_else(|err| (Err(err), true), |payload| (Ok(payload), true))
+                    }
+                    Err(err) => (Err(ControlError::Core(err)), false),
+                }
+            }
+            ControlCommand::OpenTicketLauncher { ticket_id } => {
+                if self
+                    .tickets
+                    .dispatch_launcher
+                    .as_ref()
+                    .is_some_and(|launcher| launcher.launching)
+                {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "dispatch launcher is currently launching".into(),
+                        )),
+                        false,
+                    );
+                }
+                if let Some(&existing_session) = self
+                    .runtime
+                    .controller()
+                    .linked_sessions_by_ticket()
+                    .get(&ticket_id)
+                {
+                    return (
+                        Err(ControlError::ExecutionFailed(format!(
+                            "ticket {ticket_id} is already linked to active {existing_session}"
+                        ))),
+                        false,
+                    );
+                }
+                let Some(record) = self
+                    .tickets
+                    .records
+                    .iter()
+                    .find(|candidate| candidate.id == ticket_id && candidate.is_open)
+                    .cloned()
+                else {
+                    return (
+                        Err(ControlError::Core(CoreError::UnknownTicket(ticket_id))),
+                        false,
+                    );
+                };
+                if let Err(err) = self.runtime.set_panel_visible(PanelSlot::Tickets, true) {
+                    return (Err(ControlError::Core(err)), false);
+                }
+                self.sync_right_drawer_side_effects();
+                self.tickets
+                    .open_dispatch_launcher(record, self.runtime.controller());
+                (
+                    Ok(serialize_dispatch_launcher_payload(
+                        &self.build_dispatch_launcher_snapshot(),
+                    )),
+                    true,
+                )
+            }
+            ControlCommand::SelectLauncherHost { host_id } => {
+                let Some(launcher) = self.tickets.dispatch_launcher.as_ref() else {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "dispatch launcher is not open".into(),
+                        )),
+                        false,
+                    );
+                };
+                if launcher.launching {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "dispatch launcher is currently launching".into(),
+                        )),
+                        false,
+                    );
+                }
+                let Some(host_kind) = self
+                    .runtime
+                    .controller()
+                    .hosts()
+                    .iter()
+                    .find(|host| host.id == host_id)
+                    .map(|host| host.kind.clone())
+                else {
+                    return (
+                        Err(ControlError::Core(CoreError::UnknownHost(host_id))),
+                        false,
+                    );
+                };
+                let repo_slug = launcher.ticket.repository.clone();
+                let resolved_root = self
+                    .tickets
+                    .resolve_repo_root_for_host(&repo_slug, Some(&host_kind));
+                if let Some(active_launcher) = self.tickets.dispatch_launcher.as_mut() {
+                    active_launcher.selected_host_id = host_id;
+                    active_launcher.repo_root = resolved_root;
+                    active_launcher.error = None;
+                    active_launcher.recompute_preview();
+                }
+                (
+                    Ok(serialize_dispatch_launcher_payload(
+                        &self.build_dispatch_launcher_snapshot(),
+                    )),
+                    true,
+                )
+            }
+            ControlCommand::SelectLauncherAgent { agent } => {
+                if !is_valid_agent_command(&agent) {
+                    return (
+                        Err(ControlError::InvalidParams {
+                            tool: "select_launcher_agent".into(),
+                            message: format!("invalid agent command `{agent}`"),
+                        }),
+                        false,
+                    );
+                }
+                let Some(launcher) = self.tickets.dispatch_launcher.as_mut() else {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "dispatch launcher is not open".into(),
+                        )),
+                        false,
+                    );
+                };
+                if launcher.launching {
+                    return (
+                        Err(ControlError::ExecutionFailed(
+                            "dispatch launcher is currently launching".into(),
+                        )),
+                        false,
+                    );
+                }
+                launcher.selected_agent = agent;
+                launcher.error = None;
+                launcher.recompute_preview();
+                (
+                    Ok(serialize_dispatch_launcher_payload(
+                        &self.build_dispatch_launcher_snapshot(),
+                    )),
+                    true,
+                )
+            }
+            ControlCommand::CancelTicketLauncher => {
+                let was_open = self.tickets.has_open_dispatch_launcher();
+                self.tickets.cancel_dispatch();
+                let mut out = BTreeMap::new();
+                out.insert("open".into(), JsonValue::Bool(false));
+                out.insert("was_open".into(), JsonValue::Bool(was_open));
+                (Ok(JsonValue::Object(out)), was_open)
+            }
             ControlCommand::CreateSession {
                 host_id,
                 title,
@@ -1345,13 +1650,271 @@ impl CockpitShell {
             ControlCommand::ReadTerminal { session_id } => {
                 (execute_read_terminal(&mut self.runtime, session_id), false)
             }
-            ControlCommand::DispatchTicket { .. } | ControlCommand::Quit => (
+            ControlCommand::DispatchTicket { .. }
+            | ControlCommand::ConfirmTicketLauncher
+            | ControlCommand::Quit => (
                 Err(ControlError::ExecutionFailed(
                     "async control command must run on the async dispatcher".into(),
                 )),
                 false,
             ),
         }
+    }
+
+    /// Collects per-Host live connection statuses from `MultiHostSessionBackend` for `get_state`.
+    fn build_host_connection_statuses(&self) -> BTreeMap<HostId, HostConnectionStatus> {
+        let backend = self.runtime.session_backend();
+        self.runtime
+            .controller()
+            .hosts()
+            .iter()
+            .map(|host| {
+                let status = match host.kind {
+                    HostKind::Local => HostConnectionStatus::Local,
+                    HostKind::RemoteSsh { .. } => {
+                        match backend.remote_connection_status(&host.id) {
+                            Some(RemoteConnectionStatus::Connecting) => {
+                                HostConnectionStatus::Connecting
+                            }
+                            Some(RemoteConnectionStatus::Connected) => {
+                                HostConnectionStatus::Connected
+                            }
+                            Some(RemoteConnectionStatus::Reconnecting {
+                                attempt,
+                                last_error,
+                            }) => HostConnectionStatus::Reconnecting {
+                                attempt,
+                                last_error,
+                            },
+                            Some(RemoteConnectionStatus::Disconnected) | None => {
+                                HostConnectionStatus::Disconnected
+                            }
+                        }
+                    }
+                };
+                (host.id.clone(), status)
+            })
+            .collect()
+    }
+
+    /// Projects the live `ArtifactPanelHost` metadata into a pure-Rust `ArtifactStateSnapshot`.
+    fn build_artifact_state_snapshot(&self) -> ArtifactStateSnapshot {
+        let active = self.artifact_panel.active_artifact();
+        let title = active.map(|artifact| {
+            self.artifact_panel
+                .custom_title()
+                .map_or_else(|| artifact.display_label(), ToOwned::to_owned)
+        });
+        ArtifactStateSnapshot {
+            open: active.is_some(),
+            panel_visible: self
+                .runtime
+                .controller()
+                .is_panel_visible(PanelSlot::Artifact),
+            kind: active.map(code_buddy_core::ResolvedArtifact::kind),
+            title,
+            url: self.artifact_panel.active_url().map(ToOwned::to_owned),
+            root_dir: active
+                .and_then(|artifact| artifact.root_dir())
+                .map(|path| path.to_string_lossy().into_owned()),
+            entry_relative_path: active
+                .and_then(|artifact| artifact.entry_relative_path())
+                .map(ToOwned::to_owned),
+            revision: self.artifact_panel.revision(),
+            active_wasm_panel_id: self.active_wasm_panel_id.clone(),
+            error: self.artifact_panel.error_message().map(ToOwned::to_owned),
+        }
+    }
+
+    /// Projects the live Tickets Dispatch launcher state into a pure-Rust `DispatchLauncherSnapshot`.
+    fn build_dispatch_launcher_snapshot(&self) -> DispatchLauncherSnapshot {
+        let Some(launcher) = self.tickets.dispatch_launcher.as_ref() else {
+            return DispatchLauncherSnapshot::default();
+        };
+        let (branch, worktree_path, preview_error) = match &launcher.cached_preview {
+            Ok(plan) => (
+                Some(plan.branch_name.clone()),
+                Some(plan.worktree_path.clone()),
+                None,
+            ),
+            Err(err) => (None, None, Some(err.clone())),
+        };
+        DispatchLauncherSnapshot {
+            open: true,
+            ticket_id: Some(launcher.ticket.id.clone()),
+            ticket_title: Some(launcher.ticket.title.clone()),
+            host_id: Some(launcher.selected_host_id.clone()),
+            agent: Some(launcher.selected_agent.clone()),
+            repo_root: launcher.repo_root.clone(),
+            branch,
+            worktree_path,
+            preview_error,
+            launching: launcher.launching,
+            error: launcher.error.clone(),
+        }
+    }
+
+    /// Projects the live `TicketsPanelState` into a pure-Rust `TicketsStateSnapshot`.
+    fn build_tickets_state_snapshot(&self) -> TicketsStateSnapshot {
+        let grouped = &self.tickets.cached_grouped;
+        let visible_tickets = grouped
+            .frontier
+            .iter()
+            .chain(grouped.active.iter())
+            .chain(grouped.blocked.iter())
+            .map(|ticket| {
+                ticket
+                    .record
+                    .to_domain_ticket(ticket.state, ticket.linked_session_id)
+            })
+            .collect();
+        TicketsStateSnapshot {
+            filter: self.tickets.filter,
+            current_repo: self.tickets.current_repo.clone(),
+            watched_repos: self.tickets.watched_repos(),
+            loading: self.tickets.loading,
+            refresh_in_flight: self.tickets.refresh_in_flight,
+            config_error: self.tickets.config_error.clone(),
+            status_error: self.tickets.status_error.clone(),
+            visible_tickets,
+            frontier_count: grouped.frontier.len(),
+            active_count: grouped.active.len(),
+            blocked_count: grouped.blocked.len(),
+            dispatch_launcher: self.build_dispatch_launcher_snapshot(),
+        }
+    }
+
+    /// Validates and confirms the currently open Dispatch launcher asynchronously, replying over `reply`.
+    fn execute_control_confirm_launcher(
+        &mut self,
+        reply: mpsc::SyncSender<Result<JsonValue, ControlError>>,
+        timed_out: Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(launcher) = self.tickets.dispatch_launcher.as_ref() else {
+            let _ = reply.send(Err(ControlError::ExecutionFailed(
+                "dispatch launcher is not open".into(),
+            )));
+            return false;
+        };
+        if launcher.launching {
+            let _ = reply.send(Err(ControlError::ExecutionFailed(
+                "dispatch launcher is already launching".into(),
+            )));
+            return false;
+        }
+        let plan = match &launcher.cached_preview {
+            Ok(plan) => plan.clone(),
+            Err(err) => {
+                let _ = reply.send(Err(ControlError::ExecutionFailed(err.clone())));
+                return false;
+            }
+        };
+        if let Some(&existing_session) = self
+            .runtime
+            .controller()
+            .linked_sessions_by_ticket()
+            .get(&plan.ticket_id)
+        {
+            let _ = reply.send(Err(ControlError::ExecutionFailed(format!(
+                "ticket {} is already linked to active {existing_session}",
+                plan.ticket_id
+            ))));
+            return false;
+        }
+        if self.in_flight_dispatches.contains(&plan.ticket_id) {
+            let _ = reply.send(Err(ControlError::ExecutionFailed(format!(
+                "ticket {} already has a dispatch in progress",
+                plan.ticket_id
+            ))));
+            return false;
+        }
+        let Some(host) = self
+            .runtime
+            .controller()
+            .hosts()
+            .iter()
+            .find(|candidate| candidate.id == plan.host_id)
+            .cloned()
+        else {
+            let _ = reply.send(Err(ControlError::Core(CoreError::UnknownHost(
+                plan.host_id,
+            ))));
+            return false;
+        };
+
+        if let Some(active_launcher) = self.tickets.dispatch_launcher.as_mut() {
+            active_launcher.launching = true;
+            active_launcher.error = None;
+        }
+        self.in_flight_dispatches.insert(plan.ticket_id.clone());
+        let tracked_ticket_id = plan.ticket_id.clone();
+        self.tickets.dispatch_generation = self.tickets.dispatch_generation.wrapping_add(1);
+        let dispatch_generation = self.tickets.dispatch_generation;
+        self.tickets.dispatch_task = None;
+
+        cx.spawn(async move |this, cx| {
+            let background_plan = plan.clone();
+            let background_host = host.clone();
+            let worktree_result = cx
+                .background_executor()
+                .spawn(async move { prepare_worktree_for_host(&background_plan, &background_host) })
+                .await;
+
+            let update_outcome = this.update(cx, |shell, cx| {
+                shell.in_flight_dispatches.remove(&tracked_ticket_id);
+                if shell.tickets.dispatch_generation != dispatch_generation {
+                    let _ = reply.send(Err(ControlError::ExecutionFailed(
+                        "dispatch launcher was canceled while launching".into(),
+                    )));
+                    return;
+                }
+                if timed_out.load(Ordering::SeqCst) {
+                    if let Some(active_launcher) = shell.tickets.dispatch_launcher.as_mut()
+                        && active_launcher.ticket.id == plan.ticket_id
+                    {
+                        active_launcher.launching = false;
+                    }
+                    cx.notify();
+                    return;
+                }
+                match worktree_result {
+                    Ok(_) => match shell.finish_dispatched_session(&plan, &host, cx) {
+                        Ok(session_id) => {
+                            cx.notify();
+                            let _ = reply.send(Ok(serialize_dispatch_result(session_id, &plan)));
+                        }
+                        Err(err) => {
+                            if let Some(active_launcher) = shell.tickets.dispatch_launcher.as_mut()
+                                && active_launcher.ticket.id == plan.ticket_id
+                            {
+                                active_launcher.launching = false;
+                                active_launcher.error = Some(err.to_string());
+                            }
+                            cx.notify();
+                            let _ = reply.send(Err(ControlError::Core(err)));
+                        }
+                    },
+                    Err(err) => {
+                        if let Some(active_launcher) = shell.tickets.dispatch_launcher.as_mut()
+                            && active_launcher.ticket.id == plan.ticket_id
+                        {
+                            active_launcher.launching = false;
+                            active_launcher.error = Some(err.to_string());
+                        }
+                        cx.notify();
+                        let _ = reply.send(Err(ControlError::Core(err)));
+                    }
+                }
+            });
+            if update_outcome.is_err() {
+                let _ = reply.send(Err(ControlError::ExecutionFailed(
+                    "Code Buddy window closed during confirm_ticket_launcher".into(),
+                )));
+            }
+        })
+        .detach();
+        true
     }
 
     /// Spawns and links a Session for a prepared worktree `DispatchPlan`, rolling back on link failure and claiming the issue asynchronously.
@@ -1468,7 +2031,7 @@ impl CockpitShell {
             .tickets
             .records
             .iter()
-            .find(|candidate| candidate.id == ticket_id)
+            .find(|candidate| candidate.id == ticket_id && candidate.is_open)
             .cloned()
         else {
             let _ = reply.send(Err(ControlError::Core(CoreError::UnknownTicket(ticket_id))));
@@ -1554,22 +2117,7 @@ impl CockpitShell {
                     Ok(_) => match shell.finish_dispatched_session(&plan, &host, cx) {
                         Ok(session_id) => {
                             cx.notify();
-                            let mut out = BTreeMap::new();
-                            out.insert("session_id".into(), session_id_to_json(session_id));
-                            out.insert(
-                                "ticket_id".into(),
-                                JsonValue::String(plan.ticket_id.as_str().into()),
-                            );
-                            out.insert("host_id".into(), JsonValue::String(host.id.to_string()));
-                            out.insert(
-                                "branch".into(),
-                                JsonValue::String(plan.branch_name.clone()),
-                            );
-                            out.insert(
-                                "worktree_path".into(),
-                                JsonValue::String(plan.worktree_path.clone()),
-                            );
-                            let _ = reply.send(Ok(JsonValue::Object(out)));
+                            let _ = reply.send(Ok(serialize_dispatch_result(session_id, &plan)));
                         }
                         Err(err) => {
                             let _ = reply.send(Err(ControlError::Core(err)));
@@ -2002,8 +2550,8 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Switches the Tickets Panel filter; clicking `CurrentRepo` immediately refreshes the active Session's cwd and triggers repo discovery/auto-fetch.
-    pub(crate) fn set_ticket_filter(&mut self, filter: TicketFilter, cx: &mut Context<Self>) {
+    /// Applies a `TicketFilter` to `self.tickets`, refreshing the active repo when `CurrentRepo` is selected (`RULE-027`).
+    fn apply_ticket_filter(&mut self, filter: TicketFilter, cx: &mut Context<Self>) {
         self.tickets.filter = filter;
         if filter == TicketFilter::CurrentRepo {
             self.refresh_active_session_cwd_and_repo(cx);
@@ -2012,6 +2560,11 @@ impl CockpitShell {
             let active_key = self.active_session_lookup_key();
             self.tickets.update_loading_flag(active_key.as_ref());
         }
+    }
+
+    /// Switches the Tickets Panel filter; clicking `CurrentRepo` immediately refreshes the active Session's cwd and triggers repo discovery/auto-fetch.
+    pub(crate) fn set_ticket_filter(&mut self, filter: TicketFilter, cx: &mut Context<Self>) {
+        self.apply_ticket_filter(filter, cx);
         cx.notify();
     }
 
@@ -2680,12 +3233,12 @@ impl CockpitShell {
         self.tickets.rebuild_grouped(self.runtime.controller());
     }
 
-    /// Toggles the unprivileged macOS Keep Alive IOKit assertion and refreshes live AC/battery/display telemetry.
-    pub(crate) fn toggle_keep_alive(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_rename = None;
-        self.sidebar_context_menu = None;
+    /// Toggles the unprivileged macOS Keep Alive IOKit assertion, dismissing Sidebar menus only on success (`RULE-027`, `PROG-064`).
+    fn apply_keep_alive_toggle(&mut self) -> Result<JsonValue, ControlError> {
         match self.keep_alive.toggle() {
             Ok(state) => {
+                self.sidebar_rename = None;
+                self.sidebar_context_menu = None;
                 self.last_error = None;
                 self.power_poll_ticks = 0;
                 if state.enabled || self.keep_alive_popover_open {
@@ -2693,27 +3246,72 @@ impl CockpitShell {
                 } else {
                     self.keep_alive_error = None;
                 }
+                let controller = self.runtime.controller();
+                let summary = self
+                    .keep_alive
+                    .summary(controller.hosts(), controller.sessions());
+                Ok(serialize_keep_alive_payload(
+                    &summary,
+                    self.keep_alive_popover_open,
+                    self.keep_alive_error.as_deref(),
+                ))
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
+                Err(ControlError::Core(err))
             }
         }
+    }
+
+    /// Applies `action` to the Keep Alive popover, refusing to open while the Sidebar is hidden (`RULE-027`, `PROG-064`).
+    fn apply_keep_alive_popover(
+        &mut self,
+        action: PopoverAction,
+    ) -> Result<JsonValue, ControlError> {
+        let next_open = match action {
+            PopoverAction::Open => true,
+            PopoverAction::Close => false,
+            PopoverAction::Toggle => !self.keep_alive_popover_open,
+        };
+        if next_open
+            && !self
+                .runtime
+                .controller()
+                .is_panel_visible(PanelSlot::Sidebar)
+        {
+            return Err(ControlError::ExecutionFailed(
+                "cannot open Keep Alive popover while Sidebar is hidden".into(),
+            ));
+        }
+        self.keep_alive_popover_open = next_open;
+        self.power_poll_ticks = 0;
+        if next_open {
+            self.artifact_input.blur();
+            self.terminal_selection.dismiss_context_menu();
+            self.sidebar_rename = None;
+            self.sidebar_context_menu = None;
+            self.poll_keep_alive_environment();
+        }
+        let controller = self.runtime.controller();
+        let summary = self
+            .keep_alive
+            .summary(controller.hosts(), controller.sessions());
+        Ok(serialize_keep_alive_payload(
+            &summary,
+            self.keep_alive_popover_open,
+            self.keep_alive_error.as_deref(),
+        ))
+    }
+
+    /// Toggles the unprivileged macOS Keep Alive IOKit assertion and refreshes live AC/battery/display telemetry.
+    pub(crate) fn toggle_keep_alive(&mut self, cx: &mut Context<Self>) {
+        let _ = self.apply_keep_alive_toggle();
         cx.notify();
     }
 
     /// Toggles visibility of the Keep Alive clamshell popover, immediately refreshing power telemetry when opened.
     pub(crate) fn toggle_keep_alive_popover(&mut self, cx: &mut Context<Self>) {
-        self.keep_alive_popover_open = !self.keep_alive_popover_open;
-        if self.keep_alive_popover_open {
-            self.artifact_input.blur();
-            self.terminal_selection.dismiss_context_menu();
-            self.sidebar_rename = None;
-            self.sidebar_context_menu = None;
-        }
-        self.power_poll_ticks = 0;
-        if self.keep_alive_popover_open {
-            self.poll_keep_alive_environment();
-        }
+        let _ = self.apply_keep_alive_popover(PopoverAction::Toggle);
         cx.notify();
     }
 
@@ -5112,10 +5710,16 @@ fn start_control_socket_listener(
             })?;
             match reply_rx.recv_timeout(CONTROL_COMMAND_REPLY_TIMEOUT) {
                 Ok(result) => result,
-                Err(_) => {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
                     timed_out.store(true, Ordering::SeqCst);
                     Err(ControlError::ExecutionFailed(
                         "timed out waiting for Code Buddy UI to handle control command".into(),
+                    ))
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    timed_out.store(true, Ordering::SeqCst);
+                    Err(ControlError::ExecutionFailed(
+                        "Code Buddy UI loop closed before handling control command".into(),
                     ))
                 }
             }
