@@ -59,6 +59,11 @@ jobs:
               signed_mode="true"
             fi
 
+            if [[ "${GITHUB_REF_TYPE}" == "tag" && -n "${INPUT_VERSION}" && "${INPUT_VERSION}" != "${GITHUB_REF_NAME}" ]]; then
+              echo "error: workflow_dispatch on tag '${GITHUB_REF_NAME}' cannot override version to '${INPUT_VERSION}'" >&2
+              exit 1
+            fi
+
             if [[ -n "${INPUT_VERSION}" ]]; then
               release_version="${INPUT_VERSION}"
             elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
@@ -77,8 +82,8 @@ jobs:
             fi
           fi
 
-          if [[ -z "${release_version}" ]] || [[ "${release_version}" == *".."* ]] || [[ ! "${release_version}" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
-            echo "error: invalid release version '${release_version}' (expected [A-Za-z0-9][A-Za-z0-9._+-]* without '..')" >&2
+          if [[ -z "${release_version}" ]] || [[ -z "${release_version#v}" ]] || [[ "${release_version}" == *".."* ]] || [[ ! "${release_version}" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+            echo "error: invalid release version '${release_version}' (expected non-bare [A-Za-z0-9][A-Za-z0-9._+-]* without '..')" >&2
             exit 1
           fi
 
@@ -145,6 +150,7 @@ jobs:
           chmod 0700 "${SIGNING_DIR}"
 
           KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::${KEYCHAIN_PASSWORD}"
 
           printf '%s' "${MACOS_SIGNING_CERT_P12_BASE64}" | tr -d '[:space:]' | base64 --decode > "${CERT_P12_PATH}"
           chmod 0600 "${CERT_P12_PATH}"
@@ -160,22 +166,31 @@ jobs:
           security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
           security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
           security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
-          security list-keychains -d user -s "${KEYCHAIN_PATH}" "${existing_keychains[@]}"
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" ${existing_keychains[@]+"${existing_keychains[@]}"}
           security default-keychain -d user -s "${KEYCHAIN_PATH}"
 
           security import "${CERT_P12_PATH}" \
             -P "${MACOS_SIGNING_CERT_PASSWORD}" \
-            -A \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security \
             -t cert \
             -f pkcs12 \
             -k "${KEYCHAIN_PATH}"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
 
           # Remove raw .p12 as soon as it is imported into the ephemeral keychain.
-          rm -P -f "${CERT_P12_PATH}"
+          rm -f "${CERT_P12_PATH}"
 
           identities="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}")"
-          if ! printf '%s\n' "${identities}" | grep -Fq "${MACOS_SIGN_IDENTITY}"; then
+          identity_matched=0
+          if [[ "${MACOS_SIGN_IDENTITY}" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+            if printf '%s\n' "${identities}" | grep -Eiq -- "^[[:space:]]*[0-9]+\\)[[:space:]]+${MACOS_SIGN_IDENTITY}[[:space:]]"; then
+              identity_matched=1
+            fi
+          elif printf '%s\n' "${identities}" | grep -Fq -- "\"${MACOS_SIGN_IDENTITY}\""; then
+            identity_matched=1
+          fi
+          if [[ "${identity_matched}" -ne 1 ]]; then
             echo "error: imported certificate keychain does not contain configured MACOS_SIGN_IDENTITY" >&2
             exit 1
           fi
@@ -222,7 +237,7 @@ jobs:
           if [[ -e "${KEYCHAIN_PATH}" ]]; then
             security delete-keychain "${KEYCHAIN_PATH}" >/dev/null 2>&1 || true
           fi
-          rm -P -f "${SIGNING_DIR}/"*.p12 "${SIGNING_DIR}/"*.p8 "${KEYCHAIN_PATH}" 2>/dev/null || true
+          rm -f "${SIGNING_DIR}/"*.p12 "${SIGNING_DIR}/"*.p8 "${KEYCHAIN_PATH}"
           rm -rf "${SIGNING_DIR}"
 
       - name: Upload packaged DMG artifact
@@ -236,7 +251,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') && steps.config.outputs.signed_mode == 'true'
+        if: startsWith(github.ref, 'refs/tags/v') && steps.config.outputs.signed_mode == 'true' && steps.config.outputs.release_version == github.ref_name
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

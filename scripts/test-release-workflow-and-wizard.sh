@@ -76,12 +76,14 @@ test_release_workflow_yaml_and_contract() {
     assert_file_exists "${wf}"
 
     local json_file="${dir}/workflow.json"
+    local steps_dir="${dir}/workflow-steps"
+    mkdir -p "${steps_dir}"
     ruby -ryaml -rjson -e '
         data = YAML.safe_load(File.read(ARGV[0]), aliases: true)
         File.write(ARGV[1], JSON.generate(data))
     ' "${wf}" "${json_file}"
 
-    python3 - "${json_file}" "${wf}" <<'PY'
+    python3 - "${json_file}" "${wf}" "${steps_dir}" <<'PY'
 import json
 import pathlib
 import re
@@ -89,6 +91,7 @@ import sys
 
 wf_json = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 wf_raw = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+steps_dir = pathlib.Path(sys.argv[3])
 
 # Ruby YAML 1.1 parses unquoted `on:` as boolean key `true`.
 on_block = wf_json.get("on") or wf_json.get("true")
@@ -128,12 +131,15 @@ assert any(u.startswith("actions/checkout@") for u in uses_list), f"missing acti
 for u in uses_list:
     assert sha_re.match(u), f"action must be pinned to a full 40-hex commit SHA (PROG-030): {u}"
 
-# Guard against GitHub Actions script injection: never interpolate inputs.* directly in run:.
-for step in steps:
+# Guard against GitHub Actions expression injection: forbid any `${{` directly in run:.
+for idx, step in enumerate(steps):
     run_src = step.get("run") or ""
-    assert not re.search(r"\$\{\{\s*(github\.event\.)?inputs\.", run_src), (
-        f"step {step.get('name')!r} interpolates inputs.* directly in run: (use env: instead)"
-    )
+    if run_src:
+        assert "${{" not in run_src, (
+            f"step {step.get('name')!r} interpolates GitHub expression directly in run: (use env: instead)"
+        )
+        step_id = step.get("id") or f"step-{idx}"
+        (steps_dir / f"{idx:02d}-{step_id}.sh").write_text(run_src, encoding="utf-8")
 
 all_runs = "\n".join(s.get("run") or "" for s in steps)
 
@@ -160,12 +166,15 @@ assert expected_secrets.issubset(found_secrets), (
     f"missing secrets in workflow: {sorted(expected_secrets - found_secrets)}"
 )
 
-# Verify ephemeral keychain & 0600 notary key handling.
+# Verify ephemeral keychain, masking, narrowed ACL, and 0600 notary key handling.
 for required_cmd in (
+    "::add-mask::${KEYCHAIN_PASSWORD}",
     "security create-keychain",
     "security unlock-keychain",
     "security import",
+    "-T /usr/bin/codesign",
     "security set-key-partition-list -S apple-tool:,apple:,codesign:",
+    '${existing_keychains[@]+"${existing_keychains[@]}"}',
     "chmod 0600",
     "./scripts/package-dmg.sh",
     "--require-signing",
@@ -177,23 +186,22 @@ for required_cmd in (
 ):
     assert required_cmd in wf_raw, f"workflow missing required token: {required_cmd}"
 
-# Verify if: always() cleanup step removes keychain, .p12, and .p8 material.
+# Verify if: always() cleanup step deletes keychain and removes .p12/.p8/signing dir.
 cleanup_steps = [s for s in steps if "always()" in str(s.get("if") or "")]
 assert cleanup_steps, "workflow must have an if: always() cleanup step for ephemeral signing material"
 cleanup_runs = "\n".join(s.get("run") or "" for s in cleanup_steps)
 assert "security delete-keychain" in cleanup_runs, "cleanup step must delete ephemeral keychain"
-assert ".p12" in cleanup_runs or "SIGNING_DIR" in cleanup_runs, "cleanup step must remove .p12 material"
-assert ".p8" in cleanup_runs or "SIGNING_DIR" in cleanup_runs, "cleanup step must remove .p8 material"
+assert 'rm -f "${SIGNING_DIR}/"*.p12 "${SIGNING_DIR}/"*.p8' in cleanup_runs, "cleanup step must rm -f .p12 and .p8 files"
+assert 'rm -rf "${SIGNING_DIR}"' in cleanup_runs, "cleanup step must remove SIGNING_DIR"
 
-# Verify GitHub Release creation/upload attaches DMG + SHA256SUMS.txt and skips ad-hoc runs.
+# Verify GitHub Release creation/upload attaches DMG + SHA256SUMS.txt and guards against mismatched/ad-hoc runs.
 release_steps = [s for s in steps if "gh release " in (s.get("run") or "")]
 assert release_steps, "workflow must include a gh release publish step"
 rel_step = release_steps[0]
 rel_if = str(rel_step.get("if") or "")
 assert "signed_mode == 'true'" in rel_if, f"release step must guard on signed_mode == 'true': {rel_if}"
-assert "refs/tags/v" in rel_if or "ref_type == 'tag'" in rel_if, (
-    f"release step must only publish on tagged releases: {rel_if}"
-)
+assert "refs/tags/v" in rel_if, f"release step must only publish on v* tags: {rel_if}"
+assert "release_version == github.ref_name" in rel_if, f"release step must verify release_version matches tag: {rel_if}"
 rel_run = rel_step.get("run") or ""
 assert "gh release create" in rel_run, "release step must use gh release create"
 assert "gh release upload" in rel_run and "--clobber" in rel_run, "release step must support idempotent gh release upload --clobber"
@@ -202,6 +210,89 @@ assert "SHA256SUMS.txt" in rel_run, "release step must attach SHA256SUMS.txt"
 assert "Code Buddy.app" in rel_run and "Applications" in rel_run, "release notes must include drag-to-Applications install note"
 assert "shasum" in rel_run, "release notes must include checksum verification instructions"
 PY
+
+    # Syntax-check every extracted workflow run: block with macOS /bin/bash.
+    local step_script
+    for step_script in "${steps_dir}"/*.sh; do
+        /bin/bash -n "${step_script}"
+    done
+
+    # Behavioral check of the extracted `config` step under /bin/bash 3.2.
+    local config_script="${steps_dir}/01-config.sh"
+    assert_file_exists "${config_script}"
+
+    local gh_out="${dir}/github_output"
+    local status=0 err_out=""
+
+    # Bare tag "v" must fail preflight before Rust compilation.
+    : > "${gh_out}"
+    err_out="$(
+        cd "${REPO_ROOT}" && \
+        GITHUB_EVENT_NAME="push" \
+        GITHUB_REF_TYPE="tag" \
+        GITHUB_REF_NAME="v" \
+        INPUT_VERSION="" \
+        ALLOW_ADHOC="false" \
+        SECRET_P12_B64="x" SECRET_P12_PASS="x" SECRET_SIGN_ID="x" \
+        SECRET_NOTARY_P8_B64="x" SECRET_NOTARY_KEY_ID="x" SECRET_NOTARY_ISSUER_ID="x" \
+        GITHUB_OUTPUT="${gh_out}" \
+            /bin/bash "${config_script}" 2>&1
+    )" || status=$?
+    assert_eq "${status}" "1" "bare tag 'v' fails preflight"
+    assert_contains "${err_out}" "invalid release version" "bare tag error message"
+
+    # workflow_dispatch on tag with conflicting version input fails closed.
+    status=0
+    : > "${gh_out}"
+    err_out="$(
+        cd "${REPO_ROOT}" && \
+        GITHUB_EVENT_NAME="workflow_dispatch" \
+        GITHUB_REF_TYPE="tag" \
+        GITHUB_REF_NAME="v0.1.0" \
+        INPUT_VERSION="v9.9.9" \
+        ALLOW_ADHOC="false" \
+        SECRET_P12_B64="x" SECRET_P12_PASS="x" SECRET_SIGN_ID="x" \
+        SECRET_NOTARY_P8_B64="x" SECRET_NOTARY_KEY_ID="x" SECRET_NOTARY_ISSUER_ID="x" \
+        GITHUB_OUTPUT="${gh_out}" \
+            /bin/bash "${config_script}" 2>&1
+    )" || status=$?
+    assert_eq "${status}" "1" "conflicting tag dispatch version fails preflight"
+    assert_contains "${err_out}" "cannot override version" "conflicting tag error message"
+
+    # Tag push with missing secret fails closed and names missing secret.
+    status=0
+    : > "${gh_out}"
+    err_out="$(
+        cd "${REPO_ROOT}" && \
+        GITHUB_EVENT_NAME="push" \
+        GITHUB_REF_TYPE="tag" \
+        GITHUB_REF_NAME="v0.1.0" \
+        INPUT_VERSION="" \
+        ALLOW_ADHOC="true" \
+        SECRET_P12_B64="x" SECRET_P12_PASS="x" SECRET_SIGN_ID="x" \
+        SECRET_NOTARY_P8_B64="" SECRET_NOTARY_KEY_ID="x" SECRET_NOTARY_ISSUER_ID="x" \
+        GITHUB_OUTPUT="${gh_out}" \
+            /bin/bash "${config_script}" 2>&1
+    )" || status=$?
+    assert_eq "${status}" "1" "tag push missing secret fails closed even if allow_adhoc set"
+    assert_contains "${err_out}" "APPLE_NOTARY_KEY_P8_BASE64" "names missing secret"
+
+    # workflow_dispatch with allow_adhoc=true resolves signed_mode=false and Cargo.toml version.
+    : > "${gh_out}"
+    (
+        cd "${REPO_ROOT}" && \
+        GITHUB_EVENT_NAME="workflow_dispatch" \
+        GITHUB_REF_TYPE="branch" \
+        GITHUB_REF_NAME="main" \
+        INPUT_VERSION="" \
+        ALLOW_ADHOC="true" \
+        SECRET_P12_B64="" SECRET_P12_PASS="" SECRET_SIGN_ID="" \
+        SECRET_NOTARY_P8_B64="" SECRET_NOTARY_KEY_ID="" SECRET_NOTARY_ISSUER_ID="" \
+        GITHUB_OUTPUT="${gh_out}" \
+            /bin/bash "${config_script}" >/dev/null
+    )
+    assert_contains "$(cat "${gh_out}")" "signed_mode=false" "dispatch allow_adhoc sets signed_mode=false"
+    assert_contains "$(cat "${gh_out}")" "release_version=" "dispatch resolves default version"
 }
 
 test_wizard_script_syntax_executable_and_secret_parity() {
@@ -213,8 +304,8 @@ test_wizard_script_syntax_executable_and_secret_parity() {
         return 1
     fi
 
-    bash -n "${wizard}"
-    bash -n "${REPO_ROOT}/scripts/test-release-workflow-and-wizard.sh"
+    /bin/bash -n "${wizard}"
+    /bin/bash -n "${REPO_ROOT}/scripts/test-release-workflow-and-wizard.sh"
     if command -v shellcheck >/dev/null 2>&1; then
         shellcheck "${wizard}" "${REPO_ROOT}/scripts/test-release-workflow-and-wizard.sh"
     fi
@@ -243,9 +334,11 @@ for secret_name in expected:
 
 assert "# STAGES:" in wiz_raw, "wizard must retain the /wizard template STAGES marker"
 
-# Wizard stages must never persist signing secrets into local .env files.
+# Wizard stages must never persist signing secrets into local .env files or wipe Stage 4 via finish().
 stages_body = wiz_raw.split("# STAGES:", 1)[1]
 assert "write_env " not in stages_body, "signing wizard must never call write_env to write signing secrets to .env"
+assert '"~/"*' not in stages_body, "use \\~/* instead of quoted \"~/\"* to satisfy ShellCheck SC2088"
+assert "\n  finish\n" not in stages_body, "do not call finish() after Stage 4 (it calls _clear and wipes verification output)"
 PY
 }
 
@@ -268,6 +361,11 @@ test_wizard_help_and_cli_validation() {
     status=0
     err="$("${wizard}" --repo 2>&1)" || status=$?
     assert_eq "${status}" "2" "missing --repo value exit code"
+
+    status=0
+    err="$("${wizard}" --repo --web 2>&1)" || status=$?
+    assert_eq "${status}" "2" "invalid --repo value exit code"
+    assert_contains "${err}" "invalid --repo" "invalid --repo error message"
 }
 
 write_mock_cli_shims() {
@@ -283,6 +381,7 @@ set -euo pipefail
 printf 'gh %s\n' "\$*" >> "${gh_log}"
 cmd="\${1:-}"
 sub="\${2:-}"
+expected_repo="\${MOCK_EXPECTED_REPO:-constdecimalserrno/code-buddy}"
 case "\${cmd} \${sub}" in
     "auth status")
         if [[ "\${MOCK_GH_AUTH_FAIL:-0}" == "1" ]]; then
@@ -293,14 +392,26 @@ case "\${cmd} \${sub}" in
         exit 0
         ;;
     "repo view")
+        if [[ "\${3:-}" != "\${expected_repo}" ]]; then
+            echo "unexpected repo in repo view: \${3:-}" >&2
+            exit 1
+        fi
         if [[ "\${MOCK_GH_REPO_FAIL:-0}" == "1" ]]; then
             echo "GraphQL: Could not resolve to a Repository" >&2
             exit 1
         fi
-        printf '{"nameWithOwner":"constdecimalserrno/code-buddy"}\n'
+        printf '{"nameWithOwner":"%s"}\n' "\${expected_repo}"
         exit 0
         ;;
     "secret list")
+        if [[ "\$*" != *"--repo \${expected_repo}"* ]] || [[ "\$*" != *"--json name"* ]]; then
+            echo "unexpected secret list flags: \$*" >&2
+            exit 1
+        fi
+        if [[ "\${MOCK_GH_SECRET_LIST_FAIL:-0}" == "1" ]]; then
+            echo "HTTP 403: Must have admin rights to Repository." >&2
+            exit 1
+        fi
         if [[ -n "\${MOCK_GH_SECRETS:-}" ]]; then
             printf '%s\n' "\${MOCK_GH_SECRETS}" | tr ',' '\n' | sed '/^$/d'
         fi
@@ -308,6 +419,14 @@ case "\${cmd} \${sub}" in
         ;;
     "secret set")
         secret_name="\${3:-}"
+        if [[ "\$*" != *"--repo \${expected_repo}"* ]]; then
+            echo "missing --repo on secret set: \$*" >&2
+            exit 1
+        fi
+        if [[ "\${MOCK_GH_SECRET_SET_FAIL:-0}" == "1" ]]; then
+            echo "HTTP 403: Resource not accessible by integration" >&2
+            exit 1
+        fi
         val="\$(cat)"
         printf '%s=%s\n' "\${secret_name}" "\${val}" >> "${secret_store}"
         exit 0
@@ -342,7 +461,7 @@ EOF
     chmod 0755 "${mock_bin}/gh" "${mock_bin}/security" "${mock_bin}/open"
 }
 
-test_wizard_check_all_present_vs_missing_with_mock_gh() {
+test_wizard_check_all_present_vs_missing_and_errors_with_mock_gh() {
     local dir="$1"
     local wizard="${REPO_ROOT}/scripts/setup-signing-wizard.sh"
     local mock_bin="${dir}/mock-bin"
@@ -384,7 +503,21 @@ test_wizard_check_all_present_vs_missing_with_mock_gh() {
     assert_contains "${out_partial}" "APPLE_NOTARY_KEY_P8_BASE64" "mentions missing p8 secret"
     assert_not_contains "$(cat "${gh_log}")" "secret set" "partial check must never mutate secrets"
 
-    # Case C: gh auth failure -> fails closed
+    # Case C: gh secret list HTTP 403 -> fails loudly (never reports 0/6 missing)
+    : > "${gh_log}"
+    local out_list_err
+    status=0
+    out_list_err="$(
+        PATH="${mock_bin}:${PATH}" \
+        CODE_BUDDY_TMPDIR="${dir}/tmp-list-err" \
+        MOCK_GH_SECRET_LIST_FAIL=1 \
+            "${wizard}" --check 2>&1
+    )" || status=$?
+    assert_eq "${status}" "1" "secret list failure exit code"
+    assert_contains "${out_list_err}" "HTTP 403" "propagates gh secret list stderr"
+    assert_not_contains "${out_list_err}" "0/6" "must not misreport API error as 0/6 missing"
+
+    # Case D: gh auth failure -> fails closed
     : > "${gh_log}"
     local out_auth
     status=0
@@ -398,18 +531,19 @@ test_wizard_check_all_present_vs_missing_with_mock_gh() {
     assert_contains "${out_auth}" "gh auth" "mentions gh auth prerequisite"
     assert_not_contains "$(cat "${gh_log}")" "secret set" "auth failure never mutates"
 
-    # Case D: gh repo access failure -> fails closed
+    # Case E: gh repo access failure with custom --repo -> fails closed
     : > "${gh_log}"
     local out_repo
     status=0
     out_repo="$(
         PATH="${mock_bin}:${PATH}" \
         CODE_BUDDY_TMPDIR="${dir}/tmp-d" \
+        MOCK_EXPECTED_REPO="acme/custom-repo" \
         MOCK_GH_REPO_FAIL=1 \
-            "${wizard}" --check 2>&1
+            "${wizard}" --check --repo acme/custom-repo 2>&1
     )" || status=$?
     assert_eq "${status}" "1" "repo access failure exit code"
-    assert_contains "${out_repo}" "constdecimalserrno/code-buddy" "mentions repo name on access failure"
+    assert_contains "${out_repo}" "acme/custom-repo" "mentions custom repo name on access failure"
     assert_not_contains "$(cat "${gh_log}")" "secret set" "repo failure never mutates"
 }
 
@@ -417,9 +551,12 @@ generate_synthetic_signing_fixtures() {
     local dir="$1"
     local p12_pass="$2"
     local cert_cn="$3"
+    local spaced_dir="${dir}/My Certs"
+    mkdir -p "${spaced_dir}"
     local key_pem="${dir}/dev-id.key"
     local cert_pem="${dir}/dev-id.crt"
-    local p12_out="${dir}/test-cert.p12"
+    local p12_out="${spaced_dir}/test cert.p12"
+    local cert_only_p12="${dir}/cert-only.p12"
     local p8_out="${dir}/AuthKey_AB12CD34EF.p8"
 
     openssl req -x509 -newkey rsa:2048 -nodes \
@@ -432,10 +569,16 @@ generate_synthetic_signing_fixtures() {
         -inkey "${key_pem}" \
         -in "${cert_pem}" \
         -passout env:CODE_BUDDY_FIXTURE_PASS >/dev/null 2>&1
+    CODE_BUDDY_FIXTURE_PASS="${p12_pass}" openssl pkcs12 -export -nokeys \
+        -out "${cert_only_p12}" \
+        -in "${cert_pem}" \
+        -passout env:CODE_BUDDY_FIXTURE_PASS >/dev/null 2>&1
 
+    # Emit CRLF-terminated .p8 to verify CRLF tolerance.
     openssl ecparam -name prime256v1 -genkey -noout 2>/dev/null \
-        | openssl pkcs8 -topk8 -nocrypt -out "${p8_out}" 2>/dev/null
-    chmod 0600 "${p12_out}" "${p8_out}"
+        | openssl pkcs8 -topk8 -nocrypt 2>/dev/null \
+        | awk '{printf "%s\r\n", $0}' > "${p8_out}"
+    chmod 0600 "${p12_out}" "${cert_only_p12}" "${p8_out}"
 }
 
 test_wizard_dry_run_and_interactive_upload_with_synthetic_keys() {
@@ -447,37 +590,35 @@ test_wizard_dry_run_and_interactive_upload_with_synthetic_keys() {
     local open_log="${dir}/open.log"
     write_mock_cli_shims "${mock_bin}" "${gh_log}" "${secret_store}" "${open_log}"
 
+    # Use a comma in the organization CN and Finder-style backslash-escaped spaces in the .p12 path.
     local p12_pass="synthetic-p12-pass-999"
-    local cert_cn="Developer ID Application: Fixture Dev (TEAM999)"
+    local cert_cn="Developer ID Application: Acme, Inc. (TEAM999)"
     local key_id="AB12CD34EF"
     local issuer_id="11111111-2222-3333-4444-555555555555"
     generate_synthetic_signing_fixtures "${dir}" "${p12_pass}" "${cert_cn}"
 
-    local p12_file="${dir}/test-cert.p12"
+    local p12_file="${dir}/My Certs/test cert.p12"
+    local p12_escaped="${dir}/My\\ Certs/test\\ cert.p12"
+    local cert_only_p12="${dir}/cert-only.p12"
     local p8_file="${dir}/AuthKey_AB12CD34EF.p8"
     local expected_p12_b64 expected_p8_b64 p8_body_snippet
     expected_p12_b64="$(base64 < "${p12_file}" | tr -d '\r\n')"
     expected_p8_b64="$(base64 < "${p8_file}" | tr -d '\r\n')"
-    p8_body_snippet="$(sed -n '2p' "${p8_file}")"
+    p8_body_snippet="$(sed -n '2p' "${p8_file}" | tr -d '\r')"
 
-    # Interactive prompt responses:
-    # 1. banner pause (Enter)
-    # 2. stage 1 pause after checking local Keychain (Enter)
-    # 3. stage 2: .p12 path, .p12 password (silent), signing identity (Enter accepts detected CN), confirm upload (y)
-    # 4. stage 3: .p8 path, Key ID, Issuer ID, confirm upload (y)
-    # 5. stage 4: verification stage (no extra prompt)
     local answers="${dir}/answers.txt"
     printf '\n\n%s\n%s\n%s\ny\n%s\n%s\n%s\ny\n' \
-        "${p12_file}" \
+        "${p12_escaped}" \
         "${p12_pass}" \
         "" \
         "${p8_file}" \
         "${key_id}" \
         "${issuer_id}" > "${answers}"
 
-    # Case A: --dry-run validates everything, mutates zero secrets, leaks zero secrets, cleans temp dir
+    # Case A: --dry-run validates everything, mutates zero secrets, opens zero browsers, leaks zero secrets, cleans temp dir
     : > "${gh_log}"
     : > "${secret_store}"
+    : > "${open_log}"
     local tmp_dry="${dir}/tmp-dry"
     local run_cwd="${dir}/cwd-dry"
     mkdir -p "${tmp_dry}" "${run_cwd}"
@@ -486,11 +627,13 @@ test_wizard_dry_run_and_interactive_upload_with_synthetic_keys() {
         cd "${run_cwd}" && \
         PATH="${mock_bin}:${PATH}" \
         CODE_BUDDY_TMPDIR="${tmp_dry}" \
-        MOCK_SIGN_IDENTITY="${cert_cn}" \
+        MOCK_SIGN_IDENTITY="" \
             "${wizard}" --dry-run < "${answers}" 2>&1
     )"
     assert_contains "${dry_out}" "dry-run" "dry-run banner/log"
+    assert_contains "${dry_out}" "Detected signing identity: ${cert_cn}" "comma CN detected intact"
     assert_contains "${dry_out}" "git tag v0.1.0 && git push origin v0.1.0" "prints release trigger command"
+    assert_eq "$(cat "${open_log}")" "" "dry-run must never launch browser"
     assert_not_contains "$(cat "${gh_log}")" "secret set" "dry-run must never invoke gh secret set"
     assert_not_contains "${dry_out}" "${p12_pass}" "dry-run must never echo p12 password"
     assert_not_contains "${dry_out}" "${p8_body_snippet}" "dry-run must never echo p8 private key"
@@ -504,7 +647,7 @@ test_wizard_dry_run_and_interactive_upload_with_synthetic_keys() {
         return 1
     fi
 
-    # Case B: full interactive upload sets all 6 exact secrets via stdin and leaks nothing
+    # Case B: full interactive upload sets all 6 exact secrets via stdin (with intact comma CN) and leaks nothing
     : > "${gh_log}"
     : > "${secret_store}"
     local tmp_real="${dir}/tmp-real"
@@ -553,21 +696,108 @@ for k, exp_v in expected.items():
     assert uploaded[k] == exp_v, f"secret {k} payload mismatch (len {len(uploaded[k])} != {len(exp_v)})"
 PY
 
-    # Case C: bad .p12 password fails validation without mutating any secrets
+    # Case C: existing secrets overwrite declined ('n' for both groups) -> zero mutations
     : > "${gh_log}"
     : > "${secret_store}"
+    local all_six="MACOS_SIGNING_CERT_P12_BASE64,MACOS_SIGNING_CERT_PASSWORD,MACOS_SIGN_IDENTITY,APPLE_NOTARY_KEY_P8_BASE64,APPLE_NOTARY_KEY_ID,APPLE_NOTARY_ISSUER_ID"
+    local decline_answers="${dir}/decline-answers.txt"
+    printf '\n\nn\nn\n' > "${decline_answers}"
+    local decline_out
+    decline_out="$(
+        PATH="${mock_bin}:${PATH}" \
+        CODE_BUDDY_TMPDIR="${dir}/tmp-decline" \
+        MOCK_GH_SECRETS="${all_six}" \
+        MOCK_SIGN_IDENTITY="${cert_cn}" \
+            "${wizard}" < "${decline_answers}" 2>&1
+    )"
+    assert_contains "${decline_out}" "Keeping existing Developer ID secrets" "kept cert secrets"
+    assert_contains "${decline_out}" "Keeping existing notarization secrets" "kept notary secrets"
+    assert_not_contains "$(cat "${gh_log}")" "secret set" "declining overwrite must never upload secrets"
+
+    # Case D: bad .p12 password fails validation without mutating any secrets or leaking password
+    : > "${gh_log}"
+    local tmp_bad="${dir}/tmp-bad"
+    mkdir -p "${tmp_bad}"
     local bad_answers="${dir}/bad-answers.txt"
     printf '\n\n%s\nwrong-password\n' "${p12_file}" > "${bad_answers}"
     local bad_status=0 bad_out
     bad_out="$(
         PATH="${mock_bin}:${PATH}" \
-        CODE_BUDDY_TMPDIR="${dir}/tmp-bad" \
+        CODE_BUDDY_TMPDIR="${tmp_bad}" \
         MOCK_SIGN_IDENTITY="${cert_cn}" \
             "${wizard}" < "${bad_answers}" 2>&1
     )" || bad_status=$?
     assert_eq "${bad_status}" "1" "invalid p12 password exit code"
+    assert_contains "${bad_out}" "openssl pkcs12" "invalid p12 error mentions openssl pkcs12"
     assert_not_contains "$(cat "${gh_log}")" "secret set" "failed p12 validation must never upload secrets"
     assert_not_contains "${bad_out}" "wrong-password" "failed run must never echo password"
+    if [[ -n "$(ls -A "${tmp_bad}")" ]]; then
+        echo "  expected EXIT trap to clean temp dir ${tmp_bad} after error" >&2
+        return 1
+    fi
+
+    # Case E: cert-only .p12 (no private key) rejected before uploading
+    : > "${gh_log}"
+    local cert_only_answers="${dir}/cert-only-answers.txt"
+    printf '\n\n%s\n%s\n' "${cert_only_p12}" "${p12_pass}" > "${cert_only_answers}"
+    bad_status=0
+    bad_out="$(
+        PATH="${mock_bin}:${PATH}" \
+        CODE_BUDDY_TMPDIR="${dir}/tmp-cert-only" \
+        MOCK_SIGN_IDENTITY="${cert_cn}" \
+            "${wizard}" < "${cert_only_answers}" 2>&1
+    )" || bad_status=$?
+    assert_eq "${bad_status}" "1" "cert-only p12 exit code"
+    assert_contains "${bad_out}" "contains no private key" "cert-only p12 error message"
+    assert_not_contains "$(cat "${gh_log}")" "secret set" "cert-only p12 must never upload secrets"
+
+    # Case F: invalid .p8 file rejected before uploading
+    : > "${gh_log}"
+    local bad_p8="${dir}/not-a-key.p8"
+    printf 'hello world\n' > "${bad_p8}"
+    local bad_p8_answers="${dir}/bad-p8-answers.txt"
+    printf '\n\nn\n%s\n' "${bad_p8}" > "${bad_p8_answers}"
+    bad_status=0
+    bad_out="$(
+        PATH="${mock_bin}:${PATH}" \
+        CODE_BUDDY_TMPDIR="${dir}/tmp-bad-p8" \
+        MOCK_GH_SECRETS="MACOS_SIGNING_CERT_P12_BASE64,MACOS_SIGNING_CERT_PASSWORD,MACOS_SIGN_IDENTITY" \
+        MOCK_SIGN_IDENTITY="${cert_cn}" \
+            "${wizard}" < "${bad_p8_answers}" 2>&1
+    )" || bad_status=$?
+    assert_eq "${bad_status}" "1" "invalid p8 exit code"
+    assert_contains "${bad_out}" "PEM private key" "invalid p8 error message"
+    assert_not_contains "$(cat "${gh_log}")" "secret set" "invalid p8 must never upload secrets"
+
+    # Case G: invalid Issuer ID UUID rejected before uploading
+    : > "${gh_log}"
+    local bad_issuer_answers="${dir}/bad-issuer-answers.txt"
+    printf '\n\nn\n%s\n%s\nnot-a-uuid\n' "${p8_file}" "${key_id}" > "${bad_issuer_answers}"
+    bad_status=0
+    bad_out="$(
+        PATH="${mock_bin}:${PATH}" \
+        CODE_BUDDY_TMPDIR="${dir}/tmp-bad-issuer" \
+        MOCK_GH_SECRETS="MACOS_SIGNING_CERT_P12_BASE64,MACOS_SIGNING_CERT_PASSWORD,MACOS_SIGN_IDENTITY" \
+        MOCK_SIGN_IDENTITY="${cert_cn}" \
+            "${wizard}" < "${bad_issuer_answers}" 2>&1
+    )" || bad_status=$?
+    assert_eq "${bad_status}" "1" "invalid issuer UUID exit code"
+    assert_contains "${bad_out}" "APPLE_NOTARY_ISSUER_ID" "invalid issuer error message"
+    assert_not_contains "$(cat "${gh_log}")" "secret set" "invalid issuer must never upload secrets"
+
+    # Case H: gh secret set HTTP 403 surfaces actual gh stderr
+    : > "${gh_log}"
+    bad_status=0
+    bad_out="$(
+        PATH="${mock_bin}:${PATH}" \
+        CODE_BUDDY_TMPDIR="${dir}/tmp-set-fail" \
+        MOCK_GH_SECRET_SET_FAIL=1 \
+        MOCK_SIGN_IDENTITY="${cert_cn}" \
+            "${wizard}" < "${answers}" 2>&1
+    )" || bad_status=$?
+    assert_eq "${bad_status}" "1" "gh secret set failure exit code"
+    assert_contains "${bad_out}" "HTTP 403" "surfaces gh secret set stderr"
+    assert_not_contains "${bad_out}" "${p12_pass}" "gh secret set failure never leaks password"
 }
 
 test_adr_0005_and_readme_docs() {
@@ -585,6 +815,7 @@ test_adr_0005_and_readme_docs() {
     assert_contains "${adr_text}" "macos-15" "ADR-0005 covers macos-15"
     assert_contains "${adr_text}" "ad-hoc" "ADR-0005 covers ad-hoc local fallback"
     assert_contains "${adr_text}" "ADR-0002" "ADR-0005 contrasts with 3kc ADR-0002"
+    assert_contains "${adr_text}" "Host's" "ADR-0005 uses GLOSSARY Host terminology"
 
     assert_contains "${readme_text}" "## Download & Releases" "README has Download & Releases section"
     assert_contains "${readme_text}" "./scripts/setup-signing-wizard.sh" "README documents setup-signing-wizard.sh"
@@ -610,7 +841,7 @@ trap 'exit 143' TERM
 run_test test_release_workflow_yaml_and_contract
 run_test test_wizard_script_syntax_executable_and_secret_parity
 run_test test_wizard_help_and_cli_validation
-run_test test_wizard_check_all_present_vs_missing_with_mock_gh
+run_test test_wizard_check_all_present_vs_missing_and_errors_with_mock_gh
 run_test test_wizard_dry_run_and_interactive_upload_with_synthetic_keys
 run_test test_adr_0005_and_readme_docs
 

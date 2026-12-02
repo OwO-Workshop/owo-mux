@@ -237,16 +237,26 @@ USAGE
 
 normalize_file_path() {
   local raw="$1"
+  local was_quoted=0
   # Trim leading/trailing whitespace and matching single/double quotes (Finder drag-and-drop).
   raw="${raw#"${raw%%[![:space:]]*}"}"
   raw="${raw%"${raw##*[![:space:]]}"}"
   if [[ "${raw}" == \'*\' && ${#raw} -ge 2 ]]; then
     raw="${raw:1:${#raw}-2}"
+    was_quoted=1
   elif [[ "${raw}" == \"*\" && ${#raw} -ge 2 ]]; then
     raw="${raw:1:${#raw}-2}"
+    was_quoted=1
   fi
-  if [[ "${raw}" == "~/"* ]]; then
+  if [[ "${raw}" == \~/* ]]; then
     raw="${HOME}/${raw#\~/}"
+  fi
+  # macOS Terminal escapes spaces with `\ ` on Finder drag-and-drop without quoting.
+  if [[ "${was_quoted}" -eq 0 && ! -e "${raw}" && "${raw}" == *\\* ]]; then
+    local unescaped="${raw//\\ / }"
+    if [[ -e "${unescaped}" ]]; then
+      raw="${unescaped}"
+    fi
   fi
   printf '%s' "${raw}"
 }
@@ -274,7 +284,15 @@ check_prerequisites() {
 
 list_existing_secret_names() {
   local repo="$1"
-  gh secret list --repo "${repo}" --json name --jq '.[].name' 2>/dev/null || true
+  local out
+  local err_file="${WIZARD_TMP_DIR}/gh-secret-list.err"
+  if ! out="$(gh secret list --repo "${repo}" --json name --jq '.[].name' 2>"${err_file}")"; then
+    local err_msg
+    err_msg="$(cat "${err_file}" 2>/dev/null || true)"
+    echo "error: failed to list GitHub Actions secrets on '${repo}': ${err_msg:-check repository secrets permission}" >&2
+    return 1
+  fi
+  printf '%s\n' "${out}"
 }
 
 secret_is_configured() {
@@ -284,8 +302,35 @@ secret_is_configured() {
 }
 
 list_local_dev_id_identities() {
-  security find-identity -v -p codesigning 2>/dev/null \
+  local out
+  local err_file="${WIZARD_TMP_DIR}/security-find-identity.err"
+  if ! out="$(security find-identity -v -p codesigning 2>"${err_file}")"; then
+    local err_msg
+    err_msg="$(cat "${err_file}" 2>/dev/null || true)"
+    warn "security find-identity failed (${err_msg:-unknown error}); skipping local Keychain lookup."
+    return 0
+  fi
+  printf '%s\n' "${out}" \
     | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' || true
+}
+
+run_pkcs12_with_fallback() {
+  local p12_path="$1"
+  local p12_pass="$2"
+  shift 2
+  local out=""
+  if out="$(CODE_BUDDY_P12_PASS="${p12_pass}" openssl pkcs12 "$@" \
+      -in "${p12_path}" -passin env:CODE_BUDDY_P12_PASS </dev/null 2>/dev/null)"; then
+    printf '%s\n' "${out}"
+    return 0
+  fi
+  # macOS Keychain exports PKCS#12 using legacy RC2/3DES ciphers that OpenSSL 3+ requires -legacy to read.
+  if out="$(CODE_BUDDY_P12_PASS="${p12_pass}" openssl pkcs12 -legacy "$@" \
+      -in "${p12_path}" -passin env:CODE_BUDDY_P12_PASS </dev/null 2>/dev/null)"; then
+    printf '%s\n' "${out}"
+    return 0
+  fi
+  return 1
 }
 
 validate_p12_file() {
@@ -295,35 +340,37 @@ validate_p12_file() {
     echo "error: .p12 file not found or not readable: ${p12_path}" >&2
     return 1
   fi
-  if CODE_BUDDY_P12_PASS="${p12_pass}" openssl pkcs12 -info -noout \
-      -in "${p12_path}" -passin env:CODE_BUDDY_P12_PASS >/dev/null 2>&1; then
-    return 0
+  if ! run_pkcs12_with_fallback "${p12_path}" "${p12_pass}" -info -noout >/dev/null; then
+    echo "error: openssl pkcs12 failed to open .p12 (wrong password or invalid PKCS#12 archive)" >&2
+    return 1
   fi
-  # macOS Keychain exports PKCS#12 using legacy RC2/3DES ciphers that OpenSSL 3+ requires -legacy to read.
-  if CODE_BUDDY_P12_PASS="${p12_pass}" openssl pkcs12 -legacy -info -noout \
-      -in "${p12_path}" -passin env:CODE_BUDDY_P12_PASS >/dev/null 2>&1; then
-    return 0
+  local key_check cert_check
+  key_check="$(run_pkcs12_with_fallback "${p12_path}" "${p12_pass}" -nocerts -nodes || true)"
+  if ! printf '%s\n' "${key_check}" | grep -Fq -- "PRIVATE KEY-----"; then
+    unset key_check
+    echo "error: .p12 archive contains no private key (in Keychain Access, select both the certificate and its private key before exporting)" >&2
+    return 1
   fi
-  echo "error: openssl pkcs12 failed to open .p12 (wrong password or invalid PKCS#12 archive)" >&2
-  return 1
+  unset key_check
+  cert_check="$(run_pkcs12_with_fallback "${p12_path}" "${p12_pass}" -nokeys -clcerts || true)"
+  if ! printf '%s\n' "${cert_check}" | grep -Fq -- "-----BEGIN CERTIFICATE-----"; then
+    echo "error: .p12 archive does not contain a leaf signing certificate" >&2
+    return 1
+  fi
 }
 
 extract_p12_common_name() {
   local p12_path="$1"
   local p12_pass="$2"
   local cert_pem=""
-  cert_pem="$(CODE_BUDDY_P12_PASS="${p12_pass}" openssl pkcs12 -nokeys -clcerts \
-      -in "${p12_path}" -passin env:CODE_BUDDY_P12_PASS 2>/dev/null || true)"
-  if [[ -z "${cert_pem}" ]]; then
-    cert_pem="$(CODE_BUDDY_P12_PASS="${p12_pass}" openssl pkcs12 -legacy -nokeys -clcerts \
-        -in "${p12_path}" -passin env:CODE_BUDDY_P12_PASS 2>/dev/null || true)"
-  fi
+  cert_pem="$(run_pkcs12_with_fallback "${p12_path}" "${p12_pass}" -nokeys -clcerts || true)"
   if [[ -z "${cert_pem}" ]]; then
     return 0
   fi
+  # Multiline output preserves commas in organization CNs (e.g. "Acme, Inc.") unescaped.
   printf '%s\n' "${cert_pem}" \
-    | openssl x509 -noout -subject -nameopt RFC2253 2>/dev/null \
-    | sed -n 's/.*CN=\([^,]*\).*/\1/p' \
+    | openssl x509 -noout -subject -nameopt sep_multiline,lname,utf8 2>/dev/null \
+    | sed -n 's/^[[:space:]]*commonName[[:space:]]*=[[:space:]]*//p' \
     | head -n 1 || true
 }
 
@@ -333,11 +380,11 @@ validate_p8_file() {
     echo "error: .p8 file not found or not readable: ${p8_path}" >&2
     return 1
   fi
-  if ! grep -Eq '^-----BEGIN (EC )?PRIVATE KEY-----$' "${p8_path}"; then
+  if ! grep -Eq '^-----BEGIN (EC )?PRIVATE KEY-----[[:space:]]*$' "${p8_path}"; then
     echo "error: .p8 file does not look like a PEM private key: ${p8_path}" >&2
     return 1
   fi
-  if ! openssl pkey -in "${p8_path}" -noout >/dev/null 2>&1; then
+  if ! openssl pkey -in "${p8_path}" -passin pass: -noout </dev/null >/dev/null 2>&1; then
     echo "error: openssl pkey rejected .p8 private key: ${p8_path}" >&2
     return 1
   fi
@@ -353,12 +400,15 @@ upload_repo_secret() {
       "$YELLOW" "$RESET" "$name" "$repo"
     return 0
   fi
-  if printf '%s' "$value" | gh secret set "$name" --repo "$repo" >/dev/null 2>&1; then
+  local err_file="${WIZARD_TMP_DIR}/gh-secret-set.err"
+  if printf '%s' "$value" | gh secret set "$name" --repo "$repo" >/dev/null 2>"${err_file}"; then
     WRITTEN_SECRET+=("$name")
     printf '  %s✓ set%s GitHub secret %s on %s\n' "$GREEN" "$RESET" "$name" "$repo"
     return 0
   fi
-  echo "error: failed to upload GitHub secret ${name} to ${repo}" >&2
+  local err_msg
+  err_msg="$(cat "${err_file}" 2>/dev/null || true)"
+  echo "error: failed to upload GitHub secret ${name} to ${repo}: ${err_msg:-unknown gh error}" >&2
   return 1
 }
 
@@ -398,6 +448,11 @@ run_wizard() {
         ;;
       --repo)
         [[ $# -ge 2 && -n "$2" ]] || { echo "error: --repo requires a non-empty <owner/repo> value" >&2; wizard_usage >&2; return 2; }
+        if [[ ! "$2" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+          echo "error: invalid --repo value '$2' (expected <owner>/<repo>)" >&2
+          wizard_usage >&2
+          return 2
+        fi
         REPO="$2"
         shift 2
         ;;
@@ -434,6 +489,7 @@ run_wizard() {
   else
     tmp_base="/tmp"
   fi
+  tmp_base="${tmp_base%/}"
   mkdir -p "${tmp_base}"
   WIZARD_TMP_DIR="$(mktemp -d "${tmp_base}/code-buddy-signing-wizard.XXXXXX")"
   chmod 0700 "${WIZARD_TMP_DIR}"
@@ -534,7 +590,7 @@ run_wizard() {
     fi
 
     validate_p12_file "${P12_PATH}" "${P12_PASSWORD}"
-    say "✓ Verified .p12 archive with openssl pkcs12."
+    say "✓ Verified .p12 archive (certificate + private key) with openssl pkcs12."
 
     detected_cn="$(extract_p12_common_name "${P12_PATH}" "${P12_PASSWORD}")"
     local default_identity="${detected_cn:-${first_local_identity}}"
@@ -619,17 +675,24 @@ run_wizard() {
     fi
   fi
 
-  # ── Stage 4: Confirm secret names & print release trigger ───────────────
+  # ── Stage 4: Confirm secret names & print closing summary ───────────────
+  # Keep verification table on the final screen (never call _clear after printing it).
   stage "Verify GitHub Actions secrets"
   local updated_secrets
   updated_secrets="$(list_existing_secret_names "${REPO}")"
   say "Configured secrets on ${REPO} (names only):"
   report_secret_status "${updated_secrets}" "${REQUIRED_SECRETS[@]}" || true
-
-  finish
+  printf '\n'
+  (( ${#WRITTEN_SECRET[@]} )) && note "set ${#WRITTEN_SECRET[@]} GitHub secret(s) this run: ${WRITTEN_SECRET[*]}"
+  if (( ${#SKIPPED[@]} )); then
+    warn "skipped this run:"
+    local s
+    for s in "${SKIPPED[@]}"; do note "  - $s"; done
+  fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     say "Dry-run complete — no GitHub secrets were changed."
   fi
+  printf '\n'
   say "Trigger your first signed + notarized .dmg release with:"
   printf '  %sgit tag v0.1.0 && git push origin v0.1.0%s\n\n' "$BOLD" "$RESET"
 }
