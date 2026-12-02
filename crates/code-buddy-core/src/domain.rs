@@ -118,6 +118,51 @@ impl SessionStatus {
     }
 }
 
+/// Context usage percentage threshold at or above which utilization is classified as `Moderate` (orange; matches the `< 30%` green / `30–59%` orange split).
+pub const CONTEXT_USAGE_MODERATE_THRESHOLD_PERCENT: u8 = 30;
+/// Context usage percentage threshold at or above which utilization is classified as `High` (red; flags sessions approaching auto-compact at `>= 60%`).
+pub const CONTEXT_USAGE_HIGH_THRESHOLD_PERCENT: u8 = 60;
+
+/// Color-coding bucket for a Session's live context window utilization percentage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextUsageLevel {
+    /// Below 30% (`0..=29`) — rendered in green (`status_running`).
+    Low,
+    /// Moderate utilization (`30..=59`) — rendered in orange (`context_warn`).
+    Moderate,
+    /// High utilization (`60..=100`) — rendered in red (`status_error`).
+    High,
+}
+
+impl ContextUsageLevel {
+    /// Classifies a context window usage percentage (`0..=100`) into `Low`, `Moderate`, or `High`.
+    pub const fn from_percent(percent: u8) -> Self {
+        if percent < CONTEXT_USAGE_MODERATE_THRESHOLD_PERCENT {
+            Self::Low
+        } else if percent < CONTEXT_USAGE_HIGH_THRESHOLD_PERCENT {
+            Self::Moderate
+        } else {
+            Self::High
+        }
+    }
+}
+
+/// Live context window usage percentage and active subagent count reported for a Session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SessionTelemetry {
+    /// Percentage of the agent's context window currently used (`0..=100`), when known.
+    pub context_used_percent: Option<u8>,
+    /// Count of active subagents currently running under this Session, when known.
+    pub active_subagents: Option<u16>,
+}
+
+impl SessionTelemetry {
+    /// Returns `true` when neither context usage percentage nor subagent count is populated.
+    pub const fn is_empty(self) -> bool {
+        self.context_used_percent.is_none() && self.active_subagents.is_none()
+    }
+}
+
 /// A single persistent terminal process running on a Host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
@@ -137,6 +182,8 @@ pub struct Session {
     pub linked_ticket_id: Option<TicketId>,
     /// True when `NeedsAttention` fired while this Session was unfocused and has not yet been acknowledged.
     pub unread_attention: bool,
+    /// Live context window usage % and active subagent count scraped from OSC 7501 or terminal footers.
+    pub telemetry: SessionTelemetry,
 }
 
 /// Unique identifier for a dockable Panel inside the Code Buddy window.

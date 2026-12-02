@@ -32,8 +32,9 @@ pub use ghostty_backend::GhosttyTerminalBackend;
 pub use local_pty::LocalPtySessionBackend;
 pub use macos_power::MacOsPowerAssertion;
 pub use remote_tmux::{
-    DiscoveredRemotePane, MultiHostSessionBackend, RemoteConnectionStatus,
-    RemoteTmuxSessionBackend, TmuxTransport, TmuxTransportConnection,
+    DiscoveredRemotePane, LocalSessionBackend, LocalTmuxTransport, MultiHostSessionBackend,
+    RemoteConnectionStatus, RemoteTmuxOptions, RemoteTmuxSessionBackend, TmuxTransport,
+    TmuxTransportConnection, parse_tmux_version, probe_local_tmux_binary_from,
 };
 pub use sidebar_rename::{InlineRenameOutcome, InlineSessionRename, MAX_SESSION_TITLE_CHARS};
 pub use worktree_dispatch::{
@@ -62,8 +63,8 @@ pub fn launch_app() {
 /// Launches the native macOS GPUI Code Buddy desktop window with explicit `LaunchOptions`.
 ///
 /// Binds global menu actions (`Cmd+Q`, `Cmd+Shift+U`, `Cmd+Shift+0`), opens a centered
-/// `CockpitShell` window, hooks `sessions.json` persistence and `control.sock` cleanup on app
-/// quit, and exits if window creation fails.
+/// `CockpitShell` window, hooks `sessions.json` persistence, `tmux -C` client detach, and
+/// `control.sock` cleanup on app quit, and exits if window creation fails.
 pub fn launch_app_with_options(options: LaunchOptions) {
     Application::new().run(move |cx: &mut App| {
         cx.bind_keys([
@@ -124,10 +125,11 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                         shell.reset_panel_layout(window, cx);
                     });
                 });
-                // Unlink the 0o600 control socket before `[NSApp terminate:]` bypasses Rust `Drop` on Cmd+Q.
+                // Persist sessions, detach tmux clients, and unlink control.sock before `[NSApp terminate:]` bypasses Rust `Drop` on Cmd+Q.
                 cx.on_app_quit(move |cx| {
                     let _ = window_handle.update(cx, |shell, _window, _cx| {
                         shell.persist_sessions_on_quit();
+                        shell.shutdown_sessions();
                         shell.shutdown_control_socket();
                     });
                     async {}

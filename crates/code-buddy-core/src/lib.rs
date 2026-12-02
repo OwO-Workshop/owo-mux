@@ -1,5 +1,6 @@
 //! Pure-Rust domain model, state machine, and port traits for Code Buddy.
 
+mod ambient;
 mod artifacts;
 mod buddies;
 mod control;
@@ -15,11 +16,19 @@ mod selection;
 mod session_backend;
 mod session_persistence;
 mod state_detector;
+mod telemetry;
 mod terminal;
 mod theme;
 mod tickets;
 mod tmux_control;
 
+pub use ambient::{
+    AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_INTERVAL_MS, AMBIENT_FRAME_WIDTH, AMBIENT_PHASE_SPEED,
+    AMBIENT_SCHEMA_VERSION, AMBIENT_TARGET_FPS, AmbientPersistenceError, AmbientPreset,
+    AmbientSliverState, DEFAULT_AMBIENT_STATE_RELATIVE_PATH, MAX_AMBIENT_HEIGHT, MAX_AMBIENT_WIDTH,
+    default_ambient_state_path, fast_sin, load_ambient_state, parse_ambient_state,
+    render_ambient_frame, render_ambient_pixel, save_ambient_state_atomic, serialize_ambient_state,
+};
 pub use artifacts::{
     ArtifactError, ArtifactKind, ArtifactResolver, DEFAULT_ENTRY_FILENAME, DirectoryFingerprint,
     ResolvedArtifact, ResolvedAsset, WebViewBounds, compute_artifact_fingerprint,
@@ -63,22 +72,28 @@ pub use control::{
 };
 pub use controller::CockpitController;
 pub use domain::{
-    Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies, Host, HostId, HostKind,
-    KeepAliveState, PETS_SHEET_FRAME_COUNT, Panel, PanelId, PanelSlot, ROBOT_SHEET_FRAME_COUNT,
-    RightDrawerTab, Session, SessionId, SessionStatus, Ticket, TicketId, TicketState,
+    Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies,
+    CONTEXT_USAGE_HIGH_THRESHOLD_PERCENT, CONTEXT_USAGE_MODERATE_THRESHOLD_PERCENT,
+    ContextUsageLevel, Host, HostId, HostKind, KeepAliveState, PETS_SHEET_FRAME_COUNT, Panel,
+    PanelId, PanelSlot, ROBOT_SHEET_FRAME_COUNT, RightDrawerTab, Session, SessionId, SessionStatus,
+    SessionTelemetry, Ticket, TicketId, TicketState,
 };
 pub use error::CoreError;
 pub use host_config::{
     CodeBuddyConfig, DEFAULT_CONTROL_PERSIST_SECS, DEFAULT_LOCAL_HOST_ID, DEFAULT_LOCAL_HOST_LABEL,
-    DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
-    DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_TMUX_SESSION_NAME, HostConfigError, LocalHostConfig,
-    MAX_CONTROL_PATH_BYTES, REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig,
-    build_remote_tmux_command, build_ssh_control_args, build_ssh_multiplexed_command_args,
-    default_control_socket_path, is_valid_absolute_remote_dir,
+    DEFAULT_LOCAL_TMUX_SESSION, DEFAULT_LOCAL_TMUX_SOCKET, DEFAULT_SERVER_ALIVE_COUNT_MAX,
+    DEFAULT_SERVER_ALIVE_INTERVAL_SECS, DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+    DEFAULT_TMUX_SESSION_NAME, HostConfigError, LocalHostConfig, MAX_CONTROL_PATH_BYTES,
+    REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig, build_remote_tmux_command,
+    build_ssh_control_args, build_ssh_multiplexed_command_args, default_control_socket_path,
+    is_valid_absolute_remote_dir,
 };
 pub use input::{
-    DropPathError, KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes,
-    format_dropped_paths, format_shell_path, shell_single_quote,
+    ClickCursorContext, ClickCursorTrigger, DropPathError, KeyModifiers, MAX_ALT_SCROLL_STEPS,
+    MAX_CLICK_CURSOR_ARROW_STEPS, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
+    TerminalMouseEvent, TerminalMouseFormat, TerminalMouseSurface, TerminalMouseTrackingMode,
+    encode_alt_scroll_bytes, encode_key_input, encode_mouse_event_pure, encode_paste_bytes,
+    format_dropped_paths, format_shell_path, plan_click_to_cursor_bytes, shell_single_quote,
 };
 pub use json::{
     JsonValue, MAX_CUSTOM_SPRITE_RGBA_BYTES, MAX_JSON_DEPTH, decode_base64, parse_json,
@@ -93,7 +108,7 @@ pub use power::{
 pub use runtime::{CockpitRuntime, TerminalFactory, WORKING_DIRECTORY_POLL_INTERVAL_MS};
 pub use selection::{
     TerminalCellPoint, TerminalGridGeometry, TerminalSelection, TerminalSelectionMode,
-    extract_selected_text, hit_test_terminal_cell,
+    extract_selected_text, hit_test_terminal_cell, logical_line_row_bounds,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use session_backend::SimSessionBackend;
@@ -112,13 +127,17 @@ pub use state_detector::{
     OUTPUT_BURST_THRESHOLD_BYTES, OscSignalScanner, POST_ENTER_GRACE_MS, SILENCE_DEBOUNCE_MS,
     SessionStateDetector,
 };
+pub use telemetry::{
+    FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS, parse_footer_telemetry,
+};
 #[cfg(any(test, feature = "sim"))]
 pub use terminal::SimTerminalBackend;
 pub use terminal::{
-    DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, MAX_OSC52_CLIPBOARD_BYTES,
-    ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent, TerminalBackend, TerminalCell,
-    TerminalCellStyle, TerminalCursor, TerminalEvent, TerminalPalette, TerminalProgressState,
-    TerminalRgb, TerminalRow, TerminalScroll, TerminalSize, TerminalSnapshot,
+    CellSemanticContent, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG,
+    MAX_OSC52_CLIPBOARD_BYTES, ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent,
+    TerminalBackend, TerminalCell, TerminalCellStyle, TerminalCursor, TerminalEvent,
+    TerminalPalette, TerminalProgressState, TerminalRgb, TerminalRow, TerminalScroll, TerminalSize,
+    TerminalSnapshot,
 };
 pub use theme::{ThemeColors, ThemeOverrides, ThemePreset};
 #[cfg(any(test, feature = "sim"))]

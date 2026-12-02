@@ -53,6 +53,49 @@ if [[ -d "${INSTALL_BIN}" ]]; then
     exit 1
 fi
 
+# Portable Apple Silicon baseline (M1-M4): unlocks LSE atomics, crc32, dotprod, and FP16
+# without emitting M4-only ARMv9.2/SME instructions (`-C target-cpu=native` would SIGILL on mbp).
+export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=apple-m1}"
+
+XCRUN_BIN="${CODE_BUDDY_XCRUN_BIN:-xcrun}"
+PRECOMPILED_SHADERS_MODE="${CODE_BUDDY_PRECOMPILED_SHADERS:-auto}"
+
+has_metal_toolchain() {
+    command -v "${XCRUN_BIN}" >/dev/null 2>&1 \
+        && "${XCRUN_BIN}" -sdk macosx metal --version >/dev/null 2>&1 \
+        && "${XCRUN_BIN}" -sdk macosx -f metallib >/dev/null 2>&1
+}
+
+USE_PRECOMPILED_SHADERS=0
+case "${PRECOMPILED_SHADERS_MODE}" in
+    auto)
+        if [[ "${NO_BUILD}" -eq 0 ]]; then
+            if has_metal_toolchain; then
+                USE_PRECOMPILED_SHADERS=1
+            else
+                echo "warning: Xcode Metal Toolchain unavailable (run 'xcodebuild -downloadComponent MetalToolchain'); building with GPUI runtime-shaders fallback" >&2
+            fi
+        fi
+        ;;
+    1)
+        if [[ "${NO_BUILD}" -eq 0 ]]; then
+            if has_metal_toolchain; then
+                USE_PRECOMPILED_SHADERS=1
+            else
+                echo "error: CODE_BUDDY_PRECOMPILED_SHADERS=1 requested, but Xcode Metal Toolchain is unavailable; run: xcodebuild -downloadComponent MetalToolchain" >&2
+                exit 1
+            fi
+        fi
+        ;;
+    0)
+        USE_PRECOMPILED_SHADERS=0
+        ;;
+    *)
+        echo "error: invalid CODE_BUDDY_PRECOMPILED_SHADERS=${PRECOMPILED_SHADERS_MODE} (expected auto, 1, or 0)" >&2
+        exit 2
+        ;;
+esac
+
 # macOS launchd always pre-sets TMPDIR to internal SSD (/var/folders/...), so force Tabletop unless explicitly overridden.
 if [[ -n "${CODE_BUDDY_TMPDIR:-}" ]]; then
     export TMPDIR="${CODE_BUDDY_TMPDIR}"
@@ -99,7 +142,12 @@ fi
 mkdir -p "${TMPDIR}"
 
 if [[ "${NO_BUILD}" -eq 0 ]]; then
-    (cd "${REPO_ROOT}" && "${CARGO_BIN}" build --release --bin code-buddy)
+    build_args=(build --release)
+    if [[ "${USE_PRECOMPILED_SHADERS}" -eq 1 ]]; then
+        build_args+=(-p code-buddy-app --no-default-features)
+    fi
+    build_args+=(--bin code-buddy)
+    (cd "${REPO_ROOT}" && "${CARGO_BIN}" "${build_args[@]}")
 fi
 
 if [[ -n "${CODE_BUDDY_BIN:-}" ]]; then

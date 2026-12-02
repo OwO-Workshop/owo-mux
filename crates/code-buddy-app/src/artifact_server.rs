@@ -43,6 +43,14 @@ const SAMPLE_WASM_BINARY: &[u8] = &[
     0x00, 0x20, 0x01, 0x73, 0x20, 0x02, 0x6a, 0x41, 0xff, 0x01, 0x71, 0x0b,
 ];
 
+/// Embedded WebAssembly 1.0 MVP binary rendering all 4 ambient sliver presets into linear memory.
+const AMBIENT_WASM_BINARY: &[u8] = include_bytes!("../assets/ambient-wasm/module.wasm");
+/// Full-bleed HTML host document for the top-middle ambient visualization sliver.
+const AMBIENT_WASM_HTML: &str = include_str!("../assets/ambient-wasm/index.html");
+/// Calm 24 FPS WebAssembly runner script with preset switching and focus/visibility auto-pause.
+const AMBIENT_WASM_JS: &str = include_str!("../assets/ambient-wasm/ambient.js");
+
+/// Standalone Rust source materialized alongside the sample WASM Artifact so users can rebuild it.
 const SAMPLE_WASM_RUST_SOURCE: &str = r#"//! Sample Rust → WASM visualization module for Code Buddy.
 //!
 //! Rebuild and trigger automatic hot-reload inside the docked Artifact Panel:
@@ -56,6 +64,7 @@ pub extern "C" fn wave_intensity(x: i32, y: i32, tick: i32) -> i32 {
 }
 "#;
 
+/// Entry HTML document materialized for the built-in sample WASM Artifact panel.
 const SAMPLE_WASM_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head>
@@ -83,6 +92,7 @@ const SAMPLE_WASM_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
+/// Stylesheet materialized for the built-in sample WASM Artifact panel.
 const SAMPLE_WASM_CSS: &str = r#"* { box-sizing: border-box; margin: 0; padding: 0; }
 body {
   background: #0b0e14;
@@ -129,6 +139,7 @@ canvas {
 code { color: #93c5fd; }
 "#;
 
+/// Runner script materialized for the built-in sample WASM Artifact panel.
 const SAMPLE_WASM_JS: &str = r#"const canvas = document.getElementById("stage");
 const ctx = canvas.getContext("2d");
 const revEl = document.getElementById("rev");
@@ -185,6 +196,7 @@ async function boot() {
 boot();
 "#;
 
+/// Entry HTML document materialized for the built-in local HTML sample Artifact.
 const SAMPLE_HTML_INDEX: &str = r#"<!doctype html>
 <html lang="en">
 <head>
@@ -205,6 +217,7 @@ const SAMPLE_HTML_INDEX: &str = r#"<!doctype html>
 </html>
 "#;
 
+/// Stylesheet materialized for the built-in local HTML sample Artifact.
 const SAMPLE_HTML_CSS: &str = r#"* { box-sizing: border-box; margin: 0; padding: 0; }
 body {
   background-color: #f8fafc;
@@ -230,6 +243,7 @@ p { font-size: 12px; color: #475569; margin-top: 4px; }
 .diagram { width: 100%; border-radius: 12px; border: 1px solid #cbd5e1; background: #ffffff; }
 "#;
 
+/// Architecture diagram SVG materialized for the built-in local HTML sample Artifact.
 const SAMPLE_HTML_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 200">
   <rect width="420" height="200" rx="12" fill="#ffffff"/>
   <rect x="20" y="28" width="110" height="60" rx="10" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.5"/>
@@ -249,15 +263,20 @@ const SAMPLE_HTML_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBo
 </svg>
 "##;
 
+/// Shared state guarded by `RwLock` across the loopback HTTP server and hot-reload pollers.
 struct ServedState {
+    /// Currently mounted local HTML or WASM Artifact, if any.
     artifact: Option<ResolvedArtifact>,
+    /// Last directory fingerprint observed for `artifact` to detect disk changes.
     fingerprint: Option<DirectoryFingerprint>,
+    /// Monotonic revision counter bumped on every mount or detected disk change.
     revision: Option<u64>,
 }
 
 /// Thread-safe handle allowing background executors to poll disk hot-reload off the GPUI UI thread.
 #[derive(Clone)]
 pub struct ArtifactHotReloadHandle {
+    /// Shared reference to the server's mounted Artifact state and revision counter.
     state: Arc<RwLock<ServedState>>,
 }
 
@@ -309,9 +328,13 @@ impl ArtifactHotReloadHandle {
 
 /// Lightweight loopback (`127.0.0.1:0`) HTTP/1.1 asset server for local HTML & Rust → WASM Artifacts.
 pub struct ArtifactServer {
+    /// Bound ephemeral IPv4 loopback address (`127.0.0.1:<port>`).
     listen_address: SocketAddr,
+    /// Shared mounted Artifact state, fingerprint, and revision counter.
     state: Arc<RwLock<ServedState>>,
+    /// Atomic flag signaling `serve_loop` to stop accepting connections during `Drop`.
     shutdown: Arc<AtomicBool>,
+    /// Background accept-loop thread joined cleanly in `Drop`.
     worker: Option<JoinHandle<()>>,
 }
 
@@ -467,6 +490,32 @@ pub fn materialize_sample_html_artifact(directory: &Path) -> Result<ResolvedArti
     .map_err(|err| CoreError::backend("resolve sample HTML artifact", err.to_string()))
 }
 
+/// Writes (or refreshes if bytes differ) the built-in ambient Rust → WASM sliver bundle and resolves it.
+pub fn materialize_ambient_wasm_artifact(directory: &Path) -> Result<ResolvedArtifact, CoreError> {
+    fs::create_dir_all(directory)
+        .map_err(|err| CoreError::backend("create ambient WASM directory", err.to_string()))?;
+    write_if_changed(&directory.join("index.html"), AMBIENT_WASM_HTML.as_bytes())?;
+    write_if_changed(&directory.join("ambient.js"), AMBIENT_WASM_JS.as_bytes())?;
+    write_if_changed(&directory.join("module.wasm"), AMBIENT_WASM_BINARY)?;
+
+    ArtifactResolver::resolve_target(&ArtifactTarget::WasmModuleDirectory(
+        directory.to_string_lossy().into_owned(),
+    ))
+    .map_err(|err| CoreError::backend("resolve ambient WASM artifact", err.to_string()))
+}
+
+/// Overwrites `path` with `bytes` only when the existing file is absent, unreadable, or differs.
+fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    if let Ok(existing) = fs::read(path)
+        && existing == bytes
+    {
+        return Ok(());
+    }
+    fs::write(path, bytes)
+        .map_err(|err| CoreError::backend(format!("write {}", path.display()), err.to_string()))
+}
+
+/// Creates `path` with `bytes` using `create_new`, leaving any pre-existing user-edited file untouched.
 fn write_if_missing(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut file) => file.write_all(bytes).map_err(|err| {
@@ -480,11 +529,14 @@ fn write_if_missing(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     }
 }
 
+/// RAII slot guard bounding concurrent HTTP client handler threads to `MAX_CONCURRENT_CONNECTIONS`.
 struct ActiveConnectionGuard {
+    /// Shared active connection counter decremented when the handler thread exits.
     counter: Arc<AtomicUsize>,
 }
 
 impl ActiveConnectionGuard {
+    /// Attempts to reserve one active connection slot via lock-free CAS, returning `None` when full.
     fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
         let mut current = counter.load(Ordering::Acquire);
         loop {
@@ -514,6 +566,7 @@ impl Drop for ActiveConnectionGuard {
     }
 }
 
+/// Non-blocking accept loop dispatching loopback HTTP connections onto bounded worker threads until `shutdown`.
 fn serve_loop(
     listener: TcpListener,
     listen_port: u16,
@@ -561,18 +614,27 @@ fn serve_loop(
     }
 }
 
+/// Failure categories returned while reading and parsing an incoming HTTP/1.x request head.
 enum ParsedRequestError {
+    /// Request line or header framing was malformed or unsupported.
     BadRequest,
+    /// Header block exceeded `MAX_HTTP_REQUEST_BYTES` without a header terminator.
     HeadersTooLarge,
+    /// Underlying socket read or timeout failed before a request could be parsed.
     Io,
 }
 
+/// Validated HTTP/1.x request head fields needed by the loopback Artifact server.
 struct ParsedHttpRequest {
+    /// HTTP verb (`GET`, `HEAD`, etc.).
     method: String,
+    /// Raw request target path including any query or fragment component.
     target_path: String,
+    /// Trimmed `Host` header value, if present, validated to prevent DNS rebinding.
     host_header: Option<String>,
 }
 
+/// Serves one loopback HTTP connection, enforcing `GET`/`HEAD`, host validation, and path confinement.
 fn handle_connection(stream: &mut TcpStream, listen_port: u16, state: &Arc<RwLock<ServedState>>) {
     if let Err(err) = stream.set_nonblocking(false) {
         eprintln!("code-buddy failed to set artifact client blocking mode: {err}");
@@ -722,6 +784,7 @@ fn handle_connection(stream: &mut TcpStream, listen_port: u16, state: &Arc<RwLoc
     }
 }
 
+/// Streams a validated regular file at `file_path` with `content_type` (or headers only when `head_only`), enforcing `MAX_ASSET_BYTES`.
 fn serve_file_asset(stream: &mut TcpStream, file_path: &Path, content_type: &str, head_only: bool) {
     let file = match File::open(file_path) {
         Ok(file) => file,
@@ -796,6 +859,7 @@ fn serve_file_asset(stream: &mut TcpStream, file_path: &Path, content_type: &str
     log_io_error("flush asset response", stream.flush());
 }
 
+/// Reads and parses an HTTP/1.0 or HTTP/1.1 request head within `CLIENT_IO_TIMEOUT` and `MAX_HTTP_REQUEST_BYTES`.
 fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, ParsedRequestError> {
     let deadline = Instant::now() + CLIENT_IO_TIMEOUT;
     let mut buffer = Vec::with_capacity(HTTP_READ_CHUNK_BYTES);
@@ -881,6 +945,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, Parsed
     })
 }
 
+/// Locates the byte offset of the first `\r\n\r\n` (or fallback `\n\n`) HTTP header terminator.
 fn find_header_terminator(buffer: &[u8]) -> Option<usize> {
     if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
         return Some(pos);
@@ -888,6 +953,7 @@ fn find_header_terminator(buffer: &[u8]) -> Option<usize> {
     buffer.windows(2).position(|window| window == b"\n\n")
 }
 
+/// Returns `true` only when `host_header` matches `127.0.0.1:<listen_port>` or `localhost:<listen_port>`, mitigating DNS rebinding.
 fn is_allowed_loopback_host(host_header: Option<&str>, listen_port: u16) -> bool {
     let Some(host) = host_header else {
         return false;
@@ -897,6 +963,7 @@ fn is_allowed_loopback_host(host_header: Option<&str>, listen_port: u16) -> bool
     host.eq_ignore_ascii_case(&expected_ip) || host.eq_ignore_ascii_case(&expected_localhost)
 }
 
+/// Writes a `text/plain` HTTP/1.1 response with `status` and optional `body` (omitted for `HEAD`).
 fn write_plain_text_response(
     stream: &mut TcpStream,
     status: &str,
@@ -911,6 +978,7 @@ fn write_plain_text_response(
     stream.flush()
 }
 
+/// Writes hardened `no-store`, `nosniff`, `same-origin`, `Connection: close` HTTP/1.1 response headers.
 fn write_http_headers(
     stream: &mut TcpStream,
     status: &str,
@@ -929,6 +997,7 @@ fn write_http_headers(
     stream.write_all(header.as_bytes())
 }
 
+/// Logs unexpected loopback I/O failures to stderr while ignoring normal client disconnects (`BrokenPipe`/`ConnectionReset`).
 fn log_io_error(context: &str, result: io::Result<()>) {
     if let Err(err) = result
         && !matches!(

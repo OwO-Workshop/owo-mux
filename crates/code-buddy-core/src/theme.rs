@@ -62,6 +62,7 @@ pub struct ThemeColors {
     pub status_attention: u32,
     pub status_stopped: u32,
     pub status_error: u32,
+    pub context_warn: u32,
     pub accent_primary: u32,
     pub accent_primary_hover: u32,
 }
@@ -91,6 +92,7 @@ impl ThemeColors {
                 status_attention: 0xFBBF24,
                 status_stopped: 0x64748B,
                 status_error: 0xF87171,
+                context_warn: 0xFB923C,
                 accent_primary: 0x3B82F6,
                 accent_primary_hover: 0x2563EB,
             },
@@ -109,6 +111,7 @@ impl ThemeColors {
                 status_attention: 0xEBCB8B,
                 status_stopped: 0x8F9BB3,
                 status_error: 0xBF616A,
+                context_warn: 0xE09472,
                 accent_primary: 0x5E81AC,
                 accent_primary_hover: 0x81A1C1,
             },
@@ -127,6 +130,7 @@ impl ThemeColors {
                 status_attention: 0xFABD2F,
                 status_stopped: 0x928374,
                 status_error: 0xFB4934,
+                context_warn: 0xFE8019,
                 accent_primary: 0xAF3A03,
                 accent_primary_hover: 0xD65D0E,
             },
@@ -145,6 +149,7 @@ impl ThemeColors {
                 status_attention: 0xF9E2AF,
                 status_stopped: 0x7F849C,
                 status_error: 0xF38BA8,
+                context_warn: 0xFAB387,
                 accent_primary: 0x3B5998,
                 accent_primary_hover: 0x4B6CB7,
             },
@@ -163,6 +168,7 @@ impl ThemeColors {
                 status_attention: 0xD97706,
                 status_stopped: 0x64748B,
                 status_error: 0xDC2626,
+                context_warn: 0xC2410C,
                 // Soft sky-blue primary button surface keeps high contrast (>= 9:1) under dark `text_primary`.
                 accent_primary: 0x93C5FD,
                 accent_primary_hover: 0x60A5FA,
@@ -187,6 +193,7 @@ impl ThemeColors {
             "status_attention" => self.status_attention = color,
             "status_stopped" => self.status_stopped = color,
             "status_error" => self.status_error = color,
+            "context_warn" => self.context_warn = color,
             "accent_primary" => self.accent_primary = color,
             "accent_primary_hover" => self.accent_primary_hover = color,
             _ => return false,
@@ -204,7 +211,7 @@ impl ThemeColors {
 
     /// Serializes the active palette tokens to `#RRGGBB` strings for MCP tool responses.
     pub fn to_json(&self) -> JsonValue {
-        let pairs: [(&str, u32); 16] = [
+        let pairs: [(&str, u32); 17] = [
             ("bg_window", self.bg_window),
             ("bg_panel", self.bg_panel),
             ("bg_surface", self.bg_surface),
@@ -219,6 +226,7 @@ impl ThemeColors {
             ("status_attention", self.status_attention),
             ("status_stopped", self.status_stopped),
             ("status_error", self.status_error),
+            ("context_warn", self.context_warn),
             ("accent_primary", self.accent_primary),
             ("accent_primary_hover", self.accent_primary_hover),
         ];

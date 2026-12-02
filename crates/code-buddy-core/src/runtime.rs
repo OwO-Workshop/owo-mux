@@ -1,18 +1,27 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::controller::CockpitController;
 use crate::domain::{
-    Host, HostId, PanelSlot, RightDrawerTab, SessionId, SessionStatus, Ticket, TicketId,
+    Host, HostId, PanelSlot, RightDrawerTab, SessionId, SessionStatus, SessionTelemetry, Ticket,
+    TicketId,
 };
 use crate::error::CoreError;
-use crate::input::{TerminalKeyInput, encode_key_input, encode_paste_bytes};
+use crate::input::{
+    ClickCursorContext, ClickCursorTrigger, TerminalKeyInput, TerminalMouseEvent,
+    TerminalMouseSurface, encode_alt_scroll_bytes, encode_key_input, encode_paste_bytes,
+    plan_click_to_cursor_bytes,
+};
+use crate::selection::TerminalCellPoint;
 use crate::session_backend::{SessionBackend, SessionOutputEvent, SessionSpawnConfig};
 use crate::state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, SessionStateDetector, status_for_exit_code,
 };
+use crate::telemetry::{
+    FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS, parse_footer_telemetry,
+};
 use crate::terminal::{
-    MAX_OSC52_CLIPBOARD_BYTES, TerminalBackend, TerminalEvent, TerminalScroll, TerminalSize,
-    TerminalSnapshot,
+    MAX_OSC52_CLIPBOARD_BYTES, ProgramStatusEvent, ProgramStatusState, ShellIntegrationEvent,
+    TerminalBackend, TerminalEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
 };
 use crate::tickets::decode_working_directory_path;
 
@@ -40,7 +49,13 @@ where
     terminals: HashMap<SessionId, T>,
     detectors: HashMap<SessionId, SessionStateDetector>,
     reported_focus: HashMap<SessionId, bool>,
+    shell_integration_sessions: HashSet<SessionId>,
     last_backend_working_directories: HashMap<SessionId, String>,
+    osc_telemetry: HashMap<SessionId, SessionTelemetry>,
+    footer_telemetry: HashMap<SessionId, SessionTelemetry>,
+    telemetry_dirty_sessions: HashSet<SessionId>,
+    idle_shell_sessions: HashSet<SessionId>,
+    last_foreground_job_active: HashMap<SessionId, bool>,
     pending_clipboard_write: Option<String>,
     deferred_errors: Vec<CoreError>,
     terminal_factory: TerminalFactory<T>,
@@ -49,6 +64,7 @@ where
     last_timestamp_ms: u64,
     last_liveness_poll_ms: Option<u64>,
     last_working_directory_poll_ms: Option<u64>,
+    last_telemetry_poll_ms: Option<u64>,
 }
 
 impl<S, T> CockpitRuntime<S, T>
@@ -71,7 +87,13 @@ where
             terminals: HashMap::new(),
             detectors: HashMap::new(),
             reported_focus: HashMap::new(),
+            shell_integration_sessions: HashSet::new(),
             last_backend_working_directories: HashMap::new(),
+            osc_telemetry: HashMap::new(),
+            footer_telemetry: HashMap::new(),
+            telemetry_dirty_sessions: HashSet::new(),
+            idle_shell_sessions: HashSet::new(),
+            last_foreground_job_active: HashMap::new(),
             pending_clipboard_write: None,
             deferred_errors: Vec::new(),
             terminal_factory,
@@ -80,6 +102,7 @@ where
             last_timestamp_ms: 0,
             last_liveness_poll_ms: None,
             last_working_directory_poll_ms: None,
+            last_telemetry_poll_ms: None,
         }
     }
 
@@ -113,7 +136,7 @@ where
         self.controller.register_host(host)
     }
 
-    /// Adopts an already-running remote Session without spawning a new process or stealing active focus.
+    /// Adopts an already-running local or remote `tmux` Session, registers its `SessionStateDetector`, and preserves active focus.
     pub fn adopt_session(
         &mut self,
         host_id: &HostId,
@@ -140,7 +163,10 @@ where
         if let Some(prev_id) = previous_active {
             self.controller.focus_session(prev_id)?;
         }
+        let effectively_focused = self.is_session_effectively_focused(session_id);
         self.terminals.insert(session_id, terminal);
+        self.detectors
+            .insert(session_id, SessionStateDetector::new(effectively_focused));
         Ok(session_id)
     }
 
@@ -210,7 +236,13 @@ where
         self.terminals.remove(&session_id);
         self.detectors.remove(&session_id);
         self.reported_focus.remove(&session_id);
+        self.shell_integration_sessions.remove(&session_id);
         self.last_backend_working_directories.remove(&session_id);
+        self.osc_telemetry.remove(&session_id);
+        self.footer_telemetry.remove(&session_id);
+        self.telemetry_dirty_sessions.remove(&session_id);
+        self.idle_shell_sessions.remove(&session_id);
+        self.last_foreground_job_active.remove(&session_id);
         let close_result = match self.session_backend.close_session(session_id) {
             Ok(()) | Err(CoreError::UnknownSession(_)) => Ok(()),
             Err(err) => Err(err),
@@ -381,10 +413,162 @@ where
 
     /// Scrolls the active Session's terminal viewport.
     pub fn scroll_active_viewport(&mut self, scroll: TerminalScroll) -> Result<(), CoreError> {
-        if let Some(terminal) = self.active_terminal_mut() {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(());
+        };
+        if let Some(terminal) = self.terminals.get_mut(&active_id) {
             terminal.scroll_viewport(scroll)?;
+            let scrolled_toward_bottom = matches!(scroll, TerminalScroll::Bottom)
+                || matches!(scroll, TerminalScroll::Delta(delta) if delta > 0);
+            if scrolled_toward_bottom {
+                self.telemetry_dirty_sessions.insert(active_id);
+            }
         }
         Ok(())
+    }
+
+    /// Returns whether the active Session's terminal currently has any DECSET mouse tracking mode enabled.
+    pub fn active_mouse_tracking_enabled(&self) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        match self.terminals.get(&active_id) {
+            Some(terminal) => terminal.mouse_tracking_enabled(),
+            None => Ok(false),
+        }
+    }
+
+    /// Returns whether the active Session's terminal currently has `DECSET 1007` (`ALT_SCROLL`) enabled.
+    pub fn active_alt_scroll_enabled(&self) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        match self.terminals.get(&active_id) {
+            Some(terminal) => terminal.alt_scroll_enabled(),
+            None => Ok(false),
+        }
+    }
+
+    /// Returns whether the active Session's terminal is currently on the alternate screen buffer.
+    pub fn active_screen_is_alternate(&self) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        match self.terminals.get(&active_id) {
+            Some(terminal) => terminal.active_screen_is_alternate(),
+            None => Ok(false),
+        }
+    }
+
+    /// Encodes a mouse event for the active Session and writes any resulting VT bytes to its PTY.
+    ///
+    /// Returns `Ok(true)` when non-empty mouse report bytes were written.
+    pub fn send_mouse_event_to_active(
+        &mut self,
+        event: &TerminalMouseEvent,
+        surface: TerminalMouseSurface,
+    ) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        let bytes = match self.terminals.get_mut(&active_id) {
+            Some(terminal) => terminal.encode_mouse_event(event, surface)?,
+            None => return Ok(false),
+        };
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        self.session_backend.write_input(active_id, &bytes)?;
+        Ok(true)
+    }
+
+    /// Encodes `steps` mouse scroll-wheel notches into a single batched PTY write for the active Session.
+    ///
+    /// Coalescing repeated wheel reports avoids saturating bounded remote tmux worker queues.
+    pub fn send_mouse_wheel_to_active(
+        &mut self,
+        event: &TerminalMouseEvent,
+        surface: TerminalMouseSurface,
+        steps: usize,
+    ) -> Result<bool, CoreError> {
+        if steps == 0 {
+            return Ok(false);
+        }
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        let single = match self.terminals.get_mut(&active_id) {
+            Some(terminal) => terminal.encode_mouse_event(event, surface)?,
+            None => return Ok(false),
+        };
+        if single.is_empty() {
+            return Ok(false);
+        }
+        let batched = single.repeat(steps);
+        self.session_backend.write_input(active_id, &batched)?;
+        Ok(true)
+    }
+
+    /// Translates vertical scroll wheel lines into `DECSET 1007` (`ALT_SCROLL`) Up/Down arrows on the alternate screen.
+    ///
+    /// Returns `Ok(true)` when `ALT_SCROLL` handled the scroll and wrote arrow bytes to the active PTY.
+    pub fn send_alt_scroll_to_active(&mut self, delta_lines: isize) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        let Some(terminal) = self.terminals.get(&active_id) else {
+            return Ok(false);
+        };
+        if terminal.mouse_tracking_enabled()?
+            || !terminal.active_screen_is_alternate()?
+            || !terminal.alt_scroll_enabled()?
+        {
+            return Ok(false);
+        }
+        let app_cursor = terminal.application_cursor_keys_enabled()?;
+        let bytes = encode_alt_scroll_bytes(delta_lines, app_cursor);
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        self.session_backend.write_input(active_id, &bytes)?;
+        Ok(true)
+    }
+
+    /// Synthesizes safe Left/Right cursor-movement arrows for a click on the active Session's prompt line.
+    ///
+    /// When the Session emits OSC 133 shell integration, `PlainClick` additionally requires
+    /// `cursor_at_prompt() == true` so clicking during a running command never injects arrows into stdin;
+    /// `OptionClick` acts as an explicit override while still enforcing all hard safety gates.
+    pub fn click_to_position_active_cursor(
+        &mut self,
+        target: TerminalCellPoint,
+        snapshot: &TerminalSnapshot,
+        trigger: ClickCursorTrigger,
+    ) -> Result<bool, CoreError> {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return Ok(false);
+        };
+        let Some(terminal) = self.terminals.get(&active_id) else {
+            return Ok(false);
+        };
+        if trigger == ClickCursorTrigger::PlainClick
+            && self.shell_integration_sessions.contains(&active_id)
+            && !terminal.cursor_at_prompt()?
+        {
+            return Ok(false);
+        }
+        let context = ClickCursorContext {
+            mouse_tracking_enabled: terminal.mouse_tracking_enabled()?,
+            active_screen_is_alternate: terminal.active_screen_is_alternate()?,
+            viewport_is_active: terminal.viewport_is_active()?,
+            application_cursor_keys: terminal.application_cursor_keys_enabled()?,
+            cursor_pending_wrap: terminal.cursor_pending_wrap()?,
+        };
+        let Some(bytes) = plan_click_to_cursor_bytes(snapshot, target, context) else {
+            return Ok(false);
+        };
+        self.session_backend.write_input(active_id, &bytes)?;
+        Ok(true)
     }
 
     /// Updates viewport dimensions across every active terminal engine and live PTY backend.
@@ -461,7 +645,11 @@ where
                         None => status_for_exit_code(exit_code),
                     };
                     self.reported_focus.remove(&session_id);
-                    self.sync_session_status(session_id, status).map(|_| ())
+                    self.idle_shell_sessions.remove(&session_id);
+                    self.last_foreground_job_active.remove(&session_id);
+                    let telemetry_result = self.clear_session_telemetry(session_id).map(|_| ());
+                    let status_result = self.sync_session_status(session_id, status).map(|_| ());
+                    telemetry_result.and(status_result)
                 }
                 SessionOutputEvent::Error {
                     session_id,
@@ -471,6 +659,8 @@ where
                         Some(detector) => detector.on_backend_error(),
                         None => SessionStatus::Error,
                     };
+                    self.idle_shell_sessions.remove(&session_id);
+                    let _ = self.clear_session_telemetry(session_id);
                     let _ = self.sync_session_status(session_id, status);
                     Err(CoreError::backend(format!("session {session_id}"), message))
                 }
@@ -678,7 +868,7 @@ where
         }
     }
 
-    /// Polls throttled Layer 2 process liveness, 1 Hz working directories, and silence timers for all non-exited Sessions at `now_ms`.
+    /// Polls throttled Layer 2 process liveness, 1 Hz working directories, throttled footer telemetry, and silence timers for all non-exited Sessions at `now_ms`.
     fn poll_liveness_and_timers(&mut self, now_ms: u64) -> Result<bool, CoreError> {
         if self.controller.sessions().is_empty() {
             return Ok(false);
@@ -699,6 +889,10 @@ where
             self.last_working_directory_poll_ms = Some(now_ms);
         }
 
+        let telemetry_interval_elapsed = self
+            .last_telemetry_poll_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= TELEMETRY_POLL_INTERVAL_MS);
+
         let session_ids: Vec<SessionId> = self
             .controller
             .sessions()
@@ -707,6 +901,7 @@ where
             .collect();
 
         let mut changed = false;
+        let mut ran_telemetry_poll = false;
         let mut first_error: Option<CoreError> = None;
         for session_id in session_ids {
             let is_exited = self
@@ -725,13 +920,48 @@ where
                 }
             }
 
+            let liveness = if should_poll_liveness {
+                self.session_backend.session_liveness(session_id)
+            } else {
+                None
+            };
+            if let Some(liveness) = liveness {
+                let previous_foreground_active = self
+                    .last_foreground_job_active
+                    .insert(session_id, liveness.foreground_job_active);
+                if liveness.foreground_job_active {
+                    if previous_foreground_active == Some(false)
+                        && self.idle_shell_sessions.remove(&session_id)
+                    {
+                        self.telemetry_dirty_sessions.insert(session_id);
+                    }
+                } else {
+                    self.idle_shell_sessions.insert(session_id);
+                    match self.clear_session_telemetry(session_id) {
+                        Ok(updated) => changed |= updated,
+                        Err(err) if first_error.is_none() => first_error = Some(err),
+                        Err(_) => {}
+                    }
+                }
+            }
+
+            if telemetry_interval_elapsed
+                && self.telemetry_dirty_sessions.contains(&session_id)
+                && !self.idle_shell_sessions.contains(&session_id)
+            {
+                ran_telemetry_poll = true;
+                match self.poll_session_footer_telemetry(session_id) {
+                    Ok(updated) => changed |= updated,
+                    Err(err) if first_error.is_none() => first_error = Some(err),
+                    Err(_) => {}
+                }
+            }
+
             let next_status = {
                 let Some(detector) = self.detectors.get_mut(&session_id) else {
                     continue;
                 };
-                if should_poll_liveness
-                    && let Some(liveness) = self.session_backend.session_liveness(session_id)
-                {
+                if let Some(liveness) = liveness {
                     let _ = detector.on_process_liveness(liveness, now_ms);
                 }
                 detector.on_tick(now_ms)
@@ -742,6 +972,10 @@ where
                 Err(err) if first_error.is_none() => first_error = Some(err),
                 Err(_) => {}
             }
+        }
+
+        if ran_telemetry_poll {
+            self.last_telemetry_poll_ms = Some(now_ms);
         }
 
         match first_error {
@@ -803,9 +1037,101 @@ where
         Ok(self.controller.session(session_id).is_some())
     }
 
+    /// Computes effective telemetry for `session_id` with per-field Layer 1 OSC 7501 precedence over Layer 2 footer parsing.
+    fn effective_telemetry(&self, session_id: SessionId) -> SessionTelemetry {
+        let osc = self
+            .osc_telemetry
+            .get(&session_id)
+            .copied()
+            .unwrap_or_default();
+        let footer = self
+            .footer_telemetry
+            .get(&session_id)
+            .copied()
+            .unwrap_or_default();
+        SessionTelemetry {
+            context_used_percent: osc.context_used_percent.or(footer.context_used_percent),
+            active_subagents: osc.active_subagents.or(footer.active_subagents),
+        }
+    }
+
+    /// Writes `session_id`'s effective telemetry into `CockpitController` when changed; returns `true` when updated.
+    fn sync_session_telemetry(&mut self, session_id: SessionId) -> Result<bool, CoreError> {
+        let effective = self.effective_telemetry(session_id);
+        let current = self
+            .controller
+            .session(session_id)
+            .map(|session| session.telemetry);
+        if current == Some(effective) {
+            return Ok(false);
+        }
+        ignore_unknown_session(self.controller.set_session_telemetry(session_id, effective))?;
+        Ok(current.is_some())
+    }
+
+    /// Clears Layer 1 and Layer 2 telemetry for `session_id` and resets `CockpitController` telemetry to default.
+    fn clear_session_telemetry(&mut self, session_id: SessionId) -> Result<bool, CoreError> {
+        self.osc_telemetry.remove(&session_id);
+        self.footer_telemetry.remove(&session_id);
+        self.telemetry_dirty_sessions.remove(&session_id);
+        self.sync_session_telemetry(session_id)
+    }
+
+    /// Merges an authoritative Layer 1 OSC 7501 telemetry update into `session_id` and syncs `CockpitController`.
+    fn apply_osc_telemetry(
+        &mut self,
+        session_id: SessionId,
+        update: SessionTelemetry,
+    ) -> Result<bool, CoreError> {
+        self.idle_shell_sessions.remove(&session_id);
+        let entry = self.osc_telemetry.entry(session_id).or_default();
+        if let Some(percent) = update.context_used_percent {
+            entry.context_used_percent = Some(percent);
+        }
+        if let Some(count) = update.active_subagents {
+            entry.active_subagents = Some(count);
+        }
+        self.sync_session_telemetry(session_id)
+    }
+
+    /// Scans the bottom visible rows of a dirty non-idle Session for Layer 2 footer telemetry.
+    fn poll_session_footer_telemetry(&mut self, session_id: SessionId) -> Result<bool, CoreError> {
+        if !self.telemetry_dirty_sessions.contains(&session_id)
+            || self.idle_shell_sessions.contains(&session_id)
+        {
+            return Ok(false);
+        }
+        if self
+            .osc_telemetry
+            .get(&session_id)
+            .is_some_and(|osc| osc.context_used_percent.is_some() && osc.active_subagents.is_some())
+        {
+            self.telemetry_dirty_sessions.remove(&session_id);
+            return Ok(false);
+        }
+        let Some(terminal) = self.terminals.get_mut(&session_id) else {
+            return Ok(false);
+        };
+        if !terminal.is_viewport_at_bottom()? {
+            return Ok(false);
+        }
+        let tail_lines = terminal.tail_visible_lines(FOOTER_TELEMETRY_TAIL_ROWS)?;
+        self.telemetry_dirty_sessions.remove(&session_id);
+        let parsed = parse_footer_telemetry(&tail_lines);
+        if parsed.is_empty() {
+            self.footer_telemetry.remove(&session_id);
+        } else {
+            self.footer_telemetry.insert(session_id, parsed);
+        }
+        self.sync_session_telemetry(session_id)
+    }
+
     /// Writes raw user bytes to `session_id`, snapping scrollback to the live prompt and clearing `NeedsAttention`.
     fn write_user_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
         self.session_backend.write_input(session_id, bytes)?;
+        if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
+            self.idle_shell_sessions.remove(&session_id);
+        }
         if let Some(terminal) = self.terminals.get_mut(&session_id) {
             terminal.scroll_viewport(TerminalScroll::Bottom)?;
         }
@@ -829,6 +1155,13 @@ where
         };
         terminal.feed_bytes(bytes)?;
         let terminal_events = terminal.drain_events();
+        let is_exited = self
+            .detectors
+            .get(&session_id)
+            .is_some_and(SessionStateDetector::is_exited);
+        if !bytes.is_empty() && !is_exited {
+            self.telemetry_dirty_sessions.insert(session_id);
+        }
         let mut first_error: Option<CoreError> = None;
 
         // Record Layer 3 byte activity before Layer 1 terminal events so completion markers win the chunk.
@@ -874,12 +1207,38 @@ where
                     }
                     Ok(())
                 }
+                TerminalEvent::SessionTelemetry(telemetry) => {
+                    self.apply_osc_telemetry(session_id, telemetry).map(|_| ())
+                }
+                TerminalEvent::ProgramStatus(ProgramStatusEvent {
+                    state: ProgramStatusState::Clear,
+                    ..
+                }) => self.clear_session_telemetry(session_id).map(|_| ()),
+                TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandFinished {
+                    ..
+                }) => {
+                    self.shell_integration_sessions.insert(session_id);
+                    self.idle_shell_sessions.insert(session_id);
+                    self.clear_session_telemetry(session_id).map(|_| ())
+                }
+                TerminalEvent::ShellIntegration(ShellIntegrationEvent::CommandExecuted) => {
+                    self.shell_integration_sessions.insert(session_id);
+                    let clear_result = self.clear_session_telemetry(session_id).map(|_| ());
+                    self.idle_shell_sessions.remove(&session_id);
+                    if !is_exited {
+                        self.telemetry_dirty_sessions.insert(session_id);
+                    }
+                    clear_result
+                }
+                TerminalEvent::ShellIntegration(_) => {
+                    self.shell_integration_sessions.insert(session_id);
+                    Ok(())
+                }
                 TerminalEvent::TitleChanged(_)
                 | TerminalEvent::Bell
                 | TerminalEvent::DesktopNotification { .. }
                 | TerminalEvent::ProgressReport { .. }
-                | TerminalEvent::ProgramStatus(_)
-                | TerminalEvent::ShellIntegration(_) => Ok(()),
+                | TerminalEvent::ProgramStatus(_) => Ok(()),
             };
             if let Err(err) = result
                 && first_error.is_none()

@@ -24,5 +24,5 @@ Single-context repo (`GLOSSARY.md` and `docs/adr/` at the repo root, created laz
 - **Shared code needing extra care:** `code-buddy-core` port traits (`TerminalBackend`, `SessionBackend`, `TicketSource`, `ControlServer`, `PowerAssertion`) and `CockpitController` state machine
 - **Expected outages:** none
 - **Documented checks:** `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`
-- **Merging to `main`:** follows RULE-013 (ask human before merging into `main`, unless explicitly permitted in the session)
+- **Merging to `main`:** Agents may merge into `main` without asking (and build/publish on `mini` via `./scripts/ship.sh`) once all reviews and documented checks pass.
 - **Step 13 human review:** standard (as written in `/ticket-runbook`)

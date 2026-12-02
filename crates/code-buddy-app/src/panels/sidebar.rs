@@ -1,12 +1,12 @@
 use std::time::Duration;
 
 use code_buddy_core::{
-    CockpitController, HostKind, PanelSlot, SessionId, SessionStatus, ThemeColors,
-    lid_safe_badge_label,
+    CockpitController, ContextUsageLevel, HostKind, PanelSlot, SessionId, SessionStatus,
+    ThemeColors, lid_safe_badge_label,
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Div, ImageSource, MouseButton, SharedString,
-    Window, div, img, prelude::*, pulsating_between, px, rgb,
+    Animation, AnimationExt, AnyElement, Context, Div, FontWeight, ImageSource, MouseButton,
+    SharedString, Window, div, img, prelude::*, pulsating_between, px, rgb,
 };
 
 use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
@@ -15,7 +15,9 @@ use crate::panels::buddies_sliver::{
     BUDDY_META_FONT_PX, BUDDY_META_LINE_HEIGHT_PX, render_lid_safe_badge,
     render_sidebar_footer_controls, resolve_buddy_sprite_source,
 };
-use crate::panels::{BuddiesSliverState, KeepAlivePanelProps, status_color};
+use crate::panels::{
+    AmbientFooterProps, BuddiesSliverState, KeepAlivePanelProps, context_usage_color, status_color,
+};
 use crate::sidebar_rename::InlineSessionRename;
 use crate::theme;
 
@@ -151,6 +153,27 @@ fn render_inline_buddy_sprite(
         .into_any_element()
 }
 
+/// Renders a compact bordered telemetry pill shared by context % and active subagent chips (`RULE-027`).
+fn render_telemetry_badge(
+    label: String,
+    accent_color: u32,
+    colors: ThemeColors,
+) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px_1()
+        .rounded_sm()
+        .bg(rgb(colors.bg_window))
+        .border_1()
+        .border_color(rgb(accent_color))
+        .text_size(px(BUDDY_META_FONT_PX))
+        .line_height(px(BUDDY_META_LINE_HEIGHT_PX))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(accent_color))
+        .child(label)
+}
+
 /// Renders the Left Sidebar Panel listing Hosts, live Sessions with inline animated Buddies, and footer controls.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_sidebar_panel(
@@ -159,6 +182,7 @@ pub(crate) fn render_sidebar_panel(
     active_rename: Option<&InlineSessionRename>,
     now_ms: u64,
     keep_alive_props: KeepAlivePanelProps<'_>,
+    ambient_props: AmbientFooterProps,
     colors: ThemeColors,
     window: &mut Window,
     cx: &mut Context<CockpitShell>,
@@ -254,7 +278,14 @@ pub(crate) fn render_sidebar_panel(
         };
 
         let buddy_note = matching_buddy.and_then(|buddy| buddy.note.clone());
-        let has_meta_line = lid_safe_badge.is_some() || buddy_note.is_some();
+        let context_percent = session.telemetry.context_used_percent;
+        let active_subagents = session
+            .telemetry
+            .active_subagents
+            .filter(|&count| count > 0);
+        let has_badge_row =
+            lid_safe_badge.is_some() || context_percent.is_some() || active_subagents.is_some();
+        let has_meta_line = has_badge_row || buddy_note.is_some();
         let row_rename = active_rename.filter(|state| state.session_id() == session_id);
 
         let title_element: AnyElement = if let Some(rename_state) = row_rename {
@@ -335,8 +366,34 @@ pub(crate) fn render_sidebar_panel(
                 .gap_0p5()
                 .min_w_0()
                 .w_full();
-            if let Some(badge_label) = lid_safe_badge {
-                meta_col = meta_col.child(render_lid_safe_badge(badge_label, true, colors));
+            if has_badge_row {
+                let mut badge_row = div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .w_full()
+                    .overflow_hidden();
+                if let Some(percent) = context_percent {
+                    let level_color =
+                        context_usage_color(ContextUsageLevel::from_percent(percent), colors);
+                    badge_row = badge_row.child(render_telemetry_badge(
+                        format!("{percent}%"),
+                        level_color,
+                        colors,
+                    ));
+                }
+                if let Some(subagent_count) = active_subagents {
+                    badge_row = badge_row.child(render_telemetry_badge(
+                        format!("⚡{subagent_count}"),
+                        colors.border_accent,
+                        colors,
+                    ));
+                }
+                if let Some(badge_label) = lid_safe_badge {
+                    badge_row = badge_row.child(render_lid_safe_badge(badge_label, true, colors));
+                }
+                meta_col = meta_col.child(badge_row);
             }
             if let Some(note) = buddy_note {
                 meta_col = meta_col.child(
@@ -484,7 +541,8 @@ pub(crate) fn render_sidebar_panel(
         );
     }
 
-    let footer_controls = render_sidebar_footer_controls(controller, keep_alive_props, colors, cx);
+    let footer_controls =
+        render_sidebar_footer_controls(controller, keep_alive_props, ambient_props, colors, cx);
 
     div()
         .flex_shrink_0()
@@ -525,23 +583,52 @@ pub(crate) fn render_sidebar_panel(
                 )
                 .child(
                     div()
-                        .id("new-session-button")
-                        .px_2p5()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(colors.accent_primary))
-                        .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(colors.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|shell, _, window, cx| {
-                                shell.spawn_new_session(window, cx);
-                            }),
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .id("new-session-button")
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(colors.accent_primary))
+                                .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text_primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        shell.spawn_new_session(window, cx);
+                                    }),
+                                )
+                                .child("+ New"),
                         )
-                        .child("+ New"),
+                        .child(
+                            div()
+                                .id("sidebar-collapse-button")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(colors.bg_surface))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle))
+                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text_secondary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.toggle_sidebar_panel(window, cx);
+                                    }),
+                                )
+                                .child("«"),
+                        ),
                 ),
         )
         .when(!remote_hosts.is_empty(), |el| {

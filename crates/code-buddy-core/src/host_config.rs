@@ -12,6 +12,10 @@ use crate::tmux_control::{DEFAULT_PAUSE_AFTER_SECS, quote_tmux_arg};
 pub const DEFAULT_LOCAL_HOST_ID: &str = "mbp";
 /// Default local Host display label when `[local]` is omitted from `config.toml`.
 pub const DEFAULT_LOCAL_HOST_LABEL: &str = "MacBook Pro";
+/// Default isolated `tmux -L` socket name for persistent local Sessions (`PROG-051`).
+pub const DEFAULT_LOCAL_TMUX_SOCKET: &str = "code-buddy-local";
+/// Default `tmux` session name for persistent local Sessions (`PROG-051`).
+pub const DEFAULT_LOCAL_TMUX_SESSION: &str = "code-buddy-local";
 /// Default anchor tmux session name created when no pre-existing session is present on a remote Host.
 pub const DEFAULT_TMUX_SESSION_NAME: &str = "code-buddy";
 /// Default OpenSSH `ControlPersist` lifetime in seconds (10 minutes) keeping multiplexed sockets warm.
@@ -91,8 +95,16 @@ impl From<HostConfigError> for CoreError {
 /// Configuration for the local Host running Code Buddy (`[local]` in `config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalHostConfig {
+    /// Stable identifier for the local Host (e.g., `"mbp"` or `"mini"`).
     pub id: HostId,
+    /// Human-readable label shown for the local Host in the Sidebar.
     pub label: String,
+    /// When `true`, local Sessions run inside an isolated local `tmux -C` server so they survive app restarts.
+    pub persistent_tmux: bool,
+    /// Isolated local `tmux -L <socket>` server name preventing collisions with personal `tmux` servers.
+    pub tmux_socket: String,
+    /// Session name attached or created on the isolated local `tmux` server.
+    pub tmux_session: String,
 }
 
 impl Default for LocalHostConfig {
@@ -100,16 +112,22 @@ impl Default for LocalHostConfig {
         Self {
             id: HostId::new(DEFAULT_LOCAL_HOST_ID),
             label: DEFAULT_LOCAL_HOST_LABEL.to_string(),
+            persistent_tmux: true,
+            tmux_socket: DEFAULT_LOCAL_TMUX_SOCKET.to_string(),
+            tmux_session: DEFAULT_LOCAL_TMUX_SESSION.to_string(),
         }
     }
 }
 
 impl LocalHostConfig {
-    /// Builds a validated local Host configuration (`PROG-075`).
+    /// Builds a validated local Host configuration with persistent local `tmux` defaults (`PROG-075`).
     pub fn new(id: HostId, label: impl Into<String>) -> Result<Self, HostConfigError> {
         let config = Self {
             id,
             label: label.into(),
+            persistent_tmux: true,
+            tmux_socket: DEFAULT_LOCAL_TMUX_SOCKET.to_string(),
+            tmux_session: DEFAULT_LOCAL_TMUX_SESSION.to_string(),
         };
         config.validate()?;
         Ok(config)
@@ -120,10 +138,31 @@ impl LocalHostConfig {
         Host::local(self.id.clone(), self.label.clone())
     }
 
-    /// Validates the local Host identifier and label before registering the Host (`PROG-075`).
+    /// Validates the local Host identifier, label, and persistent `tmux` socket/session names (`PROG-075`).
     pub fn validate(&self) -> Result<(), HostConfigError> {
-        validate_host_id(self.id.as_str())?;
-        validate_host_label(self.id.as_str(), &self.label)?;
+        let host_id = self.id.as_str();
+        validate_host_id(host_id)?;
+        validate_host_label(host_id, &self.label)?;
+        validate_ssh_token(host_id, "tmux_socket", &self.tmux_socket, true)?;
+        if self.tmux_socket == "."
+            || self.tmux_socket == ".."
+            || self.tmux_socket.contains('/')
+            || self.tmux_socket.contains('\\')
+        {
+            return Err(HostConfigError::InvalidField {
+                host_id: host_id.to_string(),
+                field: "tmux_socket",
+                reason: "must be a plain socket name without '/', '\\', '.', or '..'".into(),
+            });
+        }
+        validate_ssh_token(host_id, "tmux_session", &self.tmux_session, true)?;
+        if self.tmux_session.contains(':') || self.tmux_session.contains('.') {
+            return Err(HostConfigError::InvalidField {
+                host_id: host_id.to_string(),
+                field: "tmux_session",
+                reason: "cannot contain ':' or '.' (tmux rewrites them to '_')".into(),
+            });
+        }
         Ok(())
     }
 }
@@ -131,8 +170,11 @@ impl LocalHostConfig {
 /// Configuration for a single remote SSH Host reached via `tmux` Control Mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteHostConfig {
+    /// Stable identifier for this remote Host (e.g., `"mini"`).
     pub id: HostId,
+    /// Human-readable label shown in the Sidebar and status UI.
     pub label: String,
+    /// OpenSSH host alias from `~/.ssh/config` (or hostname) passed to `ssh`.
     pub ssh_alias: String,
     /// Optional `-L <socket>` server name; `None` attaches to the default `tmux` server so pre-existing sessions are adopted.
     pub tmux_socket: Option<String>,
@@ -142,12 +184,17 @@ pub struct RemoteHostConfig {
     pub adopt_existing_sessions: bool,
     /// OpenSSH `Compression` setting (`false` -> `Compression=no`, optimal on fast LAN/Tailscale).
     pub compression: bool,
+    /// OpenSSH `ControlPersist` idle lifetime in seconds for the shared multiplexed master connection.
     pub control_persist_secs: u64,
+    /// OpenSSH `ServerAliveInterval` probe cadence in seconds to detect dead links.
     pub server_alive_interval_secs: u64,
+    /// OpenSSH `ServerAliveCountMax` missed-probe limit before dropping a dead SSH link.
     pub server_alive_count_max: u32,
+    /// `tmux` `pause-after` backpressure threshold in seconds for Control Mode flow control.
     pub pause_after_secs: u32,
     /// Optional OpenSSH `-L` loopback forwards (for example `1455:localhost:1455` for `codex` OAuth).
     pub local_forwards: Vec<String>,
+    /// Optional default working directory used when spawning new Sessions on this remote Host.
     pub default_working_directory: Option<String>,
     /// Optional absolute remote directory where dropped files/folders are staged before pasting paths.
     pub drop_staging_dir: Option<String>,
@@ -248,7 +295,9 @@ impl RemoteHostConfig {
 /// Top-level Code Buddy user configuration loaded from `~/.config/code-buddy/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CodeBuddyConfig {
+    /// Optional explicit `[local]` Host configuration; falls back to `LocalHostConfig::default()` when `None`.
     pub local: Option<LocalHostConfig>,
+    /// Ordered list of validated remote SSH Hosts configured via `[hosts.<id>]` or `[[hosts]]`.
     pub hosts: Vec<RemoteHostConfig>,
 }
 
@@ -580,10 +629,12 @@ enum ParserSection {
     Ignored,
 }
 
+/// Returns `true` when `header` names the `[local]` TOML table (unquoted or single/double-quoted).
 fn is_local_table_header(header: &str) -> bool {
     matches!(header, "local" | "\"local\"" | "'local'")
 }
 
+/// Splits a trimmed TOML `key = value` line on its first `=`, returning `HostConfigError::Parse` if `=` is absent.
 fn parse_key_value(line: &str, line_num: usize) -> Result<(&str, &str), HostConfigError> {
     let (raw_key, raw_value) = line.split_once('=').ok_or_else(|| HostConfigError::Parse {
         line: line_num,
@@ -592,6 +643,7 @@ fn parse_key_value(line: &str, line_num: usize) -> Result<(&str, &str), HostConf
     Ok((raw_key.trim(), raw_value.trim()))
 }
 
+/// Commits the completed `ParserSection` draft into `local_draft` or `drafts` when entering the next table or EOF.
 fn finish_section(
     section: ParserSection,
     local_draft: &mut Option<LocalDraft>,
@@ -604,22 +656,34 @@ fn finish_section(
     }
 }
 
+/// Mutable builder accumulating fields for `[local]` before constructing a validated `LocalHostConfig`.
 #[derive(Debug)]
 struct LocalDraft {
+    /// Keys already seen in this `[local]` table, used to reject duplicates.
     seen_keys: HashSet<String>,
+    /// Optional parsed `id` string before defaulting.
     id: Option<String>,
+    /// Optional parsed `label` string before defaulting.
     label: Option<String>,
+    persistent_tmux: Option<bool>,
+    tmux_socket: Option<String>,
+    tmux_session: Option<String>,
 }
 
 impl LocalDraft {
+    /// Initializes an empty `LocalDraft` with no seen keys or parsed fields.
     fn new() -> Self {
         Self {
             seen_keys: HashSet::new(),
             id: None,
             label: None,
+            persistent_tmux: None,
+            tmux_socket: None,
+            tmux_session: None,
         }
     }
 
+    /// Parses and records one `[local]` key-value entry, failing on duplicate keys or unknown fields.
     fn apply_field(&mut self, key: &str, value: &str, line: usize) -> Result<(), HostConfigError> {
         if !self.seen_keys.insert(key.to_string()) {
             return Err(HostConfigError::Parse {
@@ -630,6 +694,9 @@ impl LocalDraft {
         match key {
             "id" => self.id = Some(parse_toml_string(value, line)?),
             "label" => self.label = Some(parse_toml_string(value, line)?),
+            "persistent_tmux" => self.persistent_tmux = Some(parse_toml_bool(value, line)?),
+            "tmux_socket" => self.tmux_socket = Some(parse_toml_string(value, line)?),
+            "tmux_session" => self.tmux_session = Some(parse_toml_string(value, line)?),
             other => {
                 return Err(HostConfigError::UnknownField {
                     host_id: "local".into(),
@@ -640,6 +707,7 @@ impl LocalDraft {
         Ok(())
     }
 
+    /// Finalizes `LocalDraft` into a validated `LocalHostConfig`, applying deterministic defaults for omitted fields.
     fn finish(self) -> Result<LocalHostConfig, HostConfigError> {
         let (id, label) = match (self.id, self.label) {
             (Some(id), Some(label)) => (id, label),
@@ -653,28 +721,56 @@ impl LocalDraft {
                 DEFAULT_LOCAL_HOST_LABEL.to_string(),
             ),
         };
-        LocalHostConfig::new(HostId::new(id), label)
+        let config = LocalHostConfig {
+            id: HostId::new(id),
+            label,
+            persistent_tmux: self.persistent_tmux.unwrap_or(true),
+            tmux_socket: self
+                .tmux_socket
+                .unwrap_or_else(|| DEFAULT_LOCAL_TMUX_SOCKET.to_string()),
+            tmux_session: self
+                .tmux_session
+                .unwrap_or_else(|| DEFAULT_LOCAL_TMUX_SESSION.to_string()),
+        };
+        config.validate()?;
+        Ok(config)
     }
 }
 
 /// Mutable builder accumulating fields for one remote SSH Host entry before `RemoteHostConfig::validate`.
 #[derive(Debug)]
 struct HostDraft {
+    /// Parsed Host identifier from `[hosts.<id>]` or an explicit `id = ...` field.
     id: Option<String>,
+    /// Whether `id` came from the `[hosts.<id>]` table header (disallowing a conflicting `id =` key).
     id_from_table_header: bool,
+    /// Keys already seen in this table, used to reject duplicate entries.
     seen_keys: HashSet<String>,
+    /// Optional parsed display label; defaults to `id` if omitted.
     label: Option<String>,
+    /// Optional parsed OpenSSH alias; defaults to `id` if omitted.
     ssh_alias: Option<String>,
+    /// Optional parsed `tmux` socket name (`-L`).
     tmux_socket: Option<String>,
+    /// Optional parsed anchor `tmux` session name.
     tmux_session: Option<String>,
+    /// Optional parsed `adopt_existing_sessions` override.
     adopt_existing_sessions: Option<bool>,
+    /// Optional parsed OpenSSH `Compression` override.
     compression: Option<bool>,
+    /// Optional parsed `ControlPersist` seconds override.
     control_persist_secs: Option<u64>,
+    /// Optional parsed `ServerAliveInterval` seconds override.
     server_alive_interval_secs: Option<u64>,
+    /// Optional parsed `ServerAliveCountMax` override.
     server_alive_count_max: Option<u32>,
+    /// Optional parsed `tmux` `pause-after` seconds override.
     pause_after_secs: Option<u32>,
+    /// Parsed OpenSSH `-L` local port-forwarding specs.
     local_forwards: Vec<String>,
+    /// Optional parsed default remote working directory.
     default_working_directory: Option<String>,
+    /// Optional parsed absolute remote directory override for Finder file drops.
     drop_staging_dir: Option<String>,
 }
 
@@ -833,6 +929,7 @@ fn fnv1a_64_pair(first: &str, second: &str) -> u64 {
     hash
 }
 
+/// Validates that `host_id` is non-empty, does not start with `'-'`, and contains only ASCII `[A-Za-z0-9._-]`.
 fn validate_host_id(host_id: &str) -> Result<(), HostConfigError> {
     if host_id.trim().is_empty()
         || host_id.starts_with('-')
@@ -851,6 +948,7 @@ fn validate_host_id(host_id: &str) -> Result<(), HostConfigError> {
     Ok(())
 }
 
+/// Validates that `label` is non-blank and contains no ASCII control characters.
 fn validate_host_label(host_id: &str, label: &str) -> Result<(), HostConfigError> {
     if label.trim().is_empty() || label.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(HostConfigError::InvalidField {

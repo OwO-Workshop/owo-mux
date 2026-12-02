@@ -4,12 +4,20 @@ use code_buddy_core::{RightDrawerTab, TerminalRgb, ThemeColors};
 pub const SIDEBAR_WIDTH_PX: f32 = 264.0;
 /// Fixed Panel header height in logical pixels shared by Sidebar and Right Drawer headers (56 px matches macOS toolbar height).
 pub const PANEL_HEADER_HEIGHT_PX: f32 = 56.0;
-/// Fixed collapsible Right Drawer width in logical pixels when showing Tickets (fits issue titles without cramping center terminal).
+/// Fixed height in logical pixels of the optional top-middle ambient Rust → WASM visualization sliver (44 px leaves generous terminal height while keeping patterns legible).
+pub const AMBIENT_SLIVER_HEIGHT_PX: f32 = 44.0;
+/// Default collapsible Right Drawer width in logical pixels when showing Tickets (fits issue titles without cramping center terminal).
 pub const TICKETS_PANEL_WIDTH_PX: f32 = 296.0;
 /// Preferred collapsible Right Drawer width in logical pixels when showing Artifacts (456 px sits inside the 440–460 px reading band for HTML/WASM artifacts).
 pub const ARTIFACT_PANEL_WIDTH_PX: f32 = 456.0;
-/// Minimum logical width reserved for the center Terminal Panel when clamping the Right Drawer on narrow windows (200 px preserves ~22 monospace columns at 8 px/cell plus padding).
-pub const MIN_TERMINAL_WIDTH_PX: f32 = 200.0;
+/// Minimum logical width in pixels for the resizable Right Drawer (240 px keeps tab switcher pills, ticket titles, and URL input legible).
+pub const MIN_RIGHT_DRAWER_WIDTH_PX: f32 = 240.0;
+/// Interactive grab-strip width in logical pixels on the left edge of the Right Drawer (6 px provides an easy col-resize hit target).
+pub const RIGHT_DRAWER_DIVIDER_WIDTH_PX: f32 = 6.0;
+/// Minimum logical width reserved for the center Terminal Panel when clamping the Right Drawer on narrow windows (320 px preserves ~37 monospace columns at 8 px/cell plus padding).
+pub const MIN_TERMINAL_WIDTH_PX: f32 = 320.0;
+/// Mouse click count threshold on the Right Drawer resize divider that resets the active tab back to its default width (2 matches macOS standard double-click).
+const RIGHT_DRAWER_RESET_CLICK_COUNT: usize = 2;
 /// Default desktop window width in logical pixels (sized for 14-inch MacBook Pro displays).
 pub const DEFAULT_WINDOW_WIDTH_PX: f32 = 1360.0;
 /// Default desktop window height in logical pixels (sized for 14-inch MacBook Pro displays).
@@ -60,19 +68,32 @@ const BT601_BLUE_WEIGHT: u32 = 114;
 /// Denominator scaling BT.601 channel weights back into the `0..=255` luma range.
 const BT601_WEIGHT_DENOMINATOR: u32 = 1_000;
 
-/// Computes the ergonomic logical width for the unified right drawer based on the active tab,
-/// clamping cleanly on narrow viewports so the center Terminal Panel stays usable.
-pub fn right_drawer_width_px(
-    tab: RightDrawerTab,
+/// Returns the default logical width in pixels for a unified Right Drawer `tab`.
+pub const fn default_right_drawer_width_px(tab: RightDrawerTab) -> f32 {
+    match tab {
+        RightDrawerTab::Tickets => TICKETS_PANEL_WIDTH_PX,
+        RightDrawerTab::Artifact => ARTIFACT_PANEL_WIDTH_PX,
+    }
+}
+
+/// Clamps `desired_width_px` for the unified Right Drawer so neither the drawer (`MIN_RIGHT_DRAWER_WIDTH_PX`)
+/// nor the center Terminal (`MIN_TERMINAL_WIDTH_PX`) is crushed below usable bounds.
+///
+/// Falls back to `default_right_drawer_width_px(fallback_tab)` when `desired_width_px` is non-finite.
+/// On narrow windows where available space falls below `MIN_RIGHT_DRAWER_WIDTH_PX`, preserves `MIN_TERMINAL_WIDTH_PX`.
+pub fn clamp_right_drawer_width_px(
+    desired_width_px: f32,
+    fallback_tab: RightDrawerTab,
     viewport_width_px: f32,
     sidebar_visible: bool,
 ) -> f32 {
-    let preferred = match tab {
-        RightDrawerTab::Tickets => TICKETS_PANEL_WIDTH_PX,
-        RightDrawerTab::Artifact => ARTIFACT_PANEL_WIDTH_PX,
+    let desired = if desired_width_px.is_finite() {
+        desired_width_px
+    } else {
+        default_right_drawer_width_px(fallback_tab)
     };
     if !viewport_width_px.is_finite() || viewport_width_px <= 0.0 {
-        return preferred;
+        return desired.max(MIN_RIGHT_DRAWER_WIDTH_PX);
     }
     let sidebar_span = if sidebar_visible {
         SIDEBAR_WIDTH_PX
@@ -80,7 +101,159 @@ pub fn right_drawer_width_px(
         0.0
     };
     let max_drawer = (viewport_width_px - sidebar_span - MIN_TERMINAL_WIDTH_PX).max(0.0);
-    preferred.min(max_drawer)
+    let min_drawer = MIN_RIGHT_DRAWER_WIDTH_PX.min(max_drawer);
+    desired.clamp(min_drawer, max_drawer)
+}
+
+/// Outcome of a left mouse-down interaction on the Right Drawer vertical resize divider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeDividerMouseDownOutcome {
+    /// Started an interactive horizontal resize drag anchored to the current drawer width.
+    StartedDrag,
+    /// Double-click reset the active right-drawer tab back to its default width.
+    ResetToDefault,
+    /// Pointer coordinate was non-finite so no drag started and any stale drag was cleared.
+    Ignored,
+}
+
+/// Captured pointer anchor while dragging the Right Drawer left-edge resize handle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ActiveRightPanelDrag {
+    /// Active right-drawer tab whose width override is being resized.
+    tab: RightDrawerTab,
+    /// Horizontal window coordinate in logical pixels where the drag started.
+    start_pointer_x_px: f32,
+    /// Clamped logical drawer width in pixels at drag start.
+    start_width_px: f32,
+}
+
+/// Pure state model managing per-tab user-resized right-drawer widths and active pointer drags.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RightPanelResizeState {
+    /// User-dragged width override for the `Tickets` tab, or `None` for `TICKETS_PANEL_WIDTH_PX`.
+    tickets_width_override_px: Option<f32>,
+    /// User-dragged width override for the `Artifact` tab, or `None` for `ARTIFACT_PANEL_WIDTH_PX`.
+    artifact_width_override_px: Option<f32>,
+    /// Active drag anchor while the user holds the left mouse button on the resize divider.
+    active_drag: Option<ActiveRightPanelDrag>,
+}
+
+impl RightPanelResizeState {
+    /// Creates a resize state with default per-tab widths and no active drag session.
+    pub const fn new() -> Self {
+        Self {
+            tickets_width_override_px: None,
+            artifact_width_override_px: None,
+            active_drag: None,
+        }
+    }
+
+    /// Returns whether the user is currently dragging the Right Drawer resize divider.
+    pub const fn is_dragging(&self) -> bool {
+        self.active_drag.is_some()
+    }
+
+    /// Computes the clamped logical drawer width for `tab` within `viewport_width_px`.
+    ///
+    /// Clamps on read without mutating remembered overrides so shrinking and re-expanding the
+    /// window restores the user's chosen split-screen width automatically.
+    pub fn resolved_width_px(
+        &self,
+        tab: RightDrawerTab,
+        viewport_width_px: f32,
+        sidebar_visible: bool,
+    ) -> f32 {
+        let desired = match tab {
+            RightDrawerTab::Tickets => self.tickets_width_override_px,
+            RightDrawerTab::Artifact => self.artifact_width_override_px,
+        }
+        .unwrap_or_else(|| default_right_drawer_width_px(tab));
+        clamp_right_drawer_width_px(desired, tab, viewport_width_px, sidebar_visible)
+    }
+
+    /// Handles a left mouse-down on the resize divider: double-clicks reset `tab` to its default
+    /// width; single clicks with a finite coordinate begin dragging from the rendered clamped width.
+    pub fn handle_divider_mouse_down(
+        &mut self,
+        tab: RightDrawerTab,
+        pointer_x_px: f32,
+        click_count: usize,
+        viewport_width_px: f32,
+        sidebar_visible: bool,
+    ) -> ResizeDividerMouseDownOutcome {
+        if click_count >= RIGHT_DRAWER_RESET_CLICK_COUNT {
+            self.active_drag = None;
+            self.set_override(tab, None);
+            return ResizeDividerMouseDownOutcome::ResetToDefault;
+        }
+        if !pointer_x_px.is_finite() {
+            self.active_drag = None;
+            return ResizeDividerMouseDownOutcome::Ignored;
+        }
+        let start_width_px = self.resolved_width_px(tab, viewport_width_px, sidebar_visible);
+        self.active_drag = Some(ActiveRightPanelDrag {
+            tab,
+            start_pointer_x_px: pointer_x_px,
+            start_width_px,
+        });
+        ResizeDividerMouseDownOutcome::StartedDrag
+    }
+
+    /// Updates the dragged tab's width override from `pointer_x_px`, returning `true` if layout or
+    /// drag-highlight state changed and requires a repaint.
+    ///
+    /// Preserves any remembered wider override when the viewport is degenerate or a move stays
+    /// pinned at the same clamped width.
+    pub fn handle_mouse_move(
+        &mut self,
+        pointer_x_px: f32,
+        is_dragging: bool,
+        viewport_width_px: f32,
+        sidebar_visible: bool,
+    ) -> bool {
+        let Some(drag) = self.active_drag else {
+            return false;
+        };
+        if !is_dragging {
+            self.active_drag = None;
+            return true;
+        }
+        if !pointer_x_px.is_finite() || !viewport_width_px.is_finite() || viewport_width_px <= 0.0 {
+            return false;
+        }
+        let previous_effective =
+            self.resolved_width_px(drag.tab, viewport_width_px, sidebar_visible);
+        let delta_px = drag.start_pointer_x_px - pointer_x_px;
+        let next_width_px = clamp_right_drawer_width_px(
+            drag.start_width_px + delta_px,
+            drag.tab,
+            viewport_width_px,
+            sidebar_visible,
+        );
+        let changed = (next_width_px - previous_effective).abs() > 0.0;
+        if changed {
+            self.set_override(drag.tab, Some(next_width_px));
+        }
+        changed
+    }
+
+    /// Ends any active drag session, returning `true` if a drag was in progress.
+    pub fn end_drag(&mut self) -> bool {
+        self.active_drag.take().is_some()
+    }
+
+    /// Clears all per-tab width overrides and ends any active drag.
+    pub fn reset_all(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Stores or clears the remembered width override for `tab`.
+    fn set_override(&mut self, tab: RightDrawerTab, width_px: Option<f32>) {
+        match tab {
+            RightDrawerTab::Tickets => self.tickets_width_override_px = width_px,
+            RightDrawerTab::Artifact => self.artifact_width_override_px = width_px,
+        }
+    }
 }
 
 /// High-contrast background and foreground RGB pair used to paint selected terminal cells.
@@ -162,19 +335,28 @@ mod tests {
 
     #[test]
     fn right_drawer_width_sizes_per_tab_and_clamps_on_narrow_windows() {
+        let default_resize = RightPanelResizeState::new();
         assert_eq!(
-            right_drawer_width_px(RightDrawerTab::Tickets, DEFAULT_WINDOW_WIDTH_PX, true),
+            default_resize.resolved_width_px(
+                RightDrawerTab::Tickets,
+                DEFAULT_WINDOW_WIDTH_PX,
+                true
+            ),
             TICKETS_PANEL_WIDTH_PX
         );
         assert_eq!(
-            right_drawer_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, true),
+            default_resize.resolved_width_px(
+                RightDrawerTab::Artifact,
+                DEFAULT_WINDOW_WIDTH_PX,
+                true,
+            ),
             ARTIFACT_PANEL_WIDTH_PX
         );
         const { assert!(ARTIFACT_PANEL_WIDTH_PX >= 440.0 && ARTIFACT_PANEL_WIDTH_PX <= 460.0) };
 
         let narrow_viewport = 640.0;
         let clamped_artifact =
-            right_drawer_width_px(RightDrawerTab::Artifact, narrow_viewport, true);
+            default_resize.resolved_width_px(RightDrawerTab::Artifact, narrow_viewport, true);
         assert_eq!(
             clamped_artifact,
             narrow_viewport - SIDEBAR_WIDTH_PX - MIN_TERMINAL_WIDTH_PX
@@ -182,31 +364,314 @@ mod tests {
 
         let clamp_zero_boundary = SIDEBAR_WIDTH_PX + MIN_TERMINAL_WIDTH_PX;
         assert_eq!(
-            right_drawer_width_px(RightDrawerTab::Artifact, clamp_zero_boundary, true),
+            default_resize.resolved_width_px(RightDrawerTab::Artifact, clamp_zero_boundary, true),
             0.0
         );
         assert_eq!(
-            right_drawer_width_px(RightDrawerTab::Artifact, clamp_zero_boundary + 1.0, true),
+            default_resize.resolved_width_px(
+                RightDrawerTab::Artifact,
+                clamp_zero_boundary + 1.0,
+                true,
+            ),
             1.0
         );
         assert_eq!(
-            right_drawer_width_px(RightDrawerTab::Artifact, clamp_zero_boundary - 50.0, true),
+            default_resize.resolved_width_px(
+                RightDrawerTab::Artifact,
+                clamp_zero_boundary - 50.0,
+                true,
+            ),
             0.0
         );
 
         let no_sidebar_exact = ARTIFACT_PANEL_WIDTH_PX + MIN_TERMINAL_WIDTH_PX;
         assert_eq!(
-            right_drawer_width_px(RightDrawerTab::Artifact, no_sidebar_exact, false),
+            default_resize.resolved_width_px(RightDrawerTab::Artifact, no_sidebar_exact, false),
             ARTIFACT_PANEL_WIDTH_PX
         );
         assert_eq!(
-            right_drawer_width_px(RightDrawerTab::Artifact, no_sidebar_exact - 1.0, false),
+            default_resize.resolved_width_px(
+                RightDrawerTab::Artifact,
+                no_sidebar_exact - 1.0,
+                false,
+            ),
             ARTIFACT_PANEL_WIDTH_PX - 1.0
         );
 
         assert_eq!(
-            right_drawer_width_px(RightDrawerTab::Artifact, 0.0, true),
+            default_resize.resolved_width_px(RightDrawerTab::Artifact, 0.0, true),
             ARTIFACT_PANEL_WIDTH_PX
+        );
+    }
+
+    #[test]
+    fn right_drawer_clamping_enforces_drawer_min_and_terminal_min_across_viewports() {
+        assert_eq!(MIN_RIGHT_DRAWER_WIDTH_PX, 240.0);
+        assert_eq!(MIN_TERMINAL_WIDTH_PX, 320.0);
+
+        let wide_max_with_sidebar =
+            DEFAULT_WINDOW_WIDTH_PX - SIDEBAR_WIDTH_PX - MIN_TERMINAL_WIDTH_PX;
+        let wide_max_no_sidebar = DEFAULT_WINDOW_WIDTH_PX - MIN_TERMINAL_WIDTH_PX;
+        assert!(wide_max_with_sidebar >= DEFAULT_WINDOW_WIDTH_PX * 0.5);
+        assert!(wide_max_no_sidebar >= DEFAULT_WINDOW_WIDTH_PX * 0.5);
+
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                MIN_RIGHT_DRAWER_WIDTH_PX - 1.0,
+                RightDrawerTab::Tickets,
+                DEFAULT_WINDOW_WIDTH_PX,
+                true,
+            ),
+            MIN_RIGHT_DRAWER_WIDTH_PX
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                MIN_RIGHT_DRAWER_WIDTH_PX,
+                RightDrawerTab::Tickets,
+                DEFAULT_WINDOW_WIDTH_PX,
+                true,
+            ),
+            MIN_RIGHT_DRAWER_WIDTH_PX
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                MIN_RIGHT_DRAWER_WIDTH_PX + 1.0,
+                RightDrawerTab::Tickets,
+                DEFAULT_WINDOW_WIDTH_PX,
+                true,
+            ),
+            MIN_RIGHT_DRAWER_WIDTH_PX + 1.0
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                wide_max_with_sidebar - 1.0,
+                RightDrawerTab::Artifact,
+                DEFAULT_WINDOW_WIDTH_PX,
+                true,
+            ),
+            wide_max_with_sidebar - 1.0
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                wide_max_with_sidebar,
+                RightDrawerTab::Artifact,
+                DEFAULT_WINDOW_WIDTH_PX,
+                true,
+            ),
+            wide_max_with_sidebar
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                wide_max_with_sidebar + 1.0,
+                RightDrawerTab::Artifact,
+                DEFAULT_WINDOW_WIDTH_PX,
+                true,
+            ),
+            wide_max_with_sidebar
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                DEFAULT_WINDOW_WIDTH_PX * 0.5,
+                RightDrawerTab::Artifact,
+                DEFAULT_WINDOW_WIDTH_PX,
+                false,
+            ),
+            DEFAULT_WINDOW_WIDTH_PX * 0.5
+        );
+
+        let narrow_viewport = 700.0;
+        let narrow_max = narrow_viewport - SIDEBAR_WIDTH_PX - MIN_TERMINAL_WIDTH_PX;
+        assert!(narrow_max < MIN_RIGHT_DRAWER_WIDTH_PX);
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                ARTIFACT_PANEL_WIDTH_PX,
+                RightDrawerTab::Artifact,
+                narrow_viewport,
+                true,
+            ),
+            narrow_max
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(100.0, RightDrawerTab::Tickets, narrow_viewport, true),
+            narrow_max
+        );
+
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                -50.0,
+                RightDrawerTab::Artifact,
+                DEFAULT_WINDOW_WIDTH_PX,
+                false
+            ),
+            MIN_RIGHT_DRAWER_WIDTH_PX
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                0.0,
+                RightDrawerTab::Tickets,
+                DEFAULT_WINDOW_WIDTH_PX,
+                true
+            ),
+            MIN_RIGHT_DRAWER_WIDTH_PX
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(
+                f32::NAN,
+                RightDrawerTab::Artifact,
+                DEFAULT_WINDOW_WIDTH_PX,
+                true,
+            ),
+            ARTIFACT_PANEL_WIDTH_PX
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(600.0, RightDrawerTab::Artifact, f32::NAN, false),
+            600.0
+        );
+        assert_eq!(
+            clamp_right_drawer_width_px(100.0, RightDrawerTab::Tickets, 0.0, true),
+            MIN_RIGHT_DRAWER_WIDTH_PX
+        );
+    }
+
+    #[test]
+    fn right_panel_resize_state_drags_remembers_per_tab_and_resets_on_double_click() {
+        let mut resize = RightPanelResizeState::new();
+        assert!(!resize.is_dragging());
+        assert_eq!(
+            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, false),
+            ARTIFACT_PANEL_WIDTH_PX
+        );
+
+        assert_eq!(
+            resize.handle_divider_mouse_down(
+                RightDrawerTab::Artifact,
+                904.0,
+                1,
+                DEFAULT_WINDOW_WIDTH_PX,
+                false,
+            ),
+            ResizeDividerMouseDownOutcome::StartedDrag
+        );
+        assert!(resize.is_dragging());
+
+        let half_split_width = DEFAULT_WINDOW_WIDTH_PX * 0.5;
+        let drag_left_delta = half_split_width - ARTIFACT_PANEL_WIDTH_PX;
+        assert!(resize.handle_mouse_move(
+            904.0 - drag_left_delta,
+            true,
+            DEFAULT_WINDOW_WIDTH_PX,
+            false,
+        ));
+        assert_eq!(
+            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, false),
+            half_split_width
+        );
+        assert_eq!(
+            resize.resolved_width_px(RightDrawerTab::Tickets, DEFAULT_WINDOW_WIDTH_PX, true),
+            TICKETS_PANEL_WIDTH_PX
+        );
+
+        assert!(resize.handle_mouse_move(0.0, true, DEFAULT_WINDOW_WIDTH_PX, false));
+        assert_eq!(
+            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, false),
+            DEFAULT_WINDOW_WIDTH_PX - MIN_TERMINAL_WIDTH_PX
+        );
+
+        assert!(resize.handle_mouse_move(1400.0, true, DEFAULT_WINDOW_WIDTH_PX, false));
+        assert_eq!(
+            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, false),
+            MIN_RIGHT_DRAWER_WIDTH_PX
+        );
+
+        assert!(resize.handle_mouse_move(
+            904.0 - drag_left_delta,
+            true,
+            DEFAULT_WINDOW_WIDTH_PX,
+            false,
+        ));
+        assert!(resize.end_drag());
+        assert!(!resize.is_dragging());
+        assert!(!resize.end_drag());
+
+        let shrunken_viewport = 800.0;
+        assert_eq!(
+            resize.resolved_width_px(RightDrawerTab::Artifact, shrunken_viewport, false),
+            shrunken_viewport - MIN_TERMINAL_WIDTH_PX
+        );
+        assert_eq!(
+            resize.handle_divider_mouse_down(
+                RightDrawerTab::Artifact,
+                320.0,
+                1,
+                shrunken_viewport,
+                false,
+            ),
+            ResizeDividerMouseDownOutcome::StartedDrag
+        );
+        assert!(!resize.handle_mouse_move(280.0, true, shrunken_viewport, false));
+        assert!(!resize.handle_mouse_move(f32::NAN, true, shrunken_viewport, false));
+        assert!(!resize.handle_mouse_move(280.0, true, 0.0, false));
+        assert!(resize.end_drag());
+        assert_eq!(
+            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, false),
+            half_split_width
+        );
+
+        assert!(!resize.handle_mouse_move(500.0, true, DEFAULT_WINDOW_WIDTH_PX, false));
+        assert_eq!(
+            resize.handle_divider_mouse_down(
+                RightDrawerTab::Artifact,
+                f32::NAN,
+                1,
+                DEFAULT_WINDOW_WIDTH_PX,
+                false,
+            ),
+            ResizeDividerMouseDownOutcome::Ignored
+        );
+        assert!(!resize.is_dragging());
+
+        assert_eq!(
+            resize.handle_divider_mouse_down(
+                RightDrawerTab::Artifact,
+                680.0,
+                2,
+                DEFAULT_WINDOW_WIDTH_PX,
+                false,
+            ),
+            ResizeDividerMouseDownOutcome::ResetToDefault
+        );
+        assert!(!resize.is_dragging());
+        assert_eq!(
+            resize.resolved_width_px(RightDrawerTab::Artifact, DEFAULT_WINDOW_WIDTH_PX, false),
+            ARTIFACT_PANEL_WIDTH_PX
+        );
+
+        assert_eq!(
+            resize.handle_divider_mouse_down(
+                RightDrawerTab::Tickets,
+                1064.0,
+                1,
+                DEFAULT_WINDOW_WIDTH_PX,
+                true,
+            ),
+            ResizeDividerMouseDownOutcome::StartedDrag
+        );
+        assert!(resize.handle_mouse_move(1000.0, true, DEFAULT_WINDOW_WIDTH_PX, true));
+        assert_eq!(
+            resize.resolved_width_px(RightDrawerTab::Tickets, DEFAULT_WINDOW_WIDTH_PX, true),
+            TICKETS_PANEL_WIDTH_PX + 64.0
+        );
+        assert!(resize.handle_mouse_move(950.0, false, DEFAULT_WINDOW_WIDTH_PX, true));
+        assert!(!resize.is_dragging());
+        assert_eq!(
+            resize.resolved_width_px(RightDrawerTab::Tickets, DEFAULT_WINDOW_WIDTH_PX, true),
+            TICKETS_PANEL_WIDTH_PX + 64.0
+        );
+
+        resize.reset_all();
+        assert_eq!(
+            resize.resolved_width_px(RightDrawerTab::Tickets, DEFAULT_WINDOW_WIDTH_PX, true),
+            TICKETS_PANEL_WIDTH_PX
         );
     }
 }

@@ -5,14 +5,14 @@ use code_buddy_core::{
     is_allowed_navigation_url,
 };
 use gpui::{Bounds, Context, MouseButton, Pixels, Window, canvas, div, prelude::*, px, rgb};
-use wry::dpi::{LogicalPosition, LogicalSize};
-use wry::{NewWindowResponse, Rect, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, WebView, WebViewBuilder};
 
 use crate::artifact_server::{
     ArtifactHotReloadHandle, ArtifactServer, materialize_sample_html_artifact,
     materialize_sample_wasm_artifact,
 };
 use crate::cockpit_shell::CockpitShell;
+use crate::panels::to_wry_rect;
 
 /// Width in logical pixels of the focused text caret inside the inline Artifact URL/path input (1.5 px matches macOS hairline insertion bars at 2x Retina).
 const ARTIFACT_INPUT_CARET_WIDTH_PX: f32 = 1.5;
@@ -269,6 +269,11 @@ impl ArtifactPanelHost {
     /// Returns whether the Artifact host is currently visible (shown on the active Artifacts tab).
     pub const fn is_visible(&self) -> bool {
         self.desired_visible
+    }
+
+    /// Invalidates cached `WKWebView` bounds so the next GPUI layout pass issues an authoritative `set_bounds` call.
+    pub fn invalidate_bounds(&mut self) {
+        self.synced_bounds = None;
     }
 
     /// Shows or hides the mounted native `WKWebView` without destroying the active Artifact or server.
@@ -931,14 +936,6 @@ fn sample_artifact_directory(folder_name: &str) -> PathBuf {
     std::env::temp_dir().join(folder_name)
 }
 
-/// Converts logical `WebViewBounds` into a `wry::Rect` for native `WKWebView` placement.
-fn to_wry_rect(bounds: WebViewBounds) -> Rect {
-    Rect {
-        position: LogicalPosition::new(f64::from(bounds.x), f64::from(bounds.y)).into(),
-        size: LogicalSize::new(f64::from(bounds.width), f64::from(bounds.height)).into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1087,6 +1084,21 @@ mod tests {
         assert_eq!(host.active_artifact(), None);
         assert_eq!(host.active_url(), None);
         assert_eq!(host.revision(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn invalidate_bounds_clears_cached_webview_bounds_without_dropping_active_artifact()
+    -> Result<(), ArtifactError> {
+        let mut host = ArtifactPanelHost::new();
+        host.open_user_input("https://localhost:3000/preview")?;
+        host.synced_bounds = WebViewBounds::from_logical(680.0, 56.0, 680.0, 804.0);
+        assert!(host.synced_bounds.is_some());
+
+        host.invalidate_bounds();
+        assert_eq!(host.synced_bounds, None);
+        assert_eq!(host.active_url(), Some("https://localhost:3000/preview"));
+        assert!(host.is_visible());
         Ok(())
     }
 
