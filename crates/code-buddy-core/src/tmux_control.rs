@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::error::CoreError;
+use crate::simd;
 use crate::terminal::TerminalSize;
 
 /// In-band Device Control String sequence emitted when entering `tmux -CC` control mode.
@@ -10,6 +11,9 @@ const TMUX_DCS_CONTROL_ENTRY: &[u8] = b"\x1bP1000p";
 const TMUX_DCS_CONTROL_EXIT: &[u8] = b"\x1b\\";
 /// Upper bound on a single control-mode line (1 MiB) so malformed streams cannot exhaust memory.
 const MAX_TMUX_CONTROL_LINE_BYTES: usize = 1024 * 1024;
+/// Upper bound on retained `TmuxControlParser::line_buffer` heap capacity across lines so a rare
+/// multi-hundred-KiB split line does not pin idle RSS for the lifetime of the connection.
+const MAX_RETAINED_LINE_BUFFER_CAPACITY: usize = 64 * 1024;
 /// Maximum raw input bytes encoded per `send-keys -H` command so large pastes fit tmux command buffers.
 const MAX_SEND_KEYS_HEX_CHUNK_BYTES: usize = 256;
 /// Default `refresh-client -f pause-after=<secs>` threshold preventing chatty panes from stalling Ctrl-C.
@@ -20,6 +24,16 @@ pub const DEFAULT_FALLBACK_LOGIN_SHELL: &str = "/bin/zsh";
 const TMUX_CLIENT_COMMAND_FLAG: u64 = 1;
 /// Byte length of a tmux octal escape (`\` plus 3 octal digits).
 const OCTAL_ESCAPE_BYTE_LEN: usize = 4;
+/// ASCII Escape byte (`ESC`) starting tmux DCS passthrough wrappers.
+const ASCII_ESC: u8 = 0x1B;
+/// Bitmask for valid high octal digits (`0..=3`) so `\000`..=`\377` fits in `u8`.
+const OCTAL_HIGH_DIGIT_MASK: u8 = 0b11;
+/// Bitmask for valid middle and low octal digits (`0..=7`).
+const OCTAL_DIGIT_MASK: u8 = 0b111;
+/// Left shift for the high octal digit in a 3-digit byte escape.
+const OCTAL_HIGH_SHIFT: u8 = 6;
+/// Left shift for the middle octal digit in a 3-digit byte escape.
+const OCTAL_MID_SHIFT: u8 = 3;
 /// Base byte capacity reserved for the `send-keys -t <pane> -H` command prefix.
 const SEND_KEYS_CMD_PREFIX_CAPACITY: usize = 24;
 /// Formatted width of each hex byte (`" xx"`).
@@ -234,25 +248,42 @@ impl TmuxControlParser {
     /// Feeds an arbitrary chunk of stdout bytes and returns all complete events parsed so far.
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<TmuxControlEvent>, TmuxProtocolError> {
         let mut events = Vec::new();
+        let mut cursor = 0usize;
 
-        for &byte in chunk {
-            if byte == b'\n' {
-                let raw_line = std::mem::take(&mut self.line_buffer);
-                self.parse_complete_line(raw_line, &mut events)?;
-            } else {
-                if self.line_buffer.len() >= MAX_TMUX_CONTROL_LINE_BYTES {
-                    self.line_buffer.clear();
-                    return Err(TmuxProtocolError::LineTooLong {
-                        max_bytes: MAX_TMUX_CONTROL_LINE_BYTES,
-                    });
+        while cursor < chunk.len() {
+            let remaining = &chunk[cursor..];
+            match simd::find_byte(remaining, b'\n') {
+                Some(newline_offset) => {
+                    let segment = &remaining[..newline_offset];
+                    if self.line_buffer.is_empty() {
+                        if segment.len() > MAX_TMUX_CONTROL_LINE_BYTES {
+                            return Err(TmuxProtocolError::LineTooLong {
+                                max_bytes: MAX_TMUX_CONTROL_LINE_BYTES,
+                            });
+                        }
+                        parse_complete_line(&mut self.active_block, segment, &mut events)?;
+                    } else {
+                        self.append_to_line_buffer(segment)?;
+                        let result = parse_complete_line(
+                            &mut self.active_block,
+                            &self.line_buffer,
+                            &mut events,
+                        );
+                        self.clear_line_buffer();
+                        result?;
+                    }
+                    cursor += newline_offset + 1;
                 }
-                self.line_buffer.push(byte);
+                None => {
+                    self.append_to_line_buffer(remaining)?;
+                    break;
+                }
             }
         }
 
         // Handle a bare DCS exit sequence (`\x1b\\`) with no trailing newline.
         if self.active_block.is_none() && self.line_buffer.as_slice() == TMUX_DCS_CONTROL_EXIT {
-            self.line_buffer.clear();
+            self.clear_line_buffer();
             events.push(TmuxControlEvent::ControlModeExited);
         }
 
@@ -263,137 +294,158 @@ impl TmuxControlParser {
     pub fn finish(&mut self) -> Result<Vec<TmuxControlEvent>, TmuxProtocolError> {
         let mut events = Vec::new();
         if !self.line_buffer.is_empty() {
-            let raw_line = std::mem::take(&mut self.line_buffer);
-            self.parse_complete_line(raw_line, &mut events)?;
+            let result =
+                parse_complete_line(&mut self.active_block, &self.line_buffer, &mut events);
+            self.clear_line_buffer();
+            result?;
         }
         Ok(events)
     }
 
-    /// Parses one complete newline-terminated control-mode wire line into block state or `TmuxControlEvent`s.
-    fn parse_complete_line(
-        &mut self,
-        mut raw_line: Vec<u8>,
-        events: &mut Vec<TmuxControlEvent>,
-    ) -> Result<(), TmuxProtocolError> {
-        if raw_line.last() == Some(&b'\r') {
-            raw_line.pop();
-        }
-
-        let mut slice = raw_line.as_slice();
-
-        if self.active_block.is_none() {
-            // Strip in-band `-CC` DCS entry sequences even when concatenated onto the first line.
-            while let Some(rest) = slice.strip_prefix(TMUX_DCS_CONTROL_ENTRY) {
-                events.push(TmuxControlEvent::ControlModeEntered);
-                slice = rest;
-            }
-            if slice == TMUX_DCS_CONTROL_EXIT {
-                events.push(TmuxControlEvent::ControlModeExited);
-                return Ok(());
-            }
-            if slice.is_empty() {
-                return Ok(());
-            }
-        }
-
-        if let Some(block) = self.active_block.as_mut() {
-            if let Ok(line_str) = std::str::from_utf8(slice)
-                && let Some((is_error, rest)) = strip_block_closer_prefix(line_str)
-                && let Ok((timestamp, command_number, flags)) = parse_block_header(line_str, rest)
-                && timestamp == block.timestamp
-                && command_number == block.command_number
-                && flags == block.flags
-            {
-                if let Some(finished) = self.active_block.take() {
-                    events.push(TmuxControlEvent::CommandResponse(TmuxCommandBlock {
-                        timestamp: finished.timestamp,
-                        command_number: finished.command_number,
-                        flags: finished.flags,
-                        lines: finished.lines,
-                        is_error,
-                    }));
-                }
-                return Ok(());
-            }
-
-            let text = String::from_utf8_lossy(slice).into_owned();
-            block.lines.push(text);
-            return Ok(());
-        }
-
-        if let Some(rest) = slice.strip_prefix(b"%output ") {
-            events.push(parse_output_notification(rest)?);
-            return Ok(());
-        }
-        if let Some(rest) = slice.strip_prefix(b"%extended-output ") {
-            events.push(parse_extended_output_notification(rest)?);
-            return Ok(());
-        }
-
-        let line = String::from_utf8_lossy(slice);
-        if let Some(rest) = line.strip_prefix("%begin ") {
-            let (timestamp, command_number, flags) = parse_block_header(&line, rest)?;
-            self.active_block = Some(ActiveBlock {
-                timestamp,
-                command_number,
-                flags,
-                lines: Vec::new(),
-            });
-            return Ok(());
-        }
-        if strip_block_closer_prefix(&line).is_some() {
-            return Err(TmuxProtocolError::UnexpectedBlockDelimiter {
-                line: line.into_owned(),
+    /// Appends `segment` to `self.line_buffer` while enforcing `MAX_TMUX_CONTROL_LINE_BYTES`.
+    fn append_to_line_buffer(&mut self, segment: &[u8]) -> Result<(), TmuxProtocolError> {
+        if self
+            .line_buffer
+            .len()
+            .checked_add(segment.len())
+            .is_none_or(|total| total > MAX_TMUX_CONTROL_LINE_BYTES)
+        {
+            self.clear_line_buffer();
+            return Err(TmuxProtocolError::LineTooLong {
+                max_bytes: MAX_TMUX_CONTROL_LINE_BYTES,
             });
         }
-
-        if let Some(event) = parse_text_notification(&line)? {
-            events.push(event);
-        }
+        self.line_buffer.extend_from_slice(segment);
         Ok(())
     }
+
+    /// Clears `self.line_buffer` while reusing capacity up to `MAX_RETAINED_LINE_BUFFER_CAPACITY`.
+    fn clear_line_buffer(&mut self) {
+        self.line_buffer.clear();
+        if self.line_buffer.capacity() > MAX_RETAINED_LINE_BUFFER_CAPACITY {
+            self.line_buffer
+                .shrink_to(MAX_RETAINED_LINE_BUFFER_CAPACITY);
+        }
+    }
+}
+
+/// Parses one complete newline-terminated control-mode wire line into block state or `TmuxControlEvent`s.
+fn parse_complete_line(
+    active_block: &mut Option<ActiveBlock>,
+    raw_line: &[u8],
+    events: &mut Vec<TmuxControlEvent>,
+) -> Result<(), TmuxProtocolError> {
+    let mut slice = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+
+    if active_block.is_none() {
+        // Strip in-band `-CC` DCS entry sequences even when concatenated onto the first line.
+        while let Some(rest) = slice.strip_prefix(TMUX_DCS_CONTROL_ENTRY) {
+            events.push(TmuxControlEvent::ControlModeEntered);
+            slice = rest;
+        }
+        if slice == TMUX_DCS_CONTROL_EXIT {
+            events.push(TmuxControlEvent::ControlModeExited);
+            return Ok(());
+        }
+        if slice.is_empty() {
+            return Ok(());
+        }
+    }
+
+    if let Some(block) = active_block.as_mut() {
+        if let Ok(line_str) = std::str::from_utf8(slice)
+            && let Some((is_error, rest)) = strip_block_closer_prefix(line_str)
+            && let Ok((timestamp, command_number, flags)) = parse_block_header(line_str, rest)
+            && timestamp == block.timestamp
+            && command_number == block.command_number
+            && flags == block.flags
+        {
+            if let Some(finished) = active_block.take() {
+                events.push(TmuxControlEvent::CommandResponse(TmuxCommandBlock {
+                    timestamp: finished.timestamp,
+                    command_number: finished.command_number,
+                    flags: finished.flags,
+                    lines: finished.lines,
+                    is_error,
+                }));
+            }
+            return Ok(());
+        }
+
+        let text = String::from_utf8_lossy(slice).into_owned();
+        block.lines.push(text);
+        return Ok(());
+    }
+
+    if let Some(rest) = slice.strip_prefix(b"%output ") {
+        events.push(parse_output_notification(rest)?);
+        return Ok(());
+    }
+    if let Some(rest) = slice.strip_prefix(b"%extended-output ") {
+        events.push(parse_extended_output_notification(rest)?);
+        return Ok(());
+    }
+
+    let line = String::from_utf8_lossy(slice);
+    if let Some(rest) = line.strip_prefix("%begin ") {
+        let (timestamp, command_number, flags) = parse_block_header(&line, rest)?;
+        *active_block = Some(ActiveBlock {
+            timestamp,
+            command_number,
+            flags,
+            lines: Vec::new(),
+        });
+        return Ok(());
+    }
+    if strip_block_closer_prefix(&line).is_some() {
+        return Err(TmuxProtocolError::UnexpectedBlockDelimiter {
+            line: line.into_owned(),
+        });
+    }
+
+    if let Some(event) = parse_text_notification(&line)? {
+        events.push(event);
+    }
+    Ok(())
 }
 
 /// Decodes tmux control-mode octal escapes (`\ooo`) into raw terminal bytes.
 ///
 /// Preserves raw UTF-8 and ANSI/OSC bytes intact while rejecting malformed or out-of-range escapes.
 pub fn decode_tmux_octal_bytes(input: &[u8]) -> Result<Vec<u8>, TmuxProtocolError> {
+    let Some(first_slash) = simd::find_byte(input, b'\\') else {
+        return Ok(input.to_vec());
+    };
+
     let mut output = Vec::with_capacity(input.len());
-    let mut index = 0;
+    output.extend_from_slice(&input[..first_slash]);
+    let mut index = first_slash;
 
     while index < input.len() {
-        let byte = input[index];
-        if byte != b'\\' {
-            output.push(byte);
-            index += 1;
-            continue;
-        }
-
         let remaining = &input[index..];
         if remaining.len() < OCTAL_ESCAPE_BYTE_LEN {
             return Err(TmuxProtocolError::InvalidOctalEscape {
                 escape: String::from_utf8_lossy(remaining).into_owned(),
             });
         }
-        let first_digit = octal_digit(remaining[1]);
-        let second_digit = octal_digit(remaining[2]);
-        let third_digit = octal_digit(remaining[3]);
-        match (first_digit, second_digit, third_digit) {
-            (Some(high), Some(mid), Some(low)) => {
-                let value = (u16::from(high) << 6) | (u16::from(mid) << 3) | u16::from(low);
-                let decoded =
-                    u8::try_from(value).map_err(|_| TmuxProtocolError::InvalidOctalEscape {
-                        escape: String::from_utf8_lossy(&remaining[..OCTAL_ESCAPE_BYTE_LEN])
-                            .into_owned(),
-                    })?;
-                output.push(decoded);
-                index += OCTAL_ESCAPE_BYTE_LEN;
-            }
-            _ => {
-                return Err(TmuxProtocolError::InvalidOctalEscape {
+        let decoded =
+            decode_octal_escape(remaining[1], remaining[2], remaining[3]).ok_or_else(|| {
+                TmuxProtocolError::InvalidOctalEscape {
                     escape: String::from_utf8_lossy(&remaining[..OCTAL_ESCAPE_BYTE_LEN])
                         .into_owned(),
-                });
+                }
+            })?;
+        output.push(decoded);
+        index += OCTAL_ESCAPE_BYTE_LEN;
+
+        match simd::find_byte(&input[index..], b'\\') {
+            Some(next_rel) => {
+                output.extend_from_slice(&input[index..index + next_rel]);
+                index += next_rel;
+            }
+            None => {
+                output.extend_from_slice(&input[index..]);
+                break;
             }
         }
     }
@@ -421,52 +473,23 @@ impl TmuxPassthroughUnwrapper {
         self.pending.clear();
     }
 
-    /// Processes the next chunk of raw pane bytes, emitting unwrapped bytes and buffering any trailing partial frame.
-    pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
-        if self.pending.is_empty() && !contains_byte(chunk, 0x1b) {
-            return chunk.to_vec();
+    /// Processes the next owned chunk of raw pane bytes, returning it untouched with zero allocation
+    /// when no `\x1bPtmux;` frame or trailing partial prefix exists.
+    pub fn feed(&mut self, chunk: Vec<u8>) -> Vec<u8> {
+        if self.pending.is_empty() {
+            let Some(first_candidate) = find_passthrough_candidate(&chunk) else {
+                return chunk;
+            };
+            let mut output = Vec::with_capacity(chunk.len());
+            output.extend_from_slice(&chunk[..first_candidate]);
+            unwrap_passthrough_into(&chunk, first_candidate, &mut self.pending, &mut output);
+            return output;
         }
 
         let mut combined = std::mem::take(&mut self.pending);
-        combined.extend_from_slice(chunk);
-
+        combined.extend_from_slice(&chunk);
         let mut output = Vec::with_capacity(combined.len());
-        let mut index = 0;
-
-        while index < combined.len() {
-            let tail = &combined[index..];
-            if tail.starts_with(TMUX_DCS_PASSTHROUGH_PREFIX) {
-                let body_start = index + TMUX_DCS_PASSTHROUGH_PREFIX.len();
-                match decode_passthrough_body(&combined, body_start) {
-                    PassthroughMatch::Complete {
-                        unwrapped,
-                        next_index,
-                    } => {
-                        output.extend_from_slice(&unwrapped);
-                        index = next_index;
-                        continue;
-                    }
-                    PassthroughMatch::Incomplete => {
-                        if tail.len() <= MAX_PASSTHROUGH_BUFFER_BYTES {
-                            self.pending.extend_from_slice(tail);
-                            break;
-                        }
-                        // Bounded overflow guard: flush raw bytes rather than growing unboundedly.
-                        output.extend_from_slice(tail);
-                        break;
-                    }
-                }
-            }
-
-            if is_proper_prefix_of_passthrough(tail) {
-                self.pending.extend_from_slice(tail);
-                break;
-            }
-
-            output.push(combined[index]);
-            index += 1;
-        }
-
+        unwrap_passthrough_into(&combined, 0, &mut self.pending, &mut output);
         output
     }
 
@@ -479,7 +502,7 @@ impl TmuxPassthroughUnwrapper {
 /// Stateless convenience helper unwrapping complete `\x1bPtmux;...\x1b\\` wrappers from a single slice.
 pub fn unwrap_tmux_passthrough_sequences(input: &[u8]) -> Vec<u8> {
     let mut unwrapper = TmuxPassthroughUnwrapper::new();
-    let mut output = unwrapper.feed(input);
+    let mut output = unwrapper.feed(input.to_vec());
     output.extend_from_slice(&unwrapper.flush());
     output
 }
@@ -829,18 +852,78 @@ fn validate_no_control_or_tab_chars(value: &str) -> Result<(), TmuxProtocolError
     Ok(())
 }
 
-/// Converts an ASCII octal digit `'0'..='7'` to its numeric value `0..=7`.
-fn octal_digit(byte: u8) -> Option<u8> {
-    if (b'0'..=b'7').contains(&byte) {
-        Some(byte - b'0')
-    } else {
-        None
+/// Branchlessly decodes three ASCII octal digits (`\000`..=`\377`) into a byte, returning `None` if invalid or > 255.
+///
+/// Uses intentional unsigned `wrapping_sub(b'0')` so any ASCII byte `< b'0'` wraps into `>= 208`
+/// and fails the bitmask check alongside bytes `> b'3'` / `> b'7'` (`PROG-072`).
+#[inline]
+fn decode_octal_escape(high_ascii: u8, mid_ascii: u8, low_ascii: u8) -> Option<u8> {
+    let high = high_ascii.wrapping_sub(b'0');
+    let mid = mid_ascii.wrapping_sub(b'0');
+    let low = low_ascii.wrapping_sub(b'0');
+    if (high & !OCTAL_HIGH_DIGIT_MASK) | (mid & !OCTAL_DIGIT_MASK) | (low & !OCTAL_DIGIT_MASK) != 0
+    {
+        return None;
     }
+    Some((high << OCTAL_HIGH_SHIFT) | (mid << OCTAL_MID_SHIFT) | low)
 }
 
-/// Returns `true` when `haystack` contains `target`.
-fn contains_byte(haystack: &[u8], target: u8) -> bool {
-    haystack.contains(&target)
+/// Scans `chunk` by jumping between `ESC` bytes and returns the first offset starting a passthrough
+/// frame (`\x1bPtmux;`) or a trailing strict prefix of it.
+fn find_passthrough_candidate(chunk: &[u8]) -> Option<usize> {
+    let mut cursor = 0usize;
+    while let Some(rel_esc) = simd::find_byte(&chunk[cursor..], ASCII_ESC) {
+        let esc_pos = cursor + rel_esc;
+        let tail = &chunk[esc_pos..];
+        if tail.starts_with(TMUX_DCS_PASSTHROUGH_PREFIX) || is_proper_prefix_of_passthrough(tail) {
+            return Some(esc_pos);
+        }
+        cursor = esc_pos + 1;
+    }
+    None
+}
+
+/// Unwraps complete `\x1bPtmux;...\x1b\\` frames from `source[start..]` into `output`, buffering any
+/// incomplete trailing frame or prefix in `pending`.
+fn unwrap_passthrough_into(
+    source: &[u8],
+    start: usize,
+    pending: &mut Vec<u8>,
+    output: &mut Vec<u8>,
+) {
+    let mut index = start;
+    while index < source.len() {
+        let Some(rel_esc) = simd::find_byte(&source[index..], ASCII_ESC) else {
+            output.extend_from_slice(&source[index..]);
+            break;
+        };
+        let esc_pos = index + rel_esc;
+        output.extend_from_slice(&source[index..esc_pos]);
+        let tail = &source[esc_pos..];
+
+        if tail.starts_with(TMUX_DCS_PASSTHROUGH_PREFIX) {
+            let body_start = esc_pos + TMUX_DCS_PASSTHROUGH_PREFIX.len();
+            if let Some(next_index) = decode_passthrough_body_into(source, body_start, output) {
+                index = next_index;
+                continue;
+            }
+            if tail.len() <= MAX_PASSTHROUGH_BUFFER_BYTES {
+                pending.extend_from_slice(tail);
+                break;
+            }
+            // Bounded overflow guard: flush raw bytes rather than growing unboundedly.
+            output.extend_from_slice(tail);
+            break;
+        }
+
+        if is_proper_prefix_of_passthrough(tail) {
+            pending.extend_from_slice(tail);
+            break;
+        }
+
+        output.push(ASCII_ESC);
+        index = esc_pos + 1;
+    }
 }
 
 /// Returns `true` when `tail` is a non-empty strict prefix of the `\x1bPtmux;` DCS passthrough opener.
@@ -850,55 +933,49 @@ fn is_proper_prefix_of_passthrough(tail: &[u8]) -> bool {
         && TMUX_DCS_PASSTHROUGH_PREFIX.starts_with(tail)
 }
 
-/// Result of attempting to unwrap a `tmux;` DCS passthrough body from a buffered byte slice.
-enum PassthroughMatch {
-    /// Complete passthrough wrapper decoded through its terminating `ESC \`.
-    Complete {
-        /// Unwrapped inner terminal bytes with doubled `ESC` unescaped.
-        unwrapped: Vec<u8>,
-        /// Byte offset immediately following the closing `ESC \`.
-        next_index: usize,
-    },
-    /// More input bytes are required before the closing `ESC \` arrives.
-    Incomplete,
-}
-
-/// Unescapes a `tmux;` DCS passthrough body starting at `body_start` until its terminating `ESC \`.
-fn decode_passthrough_body(input: &[u8], body_start: usize) -> PassthroughMatch {
-    let mut unwrapped = Vec::new();
+/// Unescapes a `tmux;` DCS passthrough body starting at `body_start` into `output`.
+///
+/// Returns `Some(next_index)` immediately following the closing `ESC \`, or `None` if incomplete
+/// (restoring `output` to its pre-call length).
+fn decode_passthrough_body_into(
+    input: &[u8],
+    body_start: usize,
+    output: &mut Vec<u8>,
+) -> Option<usize> {
+    let saved_len = output.len();
     let mut cursor = body_start;
 
     while cursor < input.len() {
-        if input[cursor] == 0x1b {
-            if cursor + 1 >= input.len() {
-                return PassthroughMatch::Incomplete;
+        let Some(rel_esc) = simd::find_byte(&input[cursor..], ASCII_ESC) else {
+            output.truncate(saved_len);
+            return None;
+        };
+        let esc_pos = cursor + rel_esc;
+        output.extend_from_slice(&input[cursor..esc_pos]);
+        if esc_pos + 1 >= input.len() {
+            output.truncate(saved_len);
+            return None;
+        }
+        match input[esc_pos + 1] {
+            // Doubled ESC inside tmux DCS passthrough represents a single inner ESC.
+            ASCII_ESC => {
+                output.push(ASCII_ESC);
+                cursor = esc_pos + 2;
             }
-            match input[cursor + 1] {
-                // Doubled ESC inside tmux DCS passthrough represents a single inner ESC.
-                0x1b => {
-                    unwrapped.push(0x1b);
-                    cursor += 2;
-                }
-                // Single ESC followed by '\' terminates the outer DCS passthrough wrapper.
-                b'\\' => {
-                    return PassthroughMatch::Complete {
-                        unwrapped,
-                        next_index: cursor + 2,
-                    };
-                }
-                other => {
-                    unwrapped.push(0x1b);
-                    unwrapped.push(other);
-                    cursor += 2;
-                }
+            // Single ESC followed by '\' terminates the outer DCS passthrough wrapper.
+            b'\\' => {
+                return Some(esc_pos + 2);
             }
-        } else {
-            unwrapped.push(input[cursor]);
-            cursor += 1;
+            other => {
+                output.push(ASCII_ESC);
+                output.push(other);
+                cursor = esc_pos + 2;
+            }
         }
     }
 
-    PassthroughMatch::Incomplete
+    output.truncate(saved_len);
+    None
 }
 
 /// Strips `%end ` or `%error ` from `line`, returning `(is_error, remainder)`.
@@ -1152,5 +1229,40 @@ fn non_empty_string(value: &str) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_RETAINED_LINE_BUFFER_CAPACITY, TmuxControlParser, TmuxProtocolError};
+
+    #[test]
+    fn line_buffer_stays_unallocated_for_complete_lines_reuses_normal_capacity_and_shrinks_spikes()
+    -> Result<(), TmuxProtocolError> {
+        let mut parser = TmuxControlParser::new();
+
+        let events = parser.feed(b"%output %0 hello\\012\n%output %0 world\\012\n")?;
+        assert_eq!(events.len(), 2);
+        assert_eq!(parser.line_buffer.capacity(), 0);
+
+        assert!(parser.feed(b"%output %0 partial ")?.is_empty());
+        let capacity_after_first_half = parser.line_buffer.capacity();
+        assert!(capacity_after_first_half > 0);
+
+        let completed = parser.feed(b"second half\\012\n")?;
+        assert_eq!(completed.len(), 1);
+        assert!(parser.line_buffer.is_empty());
+        assert!(parser.line_buffer.capacity() >= capacity_after_first_half);
+
+        let mut large_prefix = b"%output %0 ".to_vec();
+        large_prefix.extend(std::iter::repeat_n(b'a', 256 * 1024));
+        assert!(parser.feed(&large_prefix)?.is_empty());
+        assert!(parser.line_buffer.capacity() > MAX_RETAINED_LINE_BUFFER_CAPACITY);
+
+        let large_completed = parser.feed(b"tail\\012\n")?;
+        assert_eq!(large_completed.len(), 1);
+        assert!(parser.line_buffer.is_empty());
+        assert!(parser.line_buffer.capacity() <= MAX_RETAINED_LINE_BUFFER_CAPACITY);
+        Ok(())
     }
 }

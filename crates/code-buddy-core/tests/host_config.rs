@@ -2,7 +2,8 @@ use std::path::Path;
 
 use code_buddy_core::{
     CodeBuddyConfig, DEFAULT_CONTROL_PERSIST_SECS, DEFAULT_LOCAL_HOST_ID, DEFAULT_LOCAL_HOST_LABEL,
-    DEFAULT_PAUSE_AFTER_SECS, DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
+    DEFAULT_LOCAL_TMUX_SESSION, DEFAULT_LOCAL_TMUX_SOCKET, DEFAULT_PAUSE_AFTER_SECS,
+    DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL_SECS,
     DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_TMUX_SESSION_NAME, HostConfigError, HostId, HostKind,
     LocalHostConfig, MAX_CONTROL_PATH_BYTES, RemoteHostConfig, build_remote_tmux_command,
     build_ssh_control_args, default_control_socket_path,
@@ -463,4 +464,84 @@ fn rejects_invalid_duplicate_or_unknown_local_section_entries() {
         CodeBuddyConfig::parse_toml(control_char_label),
         Err(HostConfigError::InvalidField { field: "label", .. })
     ));
+}
+
+#[test]
+fn parses_local_persistent_tmux_defaults_overrides_and_rejects_invalid_values()
+-> Result<(), HostConfigError> {
+    let default_local = LocalHostConfig::default();
+    assert!(default_local.persistent_tmux);
+    assert_eq!(default_local.tmux_socket, DEFAULT_LOCAL_TMUX_SOCKET);
+    assert_eq!(default_local.tmux_session, DEFAULT_LOCAL_TMUX_SESSION);
+
+    let configured = CodeBuddyConfig::parse_toml(
+        r#"
+        [local]
+        id = "mbp"
+        label = "MacBook Pro"
+        persistent_tmux = false
+        tmux_socket = "custom-local-sock"
+        tmux_session = "custom-local-sess"
+        "#,
+    )?;
+    let local = configured.resolved_local_host();
+    assert!(!local.persistent_tmux);
+    assert_eq!(local.tmux_socket, "custom-local-sock");
+    assert_eq!(local.tmux_session, "custom-local-sess");
+
+    let empty_socket = "[local]\ntmux_socket = \"\"\n";
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(empty_socket),
+        Err(HostConfigError::InvalidField {
+            field: "tmux_socket",
+            ..
+        })
+    ));
+
+    let slash_socket = "[local]\ntmux_socket = \"bad/socket\"\n";
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(slash_socket),
+        Err(HostConfigError::InvalidField {
+            field: "tmux_socket",
+            ..
+        })
+    ));
+
+    let dash_socket = "[local]\ntmux_socket = \"-bad\"\n";
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(dash_socket),
+        Err(HostConfigError::InvalidField {
+            field: "tmux_socket",
+            ..
+        })
+    ));
+
+    for traversal in [".", "..", "a\\\\b"] {
+        let bad = format!("[local]\ntmux_socket = \"{traversal}\"\n");
+        assert!(matches!(
+            CodeBuddyConfig::parse_toml(&bad),
+            Err(HostConfigError::InvalidField {
+                field: "tmux_socket",
+                ..
+            })
+        ));
+    }
+
+    for bad_session in ["bad session", "work:one", "work.one"] {
+        let bad = format!("[local]\ntmux_session = \"{bad_session}\"\n");
+        assert!(matches!(
+            CodeBuddyConfig::parse_toml(&bad),
+            Err(HostConfigError::InvalidField {
+                field: "tmux_session",
+                ..
+            })
+        ));
+    }
+
+    let bad_bool = "[local]\npersistent_tmux = \"yes\"\n";
+    assert!(matches!(
+        CodeBuddyConfig::parse_toml(bad_bool),
+        Err(HostConfigError::Parse { .. })
+    ));
+    Ok(())
 }

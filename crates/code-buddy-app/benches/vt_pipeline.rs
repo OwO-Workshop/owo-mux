@@ -1,5 +1,6 @@
-//! Microbenchmark for `GhosttyTerminalBackend::feed_bytes` and `OscSignalScanner::feed`
-//! across 10 MiB synthetic ANSI build logs at 8 KiB and 64 KiB chunk sizes.
+//! Microbenchmark for `GhosttyTerminalBackend::feed_bytes`, `OscSignalScanner::feed`, and
+//! `TmuxControlParser::feed` + `TmuxPassthroughUnwrapper::feed` across 10 MiB synthetic corpora
+//! at 8 KiB and 64 KiB chunk sizes.
 
 mod common;
 
@@ -9,7 +10,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use code_buddy_app::GhosttyTerminalBackend;
-use code_buddy_core::{OscSignalScanner, TerminalBackend, TerminalEvent, TerminalSize};
+use code_buddy_core::{
+    OscSignalScanner, TerminalBackend, TerminalEvent, TerminalSize, TmuxControlEvent,
+    TmuxControlParser, TmuxPassthroughUnwrapper,
+};
 use common::{
     BYTES_PER_KIB, BYTES_PER_KIB_USIZE, BYTES_PER_MIB, DEFAULT_CELL_HEIGHT_PX,
     DEFAULT_CELL_WIDTH_PX, DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, MS_PER_SEC, NS_PER_SEC,
@@ -37,12 +41,12 @@ struct PipelineMetrics {
     mib_per_sec: f64,
     /// Median ingestion latency in nanoseconds per kibibyte.
     ns_per_kib: f64,
-    /// Total `TerminalEvent`s parsed across the 10 MiB pass.
+    /// Total decoded events (`TerminalEvent` or `TmuxControlEvent`) parsed across the 10 MiB pass.
     events_emitted: usize,
 }
 
-/// Builds a deterministic `CORPUS_BYTES` buffer by repeating `lines` until full.
-fn build_corpus(lines: &[&[u8]]) -> Vec<u8> {
+/// Builds a deterministic corpus up to `CORPUS_BYTES` by repeating `lines`, optionally stopping on whole lines.
+fn build_corpus(lines: &[&[u8]], truncate_last_line: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(CORPUS_BYTES);
     if lines.is_empty() {
         return out;
@@ -54,6 +58,9 @@ fn build_corpus(lines: &[&[u8]]) -> Vec<u8> {
             break;
         }
         let remaining = CORPUS_BYTES - out.len();
+        if !truncate_last_line && line.len() > remaining {
+            break;
+        }
         let take = remaining.min(line.len());
         out.extend_from_slice(&line[..take]);
         line_idx = (line_idx + 1) % lines.len();
@@ -69,7 +76,7 @@ fn build_plain_ascii_corpus() -> Vec<u8> {
         b"test cockpit_runtime::drains_batched_pty_chunks_in_order ... ok\r\n",
         b"    Finished `release` profile [optimized] target(s) in 4.18s\r\n",
     ];
-    build_corpus(&LINES)
+    build_corpus(&LINES, true)
 }
 
 /// Builds the 10 MiB dense ANSI SGR (24-bit RGB + 256-color + attributes) build log corpus.
@@ -80,7 +87,7 @@ fn build_dense_sgr_corpus() -> Vec<u8> {
         b"  \x1b[38;2;96;165;250m|\x1b[0m \x1b[38;2;244;244;245mlet snapshot = backend.snapshot()?;\x1b[0m \x1b[38;2;167;139;250m// 120x40 grid\x1b[0m\r\n",
         b"\x1b[1;38;2;52;211;153m    Finished\x1b[0m \x1b[3;38;2;203;213;225mrelease\x1b[0m profile [optimized] in \x1b[1;38;2;250;204;21m3.92s\x1b[0m\r\n",
     ];
-    build_corpus(&LINES)
+    build_corpus(&LINES, true)
 }
 
 /// Builds the 10 MiB mixed build log interleaved with OSC 7501, OSC 133, OSC 9;4, and BEL signals.
@@ -93,7 +100,29 @@ fn build_osc_signal_corpus() -> Vec<u8> {
         b"\x1b]7501;state=done:msg=YWxsIHRlc3RzIHBhc3NlZA==\x1b\\\x07\x1b]9;4;0\x07",
         b"\x1b]133;D;0\x07    Finished test suite in 1.12s\r\n",
     ];
-    build_corpus(&LINES)
+    build_corpus(&LINES, true)
+}
+
+/// Builds a 10 MiB `tmux -C` `%output` wire stream carrying plain ASCII build log lines and octal CRLF.
+fn build_tmux_plain_corpus() -> Vec<u8> {
+    const LINES: [&[u8]; 4] = [
+        b"%output %0    Compiling code-buddy-core v0.1.0 (/Volumes/Tabletop/Office/code-buddy/crates/code-buddy-core)\\015\\012\n",
+        b"%output %0    Compiling code-buddy-app v0.1.0 (/Volumes/Tabletop/Office/code-buddy/crates/code-buddy-app)\\015\\012\n",
+        b"%output %0 test cockpit_runtime::drains_batched_pty_chunks_in_order ... ok\\015\\012\n",
+        b"%output %0     Finished release profile [optimized] target(s) in 4.18s\\015\\012\n",
+    ];
+    build_corpus(&LINES, false)
+}
+
+/// Builds a 10 MiB `tmux -C` `%output` wire stream carrying dense octal-escaped ANSI SGR and passthrough OSC frames.
+fn build_tmux_mixed_corpus() -> Vec<u8> {
+    const LINES: [&[u8]; 4] = [
+        b"%output %0 \\033[1;38;2;122;184;255m   Compiling\\033[0m \\033[38;5;252mcode-buddy-app\\033[0m v0.1.0 [aarch64-apple-darwin]\\015\\012\n",
+        b"%output %0 \\033[1;38;2;251;191;36mwarning\\033[0m[clippy::perf]: crates/code-buddy-app/src/terminal_canvas.rs:214:17\\015\\012\n",
+        b"%extended-output %0 0 : \\033Ptmux;\\033\\033]7501;state=working:progress=50\\007\\033\\134running 42 tests across workspace\\015\\012\n",
+        b"%output %0 \\033[1;38;2;52;211;153m    Finished\\033[0m release profile [optimized] in 3.92s\\015\\012\n",
+    ];
+    build_corpus(&LINES, false)
 }
 
 /// Computes `PipelineMetrics` from recorded pass durations and corpus byte length.
@@ -167,6 +196,40 @@ fn bench_osc_scanner(corpus: &[u8], chunk_size: usize) -> PipelineMetrics {
     summarize_pipeline(&durations, corpus.len(), last_events)
 }
 
+/// Benchmarks `TmuxControlParser::feed` + `TmuxPassthroughUnwrapper::feed` over a `tmux -C` wire corpus.
+fn bench_tmux_ingest(corpus: &[u8], chunk_size: usize) -> Result<PipelineMetrics, Box<dyn Error>> {
+    let mut durations = Vec::with_capacity(MEASURE_ITERS);
+    let mut last_events = 0usize;
+
+    for iter in 0..(WARMUP_ITERS + MEASURE_ITERS) {
+        let mut parser = TmuxControlParser::new();
+        let mut unwrapper = TmuxPassthroughUnwrapper::new();
+        let mut total_events = 0usize;
+        let mut total_bytes = 0usize;
+        let start = Instant::now();
+        for chunk in corpus.chunks(chunk_size) {
+            let events = parser.feed(black_box(chunk))?;
+            total_events += events.len();
+            for event in events {
+                if let TmuxControlEvent::Output { bytes, .. }
+                | TmuxControlEvent::ExtendedOutput { bytes, .. } = event
+                {
+                    let unwrapped = unwrapper.feed(bytes);
+                    total_bytes += unwrapped.len();
+                }
+            }
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        black_box((total_events, total_bytes));
+        last_events = total_events;
+        if iter >= WARMUP_ITERS {
+            durations.push(elapsed);
+        }
+    }
+
+    Ok(summarize_pipeline(&durations, corpus.len(), last_events))
+}
+
 /// Executes all `vt_pipeline` benchmark scenarios and prints a tabular summary.
 fn run() -> Result<(), Box<dyn Error>> {
     let size = TerminalSize::new(
@@ -179,6 +242,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         ("plain_ascii", build_plain_ascii_corpus()),
         ("dense_sgr", build_dense_sgr_corpus()),
         ("osc_7501_133", build_osc_signal_corpus()),
+    ];
+    let tmux_corpora: [(&str, Vec<u8>); 2] = [
+        ("tmux_plain", build_tmux_plain_corpus()),
+        ("tmux_mixed", build_tmux_mixed_corpus()),
     ];
 
     println!("=== vt_pipeline (10 MiB corpus, warmup={WARMUP_ITERS}, iters={MEASURE_ITERS}) ===");
@@ -213,6 +280,23 @@ fn run() -> Result<(), Box<dyn Error>> {
                 scanner.mib_per_sec,
                 scanner.ns_per_kib,
                 scanner.events_emitted,
+            );
+        }
+    }
+
+    for (corpus_name, corpus) in &tmux_corpora {
+        for &chunk_size in &CHUNK_SIZES {
+            let chunk_label = format!("{}KiB", chunk_size / BYTES_PER_KIB_USIZE);
+            let tmux = bench_tmux_ingest(corpus, chunk_size)?;
+            println!(
+                "{:<18} {:<14} {:>8} {:>10.2} {:>10.2} {:>10.1} {:>10}",
+                "tmux_ingest",
+                corpus_name,
+                chunk_label,
+                tmux.median_secs * MS_PER_SEC,
+                tmux.mib_per_sec,
+                tmux.ns_per_kib,
+                tmux.events_emitted,
             );
         }
     }

@@ -379,3 +379,32 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
 
     Ok(())
 }
+
+#[test]
+fn power_source_and_clamshell_behavior_expose_stable_wire_names() {
+    assert_eq!(PowerSource::Ac.as_str(), "ac");
+    assert_eq!(PowerSource::Battery.as_str(), "battery");
+    assert_eq!(PowerSource::Ups.as_str(), "ups");
+    assert_eq!(PowerSource::Unknown.as_str(), "unknown");
+
+    assert_eq!(
+        ClamshellBehavior::IdleSleepAllowed.as_str(),
+        "idle_sleep_allowed"
+    );
+    assert_eq!(
+        ClamshellBehavior::AppleClamshellSupported.as_str(),
+        "apple_clamshell_supported"
+    );
+    assert_eq!(
+        ClamshellBehavior::IdleOnlyAcNoExternalDisplay.as_str(),
+        "idle_only_ac_no_external_display"
+    );
+    assert_eq!(
+        ClamshellBehavior::IdleOnlyOnBattery.as_str(),
+        "idle_only_on_battery"
+    );
+    assert_eq!(
+        ClamshellBehavior::IdleOnlyUnknownPower.as_str(),
+        "idle_only_unknown_power"
+    );
+}

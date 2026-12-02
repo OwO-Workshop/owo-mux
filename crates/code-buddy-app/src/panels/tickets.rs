@@ -121,7 +121,7 @@ pub(crate) struct TicketsPanelState {
     pub in_flight_dir_lookups: HashSet<(HostId, String)>,
     /// Resolved repository for the currently active Session, used when `filter` is `CurrentRepo`.
     pub current_repo: Option<RepoSlug>,
-    /// Active Tickets Panel scope filter (`CurrentRepo` or `AllWatchedRepos`).
+    /// Active Tickets Panel scope filter (`CurrentRepo`, `AllWatchedRepos`, `Frontier`, `Active`, or `Blocked`).
     pub filter: TicketFilter,
     /// Latest merged open Ticket records fetched across watched and discovered repositories.
     pub records: Vec<TicketRecord>,
@@ -285,7 +285,7 @@ pub(crate) fn render_tickets_tab_content(
 ) -> impl IntoElement {
     let grouped = &state.cached_grouped;
     let watched_repos = state.watched_repos();
-    let show_repo_badge = state.filter == TicketFilter::AllWatchedRepos || watched_repos.len() > 1;
+    let show_repo_badge = state.filter != TicketFilter::CurrentRepo || watched_repos.len() > 1;
 
     let current_repo_label = state.current_repo.as_ref().map_or_else(
         || "Current Repo".to_string(),

@@ -13,12 +13,15 @@ use std::time::Duration;
 use code_buddy_core::{
     ControlCommand, ControlError, ControlServer, CycleDirection,
     DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, FocusTarget, HealthReport, HealthStatus, HostId,
-    JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR, JsonValue, MAX_CONTROL_MESSAGE_BYTES,
-    MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES, McpConfig, McpPolicy, McpServer, SessionId,
-    SessionStatus, UiHeartbeat, decode_control_health_response, decode_control_socket_response,
-    encode_control_ctl_request, encode_control_health_request, encode_control_socket_request,
-    handle_control_socket_line_with_health, jsonrpc_error_line, parse_one_based_index_str,
-    parse_session_id_str, parse_session_status, parse_terminal_key_name, validate_unix_socket_path,
+    JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR, JsonValue, LayoutPreset,
+    MAX_CONTROL_MESSAGE_BYTES, MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES, McpConfig, McpPolicy,
+    McpServer, PopoverAction, RepoSlug, SessionId, SessionStatus, ThemeOverrides, ThemePreset,
+    TicketId, TicketState, UiHeartbeat, decode_control_health_response,
+    decode_control_socket_response, encode_control_ctl_request, encode_control_health_request,
+    encode_control_socket_request, handle_control_socket_line_with_health, is_valid_agent_command,
+    jsonrpc_error_line, parse_one_based_index_str, parse_panel_slot, parse_session_id_str,
+    parse_session_status, parse_terminal_key_name, parse_ticket_filter, parse_ticket_state,
+    validate_unix_socket_path, validate_wasm_panel_id,
 };
 
 /// Strict POSIX directory permissions for the control socket's dedicated parent folder (`rwx------`).
@@ -112,6 +115,7 @@ pub fn cli_usage_text() -> &'static str {
   code-buddy ctl [--socket <path>] <subcommand> [options]
 
 Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure):
+  code-buddy ctl state
   code-buddy ctl activate
   code-buddy ctl quit
   code-buddy ctl sessions list [--host <id>] [--status <running|needs_attention|stopped|error>]
@@ -122,6 +126,24 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   code-buddy ctl sessions close [<id>]
   code-buddy ctl send [--session <id>] [--text <str>] [--paste] [--enter] [--key <name>]...
   code-buddy ctl read [--session <id>]
+  code-buddy ctl panels list
+  code-buddy ctl panels toggle <sidebar|buddies|terminal|tickets|artifact>
+  code-buddy ctl panels set-layout [--preset <default|focus|review>] [--sidebar <bool>] [--buddies <bool>] [--tickets <bool>] [--artifact <bool>]
+  code-buddy ctl panels reset-layout
+  code-buddy ctl theme set <midnight|nord|gruvbox|catppuccin|slate-light>
+  code-buddy ctl keep-alive status
+  code-buddy ctl keep-alive toggle
+  code-buddy ctl keep-alive popover (open | close | toggle)
+  code-buddy ctl artifact open (--url <url> | --path <path>) [--title <t>]
+  code-buddy ctl artifact reload [--panel <id>]
+  code-buddy ctl artifact close
+  code-buddy ctl wasm register --id <id> [--title <t>] --path <wasm_dir> [--no-open]
+  code-buddy ctl tickets list [--state <frontier|active|blocked|closed>] [--repo <owner/repo>]
+  code-buddy ctl tickets filter (all | current-repo | frontier | active | blocked)
+  code-buddy ctl tickets refresh
+  code-buddy ctl tickets focus <ticket_id> [--no-activate]
+  code-buddy ctl tickets dispatch <ticket_id> [--host <id>] [--agent <agy|claude|codex>]
+  code-buddy ctl tickets launcher (open <ticket_id> | select-host <id> | select-agent <agent> | confirm | cancel)
 
 Send Keys:
   Supported --key names: ctrl-<key> (e.g. ctrl-c, ctrl-d, ctrl-z), escape, tab, shift-tab,
@@ -261,6 +283,12 @@ fn parse_ctl_args(args: Vec<String>) -> Result<CliCommand, CliError> {
         };
 
     match subcommand.as_str() {
+        "state" => parse_ctl_no_arg_command(
+            "code-buddy ctl state",
+            ControlCommand::GetState,
+            cursor,
+            socket_path,
+        ),
         "activate" => parse_ctl_no_arg_command(
             "code-buddy ctl activate",
             ControlCommand::Activate,
@@ -276,6 +304,12 @@ fn parse_ctl_args(args: Vec<String>) -> Result<CliCommand, CliError> {
         "sessions" => parse_ctl_sessions_args(cursor, socket_path),
         "send" => parse_ctl_send_args(cursor, socket_path),
         "read" => parse_ctl_read_args(cursor, socket_path),
+        "panels" => parse_ctl_panels_args(cursor, socket_path),
+        "theme" => parse_ctl_theme_args(cursor, socket_path),
+        "keep-alive" => parse_ctl_keep_alive_args(cursor, socket_path),
+        "artifact" => parse_ctl_artifact_args(cursor, socket_path),
+        "wasm" => parse_ctl_wasm_args(cursor, socket_path),
+        "tickets" => parse_ctl_tickets_args(cursor, socket_path),
         _ => Err(CliError::UnknownArgument {
             command: "code-buddy ctl",
             argument: subcommand,
@@ -283,7 +317,7 @@ fn parse_ctl_args(args: Vec<String>) -> Result<CliCommand, CliError> {
     }
 }
 
-/// Parses zero-argument `code-buddy ctl` subcommands (`activate`, `quit`), accepting only `--socket` and `--help`.
+/// Parses zero-argument `code-buddy ctl` subcommands (such as `state`, `activate`, `quit`, `panels list`, `keep-alive status`), accepting only `--socket` and `--help`.
 fn parse_ctl_no_arg_command(
     command_name: &'static str,
     command: ControlCommand,
@@ -558,16 +592,9 @@ fn parse_ctl_sessions_create(
             host_id = Some(HostId::new(value));
             continue;
         }
-        if let Some(value) = take_raw_option(&arg, "--title", &mut cursor)? {
+        if let Some(value) = take_non_empty_title_option(&arg, &mut cursor)? {
             reject_duplicate_option(&title, "--title")?;
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                return Err(CliError::InvalidValue {
-                    flag: "--title",
-                    message: "title cannot be empty".into(),
-                });
-            }
-            title = Some(trimmed.to_string());
+            title = Some(value);
             continue;
         }
         if let Some(value) = take_non_empty_option(&arg, "--cwd", &mut cursor)? {
@@ -752,6 +779,827 @@ fn parse_ctl_read_args(
         command: ControlCommand::ReadTerminal { session_id },
         socket_path,
     })
+}
+
+/// Result of scanning a single required positional argument for a leaf `ctl` subcommand (`RULE-027`).
+enum SinglePositionalScan {
+    /// Caller passed `-h` or `--help`, so CLI parsing should print usage and exit.
+    Help,
+    /// Non-empty trimmed positional value parsed after any `--socket` options.
+    Value(String),
+}
+
+/// Consumes `--help`, `--socket`, and a single required positional argument for leaf `ctl` subcommands (`RULE-027`).
+fn parse_single_positional_arg(
+    command_name: &'static str,
+    arg_label: &'static str,
+    cursor: &mut std::vec::IntoIter<String>,
+    socket_path: &mut Option<PathBuf>,
+) -> Result<SinglePositionalScan, CliError> {
+    let mut value: Option<String> = None;
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(SinglePositionalScan::Help);
+        }
+        if try_consume_socket_flag(&arg, cursor, socket_path, true)? {
+            continue;
+        }
+        if arg.starts_with('-') || value.is_some() {
+            return Err(CliError::UnknownArgument {
+                command: command_name,
+                argument: arg,
+            });
+        }
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::InvalidValue {
+                flag: arg_label,
+                message: format!("`{arg_label}` cannot be empty"),
+            });
+        }
+        value = Some(trimmed.to_string());
+    }
+    match value {
+        Some(val) => Ok(SinglePositionalScan::Value(val)),
+        None => Err(CliError::MissingValue(arg_label)),
+    }
+}
+
+/// Parses a strict boolean CLI option value (`true` or `false`).
+fn parse_cli_bool(flag: &'static str, raw: &str) -> Result<bool, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(CliError::InvalidValue {
+            flag,
+            message: format!("expected `true` or `false`, got `{raw}`"),
+        }),
+    }
+}
+
+/// Consumes `--title <value>` (accepting values beginning with `-`) and validates it is non-blank (`RULE-027`).
+fn take_non_empty_title_option(
+    arg: &str,
+    cursor: &mut std::vec::IntoIter<String>,
+) -> Result<Option<String>, CliError> {
+    let Some(value) = take_raw_option(arg, "--title", cursor)? else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::InvalidValue {
+            flag: "--title",
+            message: "title cannot be empty".into(),
+        });
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Validates a coding-agent CLI command name (`agy`, `claude`, `codex`, etc.) for CLI flags and positionals (`RULE-027`).
+fn validate_cli_agent_command(flag: &'static str, raw: &str) -> Result<(), CliError> {
+    if !is_valid_agent_command(raw) {
+        return Err(CliError::InvalidValue {
+            flag,
+            message: format!(
+                "invalid agent command `{raw}` (must be a single command without whitespace or control chars)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Parses `code-buddy ctl panels <list|toggle|set-layout|reset-layout> ...`.
+fn parse_ctl_panels_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let action =
+        match consume_subcommand_token("code-buddy ctl panels", &mut cursor, &mut socket_path)? {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
+    match action.as_str() {
+        "list" => parse_ctl_no_arg_command(
+            "code-buddy ctl panels list",
+            ControlCommand::ListPanels,
+            cursor,
+            socket_path,
+        ),
+        "toggle" => parse_ctl_panels_toggle(cursor, socket_path),
+        "set-layout" => parse_ctl_panels_set_layout(cursor, socket_path),
+        "reset-layout" => parse_ctl_no_arg_command(
+            "code-buddy ctl panels reset-layout",
+            ControlCommand::ResetLayout,
+            cursor,
+            socket_path,
+        ),
+        _ => Err(CliError::UnknownArgument {
+            command: "code-buddy ctl panels",
+            argument: action,
+        }),
+    }
+}
+
+/// Parses `code-buddy ctl panels toggle <slot>`.
+fn parse_ctl_panels_toggle(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let raw_slot = match parse_single_positional_arg(
+        "code-buddy ctl panels toggle",
+        "<slot>",
+        &mut cursor,
+        &mut socket_path,
+    )? {
+        SinglePositionalScan::Help => return Ok(CliCommand::Help),
+        SinglePositionalScan::Value(val) => val,
+    };
+    let slot =
+        parse_panel_slot("toggle_panel", &raw_slot).map_err(|err| CliError::InvalidValue {
+            flag: "<slot>",
+            message: err.to_string(),
+        })?;
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::TogglePanel { slot },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl panels set-layout [--preset <name>] [--sidebar <bool>] [--buddies <bool>] [--tickets <bool>] [--artifact <bool>]`.
+fn parse_ctl_panels_set_layout(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut preset: Option<LayoutPreset> = None;
+    let mut sidebar: Option<bool> = None;
+    let mut buddies_sliver: Option<bool> = None;
+    let mut tickets: Option<bool> = None;
+    let mut artifact: Option<bool> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--preset", &mut cursor)? {
+            reject_duplicate_option(&preset, "--preset")?;
+            preset = Some(
+                LayoutPreset::parse(&value).map_err(|err| CliError::InvalidValue {
+                    flag: "--preset",
+                    message: err.to_string(),
+                })?,
+            );
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--sidebar", &mut cursor)? {
+            reject_duplicate_option(&sidebar, "--sidebar")?;
+            sidebar = Some(parse_cli_bool("--sidebar", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--buddies", &mut cursor)? {
+            reject_duplicate_option(&buddies_sliver, "--buddies")?;
+            buddies_sliver = Some(parse_cli_bool("--buddies", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--tickets", &mut cursor)? {
+            reject_duplicate_option(&tickets, "--tickets")?;
+            tickets = Some(parse_cli_bool("--tickets", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--artifact", &mut cursor)? {
+            reject_duplicate_option(&artifact, "--artifact")?;
+            artifact = Some(parse_cli_bool("--artifact", &value)?);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl panels set-layout",
+            argument: arg,
+        });
+    }
+
+    if preset.is_none()
+        && sidebar.is_none()
+        && buddies_sliver.is_none()
+        && tickets.is_none()
+        && artifact.is_none()
+    {
+        return Err(CliError::InvalidValue {
+            flag: "set-layout",
+            message:
+                "specify at least one of `--preset`, `--sidebar`, `--buddies`, `--tickets`, or `--artifact`"
+                    .into(),
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::SetLayout {
+            preset,
+            sidebar,
+            buddies_sliver,
+            tickets,
+            artifact,
+        },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl theme set <name>`.
+fn parse_ctl_theme_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let action =
+        match consume_subcommand_token("code-buddy ctl theme", &mut cursor, &mut socket_path)? {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
+    if action != "set" {
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl theme",
+            argument: action,
+        });
+    }
+    let raw_name = match parse_single_positional_arg(
+        "code-buddy ctl theme set",
+        "<name>",
+        &mut cursor,
+        &mut socket_path,
+    )? {
+        SinglePositionalScan::Help => return Ok(CliCommand::Help),
+        SinglePositionalScan::Value(val) => val,
+    };
+    let preset = ThemePreset::parse(&raw_name).map_err(|err| CliError::InvalidValue {
+        flag: "<name>",
+        message: err.to_string(),
+    })?;
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::SetTheme {
+            preset: Some(preset),
+            overrides: ThemeOverrides::default(),
+        },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl keep-alive <status|toggle|popover> ...`.
+fn parse_ctl_keep_alive_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let action =
+        match consume_subcommand_token("code-buddy ctl keep-alive", &mut cursor, &mut socket_path)?
+        {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
+    match action.as_str() {
+        "status" => parse_ctl_no_arg_command(
+            "code-buddy ctl keep-alive status",
+            ControlCommand::GetKeepAliveStatus,
+            cursor,
+            socket_path,
+        ),
+        "toggle" => parse_ctl_no_arg_command(
+            "code-buddy ctl keep-alive toggle",
+            ControlCommand::ToggleKeepAlive,
+            cursor,
+            socket_path,
+        ),
+        "popover" => {
+            let raw_action = match parse_single_positional_arg(
+                "code-buddy ctl keep-alive popover",
+                "<open|close|toggle>",
+                &mut cursor,
+                &mut socket_path,
+            )? {
+                SinglePositionalScan::Help => return Ok(CliCommand::Help),
+                SinglePositionalScan::Value(val) => val,
+            };
+            let parsed_action =
+                PopoverAction::parse(&raw_action).map_err(|err| CliError::InvalidValue {
+                    flag: "<open|close|toggle>",
+                    message: err.to_string(),
+                })?;
+            Ok(CliCommand::Ctl {
+                command: ControlCommand::SetKeepAlivePopover {
+                    action: parsed_action,
+                },
+                socket_path,
+            })
+        }
+        _ => Err(CliError::UnknownArgument {
+            command: "code-buddy ctl keep-alive",
+            argument: action,
+        }),
+    }
+}
+
+/// Returns `true` if `raw` begins with an `http://` or `https://` scheme prefix (case-insensitive).
+fn starts_with_http_scheme(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Parses `code-buddy ctl artifact <open|reload|close> ...`.
+fn parse_ctl_artifact_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let action =
+        match consume_subcommand_token("code-buddy ctl artifact", &mut cursor, &mut socket_path)? {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
+    match action.as_str() {
+        "open" => parse_ctl_artifact_open(cursor, socket_path),
+        "reload" => parse_ctl_artifact_reload(cursor, socket_path),
+        "close" => parse_ctl_no_arg_command(
+            "code-buddy ctl artifact close",
+            ControlCommand::CloseArtifact,
+            cursor,
+            socket_path,
+        ),
+        _ => Err(CliError::UnknownArgument {
+            command: "code-buddy ctl artifact",
+            argument: action,
+        }),
+    }
+}
+
+/// Parses `code-buddy ctl artifact open (--url <url> | --path <path>) [--title <t>]`.
+fn parse_ctl_artifact_open(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut url: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut title: Option<String> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--url", &mut cursor)? {
+            reject_duplicate_option(&url, "--url")?;
+            if !starts_with_http_scheme(&value) {
+                return Err(CliError::InvalidValue {
+                    flag: "--url",
+                    message: "expected an http:// or https:// URL (use `--path` for local files)"
+                        .into(),
+                });
+            }
+            url = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--path", &mut cursor)? {
+            reject_duplicate_option(&path, "--path")?;
+            if starts_with_http_scheme(&value) {
+                return Err(CliError::InvalidValue {
+                    flag: "--path",
+                    message: "expected a local filesystem path (use `--url` for http/https URLs)"
+                        .into(),
+                });
+            }
+            path = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_title_option(&arg, &mut cursor)? {
+            reject_duplicate_option(&title, "--title")?;
+            title = Some(value);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl artifact open",
+            argument: arg,
+        });
+    }
+
+    let target = match (url, path) {
+        (Some(u), None) => u,
+        (None, Some(p)) => p,
+        (Some(_), Some(_)) => {
+            return Err(CliError::InvalidValue {
+                flag: "artifact open",
+                message: "specify either `--url <url>` or `--path <path>`, not both".into(),
+            });
+        }
+        (None, None) => {
+            return Err(CliError::InvalidValue {
+                flag: "artifact open",
+                message: "specify either `--url <url>` or `--path <path>`".into(),
+            });
+        }
+    };
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::OpenArtifact { target, title },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl artifact reload [--panel <id>]`.
+fn parse_ctl_artifact_reload(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut panel_id: Option<String> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--panel", &mut cursor)? {
+            reject_duplicate_option(&panel_id, "--panel")?;
+            panel_id = Some(value);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl artifact reload",
+            argument: arg,
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::ReloadPanel { panel_id },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl wasm register --id <id> [--title <t>] --path <path> [--no-open]`.
+fn parse_ctl_wasm_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let action =
+        match consume_subcommand_token("code-buddy ctl wasm", &mut cursor, &mut socket_path)? {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
+    if action != "register" {
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl wasm",
+            argument: action,
+        });
+    }
+
+    let mut id: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut open = true;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if arg == "--no-open" {
+            open = false;
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--id", &mut cursor)? {
+            reject_duplicate_option(&id, "--id")?;
+            validate_wasm_panel_id(&value).map_err(|err| CliError::InvalidValue {
+                flag: "--id",
+                message: err.to_string(),
+            })?;
+            id = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_title_option(&arg, &mut cursor)? {
+            reject_duplicate_option(&title, "--title")?;
+            title = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--path", &mut cursor)? {
+            reject_duplicate_option(&path, "--path")?;
+            path = Some(value);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl wasm register",
+            argument: arg,
+        });
+    }
+
+    let Some(id) = id else {
+        return Err(CliError::MissingValue("--id"));
+    };
+    let Some(path) = path else {
+        return Err(CliError::MissingValue("--path"));
+    };
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::RegisterWasmPanel {
+            id,
+            path,
+            title,
+            open,
+        },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl tickets <list|filter|refresh|focus|dispatch|launcher> ...`.
+fn parse_ctl_tickets_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let action =
+        match consume_subcommand_token("code-buddy ctl tickets", &mut cursor, &mut socket_path)? {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
+    match action.as_str() {
+        "list" => parse_ctl_tickets_list(cursor, socket_path),
+        "filter" => parse_ctl_tickets_filter(cursor, socket_path),
+        "refresh" => parse_ctl_no_arg_command(
+            "code-buddy ctl tickets refresh",
+            ControlCommand::ReloadPanel {
+                panel_id: Some("tickets".into()),
+            },
+            cursor,
+            socket_path,
+        ),
+        "focus" => parse_ctl_tickets_focus(cursor, socket_path),
+        "dispatch" => parse_ctl_tickets_dispatch(cursor, socket_path),
+        "launcher" => parse_ctl_tickets_launcher(cursor, socket_path),
+        _ => Err(CliError::UnknownArgument {
+            command: "code-buddy ctl tickets",
+            argument: action,
+        }),
+    }
+}
+
+/// Parses `code-buddy ctl tickets list [--state <state>] [--repo <owner/repo>]`.
+fn parse_ctl_tickets_list(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut state: Option<TicketState> = None;
+    let mut repository: Option<RepoSlug> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--state", &mut cursor)? {
+            reject_duplicate_option(&state, "--state")?;
+            state = Some(
+                parse_ticket_state(&value).map_err(|err| CliError::InvalidValue {
+                    flag: "--state",
+                    message: err.to_string(),
+                })?,
+            );
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--repo", &mut cursor)? {
+            reject_duplicate_option(&repository, "--repo")?;
+            repository = Some(
+                RepoSlug::parse(&value).map_err(|err| CliError::InvalidValue {
+                    flag: "--repo",
+                    message: err.to_string(),
+                })?,
+            );
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl tickets list",
+            argument: arg,
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::ListTickets { state, repository },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl tickets filter (all|current-repo|frontier|active|blocked)`.
+fn parse_ctl_tickets_filter(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let raw_filter = match parse_single_positional_arg(
+        "code-buddy ctl tickets filter",
+        "<filter>",
+        &mut cursor,
+        &mut socket_path,
+    )? {
+        SinglePositionalScan::Help => return Ok(CliCommand::Help),
+        SinglePositionalScan::Value(val) => val,
+    };
+    let filter = parse_ticket_filter("set_ticket_filter", &raw_filter).map_err(|err| {
+        CliError::InvalidValue {
+            flag: "<filter>",
+            message: err.to_string(),
+        }
+    })?;
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::SetTicketFilter { filter },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl tickets focus <ticket_id> [--no-activate]`.
+fn parse_ctl_tickets_focus(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut ticket_id: Option<TicketId> = None;
+    let mut activate = true;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if arg == "--no-activate" {
+            activate = false;
+            continue;
+        }
+        if arg.starts_with('-') || ticket_id.is_some() {
+            return Err(CliError::UnknownArgument {
+                command: "code-buddy ctl tickets focus",
+                argument: arg,
+            });
+        }
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::InvalidValue {
+                flag: "<ticket_id>",
+                message: "ticket_id cannot be empty".into(),
+            });
+        }
+        ticket_id = Some(TicketId::new(trimmed));
+    }
+
+    let Some(ticket_id) = ticket_id else {
+        return Err(CliError::MissingValue("<ticket_id>"));
+    };
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::FocusTicket {
+            ticket_id,
+            activate,
+        },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl tickets dispatch <ticket_id> [--host <id>] [--agent <agent>]`.
+fn parse_ctl_tickets_dispatch(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut ticket_id: Option<TicketId> = None;
+    let mut host_id: Option<HostId> = None;
+    let mut agent: Option<String> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--host", &mut cursor)? {
+            reject_duplicate_option(&host_id, "--host")?;
+            host_id = Some(HostId::new(value));
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--agent", &mut cursor)? {
+            reject_duplicate_option(&agent, "--agent")?;
+            validate_cli_agent_command("--agent", &value)?;
+            agent = Some(value);
+            continue;
+        }
+        if arg.starts_with('-') || ticket_id.is_some() {
+            return Err(CliError::UnknownArgument {
+                command: "code-buddy ctl tickets dispatch",
+                argument: arg,
+            });
+        }
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::InvalidValue {
+                flag: "<ticket_id>",
+                message: "ticket_id cannot be empty".into(),
+            });
+        }
+        ticket_id = Some(TicketId::new(trimmed));
+    }
+
+    let Some(ticket_id) = ticket_id else {
+        return Err(CliError::MissingValue("<ticket_id>"));
+    };
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::DispatchTicket {
+            ticket_id,
+            host_id,
+            agent,
+        },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl tickets launcher (open <ticket_id> | select-host <id> | select-agent <agent> | confirm | cancel)`.
+fn parse_ctl_tickets_launcher(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let action = match consume_subcommand_token(
+        "code-buddy ctl tickets launcher",
+        &mut cursor,
+        &mut socket_path,
+    )? {
+        SubcommandScan::Help => return Ok(CliCommand::Help),
+        SubcommandScan::Token(token) => token,
+    };
+
+    match action.as_str() {
+        "open" => {
+            let raw_id = match parse_single_positional_arg(
+                "code-buddy ctl tickets launcher open",
+                "<ticket_id>",
+                &mut cursor,
+                &mut socket_path,
+            )? {
+                SinglePositionalScan::Help => return Ok(CliCommand::Help),
+                SinglePositionalScan::Value(val) => val,
+            };
+            Ok(CliCommand::Ctl {
+                command: ControlCommand::OpenTicketLauncher {
+                    ticket_id: TicketId::new(raw_id),
+                },
+                socket_path,
+            })
+        }
+        "select-host" => {
+            let raw_host = match parse_single_positional_arg(
+                "code-buddy ctl tickets launcher select-host",
+                "<host_id>",
+                &mut cursor,
+                &mut socket_path,
+            )? {
+                SinglePositionalScan::Help => return Ok(CliCommand::Help),
+                SinglePositionalScan::Value(val) => val,
+            };
+            Ok(CliCommand::Ctl {
+                command: ControlCommand::SelectLauncherHost {
+                    host_id: HostId::new(raw_host),
+                },
+                socket_path,
+            })
+        }
+        "select-agent" => {
+            let raw_agent = match parse_single_positional_arg(
+                "code-buddy ctl tickets launcher select-agent",
+                "<agent>",
+                &mut cursor,
+                &mut socket_path,
+            )? {
+                SinglePositionalScan::Help => return Ok(CliCommand::Help),
+                SinglePositionalScan::Value(val) => val,
+            };
+            validate_cli_agent_command("<agent>", &raw_agent)?;
+            Ok(CliCommand::Ctl {
+                command: ControlCommand::SelectLauncherAgent { agent: raw_agent },
+                socket_path,
+            })
+        }
+        "confirm" => parse_ctl_no_arg_command(
+            "code-buddy ctl tickets launcher confirm",
+            ControlCommand::ConfirmTicketLauncher,
+            cursor,
+            socket_path,
+        ),
+        "cancel" => parse_ctl_no_arg_command(
+            "code-buddy ctl tickets launcher cancel",
+            ControlCommand::CancelTicketLauncher,
+            cursor,
+            socket_path,
+        ),
+        _ => Err(CliError::UnknownArgument {
+            command: "code-buddy ctl tickets launcher",
+            argument: action,
+        }),
+    }
 }
 
 /// Rejects repeated single-value options loudly instead of silently overwriting earlier values (`PROG-075`).

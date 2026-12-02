@@ -24,6 +24,7 @@ fn make_snapshot_from_rows(rows: Vec<(&str, bool)>, cols: usize) -> TerminalSnap
                         text: ch.to_string(),
                         style: TerminalCellStyle::default(),
                         display_width: 1,
+                        ..TerminalCell::blank()
                     });
                 }
             }
@@ -293,26 +294,31 @@ fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
             text: "h".into(),
             style: TerminalCellStyle::default(),
             display_width: 1,
+            ..TerminalCell::blank()
         },
         TerminalCell {
             text: "i".into(),
             style: TerminalCellStyle::default(),
             display_width: 1,
+            ..TerminalCell::blank()
         },
         TerminalCell {
             text: "漢".into(),
             style: TerminalCellStyle::default(),
             display_width: 2,
+            ..TerminalCell::blank()
         },
         TerminalCell {
             text: String::new(),
             style: TerminalCellStyle::default(),
             display_width: 0,
+            ..TerminalCell::blank()
         },
         TerminalCell {
             text: "a".into(),
             style: TerminalCellStyle::default(),
             display_width: 1,
+            ..TerminalCell::blank()
         },
         TerminalCell {
             text: "s".into(),
@@ -321,11 +327,13 @@ fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
                 ..TerminalCellStyle::default()
             },
             display_width: 1,
+            ..TerminalCell::blank()
         },
         TerminalCell {
             text: "z".into(),
             style: TerminalCellStyle::default(),
             display_width: 1,
+            ..TerminalCell::blank()
         },
         TerminalCell::blank(),
     ];
@@ -386,21 +394,25 @@ fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
                         text: "a".into(),
                         style: TerminalCellStyle::default(),
                         display_width: 1,
+                        ..TerminalCell::blank()
                     },
                     TerminalCell {
                         text: "b".into(),
                         style: TerminalCellStyle::default(),
                         display_width: 1,
+                        ..TerminalCell::blank()
                     },
                     TerminalCell {
                         text: "c".into(),
                         style: TerminalCellStyle::default(),
                         display_width: 1,
+                        ..TerminalCell::blank()
                     },
                     TerminalCell {
                         text: String::new(),
                         style: TerminalCellStyle::default(),
                         display_width: 0,
+                        ..TerminalCell::blank()
                     },
                 ],
                 wrapped: true,
@@ -411,11 +423,13 @@ fn selection_handles_wide_cjk_spacer_head_invisible_cells_and_select_all() {
                         text: "漢".into(),
                         style: TerminalCellStyle::default(),
                         display_width: 2,
+                        ..TerminalCell::blank()
                     },
                     TerminalCell {
                         text: String::new(),
                         style: TerminalCellStyle::default(),
                         display_width: 0,
+                        ..TerminalCell::blank()
                     },
                     TerminalCell::blank(),
                     TerminalCell::blank(),
