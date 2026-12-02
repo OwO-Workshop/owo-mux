@@ -147,6 +147,7 @@ pub(crate) fn render_sidebar_restore_chip(
             rgb(colors.border_subtle)
         })
         .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+        .tooltip(simple_tooltip_builder("Show Sidebar (⌘\\)", colors))
         .shadow_md()
         .flex()
         .items_center()
