@@ -33,6 +33,7 @@ Native macOS Apple Silicon GPUI desktop shell (full-height Terminal, Left Sideba
 - `Backspace` / `Delete` (unmodified, with editable prompt selection) — delete highlighted prompt text (atomic on single/soft-wrapped lines; 3-phase anchor-verified on multi-line prompt boxes)
 - `Cmd+Backspace` / `Cmd+Delete` / `Cmd+Left` / `Cmd+Right` — primary-screen line-editing shortcuts (`Ctrl+U` / `Ctrl+K` / `Ctrl+A` / `Ctrl+E`; ignored on alternate screen)
 - `Cmd+Click` — open safe `http(s)://` URL or OSC 8 hyperlink under the terminal cursor
+- `Cmd+,` — open or focus the native macOS Settings window (`Esc` / `Cmd+W` closes Settings without quitting)
 - `Cmd+Q` — quit Code Buddy
 
 ## Running locally
