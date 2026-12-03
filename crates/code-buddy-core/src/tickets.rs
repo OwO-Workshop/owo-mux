@@ -764,6 +764,15 @@ fn collect_open_blocker_numbers(
     blockers
 }
 
+/// Returns sorted, deduplicated open upstream blocker issue numbers for `record` resolved against `all_records`, excluding self-references (`RULE-027`).
+pub fn resolve_open_blocker_numbers(
+    record: &TicketRecord,
+    all_records: &[TicketRecord],
+) -> Vec<u64> {
+    let open_numbers_by_repo = collect_open_numbers_by_repo(all_records);
+    collect_open_blocker_numbers(record, &open_numbers_by_repo)
+}
+
 /// Computes effective active blocker count from native GitHub count or open fallback references (`RULE-027`).
 fn effective_active_blocker_count(record: &TicketRecord, open_fallback_count: usize) -> u32 {
     let fallback_count_u32 = u32::try_from(open_fallback_count).unwrap_or(u32::MAX);
@@ -1919,6 +1928,10 @@ pub struct TicketStatusBarView {
     pub stage_tone: TicketStageTone,
     /// Concise primary stage badge text (`Active · Running`, `Ready for Agent`, `Blocked (2)`, etc.).
     pub stage_label: String,
+    /// Effective active blocker count resolved consistently with Drawer and Kanban (`RULE-027`).
+    pub active_blocker_count: u32,
+    /// Sorted, deduplicated open upstream blocker issue numbers resolved against known open Tickets.
+    pub open_blocker_numbers: Vec<u64>,
     /// Optional parsed `runbook:01-*`..`runbook:13-*` progress step.
     pub runbook_step: Option<RunbookStepProgress>,
     /// Optional sub-issue completion progress when `record.sub_issue_total > 0`.
@@ -1963,12 +1976,16 @@ fn format_runbook_step_slug(slug: &str, fallback: &str) -> String {
 /// Parses a `runbook:<NN>-<slug>` label (`01`..`13`, ASCII case-insensitive) into structured progress metadata.
 pub fn parse_runbook_step_label(label: &str) -> Option<RunbookStepProgress> {
     let trimmed = label.trim();
-    if trimmed.len() <= "runbook:".len()
-        || !trimmed[.."runbook:".len()].eq_ignore_ascii_case("runbook:")
+    let prefix_len = "runbook:".len();
+    if trimmed.len() <= prefix_len
+        || !trimmed
+            .as_bytes()
+            .get(..prefix_len)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"runbook:"))
     {
         return None;
     }
-    let after_prefix = &trimmed["runbook:".len()..];
+    let after_prefix = &trimmed[prefix_len..];
     let digits_len = after_prefix.bytes().take_while(u8::is_ascii_digit).count();
     if digits_len == 0 || digits_len > 2 {
         return None;
@@ -2006,10 +2023,16 @@ fn format_ticket_updated_summary(raw: Option<&str>) -> Option<String> {
     }
     if let Some((date_part, time_part)) = cleaned.split_once('T')
         && date_part.len() == 10
-        && time_part.len() >= 5
+        && date_part.is_ascii()
+        && let Some(hhmm) = time_part.get(..5)
     {
-        let hhmm = &time_part[..5];
-        if hhmm.as_bytes().get(2) == Some(&b':') {
+        let bytes = hhmm.as_bytes();
+        if bytes[0].is_ascii_digit()
+            && bytes[1].is_ascii_digit()
+            && bytes[2] == b':'
+            && bytes[3].is_ascii_digit()
+            && bytes[4].is_ascii_digit()
+        {
             let suffix = if time_part.ends_with('Z') || time_part.ends_with('z') {
                 " UTC"
             } else {
@@ -2021,17 +2044,15 @@ fn format_ticket_updated_summary(raw: Option<&str>) -> Option<String> {
     Some(format!("Updated {cleaned}"))
 }
 
-/// Projects `record` and its optional `linked_session` into a structured `TicketStatusBarView` for the Ticket Detail modal.
+/// Projects `record` and its optional `linked_session` into a structured `TicketStatusBarView` for the Ticket Detail modal,
+/// resolving fallback `blocked_by_numbers` against open issues in `all_records` identically to Drawer and Kanban (`RULE-027`).
 pub fn project_ticket_status_bar(
     record: &TicketRecord,
     linked_session: Option<&Session>,
+    all_records: &[TicketRecord],
 ) -> TicketStatusBarView {
-    let fallback_blocker_count = record
-        .blocked_by_numbers
-        .iter()
-        .filter(|&&blocker_number| blocker_number != record.number)
-        .count();
-    let active_blocker_count = effective_active_blocker_count(record, fallback_blocker_count);
+    let open_blocker_numbers = resolve_open_blocker_numbers(record, all_records);
+    let active_blocker_count = effective_active_blocker_count(record, open_blocker_numbers.len());
 
     let (stage_tone, stage_label) = if !record.is_open {
         (TicketStageTone::Closed, "Closed".to_string())
@@ -2085,6 +2106,8 @@ pub fn project_ticket_status_bar(
     TicketStatusBarView {
         stage_tone,
         stage_label,
+        active_blocker_count,
+        open_blocker_numbers,
         runbook_step,
         sub_issues,
         updated_summary,

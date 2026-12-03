@@ -254,6 +254,8 @@ pub struct CockpitShell {
     active_wasm_panel_id: Option<String>,
     /// Tickets currently undergoing background worktree creation to block duplicate concurrent dispatches.
     in_flight_dispatches: HashSet<TicketId>,
+    /// Active Sessions with a coordinated Ticket dispatch paste awaiting its delayed `\r` submit.
+    in_flight_coordinated_dispatches: HashSet<SessionId>,
     /// Monotonic sequence counter generating unique remote staging directory identifiers per drop.
     next_file_drop_sequence: u64,
     /// Active background remote file-drop transfers keyed by drop sequence -> Host label for the floating status overlay.
@@ -605,6 +607,7 @@ impl CockpitShell {
             registered_wasm_panels: BTreeMap::new(),
             active_wasm_panel_id: None,
             in_flight_dispatches: HashSet::new(),
+            in_flight_coordinated_dispatches: HashSet::new(),
             next_file_drop_sequence: INITIAL_FILE_DROP_SEQUENCE,
             in_flight_remote_drops: BTreeMap::new(),
             pending_terminal_focus: false,
@@ -696,12 +699,19 @@ impl CockpitShell {
 
     /// Returns `true` when an open Tickets modal displays at least one live linked-Session Buddy.
     fn kanban_buddies_visible(&self) -> bool {
-        (self.kanban_modal.is_visible() || self.ticket_detail_modal.is_visible())
-            && !self
-                .runtime
-                .controller()
-                .linked_sessions_by_ticket()
-                .is_empty()
+        let linked = self.runtime.controller().linked_sessions_by_ticket();
+        if linked.is_empty() {
+            return false;
+        }
+        if self.kanban_modal.is_visible() {
+            return true;
+        }
+        self.ticket_detail_modal.is_visible()
+            && self
+                .ticket_detail_modal
+                .ticket_id
+                .as_ref()
+                .is_some_and(|ticket_id| linked.contains_key(ticket_id))
     }
 
     /// Computes the earliest upcoming monotonic millisecond deadline for Buddy frames, ambient bar frames, runtime timers, debounced saves, power probes, Tickets status/auto-refresh, or idle heartbeat.
@@ -2389,16 +2399,27 @@ impl CockpitShell {
             self.tickets.dispatch_launcher = None;
             self.tickets.dispatch_task = None;
         }
+        let closed_detail_on_dispatch = if self.ticket_detail_modal.is_interactive() {
+            self.ticket_detail_modal.close(self.elapsed_ms());
+            if !self.window_is_active {
+                self.ticket_detail_modal.snap_on_blur();
+            }
+            true
+        } else {
+            false
+        };
         let closed_kanban_on_dispatch = if self.kanban_modal.is_interactive() {
             self.kanban_modal.start_close(self.elapsed_ms());
             if !self.window_is_active {
                 self.kanban_modal.snap_on_blur();
             }
-            self.sync_modal_webview_occlusion();
             true
         } else {
             false
         };
+        if closed_detail_on_dispatch || closed_kanban_on_dispatch {
+            self.sync_modal_webview_occlusion();
+        }
         self.sync_active_session_repo(cx);
         self.sync_tickets_to_controller();
         self.last_error = None;
@@ -2407,7 +2428,7 @@ impl CockpitShell {
         self.pending_terminal_focus = true;
         self.user_switched_session = true;
         self.persist_sessions_now();
-        if closed_kanban_on_dispatch {
+        if closed_detail_on_dispatch || closed_kanban_on_dispatch {
             self.reschedule_deadline_timer(cx);
         } else {
             self.reschedule_deadline_timer_if_sooner(cx);
@@ -3357,12 +3378,26 @@ impl CockpitShell {
             return;
         };
 
+        if !self
+            .in_flight_coordinated_dispatches
+            .insert(active_session_id)
+        {
+            self.tickets.dispatch_notice = Some(format!(
+                "Dispatch already submitting to active Session; retry #{} in a moment",
+                record.number
+            ));
+            cx.notify();
+            return;
+        }
+
         let prompt = build_ticket_dispatch_prompt(&record);
         self.runtime.set_timestamp_ms(self.elapsed_ms());
         if let Err(err) = self
             .runtime
             .send_paste_to_session(active_session_id, &prompt)
         {
+            self.in_flight_coordinated_dispatches
+                .remove(&active_session_id);
             self.tickets.dispatch_notice = Some(format!(
                 "Failed to dispatch #{} to active Session: {err}",
                 record.number
@@ -3384,6 +3419,9 @@ impl CockpitShell {
                 .timer(COORDINATED_DISPATCH_SUBMIT_DELAY)
                 .await;
             let _ = this.update(cx, |shell, cx| {
+                shell
+                    .in_flight_coordinated_dispatches
+                    .remove(&active_session_id);
                 if shell
                     .runtime
                     .controller()
@@ -3397,6 +3435,7 @@ impl CockpitShell {
                     Ok(()) => {
                         shell.snapshot_dirty = true;
                         shell.reschedule_deadline_timer_if_sooner(cx);
+                        cx.notify();
                     }
                     Err(err) => {
                         shell.tickets.dispatch_notice = Some(format!(

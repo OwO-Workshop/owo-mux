@@ -214,8 +214,8 @@ pub use tickets::{
     merge_watched_repos, next_relative_age_boundary_ms, parse_github_remote_url,
     parse_runbook_step_label, parse_tickets_config, plan_worktree_dispatch, project_kanban_columns,
     project_ticket_status_bar, project_tickets_status_bar, relative_sync_age_bucket,
-    resolve_active_session_repo, should_auto_refresh_visible_tickets, slugify_issue_title,
-    tickets_next_deadline_ms,
+    resolve_active_session_repo, resolve_open_blocker_numbers, should_auto_refresh_visible_tickets,
+    slugify_issue_title, tickets_next_deadline_ms,
 };
 pub use tmux_control::{
     DEFAULT_FALLBACK_LOGIN_SHELL, DEFAULT_PAUSE_AFTER_SECS, TmuxCommandBlock, TmuxControlEvent,

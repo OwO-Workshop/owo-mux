@@ -1520,6 +1520,8 @@ fn parse_runbook_step_label_parses_steps_01_to_13_and_rejects_invalid_labels() {
         "runbook:14-overflow",
         "runbook:abc-plan",
         "not-runbook:03-implement",
+        "type: 🐛 bug",
+        "area: — em-dash",
     ] {
         assert_eq!(
             parse_runbook_step_label(invalid),
@@ -1544,7 +1546,7 @@ fn project_ticket_status_bar_covers_runbook_triage_blockers_sub_issues_sessions_
     ready_record.sub_issue_completed = 3;
     ready_record.updated_at = Some("2026-12-02T17:15:30Z".to_string());
 
-    let ready_view: TicketStatusBarView = project_ticket_status_bar(&ready_record, None);
+    let ready_view: TicketStatusBarView = project_ticket_status_bar(&ready_record, None, &[]);
     assert_eq!(ready_view.stage_tone, TicketStageTone::Ready);
     assert_eq!(ready_view.stage_label, "Ready for Agent");
     assert_eq!(
@@ -1574,7 +1576,7 @@ fn project_ticket_status_bar_covers_runbook_triage_blockers_sub_issues_sessions_
     let running_session = controller
         .session(session_id)
         .ok_or(CoreError::UnknownSession(session_id))?;
-    let active_view = project_ticket_status_bar(&ready_record, Some(running_session));
+    let active_view = project_ticket_status_bar(&ready_record, Some(running_session), &[]);
     assert_eq!(active_view.stage_tone, TicketStageTone::Active);
     assert_eq!(active_view.stage_label, "Active · Running");
 
@@ -1582,7 +1584,7 @@ fn project_ticket_status_bar_covers_runbook_triage_blockers_sub_issues_sessions_
     let attn_session = controller
         .session(session_id)
         .ok_or(CoreError::UnknownSession(session_id))?;
-    let attn_view = project_ticket_status_bar(&ready_record, Some(attn_session));
+    let attn_view = project_ticket_status_bar(&ready_record, Some(attn_session), &[]);
     assert_eq!(attn_view.stage_tone, TicketStageTone::Attention);
     assert_eq!(attn_view.stage_label, "Needs Attention");
 
@@ -1590,38 +1592,39 @@ fn project_ticket_status_bar_covers_runbook_triage_blockers_sub_issues_sessions_
     let err_session = controller
         .session(session_id)
         .ok_or(CoreError::UnknownSession(session_id))?;
-    let err_view = project_ticket_status_bar(&ready_record, Some(err_session));
+    let err_view = project_ticket_status_bar(&ready_record, Some(err_session), &[]);
     assert_eq!(err_view.stage_tone, TicketStageTone::Error);
     assert_eq!(err_view.stage_label, "Session Error");
 
     let mut blocked = sample_ticket(&repo, 137, "Blocked work");
     blocked.open_blocker_count = 2;
-    let blocked_view = project_ticket_status_bar(&blocked, None);
+    let blocked_view = project_ticket_status_bar(&blocked, None, &[]);
     assert_eq!(blocked_view.stage_tone, TicketStageTone::Blocked);
     assert_eq!(blocked_view.stage_label, "Blocked (2)");
+    assert_eq!(blocked_view.active_blocker_count, 2);
 
     let mut human = sample_ticket(&repo, 138, "Human signoff");
     human.labels = vec![READY_FOR_HUMAN_LABEL.to_string()];
-    let human_view = project_ticket_status_bar(&human, None);
+    let human_view = project_ticket_status_bar(&human, None, &[]);
     assert_eq!(human_view.stage_tone, TicketStageTone::Attention);
     assert_eq!(human_view.stage_label, "Ready for Human");
 
     let mut triage = sample_ticket(&repo, 139, "Needs triage");
     triage.labels = vec![NEEDS_TRIAGE_LABEL.to_string()];
     assert_eq!(
-        project_ticket_status_bar(&triage, None).stage_label,
+        project_ticket_status_bar(&triage, None, &[]).stage_label,
         "Needs Triage"
     );
 
     let mut info = sample_ticket(&repo, 140, "Needs info");
     info.labels = vec![NEEDS_INFO_LABEL.to_string()];
     assert_eq!(
-        project_ticket_status_bar(&info, None).stage_label,
+        project_ticket_status_bar(&info, None, &[]).stage_label,
         "Needs Info"
     );
 
     let plain = sample_ticket(&repo, 141, "Plain open issue");
-    let plain_view = project_ticket_status_bar(&plain, None);
+    let plain_view = project_ticket_status_bar(&plain, None, &[]);
     assert_eq!(plain_view.stage_tone, TicketStageTone::Open);
     assert_eq!(plain_view.stage_label, "Frontier");
     assert_eq!(plain_view.runbook_step, None);
@@ -1630,8 +1633,44 @@ fn project_ticket_status_bar_covers_runbook_triage_blockers_sub_issues_sessions_
 
     let mut closed = sample_ticket(&repo, 142, "Already done");
     closed.is_open = false;
-    let closed_view = project_ticket_status_bar(&closed, Some(err_session));
+    let closed_view = project_ticket_status_bar(&closed, Some(err_session), &[]);
     assert_eq!(closed_view.stage_tone, TicketStageTone::Closed);
     assert_eq!(closed_view.stage_label, "Closed");
+    Ok(())
+}
+
+#[test]
+fn project_ticket_status_bar_filters_closed_fallback_blockers_and_handles_non_ascii_updated_at()
+-> Result<(), CoreError> {
+    let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+
+    let mut closed_blocker = sample_ticket(&repo, 12, "Completed blocker");
+    closed_blocker.is_open = false;
+    let open_blocker = sample_ticket(&repo, 13, "Still open blocker");
+
+    let mut frontier_with_closed_ref = sample_ticket(&repo, 20, "Unblocked now");
+    frontier_with_closed_ref.blocked_by_numbers = vec![12, 12, 20];
+    frontier_with_closed_ref.updated_at = Some("1234567890Tab🐛".to_string());
+
+    let records_only_closed = vec![closed_blocker.clone(), frontier_with_closed_ref.clone()];
+    let frontier_view =
+        project_ticket_status_bar(&frontier_with_closed_ref, None, &records_only_closed);
+    assert_eq!(frontier_view.stage_tone, TicketStageTone::Open);
+    assert_eq!(frontier_view.stage_label, "Frontier");
+    assert_eq!(frontier_view.active_blocker_count, 0);
+    assert!(frontier_view.open_blocker_numbers.is_empty());
+    assert_eq!(
+        frontier_view.updated_summary.as_deref(),
+        Some("Updated 1234567890Tab🐛")
+    );
+
+    let mut mixed_blockers = sample_ticket(&repo, 21, "Blocked by open #13");
+    mixed_blockers.blocked_by_numbers = vec![12, 13, 13, 21];
+    let records_with_open = vec![closed_blocker, open_blocker, mixed_blockers.clone()];
+    let blocked_view = project_ticket_status_bar(&mixed_blockers, None, &records_with_open);
+    assert_eq!(blocked_view.stage_tone, TicketStageTone::Blocked);
+    assert_eq!(blocked_view.stage_label, "Blocked (1)");
+    assert_eq!(blocked_view.active_blocker_count, 1);
+    assert_eq!(blocked_view.open_blocker_numbers, vec![13]);
     Ok(())
 }
