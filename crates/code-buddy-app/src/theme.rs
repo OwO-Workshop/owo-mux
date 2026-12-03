@@ -195,8 +195,6 @@ pub enum ResizeDividerMouseDownOutcome {
 /// Captured pointer anchor while dragging the Right Drawer left-edge resize handle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ActiveRightPanelDrag {
-    /// Active right-drawer tab at drag start, used as fallback when clamping non-finite inputs.
-    tab: RightDrawerTab,
     /// Horizontal window coordinate in logical pixels where the drag started.
     start_pointer_x_px: f32,
     /// Clamped logical drawer width in pixels at drag start.
@@ -226,7 +224,7 @@ impl RightPanelResizeState {
         self.active_drag.is_some()
     }
 
-    /// Computes the clamped logical drawer width for `tab` within `viewport_width_px`.
+    /// Computes the clamped logical unified right-drawer width within `viewport_width_px`.
     ///
     /// Clamps on read without mutating the remembered override so shrinking and re-expanding the
     /// window restores the user's chosen split-screen width automatically across both tabs.
@@ -264,7 +262,6 @@ impl RightPanelResizeState {
         }
         let start_width_px = self.resolved_width_px(tab, viewport_width_px, sidebar_width_px);
         self.active_drag = Some(ActiveRightPanelDrag {
-            tab,
             start_pointer_x_px: pointer_x_px,
             start_width_px,
         });
@@ -294,11 +291,11 @@ impl RightPanelResizeState {
             return false;
         }
         let previous_effective =
-            self.resolved_width_px(drag.tab, viewport_width_px, sidebar_width_px);
+            self.resolved_width_px(RightDrawerTab::Tickets, viewport_width_px, sidebar_width_px);
         let delta_px = drag.start_pointer_x_px - pointer_x_px;
         let next_width_px = clamp_right_drawer_width_px(
             drag.start_width_px + delta_px,
-            drag.tab,
+            RightDrawerTab::Tickets,
             viewport_width_px,
             sidebar_width_px,
         );
@@ -754,7 +751,7 @@ mod tests {
         assert_eq!(
             resize.handle_divider_mouse_down(
                 RightDrawerTab::Artifact,
-                904.0,
+                1064.0,
                 1,
                 DEFAULT_WINDOW_WIDTH_PX,
                 0.0,
@@ -766,7 +763,7 @@ mod tests {
         let half_split_width = DEFAULT_WINDOW_WIDTH_PX * 0.5;
         let drag_left_delta = half_split_width - ARTIFACT_PANEL_WIDTH_PX;
         assert!(resize.handle_mouse_move(
-            904.0 - drag_left_delta,
+            1064.0 - drag_left_delta,
             true,
             DEFAULT_WINDOW_WIDTH_PX,
             0.0,
@@ -809,7 +806,7 @@ mod tests {
         );
 
         assert!(resize.handle_mouse_move(
-            904.0 - drag_left_delta,
+            1064.0 - drag_left_delta,
             true,
             DEFAULT_WINDOW_WIDTH_PX,
             0.0,

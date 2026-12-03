@@ -239,7 +239,7 @@ pub struct CockpitShell {
     remote_artifact_cache: Option<Arc<RemoteArtifactCache>>,
     /// Monotonic generation tracker suppressing stale async remote SSH Artifact pulls.
     remote_artifact_fetch: RemoteArtifactFetchTracker,
-    /// Per-tab user-resized width overrides and active drag session for the unified right drawer.
+    /// Unified user-resized width override and active drag session for the right drawer.
     right_drawer_resize: RightPanelResizeState,
     /// Latest top-level runtime or startup error rendered in the Terminal Panel banner.
     last_error: Option<String>,
@@ -1229,7 +1229,7 @@ impl CockpitShell {
         Ok(())
     }
 
-    /// Resets Panel visibility to `LayoutPreset::Default`, expands the Left Sidebar, restores default right-drawer widths,
+    /// Resets Panel visibility to `LayoutPreset::Default`, expands the Left Sidebar, restores the default right-drawer width,
     /// invalidates the docked Artifact `WKWebView` host, persists `sessions.json`, and clears transient overlays and `last_error` (`RULE-027`).
     fn apply_reset_layout(&mut self, cx: &mut Context<Self>) -> Result<JsonValue, ControlError> {
         let layout = apply_default_layout_reset(&mut self.runtime, &mut self.sidebar_mode)?;
@@ -1243,7 +1243,7 @@ impl CockpitShell {
         Ok(layout)
     }
 
-    /// Restores the default Panel visibility layout, Expanded Sidebar mode, and right-drawer widths (`Cmd+Shift+0`).
+    /// Restores the default Panel visibility layout, Expanded Sidebar mode, and right-drawer width (`Cmd+Shift+0`).
     pub(crate) fn reset_panel_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = self.apply_reset_layout(cx) {
             self.last_error = Some(err.to_string());
