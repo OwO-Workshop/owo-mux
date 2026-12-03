@@ -3839,7 +3839,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Begins a right-drawer width drag on single-click or resets the active right-drawer tab width to default on double-click.
+    /// Begins a right-drawer width drag on single-click or resets the unified right-drawer width to default on double-click.
     pub(crate) fn handle_right_drawer_resize_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -8735,15 +8735,12 @@ impl Render for CockpitShell {
             window,
             cx,
         );
-        let artifact_right_inset_px = if active_right_tab == Some(RightDrawerTab::Artifact) {
-            self.right_drawer_resize.resolved_width_px(
-                RightDrawerTab::Artifact,
-                viewport_width_px,
-                sidebar_width_px,
-            )
-        } else {
-            0.0
-        };
+        let (right_drawer_width_px, artifact_right_inset_px) = resolve_right_drawer_layout_widths(
+            &self.right_drawer_resize,
+            active_right_tab,
+            viewport_width_px,
+            sidebar_width_px,
+        );
         let buddy_picker_overlay = active_buddy_picker.map(|picker| {
             render_buddy_character_picker(
                 controller,
@@ -8762,10 +8759,6 @@ impl Render for CockpitShell {
             )
         });
 
-        let right_drawer_width_px = active_right_tab.map(|tab| {
-            self.right_drawer_resize
-                .resolved_width_px(tab, viewport_width_px, sidebar_width_px)
-        });
         let modal_viewport = ZoomModalViewport {
             width_px: viewport_width_px,
             height_px: f32::from(viewport_size.height),
@@ -8902,31 +8895,29 @@ impl Render for CockpitShell {
                         el.child(render_ambient_sliver(&self.ambient_sliver, colors, cx))
                     }),
             )
-            .when_some(active_right_tab, |el, active_tab| {
-                let drawer_width_px = self.right_drawer_resize.resolved_width_px(
-                    active_tab,
-                    viewport_width_px,
-                    sidebar_width_px,
-                );
-                el.child(render_right_drawer(
-                    controller,
-                    RightDrawerProps {
-                        active_tab,
-                        width_px: drawer_width_px,
-                        is_resizing: is_resizing_right_drawer,
-                        tickets: &self.tickets,
-                        now_ms,
-                        artifact_list: ArtifactListProps {
-                            items: self.runtime.active_session_artifacts(),
-                            local_host_id: self.runtime.local_host_id(),
-                            loading_status: self.remote_artifact_fetch.in_flight_label(),
-                            error_message: self.artifact_panel.error_message(),
+            .when_some(
+                active_right_tab.zip(right_drawer_width_px),
+                |el, (active_tab, drawer_width_px)| {
+                    el.child(render_right_drawer(
+                        controller,
+                        RightDrawerProps {
+                            active_tab,
+                            width_px: drawer_width_px,
+                            is_resizing: is_resizing_right_drawer,
+                            tickets: &self.tickets,
+                            now_ms,
+                            artifact_list: ArtifactListProps {
+                                items: self.runtime.active_session_artifacts(),
+                                local_host_id: self.runtime.local_host_id(),
+                                loading_status: self.remote_artifact_fetch.in_flight_label(),
+                                error_message: self.artifact_panel.error_message(),
+                            },
                         },
-                    },
-                    colors,
-                    cx,
-                ))
-            })
+                        colors,
+                        cx,
+                    ))
+                },
+            )
             .when_some(buddy_picker_overlay, |el, picker| el.child(picker))
             .when_some(
                 self.terminal_selection.context_menu_for(active_session_id),
@@ -9922,6 +9913,23 @@ fn build_file_palette_items(
             },
         })
         .collect()
+}
+
+/// Resolves the active right-drawer width (`None` when collapsed) and the Artifact WebView right inset
+/// (`0.0` unless the `Artifact` tab is open) from a single shared width calculation (`RULE-027`).
+fn resolve_right_drawer_layout_widths(
+    resize: &RightPanelResizeState,
+    active_right_tab: Option<RightDrawerTab>,
+    viewport_width_px: f32,
+    sidebar_width_px: f32,
+) -> (Option<f32>, f32) {
+    let drawer_width_px = active_right_tab
+        .map(|tab| resize.resolved_width_px(tab, viewport_width_px, sidebar_width_px));
+    let artifact_right_inset_px = match (active_right_tab, drawer_width_px) {
+        (Some(RightDrawerTab::Artifact), Some(width_px)) => width_px,
+        _ => 0.0,
+    };
+    (drawer_width_px, artifact_right_inset_px)
 }
 
 #[cfg(test)]
@@ -11584,5 +11592,116 @@ mod tests {
             take_matching_indexed_persisted_remote(&mut pending, &mini, "%4"),
             None
         );
+    }
+
+    #[test]
+    fn cockpit_right_drawer_layout_widths_match_across_tickets_and_artifact_tabs()
+    -> Result<(), CoreError> {
+        let mut runtime = build_sim_runtime()?;
+        let mut resize = RightPanelResizeState::new();
+        let viewport_width = crate::theme::DEFAULT_WINDOW_WIDTH_PX;
+        let sidebar_width = crate::theme::SIDEBAR_WIDTH_PX;
+
+        assert_eq!(
+            resolve_right_drawer_layout_widths(&resize, None, viewport_width, sidebar_width),
+            (None, 0.0)
+        );
+
+        runtime.select_right_drawer_tab(RightDrawerTab::Tickets)?;
+        let tickets_default = resolve_right_drawer_layout_widths(
+            &resize,
+            runtime.controller().active_right_drawer_tab(),
+            viewport_width,
+            sidebar_width,
+        );
+        assert_eq!(
+            tickets_default,
+            (Some(crate::theme::TICKETS_PANEL_WIDTH_PX), 0.0)
+        );
+
+        runtime.select_right_drawer_tab(RightDrawerTab::Artifact)?;
+        let artifact_default = resolve_right_drawer_layout_widths(
+            &resize,
+            runtime.controller().active_right_drawer_tab(),
+            viewport_width,
+            sidebar_width,
+        );
+        assert_eq!(
+            artifact_default,
+            (
+                Some(crate::theme::TICKETS_PANEL_WIDTH_PX),
+                crate::theme::TICKETS_PANEL_WIDTH_PX,
+            )
+        );
+
+        assert_eq!(
+            resize.handle_divider_mouse_down(
+                RightDrawerTab::Tickets,
+                1064.0,
+                1,
+                viewport_width,
+                sidebar_width,
+            ),
+            ResizeDividerMouseDownOutcome::StartedDrag
+        );
+        assert!(resize.handle_mouse_move(964.0, true, viewport_width, sidebar_width));
+        assert!(resize.end_drag());
+        let expected_resized = crate::theme::TICKETS_PANEL_WIDTH_PX + 100.0;
+
+        runtime.select_right_drawer_tab(RightDrawerTab::Tickets)?;
+        assert_eq!(
+            resolve_right_drawer_layout_widths(
+                &resize,
+                runtime.controller().active_right_drawer_tab(),
+                viewport_width,
+                sidebar_width,
+            ),
+            (Some(expected_resized), 0.0)
+        );
+
+        runtime.select_right_drawer_tab(RightDrawerTab::Artifact)?;
+        assert_eq!(
+            resolve_right_drawer_layout_widths(
+                &resize,
+                runtime.controller().active_right_drawer_tab(),
+                viewport_width,
+                sidebar_width,
+            ),
+            (Some(expected_resized), expected_resized)
+        );
+
+        assert_eq!(
+            resize.handle_divider_mouse_down(
+                RightDrawerTab::Artifact,
+                964.0,
+                2,
+                viewport_width,
+                sidebar_width,
+            ),
+            ResizeDividerMouseDownOutcome::ResetToDefault
+        );
+        assert_eq!(
+            resolve_right_drawer_layout_widths(
+                &resize,
+                runtime.controller().active_right_drawer_tab(),
+                viewport_width,
+                sidebar_width,
+            ),
+            (
+                Some(crate::theme::TICKETS_PANEL_WIDTH_PX),
+                crate::theme::TICKETS_PANEL_WIDTH_PX,
+            )
+        );
+        runtime.select_right_drawer_tab(RightDrawerTab::Tickets)?;
+        assert_eq!(
+            resolve_right_drawer_layout_widths(
+                &resize,
+                runtime.controller().active_right_drawer_tab(),
+                viewport_width,
+                sidebar_width,
+            ),
+            (Some(crate::theme::TICKETS_PANEL_WIDTH_PX), 0.0)
+        );
+        Ok(())
     }
 }
