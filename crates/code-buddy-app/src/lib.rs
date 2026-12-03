@@ -211,6 +211,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                             shell.persist_sessions_on_quit();
                             shell.shutdown_sessions();
                             shell.shutdown_control_socket();
+                            shell.shutdown_keep_alive();
                             shell.cleanup_remote_artifact_cache();
                         })
                         .is_ok();
@@ -221,6 +222,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                             shell.persist_sessions_on_quit();
                             shell.shutdown_sessions();
                             shell.shutdown_control_socket();
+                            shell.shutdown_keep_alive();
                             shell.cleanup_remote_artifact_cache();
                         });
                     }

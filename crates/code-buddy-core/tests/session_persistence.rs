@@ -147,7 +147,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             active: true,
             tmux_pane_id: None,
         }],
-        sidebar_mode: SidebarMode::Hidden,
+        sidebar_mode: SidebarMode::Condensed,
     };
     save_sessions_state_atomic(&nested_path, &second_state)?;
     assert_eq!(load_sessions_state(&nested_path)?, Some(second_state));
@@ -444,7 +444,6 @@ fn sidebar_mode_wire_format_visibility_and_toggle_condensed_transitions() {
 
     assert_eq!(SidebarMode::Expanded.as_str(), "expanded");
     assert_eq!(SidebarMode::Condensed.as_str(), "condensed");
-    assert_eq!(SidebarMode::Hidden.as_str(), "hidden");
 
     assert_eq!(
         SidebarMode::from_wire_str("expanded"),
@@ -456,14 +455,14 @@ fn sidebar_mode_wire_format_visibility_and_toggle_condensed_transitions() {
     );
     assert_eq!(
         SidebarMode::from_wire_str("\thidden "),
-        Some(SidebarMode::Hidden)
+        Some(SidebarMode::Condensed)
+    );
+    assert_eq!(
+        SidebarMode::from_wire_str("HIDDEN"),
+        Some(SidebarMode::Condensed)
     );
     assert_eq!(SidebarMode::from_wire_str("unknown"), None);
     assert_eq!(SidebarMode::from_wire_str(""), None);
-
-    assert!(SidebarMode::Expanded.is_visible());
-    assert!(SidebarMode::Condensed.is_visible());
-    assert!(!SidebarMode::Hidden.is_visible());
 
     assert_eq!(
         SidebarMode::Expanded.toggle_condensed(),
@@ -473,20 +472,12 @@ fn sidebar_mode_wire_format_visibility_and_toggle_condensed_transitions() {
         SidebarMode::Condensed.toggle_condensed(),
         SidebarMode::Expanded
     );
-    assert_eq!(
-        SidebarMode::Hidden.toggle_condensed(),
-        SidebarMode::Expanded
-    );
 }
 
 #[test]
 fn parse_and_serialize_sessions_state_handles_sidebar_mode_compat_and_validation()
 -> Result<(), SessionPersistenceError> {
-    for mode in [
-        SidebarMode::Expanded,
-        SidebarMode::Condensed,
-        SidebarMode::Hidden,
-    ] {
+    for mode in [SidebarMode::Expanded, SidebarMode::Condensed] {
         let state = PersistedSessionsState::default().with_sidebar_mode(mode);
         let encoded = serialize_sessions_state(&state);
         assert!(
@@ -507,6 +498,14 @@ fn parse_and_serialize_sessions_state_handles_sidebar_mode_compat_and_validation
     let trimmed_mode =
         parse_sessions_state(r#"{"version":1,"sessions":[],"sidebar_mode":"  condensed  "}"#)?;
     assert_eq!(trimmed_mode.sidebar_mode, SidebarMode::Condensed);
+
+    let legacy_hidden_mode =
+        parse_sessions_state(r#"{"version":1,"sessions":[],"sidebar_mode":"\thidden "}"#)?;
+    assert_eq!(legacy_hidden_mode.sidebar_mode, SidebarMode::Condensed);
+    assert_eq!(
+        SidebarMode::from_wire_str("hidden"),
+        Some(SidebarMode::Condensed)
+    );
 
     let unknown_future_mode =
         parse_sessions_state(r#"{"version":1,"sessions":[],"sidebar_mode":"floating"}"#)?;

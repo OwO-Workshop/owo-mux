@@ -29,5 +29,5 @@ A reviewable output produced by an agent—either a live URL or a local HTML fil
 _Avoid_: Preview, report, attachment
 
 **Keep Alive**:
-The workspace toggle that prevents idle macOS sleep on the local Host and surfaces which remote-Host Sessions persist independently when the laptop lid closes.
+The always-on workspace power assertion that prevents idle macOS sleep on the local Host and surfaces which remote-Host Sessions persist independently when the laptop lid closes.
 _Avoid_: Caffeine, awake mode, lock

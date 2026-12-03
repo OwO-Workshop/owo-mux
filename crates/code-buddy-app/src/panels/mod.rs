@@ -6,7 +6,7 @@ mod sidebar;
 mod tickets;
 
 use code_buddy_core::{
-    CockpitController, ContextUsageLevel, PanelSlot, RightDrawerTab, SessionStatus, ThemeColors,
+    CockpitController, ContextUsageLevel, RightDrawerTab, SessionStatus, ThemeColors,
 };
 use gpui::{
     AnyView, App, Context, CursorStyle, FontWeight, MouseButton, Render, SharedString, Window, div,
@@ -22,9 +22,8 @@ pub(crate) use artifact_webview::{
 };
 pub(crate) use buddies_sliver::{
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
-    KeepAlivePanelProps, active_builtin_icon_for_session, apply_buddy_picker_sprite,
-    render_buddy_character_picker, render_keep_alive_popover, resolve_icon_sprite_source,
-    select_buddy_picker_pack, toggle_buddy_character_picker,
+    active_builtin_icon_for_session, apply_buddy_picker_sprite, render_buddy_character_picker,
+    resolve_icon_sprite_source, select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 pub(crate) use command_palette::{CommandPaletteState, render_command_palette};
 pub(crate) use sidebar::render_sidebar_panel;
@@ -88,90 +87,6 @@ pub(crate) fn simple_tooltip_builder(
         let label = text.clone();
         cx.new(|_cx| SimpleTooltip::new(label, colors)).into()
     }
-}
-
-/// Pure view projection for the slim top-left restore chip shown while the Left Sessions Sidebar is minimized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SidebarRestoreChipState {
-    /// Number of background Sessions currently flagged with unread `NeedsAttention`.
-    pub(crate) unread_attention_count: usize,
-}
-
-impl SidebarRestoreChipState {
-    /// Projects restore-chip state from `controller`, returning `None` while the Left Sidebar is visible.
-    pub(crate) fn from_controller(controller: &CockpitController) -> Option<Self> {
-        if controller.is_panel_visible(PanelSlot::Sidebar) {
-            return None;
-        }
-        Some(Self {
-            unread_attention_count: controller.unread_attention_count(),
-        })
-    }
-
-    /// Returns whether the minimized restore chip should display an unread attention count badge.
-    pub(crate) const fn has_attention_badge(self) -> bool {
-        self.unread_attention_count > 0
-    }
-}
-
-/// Renders the slim floating top-left restore chip (`»` + optional `NeedsAttention` badge) when the Sessions Sidebar is hidden.
-pub(crate) fn render_sidebar_restore_chip(
-    state: SidebarRestoreChipState,
-    colors: ThemeColors,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
-    let has_attention = state.has_attention_badge();
-    div()
-        .id("sidebar-restore-chip")
-        .occlude()
-        .absolute()
-        .top_2()
-        .left_2()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .cursor_pointer()
-        .bg(rgb(colors.bg_panel))
-        .border_1()
-        .border_color(if has_attention {
-            rgb(colors.status_attention)
-        } else {
-            rgb(colors.border_subtle)
-        })
-        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-        .tooltip(simple_tooltip_builder("Show Sidebar (⌘\\)", colors))
-        .shadow_md()
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|shell, _, window, cx| {
-                cx.stop_propagation();
-                shell.toggle_sidebar_panel(window, cx);
-            }),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(colors.text_primary))
-                .child("»"),
-        )
-        .when(has_attention, |el| {
-            el.child(
-                div()
-                    .id("sidebar-restore-attention-badge")
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(rgb(colors.status_attention))
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(colors.bg_window))
-                    .child(format!("{}", state.unread_attention_count)),
-            )
-        })
 }
 
 /// Maps a `SessionStatus` to its corresponding RGB hex color from `ThemeColors`.

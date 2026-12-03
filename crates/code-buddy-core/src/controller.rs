@@ -532,13 +532,20 @@ impl CockpitController {
 
     /// Explicitly sets a Panel slot's visibility and returns the applied state.
     ///
-    /// The center `PanelSlot::Terminal` stays visible so the cockpit always keeps an active terminal surface.
+    /// Both `PanelSlot::Terminal` and `PanelSlot::Sidebar` stay visible so the cockpit always keeps
+    /// an active terminal surface and a reachable Left Sessions Sidebar (`Expanded` or `Condensed`).
     /// `PanelSlot::Tickets` and `PanelSlot::Artifact` are mutually exclusive tabs inside the unified right drawer.
     pub fn set_panel_visible(&mut self, slot: PanelSlot, visible: bool) -> Result<bool, CoreError> {
         if slot == PanelSlot::Terminal && !visible {
             return Err(CoreError::backend(
                 "set panel visibility",
                 "center Terminal Panel cannot be hidden",
+            ));
+        }
+        if slot == PanelSlot::Sidebar && !visible {
+            return Err(CoreError::backend(
+                "set panel visibility",
+                "Left Sessions Sidebar cannot be hidden",
             ));
         }
         let panel = self.find_panel_mut(slot)?;

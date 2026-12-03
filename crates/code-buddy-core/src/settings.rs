@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::icon_packs::IconPackId;
 use crate::json::{JsonValue, parse_json};
-use crate::session_persistence::write_text_file_atomic;
+use crate::session_persistence::{SidebarMode, write_text_file_atomic};
 use crate::theme::{ThemePreset, format_hex_rgb_color, parse_hex_rgb_color};
 
 /// Relative path under `$HOME` for the persisted application settings file on macOS.
@@ -23,20 +23,17 @@ pub enum DefaultSidebarMode {
     Expanded,
     /// Compact icon-only Sessions rail mode.
     Condensed,
-    /// Left Sessions Sidebar hidden on startup (restorable via the floating chip or `Cmd+\`).
-    Hidden,
 }
 
 impl DefaultSidebarMode {
     /// Canonical ordered list of all selectable default Sidebar modes.
-    pub const ALL: [Self; 3] = [Self::Expanded, Self::Condensed, Self::Hidden];
+    pub const ALL: [Self; 2] = [Self::Expanded, Self::Condensed];
 
     /// Stable lowercase wire identifier persisted in `settings.json`.
     pub const fn slug(self) -> &'static str {
         match self {
             Self::Expanded => "expanded",
             Self::Condensed => "condensed",
-            Self::Hidden => "hidden",
         }
     }
 
@@ -45,26 +42,24 @@ impl DefaultSidebarMode {
         match self {
             Self::Expanded => "Expanded",
             Self::Condensed => "Condensed",
-            Self::Hidden => "Hidden",
         }
     }
 
-    /// Returns whether the Left Sessions Sidebar panel is visible under this mode.
-    pub const fn is_sidebar_visible(self) -> bool {
+    /// Converts this default preference into the corresponding runtime `SidebarMode`.
+    pub const fn to_sidebar_mode(self) -> SidebarMode {
         match self {
-            Self::Expanded | Self::Condensed => true,
-            Self::Hidden => false,
+            Self::Expanded => SidebarMode::Expanded,
+            Self::Condensed => SidebarMode::Condensed,
         }
     }
 
-    /// Parses a case-insensitive persisted Sidebar mode identifier.
+    /// Parses a case-insensitive persisted Sidebar mode identifier, migrating legacy `"hidden"` to `Condensed`.
     pub fn parse(raw: &str) -> Result<Self, SettingsPersistenceError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "expanded" => Ok(Self::Expanded),
-            "condensed" => Ok(Self::Condensed),
-            "hidden" => Ok(Self::Hidden),
+            "condensed" | "hidden" => Ok(Self::Condensed),
             _ => Err(SettingsPersistenceError::Parse(format!(
-                "unknown default_sidebar_mode `{raw}` (expected expanded, condensed, or hidden)"
+                "unknown default_sidebar_mode `{raw}` (expected expanded or condensed)"
             ))),
         }
     }
@@ -81,7 +76,7 @@ pub struct AppSettings {
     pub attention_color: Option<u32>,
     /// Whether inline animated Buddy sprites are displayed beside Sidebar Session rows.
     pub show_inline_buddies: bool,
-    /// Preferred initial Left Sessions Sidebar display mode (`Expanded`, `Condensed`, or `Hidden`).
+    /// Preferred initial Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
     pub default_sidebar_mode: DefaultSidebarMode,
 }
 

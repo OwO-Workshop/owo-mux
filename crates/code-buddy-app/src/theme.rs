@@ -48,7 +48,7 @@ pub const ATTENTION_PULSE_MIN_OPACITY: f32 = 0.35;
 pub const ATTENTION_PULSE_MAX_OPACITY: f32 = 1.0;
 /// Dimmed opacity applied to `Stopped` Sidebar status indicators (0.55 recedes finished Sessions without losing legibility).
 pub const STOPPED_RING_OPACITY: f32 = 0.55;
-/// Diameter of live status dots inside Keep Alive footer controls (7 px balances `text_xs` 12 px button labels).
+/// Diameter of live status dots inside Sidebar footer controls (7 px balances `text_xs` 12 px button labels).
 pub const KEEP_ALIVE_STATUS_DOT_PX: f32 = 7.0;
 /// Width of the right-click terminal Copy/Paste context menu in logical pixels (160 px fits "Copy ⌘C" / "Paste ⌘V" with comfortable padding).
 pub const TERMINAL_CONTEXT_MENU_WIDTH_PX: f32 = 160.0;
@@ -135,7 +135,6 @@ pub const fn sidebar_width_px(mode: SidebarMode) -> f32 {
     match mode {
         SidebarMode::Expanded => SIDEBAR_WIDTH_PX,
         SidebarMode::Condensed => SIDEBAR_CONDENSED_WIDTH_PX,
-        SidebarMode::Hidden => 0.0,
     }
 }
 
@@ -462,13 +461,12 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_width_px_maps_all_three_sidebar_modes() {
+    fn sidebar_width_px_maps_expanded_and_condensed_sidebar_modes() {
         assert_eq!(SIDEBAR_WIDTH_PX, 264.0);
         assert_eq!(SIDEBAR_CONDENSED_WIDTH_PX, 60.0);
         assert_eq!(SIDEBAR_CONDENSED_TILE_SIZE_PX, 44.0);
         assert_eq!(sidebar_width_px(SidebarMode::Expanded), 264.0);
         assert_eq!(sidebar_width_px(SidebarMode::Condensed), 60.0);
-        assert_eq!(sidebar_width_px(SidebarMode::Hidden), 0.0);
         assert_eq!(sanitize_sidebar_width_px(SIDEBAR_WIDTH_PX), 264.0);
         assert_eq!(sanitize_sidebar_width_px(SIDEBAR_CONDENSED_WIDTH_PX), 60.0);
         for invalid in [0.0, -0.0, -10.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {

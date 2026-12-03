@@ -159,7 +159,7 @@ pub struct SettingsSnapshot {
     pub theme_colors: ThemeColors,
     /// Whether inline Sidebar Buddy sprites are currently visible.
     pub show_inline_buddies: bool,
-    /// Persisted preferred Left Sessions Sidebar mode (`Expanded`, `Condensed`, or `Hidden`).
+    /// Persisted preferred Left Sessions Sidebar mode (`Expanded` or `Condensed`).
     pub default_sidebar_mode: DefaultSidebarMode,
     /// Count of live Sessions currently carrying an explicit Buddy sprite override.
     pub session_override_count: usize,
@@ -177,10 +177,7 @@ where
 {
     buddies.set_active_pack(settings.icon_pack);
     runtime.set_panel_visible(PanelSlot::BuddiesSliver, settings.show_inline_buddies)?;
-    runtime.set_panel_visible(
-        PanelSlot::Sidebar,
-        settings.default_sidebar_mode.is_sidebar_visible(),
-    )?;
+    runtime.set_panel_visible(PanelSlot::Sidebar, true)?;
     Ok((
         settings.theme_preset,
         ThemeColors::resolve(settings.theme_preset, settings.attention_color),
