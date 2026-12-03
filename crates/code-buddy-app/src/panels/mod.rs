@@ -28,8 +28,8 @@ pub(crate) use buddies_sliver::{
 pub(crate) use command_palette::{CommandPaletteState, render_command_palette};
 pub(crate) use sidebar::render_sidebar_panel;
 pub(crate) use tickets::{
-    KanbanModalState, KanbanModalViewport, TicketsPanelState, render_tickets_kanban_modal,
-    render_tickets_tab_content,
+    TicketDetailModalState, TicketsPanelState, ZoomModalState, ZoomModalViewport,
+    render_ticket_detail_modal, render_tickets_kanban_modal, render_tickets_tab_content,
 };
 
 /// Diameter in logical pixels of the status indicator dot on right-drawer tab pills (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).

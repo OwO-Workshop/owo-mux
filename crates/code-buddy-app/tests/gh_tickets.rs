@@ -90,6 +90,9 @@ const GH_SLURPED_ISSUES_FIXTURE: &str = r#"[
       "state": "open",
       "html_url": "https://github.com/constdecimalserrno/code-buddy/issues/15",
       "body": "Part of #10\nDetails with \"quotes\" and \\backslash.",
+      "updated_at": "2026-12-02T17:15:30Z",
+      "user": {"login": "constdecimalserrno"},
+      "comments": 7,
       "labels": [{"name": "ready-for-agent"}, {"name": "runbook:03-implement"}],
       "assignees": [{"login": "constdecimalserrno"}],
       "parent_issue_url": "https://api.github.com/repos/constdecimalserrno/code-buddy/issues/10",
@@ -102,6 +105,9 @@ const GH_SLURPED_ISSUES_FIXTURE: &str = r#"[
       "state": "open",
       "html_url": "https://github.com/constdecimalserrno/code-buddy/issues/18",
       "body": "Blocked by: #12, #15",
+      "updated_at": "   ",
+      "user": null,
+      "comments": 0,
       "labels": [{"name": "ready-for-agent"}],
       "assignees": [],
       "parent_issue_url": null,
@@ -146,6 +152,9 @@ fn gh_issues_json_parser_handles_slurp_dedup_surrogates_and_rejects_invalid_json
     assert_eq!(t15.open_blocker_count, 0);
     assert!(t15.is_ready_for_agent());
     assert_eq!(t15.assignees, vec!["constdecimalserrno".to_string()]);
+    assert_eq!(t15.updated_at.as_deref(), Some("2026-12-02T17:15:30Z"));
+    assert_eq!(t15.author.as_deref(), Some("constdecimalserrno"));
+    assert_eq!(t15.comment_count, 7);
     assert!(t15.body.contains("\"quotes\""));
 
     let t18 = &tickets[1];
@@ -153,6 +162,9 @@ fn gh_issues_json_parser_handles_slurp_dedup_surrogates_and_rejects_invalid_json
     assert_eq!(t18.open_blocker_count, 4);
     assert_eq!(t18.blocked_by_numbers, vec![12, 15]);
     assert_eq!(t18.parent_number, None);
+    assert_eq!(t18.updated_at, None);
+    assert_eq!(t18.author, None);
+    assert_eq!(t18.comment_count, 0);
 
     for bad_json in [
         "",

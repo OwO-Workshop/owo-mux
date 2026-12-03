@@ -7,8 +7,9 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 use crate::controller::CockpitController;
-use crate::domain::{HostId, SessionId, SessionStatus, Ticket, TicketId, TicketState};
+use crate::domain::{HostId, Session, SessionId, SessionStatus, Ticket, TicketId, TicketState};
 use crate::error::CoreError;
+use crate::selection::is_safe_openable_url;
 
 /// Default Host alias used by the 1-click worktree Dispatch launcher when config omits one.
 pub const DEFAULT_DISPATCH_HOST: &str = "mini";
@@ -33,6 +34,26 @@ pub const NEEDS_TRIAGE_LABEL: &str = "needs-triage";
 
 /// Canonical label marking a Ticket waiting on reporter clarification (`docs/agents/triage-labels.md`).
 pub const NEEDS_INFO_LABEL: &str = "needs-info";
+
+/// Total number of canonical Ticket Runbook steps (`runbook:01-plan` through `runbook:13-human-review`).
+pub const RUNBOOK_TOTAL_STEPS: u8 = 13;
+
+/// Canonical fallback step names for `runbook:01` through `runbook:13` when a label omits its slug suffix.
+const RUNBOOK_CANONICAL_STEP_NAMES: [&str; 13] = [
+    "Plan",
+    "Workspace",
+    "Implement",
+    "Reviews",
+    "Cleanup",
+    "Test",
+    "PR",
+    "Sign Off",
+    "Deploy",
+    "Monitor",
+    "Teardown",
+    "Comment Cleanup",
+    "Human Review",
+];
 
 /// Maximum length of the slugified title suffix in `cb/<n>-<slug>` worktree branches.
 pub const MAX_BRANCH_SLUG_LEN: usize = 48;
@@ -569,9 +590,22 @@ pub struct TicketRecord {
     pub sub_issue_completed: u32,
     pub open_blocker_count: u32,
     pub blocked_by_numbers: Vec<u64>,
+    pub updated_at: Option<String>,
+    pub author: Option<String>,
+    pub comment_count: u32,
 }
 
 impl TicketRecord {
+    /// Returns the trimmed Ticket title, falling back to `"Ticket #<number>"` when empty or whitespace-only (`RULE-027`).
+    pub fn display_title(&self) -> String {
+        let trimmed = self.title.trim();
+        if trimmed.is_empty() {
+            format!("Ticket #{}", self.number)
+        } else {
+            trimmed.to_string()
+        }
+    }
+
     /// Returns whether the Ticket carries `label` (ASCII case-insensitive).
     pub fn has_label(&self, label: &str) -> bool {
         self.labels
@@ -728,6 +762,15 @@ fn collect_open_blocker_numbers(
     blockers.sort_unstable();
     blockers.dedup();
     blockers
+}
+
+/// Returns sorted, deduplicated open upstream blocker issue numbers for `record` resolved against `all_records`, excluding self-references (`RULE-027`).
+pub fn resolve_open_blocker_numbers(
+    record: &TicketRecord,
+    all_records: &[TicketRecord],
+) -> Vec<u64> {
+    let open_numbers_by_repo = collect_open_numbers_by_repo(all_records);
+    collect_open_blocker_numbers(record, &open_numbers_by_repo)
 }
 
 /// Computes effective active blocker count from native GitHub count or open fallback references (`RULE-027`).
@@ -1794,6 +1837,280 @@ pub fn build_agent_invocation(agent_command: &str, initial_prompt: &str) -> Vec<
         "agy" => vec!["-i".to_string(), initial_prompt.to_string()],
         "zsh" | "bash" | "sh" | "fish" => Vec::new(),
         _ => vec![initial_prompt.to_string()],
+    }
+}
+
+/// Replaces control characters with spaces and collapses consecutive whitespace into a single space for single-line prompts (`RULE-027`).
+fn sanitize_single_line_text(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut previous_was_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !previous_was_space {
+                cleaned.push(' ');
+                previous_was_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            previous_was_space = false;
+        }
+    }
+    if cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    cleaned
+}
+
+/// Builds a sanitized single-line driver prompt instructing the active Session to spin up a sub-agent for `record` with `/ticket-runbook`.
+pub fn build_ticket_dispatch_prompt(record: &TicketRecord) -> String {
+    let clean_title = sanitize_single_line_text(&record.display_title());
+    let clean_url = sanitize_single_line_text(&record.url);
+    if !clean_url.is_empty() && is_safe_openable_url(&clean_url) {
+        format!(
+            "We're spinning up a sub-agent to work ticket #{} ({clean_title}) end-to-end with /ticket-runbook ({clean_url}).",
+            record.number
+        )
+    } else {
+        format!(
+            "We're spinning up a sub-agent to work ticket #{} ({clean_title}) in {} end-to-end with /ticket-runbook.",
+            record.number, record.repository
+        )
+    }
+}
+
+/// High-level lifecycle stage tone projected for a Ticket Detail status bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketStageTone {
+    /// Ticket is closed.
+    Closed,
+    /// Ticket is linked to a live Session in `Error` state.
+    Error,
+    /// Ticket requires human attention (linked `NeedsAttention` Session or human-triage label).
+    Attention,
+    /// Ticket has open upstream blockers.
+    Blocked,
+    /// Ticket is actively linked to a `Running` or `Stopped` Session.
+    Active,
+    /// Ticket is unblocked and tagged `ready-for-agent`.
+    Ready,
+    /// Ticket is open and unblocked on the Frontier without triage escalation.
+    Open,
+}
+
+/// Parsed `runbook:<NN>-<slug>` step label metadata for Ticket Detail progress visualization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunbookStepProgress {
+    /// 1-based step index clamped to `1..=RUNBOOK_TOTAL_STEPS`.
+    pub step_number: u8,
+    /// Total steps in the canonical runbook (`RUNBOOK_TOTAL_STEPS`, 13).
+    pub total_steps: u8,
+    /// Human-readable step label (for example `"Implement"`, `"PR"`, or `"Human Review"`).
+    pub step_label: String,
+    /// Normalized progress fraction `step_number / total_steps` in `0.0..=1.0`.
+    pub progress_fraction: f32,
+}
+
+/// Sub-issue completion summary projected for the Ticket Detail status bar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubIssueProgress {
+    /// Completed sub-issues count, clamped to `total`.
+    pub completed: u32,
+    /// Total sub-issues count (always positive when present).
+    pub total: u32,
+    /// Clamped completion fraction `completed / total` in `0.0..=1.0`.
+    pub progress_fraction: f32,
+}
+
+/// Pure structured status bar projection rendered in the Ticket Detail zoom modal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TicketStatusBarView {
+    /// Visual tone for the primary stage badge and status accent.
+    pub stage_tone: TicketStageTone,
+    /// Concise primary stage badge text (`Active · Running`, `Ready for Agent`, `Blocked (2)`, etc.).
+    pub stage_label: String,
+    /// Effective active blocker count resolved consistently with Drawer and Kanban (`RULE-027`).
+    pub active_blocker_count: u32,
+    /// Sorted, deduplicated open upstream blocker issue numbers resolved against known open Tickets.
+    pub open_blocker_numbers: Vec<u64>,
+    /// Optional parsed `runbook:01-*`..`runbook:13-*` progress step.
+    pub runbook_step: Option<RunbookStepProgress>,
+    /// Optional sub-issue completion progress when `record.sub_issue_total > 0`.
+    pub sub_issues: Option<SubIssueProgress>,
+    /// Compact human-readable updated timestamp summary (for example `"Updated 2026-12-02 17:15 UTC"`).
+    pub updated_summary: Option<String>,
+}
+
+/// Formats a hyphen/underscore-delimited runbook step slug into concise Title Case (`"pr"` -> `"PR"`).
+fn format_runbook_step_slug(slug: &str, fallback: &str) -> String {
+    let mut words = Vec::new();
+    for raw_word in slug.split(['-', '_']) {
+        let trimmed = raw_word.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("pr") {
+            words.push("PR".to_string());
+        } else {
+            let mut chars = trimmed.chars();
+            if let Some(first) = chars.next() {
+                let mut formatted = String::new();
+                for upper in first.to_uppercase() {
+                    formatted.push(upper);
+                }
+                for rest in chars {
+                    for lower in rest.to_lowercase() {
+                        formatted.push(lower);
+                    }
+                }
+                words.push(formatted);
+            }
+        }
+    }
+    if words.is_empty() {
+        fallback.to_string()
+    } else {
+        words.join(" ")
+    }
+}
+
+/// Parses a `runbook:<NN>-<slug>` label (`01`..`13`, ASCII case-insensitive) into structured progress metadata.
+pub fn parse_runbook_step_label(label: &str) -> Option<RunbookStepProgress> {
+    let trimmed = label.trim();
+    let prefix_len = "runbook:".len();
+    if trimmed.len() <= prefix_len
+        || !trimmed
+            .as_bytes()
+            .get(..prefix_len)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"runbook:"))
+    {
+        return None;
+    }
+    let after_prefix = &trimmed[prefix_len..];
+    let digits_len = after_prefix.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 || digits_len > 2 {
+        return None;
+    }
+    let step_number = after_prefix[..digits_len].parse::<u8>().ok()?;
+    if step_number == 0 || step_number > RUNBOOK_TOTAL_STEPS {
+        return None;
+    }
+    let remainder = &after_prefix[digits_len..];
+    let slug = if remainder.is_empty() {
+        ""
+    } else {
+        remainder.strip_prefix('-')?
+    };
+    let canonical_name = RUNBOOK_CANONICAL_STEP_NAMES
+        .get(usize::from(step_number - 1))
+        .copied()
+        .unwrap_or("Step");
+    let step_label = format_runbook_step_slug(slug, canonical_name);
+    let progress_fraction =
+        (f32::from(step_number) / f32::from(RUNBOOK_TOTAL_STEPS)).clamp(0.0, 1.0);
+    Some(RunbookStepProgress {
+        step_number,
+        total_steps: RUNBOOK_TOTAL_STEPS,
+        step_label,
+        progress_fraction,
+    })
+}
+
+/// Formats an optional GitHub ISO-8601 `updated_at` timestamp into a compact single-line summary.
+fn format_ticket_updated_summary(raw: Option<&str>) -> Option<String> {
+    let cleaned = sanitize_single_line_text(raw?);
+    if cleaned.is_empty() {
+        return None;
+    }
+    if let Some((date_part, time_part)) = cleaned.split_once('T')
+        && date_part.len() == 10
+        && date_part.is_ascii()
+        && let Some(hhmm) = time_part.get(..5)
+    {
+        let bytes = hhmm.as_bytes();
+        if bytes[0].is_ascii_digit()
+            && bytes[1].is_ascii_digit()
+            && bytes[2] == b':'
+            && bytes[3].is_ascii_digit()
+            && bytes[4].is_ascii_digit()
+        {
+            let suffix = if time_part.ends_with('Z') || time_part.ends_with('z') {
+                " UTC"
+            } else {
+                ""
+            };
+            return Some(format!("Updated {date_part} {hhmm}{suffix}"));
+        }
+    }
+    Some(format!("Updated {cleaned}"))
+}
+
+/// Projects `record` and its optional `linked_session` into a structured `TicketStatusBarView` for the Ticket Detail modal,
+/// resolving fallback `blocked_by_numbers` against open issues in `all_records` identically to Drawer and Kanban (`RULE-027`).
+pub fn project_ticket_status_bar(
+    record: &TicketRecord,
+    linked_session: Option<&Session>,
+    all_records: &[TicketRecord],
+) -> TicketStatusBarView {
+    let open_blocker_numbers = resolve_open_blocker_numbers(record, all_records);
+    let active_blocker_count = effective_active_blocker_count(record, open_blocker_numbers.len());
+
+    let (stage_tone, stage_label) = if !record.is_open {
+        (TicketStageTone::Closed, "Closed".to_string())
+    } else if let Some(session) = linked_session {
+        match session.status {
+            SessionStatus::Error => (TicketStageTone::Error, "Session Error".to_string()),
+            SessionStatus::NeedsAttention => {
+                (TicketStageTone::Attention, "Needs Attention".to_string())
+            }
+            SessionStatus::Running => (TicketStageTone::Active, "Active · Running".to_string()),
+            SessionStatus::Stopped => (TicketStageTone::Active, "Active · Stopped".to_string()),
+        }
+    } else if active_blocker_count > 0 {
+        (
+            TicketStageTone::Blocked,
+            format!("Blocked ({active_blocker_count})"),
+        )
+    } else if record.has_label(READY_FOR_HUMAN_LABEL) {
+        (TicketStageTone::Attention, "Ready for Human".to_string())
+    } else if record.has_label(NEEDS_TRIAGE_LABEL) {
+        (TicketStageTone::Attention, "Needs Triage".to_string())
+    } else if record.has_label(NEEDS_INFO_LABEL) {
+        (TicketStageTone::Attention, "Needs Info".to_string())
+    } else if record.is_ready_for_agent() {
+        (TicketStageTone::Ready, "Ready for Agent".to_string())
+    } else {
+        (TicketStageTone::Open, "Frontier".to_string())
+    };
+
+    let runbook_step = record
+        .labels
+        .iter()
+        .filter_map(|label| parse_runbook_step_label(label))
+        .max_by_key(|step| step.step_number);
+
+    let sub_issues = if record.sub_issue_total > 0 {
+        let completed = record.sub_issue_completed.min(record.sub_issue_total);
+        let progress_fraction =
+            ((completed as f32) / (record.sub_issue_total as f32)).clamp(0.0, 1.0);
+        Some(SubIssueProgress {
+            completed,
+            total: record.sub_issue_total,
+            progress_fraction,
+        })
+    } else {
+        None
+    };
+
+    let updated_summary = format_ticket_updated_summary(record.updated_at.as_deref());
+
+    TicketStatusBarView {
+        stage_tone,
+        stage_label,
+        active_blocker_count,
+        open_blocker_numbers,
+        runbook_step,
+        sub_issues,
+        updated_summary,
     }
 }
 
