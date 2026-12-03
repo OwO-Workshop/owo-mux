@@ -429,9 +429,13 @@ fn detector_silence_debounce_recovery_post_enter_grace_and_idle_shell_guards() {
         SessionStatus::NeedsAttention
     );
 
-    assert_eq!(detector.on_output_bytes(64, 6_000), SessionStatus::Running);
+    let resumed_at = 1_000 + SILENCE_DEBOUNCE_MS + 1_500;
+    assert_eq!(
+        detector.on_output_bytes(64, resumed_at),
+        SessionStatus::Running
+    );
 
-    let enter_at = 10_000;
+    let enter_at = resumed_at + 4_000;
     assert_eq!(
         detector.on_user_input(b"\r", enter_at),
         SessionStatus::Running
@@ -450,7 +454,7 @@ fn detector_silence_debounce_recovery_post_enter_grace_and_idle_shell_guards() {
             SessionProcessLiveness {
                 foreground_job_active: false,
             },
-            40_000,
+            enter_at + POST_ENTER_GRACE_MS + 10_000,
         ),
         SessionStatus::Stopped
     );
@@ -729,4 +733,313 @@ fn osc_signal_scanner_matches_byte_by_byte_across_chunk_boundaries_and_caps() {
             "OscSignalScanner diverged at chunk_size={chunk_size}"
         );
     }
+}
+
+#[test]
+fn detector_keeps_silent_build_running_past_30s_and_recovers_from_small_output() {
+    let mut detector = SessionStateDetector::new(true);
+    assert_eq!(
+        detector.on_process_liveness(
+            SessionProcessLiveness {
+                foreground_job_active: true,
+            },
+            1_000,
+        ),
+        SessionStatus::Running
+    );
+    assert_eq!(detector.on_output_bytes(64, 1_000), SessionStatus::Running);
+
+    assert_eq!(detector.on_tick(1_000 + 3_500), SessionStatus::Running);
+    assert_eq!(detector.on_tick(1_000 + 15_000), SessionStatus::Running);
+    assert_eq!(detector.on_tick(1_000 + 30_000), SessionStatus::Running);
+    assert_eq!(
+        detector.on_tick(1_000 + SILENCE_DEBOUNCE_MS - 1),
+        SessionStatus::Running
+    );
+    assert_eq!(
+        detector.on_tick(1_000 + SILENCE_DEBOUNCE_MS),
+        SessionStatus::NeedsAttention
+    );
+
+    assert_eq!(
+        detector.on_output_bytes(3, 1_000 + SILENCE_DEBOUNCE_MS + 500),
+        SessionStatus::Running
+    );
+
+    let mut background = SessionStateDetector::new(false);
+    assert_eq!(
+        background.on_process_liveness(
+            SessionProcessLiveness {
+                foreground_job_active: true,
+            },
+            1_000,
+        ),
+        SessionStatus::Running
+    );
+    assert_eq!(
+        background.on_terminal_event(&TerminalEvent::Bell, 2_000),
+        SessionStatus::NeedsAttention
+    );
+    assert_eq!(
+        background.on_output_bytes(3, 2_500),
+        SessionStatus::NeedsAttention
+    );
+}
+
+#[test]
+fn detector_active_subagents_via_osc_7501_keeps_session_running_until_zero() {
+    let mut detector = SessionStateDetector::new(false);
+    assert_eq!(
+        detector.on_process_liveness(
+            SessionProcessLiveness {
+                foreground_job_active: true,
+            },
+            1_000,
+        ),
+        SessionStatus::Running
+    );
+    assert_eq!(
+        detector.on_terminal_event(
+            &TerminalEvent::SessionTelemetry(code_buddy_core::SessionTelemetry {
+                context_used_percent: Some(32),
+                active_subagents: Some(2),
+            }),
+            1_500,
+        ),
+        SessionStatus::Running
+    );
+    assert_eq!(detector.next_tick_deadline_ms(), None);
+    assert_eq!(
+        detector.on_tick(1_500 + SILENCE_DEBOUNCE_MS + 60_000),
+        SessionStatus::Running
+    );
+    assert_eq!(
+        detector.on_terminal_event(&TerminalEvent::Bell, 2_000),
+        SessionStatus::Running
+    );
+    assert_eq!(
+        detector.on_terminal_event(
+            &TerminalEvent::DesktopNotification {
+                title: "Agent".into(),
+                body: "Subagent finished".into(),
+            },
+            2_500,
+        ),
+        SessionStatus::Running
+    );
+    assert_eq!(
+        detector.on_terminal_event(
+            &TerminalEvent::ProgramStatus(ProgramStatusEvent {
+                state: ProgramStatusState::Idle,
+                kind: None,
+                progress: None,
+                message: None,
+            }),
+            3_000,
+        ),
+        SessionStatus::Running
+    );
+    assert_eq!(
+        detector.on_terminal_event(
+            &TerminalEvent::ProgramStatus(ProgramStatusEvent {
+                state: ProgramStatusState::Done,
+                kind: None,
+                progress: None,
+                message: None,
+            }),
+            3_500,
+        ),
+        SessionStatus::Running
+    );
+    assert_eq!(
+        detector.on_terminal_event(
+            &TerminalEvent::SessionTelemetry(code_buddy_core::SessionTelemetry {
+                context_used_percent: Some(35),
+                active_subagents: Some(0),
+            }),
+            4_000,
+        ),
+        SessionStatus::NeedsAttention
+    );
+
+    assert_eq!(
+        detector.on_terminal_event(
+            &TerminalEvent::SessionTelemetry(code_buddy_core::SessionTelemetry {
+                context_used_percent: None,
+                active_subagents: Some(1),
+            }),
+            4_500,
+        ),
+        SessionStatus::Running
+    );
+    assert_eq!(
+        detector.on_terminal_event(
+            &TerminalEvent::ProgramStatus(ProgramStatusEvent {
+                state: ProgramStatusState::Blocked,
+                kind: Some("permission".into()),
+                progress: None,
+                message: Some("Allow command?".into()),
+            }),
+            5_000,
+        ),
+        SessionStatus::NeedsAttention
+    );
+    assert_eq!(
+        detector.on_terminal_event(
+            &TerminalEvent::SessionTelemetry(code_buddy_core::SessionTelemetry {
+                context_used_percent: Some(36),
+                active_subagents: Some(1),
+            }),
+            5_500,
+        ),
+        SessionStatus::NeedsAttention
+    );
+    assert_eq!(
+        detector.on_terminal_event(
+            &TerminalEvent::ProgramStatus(ProgramStatusEvent {
+                state: ProgramStatusState::Error,
+                kind: None,
+                progress: None,
+                message: Some("API failure".into()),
+            }),
+            6_000,
+        ),
+        SessionStatus::Error
+    );
+    assert_eq!(detector.on_process_exit(Some(0)), SessionStatus::Stopped);
+
+    let mut progress_detector = SessionStateDetector::new(false);
+    assert_eq!(
+        progress_detector.on_active_subagents_changed(2, 1_000),
+        SessionStatus::Running
+    );
+    assert_eq!(
+        progress_detector.on_terminal_event(
+            &TerminalEvent::ProgressReport {
+                state: TerminalProgressState::Pause,
+                progress: Some(50),
+            },
+            1_500,
+        ),
+        SessionStatus::NeedsAttention
+    );
+    assert_eq!(
+        progress_detector.on_terminal_event(
+            &TerminalEvent::ProgressReport {
+                state: TerminalProgressState::Remove,
+                progress: None,
+            },
+            2_000,
+        ),
+        SessionStatus::Running
+    );
+}
+
+#[test]
+fn detector_viewport_active_work_indicators_suppress_silence_and_allow_permission_prompts() {
+    let active_cases: [&[&str]; 10] = [
+        &["⠋ Thinking… (esc to interrupt · 12s)"],
+        &["• Working (12s • esc to interrupt)"],
+        &["Working... (esc to cancel)"],
+        &["esc to cancel"],
+        &["✶ Crunching… (ctrl+c to interrupt)"],
+        &["agy │ ⠸ Building workspace"],
+        &["Thinking…"],
+        &["Working..."],
+        &["✽ Deliberating… (3s · thinking)"],
+        &[
+            "Allow Bash(cargo test)? (y/n)",
+            "y",
+            "⠋ Thinking… (esc to interrupt · 8s)",
+            "opus 4.6 │ ctx 27% │ main",
+        ],
+    ];
+    for lines in active_cases {
+        let owned: Vec<String> = lines.iter().map(|line| (*line).to_string()).collect();
+        assert!(
+            SessionStateDetector::has_active_work_indicator(&owned),
+            "expected active work indicator for {owned:?}"
+        );
+    }
+
+    let idle_or_prompt_cases: [&[&str]; 12] = [
+        &["❯ ", "opus 4.6 │ ctx 27% │ main"],
+        &[
+            "Do you want to proceed?",
+            "❯ 1. Yes",
+            "  2. No",
+            "Enter to confirm · Esc to cancel",
+        ],
+        &[
+            "Do you want to make this edit to src/main.rs?",
+            "❯ 1. Yes",
+            "  2. No",
+            "Esc to cancel · Tab to amend",
+        ],
+        &[
+            "Do you want to proceed?",
+            "❯ 1. Yes",
+            "  2. No",
+            "Esc to cancel",
+        ],
+        &["↑↓ to navigate · Esc to cancel"],
+        &["Allow Bash(cargo test)? (y/n)"],
+        &["Working...", "Allow Bash(rm -rf /tmp/foo)? (y/n)"],
+        &["opus 4.6 │ thinking │ ctx 27%"],
+        &["✓ Working (all tests pass)"],
+        &["Working... done"],
+        &["I was thinking about this fix and it is working now."],
+        &["braille spinner glyphs: ⠋⠙⠹"],
+    ];
+    for lines in idle_or_prompt_cases {
+        let owned: Vec<String> = lines.iter().map(|line| (*line).to_string()).collect();
+        assert!(
+            !SessionStateDetector::has_active_work_indicator(&owned),
+            "unexpected active work indicator for {owned:?}"
+        );
+    }
+
+    let mut detector = SessionStateDetector::new(false);
+    assert_eq!(
+        detector.on_process_liveness(
+            SessionProcessLiveness {
+                foreground_job_active: true,
+            },
+            1_000,
+        ),
+        SessionStatus::Running
+    );
+    assert_eq!(
+        detector.on_tick(1_000 + SILENCE_DEBOUNCE_MS),
+        SessionStatus::NeedsAttention
+    );
+
+    let active_at = 1_000 + SILENCE_DEBOUNCE_MS + 500;
+    assert_eq!(
+        detector.on_viewport_active_work_changed(true, active_at),
+        SessionStatus::Running
+    );
+    assert_eq!(detector.next_tick_deadline_ms(), None);
+    assert_eq!(
+        detector.on_tick(active_at + SILENCE_DEBOUNCE_MS + 60_000),
+        SessionStatus::Running
+    );
+
+    let cleared_at = active_at + SILENCE_DEBOUNCE_MS + 61_000;
+    assert_eq!(
+        detector.on_viewport_active_work_changed(false, cleared_at),
+        SessionStatus::Running
+    );
+    assert_eq!(
+        detector.next_tick_deadline_ms(),
+        Some(cleared_at + SILENCE_DEBOUNCE_MS)
+    );
+    assert_eq!(
+        detector.on_tick(cleared_at + SILENCE_DEBOUNCE_MS - 1),
+        SessionStatus::Running
+    );
+    assert_eq!(
+        detector.on_tick(cleared_at + SILENCE_DEBOUNCE_MS),
+        SessionStatus::NeedsAttention
+    );
 }

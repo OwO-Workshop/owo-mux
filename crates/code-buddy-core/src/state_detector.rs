@@ -13,10 +13,10 @@ pub const OSC_7501_CAPABILITY_RESPONSE: &[u8] =
 pub const FOCUS_IN_SEQUENCE: &[u8] = b"\x1b[I";
 /// DECSET 1004 sequence sent to a PTY when its Session loses focus (pane switch or window blur).
 pub const FOCUS_OUT_SEQUENCE: &[u8] = b"\x1b[O";
-/// Sustained PTY output silence before Layer 3 falls back from `Running` to `NeedsAttention` / `Stopped`.
-pub const SILENCE_DEBOUNCE_MS: u64 = 3_500;
-/// Grace window after pressing Enter so silent LLM thinking stays `Running` before the first token.
-pub const POST_ENTER_GRACE_MS: u64 = 20_000;
+/// Sustained PTY output silence before Layer 3 falls back from `Running` to `NeedsAttention` / `Stopped` (45 s covers normal LLM thinking pauses, tool waits, and silent builds).
+pub const SILENCE_DEBOUNCE_MS: u64 = 45_000;
+/// Grace window after pressing Enter so silent LLM thinking stays `Running` before the first token (60 s exceeds `SILENCE_DEBOUNCE_MS`).
+pub const POST_ENTER_GRACE_MS: u64 = 60_000;
 /// Rolling time window used to classify PTY output bursts as active work.
 pub const OUTPUT_ACTIVITY_WINDOW_MS: u64 = 1_000;
 /// Minimum output bytes inside `OUTPUT_ACTIVITY_WINDOW_MS` to mark a Session as actively working.
@@ -52,6 +52,42 @@ const BASE64_DIGIT_OFFSET: u8 = 52;
 const BASE64_PLUS_VALUE: u8 = 62;
 /// Base64 sextet value for `/` and URL-safe `_`.
 const BASE64_SLASH_VALUE: u8 = 63;
+/// Unicode braille spinner frames rendered by coding-agent TUIs while actively working.
+const BRAILLE_SPINNER_CHARS: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+/// Delimiters separating TUI statusline segments inside bottom viewport rows (`PROG-051`).
+const STATUS_SEGMENT_DELIMITERS: [char; 3] = ['│', '·', '•'];
+/// Leading active-status symbols stripped before matching `thinking…` / `working…` prefixes (`PROG-051`).
+const ACTIVE_STATUS_LEADING_SYMBOLS: [char; 18] = [
+    '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '·', '•', '✳', '✽', '✶', '✢', '✻', '●',
+];
+/// Case-insensitive interrupt hints rendered by coding-agent TUIs while an active turn is executing.
+const ACTIVE_INTERRUPT_HINTS: &[&str] = &[
+    "esc to interrupt",
+    "ctrl+c to interrupt",
+    "ctrl-c to interrupt",
+    "ctrl+c to cancel",
+    "ctrl-c to cancel",
+];
+/// Ambiguous cancel hint treated as active work only when no interactive prompt cue appears in the tail rows (`PROG-051`).
+const ESC_TO_CANCEL_HINT: &str = "esc to cancel";
+/// Case-insensitive confirmation/selection/navigation cues distinguishing interactive dialogs from active work (`PROG-051`).
+const INTERACTIVE_PROMPT_CUES: &[&str] = &[
+    "enter to confirm",
+    "enter to select",
+    "enter to submit",
+    "enter to approve",
+    "tab to amend",
+    "to navigate",
+    "do you want to ",
+    "allow once",
+    "allow always",
+    "yes, and don't ask again",
+    "(y/n)",
+    "[y/n]",
+    "[y/n/a]",
+    "(yes/no)",
+    "yes/no",
+];
 
 /// Byte-level state machine for `OscSignalScanner` across chunk boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -626,6 +662,14 @@ pub struct SessionStateDetector {
     exited: bool,
     osc7501_active: bool,
     progress_active: bool,
+    /// `true` when Layer 1 OSC 7501 `Blocked` or OSC 9;4 `Pause` explicitly requested user input.
+    explicitly_blocked: bool,
+    /// `true` when OSC 7501 or Layer 2 footer telemetry currently reports `active_subagents > 0`.
+    active_subagents: bool,
+    /// `true` when bottom visible viewport rows display an active working/thinking/interrupt indicator.
+    viewport_active_work: bool,
+    /// `true` when an OSC 7501 `Done` or `Idle` completion was deferred while `active_subagents` was `true`.
+    pending_completion_on_subagents_idle: bool,
     shell_at_prompt: bool,
     unread_completion: bool,
     attention_from_silence: bool,
@@ -646,6 +690,10 @@ impl SessionStateDetector {
             exited: false,
             osc7501_active: false,
             progress_active: false,
+            explicitly_blocked: false,
+            active_subagents: false,
+            viewport_active_work: false,
+            pending_completion_on_subagents_idle: false,
             shell_at_prompt: false,
             unread_completion: false,
             attention_from_silence: false,
@@ -668,6 +716,118 @@ impl SessionStateDetector {
         self.exited
     }
 
+    /// Returns `true` when Layer 1 (`OSC 7501` or `OSC 9;4`) currently owns lifecycle status.
+    pub const fn is_layer1_status_owned(&self) -> bool {
+        self.osc7501_active || self.progress_active
+    }
+
+    /// Returns `true` when bottom visible viewport rows display an active working/thinking/interrupt indicator
+    /// and do not show an interactive permission/confirmation dialog.
+    ///
+    /// Scans bottom-up so the most recent visible status row takes precedence over older answered prompts,
+    /// while requiring `"esc to cancel"` to have no interactive prompt cue anywhere in the tail rows.
+    pub fn has_active_work_indicator(lines: &[String]) -> bool {
+        let mut saw_esc_to_cancel = false;
+
+        for line in lines.iter().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if INTERACTIVE_PROMPT_CUES
+                .iter()
+                .any(|cue| lower.contains(cue))
+            {
+                return false;
+            }
+            if ACTIVE_INTERRUPT_HINTS
+                .iter()
+                .any(|hint| lower.contains(hint))
+                || line_has_braille_spinner(trimmed)
+                || line_has_active_work_status(&lower)
+            {
+                return true;
+            }
+            if lower.contains(ESC_TO_CANCEL_HINT) {
+                saw_esc_to_cancel = true;
+            }
+        }
+
+        saw_esc_to_cancel
+    }
+
+    /// Updates whether background subagents are actively running (`count > 0`) from OSC 7501 or footer telemetry.
+    ///
+    /// While `count > 0`, the Session stays `Running` unless explicitly `Exited`, `Error`, or Layer 1 `Blocked`/`Pause`.
+    pub fn on_active_subagents_changed(&mut self, count: u16, now_ms: u64) -> SessionStatus {
+        if self.exited {
+            return self.status;
+        }
+
+        let now_active = count > 0;
+        let was_active = self.active_subagents;
+        self.active_subagents = now_active;
+
+        if now_active {
+            let preserve_settled_osc7501 = !was_active
+                && self.osc7501_active
+                && self.status != SessionStatus::Running
+                && self.status != SessionStatus::Error
+                && !self.explicitly_blocked;
+            if preserve_settled_osc7501 {
+                self.pending_completion_on_subagents_idle = true;
+            }
+            self.had_work = true;
+            self.shell_at_prompt = false;
+            self.last_output_ms = Some(now_ms);
+            if self.status != SessionStatus::Error && !self.explicitly_blocked {
+                self.unread_completion = false;
+                self.attention_from_silence = false;
+                self.status = SessionStatus::Running;
+            }
+        } else if was_active {
+            self.last_output_ms = Some(now_ms);
+            if std::mem::take(&mut self.pending_completion_on_subagents_idle)
+                && self.status != SessionStatus::Error
+                && !self.explicitly_blocked
+            {
+                self.finish_cleanly();
+            }
+        }
+
+        self.status
+    }
+
+    /// Updates whether the bottom visible viewport rows currently show active working/thinking/interrupt indicators.
+    ///
+    /// Suppresses Layer 3 silence alerts while active and immediately clears `attention_from_silence` back to `Running`.
+    pub fn on_viewport_active_work_changed(
+        &mut self,
+        active_work: bool,
+        now_ms: u64,
+    ) -> SessionStatus {
+        if self.exited {
+            return self.status;
+        }
+
+        let was_active = self.viewport_active_work;
+        self.viewport_active_work = active_work;
+
+        if active_work {
+            self.had_work = true;
+            self.last_output_ms = Some(now_ms);
+            if self.attention_from_silence && !self.is_layer1_status_owned() {
+                self.attention_from_silence = false;
+                self.status = SessionStatus::Running;
+            }
+        } else if was_active {
+            self.last_output_ms = Some(now_ms);
+        }
+
+        self.status
+    }
+
     /// Applies a Layer 1 terminal event and returns the resulting Session status.
     pub fn on_terminal_event(&mut self, event: &TerminalEvent, now_ms: u64) -> SessionStatus {
         if self.exited {
@@ -687,6 +847,7 @@ impl SessionStateDetector {
                 // Only flag unfocused Sessions when neither OSC 7501 nor an unread completion/error owns state.
                 if !self.is_focused
                     && !self.osc7501_active
+                    && !self.active_subagents
                     && !self.unread_completion
                     && self.status != SessionStatus::Error
                 {
@@ -697,11 +858,15 @@ impl SessionStateDetector {
             TerminalEvent::ShellIntegration(shell_event) => {
                 self.apply_shell_integration(*shell_event, now_ms);
             }
+            TerminalEvent::SessionTelemetry(telemetry) => {
+                if let Some(count) = telemetry.active_subagents {
+                    self.on_active_subagents_changed(count, now_ms);
+                }
+            }
             TerminalEvent::TitleChanged(_)
             | TerminalEvent::PtyWrite(_)
             | TerminalEvent::WorkingDirectoryChanged(_)
             | TerminalEvent::ClipboardWrite(_)
-            | TerminalEvent::SessionTelemetry(_)
             | TerminalEvent::HyperlinkDiscovered(_) => {}
         }
 
@@ -728,19 +893,22 @@ impl SessionStateDetector {
                 .last_liveness
                 .is_some_and(|liveness| !liveness.foreground_job_active);
 
+        if self.attention_from_silence && !idle_shell_prompt && !self.is_layer1_status_owned() {
+            self.had_work = true;
+            self.attention_from_silence = false;
+            self.status = SessionStatus::Running;
+            return self.status;
+        }
+
         if self.activity_window_bytes >= OUTPUT_BURST_THRESHOLD_BYTES && !idle_shell_prompt {
             self.had_work = true;
-            if !self.osc7501_active && !self.progress_active {
-                if self.attention_from_silence {
-                    // Renewed output clears a Layer 3 silence alert so slow builds never stick amber.
-                    self.attention_from_silence = false;
-                    self.status = SessionStatus::Running;
-                } else if !matches!(
+            if !self.is_layer1_status_owned()
+                && !matches!(
                     self.status,
                     SessionStatus::NeedsAttention | SessionStatus::Error
-                ) {
-                    self.status = SessionStatus::Running;
-                }
+                )
+            {
+                self.status = SessionStatus::Running;
             }
         }
 
@@ -791,16 +959,17 @@ impl SessionStateDetector {
                 self.unread_completion = false;
                 self.attention_from_silence = false;
                 self.last_output_ms = Some(now_ms);
-                if !self.osc7501_active
-                    && !self.progress_active
-                    && self.status != SessionStatus::NeedsAttention
-                {
+                if !self.is_layer1_status_owned() && self.status != SessionStatus::NeedsAttention {
                     self.status = SessionStatus::Running;
                 }
             }
             (Some(true), false) => {
                 self.osc7501_active = false;
                 self.progress_active = false;
+                self.explicitly_blocked = false;
+                self.active_subagents = false;
+                self.viewport_active_work = false;
+                self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = true;
                 self.enter_grace_until_ms = None;
                 self.attention_from_silence = false;
@@ -824,6 +993,10 @@ impl SessionStateDetector {
         self.exited = true;
         self.osc7501_active = false;
         self.progress_active = false;
+        self.explicitly_blocked = false;
+        self.active_subagents = false;
+        self.viewport_active_work = false;
+        self.pending_completion_on_subagents_idle = false;
         self.shell_at_prompt = false;
         self.unread_completion = false;
         self.attention_from_silence = false;
@@ -837,6 +1010,10 @@ impl SessionStateDetector {
     pub fn on_backend_error(&mut self) -> SessionStatus {
         self.osc7501_active = false;
         self.progress_active = false;
+        self.explicitly_blocked = false;
+        self.active_subagents = false;
+        self.viewport_active_work = false;
+        self.pending_completion_on_subagents_idle = false;
         self.unread_completion = false;
         self.attention_from_silence = false;
         self.status = SessionStatus::Error;
@@ -856,7 +1033,11 @@ impl SessionStateDetector {
 
     /// Returns the exact monotonic millisecond timestamp when `on_tick` can next transition state, or `None` when idle.
     pub fn next_tick_deadline_ms(&self) -> Option<u64> {
-        if self.exited || self.osc7501_active || self.progress_active {
+        if self.exited
+            || self.osc7501_active
+            || self.progress_active
+            || self.has_active_work_signal()
+        {
             return None;
         }
         if self.status != SessionStatus::Running || !self.had_work {
@@ -878,7 +1059,11 @@ impl SessionStateDetector {
 
     /// Advances Layer 3 silence-debounce fallback timers at monotonic timestamp `now_ms`.
     pub fn on_tick(&mut self, now_ms: u64) -> SessionStatus {
-        if self.exited || self.osc7501_active || self.progress_active {
+        if self.exited
+            || self.osc7501_active
+            || self.progress_active
+            || self.has_active_work_signal()
+        {
             return self.status;
         }
         if self.status != SessionStatus::Running || !self.had_work {
@@ -913,11 +1098,18 @@ impl SessionStateDetector {
         self.status
     }
 
+    /// Returns `true` when either active subagents or viewport working indicators confirm active execution.
+    const fn has_active_work_signal(&self) -> bool {
+        self.active_subagents || self.viewport_active_work
+    }
+
     /// Clears stale attention/progress flags when active work resumes, optionally releasing non-running OSC 7501 ownership.
     fn clear_attention_for_work(&mut self, clear_osc7501_if_not_running: bool) {
         self.unread_completion = false;
         self.attention_from_silence = false;
         self.progress_active = false;
+        self.explicitly_blocked = false;
+        self.pending_completion_on_subagents_idle = false;
         if clear_osc7501_if_not_running
             && self.osc7501_active
             && self.status != SessionStatus::Running
@@ -931,6 +1123,8 @@ impl SessionStateDetector {
         match event.state {
             ProgramStatusState::Working => {
                 self.osc7501_active = true;
+                self.explicitly_blocked = false;
+                self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = false;
                 self.unread_completion = false;
                 self.attention_from_silence = false;
@@ -940,6 +1134,8 @@ impl SessionStateDetector {
             }
             ProgramStatusState::Blocked => {
                 self.osc7501_active = true;
+                self.explicitly_blocked = true;
+                self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = false;
                 self.unread_completion = false;
                 self.attention_from_silence = false;
@@ -948,32 +1144,56 @@ impl SessionStateDetector {
             }
             ProgramStatusState::Done => {
                 self.osc7501_active = true;
+                self.explicitly_blocked = false;
                 self.attention_from_silence = false;
-                self.finish_cleanly();
+                if self.active_subagents {
+                    self.pending_completion_on_subagents_idle = true;
+                    self.unread_completion = false;
+                    self.had_work = true;
+                    self.status = SessionStatus::Running;
+                } else {
+                    self.pending_completion_on_subagents_idle = false;
+                    self.finish_cleanly();
+                }
             }
             ProgramStatusState::Idle => {
                 self.osc7501_active = true;
+                self.explicitly_blocked = false;
                 self.attention_from_silence = false;
-                if !self.is_focused
-                    && (self.status == SessionStatus::Running || self.unread_completion)
-                {
-                    self.unread_completion = true;
-                    self.had_work = false;
-                    self.status = SessionStatus::NeedsAttention;
-                } else {
+                if self.active_subagents {
+                    self.pending_completion_on_subagents_idle = true;
                     self.unread_completion = false;
-                    self.had_work = false;
-                    self.status = SessionStatus::Stopped;
+                    self.had_work = true;
+                    self.status = SessionStatus::Running;
+                } else {
+                    self.pending_completion_on_subagents_idle = false;
+                    if !self.is_focused
+                        && (self.status == SessionStatus::Running || self.unread_completion)
+                    {
+                        self.unread_completion = true;
+                        self.had_work = false;
+                        self.status = SessionStatus::NeedsAttention;
+                    } else {
+                        self.unread_completion = false;
+                        self.had_work = false;
+                        self.status = SessionStatus::Stopped;
+                    }
                 }
             }
             ProgramStatusState::Error => {
                 self.osc7501_active = true;
+                self.explicitly_blocked = false;
+                self.pending_completion_on_subagents_idle = false;
                 self.unread_completion = false;
                 self.attention_from_silence = false;
                 self.status = SessionStatus::Error;
             }
             ProgramStatusState::Clear => {
                 self.osc7501_active = false;
+                self.explicitly_blocked = false;
+                self.active_subagents = false;
+                self.viewport_active_work = false;
+                self.pending_completion_on_subagents_idle = false;
                 self.unread_completion = false;
                 self.attention_from_silence = false;
                 if matches!(
@@ -999,6 +1219,8 @@ impl SessionStateDetector {
         match state {
             TerminalProgressState::Set | TerminalProgressState::Indeterminate => {
                 self.progress_active = true;
+                self.explicitly_blocked = false;
+                self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = false;
                 self.unread_completion = false;
                 self.attention_from_silence = false;
@@ -1008,6 +1230,8 @@ impl SessionStateDetector {
             }
             TerminalProgressState::Pause => {
                 self.progress_active = true;
+                self.explicitly_blocked = true;
+                self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = false;
                 self.unread_completion = false;
                 self.attention_from_silence = false;
@@ -1016,18 +1240,30 @@ impl SessionStateDetector {
             }
             TerminalProgressState::Error => {
                 self.progress_active = true;
+                self.explicitly_blocked = false;
+                self.pending_completion_on_subagents_idle = false;
                 self.unread_completion = false;
                 self.attention_from_silence = false;
                 self.status = SessionStatus::Error;
             }
             TerminalProgressState::Remove => {
                 self.progress_active = false;
+                self.explicitly_blocked = false;
                 self.attention_from_silence = false;
-                if matches!(
-                    self.status,
-                    SessionStatus::Running | SessionStatus::NeedsAttention | SessionStatus::Error
-                ) {
-                    self.finish_cleanly();
+                if self.active_subagents {
+                    self.unread_completion = false;
+                    self.had_work = true;
+                    self.status = SessionStatus::Running;
+                } else {
+                    self.viewport_active_work = false;
+                    if matches!(
+                        self.status,
+                        SessionStatus::Running
+                            | SessionStatus::NeedsAttention
+                            | SessionStatus::Error
+                    ) {
+                        self.finish_cleanly();
+                    }
                 }
             }
         }
@@ -1039,6 +1275,10 @@ impl SessionStateDetector {
             ShellIntegrationEvent::CommandExecuted => {
                 self.osc7501_active = false;
                 self.progress_active = false;
+                self.explicitly_blocked = false;
+                self.active_subagents = false;
+                self.viewport_active_work = false;
+                self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = false;
                 self.unread_completion = false;
                 self.attention_from_silence = false;
@@ -1049,6 +1289,10 @@ impl SessionStateDetector {
             ShellIntegrationEvent::CommandFinished { exit_code } => {
                 self.osc7501_active = false;
                 self.progress_active = false;
+                self.explicitly_blocked = false;
+                self.active_subagents = false;
+                self.viewport_active_work = false;
+                self.pending_completion_on_subagents_idle = false;
                 self.shell_at_prompt = true;
                 self.enter_grace_until_ms = None;
                 self.attention_from_silence = false;
@@ -1068,7 +1312,8 @@ impl SessionStateDetector {
 
     /// Transitions completed active work to `NeedsAttention` when unfocused, or `Stopped` when focused.
     fn finish_cleanly(&mut self) {
-        let had_active_work = self.status == SessionStatus::Running || self.had_work;
+        let had_active_work =
+            self.status == SessionStatus::Running || self.had_work || self.unread_completion;
         self.had_work = false;
         self.attention_from_silence = false;
         if !self.is_focused && had_active_work {
@@ -1079,4 +1324,45 @@ impl SessionStateDetector {
             self.status = SessionStatus::Stopped;
         }
     }
+}
+
+/// Returns `true` when any status segment in `trimmed` begins with a Unicode braille spinner frame.
+fn line_has_braille_spinner(trimmed: &str) -> bool {
+    trimmed.split(STATUS_SEGMENT_DELIMITERS).any(|segment| {
+        let cleaned = segment.trim_start().trim_start_matches(['[', '(']);
+        cleaned
+            .chars()
+            .next()
+            .is_some_and(|ch| BRAILLE_SPINNER_CHARS.contains(&ch))
+    })
+}
+
+/// Returns `true` when `lower` contains an active coding-agent `thinking…` / `working…` / timed `working (` indicator.
+fn line_has_active_work_status(lower: &str) -> bool {
+    if lower.contains("· thinking)") || lower.contains("(thinking)") {
+        return true;
+    }
+    lower.split(STATUS_SEGMENT_DELIMITERS).any(|segment| {
+        let cleaned = segment
+            .trim()
+            .trim_start_matches(|ch: char| {
+                ch.is_whitespace() || ACTIVE_STATUS_LEADING_SYMBOLS.contains(&ch)
+            })
+            .trim_start();
+        let ellipsis_rest = cleaned
+            .strip_prefix("thinking\u{2026}")
+            .or_else(|| cleaned.strip_prefix("thinking..."))
+            .or_else(|| cleaned.strip_prefix("working\u{2026}"))
+            .or_else(|| cleaned.strip_prefix("working..."));
+        if let Some(rest) = ellipsis_rest {
+            let trimmed_rest = rest.trim_start();
+            return trimmed_rest.is_empty() || trimmed_rest.starts_with('(');
+        }
+        let timed_paren_rest = cleaned
+            .strip_prefix("working (")
+            .or_else(|| cleaned.strip_prefix("thinking ("));
+        timed_paren_rest
+            .and_then(|rest| rest.as_bytes().first())
+            .is_some_and(u8::is_ascii_digit)
+    })
 }

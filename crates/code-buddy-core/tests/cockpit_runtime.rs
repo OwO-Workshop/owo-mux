@@ -795,29 +795,32 @@ fn set_timestamp_ms_anchors_user_input_and_scrolled_up_telemetry_skips_timer_dea
         "expected Enter debounce deadline anchored at set_timestamp_ms(20_000), got {deadline_after_enter:?}"
     );
 
-    let _ = runtime.pump_events_at(40_000)?;
+    let enter_grace_done_ms = 20_000 + code_buddy_core::POST_ENTER_GRACE_MS;
+    let _ = runtime.pump_events_at(enter_grace_done_ms)?;
     runtime.session_backend_mut().set_liveness(
         session_id,
         Some(code_buddy_core::SessionProcessLiveness {
             foreground_job_active: true,
         }),
     )?;
-    let _ = runtime.pump_events_at(45_000)?;
+    let liveness_ms = enter_grace_done_ms + 5_000;
+    let _ = runtime.pump_events_at(liveness_ms)?;
     runtime.scroll_active_viewport(code_buddy_core::TerminalScroll::Delta(-5))?;
     runtime
         .session_backend_mut()
         .push_output(session_id, b"streaming footer line\r\n".to_vec())?;
-    let _ = runtime.pump_events_at(45_100)?;
-    let _ = runtime.pump_events_at(60_000)?;
+    let _ = runtime.pump_events_at(liveness_ms + 100)?;
+    let settled_ms = liveness_ms + 100 + code_buddy_core::SILENCE_DEBOUNCE_MS + 1_000;
+    let _ = runtime.pump_events_at(settled_ms)?;
     assert_eq!(
-        runtime.next_timer_deadline_ms(60_000),
+        runtime.next_timer_deadline_ms(settled_ms),
         None,
         "scrolled-up dirty telemetry must not keep re-arming timer deadlines"
     );
 
     runtime.scroll_active_viewport(code_buddy_core::TerminalScroll::Bottom)?;
     assert!(
-        runtime.next_timer_deadline_ms(60_000).is_some(),
+        runtime.next_timer_deadline_ms(settled_ms).is_some(),
         "scrolling back to bottom must re-enable the pending dirty footer telemetry deadline"
     );
     Ok(())
@@ -967,5 +970,262 @@ fn hard_redraw_active_session_bounces_resize_restores_exact_size_and_refreshes_m
     assert!(!runtime.hard_redraw_active_session()?);
     assert_eq!(runtime.session_backend().redraw_count(session_id), Some(3));
     assert_eq!(runtime.session_backend().metadata_refresh_count(), 5);
+    Ok(())
+}
+
+#[test]
+fn runtime_keeps_session_running_during_active_subagents_and_viewport_work_indicators()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let agent_subagents = runtime.spawn_local_session("claude-subagents".into(), None)?;
+    let agent_thinking = runtime.spawn_local_session("codex-thinking".into(), None)?;
+    let _focused = runtime.spawn_local_session("focused-shell".into(), None)?;
+
+    runtime.session_backend_mut().set_liveness(
+        agent_subagents,
+        Some(code_buddy_core::SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+    runtime.session_backend_mut().set_liveness(
+        agent_thinking,
+        Some(code_buddy_core::SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+
+    runtime.session_backend_mut().push_output(
+        agent_subagents,
+        b"opus 4.6 \xe2\x94\x82 ctx 27% \xe2\x94\x82 2 subagents\r\n".to_vec(),
+    )?;
+    runtime.session_backend_mut().push_output(
+        agent_thinking,
+        b"\xe2\xa0\x8b Thinking\xe2\x80\xa6 (esc to interrupt)\r\n".to_vec(),
+    )?;
+    runtime.pump_events_at(1_000)?;
+
+    let after_long_silence = 1_000 + code_buddy_core::SILENCE_DEBOUNCE_MS + 60_000;
+    runtime.pump_events_at(after_long_silence)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(agent_subagents)
+            .map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(agent_thinking)
+            .map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(agent_subagents, b"\x07".to_vec())?;
+    runtime.pump_events_at(after_long_silence + 1_000)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(agent_subagents)
+            .map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+
+    runtime.session_backend_mut().push_output(
+        agent_subagents,
+        b"\x1b]7501;state=blocked:kind=permission\x07".to_vec(),
+    )?;
+    runtime.pump_events_at(after_long_silence + 2_000)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(agent_subagents)
+            .map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
+
+    runtime.session_backend_mut().push_output(
+        agent_thinking,
+        b"\x1b[2JDo you want to proceed?\r\nEnter to confirm \xc2\xb7 Esc to cancel\r\n".to_vec(),
+    )?;
+    let prompt_at = after_long_silence + 3_000;
+    runtime.pump_events_at(prompt_at)?;
+    runtime.pump_events_at(prompt_at + code_buddy_core::TELEMETRY_POLL_INTERVAL_MS)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(agent_thinking)
+            .map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+    let after_prompt_silence = prompt_at
+        + code_buddy_core::TELEMETRY_POLL_INTERVAL_MS
+        + code_buddy_core::SILENCE_DEBOUNCE_MS;
+    runtime.pump_events_at(after_prompt_silence)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(agent_thinking)
+            .map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(agent_thinking, b"ok!".to_vec())?;
+    runtime.pump_events_at(after_prompt_silence + 1_000)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(agent_thinking)
+            .map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+
+    runtime.session_backend_mut().set_liveness(
+        agent_subagents,
+        Some(code_buddy_core::SessionProcessLiveness {
+            foreground_job_active: false,
+        }),
+    )?;
+    runtime.pump_events_at(after_prompt_silence + 2_000)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(agent_subagents)
+            .map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
+    runtime.focus_session(agent_subagents)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(agent_subagents)
+            .map(|s| s.status),
+        Some(SessionStatus::Stopped)
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_osc7501_deferred_subagent_completion_survives_pty_output_and_foreground_exit()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let deferred_osc = runtime.spawn_local_session("osc-deferred".into(), None)?;
+    let exit_deferred = runtime.spawn_local_session("exit-deferred".into(), None)?;
+    let footer_agent = runtime.spawn_local_session("footer-subagents".into(), None)?;
+    let _focused = runtime.spawn_local_session("focused".into(), None)?;
+
+    for session_id in [deferred_osc, exit_deferred, footer_agent] {
+        runtime.session_backend_mut().set_liveness(
+            session_id,
+            Some(code_buddy_core::SessionProcessLiveness {
+                foreground_job_active: true,
+            }),
+        )?;
+    }
+
+    runtime.session_backend_mut().push_output(
+        deferred_osc,
+        b"\x1b]7501;state=working:subagents=2\x07".to_vec(),
+    )?;
+    runtime.session_backend_mut().push_output(
+        exit_deferred,
+        b"\x1b]7501;state=working:subagents=2\x07".to_vec(),
+    )?;
+    runtime.session_backend_mut().push_output(
+        footer_agent,
+        b"opus 4.6 \xe2\x94\x82 ctx 40% \xe2\x94\x82 2 subagents\r\n".to_vec(),
+    )?;
+    runtime.pump_events_at(1_000)?;
+
+    runtime
+        .session_backend_mut()
+        .push_output(deferred_osc, b"\x1b]7501;state=done\x07".to_vec())?;
+    runtime
+        .session_backend_mut()
+        .push_output(exit_deferred, b"\x1b]7501;state=done\x07".to_vec())?;
+    runtime.pump_events_at(2_000)?;
+    assert_eq!(
+        runtime.controller().session(deferred_osc).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(exit_deferred)
+            .map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+
+    runtime.session_backend_mut().push_output(
+        deferred_osc,
+        b"subagent-1 finished writing review report\r\n".to_vec(),
+    )?;
+    runtime.pump_events_at(3_000)?;
+    assert_eq!(
+        runtime.controller().session(deferred_osc).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(deferred_osc, b"\x1b]7501;subagents=0\x07".to_vec())?;
+    runtime.pump_events_at(4_000)?;
+    assert_eq!(
+        runtime.controller().session(deferred_osc).map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
+
+    runtime.session_backend_mut().push_output(
+        deferred_osc,
+        b"\x1b]7501;state=done:subagents=2\x07".to_vec(),
+    )?;
+    runtime.pump_events_at(5_000)?;
+    assert_eq!(
+        runtime.controller().session(deferred_osc).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+    runtime
+        .session_backend_mut()
+        .push_output(deferred_osc, b"\x1b]7501;subagents=0\x07".to_vec())?;
+    runtime.pump_events_at(6_000)?;
+    assert_eq!(
+        runtime.controller().session(deferred_osc).map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
+
+    runtime.session_backend_mut().set_liveness(
+        exit_deferred,
+        Some(code_buddy_core::SessionProcessLiveness {
+            foreground_job_active: false,
+        }),
+    )?;
+    runtime.pump_events_at(7_000)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(exit_deferred)
+            .map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(footer_agent, b"\x1b[2J\xe2\x9d\xaf \r\n".to_vec())?;
+    runtime.pump_events_at(8_000)?;
+    let footer_cleared_at = 8_000 + code_buddy_core::TELEMETRY_POLL_INTERVAL_MS;
+    runtime.pump_events_at(footer_cleared_at)?;
+    assert_eq!(
+        runtime.controller().session(footer_agent).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+    runtime.pump_events_at(footer_cleared_at + code_buddy_core::SILENCE_DEBOUNCE_MS)?;
+    assert_eq!(
+        runtime.controller().session(footer_agent).map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
     Ok(())
 }
