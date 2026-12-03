@@ -366,7 +366,7 @@ code-buddy ctl settings set \
   [--default-sidebar-mode <expanded|condensed>] \
   [--terminal-font-size <9..=28>] \
   [--ambient-visible <true|false>] \
-  [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow>] \
+  [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space>] \
   [--dangerously-skip-permissions <true|false>] \
   [--confirm-close-session <true|false>]
 ```

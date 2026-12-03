@@ -1,14 +1,15 @@
 use code_buddy_app::settings_window::{
     ATTENTION_COLOR_SWATCHES, AddRemoteHostField, AddRemoteHostFormState,
     SETTINGS_PREVIEW_MAX_ICONS, SETTINGS_WINDOW_HEIGHT_PX, SETTINGS_WINDOW_WIDTH_PX,
-    SettingsWindowKeyAction, apply_startup_app_settings, pack_preview_strip,
-    resolve_settings_window_key,
+    SettingsSnapshot, SettingsWindowKeyAction, apply_startup_app_settings, pack_preview_strip,
+    resolve_settings_window_key, settings_ambient_preset_button_id,
 };
 use code_buddy_app::{APP_DISPLAY_NAME, SETTINGS_WINDOW_TITLE, build_app_menus};
 use code_buddy_core::{
-    AppSettings, BuddyIconId, BuddyStateController, CockpitRuntime, DEFAULT_TMUX_SESSION_NAME,
-    DefaultSidebarMode, Host, HostId, IconPackId, KeyModifiers, PanelSlot, SimSessionBackend,
-    SimTerminalBackend, StandardBuddy, TerminalSize, ThemeColors, ThemePreset,
+    AmbientPreset, AppSettings, BuddyIconId, BuddyStateController, CockpitRuntime,
+    DEFAULT_TMUX_SESSION_NAME, DefaultSidebarMode, Host, HostId, IconPackId, KeyModifiers,
+    PanelSlot, SimSessionBackend, SimTerminalBackend, StandardBuddy, TerminalSize, ThemeColors,
+    ThemePreset,
 };
 use gpui::{MenuItem, SystemMenuType};
 
@@ -320,4 +321,53 @@ fn add_remote_host_form_state_edits_cycles_fields_and_builds_validated_config() 
     assert!(minimal.build_remote_host_config().is_err());
 
     Ok(())
+}
+
+#[test]
+fn settings_ambient_bar_snapshot_and_preset_ids_cover_all_presets_including_aquarium_and_space() {
+    let mut ids = std::collections::HashSet::new();
+    for preset in AmbientPreset::ALL {
+        let id = settings_ambient_preset_button_id(preset);
+        assert!(!id.is_empty());
+        assert!(
+            ids.insert(id),
+            "duplicate Settings ambient preset button id `{id}`"
+        );
+    }
+    assert_eq!(ids.len(), AmbientPreset::ALL.len());
+    assert_eq!(
+        settings_ambient_preset_button_id(AmbientPreset::Aquarium),
+        "settings-ambient-preset-aquarium"
+    );
+    assert_eq!(
+        settings_ambient_preset_button_id(AmbientPreset::Space),
+        "settings-ambient-preset-space"
+    );
+
+    let hidden_aquarium = SettingsSnapshot {
+        icon_pack: IconPackId::FitnessFrenzy,
+        theme_preset: ThemePreset::Midnight,
+        attention_color: None,
+        theme_colors: ThemeColors::from_preset(ThemePreset::Midnight),
+        show_inline_buddies: true,
+        default_sidebar_mode: DefaultSidebarMode::Expanded,
+        terminal_font_size_px: 13,
+        ambient_visible: false,
+        ambient_preset: AmbientPreset::Aquarium,
+        dangerously_skip_permissions: false,
+        confirm_close_session: true,
+        session_override_count: 0,
+        hosts: Vec::new(),
+    };
+    let visible_aquarium = SettingsSnapshot {
+        ambient_visible: true,
+        ..hidden_aquarium.clone()
+    };
+    let visible_space = SettingsSnapshot {
+        ambient_preset: AmbientPreset::Space,
+        ..visible_aquarium.clone()
+    };
+
+    assert_ne!(hidden_aquarium, visible_aquarium);
+    assert_ne!(visible_aquarium, visible_space);
 }

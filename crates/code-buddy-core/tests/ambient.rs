@@ -54,6 +54,8 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
             AmbientPreset::LiquidPlasma,
             AmbientPreset::BreathingMoire,
             AmbientPreset::LavaFlow,
+            AmbientPreset::Aquarium,
+            AmbientPreset::Space,
         ]
     );
 
@@ -77,6 +79,8 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
             "Breathing Moiré",
         ),
         (AmbientPreset::LavaFlow, 3u32, "lava_flow", "Lava Flow"),
+        (AmbientPreset::Aquarium, 4u32, "aquarium", "Aquarium"),
+        (AmbientPreset::Space, 5u32, "space", "Space"),
     ];
 
     for (index, &(preset, id, slug, label)) in expected.iter().enumerate() {
@@ -92,7 +96,7 @@ fn presets_expose_canonical_order_ids_slugs_labels_and_wraparound_cycling() {
         assert_eq!(preset.prev(), prev_expected);
     }
 
-    assert_eq!(AmbientPreset::from_id(4), None);
+    assert_eq!(AmbientPreset::from_id(6), None);
     assert_eq!(AmbientPreset::from_id(u32::MAX), None);
     assert_eq!(AmbientPreset::from_slug("unknown"), None);
     assert_eq!(AmbientPreset::from_slug(""), None);
@@ -114,9 +118,12 @@ fn ambient_state_defaults_hidden_and_tracks_visibility_preset_and_animation_gati
     assert_eq!(state.next_preset(), AmbientPreset::LiquidPlasma);
     assert_eq!(state.next_preset(), AmbientPreset::BreathingMoire);
     assert_eq!(state.next_preset(), AmbientPreset::LavaFlow);
+    assert_eq!(state.next_preset(), AmbientPreset::Aquarium);
+    assert_eq!(state.next_preset(), AmbientPreset::Space);
     assert_eq!(state.next_preset(), AmbientPreset::AuroraDrift);
 
-    assert_eq!(state.prev_preset(), AmbientPreset::LavaFlow);
+    assert_eq!(state.prev_preset(), AmbientPreset::Space);
+    assert_eq!(state.prev_preset(), AmbientPreset::Aquarium);
     state.set_preset(AmbientPreset::BreathingMoire);
     assert_eq!(state.preset(), AmbientPreset::BreathingMoire);
 
@@ -189,7 +196,7 @@ fn fast_sin_matches_std_sin_within_tolerance_across_wide_range() {
 }
 
 #[test]
-fn ambient_shader_renders_distinct_smooth_calm_frames_for_all_four_presets() -> TestResult {
+fn ambient_shader_renders_distinct_smooth_calm_frames_for_all_six_presets() -> TestResult {
     assert!((20..=30).contains(&AMBIENT_TARGET_FPS));
     assert_eq!(AMBIENT_FRAME_INTERVAL_MS, 1_000 / AMBIENT_TARGET_FPS);
 
@@ -293,6 +300,123 @@ fn ambient_shader_renders_distinct_smooth_calm_frames_for_all_four_presets() -> 
     assert_eq!(
         render_ambient_pixel(AmbientPreset::LavaFlow, 0, 0, 0, 0, 0)[3],
         255
+    );
+
+    Ok(())
+}
+
+#[test]
+fn aquarium_and_space_render_deterministic_non_blank_frames_across_event_phases() -> TestResult {
+    let width = AMBIENT_FRAME_WIDTH;
+    let height = AMBIENT_FRAME_HEIGHT;
+    let expected_bytes = width * height * 4;
+
+    for preset in [AmbientPreset::Aquarium, AmbientPreset::Space] {
+        let mut frame_a = vec![0u8; expected_bytes];
+        let mut frame_a_repeat = vec![0u8; expected_bytes];
+        assert_eq!(
+            render_ambient_frame(preset, width, height, 2_400, &mut frame_a),
+            Some(expected_bytes)
+        );
+        assert_eq!(
+            render_ambient_frame(preset, width, height, 2_400, &mut frame_a_repeat),
+            Some(expected_bytes)
+        );
+        assert_eq!(
+            frame_a, frame_a_repeat,
+            "{preset:?} must render deterministically for identical phase_ms"
+        );
+
+        let mut unique_pixels = std::collections::HashSet::new();
+        for pixel in frame_a.as_chunks::<4>().0 {
+            assert_eq!(pixel[3], 255);
+            unique_pixels.insert(*pixel);
+        }
+        assert!(
+            unique_pixels.len() > 32,
+            "{preset:?} should produce a rich multi-tone frame, got only {} unique colors",
+            unique_pixels.len()
+        );
+    }
+
+    let mut aquarium_school = vec![0u8; expected_bytes];
+    let mut aquarium_burst = vec![0u8; expected_bytes];
+    let mut aquarium_calm = vec![0u8; expected_bytes];
+    assert_eq!(
+        render_ambient_frame(
+            AmbientPreset::Aquarium,
+            width,
+            height,
+            2_400,
+            &mut aquarium_school
+        ),
+        Some(expected_bytes)
+    );
+    assert_eq!(
+        render_ambient_frame(
+            AmbientPreset::Aquarium,
+            width,
+            height,
+            5_500,
+            &mut aquarium_burst
+        ),
+        Some(expected_bytes)
+    );
+    assert_eq!(
+        render_ambient_frame(
+            AmbientPreset::Aquarium,
+            width,
+            height,
+            9_500,
+            &mut aquarium_calm
+        ),
+        Some(expected_bytes)
+    );
+    assert_ne!(aquarium_school, aquarium_calm);
+    assert_ne!(aquarium_burst, aquarium_calm);
+
+    let aquarium_has_bright_bubbles = aquarium_burst
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[1] >= 160 && p[2] >= 180);
+    assert!(
+        aquarium_has_bright_bubbles,
+        "Aquarium bubble burst phase should contain bright cyan-white highlights"
+    );
+
+    let aquarium_has_warm_fish = aquarium_school
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[0] >= 150 && p[0] > p[2].saturating_add(40));
+    assert!(
+        aquarium_has_warm_fish,
+        "Aquarium should contain colorful warm-toned swimming fish"
+    );
+
+    let mut space_comet = vec![0u8; expected_bytes];
+    let mut space_calm = vec![0u8; expected_bytes];
+    assert_eq!(
+        render_ambient_frame(AmbientPreset::Space, width, height, 2_700, &mut space_comet),
+        Some(expected_bytes)
+    );
+    assert_eq!(
+        render_ambient_frame(AmbientPreset::Space, width, height, 6_500, &mut space_calm),
+        Some(expected_bytes)
+    );
+    assert_ne!(space_comet, space_calm);
+
+    let comet_max_luma = space_comet
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2]))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        comet_max_luma >= 450,
+        "Space shooting-star phase should render a bright luminous head (got max luma {comet_max_luma})"
     );
 
     Ok(())

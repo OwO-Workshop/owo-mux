@@ -168,7 +168,7 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   code-buddy ctl tickets dispatch <ticket_id> [--host <id>] [--agent <agy|claude|codex>]
   code-buddy ctl tickets launcher (open <ticket_id> | select-host <id> | select-agent <agent> | confirm | cancel)
   code-buddy ctl settings get
-  code-buddy ctl settings set [--theme <preset>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <fitness_frenzy|standard|agent>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>]
+  code-buddy ctl settings set [--theme <preset>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <fitness_frenzy|standard|agent>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>]
   code-buddy ctl ui settings (open | close)
   code-buddy ctl ui kanban (open | close)
   code-buddy ctl ui ticket-detail (open --ticket <ticket_id> | close)

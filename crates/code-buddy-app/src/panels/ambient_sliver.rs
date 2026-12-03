@@ -126,6 +126,7 @@ impl AmbientSliverHost {
     }
 
     /// Toggles bar visibility, retiring GPU frame textures and closing the picker when hidden.
+    #[allow(dead_code)]
     pub fn toggle_visible(&mut self) -> Result<bool, CoreError> {
         let next_visible = !self.state.is_visible();
         self.set_visible(next_visible)?;
@@ -364,6 +365,8 @@ const fn ambient_preset_row_id(preset: AmbientPreset) -> &'static str {
         AmbientPreset::LiquidPlasma => "ambient-popover-preset-liquid-plasma",
         AmbientPreset::BreathingMoire => "ambient-popover-preset-breathing-moire",
         AmbientPreset::LavaFlow => "ambient-popover-preset-lava-flow",
+        AmbientPreset::Aquarium => "ambient-popover-preset-aquarium",
+        AmbientPreset::Space => "ambient-popover-preset-space",
     }
 }
 
@@ -458,7 +461,7 @@ pub(crate) fn render_ambient_sliver(
 }
 
 /// Renders the compact floating GPUI popover anchored beneath `#ambient-wasm-sliver` listing all
-/// 4 ambient styles with an active check indicator plus the `Hide Ambient Bar` action.
+/// built-in ambient styles with an active check indicator plus the `Hide Ambient Bar` action.
 fn render_ambient_style_popover(
     active_preset: AmbientPreset,
     colors: ThemeColors,
@@ -754,7 +757,8 @@ mod tests {
 
         assert_eq!(host.next_preset(), AmbientPreset::LiquidPlasma);
         assert_eq!(host.prev_preset(), AmbientPreset::AuroraDrift);
-        assert_eq!(host.prev_preset(), AmbientPreset::LavaFlow);
+        assert_eq!(host.prev_preset(), AmbientPreset::Space);
+        assert_eq!(host.prev_preset(), AmbientPreset::Aquarium);
         assert!(host.is_picker_open());
 
         host.set_occluded(true);

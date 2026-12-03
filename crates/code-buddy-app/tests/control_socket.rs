@@ -2827,6 +2827,67 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
         }
     );
 
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "settings".into(),
+            "set".into(),
+            "--ambient-visible".into(),
+            "true".into(),
+            "--ambient-preset".into(),
+            "aquarium".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                theme_preset: None,
+                attention_color: None,
+                icon_pack: None,
+                apply_to_all: false,
+                show_inline_buddies: None,
+                default_sidebar_mode: None,
+                terminal_font_size_px: None,
+                ambient_visible: Some(true),
+                ambient_preset: Some(AmbientPreset::Aquarium),
+                dangerously_skip_permissions: None,
+                confirm_close_session: None,
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "settings".into(),
+            "set".into(),
+            "--ambient-visible".into(),
+            "false".into(),
+            "--ambient-preset".into(),
+            "space".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                theme_preset: None,
+                attention_color: None,
+                icon_pack: None,
+                apply_to_all: false,
+                show_inline_buddies: None,
+                default_sidebar_mode: None,
+                terminal_font_size_px: None,
+                ambient_visible: Some(false),
+                ambient_preset: Some(AmbientPreset::Space),
+                dangerously_skip_permissions: None,
+                confirm_close_session: None,
+            },
+            socket_path: None,
+        }
+    );
+
+    let usage = code_buddy_app::control_socket::cli_usage_text();
+    assert!(usage.contains("aquarium|space"));
+
     assert!(matches!(
         parse_cli_args([
             "code-buddy".into(),
