@@ -71,8 +71,8 @@ fn build_corpus(lines: &[&[u8]], truncate_last_line: bool) -> Vec<u8> {
 /// Builds the 10 MiB plain ASCII build log corpus.
 fn build_plain_ascii_corpus() -> Vec<u8> {
     const LINES: [&[u8]; 4] = [
-        b"   Compiling code-buddy-core v0.1.0 (/Volumes/Tabletop/Office/code-buddy/crates/code-buddy-core)\r\n",
-        b"   Compiling code-buddy-app v0.1.0 (/Volumes/Tabletop/Office/code-buddy/crates/code-buddy-app)\r\n",
+        b"   Compiling code-buddy-core v0.1.0 (/workspace/code-buddy/crates/code-buddy-core)\r\n",
+        b"   Compiling code-buddy-app v0.1.0 (/workspace/code-buddy/crates/code-buddy-app)\r\n",
         b"test cockpit_runtime::drains_batched_pty_chunks_in_order ... ok\r\n",
         b"    Finished `release` profile [optimized] target(s) in 4.18s\r\n",
     ];
@@ -93,7 +93,7 @@ fn build_dense_sgr_corpus() -> Vec<u8> {
 /// Builds the 10 MiB mixed build log interleaved with OSC 7501, OSC 133, OSC 9;4, and BEL signals.
 fn build_osc_signal_corpus() -> Vec<u8> {
     const LINES: [&[u8]; 6] = [
-        b"\x1b]133;A\x07user@mini ~/code-buddy % \x1b]133;B\x07cargo test --workspace\r\n",
+        b"\x1b]133;A\x07user@devbox ~/code-buddy % \x1b]133;B\x07cargo test --workspace\r\n",
         b"\x1b]133;C\x07\x1b]7501;state=working:progress=25:msg=Y29tcGlsaW5nIGNyYXRlcw==\x1b\\   Compiling code-buddy-core v0.1.0\r\n",
         b"\x1b]9;4;1;50\x07\x1b[38;2;122;184;255mrunning 42 tests\x1b[0m across workspace crates\r\n",
         b"\x1b]7501;state=working:progress=75:msg=cnVubmluZyB0ZXN0cw==\x1b\\test terminal::snapshot_preserves_sgr ... ok\r\n",
@@ -106,8 +106,8 @@ fn build_osc_signal_corpus() -> Vec<u8> {
 /// Builds a 10 MiB `tmux -C` `%output` wire stream carrying plain ASCII build log lines and octal CRLF.
 fn build_tmux_plain_corpus() -> Vec<u8> {
     const LINES: [&[u8]; 4] = [
-        b"%output %0    Compiling code-buddy-core v0.1.0 (/Volumes/Tabletop/Office/code-buddy/crates/code-buddy-core)\\015\\012\n",
-        b"%output %0    Compiling code-buddy-app v0.1.0 (/Volumes/Tabletop/Office/code-buddy/crates/code-buddy-app)\\015\\012\n",
+        b"%output %0    Compiling code-buddy-core v0.1.0 (/workspace/code-buddy/crates/code-buddy-core)\\015\\012\n",
+        b"%output %0    Compiling code-buddy-app v0.1.0 (/workspace/code-buddy/crates/code-buddy-app)\\015\\012\n",
         b"%output %0 test cockpit_runtime::drains_batched_pty_chunks_in_order ... ok\\015\\012\n",
         b"%output %0     Finished release profile [optimized] target(s) in 4.18s\\015\\012\n",
     ];

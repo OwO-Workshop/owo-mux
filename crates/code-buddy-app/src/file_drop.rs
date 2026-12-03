@@ -12,8 +12,6 @@ use code_buddy_core::{
     is_valid_absolute_remote_dir, shell_single_quote,
 };
 
-/// Default remote temporary root preferred on Tabletop-mounted macOS workstations.
-pub const DEFAULT_TABLETOP_TMP_DIR: &str = "/Volumes/Tabletop/.tmp";
 /// Subdirectory under the resolved staging root holding per-drop folders.
 pub const DROP_STAGING_SUBDIR: &str = "code-buddy-drops";
 /// Stdout marker emitted by the remote staging script with the resolved absolute drop directory.
@@ -253,18 +251,11 @@ pub fn build_remote_staging_script(
             format!("base={quoted_custom}")
         }
         None => {
-            let quoted_tabletop_tmp = shell_single_quote(DEFAULT_TABLETOP_TMP_DIR);
-            let quoted_default_base =
-                shell_single_quote(&format!("{DEFAULT_TABLETOP_TMP_DIR}/{DROP_STAGING_SUBDIR}"));
             format!(
-                "if [ -d {quoted_tabletop_tmp} ]; then \
-                   base={quoted_default_base}; \
-                 else \
-                   tmp_root=\"${{TMPDIR:-/tmp}}\"; \
-                   case \"$tmp_root\" in /*) ;; *) tmp_root=/tmp ;; esac; \
-                   while [ \"$tmp_root\" != \"/\" ] && [ \"${{tmp_root%/}}\" != \"$tmp_root\" ]; do tmp_root=\"${{tmp_root%/}}\"; done; \
-                   if [ \"$tmp_root\" = \"/\" ]; then base=\"/{DROP_STAGING_SUBDIR}\"; else base=\"$tmp_root/{DROP_STAGING_SUBDIR}\"; fi; \
-                 fi"
+                "tmp_root=\"${{TMPDIR:-/tmp}}\"; \
+                 case \"$tmp_root\" in /*) ;; *) tmp_root=/tmp ;; esac; \
+                 while [ \"$tmp_root\" != \"/\" ] && [ \"${{tmp_root%/}}\" != \"$tmp_root\" ]; do tmp_root=\"${{tmp_root%/}}\"; done; \
+                 if [ \"$tmp_root\" = \"/\" ]; then base=\"/{DROP_STAGING_SUBDIR}\"; else base=\"$tmp_root/{DROP_STAGING_SUBDIR}\"; fi"
             )
         }
     };

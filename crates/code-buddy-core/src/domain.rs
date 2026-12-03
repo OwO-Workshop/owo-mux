@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::agent_detect::DetectedAgentKind;
 
-/// Unique identifier for a Host (`mbp`, `mini`, etc.).
+/// Unique identifier for a Host (`local`, `devbox`, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HostId(String);
 
@@ -27,9 +27,9 @@ impl fmt::Display for HostId {
 /// Transport kind for a Host capable of running coding agent Sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostKind {
-    /// The local MacBook Pro running direct native PTYs.
+    /// The local machine running direct native PTYs.
     Local,
-    /// A remote SSH Host (such as `mini`) reached via `tmux -CC`.
+    /// A remote SSH Host (such as `devbox`) reached via `tmux -CC`.
     RemoteSsh {
         /// SSH config host alias passed to `ssh` when attaching to the remote `tmux` server.
         alias: String,

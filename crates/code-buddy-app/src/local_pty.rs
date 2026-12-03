@@ -1475,25 +1475,22 @@ mod tests {
     fn expand_tilde_with_home_handles_bare_subpath_named_user_and_missing_home()
     -> Result<(), CoreError> {
         assert_eq!(
-            expand_tilde_with_home("~", Some("/Users/mini"))?,
-            "/Users/mini"
+            expand_tilde_with_home("~", Some("/home/devbox"))?,
+            "/home/devbox"
         );
         assert_eq!(
-            expand_tilde_with_home("~/", Some("/Users/mini"))?,
-            "/Users/mini"
+            expand_tilde_with_home("~/", Some("/home/devbox"))?,
+            "/home/devbox"
         );
         assert_eq!(
-            expand_tilde_with_home("~/Office/code-buddy", Some("/Users/mini/"))?,
-            "/Users/mini/Office/code-buddy"
+            expand_tilde_with_home("~/Office/code-buddy", Some("/home/devbox/"))?,
+            "/home/devbox/Office/code-buddy"
         );
         assert_eq!(
-            expand_tilde_with_home("~alice/work", Some("/Users/mini"))?,
+            expand_tilde_with_home("~alice/work", Some("/home/devbox"))?,
             "~alice/work"
         );
-        assert_eq!(
-            expand_tilde_with_home("/Volumes/Tabletop/Office", None)?,
-            "/Volumes/Tabletop/Office"
-        );
+        assert_eq!(expand_tilde_with_home("/workspace", None)?, "/workspace");
         assert_eq!(
             expand_tilde_with_home("~", None),
             Err(CoreError::backend(

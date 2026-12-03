@@ -13,12 +13,12 @@ Signing and notarization credentials live only in GitHub Actions repository secr
 ## Considered Options
 
 - **Ad-hoc signed `.dmg` releases (the `3-key-claude` ADR-0002 model):** Zero Apple Developer Program dependency, but every download hits a Gatekeeper quarantine wall ("Open Anyway") and resets macOS privacy permissions on every update.
-- **Building and notarizing releases manually on `mini` or `mbp`:** Works locally, but ties releases to a single Host's Keychain state and skips reproducible clean-room CI tests before publishing.
+- **Building and notarizing releases manually on local developer machines:** Works locally, but ties releases to a single Host's Keychain state and skips reproducible clean-room CI tests before publishing.
 - **Universal (`arm64` + `x86_64`) `.dmg`:** Adds a second Rust/GPUI cross-compile and doubles DMG size for Intel Macs we do not target; Apple Silicon (`-C target-cpu=apple-m1`, macOS 13+) keeps builds fast and portable across M1–M4.
 
 ## Consequences
 
 - Every `v*` tag push produces a clean-room CI-verified, Developer-ID-signed, Apple-notarized, and stapled `CodeBuddy-<tag>-arm64.dmg` + `SHA256SUMS.txt` attached to the GitHub Release; Gatekeeper passes on first launch without "Open Anyway".
 - Tagged releases fail closed before compilation if any of the 6 signing/notarization secrets is missing; manual `workflow_dispatch` supports `allow_adhoc: true` for unsigned CI smoke runs without publishing a GitHub Release.
-- Local contributors and pull-only `mini` → `mbp` runs (`./scripts/ship.sh`, `./scripts/package-dmg.sh`) continue working with zero Apple credentials via ad-hoc signing.
+- Local contributors and local/remote build workflows (`./scripts/ship.sh`, `./scripts/package-dmg.sh`) continue working with zero Apple credentials via ad-hoc signing.
 - Maintainers run `./scripts/setup-signing-wizard.sh` once (and `./scripts/setup-signing-wizard.sh --check` anytime) to keep all 6 GitHub Actions secrets in sync without ever exposing keys to agents or `.env` files.

@@ -55,12 +55,11 @@ const MAX_EOL_BYTES: usize = 2;
 const SCREENCAPTURE_BIN_ENV: &str = "CODE_BUDDY_SCREENCAPTURE_BIN";
 /// Canonical macOS system screenshot utility executed client-side so Screen Recording TCC attributes to the calling terminal/agent.
 const DEFAULT_SCREENCAPTURE_BIN: &str = "/usr/sbin/screencapture";
-/// External Tabletop volume mount path preferred for default temporary screenshots when mounted.
-const TABLETOP_MOUNT_ROOT: &str = "/Volumes/Tabletop";
-/// Default screenshot output directory under mounted `/Volumes/Tabletop/.tmp/`.
-const TABLETOP_SCREENSHOT_DIR: &str = "/Volumes/Tabletop/.tmp/code-buddy-screenshots";
-/// Relative cache directory under `$HOME` used for default screenshots when `/Volumes/Tabletop` is not mounted.
-const FALLBACK_SCREENSHOT_RELATIVE_DIR: &str = "Library/Caches/code-buddy/screenshots";
+/// Relative cache directory under `$HOME` used for default screenshots when `--output` is omitted.
+const DEFAULT_SCREENSHOT_RELATIVE_DIR: &str = "Library/Caches/code-buddy/screenshots";
+/// Owner-only directory mode (`0o700`) enforced on default screenshot cache directories.
+#[cfg(unix)]
+const DEFAULT_SCREENSHOT_DIR_MODE: u32 = 0o700;
 /// Standard 8-byte PNG file signature validated on every captured screenshot.
 const PNG_MAGIC_HEADER: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 /// Maximum number of `get_state` polls waiting for a newly opened Settings window's macOS `CGWindowID`.
@@ -3252,11 +3251,12 @@ fn extract_window_id_from_payload(payload: &JsonValue, window: ScreenshotWindow)
     u32::try_from(raw).ok().filter(|&id| id > 0)
 }
 
-/// Resolves and prepares the output PNG path for `code-buddy ctl screenshot`, preferring `/Volumes/Tabletop/.tmp/code-buddy-screenshots/` when mounted.
+/// Resolves and prepares the output PNG path for `code-buddy ctl screenshot`, defaulting under `~/Library/Caches/code-buddy/screenshots/`.
 fn resolve_screenshot_output_path(
     window: ScreenshotWindow,
     explicit_output: Option<&str>,
 ) -> Result<PathBuf, ControlError> {
+    let mut is_default_dir = false;
     let target_path = if let Some(raw_output) = explicit_output {
         let expanded =
             expand_tilde_path(raw_output).map_err(|err| ControlError::InvalidParams {
@@ -3271,25 +3271,19 @@ fn resolve_screenshot_output_path(
         }
         expanded
     } else {
+        is_default_dir = true;
         let filename = format!("code-buddy-{}-{}.png", window.as_str(), current_epoch_ms());
-        let dir = if Path::new(TABLETOP_MOUNT_ROOT).is_dir() {
-            PathBuf::from(TABLETOP_SCREENSHOT_DIR)
-        } else {
-            let home = std::env::var("HOME").map_err(|_| {
-                ControlError::ExecutionFailed(
-                    "HOME is unset and /Volumes/Tabletop is unavailable; pass `--output <path>`"
-                        .into(),
-                )
-            })?;
-            if home.trim().is_empty() {
-                return Err(ControlError::ExecutionFailed(
-                    "HOME is empty and /Volumes/Tabletop is unavailable; pass `--output <path>`"
-                        .into(),
-                ));
-            }
-            PathBuf::from(home).join(FALLBACK_SCREENSHOT_RELATIVE_DIR)
-        };
-        dir.join(filename)
+        let home = std::env::var("HOME").map_err(|_| {
+            ControlError::ExecutionFailed("HOME is unset; pass `--output <path>`".into())
+        })?;
+        if home.trim().is_empty() {
+            return Err(ControlError::ExecutionFailed(
+                "HOME is empty; pass `--output <path>`".into(),
+            ));
+        }
+        PathBuf::from(home)
+            .join(DEFAULT_SCREENSHOT_RELATIVE_DIR)
+            .join(filename)
     };
 
     if target_path.is_dir() {
@@ -3309,6 +3303,20 @@ fn resolve_screenshot_output_path(
             context: format!("create screenshot directory {}", parent.display()),
             message: err.to_string(),
         })?;
+        #[cfg(unix)]
+        if is_default_dir {
+            fs::set_permissions(
+                parent,
+                fs::Permissions::from_mode(DEFAULT_SCREENSHOT_DIR_MODE),
+            )
+            .map_err(|err| ControlError::Io {
+                context: format!(
+                    "set 0700 permissions on screenshot directory {}",
+                    parent.display()
+                ),
+                message: err.to_string(),
+            })?;
+        }
     }
 
     Ok(target_path)

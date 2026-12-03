@@ -21,12 +21,12 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 fn build_sim_runtime() -> Result<CockpitRuntime<SimSessionBackend, SimTerminalBackend>, CoreError> {
     let initial_size = TerminalSize::new(80, 24, 8, 16)?;
     let mut runtime = CockpitRuntime::new(
-        Host::local(HostId::new("mbp"), "MacBook Pro"),
+        Host::local(HostId::new("local"), "Local"),
         SimSessionBackend::new(),
         initial_size,
         |size| Ok(SimTerminalBackend::new(size)),
     );
-    runtime.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"))?;
+    runtime.register_host(Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox"))?;
     Ok(runtime)
 }
 
@@ -290,7 +290,7 @@ fn title_classifier_detects_agent_titles_uses_earliest_match_and_rejects_false_p
 
     for non_agent in [
         "3-key-claude",
-        "/Volumes/Tabletop/Office/3-key-claude",
+        "/workspace/helper-tool",
         "cargo test — 3-key-claude",
         "vim CLAUDE.md",
         "~/.gemini/config",
@@ -436,11 +436,11 @@ fn session_agent_detector_enforces_precedence_fallthrough_and_idle_shell_reset()
 fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and_override_precedence()
 -> TestResult {
     let mut runtime = build_sim_runtime()?;
-    let mbp = HostId::new("mbp");
-    let mini = HostId::new("mini");
+    let local = HostId::new("local");
+    let devbox = HostId::new("devbox");
 
-    let s1 = runtime.spawn_local_session("mbp-dev".into(), None)?;
-    let s2 = runtime.adopt_session(&mini, "mini-adopted".into(), Some("/tmp/repo".into()))?;
+    let s1 = runtime.spawn_local_session("local-dev".into(), None)?;
+    let s2 = runtime.adopt_session(&devbox, "devbox-adopted".into(), Some("/tmp/repo".into()))?;
     let mut buddies = BuddyStateController::new();
     buddies.set_active_pack(IconPackId::Agent);
 
@@ -546,8 +546,8 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
         .session_backend_mut()
         .spawn_session(code_buddy_core::SessionSpawnConfig {
             session_id: s2,
-            host_id: mini.clone(),
-            title: Some("mini-adopted".into()),
+            host_id: devbox.clone(),
+            title: Some("devbox-adopted".into()),
             program: None,
             args: Vec::new(),
             working_directory: Some("/tmp/repo".into()),
@@ -633,8 +633,8 @@ fn runtime_live_morphs_across_agents_keeps_snoozing_icon_and_exposes_control_and
         runtime.controller().sessions(),
     );
     let mut host_statuses = BTreeMap::new();
-    host_statuses.insert(mbp, HostConnectionStatus::Local);
-    host_statuses.insert(mini, HostConnectionStatus::Connected);
+    host_statuses.insert(local, HostConnectionStatus::Local);
+    host_statuses.insert(devbox, HostConnectionStatus::Connected);
     let wasm_panels = BTreeMap::new();
     let artifact_state = ArtifactStateSnapshot::default();
     let tickets_state = TicketsStateSnapshot {

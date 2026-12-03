@@ -872,9 +872,9 @@ fn click_to_cursor_enforces_all_hard_safety_gates_and_never_emits_up_down() {
 fn sim_terminal_and_cockpit_runtime_route_mouse_wheel_alt_scroll_and_prompt_gated_clicks()
 -> Result<(), CoreError> {
     let size = TerminalSize::new(20, 4, 8, 16)?;
-    let host_id = HostId::new("mbp");
+    let host_id = HostId::new("local");
     let mut runtime = CockpitRuntime::new(
-        Host::local(host_id.clone(), "MacBook Pro"),
+        Host::local(host_id.clone(), "Local"),
         SimSessionBackend::new(),
         size,
         |sz| Ok(SimTerminalBackend::new(sz)),

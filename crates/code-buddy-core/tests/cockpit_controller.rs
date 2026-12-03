@@ -4,9 +4,9 @@ use code_buddy_core::{
     TicketId, TicketState,
 };
 
-/// Builds a local MacBook Pro `Host` fixture for controller unit tests.
+/// Builds a local `Host` fixture for controller unit tests.
 fn local_host() -> Host {
-    Host::local(HostId::new("mbp"), "MacBook Pro")
+    Host::local(HostId::new("local"), "Local")
 }
 
 #[test]
@@ -14,7 +14,7 @@ fn new_controller_registers_local_host_and_four_core_panels() {
     let controller = CockpitController::new(local_host());
 
     assert_eq!(controller.hosts().len(), 1);
-    assert_eq!(controller.hosts()[0].id, HostId::new("mbp"));
+    assert_eq!(controller.hosts()[0].id, HostId::new("local"));
     assert_eq!(controller.hosts()[0].kind, HostKind::Local);
     assert!(!controller.hosts()[0].is_lid_safe);
     assert!(controller.sessions().is_empty());
@@ -31,28 +31,31 @@ fn new_controller_registers_local_host_and_four_core_panels() {
 fn create_session_assigns_buddy_focuses_it_and_rejects_unknown_host() -> Result<(), CoreError> {
     let mut controller = CockpitController::new(local_host());
 
-    let err = controller.create_session(&HostId::new("mini"), "shell".into(), None);
-    assert_eq!(err, Err(CoreError::UnknownHost(HostId::new("mini"))));
+    let err = controller.create_session(&HostId::new("devbox"), "shell".into(), None);
+    assert_eq!(err, Err(CoreError::UnknownHost(HostId::new("devbox"))));
     assert!(controller.sessions().is_empty());
 
-    let empty_title_err = controller.create_session(&HostId::new("mbp"), "   ".into(), None);
+    let empty_title_err = controller.create_session(&HostId::new("local"), "   ".into(), None);
     assert_eq!(empty_title_err, Err(CoreError::EmptySessionTitle));
     assert!(controller.sessions().is_empty());
 
-    let first_id =
-        controller.create_session(&HostId::new("mbp"), "zsh".into(), Some("/Users/dev".into()))?;
+    let first_id = controller.create_session(
+        &HostId::new("local"),
+        "zsh".into(),
+        Some("/home/user".into()),
+    )?;
     assert_eq!(controller.active_session_id(), Some(first_id));
     assert_eq!(controller.sessions().len(), 1);
     assert_eq!(controller.sessions()[0].status, SessionStatus::Running);
     assert_eq!(
         controller.sessions()[0].working_directory.as_deref(),
-        Some("/Users/dev")
+        Some("/home/user")
     );
     assert_eq!(controller.buddies().len(), 1);
     assert_eq!(controller.buddies()[0].session_id, first_id);
     assert_eq!(controller.buddies()[0].species, BuddySpecies::Mumbo);
 
-    let second_id = controller.create_session(&HostId::new("mbp"), "claude".into(), None)?;
+    let second_id = controller.create_session(&HostId::new("local"), "claude".into(), None)?;
     assert_eq!(controller.active_session_id(), Some(second_id));
     assert_eq!(controller.buddies().len(), 2);
     assert_eq!(controller.buddies()[1].species, BuddySpecies::Crypto);
@@ -65,9 +68,9 @@ fn session_keyboard_navigation_supports_one_based_jump_and_wrap_around() -> Resu
     assert_eq!(controller.focus_next_session(), None);
     assert_eq!(controller.focus_previous_session(), None);
 
-    let s1 = controller.create_session(&HostId::new("mbp"), "one".into(), None)?;
-    let s2 = controller.create_session(&HostId::new("mbp"), "two".into(), None)?;
-    let s3 = controller.create_session(&HostId::new("mbp"), "three".into(), None)?;
+    let s1 = controller.create_session(&HostId::new("local"), "one".into(), None)?;
+    let s2 = controller.create_session(&HostId::new("local"), "two".into(), None)?;
+    let s3 = controller.create_session(&HostId::new("local"), "three".into(), None)?;
     assert_eq!(controller.active_session_id(), Some(s3));
 
     assert_eq!(
@@ -95,9 +98,9 @@ fn session_keyboard_navigation_supports_one_based_jump_and_wrap_around() -> Resu
 #[test]
 fn close_session_updates_active_focus_and_removes_buddy() -> Result<(), CoreError> {
     let mut controller = CockpitController::new(local_host());
-    let s1 = controller.create_session(&HostId::new("mbp"), "one".into(), None)?;
-    let s2 = controller.create_session(&HostId::new("mbp"), "two".into(), None)?;
-    let s3 = controller.create_session(&HostId::new("mbp"), "three".into(), None)?;
+    let s1 = controller.create_session(&HostId::new("local"), "one".into(), None)?;
+    let s2 = controller.create_session(&HostId::new("local"), "two".into(), None)?;
+    let s3 = controller.create_session(&HostId::new("local"), "three".into(), None)?;
     controller.focus_session(s2)?;
 
     controller.close_session(s2)?;
@@ -122,9 +125,9 @@ fn close_session_updates_active_focus_and_removes_buddy() -> Result<(), CoreErro
 #[test]
 fn attention_status_tracks_unread_and_cycles_on_jump() -> Result<(), CoreError> {
     let mut controller = CockpitController::new(local_host());
-    let s1 = controller.create_session(&HostId::new("mbp"), "one".into(), None)?;
-    let s2 = controller.create_session(&HostId::new("mbp"), "two".into(), None)?;
-    let s3 = controller.create_session(&HostId::new("mbp"), "three".into(), None)?;
+    let s1 = controller.create_session(&HostId::new("local"), "one".into(), None)?;
+    let s2 = controller.create_session(&HostId::new("local"), "two".into(), None)?;
+    let s3 = controller.create_session(&HostId::new("local"), "three".into(), None)?;
     controller.focus_session(s1)?;
 
     controller.set_session_status(s2, SessionStatus::NeedsAttention)?;
@@ -154,7 +157,7 @@ fn right_tickets_panel_toggles_visibility_and_glossary_types_construct_cleanly()
     let now_visible_again = controller.toggle_panel(PanelSlot::Tickets)?;
     assert!(now_visible_again);
 
-    let remote_host = Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini");
+    let remote_host = Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox");
     assert!(remote_host.is_lid_safe);
 
     let ticket = Ticket {
@@ -287,13 +290,13 @@ fn reorder_session_moves_items_clamps_bounds_preserves_focus_and_follows_navigat
         Err(CoreError::UnknownSession(missing))
     );
 
-    let s1 = controller.create_session(&HostId::new("mbp"), "one".into(), None)?;
+    let s1 = controller.create_session(&HostId::new("local"), "one".into(), None)?;
     assert!(!controller.reorder_session(s1, 0)?);
     assert!(!controller.reorder_session(s1, 99)?);
 
-    let s2 = controller.create_session(&HostId::new("mbp"), "two".into(), None)?;
-    let s3 = controller.create_session(&HostId::new("mbp"), "three".into(), None)?;
-    let s4 = controller.create_session(&HostId::new("mbp"), "four".into(), None)?;
+    let s2 = controller.create_session(&HostId::new("local"), "two".into(), None)?;
+    let s3 = controller.create_session(&HostId::new("local"), "three".into(), None)?;
+    let s4 = controller.create_session(&HostId::new("local"), "four".into(), None)?;
     controller.focus_session(s2)?;
 
     assert_eq!(
@@ -372,28 +375,28 @@ fn reorder_session_moves_items_clamps_bounds_preserves_focus_and_follows_navigat
 fn unregister_host_removes_empty_remote_host_and_rejects_local_unknown_or_busy()
 -> Result<(), CoreError> {
     let mut controller = CockpitController::new(local_host());
-    let mini_id = HostId::new("mini");
-    controller.register_host(Host::remote_ssh(mini_id.clone(), "Mac Mini", "mini"))?;
+    let devbox_id = HostId::new("devbox");
+    controller.register_host(Host::remote_ssh(devbox_id.clone(), "Dev Box", "devbox"))?;
 
     assert_eq!(
         controller.unregister_host(&HostId::new("unknown")),
         Err(CoreError::UnknownHost(HostId::new("unknown")))
     );
     assert!(matches!(
-        controller.unregister_host(&HostId::new("mbp")),
+        controller.unregister_host(&HostId::new("local")),
         Err(CoreError::BackendFailure { context, .. }) if context == "unregister host"
     ));
 
-    let remote_session = controller.create_session(&mini_id, "remote".into(), None)?;
+    let remote_session = controller.create_session(&devbox_id, "remote".into(), None)?;
     assert!(matches!(
-        controller.unregister_host(&mini_id),
+        controller.unregister_host(&devbox_id),
         Err(CoreError::BackendFailure { context, .. }) if context == "unregister host"
     ));
 
     controller.close_session(remote_session)?;
-    let removed = controller.unregister_host(&mini_id)?;
-    assert_eq!(removed.id, mini_id);
+    let removed = controller.unregister_host(&devbox_id)?;
+    assert_eq!(removed.id, devbox_id);
     assert_eq!(controller.hosts().len(), 1);
-    assert_eq!(controller.hosts()[0].id, HostId::new("mbp"));
+    assert_eq!(controller.hosts()[0].id, HostId::new("local"));
     Ok(())
 }

@@ -2,11 +2,16 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TMP_BASE="${CODE_BUDDY_TEST_TMP_ROOT:-/Volumes/Tabletop/.tmp}"
-if [[ ! -d "${TMP_BASE}" ]]; then
-    echo "error: required temp root does not exist: ${TMP_BASE}" >&2
-    exit 1
+if [[ -n "${CODE_BUDDY_TEST_TMP_ROOT:-}" ]]; then
+    TMP_BASE="${CODE_BUDDY_TEST_TMP_ROOT}"
+elif [[ -n "${RUNNER_TEMP:-}" ]]; then
+    TMP_BASE="${RUNNER_TEMP}"
+elif [[ -n "${TMPDIR:-}" ]]; then
+    TMP_BASE="${TMPDIR}"
+else
+    TMP_BASE="/tmp"
 fi
+mkdir -p "${TMP_BASE}"
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -93,7 +98,8 @@ test_gitignore_ignores_play_kit() {
 test_bash_syntax_all_scripts() {
     bash -n "${REPO_ROOT}/scripts/ship.sh"
     bash -n "${REPO_ROOT}/scripts/restore-sessions.sh"
-    bash -n "${REPO_ROOT}/scripts/update-mbp.sh"
+    bash -n "${REPO_ROOT}/scripts/update-from-remote.sh"
+    bash -n "${REPO_ROOT}/scripts/macos-aqua-tmux-bootstrap.sh"
     bash -n "${REPO_ROOT}/scripts/bench-runtime-macos.sh"
     bash -n "${REPO_ROOT}/scripts/test-ship-and-update.sh"
     bash -n "${REPO_ROOT}/scripts/package-dmg.sh"
@@ -103,7 +109,8 @@ test_bash_syntax_all_scripts() {
     if command -v shellcheck >/dev/null 2>&1; then
         shellcheck "${REPO_ROOT}/scripts/ship.sh" \
             "${REPO_ROOT}/scripts/restore-sessions.sh" \
-            "${REPO_ROOT}/scripts/update-mbp.sh" \
+            "${REPO_ROOT}/scripts/update-from-remote.sh" \
+            "${REPO_ROOT}/scripts/macos-aqua-tmux-bootstrap.sh" \
             "${REPO_ROOT}/scripts/bench-runtime-macos.sh" \
             "${REPO_ROOT}/scripts/test-ship-and-update.sh" \
             "${REPO_ROOT}/scripts/package-dmg.sh" \
@@ -155,7 +162,7 @@ EOF
     # Simulate macOS launchd internal TMPDIR while invoking through documented symlink.
     env -u RUSTFLAGS \
     TMPDIR="/var/folders/fake/internal" \
-    CODE_BUDDY_TMPDIR="${dir}/tabletop-tmp" \
+    CODE_BUDDY_TMPDIR="${dir}/custom-tmp" \
     CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
     CODE_BUDDY_XCRUN_BIN="${fake_bin_dir}/xcrun-missing" \
     CODE_BUDDY_PLAY_KIT_DIR="${fake_play_kit}" \
@@ -168,8 +175,8 @@ EOF
     assert_eq "$(stat -f '%Lp' "${fake_play_kit}/VERSION")" "644" "VERSION file permissions"
     assert_eq "$("${fake_play_kit}/code-buddy")" "code-buddy-v1" "play-kit binary output"
     assert_eq "$("${fake_install}")" "code-buddy-v1" "installed binary output"
-    grep -Fq "build --release --bin code-buddy|TMPDIR=${dir}/tabletop-tmp|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
-    grep -Fq "metadata --no-deps --format-version 1|TMPDIR=${dir}/tabletop-tmp|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
+    grep -Fq "build --release --bin code-buddy|TMPDIR=${dir}/custom-tmp|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
+    grep -Fq "metadata --no-deps --format-version 1|TMPDIR=${dir}/custom-tmp|RUSTFLAGS=-C target-cpu=apple-m1" "${cargo_log}"
     grep -Eq '^sha=[0-9a-f]{40}$' "${fake_play_kit}/VERSION"
     grep -Eq '^short_sha=[0-9a-f]{7,}$' "${fake_play_kit}/VERSION"
     grep -Eq '^built_at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "${fake_play_kit}/VERSION"
@@ -182,7 +189,7 @@ echo "code-buddy-v2"
 BIN
     chmod +x "${fake_target}/release/code-buddy"
 
-    CODE_BUDDY_TMPDIR="${dir}/tabletop-tmp" \
+    CODE_BUDDY_TMPDIR="${dir}/custom-tmp" \
     CODE_BUDDY_CARGO_BIN="${fake_bin_dir}/cargo" \
     CODE_BUDDY_PLAY_KIT_DIR="${fake_play_kit}" \
     CODE_BUDDY_INSTALL_BIN="${fake_install}" \
@@ -492,15 +499,15 @@ if [[ "${1:-}" == "ctl" && "${2:-}" == "sessions" && "${3:-}" == "list" ]]; then
     {
       "session_id": 1,
       "title": "Agent Alpha",
-      "host_id": "mbp",
-      "working_directory": "/Volumes/Tabletop/Office/code-buddy",
+      "host_id": "local",
+      "working_directory": "/workspace/code-buddy",
       "tmux_pane_id": "%1"
     },
     {
       "session_id": 2,
-      "title": "Mini Build",
-      "host_id": "mini",
-      "working_directory": "/Volumes/Tabletop/Office",
+      "title": "DevBox Build",
+      "host_id": "devbox",
+      "working_directory": "/workspace",
       "tmux_pane_id": "%7"
     }
   ]
@@ -518,15 +525,15 @@ EOF
     {
       "session_id": 1,
       "title": "Old Title Should Lose To Ctl",
-      "host_id": "mbp",
-      "working_directory": "/Volumes/Tabletop/Office/code-buddy",
+      "host_id": "local",
+      "working_directory": "/workspace/code-buddy",
       "tmux_pane_id": "%1"
     },
     {
       "session_id": 9,
       "title": "Stale Pre-Quit Session Must Be Ignored",
-      "host_id": "mbp",
-      "working_directory": "/Users/test/stale"
+      "host_id": "local",
+      "working_directory": "/home/user/stale"
     }
   ]
 }
@@ -537,11 +544,11 @@ JSON
 set -euo pipefail
 printf '%s\n' "\$*" >> "${tmux_log}"
 if [[ "\${1:-}" == "-L" && "\${2:-}" == "code-buddy-local" ]]; then
-    printf '%%1\tzsh-window\t/Volumes/Tabletop/Office/code-buddy\tclaude\t0\n'
-    printf '%%2\tExtra Local Pane\t/Volumes/Tabletop/Office/code-buddy\tagy\t0\n'
+    printf '%%1\tzsh-window\t/workspace/code-buddy\tclaude\t0\n'
+    printf '%%2\tExtra Local Pane\t/workspace/code-buddy\tagy\t0\n'
     exit 0
 fi
-printf '%%99\tpersonal-default-server\t/Users/test\tzsh\t0\n'
+printf '%%99\tpersonal-default-server\t/home/user\tzsh\t0\n'
 EOF
     chmod +x "${fake_bin_dir}/tmux"
 
@@ -570,10 +577,10 @@ assert not any(s["tmux_pane_id"] == "%99" for s in sessions), sessions
 assert not os.path.exists(sys.argv[3]), "tmux should not be queried when ctl sessions list succeeds"
 
 by_pane = {s["tmux_pane_id"]: s for s in sessions if s["tmux_pane_id"]}
-assert by_pane["%1"]["host_id"] == "mbp"
+assert by_pane["%1"]["host_id"] == "local"
 assert by_pane["%1"]["title"] == "Agent Alpha"
-assert by_pane["%7"]["host_id"] == "mini"
-assert by_pane["%7"]["title"] == "Mini Build"
+assert by_pane["%7"]["host_id"] == "devbox"
+assert by_pane["%7"]["title"] == "DevBox Build"
 PY
 }
 
@@ -605,9 +612,9 @@ set -euo pipefail
 printf '%s\n' "\$*" >> "${tmux_log}"
 if [[ "\${1:-}" == "-L" && "\${2:-}" == "custom-local-sock" ]]; then
     [[ "\${3:-}" == "list-panes" && "\${4:-}" == "-s" && "\${5:-}" == "-t" && "\${6:-}" == "=custom-local-sess" ]]
-    printf '%%1\tlive-agent\t/Volumes/Tabletop/Office/code-buddy\tclaude\t0\n'
-    printf '%%2\tlive-agent\t/Volumes/Tabletop/Office/code-buddy\tagy\t0\n'
-    printf '%%3\tdead-shell\t/Volumes/Tabletop/Office/code-buddy\tzsh\t1\n'
+    printf '%%1\tlive-agent\t/workspace/code-buddy\tclaude\t0\n'
+    printf '%%2\tlive-agent\t/workspace/code-buddy\tagy\t0\n'
+    printf '%%3\tdead-shell\t/workspace/code-buddy\tzsh\t1\n'
     exit 0
 fi
 echo "unexpected default-server tmux query: \$*" >&2
@@ -660,7 +667,7 @@ EOF
     chmod +x "${fake_bin_dir}/tmux"
 
     cat > "${sessions_file}" <<'JSON'
-[{"host_id": "mbp", "title": "Fallback Session", "working_directory": "/Volumes/Tabletop"}]
+[{"host_id": "local", "title": "Fallback Session", "working_directory": "/workspace"}]
 JSON
 
     local out
@@ -718,16 +725,16 @@ test_restore_sessions_restore_creates_missing_and_is_idempotent() {
   "sessions": [
     {
       "session_id": 10,
-      "host_id": "mbp",
+      "host_id": "local",
       "title": "Parallel Agent",
-      "working_directory": "/Volumes/Tabletop/a",
+      "working_directory": "/workspace/a",
       "tmux_pane_id": "%1"
     },
     {
       "session_id": 11,
-      "host_id": "mini",
+      "host_id": "devbox",
       "title": "Live By Tuple",
-      "working_directory": "/Volumes/Tabletop/b/"
+      "working_directory": "/workspace/b/"
     }
   ]
 }
@@ -738,26 +745,26 @@ JSON
   "schema_version": 1,
   "sessions": [
     {
-      "host_id": "mbp",
+      "host_id": "local",
       "title": "Parallel Agent",
-      "working_directory": "/Volumes/Tabletop/a",
+      "working_directory": "/workspace/a",
       "tmux_pane_id": "%1"
     },
     {
-      "host_id": "mbp",
+      "host_id": "local",
       "title": "Parallel Agent",
-      "working_directory": "/Volumes/Tabletop/a",
+      "working_directory": "/workspace/a",
       "tmux_pane_id": "%2"
     },
     {
-      "host_id": "mini",
+      "host_id": "devbox",
       "title": "Live By Tuple",
-      "working_directory": "/Volumes/Tabletop/b"
+      "working_directory": "/workspace/b"
     },
     {
-      "host_id": "mbp",
+      "host_id": "local",
       "title": "Needs Restore",
-      "working_directory": "/Volumes/Tabletop/c"
+      "working_directory": "/workspace/c"
     }
   ]
 }
@@ -832,23 +839,23 @@ test_restore_sessions_cross_restart_shifted_session_id_and_ephemeral_title_drift
   "sessions": [
     {
       "session_id": 4,
-      "host_id": "mbp",
+      "host_id": "local",
       "title": "Renamed After Adopt",
-      "working_directory": "/Volumes/Tabletop/Office/code-buddy",
+      "working_directory": "/workspace/code-buddy",
       "tmux_pane_id": "%1"
     },
     {
       "session_id": 5,
-      "host_id": "mini",
-      "title": "Mini Build",
-      "working_directory": "/Volumes/Tabletop/Office",
+      "host_id": "devbox",
+      "title": "DevBox Build",
+      "working_directory": "/workspace",
       "tmux_pane_id": "%7"
     },
     {
       "session_id": 6,
-      "host_id": "mbp",
+      "host_id": "local",
       "title": "zsh",
-      "working_directory": "/Volumes/Tabletop/Office/blog"
+      "working_directory": "/workspace/docs"
     }
   ]
 }
@@ -860,23 +867,23 @@ JSON
   "sessions": [
     {
       "session_id": 1,
-      "host_id": "mbp",
+      "host_id": "local",
       "title": "Agent Alpha",
-      "working_directory": "/Volumes/Tabletop/Office/code-buddy",
+      "working_directory": "/workspace/code-buddy",
       "tmux_pane_id": "%1"
     },
     {
       "session_id": 2,
-      "host_id": "mini",
-      "title": "Mini Build",
-      "working_directory": "/Volumes/Tabletop/Office",
+      "host_id": "devbox",
+      "title": "DevBox Build",
+      "working_directory": "/workspace",
       "tmux_pane_id": "%7"
     },
     {
       "session_id": 3,
-      "host_id": "mbp",
+      "host_id": "local",
       "title": "blog — claude",
-      "working_directory": "/Volumes/Tabletop/Office/blog"
+      "working_directory": "/workspace/docs"
     }
   ]
 }
@@ -911,7 +918,7 @@ PY
     cat > "${count_mismatch_state}" <<'JSON'
 {
   "sessions": [
-    {"session_id": 20, "host_id": "mbp", "title": "zsh", "working_directory": "/Volumes/Tabletop/Office/blog"}
+    {"session_id": 20, "host_id": "local", "title": "zsh", "working_directory": "/workspace/docs"}
   ]
 }
 JSON
@@ -919,8 +926,8 @@ JSON
 {
   "schema_version": 1,
   "sessions": [
-    {"session_id": 1, "host_id": "mbp", "title": "blog — claude", "working_directory": "/Volumes/Tabletop/Office/blog"},
-    {"session_id": 2, "host_id": "mbp", "title": "blog — codex", "working_directory": "/Volumes/Tabletop/Office/blog"}
+    {"session_id": 1, "host_id": "local", "title": "blog — claude", "working_directory": "/workspace/docs"},
+    {"session_id": 2, "host_id": "local", "title": "blog — codex", "working_directory": "/workspace/docs"}
   ]
 }
 JSON
@@ -942,10 +949,10 @@ assert len(res["restored"]) == 2, f"expected count mismatch to refuse relaxed ma
 PY
 }
 
-test_update_mbp_full_flow_and_auto_restore_without_flag() {
+test_update_from_remote_full_flow_and_auto_restore_without_flag() {
     local dir="$1"
-    local play_kit="${dir}/mini-play-kit"
-    local countertop="${dir}/Countertop/code-buddy"
+    local play_kit="${dir}/remote-play-kit"
+    local install_dir="${dir}/install-root/owo-mux"
     local local_bin="${dir}/local-bin/code-buddy"
     local cargo_bin="${dir}/cargo-bin/code-buddy"
     local snapshot_file="${dir}/app-support/last-update-sessions.json"
@@ -953,8 +960,8 @@ test_update_mbp_full_flow_and_auto_restore_without_flag() {
     local event_log="${dir}/events.log"
     local helper_py="${dir}/mock_ctl.py"
     local symlink_update="${dir}/local-bin/code-buddy-update"
-    mkdir -p "${play_kit}" "${countertop}" "${dir}/cargo-bin" "${dir}/local-bin" "${state_dir}"
-    ln -s "${REPO_ROOT}/scripts/update-mbp.sh" "${symlink_update}"
+    mkdir -p "${play_kit}" "${install_dir}" "${dir}/cargo-bin" "${dir}/local-bin" "${state_dir}"
+    ln -s "${REPO_ROOT}/scripts/update-from-remote.sh" "${symlink_update}"
     write_mock_ctl_create_helper "${helper_py}"
 
     printf 'sha=1234567890abcdef1234567890abcdef12345678\nshort_sha=1234567\nbuilt_at=2026-12-01T19:00:00Z\n' > "${play_kit}/VERSION"
@@ -962,8 +969,8 @@ test_update_mbp_full_flow_and_auto_restore_without_flag() {
     cat > "${state_dir}/live-sessions.json" <<'JSON'
 {
   "sessions": [
-    {"session_id": 1, "host_id": "mbp", "title": "Main Agent", "working_directory": "/Volumes/Tabletop/Office/code-buddy", "tmux_pane_id": "%1"},
-    {"session_id": 2, "host_id": "mbp", "title": "Docs Agent", "working_directory": "/Volumes/Tabletop/Office/blog"}
+    {"session_id": 1, "host_id": "local", "title": "Main Agent", "working_directory": "/workspace/code-buddy", "tmux_pane_id": "%1"},
+    {"session_id": 2, "host_id": "local", "title": "Docs Agent", "working_directory": "/workspace/docs"}
   ]
 }
 JSON
@@ -981,8 +988,8 @@ if [[ -z "\${cmd}" || "\${cmd}" == "--allow-orchestrate" || "\${cmd}" == "--sock
     cat > "\${STATE_DIR}/live-sessions.json" <<'JSON'
 {
   "sessions": [
-    {"session_id": 1, "host_id": "mbp", "title": "Main Agent", "working_directory": "/Volumes/Tabletop/Office/code-buddy", "tmux_pane_id": "%1"},
-    {"session_id": 99, "host_id": "mbp", "title": "zsh", "working_directory": "/Users/test"}
+    {"session_id": 1, "host_id": "local", "title": "Main Agent", "working_directory": "/workspace/code-buddy", "tmux_pane_id": "%1"},
+    {"session_id": 99, "host_id": "local", "title": "zsh", "working_directory": "/home/user"}
   ]
 }
 JSON
@@ -1013,7 +1020,7 @@ fi
 exit 2
 EOF
     chmod +x "${play_kit}/code-buddy"
-    cp "${play_kit}/code-buddy" "${countertop}/code-buddy"
+    cp "${play_kit}/code-buddy" "${install_dir}/code-buddy"
     cp "${play_kit}/code-buddy" "${cargo_bin}"
 
     # Simulate a live `code-buddy mcp` process staying alive throughout quit/relaunch!
@@ -1021,10 +1028,10 @@ EOF
     mkdir -p "${fake_bin_dir}"
     cat > "${fake_bin_dir}/ps" <<EOF
 #!/usr/bin/env bash
-printf '777777 /Users/test/.local/bin/code-buddy mcp\n'
+printf '777777 /home/user/.local/bin/code-buddy mcp\n'
 st="\$(cat "${state_dir}/daemon-state" 2>/dev/null || echo stopped)"
 if [[ "\${st}" == "running" || "\${st}" == "running-new" ]]; then
-    printf '888888 %s/code-buddy --allow-orchestrate\n' "${countertop}"
+    printf '888888 %s/code-buddy --allow-orchestrate\n' "${install_dir}"
 fi
 EOF
     chmod +x "${fake_bin_dir}/ps"
@@ -1047,11 +1054,11 @@ EOF
     CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
         "${symlink_update}" \
         --source "${play_kit}/" \
-        --dest "${countertop}" >/dev/null
+        --dest "${install_dir}" >/dev/null
 
     assert_file_exists "${snapshot_file}"
-    assert_eq "$(readlink "${local_bin}")" "${countertop}/code-buddy" "local bin symlink target"
-    assert_eq "$(readlink "${cargo_bin}")" "${countertop}/code-buddy" "cargo bin symlink target"
+    assert_eq "$(readlink "${local_bin}")" "${install_dir}/code-buddy" "local bin symlink target"
+    assert_eq "$(readlink "${cargo_bin}")" "${install_dir}/code-buddy" "cargo bin symlink target"
 
     python3 -I - "${snapshot_file}" "${event_log}" "${state_dir}/live-sessions.json" <<'PY'
 import json, sys
@@ -1068,19 +1075,19 @@ assert len(live["sessions"]) == 3, live
 PY
 }
 
-test_update_mbp_no_restart_sigterm_and_snapshot_preservation() {
+test_update_from_remote_no_restart_sigterm_and_snapshot_preservation() {
     local dir="$1"
-    local play_kit="${dir}/mini-play-kit"
-    local countertop="${dir}/Countertop/code-buddy"
+    local play_kit="${dir}/remote-play-kit"
+    local install_dir="${dir}/install-root/owo-mux"
     local local_bin="${dir}/local-bin/code-buddy"
     local snapshot_file="${dir}/app-support/last-update-sessions.json"
     local launched_flag="${dir}/launched"
-    mkdir -p "${play_kit}" "${countertop}" "$(dirname "${snapshot_file}")"
+    mkdir -p "${play_kit}" "${install_dir}" "$(dirname "${snapshot_file}")"
 
     # Pre-seed a non-empty snapshot so we can prove --no-restart leaves it untouched
     # while a 0-session restart overwrites it with an empty snapshot instead of resurrecting stale sessions.
     cat > "${snapshot_file}" <<'JSON'
-{"schema_version": 1, "sessions": [{"host_id": "mbp", "title": "Saved Before Crash", "working_directory": "/Volumes/Tabletop"}]}
+{"schema_version": 1, "sessions": [{"host_id": "local", "title": "Saved Before Crash", "working_directory": "/workspace"}]}
 JSON
 
     cat > "${play_kit}/code-buddy" <<EOF
@@ -1119,12 +1126,12 @@ EOF
     CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
     CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
     CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
-        "${REPO_ROOT}/scripts/update-mbp.sh" \
+        "${REPO_ROOT}/scripts/update-from-remote.sh" \
         --no-restart \
         --source "${play_kit}/" \
-        --dest "${countertop}" >/dev/null
+        --dest "${install_dir}" >/dev/null
 
-    assert_eq "$(readlink "${local_bin}")" "${countertop}/code-buddy" "--no-restart symlink"
+    assert_eq "$(readlink "${local_bin}")" "${install_dir}/code-buddy" "--no-restart symlink"
     if [[ -f "${launched_flag}" ]]; then
         echo "  expected --no-restart not to launch code-buddy" >&2
         return 1
@@ -1142,10 +1149,10 @@ EOF
     cat > "${fake_bin_dir}/ps" <<EOF
 #!/usr/bin/env bash
 if kill -0 "${gui_pid}" 2>/dev/null; then
-    printf '%s /Users/test/Documents/Countertop/code-buddy/code-buddy\n' "${gui_pid}"
+    printf '%s /home/user/.local/share/owo-mux/code-buddy\n' "${gui_pid}"
 fi
 if kill -0 "${mcp_pid}" 2>/dev/null; then
-    printf '%s /Users/test/.local/bin/code-buddy mcp\n' "${mcp_pid}"
+    printf '%s /home/user/.local/bin/code-buddy mcp\n' "${mcp_pid}"
 fi
 EOF
     chmod +x "${fake_bin_dir}/ps"
@@ -1159,9 +1166,9 @@ EOF
     CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
     CODE_BUDDY_QUIT_TIMEOUT_SECS=5 \
     CODE_BUDDY_HEALTH_TIMEOUT_SECS=5 \
-        "${REPO_ROOT}/scripts/update-mbp.sh" \
+        "${REPO_ROOT}/scripts/update-from-remote.sh" \
         --source "${play_kit}/" \
-        --dest "${countertop}" >/dev/null
+        --dest "${install_dir}" >/dev/null
 
     if kill -0 "${gui_pid}" 2>/dev/null; then
         echo "  expected GUI dummy process ${gui_pid} to be stopped via SIGTERM" >&2
@@ -1179,16 +1186,16 @@ assert snap["sessions"] == [], f"expected empty snapshot when 0 live sessions op
 PY
 }
 
-test_update_mbp_waits_for_tmux_hosts_synced_before_restore() {
+test_update_from_remote_waits_for_tmux_hosts_synced_before_restore() {
     local dir="$1"
-    local play_kit="${dir}/mini-play-kit"
-    local countertop="${dir}/Countertop/code-buddy"
+    local play_kit="${dir}/remote-play-kit"
+    local install_dir="${dir}/install-root/owo-mux"
     local local_bin="${dir}/local-bin/code-buddy"
     local snapshot_file="${dir}/app-support/last-update-sessions.json"
     local state_dir="${dir}/mock-state"
     local event_log="${dir}/events.log"
     local helper_py="${dir}/mock_ctl.py"
-    mkdir -p "${play_kit}" "${countertop}" "${dir}/local-bin" "${state_dir}"
+    mkdir -p "${play_kit}" "${install_dir}" "${dir}/local-bin" "${state_dir}"
     write_mock_ctl_create_helper "${helper_py}"
 
     printf 'sha=abcdefabcdefabcdefabcdefabcdefabcdefabcd\nshort_sha=abcdefa\nbuilt_at=2026-12-02T19:00:00Z\n' > "${play_kit}/VERSION"
@@ -1197,8 +1204,8 @@ test_update_mbp_waits_for_tmux_hosts_synced_before_restore() {
     cat > "${state_dir}/live-sessions.json" <<'JSON'
 {
   "sessions": [
-    {"session_id": 1, "host_id": "mbp", "title": "Local Agent", "working_directory": "/Volumes/Tabletop/Office/code-buddy", "tmux_pane_id": "%1"},
-    {"session_id": 2, "host_id": "mini", "title": "Remote Agent", "working_directory": "/Volumes/Tabletop/Office", "tmux_pane_id": "%7"}
+    {"session_id": 1, "host_id": "local", "title": "Local Agent", "working_directory": "/workspace/code-buddy", "tmux_pane_id": "%1"},
+    {"session_id": 2, "host_id": "devbox", "title": "Remote Agent", "working_directory": "/workspace", "tmux_pane_id": "%7"}
   ]
 }
 JSON
@@ -1246,8 +1253,8 @@ if [[ "\${cmd}" == "ctl" && "\${2:-}" == "state" ]]; then
     cat > "\${STATE_DIR}/live-sessions.json" <<'JSON'
 {
   "sessions": [
-    {"session_id": 10, "host_id": "mini", "title": "Remote Agent", "working_directory": "/Volumes/Tabletop/Office", "tmux_pane_id": "%7"},
-    {"session_id": 11, "host_id": "mbp", "title": "Local Agent", "working_directory": "/Volumes/Tabletop/Office/code-buddy", "tmux_pane_id": "%1"}
+    {"session_id": 10, "host_id": "devbox", "title": "Remote Agent", "working_directory": "/workspace", "tmux_pane_id": "%7"},
+    {"session_id": 11, "host_id": "local", "title": "Local Agent", "working_directory": "/workspace/code-buddy", "tmux_pane_id": "%1"}
   ]
 }
 JSON
@@ -1262,7 +1269,7 @@ fi
 exit 2
 EOF
     chmod +x "${play_kit}/code-buddy"
-    cp "${play_kit}/code-buddy" "${countertop}/code-buddy"
+    cp "${play_kit}/code-buddy" "${install_dir}/code-buddy"
 
     local fake_bin_dir="${dir}/fake-sys-bin"
     mkdir -p "${fake_bin_dir}"
@@ -1287,9 +1294,9 @@ EOF
     CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
     CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
     CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS=5 \
-        "${REPO_ROOT}/scripts/update-mbp.sh" \
+        "${REPO_ROOT}/scripts/update-from-remote.sh" \
         --source "${play_kit}/" \
-        --dest "${countertop}" >/dev/null
+        --dest "${install_dir}" >/dev/null
 
     python3 -I - "${event_log}" "${state_dir}/live-sessions.json" <<'PY'
 import json, sys
@@ -1311,7 +1318,7 @@ PY
     # must overwrite snapshot with empty sessions and create 0 resurrected sessions.
     local zero_log="${dir}/zero-events.log"
     cat > "${snapshot_file}" <<'JSON'
-{"schema_version": 1, "sessions": [{"host_id": "mbp", "title": "Old Closed Session", "working_directory": "/Volumes/Tabletop"}]}
+{"schema_version": 1, "sessions": [{"host_id": "local", "title": "Old Closed Session", "working_directory": "/workspace"}]}
 JSON
     cat > "${state_dir}/live-sessions.json" <<'JSON'
 {"sessions": []}
@@ -1350,7 +1357,7 @@ fi
 exit 2
 EOF
     chmod +x "${play_kit}/code-buddy"
-    cp "${play_kit}/code-buddy" "${countertop}/code-buddy"
+    cp "${play_kit}/code-buddy" "${install_dir}/code-buddy"
 
     CODE_BUDDY_LOCAL_BIN="${local_bin}" \
     CODE_BUDDY_CARGO_BIN_LINK="${dir}/nonexistent-cargo/code-buddy" \
@@ -1359,9 +1366,9 @@ EOF
     CODE_BUDDY_PS_BIN="${fake_bin_dir}/ps" \
     CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
     CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
-        "${REPO_ROOT}/scripts/update-mbp.sh" \
+        "${REPO_ROOT}/scripts/update-from-remote.sh" \
         --source "${play_kit}/" \
-        --dest "${countertop}" >/dev/null
+        --dest "${install_dir}" >/dev/null
 
     python3 -I - "${snapshot_file}" "${zero_log}" <<'PY'
 import json, sys
@@ -1373,7 +1380,7 @@ PY
 
     # Sub-case 3: bounded wait times out cleanly when tmux_hosts_synced remains false (e.g. unreachable remote host).
     cat > "${state_dir}/live-sessions.json" <<'JSON'
-{"sessions": [{"session_id": 1, "host_id": "mbp", "title": "Local Only", "working_directory": "/Volumes/Tabletop", "tmux_pane_id": "%1"}]}
+{"sessions": [{"session_id": 1, "host_id": "local", "title": "Local Only", "working_directory": "/workspace", "tmux_pane_id": "%1"}]}
 JSON
     cat > "${play_kit}/code-buddy" <<EOF
 #!/usr/bin/env bash
@@ -1403,7 +1410,7 @@ fi
 exit 2
 EOF
     chmod +x "${play_kit}/code-buddy"
-    cp "${play_kit}/code-buddy" "${countertop}/code-buddy"
+    cp "${play_kit}/code-buddy" "${install_dir}/code-buddy"
 
     local timeout_out
     timeout_out="$(
@@ -1415,9 +1422,9 @@ EOF
         CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
         CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
         CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS=1 \
-            "${REPO_ROOT}/scripts/update-mbp.sh" \
+            "${REPO_ROOT}/scripts/update-from-remote.sh" \
             --source "${play_kit}/" \
-            --dest "${countertop}"
+            --dest "${install_dir}"
     )"
     grep -Fq "timed out after 1s waiting for tmux_hosts_synced" <<<"${timeout_out}"
 
@@ -1425,7 +1432,7 @@ EOF
     local bad_status=0 bad_err=""
     bad_err="$(
         CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS=bogus \
-            "${REPO_ROOT}/scripts/update-mbp.sh" \
+            "${REPO_ROOT}/scripts/update-from-remote.sh" \
             --source "${play_kit}/" \
             --dest "${dir}/untouched-dest" 2>&1
     )" || bad_status=$?
@@ -1465,7 +1472,7 @@ fi
 exit 2
 EOF
     chmod +x "${play_kit}/code-buddy"
-    cp "${play_kit}/code-buddy" "${countertop}/code-buddy"
+    cp "${play_kit}/code-buddy" "${install_dir}/code-buddy"
 
     local legacy_out
     legacy_out="$(
@@ -1477,9 +1484,9 @@ EOF
         CODE_BUDDY_TMUX_BIN="${fake_bin_dir}/tmux" \
         CODE_BUDDY_LAUNCH_LOG="${dir}/launch.log" \
         CODE_BUDDY_TMUX_SYNC_TIMEOUT_SECS=5 \
-            "${REPO_ROOT}/scripts/update-mbp.sh" \
+            "${REPO_ROOT}/scripts/update-from-remote.sh" \
             --source "${play_kit}/" \
-            --dest "${countertop}"
+            --dest "${install_dir}"
     )"
     if grep -Fq "timed out" <<<"${legacy_out}"; then
         echo "  expected older binary lacking tmux_hosts_synced to short-circuit without timing out" >&2
@@ -1487,9 +1494,114 @@ EOF
     fi
 }
 
+test_oss_script_defaults_and_fail_closed_guards() {
+    local dir="$1"
+    local fake_home="${dir}/home"
+    local fake_src="${dir}/remote-play-kit"
+    local fake_bin_dir="${dir}/bin"
+    mkdir -p "${fake_home}" "${fake_src}" "${fake_bin_dir}"
+
+    # 1. update-from-remote.sh fails closed (exit 2) when --source is omitted or starts with '-'.
+    local status=0 err_out=""
+    err_out="$(
+        env -u CODE_BUDDY_PULL_SOURCE \
+        HOME="${fake_home}" \
+            "${REPO_ROOT}/scripts/update-from-remote.sh" --no-restart 2>&1
+    )" || status=$?
+    assert_eq "${status}" "2" "update-from-remote missing --source exit code"
+    grep -Fq -- "--source" <<<"${err_out}"
+
+    status=0
+    err_out="$(
+        env -u CODE_BUDDY_PULL_SOURCE \
+        HOME="${fake_home}" \
+            "${REPO_ROOT}/scripts/update-from-remote.sh" --no-restart --source "--rsh=sh -c id" 2>&1
+    )" || status=$?
+    assert_eq "${status}" "2" "update-from-remote leading-dash --source exit code"
+    grep -Fq -- "cannot start with '-'" <<<"${err_out}"
+
+    status=0
+    err_out="$(
+        env -u CODE_BUDDY_PULL_SOURCE \
+        HOME="${fake_home}" \
+            "${REPO_ROOT}/scripts/update-from-remote.sh" --no-restart --source "${fake_src}/" --dest "-bad-dest" 2>&1
+    )" || status=$?
+    assert_eq "${status}" "2" "update-from-remote leading-dash --dest exit code"
+    grep -Fq -- "cannot start with '-'" <<<"${err_out}"
+
+    # 2. update-from-remote.sh defaults --dest to ~/.local/share/owo-mux when omitted.
+    cat > "${fake_src}/code-buddy" <<'BIN'
+#!/usr/bin/env bash
+echo "owo-mux-pulled"
+BIN
+    chmod +x "${fake_src}/code-buddy"
+    printf 'sha=0123456789abcdef0123456789abcdef01234567\n' > "${fake_src}/VERSION"
+
+    env -u CODE_BUDDY_PULL_SOURCE -u CODE_BUDDY_DEST_DIR \
+    HOME="${fake_home}" \
+    CODE_BUDDY_LOCAL_BIN="${fake_home}/.local/bin/code-buddy" \
+    CODE_BUDDY_CARGO_BIN_LINK="${fake_home}/.cargo/bin/code-buddy" \
+        "${REPO_ROOT}/scripts/update-from-remote.sh" \
+        --no-restart \
+        --source "${fake_src}/" >/dev/null
+    assert_file_exists "${fake_home}/.local/share/owo-mux/code-buddy"
+    assert_eq "$("${fake_home}/.local/share/owo-mux/code-buddy")" "owo-mux-pulled" "default --dest binary"
+
+    # 3. macos-aqua-tmux-bootstrap.sh doctor fails closed (exit 2) when <ssh-alias> is omitted,
+    #    and single-quotes check_dir when passing it over ssh.
+    status=0
+    err_out="$("${REPO_ROOT}/scripts/macos-aqua-tmux-bootstrap.sh" doctor 2>&1)" || status=$?
+    assert_eq "${status}" "2" "bootstrap doctor missing ssh-alias exit code"
+    grep -Fq -- "<ssh-alias>" <<<"${err_out}"
+
+    local ssh_log="${dir}/ssh.log"
+    cat > "${fake_bin_dir}/mock-ssh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$@" > "${ssh_log}"
+cat >/dev/null
+EOF
+    chmod +x "${fake_bin_dir}/mock-ssh"
+
+    CODE_BUDDY_SSH_BIN="${fake_bin_dir}/mock-ssh" \
+        "${REPO_ROOT}/scripts/macos-aqua-tmux-bootstrap.sh" doctor devbox "/workspace/My's Projects" >/dev/null
+    grep -Fqx -- "sh -s -- '/workspace/My'\\''s Projects'" "${ssh_log}"
+
+    CODE_BUDDY_SSH_BIN="${fake_bin_dir}/mock-ssh" \
+        "${REPO_ROOT}/scripts/macos-aqua-tmux-bootstrap.sh" doctor devbox >/dev/null
+    grep -Fqx -- "sh -s --" "${ssh_log}"
+
+    # 4. restore-sessions.sh snapshot defaults local host_id to "local" when config omits [local].
+    cat > "${fake_bin_dir}/code-buddy" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+    cat > "${fake_bin_dir}/tmux" <<'EOF'
+#!/usr/bin/env bash
+printf '%%1\tshell\t/workspace/app\tzsh\t0\n'
+EOF
+    chmod +x "${fake_bin_dir}/code-buddy" "${fake_bin_dir}/tmux"
+
+    local snap_out
+    snap_out="$(
+        env -u CODE_BUDDY_LOCAL_HOST \
+        HOME="${fake_home}" \
+        XDG_CONFIG_HOME="${dir}/empty-xdg" \
+        CODE_BUDDY_SESSIONS_FILE="${dir}/missing-sessions.json" \
+            "${REPO_ROOT}/scripts/restore-sessions.sh" snapshot \
+            --code-buddy "${fake_bin_dir}/code-buddy" \
+            --tmux "${fake_bin_dir}/tmux"
+    )"
+    python3 -I - "${snap_out}" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+assert len(data["sessions"]) == 1, data
+assert data["sessions"][0]["host_id"] == "local", data
+PY
+}
+
 test_readme_documents_one_line_commands() {
     grep -Fq './scripts/ship.sh' "${REPO_ROOT}/README.md"
-    grep -Fq './scripts/update-mbp.sh' "${REPO_ROOT}/README.md"
+    grep -Fq './scripts/update-from-remote.sh' "${REPO_ROOT}/README.md"
     grep -Fq './scripts/restore-sessions.sh snapshot' "${REPO_ROOT}/README.md"
     grep -Fq './scripts/restore-sessions.sh restore' "${REPO_ROOT}/README.md"
 }
@@ -1518,9 +1630,10 @@ run_test test_restore_sessions_snapshot_fallback_reads_config_local_id_and_filte
 run_test test_restore_sessions_snapshot_fallback_and_corrupt_error
 run_test test_restore_sessions_restore_creates_missing_and_is_idempotent
 run_test test_restore_sessions_cross_restart_shifted_session_id_and_ephemeral_title_drift
-run_test test_update_mbp_full_flow_and_auto_restore_without_flag
-run_test test_update_mbp_no_restart_sigterm_and_snapshot_preservation
-run_test test_update_mbp_waits_for_tmux_hosts_synced_before_restore
+run_test test_update_from_remote_full_flow_and_auto_restore_without_flag
+run_test test_update_from_remote_no_restart_sigterm_and_snapshot_preservation
+run_test test_update_from_remote_waits_for_tmux_hosts_synced_before_restore
+run_test test_oss_script_defaults_and_fail_closed_guards
 run_test test_readme_documents_one_line_commands
 
 printf 'Summary: %d passed, %d failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"

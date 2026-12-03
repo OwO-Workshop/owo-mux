@@ -97,7 +97,7 @@ impl CockpitController {
         &self.hosts
     }
 
-    /// Registers an additional Host (such as a configured remote SSH Host like `mini`).
+    /// Registers an additional Host (such as a configured remote SSH Host like `devbox`).
     pub fn register_host(&mut self, host: Host) -> Result<(), CoreError> {
         if self.hosts.iter().any(|existing| existing.id == host.id) {
             return Err(CoreError::backend(

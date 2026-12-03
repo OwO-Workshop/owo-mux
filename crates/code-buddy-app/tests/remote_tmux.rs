@@ -158,7 +158,7 @@ impl TmuxTransport for ScriptedTransport {
 }
 
 fn make_test_host_config() -> Result<RemoteHostConfig, CoreError> {
-    RemoteHostConfig::new(HostId::new("mini"), "Mac Mini", "mini").map_err(CoreError::from)
+    RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox").map_err(CoreError::from)
 }
 
 #[test]
@@ -185,7 +185,7 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     assert!(cmd2.starts_with("list-panes -s -F "));
     conn1.send_wire(concat!(
         "%begin 100 3 1\n",
-        "$0\texisting\t@0\tclaude\t%0\t/Volumes/Tabletop\t0\t\t\t4242\tclaude\n",
+        "$0\texisting\t@0\tclaude\t%0\t/workspace\t0\t\t\t4242\tclaude\n",
         "%end 100 3 1\n",
     ));
 
@@ -247,7 +247,7 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     assert!(recon_list.starts_with("list-panes -s -F "));
     conn2.send_wire(concat!(
         "%begin 200 3 1\n",
-        "$0\texisting\t@0\tclaude\t%0\t/Volumes/Tabletop\t0\t\t\t4242\tclaude\n",
+        "$0\texisting\t@0\tclaude\t%0\t/workspace\t0\t\t\t4242\tclaude\n",
         "%end 200 3 1\n",
     ));
 
@@ -264,7 +264,7 @@ fn sim_transport_adopts_panes_handles_pause_reconnect_osc7501_and_pane_dead_stat
     assert!(dead_list.starts_with("list-panes -s -F "));
     conn2.send_wire(concat!(
         "%begin 201 6 1\n",
-        "$0\texisting\t@0\tclaude[dead]\t%0\t/Volumes/Tabletop\t1\t42\t\t4242\tclaude\n",
+        "$0\texisting\t@0\tclaude[dead]\t%0\t/workspace\t1\t42\t\t4242\tclaude\n",
         "%end 201 6 1\n",
     ));
 
@@ -323,7 +323,7 @@ fn multi_host_backend_routes_local_and_sim_remote_sessions_side_by_side() -> Res
         Duration::from_secs(30),
     )?;
 
-    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let local_host = Host::local(HostId::new("local"), "Local");
     let mut multi =
         MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
     multi.add_remote_host(host_config.id.clone(), remote_backend);
@@ -334,7 +334,7 @@ fn multi_host_backend_routes_local_and_sim_remote_sessions_side_by_side() -> Res
     let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire(concat!(
         "%begin 10 3 1\n",
-        "$0\twork\t@0\tzsh\t%0\t/Volumes/Tabletop\t0\t\t\t101\tzsh\n",
+        "$0\twork\t@0\tzsh\t%0\t/workspace\t0\t\t\t101\tzsh\n",
         "%end 10 3 1\n",
     ));
 
@@ -373,7 +373,7 @@ fn multi_host_backend_routes_local_and_sim_remote_sessions_side_by_side() -> Res
     conn.send_wire("%begin 11 5 1\nhello remote\n%end 11 5 1\n");
 
     let local_session_id = runtime.spawn_session(
-        &HostId::new("mbp"),
+        &HostId::new("local"),
         "local-sh".into(),
         Some("/bin/sh".into()),
         Vec::new(),
@@ -511,7 +511,7 @@ fn real_tmux_integration_adopts_different_named_session_streams_live_output_and_
         Duration::from_millis(200),
     )?;
 
-    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let local_host = Host::local(HostId::new("local"), "Local");
     let mut multi =
         MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
     multi.add_remote_host(host_config.id.clone(), remote_backend);
@@ -649,7 +649,7 @@ fn remote_tmux_propagates_pane_current_path_updates_through_multi_host_into_runt
         Duration::from_secs(30),
     )?;
 
-    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let local_host = Host::local(HostId::new("local"), "Local");
     let mut multi =
         MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
     multi.add_remote_host(host_config.id.clone(), remote_backend);
@@ -660,7 +660,7 @@ fn remote_tmux_propagates_pane_current_path_updates_through_multi_host_into_runt
     let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire(concat!(
         "%begin 10 3 1\n",
-        "$0\twork\t@0\tzsh\t%0\t/Volumes/Tabletop\t0\t\t\t101\tzsh\n",
+        "$0\twork\t@0\tzsh\t%0\t/workspace\t0\t\t\t101\tzsh\n",
         "%end 10 3 1\n",
     ));
 
@@ -704,7 +704,7 @@ fn remote_tmux_propagates_pane_current_path_updates_through_multi_host_into_runt
             .controller()
             .session(remote_session_id)
             .and_then(|s| s.working_directory.as_deref()),
-        Some("/Volumes/Tabletop")
+        Some("/workspace")
     );
 
     conn.send_wire("%window-renamed @0 code-buddy\n");
@@ -712,7 +712,7 @@ fn remote_tmux_propagates_pane_current_path_updates_through_multi_host_into_runt
     assert!(list_cmd.starts_with("list-panes -s -F "));
     conn.send_wire(concat!(
         "%begin 12 6 1\n",
-        "$0\twork\t@0\tcode-buddy\t%0\t/Volumes/Tabletop/Office/code-buddy\t0\t\t\t101\tzsh\n",
+        "$0\twork\t@0\tcode-buddy\t%0\t/workspace/code-buddy\t0\t\t\t101\tzsh\n",
         "%end 12 6 1\n",
     ));
 
@@ -726,7 +726,7 @@ fn remote_tmux_propagates_pane_current_path_updates_through_multi_host_into_runt
             .controller()
             .session(remote_session_id)
             .and_then(|s| s.working_directory.as_deref())
-            == Some("/Volumes/Tabletop/Office/code-buddy")
+            == Some("/workspace/code-buddy")
         {
             updated = true;
             break;
@@ -742,7 +742,7 @@ fn remote_tmux_propagates_pane_current_path_updates_through_multi_host_into_runt
             .session_backend()
             .session_working_directory(remote_session_id)
             .as_deref(),
-        Some("/Volumes/Tabletop/Office/code-buddy")
+        Some("/workspace/code-buddy")
     );
 
     runtime.close_session(remote_session_id)?;
@@ -768,7 +768,7 @@ fn remote_tmux_spawn_forwards_title_tilde_cwd_and_default_shell_args() -> Result
         Duration::from_secs(30),
     )?;
 
-    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let local_host = Host::local(HostId::new("local"), "Local");
     let mut multi =
         MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
     multi.add_remote_host(host_config.id.clone(), remote_backend);
@@ -788,7 +788,7 @@ fn remote_tmux_spawn_forwards_title_tilde_cwd_and_default_shell_args() -> Result
         let cmd = conn.recv_command(Duration::from_secs(3))?;
         conn.send_wire(concat!(
             "%begin 11 4 1\n",
-            "$0\tcode-buddy\t@2\tagy-mini\t%5\t/Users/constdecimalserrno/Office\t0\t\t\t999\tzsh\n",
+            "$0\tcode-buddy\t@2\tagy-devbox\t%5\t/home/user/projects\t0\t\t\t999\tzsh\n",
             "%end 11 4 1\n",
         ));
         let _ = conn.recv_command(Duration::from_secs(2));
@@ -801,7 +801,7 @@ fn remote_tmux_spawn_forwards_title_tilde_cwd_and_default_shell_args() -> Result
 
     let session_id = runtime.spawn_session(
         &host_config.id,
-        "agy-mini".into(),
+        "agy-devbox".into(),
         None,
         vec!["-lic".into(), "agy; exec zsh -l".into()],
         Some("~/Office".into()),
@@ -814,7 +814,7 @@ fn remote_tmux_spawn_forwards_title_tilde_cwd_and_default_shell_args() -> Result
         .map_err(|_| CoreError::backend("responder thread", "panicked"))??;
 
     assert!(
-        sent_cmd.contains(" -n 'agy-mini'"),
+        sent_cmd.contains(" -n 'agy-devbox'"),
         "expected remote new-window to pass -n title, got: {sent_cmd:?}"
     );
     assert!(
@@ -835,14 +835,14 @@ fn remote_tmux_spawn_forwards_title_tilde_cwd_and_default_shell_args() -> Result
 #[test]
 fn multi_host_backend_forwards_local_session_liveness_into_runtime_layer2() -> Result<(), CoreError>
 {
-    let local_host = Host::local(HostId::new("mini"), "Mac Mini");
+    let local_host = Host::local(HostId::new("devbox"), "Dev Box");
     let multi = MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
     let initial_size = TerminalSize::new(80, 24, 8, 16)?;
     let mut runtime =
         CockpitRuntime::new(local_host, multi, initial_size, GhosttyTerminalBackend::new);
 
     let session_id = runtime.spawn_session(
-        &HostId::new("mini"),
+        &HostId::new("devbox"),
         "lic-local".into(),
         Some("/bin/zsh".into()),
         vec!["-fic".into(), "/bin/sleep 0.4; exec /bin/zsh -f -i".into()],
@@ -975,7 +975,7 @@ fn real_tmux_integration_sets_window_title_expands_tilde_cwd_and_runs_default_sh
         Duration::from_millis(200),
     )?;
 
-    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let local_host = Host::local(HostId::new("local"), "Local");
     let mut multi =
         MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
     multi.add_remote_host(host_config.id.clone(), remote_backend);
@@ -1069,11 +1069,11 @@ fn remote_and_multi_host_backends_expose_session_tmux_pane_id_for_adopted_and_sp
     let _list_cmd = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire(concat!(
         "%begin 100 3 1\n",
-        "$0\tcode-buddy\t@0\twork\t%3\t/Volumes/Tabletop\t0\t\t\t4242\tzsh\n",
+        "$0\tcode-buddy\t@0\twork\t%3\t/workspace\t0\t\t\t4242\tzsh\n",
         "%end 100 3 1\n",
     ));
 
-    let local_host_id = HostId::new("mbp");
+    let local_host_id = HostId::new("local");
     let mut multi =
         MultiHostSessionBackend::new(local_host_id.clone(), LocalPtySessionBackend::new());
     multi.add_remote_host(host_config.id.clone(), remote_backend);
@@ -1113,7 +1113,7 @@ fn remote_and_multi_host_backends_expose_session_tmux_pane_id_for_adopted_and_sp
         let _ = spawn_conn_out.send(
             concat!(
                 "%begin 102 6 1\n",
-                "$0\tcode-buddy\t@1\tnew-win\t%9\t/Volumes/Tabletop\t0\t\t\t5151\tzsh\n",
+                "$0\tcode-buddy\t@1\tnew-win\t%9\t/workspace\t0\t\t\t5151\tzsh\n",
                 "%end 102 6 1\n",
             )
             .as_bytes()
@@ -1163,7 +1163,7 @@ fn multi_host_backend_exposes_remote_connection_status_per_host() -> Result<(), 
         Duration::from_secs(30),
     )?;
 
-    let local_host_id = HostId::new("mbp");
+    let local_host_id = HostId::new("local");
     let mut multi =
         MultiHostSessionBackend::new(local_host_id.clone(), LocalPtySessionBackend::new());
     multi.add_remote_host(host_config.id.clone(), remote_backend);
@@ -1244,7 +1244,7 @@ fn sim_local_tmux_configures_isolated_server_tracks_liveness_kills_adopted_on_cl
     let (transport, _) = ScriptedTransport::new();
     let conn = transport.push_connection()?;
 
-    let local_config = LocalHostConfig::new(HostId::new("mbp"), "MacBook Pro")?;
+    let local_config = LocalHostConfig::new(HostId::new("local"), "Local")?;
     let local_backend = RemoteTmuxSessionBackend::with_local_transport(
         &local_config,
         transport,
@@ -1264,7 +1264,7 @@ fn sim_local_tmux_configures_isolated_server_tracks_liveness_kills_adopted_on_cl
         startup_cmds.push(cmd.clone());
         if cmd.starts_with("list-panes ") {
             conn.send_wire(&format!(
-                "%begin 100 {seq} 1\n$0\tcode-buddy-local\t@0\tzsh\t%0\t/Users/dev\t0\t\t\t4100\tclaude\n%end 100 {seq} 1\n"
+                "%begin 100 {seq} 1\n$0\tcode-buddy-local\t@0\tzsh\t%0\t/home/user\t0\t\t\t4100\tclaude\n%end 100 {seq} 1\n"
             ));
             break;
         }
@@ -1344,7 +1344,7 @@ fn sim_local_tmux_configures_isolated_server_tracks_liveness_kills_adopted_on_cl
     assert!(poll_cmd.starts_with("list-panes "));
     conn.send_wire(concat!(
         "%begin 102 13 1\n",
-        "$0\tcode-buddy-local\t@0\tzsh\t%0\t/Users/dev\t0\t\t\t4100\t-zsh\n",
+        "$0\tcode-buddy-local\t@0\tzsh\t%0\t/home/user\t0\t\t\t4100\t-zsh\n",
         "%end 102 13 1\n",
     ));
 
@@ -1407,7 +1407,7 @@ fn sim_local_tmux_adopts_dead_panes_on_startup_and_avoids_phantom_resurrection_a
     let conn1 = transport.push_connection()?;
     let conn2 = transport.push_connection()?;
 
-    let local_config = LocalHostConfig::new(HostId::new("mbp"), "MacBook Pro")?;
+    let local_config = LocalHostConfig::new(HostId::new("local"), "Local")?;
     let local_backend = RemoteTmuxSessionBackend::with_local_transport(
         &local_config,
         transport,
@@ -1424,7 +1424,7 @@ fn sim_local_tmux_adopts_dead_panes_on_startup_and_avoids_phantom_resurrection_a
         let cmd = conn1.recv_command(Duration::from_secs(2))?;
         if cmd.starts_with("list-panes ") {
             conn1.send_wire(&format!(
-                "%begin 100 {seq} 1\n$0\tcode-buddy-local\t@0\tzsh\t%0\t/Users/dev\t1\t0\t\t4100\tzsh\n%end 100 {seq} 1\n"
+                "%begin 100 {seq} 1\n$0\tcode-buddy-local\t@0\tzsh\t%0\t/home/user\t1\t0\t\t4100\tzsh\n%end 100 {seq} 1\n"
             ));
             break;
         }
@@ -1479,12 +1479,12 @@ fn sim_local_tmux_adopts_dead_panes_on_startup_and_avoids_phantom_resurrection_a
             if cmd.starts_with("list-panes ") {
                 saw_list = true;
                 conn2.send_wire(&format!(
-                    "%begin 200 {seq} 1\n$0\tcode-buddy-local\t@0\tzsh\t%0\t/Users/dev\t0\t\t\t5100\tzsh\n%end 200 {seq} 1\n"
+                    "%begin 200 {seq} 1\n$0\tcode-buddy-local\t@0\tzsh\t%0\t/home/user\t0\t\t\t5100\tzsh\n%end 200 {seq} 1\n"
                 ));
             } else if cmd.starts_with("new-window ") {
                 saw_new_window = true;
                 conn2.send_wire(&format!(
-                    "%begin 200 {seq} 1\n$0\tcode-buddy-local\t@1\tnew-tab\t%1\t/Users/dev\t0\t\t\t5101\tzsh\n%end 200 {seq} 1\n"
+                    "%begin 200 {seq} 1\n$0\tcode-buddy-local\t@1\tnew-tab\t%1\t/home/user\t0\t\t\t5101\tzsh\n%end 200 {seq} 1\n"
                 ));
             } else if cmd == "kill-pane -t %0\n" {
                 saw_kill_bootstrap = true;
@@ -1537,7 +1537,7 @@ fn real_local_tmux_survives_detach_reattach_kills_on_close_tracks_liveness_and_a
         socket_name: socket_name.clone(),
     };
 
-    let mut local_cfg = LocalHostConfig::new(HostId::new("mbp"), "MacBook Pro")?;
+    let mut local_cfg = LocalHostConfig::new(HostId::new("local"), "Local")?;
     local_cfg.tmux_socket = socket_name.clone();
     local_cfg.tmux_session = session_name.clone();
 
@@ -1949,11 +1949,11 @@ fn remote_tmux_exposes_foreground_command_and_pane_title_on_adoption_and_live_re
     assert!(list_cmd.contains("#{pane_title}"));
     conn.send_wire(concat!(
         "%begin 200 3 1\n",
-        "$0\tcode-buddy\t@0\t2.1.74\t%4\t/Volumes/Tabletop\t0\t\t\t4242\t2.1.74\t✳ Claude Code\n",
+        "$0\tcode-buddy\t@0\t2.1.74\t%4\t/workspace\t0\t\t\t4242\t2.1.74\t✳ Claude Code\n",
         "%end 200 3 1\n",
     ));
 
-    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let local_host = Host::local(HostId::new("local"), "Local");
     let mut multi =
         MultiHostSessionBackend::new(local_host.id.clone(), LocalPtySessionBackend::new());
     multi.add_remote_host(host_config.id.clone(), remote_backend);
@@ -2022,7 +2022,7 @@ fn remote_tmux_exposes_foreground_command_and_pane_title_on_adoption_and_live_re
             let seq = 10 + answered;
             if cmd.starts_with("list-panes ") {
                 conn.send_wire(&format!(
-                    "%begin 201 {seq} 1\n$0\tcode-buddy\t@0\tzsh\t%4\t/Volumes/Tabletop\t0\t\t\t4242\tzsh\tzsh\n%end 201 {seq} 1\n"
+                    "%begin 201 {seq} 1\n$0\tcode-buddy\t@0\tzsh\t%4\t/workspace\t0\t\t\t4242\tzsh\tzsh\n%end 201 {seq} 1\n"
                 ));
             } else {
                 conn.send_wire(&format!("%begin 201 {seq} 1\n%end 201 {seq} 1\n"));
@@ -2055,7 +2055,7 @@ fn remote_tmux_exposes_foreground_command_and_pane_title_on_adoption_and_live_re
             let seq = 50 + answered_dead;
             if cmd.starts_with("list-panes ") {
                 conn.send_wire(&format!(
-                    "%begin 202 {seq} 1\n$0\tcode-buddy\t@0\tclaude[dead]\t%4\t/Volumes/Tabletop\t1\t0\t\t4242\tclaude\t✳ Claude Code\n%end 202 {seq} 1\n"
+                    "%begin 202 {seq} 1\n$0\tcode-buddy\t@0\tclaude[dead]\t%4\t/workspace\t1\t0\t\t4242\tclaude\t✳ Claude Code\n%end 202 {seq} 1\n"
                 ));
             } else {
                 conn.send_wire(&format!("%begin 202 {seq} 1\n%end 202 {seq} 1\n"));
@@ -2100,7 +2100,7 @@ fn remote_tmux_force_redraw_bounces_resize_resyncs_capture_and_refreshes_metadat
     let (transport, _) = ScriptedTransport::new();
     let conn = transport.push_connection()?;
 
-    let mut host_config = RemoteHostConfig::new(HostId::new("mini"), "Mac Mini", "mini")?;
+    let mut host_config = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")?;
     host_config.adopt_existing_sessions = true;
 
     let mut backend = RemoteTmuxSessionBackend::with_transport(
@@ -2117,7 +2117,7 @@ fn remote_tmux_force_redraw_bounces_resize_resyncs_capture_and_refreshes_metadat
     let list_cmd = conn.recv_command(Duration::from_secs(2))?;
     assert!(list_cmd.starts_with("list-panes "));
     conn.send_wire(
-        "%begin 300 2 1\n$0\tcode-buddy\t@2\tclaude\t%7\t/Volumes/Tabletop\t0\t\t\t5150\tclaude\tClaude Code\n%end 300 2 1\n",
+        "%begin 300 2 1\n$0\tcode-buddy\t@2\tclaude\t%7\t/workspace\t0\t\t\t5150\tclaude\tClaude Code\n%end 300 2 1\n",
     );
 
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -2214,7 +2214,7 @@ fn remote_tmux_force_redraw_bounces_resize_resyncs_capture_and_refreshes_metadat
     let refresh_list = conn.recv_command(Duration::from_secs(2))?;
     assert!(refresh_list.starts_with("list-panes "));
     conn.send_wire(
-        "%begin 300 8 1\n$0\tcode-buddy\t@2\tcodex\t%7\t/Volumes/Tabletop/Office/code-buddy\t0\t\t\t5150\tcodex\tCodex\n%end 300 8 1\n",
+        "%begin 300 8 1\n$0\tcode-buddy\t@2\tcodex\t%7\t/workspace/code-buddy\t0\t\t\t5150\tcodex\tCodex\n%end 300 8 1\n",
     );
 
     let meta_deadline = Instant::now() + Duration::from_secs(2);
@@ -2230,7 +2230,7 @@ fn remote_tmux_force_redraw_bounces_resize_resyncs_capture_and_refreshes_metadat
     );
     assert_eq!(
         backend.session_working_directory(session_id).as_deref(),
-        Some("/Volumes/Tabletop/Office/code-buddy")
+        Some("/workspace/code-buddy")
     );
     Ok(())
 }
@@ -2241,7 +2241,7 @@ fn remote_tmux_resize_cancels_pending_redraw_and_overlapping_captures_stay_suppr
     let (transport, _) = ScriptedTransport::new();
     let conn = transport.push_connection()?;
 
-    let mut host_config = RemoteHostConfig::new(HostId::new("mini"), "Mac Mini", "mini")?;
+    let mut host_config = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")?;
     host_config.adopt_existing_sessions = true;
 
     let mut backend = RemoteTmuxSessionBackend::with_transport(

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# ship.sh: build code-buddy in release mode on mini, publish play-kit/code-buddy + play-kit/VERSION,
-# and atomically update ~/.cargo/bin/code-buddy. Nothing is pushed to mbp; mbp pulls via update-mbp.sh.
+# ship.sh: build code-buddy in release mode, publish play-kit/code-buddy + play-kit/VERSION,
+# and atomically update ~/.cargo/bin/code-buddy. Remote machines can pull via update-from-remote.sh.
 set -euo pipefail
 
 usage() {
@@ -54,7 +54,7 @@ if [[ -d "${INSTALL_BIN}" ]]; then
 fi
 
 # Portable Apple Silicon baseline (M1-M4): unlocks LSE atomics, crc32, dotprod, and FP16
-# without emitting M4-only ARMv9.2/SME instructions (`-C target-cpu=native` would SIGILL on mbp).
+# without emitting M4-only ARMv9.2/SME instructions (`-C target-cpu=native` would SIGILL on older Apple Silicon Macs).
 export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=apple-m1}"
 
 XCRUN_BIN="${CODE_BUDDY_XCRUN_BIN:-xcrun}"
@@ -96,15 +96,7 @@ case "${PRECOMPILED_SHADERS_MODE}" in
         ;;
 esac
 
-# macOS launchd always pre-sets TMPDIR to internal SSD (/var/folders/...), so force Tabletop unless explicitly overridden.
-if [[ -n "${CODE_BUDDY_TMPDIR:-}" ]]; then
-    export TMPDIR="${CODE_BUDDY_TMPDIR}"
-elif [[ -d "/Volumes/Tabletop" ]]; then
-    export TMPDIR="/Volumes/Tabletop/.tmp"
-else
-    echo "error: /Volumes/Tabletop is not mounted and CODE_BUDDY_TMPDIR is unset; refusing to spill build temp files onto internal disk" >&2
-    exit 1
-fi
+export TMPDIR="${CODE_BUDDY_TMPDIR:-${TMPDIR:-/tmp}}"
 
 resolve_cargo_bin() {
     if [[ -n "${CODE_BUDDY_CARGO_BIN:-}" ]]; then
@@ -188,5 +180,5 @@ rsync -aL --ignore-times "${SRC_BIN}" "${PLAY_KIT_DIR}/code-buddy"
 rsync -a --ignore-times "${version_tmp}" "${PLAY_KIT_DIR}/VERSION"
 rsync -aL --ignore-times "${SRC_BIN}" "${INSTALL_BIN}"
 
-printf 'published %s (%s) to %s and %s; on mbp run ./scripts/update-mbp.sh\n' \
+printf 'published %s (%s) to %s and %s\n' \
     "${git_short_sha}" "${built_at}" "${PLAY_KIT_DIR}" "${INSTALL_BIN}"

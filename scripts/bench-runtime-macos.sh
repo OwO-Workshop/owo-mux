@@ -12,7 +12,7 @@ Usage:
   $0 guide [--bin <path>]
 
 Subcommands:
-  startup   Launch release binary with isolated HOME & socket on Tabletop, measure ms until \`code-buddy health\` reports ok, then quit cleanly
+  startup   Launch release binary with isolated HOME & socket, measure ms until \`code-buddy health\` reports ok, then quit cleanly
   idle      Sample CPU%, per-second idle wakeups/sec (delta IDLEW), power score, and RSS for a live Code Buddy PID via \`top -l\`
   flood     Sample CPU%, per-second idle wakeups/sec, and power score during a 10-session flood workload
   guide     Print repeatable commands for visible/occluded idle wakeups, startup latency, and 10-session flood energy capture
@@ -71,14 +71,7 @@ resolve_default_bin() {
 }
 
 resolve_tmp_base() {
-    if [[ -n "${CODE_BUDDY_TMPDIR:-}" ]]; then
-        printf '%s' "${CODE_BUDDY_TMPDIR}"
-    elif [[ -d "/Volumes/Tabletop" ]]; then
-        printf '%s' "/Volumes/Tabletop/.tmp"
-    else
-        echo "error: /Volumes/Tabletop is not mounted and CODE_BUDDY_TMPDIR is unset; refusing to write temp files to internal disk" >&2
-        exit 1
-    fi
+    printf '%s' "${CODE_BUDDY_TMPDIR:-${TMPDIR:-/tmp}}"
 }
 
 sample_top_metrics() {

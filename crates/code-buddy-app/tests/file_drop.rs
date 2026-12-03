@@ -16,12 +16,7 @@ struct TempTestDir(PathBuf);
 
 impl TempTestDir {
     fn create(tag: &str) -> Result<Self, std::io::Error> {
-        let base = Path::new("/Volumes/Tabletop/.tmp");
-        let root = if base.is_dir() {
-            base.join("code-buddy-tests")
-        } else {
-            std::env::temp_dir().join("code-buddy-tests")
-        };
+        let root = std::env::temp_dir().join("code-buddy-tests");
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -80,15 +75,14 @@ fn plans_drop_entries_preserving_basenames_and_avoiding_case_and_duplicate_colli
     assert_eq!(entries[3].basename, "folder");
     assert_eq!(entries[3].slot_subdir, None);
 
-    let remote_paths =
-        build_staged_remote_paths("/Volumes/Tabletop/.tmp/code-buddy-drops/d1", &entries)?;
+    let remote_paths = build_staged_remote_paths("/workspace/.tmp/code-buddy-drops/d1", &entries)?;
     assert_eq!(
         remote_paths,
         vec![
-            "/Volumes/Tabletop/.tmp/code-buddy-drops/d1/Report.pdf",
-            "/Volumes/Tabletop/.tmp/code-buddy-drops/d1/2",
-            "/Volumes/Tabletop/.tmp/code-buddy-drops/d1/3/report.pdf",
-            "/Volumes/Tabletop/.tmp/code-buddy-drops/d1/folder",
+            "/workspace/.tmp/code-buddy-drops/d1/Report.pdf",
+            "/workspace/.tmp/code-buddy-drops/d1/2",
+            "/workspace/.tmp/code-buddy-drops/d1/3/report.pdf",
+            "/workspace/.tmp/code-buddy-drops/d1/folder",
         ]
     );
 
@@ -116,8 +110,7 @@ fn builds_remote_staging_script_ssh_control_persist_args_and_parses_marker()
 -> Result<(), Box<dyn std::error::Error>> {
     let default_script = build_remote_staging_script("drop-42", None)?;
     assert!(default_script.contains("umask 077;"));
-    assert!(default_script.contains("if [ -d '/Volumes/Tabletop/.tmp' ]"));
-    assert!(default_script.contains("/Volumes/Tabletop/.tmp/code-buddy-drops"));
+    assert!(!default_script.contains("/Volumes/"));
     assert!(default_script.contains("${TMPDIR:-/tmp}"));
     assert!(default_script.contains("/code-buddy-drops"));
     assert!(default_script.contains("drop-42"));
@@ -125,9 +118,10 @@ fn builds_remote_staging_script_ssh_control_persist_args_and_parses_marker()
     assert!(default_script.contains("CB_DROP_DIR:"));
 
     let custom_script =
-        build_remote_staging_script("drop-99", Some("/Users/alice/My Drops/staging///"))?;
-    assert!(!custom_script.contains("if [ -d '/Volumes/Tabletop/.tmp' ]"));
-    assert!(custom_script.contains("'/Users/alice/My Drops/staging'"));
+        build_remote_staging_script("drop-99", Some("/home/user/My Drops/staging///"))?;
+    assert!(!custom_script.contains("/Volumes/"));
+    assert!(!custom_script.contains("${TMPDIR:-/tmp}"));
+    assert!(custom_script.contains("'/home/user/My Drops/staging'"));
     assert!(!custom_script.contains("staging/"));
 
     assert!(matches!(
@@ -143,11 +137,11 @@ fn builds_remote_staging_script_ssh_control_persist_args_and_parses_marker()
         Err(FileDropError::InvalidPath { .. })
     ));
 
-    let host = RemoteHostConfig::new(HostId::new("mini"), "Mac Mini", "mini")?;
+    let host = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")?;
     let expected_sock = default_control_socket_path(&host)
         .to_string_lossy()
         .into_owned();
-    let args = build_remote_staging_ssh_args("mini", Some(&host), &default_script);
+    let args = build_remote_staging_ssh_args("devbox", Some(&host), &default_script);
     assert_eq!(args[0], "-T");
     assert!(args.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
     assert!(args.windows(2).any(|w| {
@@ -161,7 +155,7 @@ fn builds_remote_staging_script_ssh_control_persist_args_and_parses_marker()
         args.windows(2)
             .any(|w| w == ["-o", &format!("ControlPath={expected_sock}")])
     );
-    assert!(args.windows(2).any(|w| w == ["--", "mini"]));
+    assert!(args.windows(2).any(|w| w == ["--", "devbox"]));
     assert_eq!(
         args.last().map(String::as_str),
         Some(default_script.as_str())
@@ -169,9 +163,9 @@ fn builds_remote_staging_script_ssh_control_persist_args_and_parses_marker()
 
     assert_eq!(
         parse_remote_staging_dir(
-            "motd noise\nCB_DROP_DIR:/Volumes/Tabletop/.tmp/code-buddy-drops/drop-42\n"
+            "motd noise\nCB_DROP_DIR:/workspace/.tmp/code-buddy-drops/drop-42\n"
         ),
-        Some("/Volumes/Tabletop/.tmp/code-buddy-drops/drop-42".to_string())
+        Some("/workspace/.tmp/code-buddy-drops/drop-42".to_string())
     );
     assert_eq!(
         parse_remote_staging_dir("CB_DROP_DIR:relative/path\n"),
@@ -185,15 +179,15 @@ fn builds_remote_staging_script_ssh_control_persist_args_and_parses_marker()
 
     assert_eq!(format_staging_status_banner(&[]), None);
     assert_eq!(
-        format_staging_status_banner(&["mini"]).as_deref(),
-        Some("Staging dropped file(s) to mini...")
+        format_staging_status_banner(&["devbox"]).as_deref(),
+        Some("Staging dropped file(s) to devbox...")
     );
     assert_eq!(
-        format_staging_status_banner(&["mini", "mini", "mini"]).as_deref(),
-        Some("Staging dropped file(s) to mini (3 active)...")
+        format_staging_status_banner(&["devbox", "devbox", "devbox"]).as_deref(),
+        Some("Staging dropped file(s) to devbox (3 active)...")
     );
     assert_eq!(
-        format_staging_status_banner(&["mini", "devbox"]).as_deref(),
+        format_staging_status_banner(&["devbox", "buildbox"]).as_deref(),
         Some("Staging dropped file(s) (2 active)...")
     );
 
@@ -242,7 +236,7 @@ fn stages_files_directories_case_collisions_and_handles_large_early_failure_with
             dup_file_a,
             dup_file_b,
         ],
-        "mini",
+        "devbox",
         "drop-e2e-1",
         Some(&staging_root_with_slashes),
         |remote_script| {
@@ -273,7 +267,7 @@ fn stages_files_directories_case_collisions_and_handles_large_early_failure_with
     let missing = sandbox.join("does-not-exist.txt");
     let missing_err = stage_dropped_paths_with_executor(
         &[missing],
-        "mini",
+        "devbox",
         "drop-e2e-missing",
         Some(staging_root_str),
         |_remote_script| {
@@ -291,7 +285,7 @@ fn stages_files_directories_case_collisions_and_handles_large_early_failure_with
     {
         let device_err = stage_dropped_paths_with_executor(
             &[PathBuf::from("/dev/null")],
-            "mini",
+            "devbox",
             "drop-e2e-device",
             Some(staging_root_str),
             |_remote_script| {
@@ -310,7 +304,7 @@ fn stages_files_directories_case_collisions_and_handles_large_early_failure_with
     fs::write(&large_file, vec![b'A'; 256 * 1024])?;
     let remote_fail = stage_dropped_paths_with_executor(
         &[large_file],
-        "mini",
+        "devbox",
         "drop-e2e-fail-large",
         Some(staging_root_str),
         |_remote_script| {
@@ -322,7 +316,7 @@ fn stages_files_directories_case_collisions_and_handles_large_early_failure_with
     assert!(matches!(
         remote_fail,
         Err(FileDropError::TransferFailed { ref host, ref message })
-            if host == "mini" && message.contains("host offline")
+            if host == "devbox" && message.contains("host offline")
     ));
 
     Ok(())

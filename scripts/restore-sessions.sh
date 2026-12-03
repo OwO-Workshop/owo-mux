@@ -25,7 +25,7 @@ from typing import Any
 SCHEMA_VERSION = 1
 EXIT_USAGE = 2
 EXIT_CTL_UNSUPPORTED = 3
-FALLBACK_LOCAL_HOST_ID = "mbp"
+FALLBACK_LOCAL_HOST_ID = "local"
 FALLBACK_LOCAL_TMUX_SOCKET = "code-buddy-local"
 FALLBACK_LOCAL_TMUX_SESSION = "code-buddy-local"
 ENV_LOCAL_HOST = os.environ.get("CODE_BUDDY_LOCAL_HOST", "").strip()

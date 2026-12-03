@@ -17,20 +17,20 @@ use code_buddy_core::{
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn build_controller_with_hosts() -> Result<CockpitController, CoreError> {
-    let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
-    controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"))?;
+    let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+    controller.register_host(Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox"))?;
     Ok(controller)
 }
 
 fn build_sim_runtime() -> Result<CockpitRuntime<SimSessionBackend, SimTerminalBackend>, CoreError> {
     let initial_size = TerminalSize::new(80, 24, 8, 16)?;
     let mut runtime = CockpitRuntime::new(
-        Host::local(HostId::new("mbp"), "MacBook Pro"),
+        Host::local(HostId::new("local"), "Local"),
         SimSessionBackend::new(),
         initial_size,
         |size| Ok(SimTerminalBackend::new(size)),
     );
-    runtime.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"))?;
+    runtime.register_host(Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox"))?;
     Ok(runtime)
 }
 
@@ -234,10 +234,10 @@ fn resolve_default_icon_uses_slot_index_and_session_context_seam() {
 fn live_pack_switch_reskins_non_overridden_sessions_respects_priority_and_updates_signature()
 -> TestResult {
     let mut controller = build_controller_with_hosts()?;
-    let mbp = HostId::new("mbp");
-    let s1 = controller.create_session(&mbp, "one".into(), None)?;
-    let s2 = controller.create_session(&mbp, "two".into(), None)?;
-    let s3 = controller.create_session(&mbp, "three".into(), None)?;
+    let local = HostId::new("local");
+    let s1 = controller.create_session(&local, "one".into(), None)?;
+    let s2 = controller.create_session(&local, "two".into(), None)?;
+    let s3 = controller.create_session(&local, "three".into(), None)?;
     controller.set_session_status(s2, SessionStatus::NeedsAttention)?;
 
     let mut buddies = BuddyStateController::new();
@@ -427,8 +427,8 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_preserves_legacy_buddy_sp
     let legacy_and_future = r#"{
         "version": 1,
         "sessions": [
-            {"host_id": "mbp", "title": "Legacy", "buddy_species": "diamond", "active": true},
-            {"host_id": "mbp", "title": "Future", "buddy_species": "gold", "buddy_icon": "future_pack:nebula", "active": false}
+            {"host_id": "local", "title": "Legacy", "buddy_species": "diamond", "active": true},
+            {"host_id": "local", "title": "Future", "buddy_species": "gold", "buddy_icon": "future_pack:nebula", "active": false}
         ]
     }"#;
     let decoded = parse_sessions_state(legacy_and_future)?;
@@ -465,7 +465,7 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_preserves_legacy_buddy_sp
 
     let mixed = PersistedSessionsState {
         sessions: vec![PersistedSession {
-            host_id: HostId::new("mbp"),
+            host_id: HostId::new("local"),
             title: "Mixed".into(),
             working_directory: None,
             linked_ticket_id: None,
@@ -497,7 +497,7 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_preserves_legacy_buddy_sp
 fn mcp_set_buddy_sprite_supports_cross_pack_icon_validates_conflicts_and_preserves_schema()
 -> TestResult {
     let mut controller = build_controller_with_hosts()?;
-    let s1 = controller.create_session(&HostId::new("mbp"), "dev".into(), None)?;
+    let s1 = controller.create_session(&HostId::new("local"), "dev".into(), None)?;
     let mut buddies = BuddyStateController::new();
 
     let mut args = BTreeMap::new();

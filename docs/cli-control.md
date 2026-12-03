@@ -18,8 +18,8 @@ All socket paths must fit macOS's 103-byte `sun_path` limit, must be direct non-
 
 ```toml
 [local]
-id = "mbp"          # Use "mini" when running Code Buddy natively on Mac Mini
-label = "MacBook Pro"
+id = "local"        # Set a custom ID (e.g. "devbox") when sharing config across hosts
+label = "Local"
 
 [mcp]
 # Cross-session MCP orchestrate tools stay disabled fail-closed by default.
@@ -73,7 +73,7 @@ Returns a single read-only JSON snapshot with a closed `status` enum (`ok`, `ui_
   "allow_orchestrate": false,
   "heartbeat_age_ms": 12,
   "pid": 48210,
-  "socket_path": "/Users/you/Library/Application Support/code-buddy/control.sock",
+  "socket_path": "~/Library/Application Support/code-buddy/control.sock",
   "status": "ok",
   "version": "0.1.0"
 }
@@ -115,22 +115,22 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     {
       "connection_error": null,
       "connection_status": "local",
-      "id": "mbp",
+      "id": "local",
       "is_lid_safe": false,
       "kind": "local",
-      "label": "MacBook Pro",
+      "label": "Local",
       "reconnect_attempt": null,
       "ssh_alias": null
     },
     {
       "connection_error": null,
       "connection_status": "connected",
-      "id": "mini",
+      "id": "devbox",
       "is_lid_safe": true,
       "kind": "remote_ssh",
-      "label": "Mac Mini",
+      "label": "Dev Box",
       "reconnect_attempt": null,
-      "ssh_alias": "mini"
+      "ssh_alias": "devbox"
     }
   ],
   "keep_alive": {
@@ -144,9 +144,9 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     "popover_open": false,
     "power_source": "ac",
     "power_source_label": "AC Power",
-    "remote_lid_safe_hosts": ["mini"],
+    "remote_lid_safe_hosts": ["devbox"],
     "remote_lid_safe_sessions": 1,
-    "remote_persistence_note": "1 active remote Session on mini stays alive even when the MacBook Pro lid closes."
+    "remote_persistence_note": "1 active remote Session on devbox stays alive even when the laptop lid closes."
   },
   "last_error": null,
   "layout": {
@@ -174,13 +174,13 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
       "buddy_species": "mumbo",
       "detected_agent": "shell",
       "has_custom_sprite": false,
-      "host_id": "mbp",
+      "host_id": "local",
       "linked_ticket_id": null,
       "session_id": 1,
       "status": "running",
       "title": "zsh",
       "unread_attention": false,
-      "working_directory": "/Volumes/Tabletop/Office/code-buddy"
+      "working_directory": "/workspace/code-buddy"
     }
   ],
   "settings": {
@@ -283,10 +283,10 @@ code-buddy ctl read [--session <id>]
 - `sessions focus` -> `{"activated": true, "active_session_id": 2, "focused": true}` (`<id>` accepts `2` or `session-2`; `--index` is 1-based Sidebar position).
 - `sessions cycle (next|prev)` -> `{"activated": true, "active_session_id": 2, "direction": "next", "focused": true, "session": {...}}` (wraps deterministically in Sidebar order, never MRU).
 - `sessions next-attention` -> `{"activated": true, "active_session_id": 3, "focused": true, "session": {...}}` (`focused: false` when no Session is in `needs_attention`).
-- `sessions create` -> `{"activated": true, "host_id": "mini", "session_id": 2, "title": "mini #2", "working_directory": "..."}`
+- `sessions create` -> `{"activated": true, "host_id": "devbox", "session_id": 2, "title": "devbox #2", "working_directory": "..."}`
 - `sessions close [<id>]` -> `{"active_session_id": 1 | null, "closed": true, "remaining_sessions": 1, "session_id": 2}` (defaults to active Session when `<id>` is omitted).
 - `send` -> `{"sent_bytes": 12, "session_id": 1}` (payload order: `--text`, then each `--key` in order, then `--enter`; max 64 KiB text, max 256 `--key` events; supported keys: `ctrl-<key>`, `alt-<key>`, `escape`/`esc`, `tab`, `shift-tab`/`backtab`, `enter`/`return`, `backspace`/`bs`, `space`, `up`, `down`, `left`, `right`, `home`, `end`, `page-up`, `page-down`, `insert`, `delete`, `f1`..`f12`).
-- `read` -> `{"cols": 100, "host_id": "mbp", "rows": 32, "session_id": 1, "status": "running", "text": "...", "title": "zsh", "working_directory": "..."}`
+- `read` -> `{"cols": 100, "host_id": "local", "rows": 32, "session_id": 1, "status": "running", "text": "...", "title": "zsh", "working_directory": "..."}`
 
 ### 4. Panels, Layout & Theme
 
@@ -347,7 +347,7 @@ code-buddy ctl tickets launcher cancel
 - `tickets filter <mode>` -> full `tickets` state object with updated `filter`, `counts`, and filtered `items`.
 - `tickets refresh` -> `{"panel_id": "tickets", "reloaded": true}` (triggers async `gh` ticket sync).
 - `tickets focus <ticket_id>` -> `{"activated": true, "active_session_id": 2, "focused": true, "ticket_id": "owner/repo#37"}` (fails with `execution_failed` if the Ticket is not linked to an active Session).
-- `tickets dispatch <ticket_id>` -> `{"branch": "cb/37-...", "host_id": "mini", "session_id": 2, "ticket_id": "owner/repo#37", "worktree_path": "..."}` (prepares git worktree, spawns & links agent Session, and claims the issue).
+- `tickets dispatch <ticket_id>` -> `{"branch": "cb/37-...", "host_id": "devbox", "session_id": 2, "ticket_id": "owner/repo#37", "worktree_path": "..."}` (prepares git worktree, spawns & links agent Session, and claims the issue).
 - `tickets launcher open|select-host|select-agent` -> returns the `dispatch_launcher` state object (`open`, `ticket_id`, `ticket_title`, `host_id`, `agent`, `repo_root`, `branch`, `worktree_path`, `preview_error`, `launching`, `error`).
 - `tickets launcher confirm` -> same response schema as `tickets dispatch`.
 - `tickets launcher cancel` -> `{"open": false, "was_open": true}`.
@@ -438,13 +438,13 @@ Also available via MCP `capture_screenshot` (`CapabilityTier::Orchestrate`, requ
 - Queries the running desktop app over `control.sock` for the target window's macOS `CGWindowID` (`windows.main_window_id` or `windows.settings_window_id`).
 - If `--window settings` is requested while Settings is closed: fails cleanly with `execution_failed` unless `--open` is passed, in which case the CLI opens Settings first and waits briefly for `settings_window_id`.
 - Runs `/usr/sbin/screencapture -l <window_id> -x -o <path>` **client-side** in the calling CLI/MCP process so macOS Screen Recording TCC attributes to the calling terminal/agent rather than breaking across app rebuilds (override binary path via `CODE_BUDDY_SCREENCAPTURE_BIN` for offline tests).
-- Defaults `--output` to `/Volumes/Tabletop/.tmp/code-buddy-screenshots/code-buddy-<window>-<epoch_ms>.png` when `/Volumes/Tabletop` is mounted (otherwise `~/Library/Caches/code-buddy/screenshots/`).
+- Defaults `--output` to `~/Library/Caches/code-buddy/screenshots/code-buddy-<window>-<epoch_ms>.png` (`0o700` directory).
 - Validates exit status, non-empty output, and the 8-byte PNG signature (`\x89PNG\r\n\x1a\n`), returning an actionable Screen Recording permission hint (*System Settings -> Privacy & Security -> Screen & System Audio Recording*) on TCC denial:
 
 ```json
 {
   "bytes": 184320,
-  "path": "/Volumes/Tabletop/.tmp/code-buddy-screenshots/code-buddy-main-1764734000000.png",
+  "path": "~/Library/Caches/code-buddy/screenshots/code-buddy-main-1764734000000.png",
   "window": "main",
   "window_id": 4242
 }
@@ -456,8 +456,8 @@ Also available via MCP `capture_screenshot` (`CapabilityTier::Orchestrate`, requ
 
 `3-key Claude` executes scripts under `launchd`'s minimal `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`), so always reference the installed binary path in `~/.config/uwu/actions.json` or helper scripts:
 
-- On **`mini`** (published by `./scripts/ship.sh`): `/Volumes/Tabletop/Office/code-buddy/play-kit/code-buddy` (also installed at `~/.cargo/bin/code-buddy`).
-- On **`mbp`** (pulled by `./scripts/update-mbp.sh`): `$HOME/.local/bin/code-buddy` (symlink to `$HOME/Documents/Countertop/code-buddy/code-buddy`).
+- Local build (published by `./scripts/ship.sh`): `~/.cargo/bin/code-buddy` (or `<repo>/play-kit/code-buddy`).
+- Remote pull install (pulled by `./scripts/update-from-remote.sh`): `$HOME/.local/bin/code-buddy` (symlink to `$HOME/.local/share/owo-mux/code-buddy`).
 
 ### Hop Key (F13): Attention-First Hop with Deterministic Cycle Fallback
 
@@ -473,7 +473,7 @@ elif [ -x "$HOME/.local/bin/code-buddy" ]; then
 elif [ -x "$HOME/.cargo/bin/code-buddy" ]; then
     CB="$HOME/.cargo/bin/code-buddy"
 else
-    CB="/Volumes/Tabletop/Office/code-buddy/play-kit/code-buddy"
+    CB="/Applications/Code Buddy.app/Contents/MacOS/code-buddy"
 fi
 
 # Prefer any Session waiting for attention; otherwise step cleanly to the next Sidebar Session.
@@ -484,14 +484,14 @@ esac
 "$CB" ctl sessions cycle next >/dev/null
 ```
 
-### MacBook Pro (`mbp`) — `~/.config/uwu/actions.json`
+### Laptop (`local`) + Remote Host (`devbox`) — `~/.config/uwu/actions.json`
 
-Controls both local `mbp` and remote `mini` Sessions side-by-side (Macro 1 = new Claude session on `mini` for lid-safe work, Macro 2 = approve/Enter on active session, Macro 3 = interrupt with `Ctrl-C`):
+Controls both local and remote `devbox` Sessions side-by-side (Macro 1 = new Claude session on `devbox` for lid-safe work, Macro 2 = approve/Enter on active session, Macro 3 = interrupt with `Ctrl-C`):
 
 ```json
 [
   {
-    "run": "\"$HOME/.local/bin/code-buddy\" ctl sessions create --host mini --cwd /Volumes/Tabletop/Office --program /bin/zsh --arg -lic --arg 'claude; exec zsh -l'"
+    "run": "\"$HOME/.local/bin/code-buddy\" ctl sessions create --host devbox --cwd ~/projects --program /bin/zsh --arg -lic --arg 'claude; exec zsh -l'"
   },
   {
     "run": "\"$HOME/.local/bin/code-buddy\" ctl send --text yes --enter"
@@ -502,20 +502,20 @@ Controls both local `mbp` and remote `mini` Sessions side-by-side (Macro 1 = new
 ]
 ```
 
-### Mac Mini (`mini`) — `~/.config/uwu/actions.json`
+### Workstation (`devbox`) — `~/.config/uwu/actions.json`
 
-When running Code Buddy natively on `mini` with `[local] id = "mini"` in `~/.config/code-buddy/config.toml` (Macro 1 = new local `mini` agent session, Macro 2 = jump to next attention or cycle, Macro 3 = send `Escape` / interrupt):
+When running Code Buddy natively on `devbox` with `[local] id = "devbox"` in `~/.config/code-buddy/config.toml` (Macro 1 = new local `devbox` agent session, Macro 2 = jump to next attention or cycle, Macro 3 = send `Escape` / interrupt):
 
 ```json
 [
   {
-    "run": "/Volumes/Tabletop/Office/code-buddy/play-kit/code-buddy ctl sessions create --host mini --cwd /Volumes/Tabletop/Office --program /bin/zsh --arg -lic --arg 'claude; exec zsh -l'"
+    "run": "\"$HOME/.cargo/bin/code-buddy\" ctl sessions create --host devbox --cwd ~/projects --program /bin/zsh --arg -lic --arg 'claude; exec zsh -l'"
   },
   {
     "script": "code-buddy-hop.sh"
   },
   {
-    "run": "/Volumes/Tabletop/Office/code-buddy/play-kit/code-buddy ctl send --key escape"
+    "run": "\"$HOME/.cargo/bin/code-buddy\" ctl send --key escape"
   }
 ]
 ```

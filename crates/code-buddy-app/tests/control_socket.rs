@@ -585,7 +585,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
             ],
             &[
                 r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
-                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch_ticket","arguments":{"ticket_id":"constdecimalserrno/code-buddy#18","host_id":"mbp","agent":"claude"}}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch_ticket","arguments":{"ticket_id":"constdecimalserrno/code-buddy#18","host_id":"local","agent":"claude"}}}"#,
             ],
         )?;
         assert_eq!(
@@ -1015,14 +1015,14 @@ fn ctl_cli_argument_parser_covers_all_subcommands_dash_prefixed_values_and_error
             "sessions".into(),
             "list".into(),
             "--host".into(),
-            "mini".into(),
+            "devbox".into(),
             "--status".into(),
             "running".into(),
             "--socket=/tmp/cb.sock".into(),
         ])?,
         CliCommand::Ctl {
             command: ControlCommand::ListSessions {
-                host_id: Some(HostId::new("mini")),
+                host_id: Some(HostId::new("devbox")),
                 status: Some(SessionStatus::Running),
             },
             socket_path: Some(PathBuf::from("/tmp/cb.sock")),
@@ -1115,9 +1115,9 @@ fn ctl_cli_argument_parser_covers_all_subcommands_dash_prefixed_values_and_error
             "sessions".into(),
             "create".into(),
             "--host".into(),
-            "mini".into(),
+            "devbox".into(),
             "--cwd".into(),
-            "/Volumes/Tabletop/Office".into(),
+            "/workspace".into(),
             "--program".into(),
             "/bin/zsh".into(),
             "--arg".into(),
@@ -1127,9 +1127,9 @@ fn ctl_cli_argument_parser_covers_all_subcommands_dash_prefixed_values_and_error
         ])?,
         CliCommand::Ctl {
             command: ControlCommand::CreateSession {
-                host_id: Some(HostId::new("mini")),
+                host_id: Some(HostId::new("devbox")),
                 title: None,
-                working_directory: Some("/Volumes/Tabletop/Office".into()),
+                working_directory: Some("/workspace".into()),
                 program: Some("/bin/zsh".into()),
                 args: vec![
                     "-lic".into(),
@@ -1394,9 +1394,9 @@ fn ctl_cli_binary_executes_every_command_over_0600_socket_while_mcp_stays_fail_c
 
     let mut sim_inner = SimControlServer::new_with_local_session()?;
     sim_inner.runtime_mut().register_host(Host::remote_ssh(
-        HostId::new("mini"),
-        "Mac Mini",
-        "mini",
+        HostId::new("devbox"),
+        "Dev Box",
+        "devbox",
     ))?;
     let sim = Arc::new(Mutex::new(sim_inner));
 
@@ -1417,9 +1417,9 @@ fn ctl_cli_binary_executes_every_command_over_0600_socket_while_mcp_stays_fail_c
         "--socket",
         &sock_str,
         "--host",
-        "mini",
+        "devbox",
         "--cwd",
-        "/Volumes/Tabletop/Office",
+        "/workspace",
         "--program",
         "/bin/zsh",
         "--arg",
@@ -1434,7 +1434,7 @@ fn ctl_cli_binary_executes_every_command_over_0600_socket_while_mcp_stays_fail_c
     );
     assert_eq!(
         create_json.get("host_id").and_then(JsonValue::as_str),
-        Some("mini")
+        Some("devbox")
     );
     assert_eq!(
         create_json.get("activated").and_then(JsonValue::as_bool),
@@ -2150,14 +2150,14 @@ fn ctl_cli_parser_covers_tier4_state_panels_theme_keep_alive_artifact_wasm_and_t
             "dispatch".into(),
             "constdecimalserrno/code-buddy#37".into(),
             "--host".into(),
-            "mini".into(),
+            "devbox".into(),
             "--agent".into(),
             "codex".into(),
         ])?,
         CliCommand::Ctl {
             command: ControlCommand::DispatchTicket {
                 ticket_id: TicketId::new("constdecimalserrno/code-buddy#37"),
-                host_id: Some(HostId::new("mini")),
+                host_id: Some(HostId::new("devbox")),
                 agent: Some("codex".into()),
             },
             socket_path: None,
@@ -2186,11 +2186,11 @@ fn ctl_cli_parser_covers_tier4_state_panels_theme_keep_alive_artifact_wasm_and_t
             "tickets".into(),
             "launcher".into(),
             "select-host".into(),
-            "mini".into(),
+            "devbox".into(),
         ])?,
         CliCommand::Ctl {
             command: ControlCommand::SelectLauncherHost {
-                host_id: HostId::new("mini"),
+                host_id: HostId::new("devbox"),
             },
             socket_path: None,
         }
@@ -2286,11 +2286,11 @@ fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_ticket
 
     let mut sim_inner = SimControlServer::new_with_local_session()?;
     sim_inner.runtime_mut().register_host(Host::remote_ssh(
-        HostId::new("mini"),
-        "Mac Mini",
-        "mini",
+        HostId::new("devbox"),
+        "Dev Box",
+        "devbox",
     ))?;
-    sim_inner.set_host_connection_status(HostId::new("mini"), HostConnectionStatus::Connected);
+    sim_inner.set_host_connection_status(HostId::new("devbox"), HostConnectionStatus::Connected);
     sim_inner.set_power_environment(PowerEnvironment {
         source: PowerSource::Ac,
         external_display_connected: true,
@@ -2566,14 +2566,14 @@ fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_ticket
         "tickets",
         "launcher",
         "select-host",
-        "mini",
+        "devbox",
         "--socket",
         &sock_str,
     ])?;
     assert_eq!(lhost_code, Some(0));
     assert_eq!(
         lhost_json.get("host_id").and_then(JsonValue::as_str),
-        Some("mini")
+        Some("devbox")
     );
 
     let (lagent_code, lagent_json) = run_ctl_cli_command(&[
@@ -2643,7 +2643,7 @@ fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_ticket
         "dispatch",
         "constdecimalserrno/code-buddy#38",
         "--host",
-        "mini",
+        "devbox",
         "--agent",
         "codex",
         "--socket",
@@ -2652,14 +2652,14 @@ fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_ticket
     assert_eq!(tdisp_code, Some(0));
     assert_eq!(
         tdisp_json.get("host_id").and_then(JsonValue::as_str),
-        Some("mini")
+        Some("devbox")
     );
 
     let mcp_responses = run_mcp_cli_session(
         &["mcp", "--socket", &sock_str, "--config", &cfg_str],
         &[
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"open_ticket_launcher","arguments":{"ticket_id":"constdecimalserrno/code-buddy#38"}}}"#,
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"select_launcher_host","arguments":{"host_id":"mini"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"select_launcher_host","arguments":{"host_id":"devbox"}}}"#,
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"select_launcher_agent","arguments":{"agent":"claude"}}}"#,
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"confirm_ticket_launcher","arguments":{}}}"#,
             r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cancel_ticket_launcher","arguments":{}}}"#,
@@ -3117,6 +3117,41 @@ fn ctl_settings_ui_and_screenshot_end_to_end_with_mock_screencapture() -> TestRe
         arg_lines,
         vec!["-l", "1001", "-x", "-o", main_png_str.as_str()]
     );
+
+    let isolated_home = temp.path().join("default-shot-home");
+    fs::create_dir_all(&isolated_home)?;
+    let isolated_home_str = isolated_home.to_string_lossy().to_string();
+    let (default_shot_code, default_shot_json) = run_ctl_cli_command_with_env(
+        &[
+            "ctl",
+            "screenshot",
+            "--window",
+            "main",
+            "--socket",
+            &sock_str,
+        ],
+        &[
+            ("CODE_BUDDY_SCREENCAPTURE_BIN", &ok_script_str),
+            ("HOME", &isolated_home_str),
+        ],
+    )?;
+    assert_eq!(default_shot_code, Some(0));
+    let expected_cache_dir = isolated_home.join("Library/Caches/code-buddy/screenshots");
+    let expected_prefix = expected_cache_dir.to_string_lossy().to_string();
+    let default_shot_path = default_shot_json
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .ok_or("default screenshot response missing path")?;
+    assert!(
+        default_shot_path.starts_with(&expected_prefix),
+        "expected default screenshot under {expected_prefix}, got {default_shot_path}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(&expected_cache_dir)?.permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+    }
 
     let closed_png = temp.path().join("closed-settings.png");
     let closed_png_str = closed_png.to_string_lossy().to_string();

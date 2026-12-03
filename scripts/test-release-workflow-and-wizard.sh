@@ -4,15 +4,12 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ -n "${CODE_BUDDY_TEST_TMP_ROOT:-}" ]]; then
     TMP_BASE="${CODE_BUDDY_TEST_TMP_ROOT}"
-elif [[ -d "/Volumes/Tabletop" ]]; then
-    TMP_BASE="/Volumes/Tabletop/.tmp"
 elif [[ -n "${RUNNER_TEMP:-}" ]]; then
     TMP_BASE="${RUNNER_TEMP}"
 elif [[ -n "${TMPDIR:-}" ]]; then
     TMP_BASE="${TMPDIR}"
 else
-    echo "error: no temp root available (set CODE_BUDDY_TEST_TMP_ROOT or mount /Volumes/Tabletop)" >&2
-    exit 1
+    TMP_BASE="/tmp"
 fi
 mkdir -p "${TMP_BASE}"
 

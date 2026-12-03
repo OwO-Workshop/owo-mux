@@ -111,7 +111,7 @@ const MAX_HOST_FORM_FIELD_CHARS: usize = 256;
 /// Live Host summary row projected from `CockpitShell` into `SettingsWindow`'s `HOSTS` section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsHostRow {
-    /// Stable Host identifier (for example `"mbp"` or `"mini"`).
+    /// Stable Host identifier (for example `"local"` or `"devbox"`).
     pub id: HostId,
     /// Human-readable Host display label shown in the Sidebar and Settings.
     pub label: String,
@@ -130,11 +130,11 @@ pub struct SettingsHostRow {
 /// Ordered text input fields inside the Settings window's inline Add Remote Host form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddRemoteHostField {
-    /// Required Host identifier (`[hosts.<id>]`, e.g. `mini`).
+    /// Required Host identifier (`[hosts.<id>]`, e.g. `devbox`).
     HostId,
     /// Optional human-readable display label (defaults to Host ID when blank).
     Label,
-    /// Required OpenSSH host alias from `~/.ssh/config` (e.g. `mini`).
+    /// Required OpenSSH host alias from `~/.ssh/config` (e.g. `devbox`).
     SshAlias,
     /// Optional remote `tmux` session name (defaults to `code-buddy`).
     TmuxSession,
@@ -166,11 +166,11 @@ impl AddRemoteHostField {
     /// Placeholder text rendered when the field is empty.
     pub const fn placeholder(self) -> &'static str {
         match self {
-            Self::HostId => "mini",
-            Self::Label => "Mac Mini (optional)",
-            Self::SshAlias => "mini",
+            Self::HostId => "devbox",
+            Self::Label => "Dev Box (optional)",
+            Self::SshAlias => "devbox",
             Self::TmuxSession => DEFAULT_TMUX_SESSION_NAME,
-            Self::DefaultWorkingDirectory => "/Volumes/Tabletop/Office (optional)",
+            Self::DefaultWorkingDirectory => "~/projects (optional)",
         }
     }
 

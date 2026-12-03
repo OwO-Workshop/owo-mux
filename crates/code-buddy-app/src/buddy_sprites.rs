@@ -761,7 +761,7 @@ const fn pets_sheet_row(species: BuddySpecies) -> Option<usize> {
     }
 }
 
-/// Renders a 32x32 RGBA Buddy frame directly from Christian's embedded Fitness Frenzy sprite sheets.
+/// Renders a 32x32 RGBA Buddy frame directly from the embedded Fitness Frenzy sprite sheets.
 pub fn render_buddy_base_sprite(
     species: BuddySpecies,
     pose: BuddyPose,

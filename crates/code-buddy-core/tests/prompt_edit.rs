@@ -94,9 +94,9 @@ fn build_sim_runtime(
     CoreError,
 > {
     let size = TerminalSize::new(cols, rows, 8, 16)?;
-    let host_id = HostId::new("mbp");
+    let host_id = HostId::new("local");
     let mut runtime = CockpitRuntime::new(
-        Host::local(host_id, "MacBook Pro"),
+        Host::local(host_id, "Local"),
         SimSessionBackend::new(),
         size,
         |sz| Ok(SimTerminalBackend::new(sz)),

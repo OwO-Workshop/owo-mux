@@ -10,7 +10,7 @@ use code_buddy_core::{
 
 fn build_sim_runtime() -> Result<CockpitRuntime<SimSessionBackend, SimTerminalBackend>, CoreError> {
     let size = TerminalSize::new(80, 24, 8, 16)?;
-    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let local_host = Host::local(HostId::new("local"), "Local");
     Ok(CockpitRuntime::new(
         local_host,
         SimSessionBackend::new(),
@@ -114,7 +114,7 @@ fn terminal_parses_osc_9_9_4_777_133_and_decset_1004_modes_in_stream_order() -> 
     assert!(!terminal.focus_reporting_enabled()?);
 
     terminal.feed_bytes(
-        b"\x1b]9;9;/Users/dev\x07\x1b]133;C\x07\x1b]9;Codex finished\x07\x07\x1b]9;4;4;60\x07\x1b]777;notify;Codex;Approval needed\x1b\\\x1b]133;D;2\x1b\\",
+        b"\x1b]9;9;/home/user\x07\x1b]133;C\x07\x1b]9;Codex finished\x07\x07\x1b]9;4;4;60\x07\x1b]777;notify;Codex;Approval needed\x1b\\\x1b]133;D;2\x1b\\",
     )?;
     assert_eq!(
         terminal.drain_events(),
@@ -468,7 +468,7 @@ fn runtime_preserves_stopped_on_same_chunk_prompt_and_resizes_live_stopped_sessi
 
     runtime.session_backend_mut().push_output(
         session_id,
-        b"\x1b]133;C\x07compiling...\r\n\x1b]133;D;0\x07\x1b]133;A\x07dev@mbp ~/code % \x1b]133;B\x07".to_vec(),
+        b"\x1b]133;C\x07compiling...\r\n\x1b]133;D;0\x07\x1b]133;A\x07dev@local ~/code % \x1b]133;B\x07".to_vec(),
     )?;
     runtime.pump_events_at(1_000)?;
     assert_eq!(

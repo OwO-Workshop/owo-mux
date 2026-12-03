@@ -51,25 +51,25 @@ fn build_sim_terminal(size: TerminalSize) -> Result<SimTerminalBackend, CoreErro
     Ok(SimTerminalBackend::new(size))
 }
 
-/// Builds a `CockpitRuntime` with local `mbp` and remote `mini` Hosts backed by simulated ports.
+/// Builds a `CockpitRuntime` with local `local` and remote `devbox` Hosts backed by simulated ports.
 fn build_sim_runtime() -> Result<SimRuntime, CoreError> {
     let initial_size = TerminalSize::new(80, 24, 8, 16)?;
     let mut runtime = CockpitRuntime::new(
-        Host::local(HostId::new("mbp"), "MacBook Pro"),
+        Host::local(HostId::new("local"), "Local"),
         SimSessionBackend::new(),
         initial_size,
         build_sim_terminal,
     );
-    runtime.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"))?;
+    runtime.register_host(Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox"))?;
     Ok(runtime)
 }
 
 #[test]
 fn default_sessions_state_path_uses_application_support_directory() {
-    let path = default_sessions_state_path(Path::new("/Users/tester"));
+    let path = default_sessions_state_path(Path::new("/home/user"));
     assert_eq!(
         path,
-        PathBuf::from("/Users/tester/Library/Application Support/code-buddy/sessions.json")
+        PathBuf::from("/home/user/Library/Application Support/code-buddy/sessions.json")
     );
 }
 
@@ -79,9 +79,9 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
     let state = PersistedSessionsState {
         sessions: vec![
             PersistedSession {
-                host_id: HostId::new("mbp"),
+                host_id: HostId::new("local"),
                 title: "API \"Gateway\"\nProd".into(),
-                working_directory: Some("/Users/dev/api".into()),
+                working_directory: Some("/home/user/api".into()),
                 linked_ticket_id: Some(TicketId::new("owner/repo#31")),
                 buddy_species: Some(BuddySpecies::Diamond),
                 buddy_icon: None,
@@ -90,9 +90,9 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 tmux_pane_id: None,
             },
             PersistedSession {
-                host_id: HostId::new("mini"),
+                host_id: HostId::new("devbox"),
                 title: "Remote Fuzzer".into(),
-                working_directory: Some("/Volumes/Tabletop/Office/code-buddy".into()),
+                working_directory: Some("/workspace/code-buddy".into()),
                 linked_ticket_id: None,
                 buddy_species: Some(BuddySpecies::LilCoach),
                 buddy_icon: None,
@@ -120,9 +120,9 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
 
     let first_state = PersistedSessionsState {
         sessions: vec![PersistedSession {
-            host_id: HostId::new("mbp"),
+            host_id: HostId::new("local"),
             title: "First".into(),
-            working_directory: Some("/Users/dev".into()),
+            working_directory: Some("/home/user".into()),
             linked_ticket_id: None,
             buddy_species: Some(BuddySpecies::Mumbo),
             buddy_icon: None,
@@ -137,7 +137,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
 
     let second_state = PersistedSessionsState {
         sessions: vec![PersistedSession {
-            host_id: HostId::new("mbp"),
+            host_id: HostId::new("local"),
             title: "Second".into(),
             working_directory: None,
             linked_ticket_id: Some(TicketId::new("owner/repo#42")),
@@ -185,8 +185,8 @@ fn parse_sessions_state_enforces_single_active_marker_and_tolerates_unknown_spec
     let raw = r#"{
         "version": 1,
         "sessions": [
-            {"host_id": "mbp", "title": "One", "active": true, "buddy_species": "future_pet"},
-            {"host_id": "mbp", "title": "Two", "active": true, "buddy_species": "silver"}
+            {"host_id": "local", "title": "One", "active": true, "buddy_species": "future_pet"},
+            {"host_id": "local", "title": "Two", "active": true, "buddy_species": "silver"}
         ]
     }"#;
     let parsed = parse_sessions_state(raw)?;
@@ -201,34 +201,34 @@ fn parse_sessions_state_enforces_single_active_marker_and_tolerates_unknown_spec
 #[test]
 fn resolve_restored_working_directory_falls_back_to_home_when_directory_missing() {
     let existing =
-        |path: &Path| path == Path::new("/Users/dev") || path == Path::new("/Users/dev/app");
+        |path: &Path| path == Path::new("/home/user") || path == Path::new("/home/user/app");
 
     assert_eq!(
-        resolve_restored_working_directory(Some("/Users/dev/app/"), Some("/Users/dev"), existing),
-        Some("/Users/dev/app".into())
+        resolve_restored_working_directory(Some("/home/user/app/"), Some("/home/user"), existing),
+        Some("/home/user/app".into())
     );
     assert_eq!(
-        resolve_restored_working_directory(Some("~/app"), Some("/Users/dev"), existing),
-        Some("/Users/dev/app".into())
+        resolve_restored_working_directory(Some("~/app"), Some("/home/user"), existing),
+        Some("/home/user/app".into())
     );
     assert_eq!(
         resolve_restored_working_directory(
-            Some("/Users/dev/deleted-worktree"),
-            Some("/Users/dev"),
+            Some("/home/user/deleted-worktree"),
+            Some("/home/user"),
             existing
         ),
-        Some("/Users/dev".into())
+        Some("/home/user".into())
     );
     assert_eq!(
         resolve_restored_working_directory(
-            Some("/Users/dev/deleted-worktree"),
-            Some("/Users/missing-home"),
+            Some("/home/user/deleted-worktree"),
+            Some("/home/missing-home"),
             existing
         ),
         None
     );
     assert_eq!(
-        resolve_restored_working_directory(None, Some("/Users/dev"), existing),
+        resolve_restored_working_directory(None, Some("/home/user"), existing),
         None
     );
 }
@@ -239,12 +239,12 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
     let mut runtime = build_sim_runtime()?;
     let mut buddies = BuddyStateController::new();
 
-    let s1 = runtime.spawn_local_session("Backend".into(), Some("/Users/dev/backend".into()))?;
-    let s2 = runtime.spawn_local_session("Frontend".into(), Some("/Users/dev/frontend".into()))?;
+    let s1 = runtime.spawn_local_session("Backend".into(), Some("/home/user/backend".into()))?;
+    let s2 = runtime.spawn_local_session("Frontend".into(), Some("/home/user/frontend".into()))?;
     let s3 = runtime.adopt_session(
-        &HostId::new("mini"),
+        &HostId::new("devbox"),
         "Remote Live".into(),
-        Some("/Volumes/Tabletop/Office/code-buddy".into()),
+        Some("/workspace/code-buddy".into()),
     )?;
     runtime.focus_session(s2)?;
     runtime.link_session_to_ticket(s1, TicketId::new("owner/repo#31"), Some("#31 Fix".into()))?;
@@ -253,9 +253,9 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
 
     let mut pending_remote = vec![
         PersistedSession {
-            host_id: HostId::new("mini"),
+            host_id: HostId::new("devbox"),
             title: "Offline Pane".into(),
-            working_directory: Some("/Volumes/Tabletop/Office/blog".into()),
+            working_directory: Some("/workspace/blog".into()),
             linked_ticket_id: Some(TicketId::new("owner/repo#99")),
             buddy_species: Some(BuddySpecies::Bronze),
             buddy_icon: None,
@@ -264,7 +264,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
             tmux_pane_id: Some("%7".into()),
         },
         PersistedSession {
-            host_id: HostId::new("mini"),
+            host_id: HostId::new("devbox"),
             title: "Stale Duplicate".into(),
             working_directory: None,
             linked_ticket_id: None,
@@ -321,14 +321,14 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
     assert_eq!(captured.sessions[3].tmux_pane_id.as_deref(), Some("%7"));
     assert!(!captured.sessions[3].active);
 
-    let matched = take_matching_persisted_remote(&mut pending_remote, &HostId::new("mini"), "%7");
+    let matched = take_matching_persisted_remote(&mut pending_remote, &HostId::new("devbox"), "%7");
     let Some(restored_meta) = matched else {
         return Err("expected matching persisted remote pane %7".into());
     };
     assert_eq!(restored_meta.title, "Offline Pane");
 
     let adopted_id = runtime.adopt_session(
-        &HostId::new("mini"),
+        &HostId::new("devbox"),
         restored_meta.title.clone(),
         restored_meta.working_directory.clone(),
     )?;
@@ -355,7 +355,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
     );
 
     assert_eq!(
-        take_matching_persisted_remote(&mut pending_remote, &HostId::new("mini"), "%7"),
+        take_matching_persisted_remote(&mut pending_remote, &HostId::new("devbox"), "%7"),
         None
     );
     Ok(())
@@ -369,7 +369,7 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
 
     let s1 = runtime.spawn_local_session("Local".into(), None)?;
     let standalone = PersistedSession {
-        host_id: HostId::new("mbp"),
+        host_id: HostId::new("local"),
         title: "Local".into(),
         working_directory: None,
         linked_ticket_id: None,
@@ -386,7 +386,7 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
     let s2 = runtime.spawn_local_session("Oversized".into(), None)?;
     let oversized_note = "x".repeat(64);
     let hand_edited = PersistedSession {
-        host_id: HostId::new("mbp"),
+        host_id: HostId::new("local"),
         title: "Oversized".into(),
         working_directory: None,
         linked_ticket_id: None,
@@ -608,13 +608,13 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
 
     let mut runtime = build_sim_runtime()?;
     let buddies = BuddyStateController::new();
-    let mbp = HostId::new("mbp");
-    let mini_id = HostId::new("mini");
+    let local = HostId::new("local");
+    let devbox_id = HostId::new("devbox");
 
     let pending_mini_top = PersistedSession {
-        host_id: mini_id.clone(),
-        title: "Mini Top".into(),
-        working_directory: Some("/Volumes/Tabletop".into()),
+        host_id: devbox_id.clone(),
+        title: "DevBox Top".into(),
+        working_directory: Some("/workspace".into()),
         linked_ticket_id: None,
         buddy_species: None,
         buddy_icon: None,
@@ -623,8 +623,8 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         tmux_pane_id: Some("%5".into()),
     };
     let pending_mini_mid = PersistedSession {
-        host_id: mini_id.clone(),
-        title: "Mini Mid".into(),
+        host_id: devbox_id.clone(),
+        title: "DevBox Mid".into(),
         working_directory: None,
         linked_ticket_id: None,
         buddy_species: None,
@@ -634,9 +634,9 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         tmux_pane_id: Some("%2".into()),
     };
 
-    let mbp_slot1 = runtime.adopt_session(&mbp, "Local Slot 1".into(), None)?;
-    let mbp_slot3 = runtime.adopt_session(&mbp, "Local Slot 3".into(), None)?;
-    let mut live_saved_slots = HashMap::from([(mbp_slot1, 1usize), (mbp_slot3, 3usize)]);
+    let local_slot1 = runtime.adopt_session(&local, "Local Slot 1".into(), None)?;
+    let local_slot3 = runtime.adopt_session(&local, "Local Slot 3".into(), None)?;
+    let mut live_saved_slots = HashMap::from([(local_slot1, 1usize), (local_slot3, 3usize)]);
 
     let partial_snapshot = capture_persisted_sessions_preserving_order(
         runtime.controller(),
@@ -647,9 +647,9 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         ],
         &live_saved_slots,
         |id| {
-            if id == mbp_slot1 {
+            if id == local_slot1 {
                 Some("%1".into())
-            } else if id == mbp_slot3 {
+            } else if id == local_slot3 {
                 Some("%0".into())
             } else {
                 None
@@ -663,7 +663,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         .collect();
     assert_eq!(
         partial_titles,
-        vec!["Mini Top", "Local Slot 1", "Mini Mid", "Local Slot 3"]
+        vec!["DevBox Top", "Local Slot 1", "DevBox Mid", "Local Slot 3"]
     );
     let active_flags: Vec<bool> = partial_snapshot
         .sessions
@@ -672,33 +672,33 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         .collect();
     assert_eq!(active_flags, vec![false, true, false, false]);
 
-    let mini_slot0 = runtime.adopt_session(&mini_id, "Mini Top".into(), None)?;
+    let devbox_slot0 = runtime.adopt_session(&devbox_id, "DevBox Top".into(), None)?;
     let target0 = persisted_adoption_target_index(
         runtime.controller().sessions(),
-        mini_slot0,
+        devbox_slot0,
         0,
         &live_saved_slots,
     );
     assert_eq!(target0, Some(0));
     if let Some(target_idx) = target0 {
-        runtime.reorder_session(mini_slot0, target_idx)?;
+        runtime.reorder_session(devbox_slot0, target_idx)?;
     }
-    live_saved_slots.insert(mini_slot0, 0);
+    live_saved_slots.insert(devbox_slot0, 0);
 
-    let mini_slot2 = runtime.adopt_session(&mini_id, "Mini Mid".into(), None)?;
+    let devbox_slot2 = runtime.adopt_session(&devbox_id, "DevBox Mid".into(), None)?;
     let target2 = persisted_adoption_target_index(
         runtime.controller().sessions(),
-        mini_slot2,
+        devbox_slot2,
         2,
         &live_saved_slots,
     );
     assert_eq!(target2, Some(2));
     if let Some(target_idx) = target2 {
-        runtime.reorder_session(mini_slot2, target_idx)?;
+        runtime.reorder_session(devbox_slot2, target_idx)?;
     }
-    live_saved_slots.insert(mini_slot2, 2);
+    live_saved_slots.insert(devbox_slot2, 2);
 
-    let unsaved_new = runtime.adopt_session(&mini_id, "Brand New".into(), None)?;
+    let unsaved_new = runtime.adopt_session(&devbox_id, "Brand New".into(), None)?;
 
     let live_ids: Vec<_> = runtime
         .controller()
@@ -708,10 +708,16 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         .collect();
     assert_eq!(
         live_ids,
-        vec![mini_slot0, mbp_slot1, mini_slot2, mbp_slot3, unsaved_new]
+        vec![
+            devbox_slot0,
+            local_slot1,
+            devbox_slot2,
+            local_slot3,
+            unsaved_new
+        ]
     );
 
-    let late_saved = runtime.adopt_session(&mini_id, "Late Saved Slot 4".into(), None)?;
+    let late_saved = runtime.adopt_session(&devbox_id, "Late Saved Slot 4".into(), None)?;
     let target4 = persisted_adoption_target_index(
         runtime.controller().sessions(),
         late_saved,
@@ -731,23 +737,23 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
             .map(|s| s.id)
             .collect::<Vec<_>>(),
         vec![
-            mini_slot0,
-            mbp_slot1,
-            mini_slot2,
-            mbp_slot3,
+            devbox_slot0,
+            local_slot1,
+            devbox_slot2,
+            local_slot3,
             late_saved,
             unsaved_new,
         ]
     );
 
-    runtime.reorder_session(mbp_slot3, 0)?;
+    runtime.reorder_session(local_slot3, 0)?;
     let manual_snapshot = capture_persisted_sessions_preserving_order(
         runtime.controller(),
         &buddies,
         &[(
             0usize,
             PersistedSession {
-                host_id: mini_id,
+                host_id: devbox_id,
                 title: "Offline Pending".into(),
                 working_directory: None,
                 linked_ticket_id: None,

@@ -1127,8 +1127,8 @@ mod tests {
 
     fn build_controller_with_local_and_remote_hosts()
     -> Result<CockpitController, Box<dyn std::error::Error>> {
-        let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
-        controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"))?;
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        controller.register_host(Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox"))?;
         Ok(controller)
     }
 
@@ -1147,7 +1147,8 @@ mod tests {
             TYPING_FRAME_DURATION_MS
         ));
 
-        let session_id = controller.create_session(&HostId::new("mbp"), "zsh".to_string(), None)?;
+        let session_id =
+            controller.create_session(&HostId::new("local"), "zsh".to_string(), None)?;
         assert!(should_poll_inline_buddies(&controller, true, false));
         assert!(buddies.poll_frame_changed_if_visible(&controller, true, None, 0));
         assert!(!buddies.poll_frame_changed_if_visible(
@@ -1289,13 +1290,13 @@ mod tests {
         let mut buddies = BuddiesSliverState::new();
 
         let running_id =
-            controller.create_session(&HostId::new("mbp"), "local run".to_string(), None)?;
+            controller.create_session(&HostId::new("local"), "local run".to_string(), None)?;
         let attention_id =
-            controller.create_session(&HostId::new("mini"), "remote attn".to_string(), None)?;
+            controller.create_session(&HostId::new("devbox"), "remote attn".to_string(), None)?;
         let stopped_id =
-            controller.create_session(&HostId::new("mbp"), "stopped".to_string(), None)?;
+            controller.create_session(&HostId::new("local"), "stopped".to_string(), None)?;
         let error_id =
-            controller.create_session(&HostId::new("mini"), "errored".to_string(), None)?;
+            controller.create_session(&HostId::new("devbox"), "errored".to_string(), None)?;
 
         controller.set_session_status(running_id, SessionStatus::Running)?;
         controller.set_session_status(attention_id, SessionStatus::NeedsAttention)?;
@@ -1316,10 +1317,16 @@ mod tests {
         assert_eq!(views[1].pose, BuddyPose::Waving);
         assert_eq!(views[1].species, BuddySpecies::LilCoach);
         assert_eq!(views[1].note.as_deref(), Some("review PR"));
-        assert_eq!(views[1].lid_safe_badge.as_deref(), Some("Lid-safe (mini)"));
+        assert_eq!(
+            views[1].lid_safe_badge.as_deref(),
+            Some("Lid-safe (devbox)")
+        );
         assert_eq!(views[2].pose, BuddyPose::Snoozing);
         assert_eq!(views[3].pose, BuddyPose::Alarmed);
-        assert_eq!(views[3].lid_safe_badge.as_deref(), Some("Lid-safe (mini)"));
+        assert_eq!(
+            views[3].lid_safe_badge.as_deref(),
+            Some("Lid-safe (devbox)")
+        );
 
         for view in &views {
             let image = buddies
@@ -1360,7 +1367,7 @@ mod tests {
         );
 
         let running_id =
-            controller.create_session(&HostId::new("mbp"), "active run".to_string(), None)?;
+            controller.create_session(&HostId::new("local"), "active run".to_string(), None)?;
         controller.set_session_status(running_id, SessionStatus::Running)?;
 
         assert_eq!(
@@ -1600,8 +1607,8 @@ mod tests {
     fn buddy_character_picker_state_transitions_and_all_13_species_selection() -> TestResult {
         let mut controller = build_controller_with_local_and_remote_hosts()?;
         let mut buddies = BuddiesSliverState::new();
-        let s1 = controller.create_session(&HostId::new("mbp"), "one".to_string(), None)?;
-        let s2 = controller.create_session(&HostId::new("mini"), "two".to_string(), None)?;
+        let s1 = controller.create_session(&HostId::new("local"), "one".to_string(), None)?;
+        let s2 = controller.create_session(&HostId::new("devbox"), "two".to_string(), None)?;
 
         assert_eq!(BuddySpecies::ALL.len(), 13);
         let mut picker: Option<BuddyCharacterPickerState> = None;
@@ -1735,7 +1742,7 @@ mod tests {
         for &species in &BuddySpecies::ALL {
             let terminal_size = code_buddy_core::TerminalSize::new(80, 24, 8, 16)?;
             let mut runtime = code_buddy_core::CockpitRuntime::new(
-                Host::local(HostId::new("mbp"), "MacBook Pro"),
+                Host::local(HostId::new("local"), "Local"),
                 code_buddy_core::SimSessionBackend::new(),
                 terminal_size,
                 |size| Ok(code_buddy_core::SimTerminalBackend::new(size)),
@@ -1767,7 +1774,7 @@ mod tests {
             assert_eq!(decoded.sessions[0].buddy_species, Some(species));
 
             let mut restored_runtime = code_buddy_core::CockpitRuntime::new(
-                Host::local(HostId::new("mbp"), "MacBook Pro"),
+                Host::local(HostId::new("local"), "Local"),
                 code_buddy_core::SimSessionBackend::new(),
                 terminal_size,
                 |size| Ok(code_buddy_core::SimTerminalBackend::new(size)),
@@ -1797,7 +1804,8 @@ mod tests {
     {
         let mut controller = build_controller_with_local_and_remote_hosts()?;
         let mut buddies = BuddiesSliverState::new();
-        let session_id = controller.create_session(&HostId::new("mbp"), "zsh".to_string(), None)?;
+        let session_id =
+            controller.create_session(&HostId::new("local"), "zsh".to_string(), None)?;
         let picker = Some(BuddyCharacterPickerState {
             session_id,
             anchor_y_px: 120.0,
@@ -1882,7 +1890,7 @@ mod tests {
     -> TestResult {
         let terminal_size = code_buddy_core::TerminalSize::new(80, 24, 8, 16)?;
         let mut runtime = code_buddy_core::CockpitRuntime::new(
-            Host::local(HostId::new("mbp"), "MacBook Pro"),
+            Host::local(HostId::new("local"), "Local"),
             code_buddy_core::SimSessionBackend::new(),
             terminal_size,
             |size| Ok(code_buddy_core::SimTerminalBackend::new(size)),
@@ -1972,7 +1980,7 @@ mod tests {
         assert_eq!(decoded.sessions[0].buddy_species, None);
 
         let mut restored_runtime = code_buddy_core::CockpitRuntime::new(
-            Host::local(HostId::new("mbp"), "MacBook Pro"),
+            Host::local(HostId::new("local"), "Local"),
             code_buddy_core::SimSessionBackend::new(),
             terminal_size,
             |size| Ok(code_buddy_core::SimTerminalBackend::new(size)),
@@ -2075,8 +2083,8 @@ mod tests {
             "Pack Default"
         );
 
-        let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
-        let s1 = controller.create_session(&HostId::new("mbp"), "agent-dev".into(), None)?;
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let s1 = controller.create_session(&HostId::new("local"), "agent-dev".into(), None)?;
         controller.set_session_detected_agent(s1, DetectedAgentKind::ClaudeCode)?;
 
         let mut buddies = BuddiesSliverState::new();
@@ -2137,8 +2145,9 @@ mod tests {
     #[test]
     fn kanban_buddies_polling_animates_while_inline_buddies_hidden_and_stops_when_closed_or_blurred()
     -> Result<(), code_buddy_core::CoreError> {
-        let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
-        let _s1 = controller.create_session(&HostId::new("mbp"), "Linked session".into(), None)?;
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let _s1 =
+            controller.create_session(&HostId::new("local"), "Linked session".into(), None)?;
         controller.set_panel_visible(PanelSlot::BuddiesSliver, false)?;
 
         let mut buddies = BuddiesSliverState::new();
@@ -2225,7 +2234,7 @@ mod tests {
     #[test]
     fn has_any_live_sprite_overrides_ignores_closed_unpruned_sessions() -> TestResult {
         let mut controller = build_controller_with_local_and_remote_hosts()?;
-        let s1 = controller.create_session(&HostId::new("mbp"), "one".into(), None)?;
+        let s1 = controller.create_session(&HostId::new("local"), "one".into(), None)?;
         let mut buddies = BuddiesSliverState::new();
         assert!(!has_any_live_sprite_overrides(
             &controller,

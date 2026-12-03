@@ -131,7 +131,7 @@ fn local_pty_session_backend_spawns_shell_rejects_duplicate_exchanges_io_and_clo
     let initial_size = TerminalSize::new(80, 24, 8, 16)?;
     let spawn_config = SessionSpawnConfig {
         session_id,
-        host_id: HostId::new("mbp"),
+        host_id: HostId::new("local"),
         title: Some("sh-test".into()),
         program: Some("/bin/sh".into()),
         args: Vec::new(),
@@ -194,7 +194,7 @@ fn local_pty_session_backend_reports_foreground_process_liveness_via_tcgetpgrp()
     // Interactive zsh with `-f` skips user dotfiles while keeping POSIX job control active.
     backend.spawn_session(SessionSpawnConfig {
         session_id,
-        host_id: HostId::new("mbp"),
+        host_id: HostId::new("local"),
         title: None,
         program: Some("/bin/zsh".into()),
         args: vec!["-f".into(), "-i".into()],
@@ -265,7 +265,7 @@ fn local_pty_session_backend_reports_foreground_process_liveness_via_tcgetpgrp()
     let command_session_id = SessionId::new(43);
     backend.spawn_session(SessionSpawnConfig {
         session_id: command_session_id,
-        host_id: HostId::new("mbp"),
+        host_id: HostId::new("local"),
         title: None,
         program: Some("/bin/sh".into()),
         args: vec!["-c".into(), "/bin/sleep 0.5".into()],
@@ -296,9 +296,9 @@ fn local_pty_session_backend_reports_foreground_process_liveness_via_tcgetpgrp()
 #[test]
 fn cockpit_runtime_end_to_end_switches_multiple_real_local_pty_sessions() -> Result<(), CoreError> {
     let initial_size = TerminalSize::new(80, 24, 8, 16)?;
-    let host_id = HostId::new("mbp");
+    let host_id = HostId::new("local");
     let mut runtime = CockpitRuntime::new(
-        Host::local(host_id.clone(), "MacBook Pro"),
+        Host::local(host_id.clone(), "Local"),
         LocalPtySessionBackend::new(),
         initial_size,
         GhosttyTerminalBackend::new,
@@ -382,9 +382,9 @@ fn local_pty_session_backend_tracks_live_working_directory_without_osc7() -> Res
         .into_owned();
 
     let initial_size = TerminalSize::new(80, 24, 8, 16)?;
-    let host_id = HostId::new("mbp");
+    let host_id = HostId::new("local");
     let mut runtime = CockpitRuntime::new(
-        Host::local(host_id.clone(), "MacBook Pro"),
+        Host::local(host_id.clone(), "Local"),
         LocalPtySessionBackend::new(),
         initial_size,
         GhosttyTerminalBackend::new,
@@ -561,7 +561,7 @@ fn local_pty_liveness_handles_interactive_lic_exec_zsh_and_tail_exec_commands()
     let wrapper_id = SessionId::new(101);
     backend.spawn_session(SessionSpawnConfig {
         session_id: wrapper_id,
-        host_id: HostId::new("mini"),
+        host_id: HostId::new("devbox"),
         title: Some("agy-wrapper".into()),
         program: Some("/bin/zsh".into()),
         args: vec!["-fic".into(), "/bin/sleep 0.5; exec /bin/zsh -f -i".into()],
@@ -594,7 +594,7 @@ fn local_pty_liveness_handles_interactive_lic_exec_zsh_and_tail_exec_commands()
         let tail_exec_id = SessionId::new(102);
         backend.spawn_session(SessionSpawnConfig {
             session_id: tail_exec_id,
-            host_id: HostId::new("mini"),
+            host_id: HostId::new("devbox"),
             title: None,
             program: Some("/bin/zsh".into()),
             args: vec!["-fic".into(), "/bin/sleep 0.5".into()],
@@ -619,7 +619,7 @@ fn capture_pty_pwd(
     let initial_size = TerminalSize::new(80, 24, 8, 16)?;
     backend.spawn_session(SessionSpawnConfig {
         session_id,
-        host_id: HostId::new("mini"),
+        host_id: HostId::new("devbox"),
         title: Some("tilde-check".into()),
         program: Some("/bin/sh".into()),
         args: vec!["-c".into(), "printf 'CB_PWD=%s\\n' \"$(pwd -P)\"".into()],
@@ -723,7 +723,7 @@ fn local_pty_expands_tilde_working_directory_and_validates_explicit_program()
 
     let empty_err = backend.spawn_session(SessionSpawnConfig {
         session_id: SessionId::new(201),
-        host_id: HostId::new("mini"),
+        host_id: HostId::new("devbox"),
         title: None,
         program: Some("   ".into()),
         args: Vec::new(),
@@ -950,7 +950,7 @@ fn local_pty_per_session_channels_prioritize_active_session_and_signal_wakeup()
 
     backend.spawn_session(SessionSpawnConfig {
         session_id: noisy_id,
-        host_id: HostId::new("mbp"),
+        host_id: HostId::new("local"),
         title: Some("noisy".into()),
         program: Some("/bin/sh".into()),
         args: vec![
@@ -962,7 +962,7 @@ fn local_pty_per_session_channels_prioritize_active_session_and_signal_wakeup()
     })?;
     backend.spawn_session(SessionSpawnConfig {
         session_id: active_id,
-        host_id: HostId::new("mbp"),
+        host_id: HostId::new("local"),
         title: Some("active".into()),
         program: Some("/bin/sh".into()),
         args: vec![
@@ -1024,7 +1024,7 @@ fn local_pty_force_redraw_triggers_sigwinch_and_restores_exact_winsize() -> Resu
         .ok();
     backend.spawn_session(SessionSpawnConfig {
         session_id,
-        host_id: HostId::new("mbp"),
+        host_id: HostId::new("local"),
         title: None,
         program: Some("/bin/sh".into()),
         args: vec![
@@ -1106,7 +1106,7 @@ fn local_pty_resize_cancels_pending_redraw_restore() -> Result<(), CoreError> {
         .ok();
     backend.spawn_session(SessionSpawnConfig {
         session_id,
-        host_id: HostId::new("mbp"),
+        host_id: HostId::new("local"),
         title: None,
         program: Some("/bin/sh".into()),
         args: vec![

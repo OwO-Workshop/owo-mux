@@ -15,7 +15,7 @@ fn build_sim_terminal(size: TerminalSize) -> Result<SimTerminalBackend, CoreErro
 fn build_sim_runtime() -> Result<SimRuntime, CoreError> {
     let initial_size = TerminalSize::new(40, 10, 8, 16)?;
     Ok(CockpitRuntime::new(
-        Host::local(HostId::new("mbp"), "MacBook Pro"),
+        Host::local(HostId::new("local"), "Local"),
         SimSessionBackend::new(),
         initial_size,
         build_sim_terminal,
@@ -48,7 +48,7 @@ fn runtime_spawns_routes_output_ignores_osc_title_updates_pwd_forwards_input_and
 
     runtime.session_backend_mut().push_output(
         session_id,
-        b"\x07\x1b]0;claude-code\x07\x1b]2;codex\x1b\\\x1b]7;file://mbp/Users/dev\x07ready"
+        b"\x07\x1b]0;claude-code\x07\x1b]2;codex\x1b\\\x1b]7;file://local/home/user\x07ready"
             .to_vec(),
     )?;
     let changed = runtime.pump_events()?;
@@ -69,7 +69,7 @@ fn runtime_spawns_routes_output_ignores_osc_title_updates_pwd_forwards_input_and
             .controller()
             .session(session_id)
             .and_then(|s| s.working_directory.as_deref()),
-        Some("/Users/dev")
+        Some("/home/user")
     );
     assert_eq!(runtime.active_visible_text()?.as_deref(), Some("ready"));
 
@@ -249,21 +249,25 @@ fn runtime_nonzero_exit_marks_error_and_resize_updates_all_live_sessions() -> Re
 fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_and_supports_immediate_refresh()
 -> Result<(), CoreError> {
     let mut runtime = build_sim_runtime()?;
-    let remote_host_id = HostId::new("mini");
-    runtime.register_host(Host::remote_ssh(remote_host_id.clone(), "Mac Mini", "mini"))?;
+    let remote_host_id = HostId::new("devbox");
+    runtime.register_host(Host::remote_ssh(
+        remote_host_id.clone(),
+        "Dev Box",
+        "devbox",
+    ))?;
 
     let local_id = runtime.spawn_local_session("zsh".into(), None)?;
     let adopted_id = runtime.adopt_session(
         &remote_host_id,
-        "mini:0".into(),
-        Some("file://mini.local/Volumes/Tabletop/".into()),
+        "devbox:0".into(),
+        Some("file://devbox.local/workspace/".into()),
     )?;
     assert_eq!(
         runtime
             .controller()
             .session(adopted_id)
             .and_then(|s| s.working_directory.as_deref()),
-        Some("/Volumes/Tabletop")
+        Some("/workspace")
     );
     let viewport_size = runtime.viewport_size();
     // Re-register adopted session in the sim backend so sim can report its polled cwd.
@@ -279,13 +283,12 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
             initial_size: viewport_size,
         })?;
 
-    runtime.session_backend_mut().set_working_directory(
-        local_id,
-        Some("/Volumes/Tabletop/Office/code-buddy/".into()),
-    )?;
     runtime
         .session_backend_mut()
-        .set_working_directory(adopted_id, Some("/Volumes/Tabletop/Office/blog".into()))?;
+        .set_working_directory(local_id, Some("/workspace/code-buddy/".into()))?;
+    runtime
+        .session_backend_mut()
+        .set_working_directory(adopted_id, Some("/workspace/blog".into()))?;
 
     assert!(runtime.pump_events_at(100)?);
     assert_eq!(
@@ -293,29 +296,29 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
             .controller()
             .session(local_id)
             .and_then(|s| s.working_directory.as_deref()),
-        Some("/Volumes/Tabletop/Office/code-buddy")
+        Some("/workspace/code-buddy")
     );
     assert_eq!(
         runtime
             .controller()
             .session(adopted_id)
             .and_then(|s| s.working_directory.as_deref()),
-        Some("/Volumes/Tabletop/Office/blog")
+        Some("/workspace/blog")
     );
 
     runtime
         .session_backend_mut()
-        .set_working_directory(local_id, Some("/Volumes/Tabletop/Office/other-repo".into()))?;
+        .set_working_directory(local_id, Some("/workspace/other-repo".into()))?;
     runtime
         .session_backend_mut()
-        .set_working_directory(adopted_id, Some("/Volumes/Tabletop/Office/health".into()))?;
+        .set_working_directory(adopted_id, Some("/workspace/health".into()))?;
     assert!(!runtime.pump_events_at(100 + WORKING_DIRECTORY_POLL_INTERVAL_MS - 1)?);
     assert_eq!(
         runtime
             .controller()
             .session(local_id)
             .and_then(|s| s.working_directory.as_deref()),
-        Some("/Volumes/Tabletop/Office/code-buddy")
+        Some("/workspace/code-buddy")
     );
 
     assert!(runtime.pump_events_at(100 + WORKING_DIRECTORY_POLL_INTERVAL_MS)?);
@@ -324,14 +327,14 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
             .controller()
             .session(local_id)
             .and_then(|s| s.working_directory.as_deref()),
-        Some("/Volumes/Tabletop/Office/other-repo")
+        Some("/workspace/other-repo")
     );
     assert_eq!(
         runtime
             .controller()
             .session(adopted_id)
             .and_then(|s| s.working_directory.as_deref()),
-        Some("/Volumes/Tabletop/Office/health")
+        Some("/workspace/health")
     );
 
     runtime.focus_session(local_id)?;
@@ -361,20 +364,20 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
             .controller()
             .session(local_id)
             .and_then(|s| s.working_directory.as_deref()),
-        Some("/Volumes/Tabletop/Office/other-repo")
+        Some("/workspace/other-repo")
     );
 
     runtime.focus_session(adopted_id)?;
     runtime
         .session_backend_mut()
-        .set_working_directory(adopted_id, Some("/Volumes/Tabletop/Office/snake".into()))?;
+        .set_working_directory(adopted_id, Some("/workspace/snake".into()))?;
     assert!(runtime.refresh_active_session_working_directory()?);
     assert_eq!(
         runtime
             .controller()
             .session(adopted_id)
             .and_then(|s| s.working_directory.as_deref()),
-        Some("/Volumes/Tabletop/Office/snake")
+        Some("/workspace/snake")
     );
     assert!(!runtime.refresh_active_session_working_directory()?);
     Ok(())
@@ -383,18 +386,18 @@ fn runtime_polls_working_directory_on_interval_for_local_and_adopted_sessions_an
 #[test]
 fn runtime_exposes_configured_local_host_id_and_forwards_spawn_title() -> Result<(), CoreError> {
     let initial_size = TerminalSize::new(40, 10, 8, 16)?;
-    let mini_id = HostId::new("mini");
+    let devbox_id = HostId::new("devbox");
     let mut runtime = CockpitRuntime::new(
-        Host::local(mini_id.clone(), "Mac Mini"),
+        Host::local(devbox_id.clone(), "Dev Box"),
         SimSessionBackend::new(),
         initial_size,
         build_sim_terminal,
     );
 
-    assert_eq!(runtime.local_host_id(), &mini_id);
+    assert_eq!(runtime.local_host_id(), &devbox_id);
 
     let session_id = runtime.spawn_session(
-        &mini_id,
+        &devbox_id,
         "agy-work".into(),
         Some("/bin/zsh".into()),
         vec!["-lic".into(), "agy; exec zsh -l".into()],
@@ -411,7 +414,7 @@ fn runtime_exposes_configured_local_host_id_and_forwards_spawn_title() -> Result
 fn runtime_sends_keys_and_reads_visible_text_for_specific_sessions() -> Result<(), CoreError> {
     let initial_size = TerminalSize::new(40, 10, 8, 16)?;
     let mut runtime = CockpitRuntime::new(
-        Host::local(HostId::new("mbp"), "MacBook Pro"),
+        Host::local(HostId::new("local"), "Local"),
         SimSessionBackend::new(),
         initial_size,
         build_sim_terminal,
@@ -466,28 +469,28 @@ fn dropped_path_paste_targets_captured_session_across_session_switches_and_handl
 -> Result<(), CoreError> {
     let initial_size = TerminalSize::new(40, 10, 8, 16)?;
     let mut runtime = CockpitRuntime::new(
-        Host::local(HostId::new("mbp"), "MacBook Pro"),
+        Host::local(HostId::new("local"), "Local"),
         SimSessionBackend::new(),
         initial_size,
         build_sim_terminal,
     );
-    let remote_host = Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini");
+    let remote_host = Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox");
     runtime.register_host(remote_host)?;
 
     let target_session = runtime.spawn_session(
-        &HostId::new("mini"),
-        "mini-agent".into(),
+        &HostId::new("devbox"),
+        "devbox-agent".into(),
         None,
         Vec::new(),
         None,
     )?;
-    let other_session = runtime.spawn_local_session("mbp-shell".into(), None)?;
+    let other_session = runtime.spawn_local_session("local-shell".into(), None)?;
     assert_eq!(
         runtime.controller().active_session_id(),
         Some(other_session)
     );
 
-    let payload = "/Volumes/Tabletop/.tmp/code-buddy-drops/d1/spec.md";
+    let payload = "/workspace/.tmp/code-buddy-drops/d1/spec.md";
     runtime.send_paste_to_session(target_session, payload)?;
 
     assert_eq!(
@@ -514,7 +517,7 @@ fn pump_events_detailed_separates_active_terminal_dirty_from_background_and_chro
 -> Result<(), CoreError> {
     let initial_size = TerminalSize::new(40, 10, 8, 16)?;
     let mut runtime = CockpitRuntime::new(
-        Host::local(HostId::new("mbp"), "MacBook Pro"),
+        Host::local(HostId::new("local"), "Local"),
         SimSessionBackend::new(),
         initial_size,
         build_sim_terminal,
@@ -706,7 +709,7 @@ fn pump_events_coalesces_consecutive_output_chunks_reconciles_focus_once_and_com
 
     let initial_size = TerminalSize::new(40, 10, 8, 16)?;
     let mut runtime = CockpitRuntime::new(
-        Host::local(HostId::new("mbp"), "MacBook Pro"),
+        Host::local(HostId::new("local"), "Local"),
         SpySessionBackend {
             inner: SimSessionBackend::new(),
             last_prioritized_active: None,
@@ -738,7 +741,7 @@ fn pump_events_coalesces_consecutive_output_chunks_reconciles_focus_once_and_com
     }
     runtime.session_backend_mut().inner.push_output(
         session_id,
-        b"\x1b]7;file://mbp/Volumes/Tabletop/Office/code-buddy\x07".to_vec(),
+        b"\x1b]7;file://local/workspace/code-buddy\x07".to_vec(),
     )?;
 
     assert!(runtime.pump_events_at(1_000)?);
@@ -748,11 +751,7 @@ fn pump_events_coalesces_consecutive_output_chunks_reconciles_focus_once_and_com
     );
     assert_eq!(
         runtime.session_backend().last_osc7_notified,
-        Some((
-            session_id,
-            "/Volumes/Tabletop/Office/code-buddy".to_string(),
-            1_000
-        ))
+        Some((session_id, "/workspace/code-buddy".to_string(), 1_000))
     );
     assert_eq!(FEED_CALLS.with(|c| c.get()), 1);
     assert_eq!(FOCUS_CHECKS.with(|c| c.get()), 1);
@@ -1234,19 +1233,19 @@ fn runtime_osc7501_deferred_subagent_completion_survives_pty_output_and_foregrou
 fn runtime_unregister_remote_host_detaches_sessions_without_killing_backend_panes()
 -> Result<(), CoreError> {
     let mut runtime = build_sim_runtime()?;
-    let mini_id = HostId::new("mini");
-    runtime.register_host(Host::remote_ssh(mini_id.clone(), "Mac Mini", "mini"))?;
+    let devbox_id = HostId::new("devbox");
+    runtime.register_host(Host::remote_ssh(devbox_id.clone(), "Dev Box", "devbox"))?;
 
     let local_session = runtime.spawn_local_session("local".into(), None)?;
     let remote_session =
-        runtime.spawn_session(&mini_id, "remote".into(), None, Vec::new(), None)?;
+        runtime.spawn_session(&devbox_id, "remote".into(), None, Vec::new(), None)?;
     assert_eq!(
         runtime.controller().active_session_id(),
         Some(remote_session)
     );
 
     assert!(matches!(
-        runtime.unregister_remote_host(&HostId::new("mbp")),
+        runtime.unregister_remote_host(&HostId::new("local")),
         Err(CoreError::BackendFailure { context, .. }) if context == "unregister host"
     ));
     assert_eq!(
@@ -1254,7 +1253,7 @@ fn runtime_unregister_remote_host_detaches_sessions_without_killing_backend_pane
         Err(CoreError::UnknownHost(HostId::new("missing")))
     );
 
-    let detached = runtime.unregister_remote_host(&mini_id)?;
+    let detached = runtime.unregister_remote_host(&devbox_id)?;
     assert_eq!(detached, vec![remote_session]);
     assert_eq!(runtime.controller().hosts().len(), 1);
     assert_eq!(runtime.controller().sessions().len(), 1);

@@ -23,7 +23,7 @@ use crate::panels::{
 use crate::sidebar_rename::InlineSessionRename;
 use crate::theme::{self, session_status_label};
 
-/// Maximum width in logical pixels of the inline remote Host badge on a Sidebar Session row (56 px fits short aliases like `mini` without starving the title column).
+/// Maximum width in logical pixels of the inline remote Host badge on a Sidebar Session row (56 px fits short aliases like `devbox` without starving the title column).
 const HOST_BADGE_MAX_WIDTH_PX: f32 = 56.0;
 /// Logical width in pixels of the inline Session rename caret indicator.
 const INLINE_RENAME_CARET_WIDTH_PX: f32 = 1.5;
@@ -1716,39 +1716,39 @@ mod tests {
     -> Result<(), code_buddy_core::CoreError> {
         assert!(build_host_carousel_items(&[]).is_empty());
 
-        let local_only = vec![Host::local(HostId::new("mbp"), "MacBook Pro")];
+        let local_only = vec![Host::local(HostId::new("local"), "Local")];
         let local_items = build_host_carousel_items(&local_only);
         assert_eq!(local_items.len(), 1);
-        assert_eq!(local_items[0].host_id, HostId::new("mbp"));
-        assert_eq!(local_items[0].label, "+ mbp");
-        assert_eq!(local_items[0].element_id, "new-host-session-mbp");
-        assert_eq!(local_items[0].tooltip, "New local Session on MacBook Pro");
+        assert_eq!(local_items[0].host_id, HostId::new("local"));
+        assert_eq!(local_items[0].label, "+ local");
+        assert_eq!(local_items[0].element_id, "new-host-session-local");
+        assert_eq!(local_items[0].tooltip, "New local Session on Local");
 
         let multi_hosts = vec![
-            Host::local(HostId::new("mbp"), "MacBook Pro"),
-            Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"),
+            Host::local(HostId::new("local"), "Local"),
+            Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox"),
             Host::remote_ssh(HostId::new("gpu"), "GPU Box", "gpu"),
         ];
         let multi_items = build_host_carousel_items(&multi_hosts);
         let labels: Vec<&str> = multi_items.iter().map(|item| item.label.as_str()).collect();
-        assert_eq!(labels, vec!["+ mini", "+ gpu", "+ mbp"]);
-        assert_eq!(multi_items[0].tooltip, "New SSH Session on Mac Mini");
+        assert_eq!(labels, vec!["+ devbox", "+ gpu", "+ local"]);
+        assert_eq!(multi_items[0].tooltip, "New SSH Session on Dev Box");
         assert_eq!(multi_items[1].tooltip, "New SSH Session on GPU Box");
-        assert_eq!(multi_items[2].tooltip, "New local Session on MacBook Pro");
+        assert_eq!(multi_items[2].tooltip, "New local Session on Local");
         let unique_ids: HashSet<&str> = multi_items
             .iter()
             .map(|item| item.element_id.as_str())
             .collect();
         assert_eq!(unique_ids.len(), multi_items.len());
 
-        let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
-        controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"))?;
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        controller.register_host(Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox"))?;
         let default_host = resolve_default_spawn_host(&controller);
-        assert_eq!(default_host, Some(HostId::new("mbp")));
+        assert_eq!(default_host, Some(HostId::new("local")));
         assert!(is_local_host_target(&controller, default_host.as_ref()));
         assert_eq!(
             format_quick_new_session_tooltip(default_host.as_ref(), true),
-            "New Session on mbp (⌘N)"
+            "New Session on local (⌘N)"
         );
         assert_eq!(
             format_quick_new_session_tooltip(None, false),
@@ -1756,28 +1756,28 @@ mod tests {
         );
 
         let remote_session =
-            controller.create_session(&HostId::new("mini"), "remote".to_string(), None)?;
+            controller.create_session(&HostId::new("devbox"), "remote".to_string(), None)?;
         controller.focus_session(remote_session)?;
         let remote_default = resolve_default_spawn_host(&controller);
-        assert_eq!(remote_default, Some(HostId::new("mini")));
+        assert_eq!(remote_default, Some(HostId::new("devbox")));
         assert!(!is_local_host_target(&controller, remote_default.as_ref()));
         assert_eq!(
             format_quick_new_session_tooltip(remote_default.as_ref(), false),
-            "New Session on mini"
+            "New Session on devbox"
         );
 
         controller.close_session(remote_session)?;
         assert_eq!(
             resolve_default_spawn_host(&controller),
-            Some(HostId::new("mbp"))
+            Some(HostId::new("local"))
         );
 
         let local_session =
-            controller.create_session(&HostId::new("mbp"), "local".to_string(), None)?;
+            controller.create_session(&HostId::new("local"), "local".to_string(), None)?;
         controller.focus_session(local_session)?;
         assert_eq!(
             resolve_default_spawn_host(&controller),
-            Some(HostId::new("mbp"))
+            Some(HostId::new("local"))
         );
         Ok(())
     }
@@ -1869,54 +1869,54 @@ mod tests {
             format_condensed_session_tooltip(
                 "Backend API",
                 SessionStatus::Running,
-                "mbp",
+                "local",
                 None,
                 None,
                 colors,
             ),
-            "Backend API\nworking · mbp"
+            "Backend API\nworking · local"
         );
         let remote_attention = format_condensed_session_tooltip(
             "Remote Fuzzer",
             SessionStatus::NeedsAttention,
-            "mini",
+            "devbox",
             Some(42),
             Some(2),
             colors,
         );
-        assert_eq!(remote_attention, "Remote Fuzzer\nmini · 42% · ⚡2");
+        assert_eq!(remote_attention, "Remote Fuzzer\ndevbox · 42% · ⚡2");
         assert!(!remote_attention.contains("lid-safe"));
         assert_eq!(
             format_condensed_session_tooltip(
                 "Waiting Local",
                 SessionStatus::NeedsAttention,
-                "mbp",
+                "local",
                 None,
                 None,
                 colors,
             ),
-            "Waiting Local\nmbp"
+            "Waiting Local\nlocal"
         );
         assert_eq!(
             format_condensed_session_tooltip(
                 "Finished Build",
                 SessionStatus::Stopped,
-                "mbp",
+                "local",
                 Some(15),
                 Some(0),
                 colors,
             ),
-            "Finished Build\nstopped · mbp · 15%"
+            "Finished Build\nstopped · local · 15%"
         );
         let broken_remote = format_condensed_session_tooltip(
             "Broken Runner",
             SessionStatus::Error,
-            "mini",
+            "devbox",
             Some(95),
             None,
             colors,
         );
-        assert_eq!(broken_remote, "Broken Runner\nerror · mini · 95%");
+        assert_eq!(broken_remote, "Broken Runner\nerror · devbox · 95%");
         assert!(!broken_remote.contains("lid-safe"));
     }
 

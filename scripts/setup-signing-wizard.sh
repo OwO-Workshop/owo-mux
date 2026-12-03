@@ -482,8 +482,6 @@ run_wizard() {
   local tmp_base=""
   if [[ -n "${CODE_BUDDY_TMPDIR:-}" ]]; then
     tmp_base="${CODE_BUDDY_TMPDIR}"
-  elif [[ -d "/Volumes/Tabletop" ]]; then
-    tmp_base="/Volumes/Tabletop/.tmp"
   elif [[ -n "${TMPDIR:-}" ]]; then
     tmp_base="${TMPDIR}"
   else

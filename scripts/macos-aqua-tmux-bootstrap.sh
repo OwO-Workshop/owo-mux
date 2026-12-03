@@ -11,9 +11,9 @@ TMUX_BIN="${CODE_BUDDY_TMUX_BIN:-$(command -v tmux || echo /opt/homebrew/bin/tmu
 usage() {
     cat >&2 <<USAGE
 Usage:
-  $0 install                   Install and load the Aqua LaunchAgent on mini
-  $0 uninstall                 Unload and remove the Aqua LaunchAgent on mini
-  $0 doctor [ssh-alias] [dir]  Verify tmux version, TCC path access, and Keychain lock state
+  $0 install                   Install and load the Aqua LaunchAgent on this macOS host
+  $0 uninstall                 Unload and remove the Aqua LaunchAgent on this macOS host
+  $0 doctor <ssh-alias> [dir]  Verify tmux version, TCC path access (default: remote \$HOME), and Keychain lock state
 USAGE
     exit 2
 }
@@ -95,17 +95,27 @@ uninstall_agent() {
 }
 
 run_doctor() {
-    local ssh_alias="${1:-mini}"
-    local check_dir="${2:-/Volumes/Tabletop}"
+    local ssh_alias="${1:-}"
+    local check_dir="${2:-}"
+    local ssh_bin="${CODE_BUDDY_SSH_BIN:-ssh}"
+    if [[ -z "${ssh_alias}" ]]; then
+        echo "error: doctor requires an explicit <ssh-alias>" >&2
+        usage
+    fi
     if [[ "${ssh_alias}" == -* ]]; then
         echo "invalid ssh alias: ${ssh_alias}" >&2
         exit 2
     fi
-    # Pass check_dir as a positional argument to remote sh so paths with quotes or spaces never inject commands.
-    ssh -T -- "${ssh_alias}" 'sh -s --' "${check_dir}" <<'REMOTE'
+    # OpenSSH joins command args for the remote shell, so single-quote check_dir explicitly before passing it to `sh -s --`.
+    local remote_cmd="sh -s --"
+    if [[ -n "${check_dir}" ]]; then
+        local sq="'\\''"
+        remote_cmd="sh -s -- '${check_dir//\'/${sq}}'"
+    fi
+    "${ssh_bin}" -T -- "${ssh_alias}" "${remote_cmd}" <<'REMOTE'
 set -eu
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
-target_dir="$1"
+target_dir="${1:-$HOME}"
 printf 'tmux: '
 tmux -V
 printf 'tcc: '
@@ -118,6 +128,6 @@ REMOTE
 case "${1:-}" in
     install) install_agent ;;
     uninstall) uninstall_agent ;;
-    doctor) run_doctor "${2:-mini}" "${3:-/Volumes/Tabletop}" ;;
+    doctor) shift; run_doctor "$@" ;;
     *) usage ;;
 esac
