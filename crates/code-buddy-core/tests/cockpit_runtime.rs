@@ -1,9 +1,10 @@
 #![cfg(feature = "sim")]
 
 use code_buddy_core::{
-    CockpitRuntime, CoreError, Host, HostId, KeyModifiers, SessionBackend, SessionId,
-    SessionStatus, SimSessionBackend, SimTerminalBackend, TerminalKeyInput, TerminalSize,
-    WORKING_DIRECTORY_POLL_INTERVAL_MS, compute_redraw_bounce_size,
+    CockpitRuntime, CoreError, Host, HostId, KeyModifiers, MAX_SESSION_TITLE_CHARS, SessionBackend,
+    SessionId, SessionProcessLiveness, SessionStatus, SimSessionBackend, SimTerminalBackend,
+    TerminalKeyInput, TerminalSize, WORKING_DIRECTORY_POLL_INTERVAL_MS, compute_redraw_bounce_size,
+    normalize_terminal_session_title,
 };
 
 type SimRuntime = CockpitRuntime<SimSessionBackend, SimTerminalBackend>;
@@ -23,7 +24,7 @@ fn build_sim_runtime() -> Result<SimRuntime, CoreError> {
 }
 
 #[test]
-fn runtime_spawns_routes_output_ignores_osc_title_updates_pwd_forwards_input_and_handles_exit()
+fn runtime_spawns_routes_output_syncs_osc_title_updates_pwd_forwards_input_and_handles_exit()
 -> Result<(), CoreError> {
     let mut runtime = build_sim_runtime()?;
     assert!(!runtime.send_key_to_active(&TerminalKeyInput {
@@ -62,7 +63,7 @@ fn runtime_spawns_routes_output_ignores_osc_title_updates_pwd_forwards_input_and
             .controller()
             .session(session_id)
             .map(|s| s.title.as_str()),
-        Some("zsh")
+        Some("codex")
     );
     assert_eq!(
         runtime
@@ -85,7 +86,7 @@ fn runtime_spawns_routes_output_ignores_osc_title_updates_pwd_forwards_input_and
 }
 
 #[test]
-fn runtime_rename_session_updates_title_rejects_blank_and_survives_osc_title_sequences()
+fn runtime_rename_session_updates_title_rejects_blank_and_allows_subsequent_osc_rename()
 -> Result<(), CoreError> {
     let mut runtime = build_sim_runtime()?;
     let session_id = runtime.spawn_local_session("zsh".into(), None)?;
@@ -127,7 +128,7 @@ fn runtime_rename_session_updates_title_rejects_blank_and_survives_osc_title_seq
             .controller()
             .session(session_id)
             .map(|s| s.title.as_str()),
-        Some("My Build Agent")
+        Some("claude")
     );
     Ok(())
 }
@@ -1266,6 +1267,366 @@ fn runtime_unregister_remote_host_detaches_sessions_without_killing_backend_pane
             .session_backend()
             .spawn_config(remote_session)
             .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn normalize_terminal_session_title_cleans_controls_spinners_truncates_and_rejects_blank() {
+    assert_eq!(
+        normalize_terminal_session_title("  Auth Refactor  ").as_deref(),
+        Some("Auth Refactor")
+    );
+    assert_eq!(
+        normalize_terminal_session_title("\x00\x07\x1bAuth\x7f Refactor\r\n").as_deref(),
+        Some("Auth Refactor")
+    );
+    for spinner in ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] {
+        let framed = format!("  {spinner}  Auth Refactor  ");
+        assert_eq!(
+            normalize_terminal_session_title(&framed).as_deref(),
+            Some("Auth Refactor")
+        );
+    }
+    assert_eq!(
+        normalize_terminal_session_title("⠋⠙  Auth Refactor").as_deref(),
+        Some("Auth Refactor")
+    );
+    assert_eq!(
+        normalize_terminal_session_title("✳ Claude Code").as_deref(),
+        Some("✳ Claude Code")
+    );
+    assert_eq!(
+        normalize_terminal_session_title("✦ Antigravity").as_deref(),
+        Some("✦ Antigravity")
+    );
+
+    assert_eq!(normalize_terminal_session_title(""), None);
+    assert_eq!(normalize_terminal_session_title("   \t\r\n  "), None);
+    assert_eq!(normalize_terminal_session_title("\x00\x07\x1b\x7f"), None);
+    assert_eq!(normalize_terminal_session_title("⠋  "), None);
+    assert_eq!(normalize_terminal_session_title("⠙⠹"), None);
+
+    let exact_utf8 = "é".repeat(MAX_SESSION_TITLE_CHARS);
+    assert_eq!(
+        normalize_terminal_session_title(&exact_utf8).as_deref(),
+        Some(exact_utf8.as_str())
+    );
+    let overlong_utf8 = "é".repeat(MAX_SESSION_TITLE_CHARS + 5);
+    assert_eq!(
+        normalize_terminal_session_title(&overlong_utf8).as_deref(),
+        Some(exact_utf8.as_str())
+    );
+    let trailing_space_cut = format!("{}   overflow", "a".repeat(MAX_SESSION_TITLE_CHARS - 2));
+    assert_eq!(
+        normalize_terminal_session_title(&trailing_space_cut).as_deref(),
+        Some("a".repeat(MAX_SESSION_TITLE_CHARS - 2).as_str())
+    );
+}
+
+#[test]
+fn runtime_osc_title_syncs_session_title_and_avoids_chrome_dirty_thrashing_on_spinner_frames()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let session_id = runtime.spawn_local_session("zsh".into(), None)?;
+
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]2;Auth Refactor\x07".to_vec())?;
+    let renamed = runtime.pump_events_detailed_at(100)?;
+    assert!(renamed.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("Auth Refactor")
+    );
+
+    for (idx, spinner) in ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+        .into_iter()
+        .enumerate()
+    {
+        let seq = format!("\x1b]2;{spinner} Auth Refactor\x07");
+        runtime
+            .session_backend_mut()
+            .push_output(session_id, seq.into_bytes())?;
+        let outcome = runtime.pump_events_detailed_at(200 + idx as u64 * 10)?;
+        assert!(
+            !outcome.chrome_dirty,
+            "spinner frame {spinner} should not mark chrome_dirty"
+        );
+        assert_eq!(
+            runtime
+                .controller()
+                .session(session_id)
+                .map(|s| s.title.as_str()),
+            Some("Auth Refactor")
+        );
+    }
+
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]0;Auth Refactor\x07".to_vec())?;
+    let identical = runtime.pump_events_detailed_at(350)?;
+    assert!(!identical.chrome_dirty);
+
+    runtime.session_backend_mut().push_output(
+        session_id,
+        b"\x1b]2;\x07\x1b]2;   \x07\x1b]2;\xe2\xa0\xb9  \x07".to_vec(),
+    )?;
+    let blank = runtime.pump_events_detailed_at(400)?;
+    assert!(!blank.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("Auth Refactor")
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]0;Billing Fix\x07".to_vec())?;
+    let updated = runtime.pump_events_detailed_at(450)?;
+    assert!(updated.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("Billing Fix")
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_tmux_pane_title_syncs_and_filters_bare_hostnames_and_blank_titles()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let devbox_id = HostId::new("devbox");
+    runtime.register_host(Host::remote_ssh(devbox_id.clone(), "Dev Box", "devbox"))?;
+
+    let local_session = runtime.spawn_local_session("zsh".into(), None)?;
+    let remote_session =
+        runtime.spawn_session(&devbox_id, "devbox:shell".into(), None, Vec::new(), None)?;
+    let idle_local_session = runtime.spawn_local_session("shell #2".into(), None)?;
+
+    runtime
+        .session_backend_mut()
+        .set_pane_title(local_session, Some("Christians-Mac-mini.local".into()))?;
+    runtime
+        .session_backend_mut()
+        .set_pane_title(remote_session, Some("devbox".into()))?;
+    runtime.session_backend_mut().set_liveness(
+        idle_local_session,
+        Some(SessionProcessLiveness {
+            foreground_job_active: false,
+        }),
+    )?;
+    runtime
+        .session_backend_mut()
+        .set_pane_title(idle_local_session, Some("constdealserrno".into()))?;
+
+    let initial_poll = runtime.pump_events_detailed_at(500)?;
+    assert!(!initial_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(local_session)
+            .map(|s| s.title.as_str()),
+        Some("zsh")
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(remote_session)
+            .map(|s| s.title.as_str()),
+        Some("devbox:shell")
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(idle_local_session)
+            .map(|s| s.title.as_str()),
+        Some("shell #2")
+    );
+
+    runtime
+        .session_backend_mut()
+        .set_pane_title(remote_session, Some("   \x07\x1b ".into()))?;
+    let blank_poll = runtime.pump_events_detailed_at(1_000)?;
+    assert!(!blank_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(remote_session)
+            .map(|s| s.title.as_str()),
+        Some("devbox:shell")
+    );
+
+    runtime
+        .session_backend_mut()
+        .set_pane_title(local_session, Some("⠋ Auth Refactor".into()))?;
+    runtime
+        .session_backend_mut()
+        .set_pane_title(remote_session, Some("✦ Antigravity".into()))?;
+    let renamed_poll = runtime.pump_events_detailed_at(1_500)?;
+    assert!(renamed_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(local_session)
+            .map(|s| s.title.as_str()),
+        Some("Auth Refactor")
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(remote_session)
+            .map(|s| s.title.as_str()),
+        Some("✦ Antigravity")
+    );
+
+    runtime
+        .session_backend_mut()
+        .set_pane_title(local_session, Some("⠙ Auth Refactor".into()))?;
+    let spinner_poll = runtime.pump_events_detailed_at(2_000)?;
+    assert!(!spinner_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(local_session)
+            .map(|s| s.title.as_str()),
+        Some("Auth Refactor")
+    );
+
+    runtime
+        .session_backend_mut()
+        .set_pane_title(idle_local_session, Some("Deploy Box".into()))?;
+    let idle_rename_poll = runtime.pump_events_detailed_at(2_500)?;
+    assert!(idle_rename_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(idle_local_session)
+            .map(|s| s.title.as_str()),
+        Some("Deploy Box")
+    );
+
+    runtime
+        .session_backend_mut()
+        .set_pane_title(remote_session, Some("devbox.internal".into()))?;
+    let hostname_reset_poll = runtime.pump_events_detailed_at(3_000)?;
+    assert!(!hostname_reset_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(remote_session)
+            .map(|s| s.title.as_str()),
+        Some("✦ Antigravity")
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_manual_sidebar_rename_survives_spinner_and_unchanged_pane_title_until_next_rename()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let session_id = runtime.spawn_local_session("zsh".into(), None)?;
+
+    runtime
+        .session_backend_mut()
+        .set_pane_title(session_id, Some("⠋ Auth Refactor".into()))?;
+    runtime.session_backend_mut().push_output(
+        session_id,
+        b"\x1b]2;\xe2\xa0\x8b Auth Refactor\x07".to_vec(),
+    )?;
+    let first = runtime.pump_events_detailed_at(500)?;
+    assert!(first.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("Auth Refactor")
+    );
+
+    runtime.rename_session(session_id, "My Custom Tab".into())?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("My Custom Tab")
+    );
+
+    runtime.session_backend_mut().push_output(
+        session_id,
+        b"\x1b]2;\xe2\xa0\x99 Auth Refactor\x07".to_vec(),
+    )?;
+    let spinner_after_manual = runtime.pump_events_detailed_at(1_000)?;
+    assert!(!spinner_after_manual.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("My Custom Tab")
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]2;Stage One\x07".to_vec())?;
+    let stage_one = runtime.pump_events_detailed_at(1_100)?;
+    assert!(stage_one.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("Stage One")
+    );
+
+    runtime.rename_session(session_id, "Pinned Name".into())?;
+    runtime
+        .session_backend_mut()
+        .set_pane_title(session_id, Some("Stage One".into()))?;
+    let catchup_poll = runtime.pump_events_detailed_at(1_600)?;
+    assert!(!catchup_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("Pinned Name")
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(session_id, b"\x1b]2;Payment Fix\x07".to_vec())?;
+    let next_osc = runtime.pump_events_detailed_at(1_700)?;
+    assert!(next_osc.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("Payment Fix")
+    );
+
+    runtime.rename_session(session_id, "Final Label".into())?;
+    runtime
+        .session_backend_mut()
+        .set_pane_title(session_id, Some("Release Prep".into()))?;
+    let next_pane = runtime.pump_events_detailed_at(2_300)?;
+    assert!(next_pane.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("Release Prep")
     );
     Ok(())
 }

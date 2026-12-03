@@ -170,7 +170,8 @@ pub use prompt_edit::{
     plan_click_cursor_move, plan_selection_delete, resolve_pending_cursor_move,
 };
 pub use runtime::{
-    CockpitRuntime, PumpOutcome, TerminalFactory, WORKING_DIRECTORY_POLL_INTERVAL_MS,
+    CockpitRuntime, MAX_SESSION_TITLE_CHARS, PumpOutcome, TerminalFactory,
+    WORKING_DIRECTORY_POLL_INTERVAL_MS, normalize_terminal_session_title,
 };
 pub use selection::{
     SmartCopyTarget, TerminalCellPoint, TerminalGridGeometry, TerminalSelection,
