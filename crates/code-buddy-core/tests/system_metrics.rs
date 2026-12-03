@@ -3,15 +3,15 @@ use std::fs;
 use std::path::Path;
 
 use code_buddy_core::{
-    AgentUsageMetrics, AppSettings, CapabilityTier, ControlCommand, ControlServer, CpuCoreTicks,
-    CpuTicksSample, HostId, JsonValue, LoadLevel, MemoryMetrics, PaceMood, ProcessMemoryEntry,
-    SettingsPersistenceError, SimControlServer, StorageVolume, UiNavigationTarget, UsageCacheState,
-    build_remote_metrics_collection_script, classify_load_level, classify_pace_mood,
-    compute_cpu_metrics, format_bytes, format_duration_compact, format_load_bar,
-    load_usage_cache_from_home, parse_app_settings, parse_collected_metrics_output,
-    parse_cpu_ticks, parse_df_storage, parse_linux_meminfo, parse_macos_memory,
-    parse_macos_swap_usage, parse_ps_memory_by_process, parse_top_cpu_usage, parse_usage_tsv,
-    serialize_app_settings, usage_cache_candidate_paths, usage_percent,
+    AgentUsageMetrics, AppSettings, CapabilityTier, ControlCommand, ControlError, ControlServer,
+    CoreError, CpuCoreTicks, CpuTicksSample, HostId, JsonValue, LoadLevel, MemoryMetrics, PaceMood,
+    ProcessMemoryEntry, SettingsPersistenceError, SimControlServer, StorageVolume,
+    UiNavigationTarget, UsageCacheState, build_remote_metrics_collection_script,
+    classify_load_level, classify_pace_mood, compute_cpu_metrics, format_bytes,
+    format_duration_compact, load_usage_cache_from_home, parse_app_settings,
+    parse_collected_metrics_output, parse_cpu_ticks, parse_df_storage, parse_linux_meminfo,
+    parse_macos_memory, parse_macos_swap_usage, parse_ps_memory_by_process, parse_top_cpu_usage,
+    parse_usage_tsv, serialize_app_settings, usage_cache_candidate_paths, usage_percent,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -39,11 +39,6 @@ fn formats_bytes_durations_percentages_and_bars() {
     assert_eq!(usage_percent(0, 0), 0.0);
     assert_eq!(usage_percent(1, 4), 25.0);
     assert_eq!(usage_percent(500, 400), 100.0);
-
-    assert_eq!(format_load_bar(50.0, 4), "██··");
-    assert_eq!(format_load_bar(0.0, 4), "····");
-    assert_eq!(format_load_bar(100.0, 4), "████");
-    assert_eq!(format_load_bar(f32::NAN, 4), "····");
 }
 
 #[test]
@@ -184,6 +179,10 @@ fn parses_cpu_ticks_deltas_and_top_fallback() -> TestResult {
     assert!((top_pct - 84.87).abs() < 0.05);
     assert!(parse_top_cpu_usage("unrelated output").is_none());
 
+    let corrupt_ticks = parse_cpu_ticks("cpu0 -5 10 20 30 40\ncpu1 10 20 30 40\n");
+    assert_eq!(corrupt_ticks.per_core.len(), 1);
+    assert_eq!(corrupt_ticks.per_core[0].user, 10);
+
     let zero_delta = CpuTicksSample {
         per_core: vec![CpuCoreTicks {
             user: 10,
@@ -283,19 +282,16 @@ devfs                  251       251          0   100%    /dev
                 mount_point: "/".into(),
                 used_bytes: (239_362_496 - 44_576_632) * 1024,
                 total_bytes: 239_362_496 * 1024,
-                available_bytes: 44_576_632 * 1024,
             },
             StorageVolume {
                 mount_point: "/System/Volumes/Data".into(),
                 used_bytes: (239_362_496 - 44_576_632) * 1024,
                 total_bytes: 239_362_496 * 1024,
-                available_bytes: 44_576_632 * 1024,
             },
             StorageVolume {
                 mount_point: "/Volumes/Data Disk".into(),
                 used_bytes: (1_953_309_744 - 1_162_078_084) * 1024,
                 total_bytes: 1_953_309_744 * 1024,
-                available_bytes: 1_162_078_084 * 1024,
             },
         ]
     );
@@ -365,6 +361,15 @@ Filesystem 1024-blocks Used Available Capacity Mounted on
             ..
         })
     ));
+    assert!(matches!(
+        parse_collected_metrics_output(HostId::new("devbox"), "===EPOCH===\n1700000100\n", None, 0),
+        Err(CoreError::BackendFailure { .. })
+    ));
+
+    let empty_usage_payload = "===MEMSIZE===\n1024\n===VM_STAT===\n===USAGE===\n";
+    let empty_usage_snap =
+        parse_collected_metrics_output(HostId::new("devbox"), empty_usage_payload, None, 0)?;
+    assert_eq!(empty_usage_snap.agent_usage, UsageCacheState::Unreadable);
     Ok(())
 }
 
@@ -488,6 +493,32 @@ fn mcp_settings_keep_alive_and_navigate_system_monitor_round_trip() -> TestResul
             .and_then(|ui| ui.get("system_monitor_open"))
             .and_then(JsonValue::as_bool),
         Some(false)
+    );
+
+    server
+        .power_sim()
+        .fail_next_release("iokit release denied")?;
+    let mut failing_args = BTreeMap::new();
+    failing_args.insert("keep_alive_enabled".into(), JsonValue::Bool(false));
+    failing_args.insert("confirm_close_session".into(), JsonValue::Bool(false));
+    let failing_cmd =
+        ControlCommand::from_tool_call("update_settings", &JsonValue::Object(failing_args))?;
+    assert!(matches!(
+        server.execute(failing_cmd),
+        Err(ControlError::Core(CoreError::BackendFailure { .. }))
+    ));
+    let after_failure = server.execute(ControlCommand::GetSettings)?;
+    let obj = after_failure
+        .as_object()
+        .ok_or("expected settings object")?;
+    assert_eq!(
+        obj.get("keep_alive_enabled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        obj.get("confirm_close_session")
+            .and_then(JsonValue::as_bool),
+        Some(true)
     );
     Ok(())
 }

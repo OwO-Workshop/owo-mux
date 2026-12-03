@@ -1799,9 +1799,7 @@ fn parse_ctl_settings_set(
             confirm_close_session = Some(parse_cli_bool("--confirm-close-session", &value)?);
             continue;
         }
-        if let Some(value) = take_validated_option(&arg, "--keep-alive", &mut cursor)?.or(
-            take_validated_option(&arg, "--keep-alive-enabled", &mut cursor)?,
-        ) {
+        if let Some(value) = take_validated_option(&arg, "--keep-alive", &mut cursor)? {
             reject_duplicate_option(&keep_alive_enabled, "--keep-alive")?;
             keep_alive_enabled = Some(parse_cli_bool("--keep-alive", &value)?);
             continue;

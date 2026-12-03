@@ -6434,6 +6434,11 @@ impl SimControlServer {
         Ok(())
     }
 
+    /// Returns a reference to the underlying `SimPowerAssertion` adapter for fault-injection tests.
+    pub fn power_sim(&self) -> &SimPowerAssertion {
+        &self.power_sim
+    }
+
     /// Sets the simulated top-level `last_error` banner reported by `get_state`.
     pub fn set_last_error(&mut self, error: Option<String>) {
         self.last_error = error;
@@ -6842,6 +6847,20 @@ impl ControlServer for SimControlServer {
                 confirm_close_session,
                 keep_alive_enabled,
             } => {
+                if let Some(keep_alive) = keep_alive_enabled {
+                    if keep_alive {
+                        self.keep_alive.enable()?;
+                        if let Err(err) = self.keep_alive.refresh_environment() {
+                            self.keep_alive_error = Some(err.to_string());
+                        } else {
+                            self.keep_alive_error = None;
+                        }
+                    } else {
+                        self.keep_alive.disable()?;
+                        self.keep_alive_error = None;
+                    }
+                    self.app_settings.keep_alive_enabled = keep_alive;
+                }
                 if let Some(next_preset) = theme_preset {
                     self.theme_preset = next_preset;
                     self.app_settings.theme_preset = next_preset;
@@ -6889,20 +6908,6 @@ impl ControlServer for SimControlServer {
                 }
                 if let Some(confirm_close) = confirm_close_session {
                     self.app_settings.confirm_close_session = confirm_close;
-                }
-                if let Some(keep_alive) = keep_alive_enabled {
-                    if keep_alive {
-                        self.keep_alive.enable()?;
-                        if let Err(err) = self.keep_alive.refresh_environment() {
-                            self.keep_alive_error = Some(err.to_string());
-                        } else {
-                            self.keep_alive_error = None;
-                        }
-                    } else {
-                        self.keep_alive.disable()?;
-                        self.keep_alive_error = None;
-                    }
-                    self.app_settings.keep_alive_enabled = keep_alive;
                 }
                 Ok(serialize_settings_state_payload(
                     &self.settings_state_snapshot(),

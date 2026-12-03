@@ -39,6 +39,12 @@ const MONITOR_HOST_DOT_PX: f32 = 7.0;
 const PROCESS_BAR_SCALE_FACTOR: f32 = 3.0;
 /// Logical core count above which per-core CPU rows split into a 2-column grid to keep height compact.
 const TWO_COLUMN_CORE_THRESHOLD: usize = 8;
+/// Maximum number of top RSS process rows rendered inside the Memory by Process card.
+const MAX_DISPLAYED_PROCESS_ROWS: usize = 10;
+/// Maximum number of mounted storage volumes rendered inside the Storage card.
+const MAX_DISPLAYED_STORAGE_VOLUMES: usize = 8;
+/// Seconds per minute used to convert stale usage cache age into whole minutes.
+const SECS_PER_MINUTE: i64 = 60;
 
 /// Live UI state for the open `⌘⇧M` multi-Host System Monitor modal.
 pub(crate) struct SystemMonitorState {
@@ -243,6 +249,54 @@ fn render_gauge_bar(
         .into_any_element()
 }
 
+/// Formats the compact Keep Alive badge shared by the modal header pill and Keep Alive card (`RULE-027`).
+fn format_keep_alive_badge(enabled: bool, awake_secs: Option<u64>) -> String {
+    if enabled {
+        format!(
+            "\u{2615} awake {}",
+            format_duration_compact(awake_secs.unwrap_or(0))
+        )
+    } else {
+        "Keep Alive: Off".to_string()
+    }
+}
+
+/// Renders a labeled horizontal metric gauge (label left, value right, filled bar beneath) (`RULE-027`).
+fn render_labeled_gauge(
+    label: impl Into<SharedString>,
+    value_text: impl Into<SharedString>,
+    value_color: u32,
+    percent: f32,
+    fill_color: u32,
+    colors: ThemeColors,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text_primary))
+                        .child(label.into()),
+                )
+                .child(div().text_color(rgb(value_color)).child(value_text.into())),
+        )
+        .child(render_gauge_bar(
+            percent,
+            MONITOR_GAUGE_HEIGHT_PX,
+            fill_color,
+            colors,
+        ))
+        .into_any_element()
+}
+
 /// Renders a titled metric section card with a consistent surface border and padding.
 fn metric_card(title: impl Into<SharedString>, colors: ThemeColors) -> gpui::Div {
     div()
@@ -272,37 +326,14 @@ fn render_cpu_card(snapshot: &SystemMetricsSnapshot, colors: ThemeColors) -> Any
         format!("CPU ({} cores)", snapshot.cpu.per_core_percent.len()),
         colors,
     )
-    .child(
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(colors.text_primary))
-                            .child("Total"),
-                    )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(global_color))
-                            .child(format!("{global:5.1}%")),
-                    ),
-            )
-            .child(render_gauge_bar(
-                global,
-                MONITOR_GAUGE_HEIGHT_PX,
-                global_color,
-                colors,
-            )),
-    );
+    .child(render_labeled_gauge(
+        "Total",
+        format!("{global:5.1}%"),
+        global_color,
+        global,
+        global_color,
+        colors,
+    ));
 
     if !snapshot.cpu.per_core_percent.is_empty() {
         let use_two_cols = snapshot.cpu.per_core_percent.len() > TWO_COLUMN_CORE_THRESHOLD;
@@ -378,66 +409,30 @@ fn render_memory_card(snapshot: &SystemMetricsSnapshot, colors: ThemeColors) -> 
     let swap_color = load_level_color(classify_load_level(swap_pct), colors);
 
     metric_card("MEMORY", colors)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(colors.text_primary))
-                                .child("RAM"),
-                        )
-                        .child(div().text_color(rgb(colors.text_secondary)).child(format!(
-                            "{} / {} ({ram_pct:.0}%)",
-                            format_bytes(mem.ram_used_bytes),
-                            format_bytes(mem.ram_total_bytes),
-                        ))),
-                )
-                .child(render_gauge_bar(
-                    ram_pct,
-                    MONITOR_GAUGE_HEIGHT_PX,
-                    ram_color,
-                    colors,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(colors.text_primary))
-                                .child("SWAP"),
-                        )
-                        .child(div().text_color(rgb(colors.text_secondary)).child(format!(
-                            "{} / {} ({swap_pct:.0}%)",
-                            format_bytes(mem.swap_used_bytes),
-                            format_bytes(mem.swap_total_bytes),
-                        ))),
-                )
-                .child(render_gauge_bar(
-                    swap_pct,
-                    MONITOR_GAUGE_HEIGHT_PX,
-                    swap_color,
-                    colors,
-                )),
-        )
+        .child(render_labeled_gauge(
+            "RAM",
+            format!(
+                "{} / {} ({ram_pct:.0}%)",
+                format_bytes(mem.ram_used_bytes),
+                format_bytes(mem.ram_total_bytes),
+            ),
+            colors.text_secondary,
+            ram_pct,
+            ram_color,
+            colors,
+        ))
+        .child(render_labeled_gauge(
+            "SWAP",
+            format!(
+                "{} / {} ({swap_pct:.0}%)",
+                format_bytes(mem.swap_used_bytes),
+                format_bytes(mem.swap_total_bytes),
+            ),
+            colors.text_secondary,
+            swap_pct,
+            swap_color,
+            colors,
+        ))
         .into_any_element()
 }
 
@@ -461,7 +456,11 @@ fn render_processes_card(snapshot: &SystemMetricsSnapshot, colors: ThemeColors) 
     }
 
     let mut rows = div().flex().flex_col().gap_1();
-    for entry in snapshot.top_processes.iter().take(10) {
+    for entry in snapshot
+        .top_processes
+        .iter()
+        .take(MAX_DISPLAYED_PROCESS_ROWS)
+    {
         let pct = usage_percent(entry.rss_bytes, total_ram);
         let scaled = (pct * PROCESS_BAR_SCALE_FACTOR).min(100.0);
         let color = load_level_color(classify_load_level(scaled), colors);
@@ -518,7 +517,7 @@ fn render_storage_card(snapshot: &SystemMetricsSnapshot, colors: ThemeColors) ->
     }
 
     let mut list = div().flex().flex_col().gap_2();
-    for volume in snapshot.storage.iter().take(8) {
+    for volume in snapshot.storage.iter().take(MAX_DISPLAYED_STORAGE_VOLUMES) {
         let pct = volume.used_percent();
         let color = load_level_color(classify_load_level(pct), colors);
         list = list.child(
@@ -569,7 +568,7 @@ fn render_storage_card(snapshot: &SystemMetricsSnapshot, colors: ThemeColors) ->
 fn render_agent_usage_card(snapshot: &SystemMetricsSnapshot, colors: ThemeColors) -> AnyElement {
     let title = match &snapshot.agent_usage {
         UsageCacheState::Available(usage) if usage.is_stale(snapshot.collected_at_epoch_secs) => {
-            let stale_mins = usage.age_secs(snapshot.collected_at_epoch_secs) / 60;
+            let stale_mins = usage.age_secs(snapshot.collected_at_epoch_secs) / SECS_PER_MINUTE;
             format!("AGENT USAGE  (stale {stale_mins}m)")
         }
         _ => "AGENT USAGE".to_string(),
@@ -599,64 +598,28 @@ fn render_agent_usage_card(snapshot: &SystemMetricsSnapshot, colors: ThemeColors
                 load_level_color(classify_load_level(usage.seven_day_percent), colors);
             let mood = usage.pace_mood();
             let mood_color = load_level_color(mood.load_level(), colors);
-            card.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(colors.text_primary))
-                                    .child("5h Window"),
-                            )
-                            .child(div().text_color(rgb(colors.text_secondary)).child(format!(
-                                "{:.0}% · \u{21ba}{}",
-                                usage.five_hour_percent, usage.five_hour_reset
-                            ))),
-                    )
-                    .child(render_gauge_bar(
-                        usage.five_hour_percent,
-                        MONITOR_GAUGE_HEIGHT_PX,
-                        five_color,
-                        colors,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(colors.text_primary))
-                                    .child("7d Window"),
-                            )
-                            .child(div().text_color(rgb(colors.text_secondary)).child(format!(
-                                "{:.0}% · \u{21ba}{}",
-                                usage.seven_day_percent, usage.seven_day_reset
-                            ))),
-                    )
-                    .child(render_gauge_bar(
-                        usage.seven_day_percent,
-                        MONITOR_GAUGE_HEIGHT_PX,
-                        seven_color,
-                        colors,
-                    )),
-            )
+            card.child(render_labeled_gauge(
+                "5h Window",
+                format!(
+                    "{:.0}% · \u{21ba}{}",
+                    usage.five_hour_percent, usage.five_hour_reset
+                ),
+                colors.text_secondary,
+                usage.five_hour_percent,
+                five_color,
+                colors,
+            ))
+            .child(render_labeled_gauge(
+                "7d Window",
+                format!(
+                    "{:.0}% · \u{21ba}{}",
+                    usage.seven_day_percent, usage.seven_day_reset
+                ),
+                colors.text_secondary,
+                usage.seven_day_percent,
+                seven_color,
+                colors,
+            ))
             .child(
                 div()
                     .flex()
@@ -696,12 +659,7 @@ fn render_keep_alive_card(
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> AnyElement {
-    let awake_badge = if summary.enabled {
-        let dur = format_duration_compact(awake_secs.unwrap_or(0));
-        format!("\u{2615} awake {dur}")
-    } else {
-        "Keep Alive: Off".to_string()
-    };
+    let awake_badge = format_keep_alive_badge(summary.enabled, awake_secs);
 
     metric_card("KEEP ALIVE", colors)
         .child(
@@ -782,14 +740,10 @@ pub(crate) fn render_system_monitor_modal(
     let (modal_width_px, modal_max_height_px) =
         compute_system_monitor_dimensions(props.viewport_width_px, props.viewport_height_px);
     let selected_host_id = props.state.selected_host_id().clone();
-    let awake_header_text = if props.keep_alive_summary.enabled {
-        format!(
-            "\u{2615} awake {}",
-            format_duration_compact(props.keep_alive_awake_secs.unwrap_or(0))
-        )
-    } else {
-        "Keep Alive: Off".to_string()
-    };
+    let awake_header_text = format_keep_alive_badge(
+        props.keep_alive_summary.enabled,
+        props.keep_alive_awake_secs,
+    );
 
     let mut host_pills = div().flex().items_center().flex_wrap().gap_1p5();
     for host in props.hosts {

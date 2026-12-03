@@ -7,55 +7,55 @@ use crate::domain::HostId;
 use crate::error::CoreError;
 
 /// Load percentage below which CPU, memory, and storage bars render in green (`< 60%`).
-pub const LOAD_WARN_THRESHOLD_PERCENT: f32 = 60.0;
+const LOAD_WARN_THRESHOLD_PERCENT: f32 = 60.0;
 /// Load percentage at or above which CPU, memory, and storage bars render in red (`>= 85%`).
-pub const LOAD_HIGH_THRESHOLD_PERCENT: f32 = 85.0;
+const LOAD_HIGH_THRESHOLD_PERCENT: f32 = 85.0;
 /// Maximum age in seconds before cached agent usage data is flagged as stale (`5 minutes`).
-pub const USAGE_STALE_THRESHOLD_SECS: i64 = 300;
+const USAGE_STALE_THRESHOLD_SECS: i64 = 300;
 /// Minimum pace percentage classified as `PaceMood::Coasting` (`>= +5%`).
-pub const PACE_COASTING_MIN: i32 = 5;
+const PACE_COASTING_MIN: i32 = 5;
 /// Minimum pace percentage classified as `PaceMood::OnPace` (`> -5%`, i.e., `-4..=4`).
-pub const PACE_ON_PACE_MIN: i32 = -4;
+const PACE_ON_PACE_MIN: i32 = -4;
 /// Minimum pace percentage classified as `PaceMood::BurningFast` (`> -15%`, i.e., `-14..=-5`).
-pub const PACE_BURNING_FAST_MIN: i32 = -14;
-/// Default maximum number of top RSS process groups retained in a snapshot.
-pub const DEFAULT_TOP_MEMORY_PROCESS_LIMIT: usize = 12;
+const PACE_BURNING_FAST_MIN: i32 = -14;
+/// Default maximum number of top RSS process groups retained in a snapshot (matches the 10-row modal table).
+pub const DEFAULT_TOP_MEMORY_PROCESS_LIMIT: usize = 10;
 /// Maximum Unicode character length retained for a process display name (matching `system-tui`).
-pub const MAX_PROCESS_NAME_DISPLAY_CHARS: usize = 24;
+const MAX_PROCESS_NAME_DISPLAY_CHARS: usize = 24;
 /// Background polling cadence in milliseconds while the System Monitor modal is open (`1 Hz`).
 pub const SYSTEM_MONITOR_POLL_INTERVAL_MS: u64 = 1_000;
 /// Short initial CPU tick sampling window in milliseconds when no prior tick sample exists for a Host.
 pub const SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS: u64 = 120;
 /// Primary relative path under `$HOME` checked for cached agent usage TSV data.
-pub const PRIMARY_USAGE_CACHE_RELATIVE_PATH: &str = "context/cache/usage.txt";
+const PRIMARY_USAGE_CACHE_RELATIVE_PATH: &str = "context/cache/usage.txt";
 /// Fallback relative path under `$HOME` checked when the primary usage cache is absent.
-pub const FALLBACK_USAGE_CACHE_RELATIVE_PATH: &str = ".claude/statusline/usage.txt";
+const FALLBACK_USAGE_CACHE_RELATIVE_PATH: &str = ".claude/statusline/usage.txt";
 /// Delimiter marking the remote wall-clock Unix epoch section.
-pub const REMOTE_METRICS_SECTION_EPOCH: &str = "===EPOCH===";
+const REMOTE_METRICS_SECTION_EPOCH: &str = "===EPOCH===";
 /// Delimiter marking the remote `uname -s` OS section.
-pub const REMOTE_METRICS_SECTION_OS: &str = "===OS===";
+const REMOTE_METRICS_SECTION_OS: &str = "===OS===";
 /// Delimiter marking the first per-core CPU tick sample section.
-pub const REMOTE_METRICS_SECTION_CPU_TICKS_1: &str = "===CPU_TICKS_1===";
+const REMOTE_METRICS_SECTION_CPU_TICKS_1: &str = "===CPU_TICKS_1===";
 /// Delimiter marking the optional second per-core CPU tick sample section.
-pub const REMOTE_METRICS_SECTION_CPU_TICKS_2: &str = "===CPU_TICKS_2===";
+const REMOTE_METRICS_SECTION_CPU_TICKS_2: &str = "===CPU_TICKS_2===";
 /// Delimiter marking the fallback `top` CPU summary section on macOS.
-pub const REMOTE_METRICS_SECTION_TOP_CPU: &str = "===TOP_CPU===";
+const REMOTE_METRICS_SECTION_TOP_CPU: &str = "===TOP_CPU===";
 /// Delimiter marking the `sysctl -n hw.memsize` section on macOS.
-pub const REMOTE_METRICS_SECTION_MEMSIZE: &str = "===MEMSIZE===";
+const REMOTE_METRICS_SECTION_MEMSIZE: &str = "===MEMSIZE===";
 /// Delimiter marking the `sysctl -n vm.swapusage` section on macOS.
-pub const REMOTE_METRICS_SECTION_SWAPUSAGE: &str = "===SWAPUSAGE===";
+const REMOTE_METRICS_SECTION_SWAPUSAGE: &str = "===SWAPUSAGE===";
 /// Delimiter marking the `vm_stat` output section on macOS.
-pub const REMOTE_METRICS_SECTION_VM_STAT: &str = "===VM_STAT===";
+const REMOTE_METRICS_SECTION_VM_STAT: &str = "===VM_STAT===";
 /// Delimiter marking the `/proc/meminfo` output section on Linux.
-pub const REMOTE_METRICS_SECTION_MEMINFO: &str = "===MEMINFO===";
+const REMOTE_METRICS_SECTION_MEMINFO: &str = "===MEMINFO===";
 /// Delimiter marking the `ps -axo rss=,comm=` output section.
-pub const REMOTE_METRICS_SECTION_PS: &str = "===PS===";
+const REMOTE_METRICS_SECTION_PS: &str = "===PS===";
 /// Delimiter marking the `df -Pk` output section.
-pub const REMOTE_METRICS_SECTION_DF: &str = "===DF===";
+const REMOTE_METRICS_SECTION_DF: &str = "===DF===";
 /// Delimiter marking the agent usage cache file section.
-pub const REMOTE_METRICS_SECTION_USAGE: &str = "===USAGE===";
+const REMOTE_METRICS_SECTION_USAGE: &str = "===USAGE===";
 /// Sentinel emitted in the remote `===USAGE===` section when neither cache path exists.
-pub const REMOTE_USAGE_MISSING_SENTINEL: &str = "__OWO_MUX_USAGE_MISSING__";
+const REMOTE_USAGE_MISSING_SENTINEL: &str = "__OWO_MUX_USAGE_MISSING__";
 
 /// Default macOS virtual memory page size in bytes when the `vm_stat` header omits it.
 const DEFAULT_MACOS_PAGE_SIZE_BYTES: u64 = 4_096;
@@ -248,8 +248,6 @@ pub struct StorageVolume {
     pub used_bytes: u64,
     /// Total filesystem capacity in bytes.
     pub total_bytes: u64,
-    /// Available space for non-root callers in bytes.
-    pub available_bytes: u64,
 }
 
 impl StorageVolume {
@@ -362,22 +360,6 @@ pub fn usage_percent(used: u64, total: u64) -> f32 {
     ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
 }
 
-/// Renders a fixed-width ASCII/Unicode block meter (`█` filled, `·` remaining) for `percent`.
-pub fn format_load_bar(percent: f32, width: usize) -> String {
-    let safe_percent = if percent.is_finite() {
-        percent.clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    let filled = ((safe_percent / 100.0) * width as f32).round() as usize;
-    let clamped_filled = filled.min(width);
-    format!(
-        "{}{}",
-        "\u{2588}".repeat(clamped_filled),
-        "\u{00b7}".repeat(width.saturating_sub(clamped_filled))
-    )
-}
-
 /// Returns the ordered `[primary, fallback]` usage cache paths under `home_dir`.
 pub fn usage_cache_candidate_paths(home_dir: &Path) -> [PathBuf; 2] {
     [
@@ -455,9 +437,12 @@ pub fn parse_cpu_ticks(raw: &str) -> CpuTicksSample {
         if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let values: Vec<u64> = parts
-            .filter_map(|token| token.parse::<u64>().ok())
-            .collect();
+        let Ok(values) = parts
+            .map(|token| token.parse::<u64>())
+            .collect::<Result<Vec<u64>, _>>()
+        else {
+            continue;
+        };
         if values.len() == 4 {
             per_core.push(CpuCoreTicks {
                 user: values[0],
@@ -798,7 +783,6 @@ pub fn parse_df_storage(raw: &str) -> Vec<StorageVolume> {
             mount_point,
             used_bytes,
             total_bytes,
-            available_bytes,
         });
     }
 
@@ -864,11 +848,18 @@ fn is_ignored_storage_entry(filesystem: &str, mount_point: &str) -> bool {
 
 /// Builds the batched POSIX shell script executed over SSH to collect all System Monitor metrics in one round trip.
 ///
-/// When `include_cpu_delta` is `true`, emits two per-core tick samples separated by a short pause
-/// so the first render on a newly selected Host displays immediate per-core CPU percentages.
+/// When `include_cpu_delta` is `true`, emits two per-core tick samples separated by
+/// `SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS` so the first render on a newly selected Host displays
+/// immediate per-core CPU percentages. Falls back to `top -l 1` on Darwin only when Mach ticks are unavailable.
 pub fn build_remote_metrics_collection_script(include_cpu_delta: bool) -> String {
+    let sleep_secs = format!(
+        "{:.3}",
+        SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS as f64 / 1_000.0
+    );
     let second_cpu_block = if include_cpu_delta {
-        format!("sleep 0.12; echo '{REMOTE_METRICS_SECTION_CPU_TICKS_2}'; sample_cpu;")
+        format!(
+            "if [ -n \"$CPU1\" ]; then sleep {sleep_secs}; echo '{REMOTE_METRICS_SECTION_CPU_TICKS_2}'; sample_cpu; fi;"
+        )
     } else {
         String::new()
     };
@@ -877,10 +868,15 @@ pub fn build_remote_metrics_collection_script(include_cpu_delta: bool) -> String
         "sample_cpu() {{ \
             if [ \"$OS_NAME\" = \"Darwin\" ]; then \
                 python3 -c 'import ctypes; lib=ctypes.CDLL(\"/usr/lib/libSystem.B.dylib\"); \
-host=lib.mach_host_self(); ncpu=ctypes.c_uint(0); info=ctypes.POINTER(ctypes.c_int)(); cnt=ctypes.c_uint(0); \
+lib.vm_deallocate.argtypes=[ctypes.c_uint,ctypes.c_void_p,ctypes.c_size_t]; \
+lib.mach_port_deallocate.argtypes=[ctypes.c_uint,ctypes.c_uint]; \
+task=ctypes.c_uint.in_dll(lib,\"mach_task_self_\").value; \
+host=lib.mach_host_self(); ncpu=ctypes.c_uint(0); info=ctypes.POINTER(ctypes.c_uint)(); cnt=ctypes.c_uint(0); \
 kr=lib.host_processor_info(host,2,ctypes.byref(ncpu),ctypes.byref(info),ctypes.byref(cnt)); \
-[print(f\"cpu{{i}} {{info[i*4]}} {{info[i*4+1]}} {{info[i*4+2]}} {{info[i*4+3]}}\") for i in range(ncpu.value)] if kr==0 else None; \
-(lib.vm_deallocate(ctypes.c_uint.in_dll(lib,\"mach_task_self_\").value, ctypes.cast(info,ctypes.c_void_p).value, cnt.value*4) if kr==0 and info else None)' 2>/dev/null; \
+lib.mach_port_deallocate(task,host); \
+n=min(ncpu.value,cnt.value//4) if kr==0 and info else 0; \
+[print(f\"cpu{{i}} {{info[i*4]}} {{info[i*4+1]}} {{info[i*4+2]}} {{info[i*4+3]}}\") for i in range(n)]; \
+(lib.vm_deallocate(task,ctypes.cast(info,ctypes.c_void_p).value,cnt.value*ctypes.sizeof(ctypes.c_uint)) if kr==0 and info else None)' 2>/dev/null; \
             elif [ -r /proc/stat ]; then \
                 grep '^cpu[0-9]' /proc/stat 2>/dev/null; \
             fi; \
@@ -888,10 +884,13 @@ kr=lib.host_processor_info(host,2,ctypes.byref(ncpu),ctypes.byref(info),ctypes.b
         OS_NAME=$(uname -s 2>/dev/null || echo Unknown); \
         echo '{REMOTE_METRICS_SECTION_EPOCH}'; date +%s 2>/dev/null; \
         echo '{REMOTE_METRICS_SECTION_OS}'; echo \"$OS_NAME\"; \
-        echo '{REMOTE_METRICS_SECTION_CPU_TICKS_1}'; sample_cpu; \
+        CPU1=$(sample_cpu); \
+        echo '{REMOTE_METRICS_SECTION_CPU_TICKS_1}'; [ -n \"$CPU1\" ] && printf '%s\\n' \"$CPU1\"; \
         {second_cpu_block} \
         if [ \"$OS_NAME\" = \"Darwin\" ]; then \
-            echo '{REMOTE_METRICS_SECTION_TOP_CPU}'; top -l 1 -n 0 -stats pid 2>/dev/null | grep '^CPU usage:' | head -n 1; \
+            if [ -z \"$CPU1\" ]; then \
+                echo '{REMOTE_METRICS_SECTION_TOP_CPU}'; top -l 1 -n 0 -stats pid 2>/dev/null | grep '^CPU usage:' | head -n 1; \
+            fi; \
             echo '{REMOTE_METRICS_SECTION_MEMSIZE}'; sysctl -n hw.memsize 2>/dev/null; \
             echo '{REMOTE_METRICS_SECTION_SWAPUSAGE}'; sysctl -n vm.swapusage 2>/dev/null; \
             echo '{REMOTE_METRICS_SECTION_VM_STAT}'; vm_stat 2>/dev/null; \
@@ -901,10 +900,12 @@ kr=lib.host_processor_info(host,2,ctypes.byref(ncpu),ctypes.byref(info),ctypes.b
         echo '{REMOTE_METRICS_SECTION_PS}'; ps -axo rss=,comm= 2>/dev/null; \
         echo '{REMOTE_METRICS_SECTION_DF}'; df -Pk 2>/dev/null; \
         echo '{REMOTE_METRICS_SECTION_USAGE}'; \
-        if [ -r \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
+        if [ -s \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
             cat \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
-        elif [ -r \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
+        elif [ -s \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
             cat \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" 2>/dev/null; \
+        elif [ -e \"$HOME/{PRIMARY_USAGE_CACHE_RELATIVE_PATH}\" ] || [ -e \"$HOME/{FALLBACK_USAGE_CACHE_RELATIVE_PATH}\" ]; then \
+            true; \
         else \
             echo '{REMOTE_USAGE_MISSING_SENTINEL}'; \
         fi"
@@ -947,7 +948,7 @@ fn split_delimited_sections(raw: &str) -> BTreeMap<&str, String> {
 
 /// Parses a complete delimited remote metrics payload into a `SystemMetricsSnapshot`.
 ///
-/// Fails with `CoreError::Backend` when neither memory nor CPU/storage sections were recognized.
+/// Fails with `CoreError::Backend` when no CPU, memory, process, or storage metric sections were present.
 pub fn parse_collected_metrics_output(
     host_id: HostId,
     raw: &str,
@@ -955,10 +956,20 @@ pub fn parse_collected_metrics_output(
     fallback_epoch_secs: i64,
 ) -> Result<SystemMetricsSnapshot, CoreError> {
     let sections = split_delimited_sections(raw);
-    if sections.is_empty() {
+    let has_metric_section = [
+        REMOTE_METRICS_SECTION_CPU_TICKS_1,
+        REMOTE_METRICS_SECTION_TOP_CPU,
+        REMOTE_METRICS_SECTION_MEMSIZE,
+        REMOTE_METRICS_SECTION_MEMINFO,
+        REMOTE_METRICS_SECTION_PS,
+        REMOTE_METRICS_SECTION_DF,
+    ]
+    .iter()
+    .any(|key| sections.contains_key(*key));
+    if !has_metric_section {
         return Err(CoreError::backend(
             "parse_collected_metrics_output",
-            "remote metrics payload contained no recognized section markers",
+            "remote metrics payload contained no recognized CPU, memory, process, or storage sections",
         ));
     }
 
@@ -1022,7 +1033,9 @@ pub fn parse_collected_metrics_output(
     let storage = parse_df_storage(section_str(REMOTE_METRICS_SECTION_DF));
 
     let usage_raw = section_str(REMOTE_METRICS_SECTION_USAGE).trim();
-    let agent_usage = if usage_raw.is_empty() || usage_raw == REMOTE_USAGE_MISSING_SENTINEL {
+    let agent_usage = if !sections.contains_key(REMOTE_METRICS_SECTION_USAGE)
+        || usage_raw == REMOTE_USAGE_MISSING_SENTINEL
+    {
         UsageCacheState::Missing
     } else if let Some(parsed) = parse_usage_tsv(usage_raw) {
         UsageCacheState::Available(parsed)

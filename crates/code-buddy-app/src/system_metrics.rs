@@ -1,14 +1,15 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use code_buddy_core::{
     CoreError, CpuMetrics, CpuTicksSample, DEFAULT_TOP_MEMORY_PROCESS_LIMIT, HostId,
     RemoteHostConfig, SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS, SystemMetricsSnapshot, UsageCacheState,
     build_remote_metrics_collection_script, build_ssh_multiplexed_command_args,
-    compute_cpu_metrics, load_usage_cache_from_home, parse_collected_metrics_output,
-    parse_df_storage, parse_ps_memory_by_process, parse_top_cpu_usage,
+    compute_cpu_metrics, current_epoch_ms, load_usage_cache_from_home,
+    parse_collected_metrics_output, parse_df_storage, parse_ps_memory_by_process,
+    parse_top_cpu_usage,
 };
 
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
@@ -67,12 +68,9 @@ pub fn collect_metrics_for_host(
     }
 }
 
-/// Returns current wall-clock Unix epoch seconds, falling back to `0` if the system clock precedes `UNIX_EPOCH`.
+/// Returns current wall-clock Unix epoch seconds via `code_buddy_core::current_epoch_ms` (`RULE-027`).
 fn current_epoch_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
+    (current_epoch_ms() / 1_000) as i64
 }
 
 /// Executes a local non-interactive utility command and returns UTF-8 stdout on zero exit status.
@@ -220,10 +218,11 @@ mod macos_cpu_ffi {
     /// Mach `KERN_SUCCESS` return code.
     const KERN_SUCCESS: c_int = 0;
 
-    // SAFETY: Signatures match Apple's macOS SDK headers `<mach/mach_host.h>`, `<mach/mach_init.h>`, and `<mach/vm_map.h>`.
+    // SAFETY: Signatures match Apple's macOS SDK headers `<mach/mach_host.h>`, `<mach/mach_init.h>`, `<mach/mach_port.h>`, and `<mach/vm_map.h>`.
     unsafe extern "C" {
         static mach_task_self_: c_uint;
         fn mach_host_self() -> c_uint;
+        fn mach_port_deallocate(task: c_uint, name: c_uint) -> c_int;
         fn host_processor_info(
             host: c_uint,
             flavor: c_int,
@@ -240,15 +239,18 @@ mod macos_cpu_ffi {
         let mut info_ptr: *mut c_int = ptr::null_mut();
         let mut info_len: c_uint = 0;
 
-        // SAFETY: `host_processor_info` writes valid kernel-allocated buffer pointer and lengths when returning `KERN_SUCCESS`.
+        // SAFETY: `mach_host_self()` returns a send right that is immediately released via `mach_port_deallocate` after `host_processor_info`.
         let status = unsafe {
-            host_processor_info(
-                mach_host_self(),
+            let host = mach_host_self();
+            let kr = host_processor_info(
+                host,
                 PROCESSOR_CPU_LOAD_INFO,
                 &mut cpu_count,
                 &mut info_ptr,
                 &mut info_len,
-            )
+            );
+            let _ = mach_port_deallocate(mach_task_self_, host);
+            kr
         };
         if status != KERN_SUCCESS || info_ptr.is_null() {
             return None;
@@ -280,7 +282,7 @@ mod macos_cpu_ffi {
 }
 
 /// Reads per-core cumulative CPU ticks locally (Mach `host_processor_info` on macOS, `/proc/stat` elsewhere).
-pub fn read_local_cpu_ticks() -> Option<CpuTicksSample> {
+fn read_local_cpu_ticks() -> Option<CpuTicksSample> {
     #[cfg(target_os = "macos")]
     {
         macos_cpu_ffi::read_macos_cpu_ticks()

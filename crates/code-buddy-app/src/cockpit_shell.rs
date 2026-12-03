@@ -1534,6 +1534,16 @@ impl CockpitShell {
                 confirm_close_session,
                 keep_alive_enabled,
             } => {
+                if let Some(enabled) = keep_alive_enabled
+                    && let Err(err) = self.set_keep_alive_enabled(enabled, cx)
+                {
+                    return (Err(ControlError::Core(err)), false);
+                }
+                if let Some(visible) = ambient_visible
+                    && let Err(err) = self.set_ambient_visible(visible, cx)
+                {
+                    return (Err(ControlError::Core(err)), false);
+                }
                 if theme_preset.is_some() || attention_color.is_some() {
                     let _ = self.apply_theme_update(
                         theme_preset,
@@ -1558,11 +1568,6 @@ impl CockpitShell {
                 if let Some(font_px) = terminal_font_size_px {
                     self.set_terminal_font_size_px(font_px, None, cx);
                 }
-                if let Some(visible) = ambient_visible
-                    && let Err(err) = self.set_ambient_visible(visible, cx)
-                {
-                    return (Err(ControlError::Core(err)), false);
-                }
                 if let Some(preset) = ambient_preset {
                     self.set_ambient_preset(preset, cx);
                 }
@@ -1571,11 +1576,6 @@ impl CockpitShell {
                 }
                 if let Some(enabled) = confirm_close_session {
                     self.set_confirm_close_session(enabled, cx);
-                }
-                if let Some(enabled) = keep_alive_enabled
-                    && let Err(err) = self.set_keep_alive_enabled(enabled, cx)
-                {
-                    return (Err(ControlError::Core(err)), false);
                 }
                 cx.notify();
                 (
@@ -3115,6 +3115,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.runtime.cancel_pending_prompt_edits();
+        self.clear_system_monitor_state();
         self.session_tracker = None;
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
@@ -3685,9 +3686,7 @@ impl CockpitShell {
         self.command_palette = None;
         self.session_tracker = None;
         self.close_confirm_modal = None;
-        self.system_monitor = None;
-        self.system_monitor_poll_task = None;
-        self.system_monitor_generation = self.system_monitor_generation.wrapping_add(1);
+        self.clear_system_monitor_state();
         if self.kanban_modal.is_visible() {
             self.tickets.cancel_dispatch();
             self.kanban_modal = ZoomModalState::Closed;
@@ -4222,6 +4221,18 @@ impl CockpitShell {
                 launcher.error = None;
                 launcher.recompute_preview();
             }
+        }
+
+        if self
+            .system_monitor
+            .as_ref()
+            .is_some_and(|monitor| monitor.selected_host_id() == host_id)
+        {
+            let local_host_id = self.runtime.local_host_id().clone();
+            if let Some(monitor) = self.system_monitor.as_mut() {
+                monitor.select_host(local_host_id);
+            }
+            self.restart_system_monitor_poll_task(cx);
         }
 
         self.cached_snapshot = None;
@@ -5427,39 +5438,20 @@ impl CockpitShell {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Result<JsonValue, ControlError> {
-        match self.keep_alive.toggle() {
-            Ok(state) => {
-                self.sidebar_rename = None;
-                self.sidebar_context_menu = None;
-                self.buddy_picker = None;
-                self.last_error = None;
-                self.app_settings.keep_alive_enabled = state.enabled;
-                if state.enabled {
-                    self.keep_alive_enabled_since = Some(Instant::now());
-                    self.keep_alive_error = None;
-                    self.trigger_keep_alive_environment_probe(cx);
-                    self.reschedule_deadline_timer_if_sooner(cx);
-                } else {
-                    self.keep_alive_enabled_since = None;
-                    self.next_power_probe_ms = None;
-                    self.keep_alive_error = None;
-                }
-                self.persist_settings_now();
-                let controller = self.runtime.controller();
-                let summary = self
-                    .keep_alive
-                    .summary(controller.hosts(), controller.sessions());
-                Ok(serialize_keep_alive_payload(
-                    &summary,
-                    false,
-                    self.keep_alive_error.as_deref(),
-                ))
-            }
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-                Err(ControlError::Core(err))
-            }
-        }
+        let next = !self.keep_alive.is_enabled();
+        self.set_keep_alive_enabled(next, cx)?;
+        self.sidebar_rename = None;
+        self.sidebar_context_menu = None;
+        self.buddy_picker = None;
+        let controller = self.runtime.controller();
+        let summary = self
+            .keep_alive
+            .summary(controller.hosts(), controller.sessions());
+        Ok(serialize_keep_alive_payload(
+            &summary,
+            false,
+            self.keep_alive_error.as_deref(),
+        ))
     }
 
     /// Dispatches macOS IOKit/CoreGraphics power and display probes on a `QOS_CLASS_UTILITY` background task off the GPUI main thread.
@@ -8097,6 +8089,9 @@ impl CockpitShell {
 
     /// Toggles the multi-Host System Monitor modal open or closed (`Cmd+Shift+M`).
     pub(crate) fn toggle_system_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_confirm_modal.is_some() {
+            return;
+        }
         if self.system_monitor.is_some() {
             self.close_system_monitor(window, cx);
         } else {
@@ -8108,8 +8103,13 @@ impl CockpitShell {
 
     /// Opens the System Monitor modal targeting the active Session's Host (or local Host) and starts background E-core polling.
     pub(crate) fn open_system_monitor_headless(&mut self, cx: &mut Context<Self>) {
+        self.runtime.cancel_pending_prompt_edits();
         self.close_full_window_modals_immediately(cx);
         self.dismiss_transient_overlays();
+        self.terminal_selection.end_interaction();
+        if self.right_drawer_resize.end_drag() {
+            self.artifact_panel.invalidate_bounds();
+        }
         let controller = self.runtime.controller();
         let initial_host_id = controller
             .active_session_id()
@@ -8118,6 +8118,7 @@ impl CockpitShell {
             .unwrap_or_else(|| self.runtime.local_host_id().clone());
         self.system_monitor = Some(SystemMonitorState::new(initial_host_id));
         self.sync_modal_webview_occlusion();
+        self.reschedule_deadline_timer(cx);
         self.restart_system_monitor_poll_task(cx);
         cx.notify();
     }
@@ -8129,12 +8130,17 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Clears `system_monitor` state and cancels its background polling task without requiring a `Window`.
-    fn close_system_monitor_state(&mut self, cx: &mut Context<Self>) {
+    /// Clears `system_monitor` and stops its background polling loop immediately (0 Hz), returning `true` if open (`RULE-027`).
+    fn clear_system_monitor_state(&mut self) -> bool {
         let was_open = self.system_monitor.take().is_some();
         self.system_monitor_poll_task = None;
         self.system_monitor_generation = self.system_monitor_generation.wrapping_add(1);
-        if was_open {
+        was_open
+    }
+
+    /// Clears `system_monitor` state and cancels its background polling task without requiring a `Window`.
+    fn close_system_monitor_state(&mut self, cx: &mut Context<Self>) {
+        if self.clear_system_monitor_state() {
             self.sync_modal_webview_occlusion();
             self.reschedule_deadline_timer(cx);
         }
@@ -8159,8 +8165,7 @@ impl CockpitShell {
             .controller()
             .hosts()
             .iter()
-            .find(|candidate| &candidate.id == host_id)
-            .or_else(|| self.runtime.controller().hosts().first())?;
+            .find(|candidate| &candidate.id == host_id)?;
         match &host.kind {
             HostKind::Local => Some(MetricsHostTarget::Local {
                 host_id: host.id.clone(),
@@ -8238,9 +8243,12 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        cx.stop_propagation();
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
+        if should_pass_through_kanban_platform_key(key, to_key_modifiers(modifiers)) {
+            return;
+        }
+        cx.stop_propagation();
         let is_plain_escape = !modifiers.platform
             && !modifiers.control
             && !modifiers.alt
@@ -8296,6 +8304,7 @@ impl CockpitShell {
     /// Shared state transition opening the 4-column Tickets Kanban board modal (`RULE-027`).
     fn open_tickets_kanban_inner(&mut self, cx: &mut Context<Self>) {
         self.runtime.cancel_pending_prompt_edits();
+        self.clear_system_monitor_state();
         self.command_palette = None;
         self.session_tracker = None;
         self.close_confirm_modal = None;
@@ -8349,6 +8358,7 @@ impl CockpitShell {
     /// Shared state transition opening the Ticket Detail modal for `record` (`RULE-027`).
     fn open_ticket_detail_inner(&mut self, record: TicketRecord, cx: &mut Context<Self>) {
         self.runtime.cancel_pending_prompt_edits();
+        self.clear_system_monitor_state();
         self.command_palette = None;
         self.session_tracker = None;
         self.close_confirm_modal = None;
@@ -8562,6 +8572,7 @@ impl CockpitShell {
     /// before opening `Cmd+K` or `Cmd+S`, returning `true` when Kanban or Ticket Detail was closed (`RULE-027`).
     fn prepare_for_full_window_modal(&mut self) -> bool {
         self.runtime.cancel_pending_prompt_edits();
+        self.clear_system_monitor_state();
         self.close_confirm_modal = None;
         let closed_kanban = self.kanban_modal.is_visible() || self.ticket_detail_modal.is_visible();
         if self.kanban_modal.is_visible() {
@@ -11021,14 +11032,17 @@ fn attach_unadopted_remote_pane_in_runtime(
         })?;
     let pane = unadopted_remote_panes.remove(position);
     let title = pane.display_title();
-    let session_id =
-        match runtime.adopt_session(&pane.host_id, title, pane.pane.working_directory.clone()) {
-            Ok(id) => id,
-            Err(err) => {
-                unadopted_remote_panes.insert(position, pane);
-                return Err(err);
-            }
-        };
+    let session_id = match runtime.adopt_session(
+        &pane.host_id,
+        title,
+        pane.pane.working_directory.clone(),
+    ) {
+        Ok(id) => id,
+        Err(err) => {
+            unadopted_remote_panes.insert(position, pane);
+            return Err(err);
+        }
+    };
     let viewport = runtime.viewport_size();
     if let Err(err) = runtime
         .session_backend_mut()
@@ -12699,9 +12713,7 @@ mod tests {
     }
 
     /// One-shot scripted `TmuxTransport` fixture backed by in-memory channels (`RULE-027`).
-    struct OneShotTestTransport(
-        std::sync::Mutex<Option<crate::remote_tmux::TmuxTransportConnection>>,
-    );
+    struct OneShotTestTransport(std::sync::Mutex<Option<crate::remote_tmux::TmuxTransportConnection>>);
 
     impl OneShotTestTransport {
         /// Builds a one-shot transport together with `(wire_tx, cmd_rx)` channels for scripted `tmux -C` exchanges.
@@ -12982,10 +12994,7 @@ mod tests {
         );
         assert_eq!(restored.pending_remote_sessions.len(), 1);
         assert_eq!(
-            restored.pending_remote_sessions[0]
-                .1
-                .tmux_pane_id
-                .as_deref(),
+            restored.pending_remote_sessions[0].1.tmux_pane_id.as_deref(),
             Some("%7")
         );
         assert!(restored.startup_fallback_shell_pending);
@@ -13007,10 +13016,16 @@ mod tests {
             false
         ));
         assert!(!should_bootstrap_local_tmux_session(
-            None, &mbp, &with_mini, true
+            None,
+            &mbp,
+            &with_mini,
+            true
         ));
         assert!(should_bootstrap_local_tmux_session(
-            None, &mbp, &with_mini, false
+            None,
+            &mbp,
+            &with_mini,
+            false
         ));
 
         let remote_only = PersistedSessionsState {
@@ -13174,12 +13189,7 @@ mod tests {
         {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            runtime
-                .session_backend()
-                .synced_tmux_host_ids()
-                .contains(&mini)
-        );
+        assert!(runtime.session_backend().synced_tmux_host_ids().contains(&mini));
 
         let mut pruned_hosts = HashSet::new();
         let mut unadopted = Vec::new();
@@ -13255,10 +13265,7 @@ mod tests {
             "%2",
         )?;
         assert_eq!(
-            runtime
-                .session_backend()
-                .session_tmux_pane_id(reattached_id)
-                .as_deref(),
+            runtime.session_backend().session_tmux_pane_id(reattached_id).as_deref(),
             Some("%2")
         );
         assert!(!code_buddy_core::is_remote_pane_dismissed(
