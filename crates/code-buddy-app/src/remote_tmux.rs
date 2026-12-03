@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{
     self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError,
 };
@@ -37,6 +37,10 @@ const TMUX_READ_BUFFER_BYTES: usize = 65_536;
 const MAX_QUEUED_WORKER_COMMANDS: usize = 256;
 /// Bounded per-Session output queue depth isolating background panes from blocking the active Session.
 const MAX_QUEUED_REMOTE_CHUNKS_PER_SESSION: usize = 128;
+/// Maximum coalesced output bytes accumulated per pane before flushing one chunk to its bounded channel (`PROG-051`).
+const MAX_COALESCED_WORKER_OUTPUT_BYTES: usize = 64 * 1024;
+/// Maximum ready `worker_rx` inputs drained per worker cycle before servicing timers, redraws, and wakeup (`PROG-051`).
+const MAX_WORKER_INPUTS_PER_DRAIN_CYCLE: usize = 64;
 /// Bounded queue of newly discovered pre-existing remote `tmux` panes awaiting adoption.
 const MAX_QUEUED_DISCOVERED_PANES: usize = 128;
 /// Maximum active-Session chunks drained and coalesced per UI poll tick.
@@ -745,18 +749,18 @@ enum WorkerCommand {
     RefreshMetadata,
     /// Detaches an adopted pane or kills a Code Buddy-spawned pane and cleans up local tracking.
     CloseSession { session_id: SessionId },
-    /// Detaches the control client cleanly and exits the worker loop.
-    Shutdown,
 }
 
 /// Unified event channel consumed by `RemoteWorker::run`.
 enum WorkerInput {
-    /// External API command bridged from the bounded `command_rx` channel.
-    Command(WorkerCommand),
-    /// Parsed `tmux -C` wire event tagged with its connection `generation`.
-    Wire {
+    /// External API command bounded by `MAX_QUEUED_WORKER_COMMANDS` via `queued_commands`.
+    Command(Box<WorkerCommand>),
+    /// Priority control-plane shutdown sentinel bypassing the command queue cap while staying FIFO with prior commands.
+    Shutdown,
+    /// Batched `tmux -C` wire events parsed from one `stdout.read()` or EOF flush, tagged with `generation`.
+    WireBatch {
         generation: u64,
-        event: TmuxControlEvent,
+        events: Vec<TmuxControlEvent>,
     },
     /// Reader-thread EOF or protocol error tagged with its connection `generation`.
     Disconnected { generation: u64, reason: String },
@@ -834,6 +838,25 @@ impl ActiveConnection {
         self.pending_commands.push_back(pending);
         Ok(())
     }
+
+    /// Writes multiple fire-and-forget commands in a single `write_all`/`flush`, queuing one `PendingCommand::Ignore` per command.
+    fn write_ignored_commands(&mut self, commands: &[String]) -> Result<(), CoreError> {
+        match commands {
+            [] => Ok(()),
+            [single] => self.write_command(single, PendingCommand::Ignore),
+            many => {
+                let total_len: usize = many.iter().map(String::len).sum();
+                let mut combined = String::with_capacity(total_len);
+                for cmd in many {
+                    combined.push_str(cmd);
+                }
+                self.write_raw(&combined)?;
+                self.pending_commands
+                    .extend(std::iter::repeat_with(|| PendingCommand::Ignore).take(many.len()));
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Drop for ActiveConnection {
@@ -846,6 +869,30 @@ impl Drop for ActiveConnection {
     }
 }
 
+/// Atomically reserves one command slot up to `cap` via CAS without risking integer overflow (`RULE-025`, `PROG-072`).
+fn try_reserve_command_slot(counter: &AtomicUsize, cap: usize) -> Result<(), ()> {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if current >= cap {
+            return Err(());
+        }
+        let Some(next) = current.checked_add(1) else {
+            return Err(());
+        };
+        match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(()),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+/// Releases one previously reserved command slot without underflowing below zero (`RULE-025`).
+fn release_command_slot(counter: &AtomicUsize) {
+    let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        current.checked_sub(1)
+    });
+}
+
 /// Remote SSH `SessionBackend` driving `tmux` Control Mode (`tmux -C`) over OpenSSH `ControlPersist`.
 ///
 /// Adopts pre-existing remote `tmux` sessions, forwards raw OSC 7501 and `pane_dead_status`,
@@ -854,7 +901,8 @@ pub struct RemoteTmuxSessionBackend {
     host_id: HostId,
     adopt_existing_sessions: bool,
     kill_adopted_on_close: bool,
-    command_tx: SyncSender<WorkerCommand>,
+    worker_tx: Sender<WorkerInput>,
+    queued_commands: Arc<AtomicUsize>,
     output_rxs: BTreeMap<SessionId, Receiver<Vec<u8>>>,
     bg_poll_cursor: usize,
     lifecycle_rx: Receiver<SessionOutputEvent>,
@@ -942,11 +990,12 @@ impl RemoteTmuxSessionBackend {
         bootstrap_if_missing: bool,
     ) -> Result<Self, CoreError> {
         let carrier = build_local_tmux_carrier(local_config)?;
-        let (transport, connected_to_session) = LocalTmuxTransport::probe_and_connect_with_bootstrap(
-            &local_config.tmux_socket,
-            &local_config.tmux_session,
-            bootstrap_if_missing,
-        )?;
+        let (transport, connected_to_session) =
+            LocalTmuxTransport::probe_and_connect_with_bootstrap(
+                &local_config.tmux_socket,
+                &local_config.tmux_session,
+                bootstrap_if_missing,
+            )?;
         Self::with_transport_options_wakeup_and_idle(
             carrier,
             transport,
@@ -1044,9 +1093,8 @@ impl RemoteTmuxSessionBackend {
         host_config.validate().map_err(CoreError::from)?;
 
         let clamped_backoff = initial_reconnect_backoff.min(MAX_RECONNECT_BACKOFF);
-        let (command_tx, command_rx) =
-            mpsc::sync_channel::<WorkerCommand>(MAX_QUEUED_WORKER_COMMANDS);
         let (worker_tx, worker_rx) = mpsc::channel::<WorkerInput>();
+        let queued_commands = Arc::new(AtomicUsize::new(0));
         let (lifecycle_tx, lifecycle_rx) = mpsc::channel::<SessionOutputEvent>();
         let (discovered_tx, discovered_rx) =
             mpsc::sync_channel::<DiscoveredRemotePane>(MAX_QUEUED_DISCOVERED_PANES);
@@ -1071,23 +1119,6 @@ impl RemoteTmuxSessionBackend {
         let worker_exited = Arc::new(AtomicBool::new(false));
         let force_shutdown: SharedShutdownHook = Arc::new(Mutex::new(None));
 
-        let forward_tx = worker_tx.clone();
-        let host_id_for_fwd = host_config.id.clone();
-        thread::Builder::new()
-            .name(format!("code-buddy-tmux-cmd-{host_id_for_fwd}"))
-            .spawn(move || {
-                apply_thread_qos(ThreadQosClass::UserInitiated);
-                while let Ok(command) = command_rx.recv() {
-                    let is_shutdown = matches!(command, WorkerCommand::Shutdown);
-                    if forward_tx.send(WorkerInput::Command(command)).is_err() || is_shutdown {
-                        break;
-                    }
-                }
-            })
-            .map_err(|err| {
-                CoreError::backend("spawn remote tmux command bridge", err.to_string())
-            })?;
-
         let adopt_existing_sessions = host_config.adopt_existing_sessions;
         let kill_adopted_on_close = options.kill_adopted_on_close;
         let worker_state = RemoteWorker {
@@ -1095,8 +1126,9 @@ impl RemoteTmuxSessionBackend {
             options,
             wakeup_signal: worker_wakeup,
             transport,
-            worker_tx,
+            worker_tx: worker_tx.clone(),
             worker_rx,
+            queued_commands: Arc::clone(&queued_commands),
             lifecycle_tx,
             discovered_tx,
             known_sessions: Arc::clone(&known_sessions),
@@ -1140,7 +1172,8 @@ impl RemoteTmuxSessionBackend {
             host_id,
             adopt_existing_sessions,
             kill_adopted_on_close,
-            command_tx,
+            worker_tx,
+            queued_commands,
             output_rxs: BTreeMap::new(),
             bg_poll_cursor: 0,
             lifecycle_rx,
@@ -1169,7 +1202,7 @@ impl RemoteTmuxSessionBackend {
         if self.worker_handle.is_none() {
             return;
         }
-        let _ = self.command_tx.try_send(WorkerCommand::Shutdown);
+        let _ = self.worker_tx.send(WorkerInput::Shutdown);
     }
 
     /// Waits for clean worker exit after `begin_shutdown`, forcing transport teardown only if wedged, and joins the worker thread.
@@ -1184,7 +1217,7 @@ impl RemoteTmuxSessionBackend {
             thread::sleep(WORKER_SHUTDOWN_POLL_SLICE);
         }
         self.shutdown_flag.store(true, Ordering::SeqCst);
-        let _ = self.command_tx.try_send(WorkerCommand::Shutdown);
+        let _ = self.worker_tx.send(WorkerInput::Shutdown);
         let remaining_grace =
             WORKER_SHUTDOWN_GRACE_PERIOD.saturating_sub(WORKER_FIFO_SHUTDOWN_SLICE);
         let deadline = Instant::now().checked_add(remaining_grace);
@@ -1386,17 +1419,27 @@ impl RemoteTmuxSessionBackend {
     }
 
     fn enqueue_command(&self, context: &str, command: WorkerCommand) -> Result<(), CoreError> {
-        match self.command_tx.try_send(command) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err(CoreError::backend(
+        if try_reserve_command_slot(&self.queued_commands, MAX_QUEUED_WORKER_COMMANDS).is_err() {
+            return Err(CoreError::backend(
                 context,
-                format!("remote host {} command queue is full", self.host_id),
-            )),
-            Err(TrySendError::Disconnected(_)) => Err(CoreError::backend(
+                format!(
+                    "remote host {} command queue is full (cap {MAX_QUEUED_WORKER_COMMANDS})",
+                    self.host_id
+                ),
+            ));
+        }
+        if self
+            .worker_tx
+            .send(WorkerInput::Command(Box::new(command)))
+            .is_err()
+        {
+            release_command_slot(&self.queued_commands);
+            return Err(CoreError::backend(
                 context,
                 format!("remote host {} worker stopped", self.host_id),
-            )),
+            ));
         }
+        Ok(())
     }
 
     fn require_known_session(&self, session_id: SessionId) -> Result<(), CoreError> {
@@ -1445,6 +1488,7 @@ impl SessionBackend for RemoteTmuxSessionBackend {
 
     fn write_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
         self.require_known_session(session_id)?;
+        self.host_is_active.store(true, Ordering::Relaxed);
         self.enqueue_command(
             "write remote tmux input",
             WorkerCommand::WriteInput {
@@ -1460,6 +1504,7 @@ impl SessionBackend for RemoteTmuxSessionBackend {
         size: TerminalSize,
     ) -> Result<(), CoreError> {
         self.require_known_session(session_id)?;
+        self.host_is_active.store(true, Ordering::Relaxed);
         self.enqueue_command(
             "resize remote tmux session",
             WorkerCommand::ResizeSession { session_id, size },
@@ -1638,6 +1683,7 @@ struct RemoteWorker<T: TmuxTransport> {
     transport: T,
     worker_tx: Sender<WorkerInput>,
     worker_rx: Receiver<WorkerInput>,
+    queued_commands: Arc<AtomicUsize>,
     lifecycle_tx: Sender<SessionOutputEvent>,
     discovered_tx: SyncSender<DiscoveredRemotePane>,
     known_sessions: Arc<Mutex<HashSet<SessionId>>>,
@@ -1685,19 +1731,51 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         }
     }
 
+    /// Releases one reserved command queue slot whenever `input` carries a `WorkerCommand`.
+    fn account_received_input(&self, input: &WorkerInput) {
+        if matches!(input, WorkerInput::Command(_)) {
+            release_command_slot(&self.queued_commands);
+        }
+    }
+
+    /// Blocks for the next `WorkerInput` and releases its command slot if it carried a `WorkerCommand`.
+    fn recv_worker_input(&self) -> Result<WorkerInput, mpsc::RecvError> {
+        let input = self.worker_rx.recv()?;
+        self.account_received_input(&input);
+        Ok(input)
+    }
+
+    /// Waits up to `timeout` for the next `WorkerInput` and releases its command slot if it carried a `WorkerCommand`.
+    fn recv_timeout_worker_input(
+        &self,
+        timeout: Duration,
+    ) -> Result<WorkerInput, RecvTimeoutError> {
+        let input = self.worker_rx.recv_timeout(timeout)?;
+        self.account_received_input(&input);
+        Ok(input)
+    }
+
+    /// Polls one immediately ready `WorkerInput` without blocking and releases its command slot if it carried a `WorkerCommand`.
+    fn try_recv_worker_input(&self) -> Result<WorkerInput, TryRecvError> {
+        let input = self.worker_rx.try_recv()?;
+        self.account_received_input(&input);
+        Ok(input)
+    }
+
     fn run(mut self) {
         let mut current_active = self.host_is_active.load(Ordering::Relaxed);
         apply_thread_qos(ThreadQosClass::for_active(current_active));
+        let mut pending_outputs: Vec<(SessionId, Vec<u8>)> = Vec::new();
 
         while !self.shutdown_flag.load(Ordering::SeqCst) {
             self.sync_worker_qos(&mut current_active);
             if self.idle_empty && self.connection.is_none() {
                 self.pending_reconnect_reason = None;
                 self.set_status(RemoteConnectionStatus::Disconnected);
-                match self.worker_rx.recv() {
-                    Ok(WorkerInput::Command(WorkerCommand::Shutdown)) | Err(_) => break,
-                    Ok(WorkerInput::Command(command)) => self.handle_command(command),
-                    Ok(WorkerInput::Wire { .. } | WorkerInput::Disconnected { .. }) => {}
+                match self.recv_worker_input() {
+                    Ok(WorkerInput::Shutdown) | Err(_) => break,
+                    Ok(WorkerInput::Command(command)) => self.handle_command(*command),
+                    Ok(WorkerInput::WireBatch { .. } | WorkerInput::Disconnected { .. }) => {}
                 }
                 continue;
             }
@@ -1727,35 +1805,80 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             }
 
             let timeout = self.time_until_next_timer();
-            match self.worker_rx.recv_timeout(timeout) {
-                Ok(WorkerInput::Command(WorkerCommand::Shutdown)) => break,
-                Ok(WorkerInput::Command(command)) => {
-                    self.handle_command(command);
-                    self.advance_pending_redraws();
-                }
-                Ok(WorkerInput::Wire { generation, event }) => {
-                    if self
-                        .connection
-                        .as_ref()
-                        .is_some_and(|conn| conn.generation == generation)
-                    {
-                        self.confirm_handshake_if_needed();
-                        self.handle_wire_event(event);
+            match self.recv_timeout_worker_input(timeout) {
+                Ok(first_input) => {
+                    let mut should_shutdown = false;
+                    let mut needs_wakeup = false;
+                    let mut drained_inputs = 0usize;
+                    let mut next_input = Some(first_input);
+
+                    while let Some(input) = next_input {
+                        match input {
+                            WorkerInput::Shutdown => {
+                                self.flush_pending_outputs(&mut pending_outputs, &mut needs_wakeup);
+                                should_shutdown = true;
+                                break;
+                            }
+                            WorkerInput::Command(command) => {
+                                self.flush_pending_outputs(&mut pending_outputs, &mut needs_wakeup);
+                                self.handle_command(*command);
+                            }
+                            WorkerInput::WireBatch { generation, events } => {
+                                if self
+                                    .connection
+                                    .as_ref()
+                                    .is_some_and(|conn| conn.generation == generation)
+                                {
+                                    self.confirm_handshake_if_needed();
+                                    self.handle_wire_batch(
+                                        generation,
+                                        events,
+                                        &mut pending_outputs,
+                                        &mut needs_wakeup,
+                                    );
+                                }
+                            }
+                            WorkerInput::Disconnected { generation, reason } => {
+                                if self
+                                    .connection
+                                    .as_ref()
+                                    .is_some_and(|conn| conn.generation == generation)
+                                {
+                                    self.flush_pending_outputs(
+                                        &mut pending_outputs,
+                                        &mut needs_wakeup,
+                                    );
+                                    self.mark_disconnected(reason);
+                                }
+                            }
+                        }
+
+                        drained_inputs += 1;
+                        if self.shutdown_flag.load(Ordering::SeqCst)
+                            || self.connection.is_none()
+                            || self.idle_empty
+                            || drained_inputs >= MAX_WORKER_INPUTS_PER_DRAIN_CYCLE
+                        {
+                            break;
+                        }
+                        next_input = self.try_recv_worker_input().ok();
+                    }
+
+                    self.flush_pending_outputs(&mut pending_outputs, &mut needs_wakeup);
+                    if needs_wakeup {
+                        self.signal_wakeup();
+                    }
+                    if should_shutdown {
+                        break;
                     }
                     self.advance_pending_redraws();
-                }
-                Ok(WorkerInput::Disconnected { generation, reason }) => {
-                    if self
-                        .connection
-                        .as_ref()
-                        .is_some_and(|conn| conn.generation == generation)
-                    {
-                        self.mark_disconnected(reason);
+                    if self.connection.is_some() && self.time_until_next_liveness_poll().is_zero() {
+                        self.trigger_liveness_poll();
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     self.advance_pending_redraws();
-                    if self.time_until_next_liveness_poll().is_zero() {
+                    if self.connection.is_some() && self.time_until_next_liveness_poll().is_zero() {
                         self.trigger_liveness_poll();
                     }
                 }
@@ -1763,18 +1886,21 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             }
         }
 
-        while let Ok(input) = self.worker_rx.try_recv() {
+        while let Ok(input) = self.try_recv_worker_input() {
             match input {
-                WorkerInput::Command(WorkerCommand::CloseSession { session_id }) => {
-                    self.handle_command(WorkerCommand::CloseSession { session_id });
-                }
-                WorkerInput::Command(WorkerCommand::SpawnSession { reply_tx, .. }) => {
-                    let _ = reply_tx.send(Err(CoreError::backend(
-                        "spawn tmux session",
-                        format!("host {} is shutting down", self.host_config.id),
-                    )));
-                }
-                WorkerInput::Command(WorkerCommand::Shutdown) => break,
+                WorkerInput::Command(command) => match *command {
+                    WorkerCommand::CloseSession { session_id } => {
+                        self.handle_command(WorkerCommand::CloseSession { session_id });
+                    }
+                    WorkerCommand::SpawnSession { reply_tx, .. } => {
+                        let _ = reply_tx.send(Err(CoreError::backend(
+                            "spawn tmux session",
+                            format!("host {} is shutting down", self.host_config.id),
+                        )));
+                    }
+                    _ => {}
+                },
+                WorkerInput::Shutdown => break,
                 _ => {}
             }
         }
@@ -1912,11 +2038,12 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         Ok(0) => {
                             match parser.finish() {
                                 Ok(events) => {
-                                    for event in events {
-                                        if tx.send(WorkerInput::Wire { generation, event }).is_err()
-                                        {
-                                            return;
-                                        }
+                                    if !events.is_empty()
+                                        && tx
+                                            .send(WorkerInput::WireBatch { generation, events })
+                                            .is_err()
+                                    {
+                                        return;
                                     }
                                 }
                                 Err(err) => {
@@ -1935,10 +2062,12 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         }
                         Ok(count) => match parser.feed(&buffer[..count]) {
                             Ok(events) => {
-                                for event in events {
-                                    if tx.send(WorkerInput::Wire { generation, event }).is_err() {
-                                        return;
-                                    }
+                                if !events.is_empty()
+                                    && tx
+                                        .send(WorkerInput::WireBatch { generation, events })
+                                        .is_err()
+                                {
+                                    return;
                                 }
                             }
                             Err(err) => {
@@ -1997,10 +2126,10 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let slice = remaining.min(BACKOFF_SLEEP_SLICE);
-            match self.worker_rx.recv_timeout(slice) {
-                Ok(WorkerInput::Command(WorkerCommand::Shutdown)) => return true,
-                Ok(WorkerInput::Command(command)) => self.handle_command(command),
-                Ok(WorkerInput::Wire { .. } | WorkerInput::Disconnected { .. }) => {}
+            match self.recv_timeout_worker_input(slice) {
+                Ok(WorkerInput::Shutdown) => return true,
+                Ok(WorkerInput::Command(command)) => self.handle_command(*command),
+                Ok(WorkerInput::WireBatch { .. } | WorkerInput::Disconnected { .. }) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return true,
             }
@@ -2236,18 +2365,10 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 let Ok(commands) = encode_send_keys_hex(&bound.pane_id, &bytes) else {
                     return;
                 };
-                let write_err = if let Some(conn) = self.connection.as_mut() {
-                    let mut failure = None;
-                    for cmd in commands {
-                        if let Err(err) = conn.write_command(&cmd, PendingCommand::Ignore) {
-                            failure = Some(err);
-                            break;
-                        }
-                    }
-                    failure
-                } else {
-                    None
-                };
+                let write_err = self
+                    .connection
+                    .as_mut()
+                    .and_then(|conn| conn.write_ignored_commands(&commands).err());
                 if let Some(err) = write_err {
                     self.mark_disconnected(err.to_string());
                 }
@@ -2385,26 +2506,122 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     }
                 }
             }
-            WorkerCommand::Shutdown => {}
+        }
+    }
+
+    /// Processes a batched vector of wire events, coalescing consecutive pane outputs up to 64 KiB
+    /// and flushing before any non-output event to preserve causal ordering.
+    fn handle_wire_batch(
+        &mut self,
+        generation: u64,
+        events: Vec<TmuxControlEvent>,
+        pending_outputs: &mut Vec<(SessionId, Vec<u8>)>,
+        needs_wakeup: &mut bool,
+    ) {
+        for event in events {
+            match event {
+                TmuxControlEvent::Output { pane_id, bytes }
+                | TmuxControlEvent::ExtendedOutput { pane_id, bytes, .. } => {
+                    self.handle_wire_output(&pane_id, bytes, pending_outputs, needs_wakeup);
+                }
+                other => {
+                    self.flush_pending_outputs(pending_outputs, needs_wakeup);
+                    self.handle_wire_event(other);
+                    if !self
+                        .connection
+                        .as_ref()
+                        .is_some_and(|conn| conn.generation == generation)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Unwraps passthrough framing for one `%output`/`%extended-output` event and appends into the per-pane coalesce buffer.
+    fn handle_wire_output(
+        &mut self,
+        pane_id: &str,
+        bytes: Vec<u8>,
+        pending_outputs: &mut Vec<(SessionId, Vec<u8>)>,
+        needs_wakeup: &mut bool,
+    ) {
+        let Some(&session_id) = self.session_by_pane.get(pane_id) else {
+            return;
+        };
+        let Some(bound) = self.sessions_by_id.get_mut(&session_id) else {
+            return;
+        };
+        if bound.pending_capture_syncs > 0 || bound.pending_redraw.is_some() {
+            return;
+        }
+        let clean_bytes = bound.passthrough.feed(bytes);
+        if !clean_bytes.is_empty() {
+            self.queue_coalesced_output(session_id, clean_bytes, pending_outputs, needs_wakeup);
+        }
+    }
+
+    /// Coalesces consecutive decoded bytes per `session_id` up to `MAX_COALESCED_WORKER_OUTPUT_BYTES` before sending.
+    fn queue_coalesced_output(
+        &mut self,
+        session_id: SessionId,
+        clean_bytes: Vec<u8>,
+        pending_outputs: &mut Vec<(SessionId, Vec<u8>)>,
+        needs_wakeup: &mut bool,
+    ) {
+        if let Some(pos) = pending_outputs.iter().position(|(id, _)| *id == session_id) {
+            let existing_len = pending_outputs[pos].1.len();
+            if existing_len.saturating_add(clean_bytes.len()) > MAX_COALESCED_WORKER_OUTPUT_BYTES {
+                let flushed = std::mem::take(&mut pending_outputs[pos].1);
+                if !flushed.is_empty() && self.try_send_output_chunk(session_id, flushed) {
+                    *needs_wakeup = true;
+                }
+                if clean_bytes.len() >= MAX_COALESCED_WORKER_OUTPUT_BYTES {
+                    if self.try_send_output_chunk(session_id, clean_bytes) {
+                        *needs_wakeup = true;
+                    }
+                    pending_outputs.swap_remove(pos);
+                } else {
+                    pending_outputs[pos].1 = clean_bytes;
+                }
+            } else {
+                pending_outputs[pos].1.extend_from_slice(&clean_bytes);
+                if pending_outputs[pos].1.len() >= MAX_COALESCED_WORKER_OUTPUT_BYTES {
+                    let (_, flushed) = pending_outputs.swap_remove(pos);
+                    if self.try_send_output_chunk(session_id, flushed) {
+                        *needs_wakeup = true;
+                    }
+                }
+            }
+            return;
+        }
+
+        if clean_bytes.len() >= MAX_COALESCED_WORKER_OUTPUT_BYTES {
+            if self.try_send_output_chunk(session_id, clean_bytes) {
+                *needs_wakeup = true;
+            }
+        } else {
+            pending_outputs.push((session_id, clean_bytes));
+        }
+    }
+
+    /// Flushes every accumulated per-pane output buffer into its bounded session channel.
+    fn flush_pending_outputs(
+        &mut self,
+        pending_outputs: &mut Vec<(SessionId, Vec<u8>)>,
+        needs_wakeup: &mut bool,
+    ) {
+        for (session_id, bytes) in pending_outputs.drain(..) {
+            if !bytes.is_empty() && self.try_send_output_chunk(session_id, bytes) {
+                *needs_wakeup = true;
+            }
         }
     }
 
     fn handle_wire_event(&mut self, event: TmuxControlEvent) {
         match event {
-            TmuxControlEvent::Output { pane_id, bytes }
-            | TmuxControlEvent::ExtendedOutput { pane_id, bytes, .. } => {
-                if let Some(&session_id) = self.session_by_pane.get(&pane_id)
-                    && let Some(bound) = self.sessions_by_id.get_mut(&session_id)
-                {
-                    if bound.pending_capture_syncs > 0 || bound.pending_redraw.is_some() {
-                        return;
-                    }
-                    let clean_bytes = bound.passthrough.feed(bytes);
-                    if !clean_bytes.is_empty() {
-                        self.emit_output(session_id, clean_bytes);
-                    }
-                }
-            }
+            TmuxControlEvent::Output { .. } | TmuxControlEvent::ExtendedOutput { .. } => {}
             TmuxControlEvent::CommandResponse(block) => {
                 self.handle_command_response(block);
             }
@@ -2752,7 +2969,12 @@ impl<T: TmuxTransport> RemoteWorker<T> {
 
     /// Executes any due staged hard-redraw transitions (`RestoreSize` -> `CapturePane`) without blocking the worker loop.
     fn advance_pending_redraws(&mut self) {
-        if self.connection.is_none() {
+        if self.connection.is_none()
+            || !self
+                .sessions_by_id
+                .values()
+                .any(|bound| bound.pending_redraw.is_some())
+        {
             return;
         }
         let now = Instant::now();
@@ -2885,6 +3107,13 @@ impl<T: TmuxTransport> RemoteWorker<T> {
     /// Returns the shortest remaining wait across the liveness poll interval and any staged pane redraw timers.
     fn time_until_next_timer(&self) -> Duration {
         let mut timeout = self.time_until_next_liveness_poll();
+        if !self
+            .sessions_by_id
+            .values()
+            .any(|bound| bound.pending_redraw.is_some())
+        {
+            return timeout;
+        }
         let now = Instant::now();
         for bound in self.sessions_by_id.values() {
             if let Some(stage) = bound.pending_redraw {
@@ -2898,17 +3127,25 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         timeout
     }
 
-    fn emit_output(&mut self, session_id: SessionId, bytes: Vec<u8>) {
+    /// Attempts a non-blocking send of one output chunk to `session_id`, marking `needs_resync` on overflow.
+    fn try_send_output_chunk(&mut self, session_id: SessionId, bytes: Vec<u8>) -> bool {
         let Some(bound) = self.sessions_by_id.get_mut(&session_id) else {
-            return;
+            return false;
         };
         match bound.output_tx.try_send(bytes) {
-            Ok(()) => self.signal_wakeup(),
+            Ok(()) => true,
             Err(TrySendError::Full(_)) => {
                 // Schedule a clean `capture-pane` resync rather than silently leaving corrupted VT state.
                 bound.needs_resync = true;
+                false
             }
-            Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    fn emit_output(&mut self, session_id: SessionId, bytes: Vec<u8>) {
+        if self.try_send_output_chunk(session_id, bytes) {
+            self.signal_wakeup();
         }
     }
 
@@ -3577,5 +3814,292 @@ impl SessionBackend for MultiHostSessionBackend {
         let host_id = self.session_hosts.get(&session_id)?;
         self.backend_for_host(host_id)?
             .session_pane_title(session_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io::{self, Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use code_buddy_core::{
+        CoreError, HostId, RemoteHostConfig, SessionBackend, SessionId, TerminalSize,
+    };
+
+    use super::{
+        MAX_COALESCED_WORKER_OUTPUT_BYTES, MAX_QUEUED_WORKER_COMMANDS, RemoteTmuxSessionBackend,
+        TmuxTransport, TmuxTransportConnection, release_command_slot, try_reserve_command_slot,
+    };
+
+    /// Minimal channel-backed `Read` stream for unit-testing `RemoteTmuxSessionBackend` internals.
+    struct UnitChannelReader {
+        rx: Receiver<Vec<u8>>,
+        buf: VecDeque<u8>,
+    }
+
+    impl Read for UnitChannelReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.buf.is_empty() {
+                match self.rx.recv() {
+                    Ok(chunk) if !chunk.is_empty() => self.buf.extend(chunk),
+                    Ok(_) | Err(_) => return Ok(0),
+                }
+            }
+            let mut written = 0usize;
+            while written < out.len() {
+                match self.buf.pop_front() {
+                    Some(byte) => {
+                        out[written] = byte;
+                        written += 1;
+                    }
+                    None => break,
+                }
+            }
+            Ok(written)
+        }
+    }
+
+    /// Minimal channel-backed `Write` stream splitting stdin commands on `\n`.
+    struct UnitChannelWriter {
+        tx: Sender<String>,
+        pending: Vec<u8>,
+    }
+
+    impl Write for UnitChannelWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.pending.extend_from_slice(buf);
+            while let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.pending.drain(..=nl).collect();
+                if self
+                    .tx
+                    .send(String::from_utf8_lossy(&line).into_owned())
+                    .is_err()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "unit test receiver closed",
+                    ));
+                }
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Single-shot transport returning one scripted connection.
+    struct UnitOneShotTransport(Option<TmuxTransportConnection>);
+
+    impl TmuxTransport for UnitOneShotTransport {
+        fn connect(&mut self) -> Result<TmuxTransportConnection, CoreError> {
+            self.0
+                .take()
+                .ok_or_else(|| CoreError::backend("unit transport", "exhausted"))
+        }
+    }
+
+    /// Sends raw wire bytes into `tx` while propagating channel closure as `CoreError` (`RULE-025`).
+    fn send_unit_wire(tx: &Sender<Vec<u8>>, bytes: &[u8]) -> Result<(), CoreError> {
+        tx.send(bytes.to_vec())
+            .map_err(|err| CoreError::backend("unit test send wire", err.to_string()))
+    }
+
+    /// Adopted single-pane test fixture exposing backend and direct wire handles.
+    struct UnitBackendHarness {
+        backend: RemoteTmuxSessionBackend,
+        server_out_tx: Sender<Vec<u8>>,
+        client_in_rx: Receiver<String>,
+        session_id: SessionId,
+    }
+
+    /// Builds an adopted single-pane `RemoteTmuxSessionBackend` with direct wire handles for unit tests.
+    fn setup_unit_backend() -> Result<UnitBackendHarness, CoreError> {
+        let (server_out_tx, server_out_rx) = mpsc::channel();
+        let (client_in_tx, client_in_rx) = mpsc::channel();
+        let shutdown_tx = server_out_tx.clone();
+        let transport = UnitOneShotTransport(Some(TmuxTransportConnection {
+            stdin: Box::new(UnitChannelWriter {
+                tx: client_in_tx,
+                pending: Vec::new(),
+            }),
+            stdout: Box::new(UnitChannelReader {
+                rx: server_out_rx,
+                buf: VecDeque::new(),
+            }),
+            shutdown: Box::new(move || {
+                let _ = shutdown_tx.send(Vec::new());
+            }),
+        }));
+
+        let config = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")
+            .map_err(CoreError::from)?;
+        let mut backend = RemoteTmuxSessionBackend::with_transport(
+            config,
+            transport,
+            Duration::from_millis(25),
+            Duration::from_secs(30),
+        )?;
+
+        send_unit_wire(&server_out_tx, b"%begin 1 1 0\n%end 1 1 0\n")?;
+        let _ = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        send_unit_wire(&server_out_tx, b"%begin 1 2 1\n%end 1 2 1\n")?;
+        let _ = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        send_unit_wire(
+            &server_out_tx,
+            b"%begin 1 3 1\n$0\twork\t@0\tzsh\t%0\t/workspace\t0\t\t\t100\tzsh\n%end 1 3 1\n",
+        )?;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut discovered = Vec::new();
+        while Instant::now() < deadline && discovered.is_empty() {
+            discovered.extend(backend.drain_discovered_panes());
+            if discovered.is_empty() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(discovered.len(), 1);
+
+        let session_id = SessionId::new(1);
+        let size = TerminalSize::new(80, 24, 8, 16)?;
+        backend.adopt_pane(session_id, &discovered[0], size)?;
+        let _ = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        send_unit_wire(&server_out_tx, b"%begin 1 4 1\n%end 1 4 1\n")?;
+        let _ = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        send_unit_wire(&server_out_tx, b"%begin 1 5 1\n%end 1 5 1\n")?;
+
+        Ok(UnitBackendHarness {
+            backend,
+            server_out_tx,
+            client_in_rx,
+            session_id,
+        })
+    }
+
+    #[test]
+    fn command_slot_cas_enforces_exact_cap_and_never_underflows() {
+        let counter = AtomicUsize::new(0);
+        release_command_slot(&counter);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+
+        for _ in 0..MAX_QUEUED_WORKER_COMMANDS {
+            assert_eq!(
+                try_reserve_command_slot(&counter, MAX_QUEUED_WORKER_COMMANDS),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            try_reserve_command_slot(&counter, MAX_QUEUED_WORKER_COMMANDS),
+            Err(())
+        );
+        assert_eq!(counter.load(Ordering::Acquire), MAX_QUEUED_WORKER_COMMANDS);
+
+        release_command_slot(&counter);
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            MAX_QUEUED_WORKER_COMMANDS - 1
+        );
+        assert_eq!(
+            try_reserve_command_slot(&counter, MAX_QUEUED_WORKER_COMMANDS),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn write_input_and_resize_session_promote_host_is_active_flag() -> Result<(), CoreError> {
+        let UnitBackendHarness {
+            mut backend,
+            server_out_tx: _server_out_tx,
+            client_in_rx,
+            session_id,
+        } = setup_unit_backend()?;
+
+        let _ = backend.poll_events_prioritized(None);
+        assert!(!backend.host_is_active.load(Ordering::Relaxed));
+
+        backend.write_input(session_id, b"a")?;
+        assert!(backend.host_is_active.load(Ordering::Relaxed));
+        let _ = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+
+        let _ = backend.poll_events_prioritized(None);
+        assert!(!backend.host_is_active.load(Ordering::Relaxed));
+
+        let next_size = TerminalSize::new(100, 30, 8, 16)?;
+        backend.resize_session(session_id, next_size)?;
+        assert!(backend.host_is_active.load(Ordering::Relaxed));
+        let _ = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        Ok(())
+    }
+
+    #[test]
+    fn single_read_500_line_burst_coalesces_into_at_most_two_channel_chunks()
+    -> Result<(), CoreError> {
+        let UnitBackendHarness {
+            backend,
+            server_out_tx,
+            client_in_rx,
+            session_id,
+        } = setup_unit_backend()?;
+
+        let mut wire = String::with_capacity(500 * 32);
+        let mut expected = String::with_capacity(500 * 18);
+        for idx in 0..500_usize {
+            wire.push_str(&format!("%output %0 chunk_line_{idx:03}\\015\\012\n"));
+            expected.push_str(&format!("chunk_line_{idx:03}\r\n"));
+        }
+        send_unit_wire(&server_out_tx, wire.as_bytes())?;
+        send_unit_wire(&server_out_tx, b"%window-renamed @0 ready\n")?;
+
+        let list_cmd = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        assert!(list_cmd.starts_with("list-panes "));
+        send_unit_wire(
+            &server_out_tx,
+            b"%begin 2 6 1\n$0\twork\t@0\tready\t%0\t/workspace\t0\t\t\t100\tzsh\n%end 2 6 1\n",
+        )?;
+        assert!(
+            client_in_rx
+                .recv_timeout(Duration::from_millis(120))
+                .is_err(),
+            "coalesced 500-line burst must not schedule capture-pane resync"
+        );
+
+        let rx = backend
+            .output_rxs
+            .get(&session_id)
+            .ok_or_else(|| CoreError::backend("unit test", "missing output channel"))?;
+        let mut raw_chunks = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            raw_chunks.push(chunk);
+        }
+        assert!(
+            !raw_chunks.is_empty() && raw_chunks.len() <= 2,
+            "expected 500-line burst to coalesce into 1..=2 chunks, got {}",
+            raw_chunks.len()
+        );
+        for chunk in &raw_chunks {
+            assert!(chunk.len() <= MAX_COALESCED_WORKER_OUTPUT_BYTES);
+        }
+        let combined: Vec<u8> = raw_chunks.into_iter().flatten().collect();
+        assert_eq!(String::from_utf8_lossy(&combined), expected);
+        Ok(())
     }
 }

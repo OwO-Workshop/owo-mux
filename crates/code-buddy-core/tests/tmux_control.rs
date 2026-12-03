@@ -590,3 +590,146 @@ fn flow_controller_recovers_paused_pane_with_typed_commands_idempotently()
     assert!(!flow.is_paused("%2"));
     Ok(())
 }
+
+#[test]
+fn octal_decoder_handles_contiguous_all_256_octals_utf8_tui_chrome_and_invalid_lanes()
+-> Result<(), TmuxProtocolError> {
+    let mut all_256_encoded = Vec::with_capacity(256 * 4);
+    let mut all_256_expected = Vec::with_capacity(256);
+    for byte in 0u8..=255u8 {
+        all_256_encoded.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+        all_256_expected.push(byte);
+    }
+
+    for prefix_len in 0..=64 {
+        let mut input = vec![b'P'; prefix_len];
+        input.extend_from_slice(&all_256_encoded);
+        input.extend_from_slice(b"tail");
+        let mut expected = vec![b'P'; prefix_len];
+        expected.extend_from_slice(&all_256_expected);
+        expected.extend_from_slice(b"tail");
+        assert_eq!(
+            decode_tmux_octal_bytes(&input)?,
+            expected,
+            "mismatch for prefix_len={prefix_len}"
+        );
+    }
+
+    let tui_utf8 = "╭────────────────────────────────────────────────╮\r\n│ ✳ Working ● ████████░░░░ 75% ❯ cargo test ✓ │\r\n╰────────────────────────────────────────────────╯\r\n";
+    let mut encoded_tui = Vec::new();
+    for &byte in tui_utf8.as_bytes() {
+        if byte < 0x20 || byte == b'\\' || byte >= 0x7F {
+            encoded_tui.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+        } else {
+            encoded_tui.push(byte);
+        }
+    }
+    assert_eq!(
+        decode_tmux_octal_bytes(&encoded_tui)?,
+        tui_utf8.as_bytes().to_vec()
+    );
+
+    let mut base_block = Vec::with_capacity(64 + 12);
+    for lane in 0..19_u8 {
+        base_block.extend_from_slice(format!("\\{:03o}", 0x80 + lane).as_bytes());
+    }
+
+    for lane in 0..16_usize {
+        for &(offset, bad_byte) in &[
+            (1usize, b'4'),
+            (1, b'7'),
+            (1, b'/'),
+            (1, b':'),
+            (1, 0xFF),
+            (2, b'8'),
+            (2, b'/'),
+            (2, b'a'),
+            (3, b'8'),
+            (3, b'/'),
+            (3, b'z'),
+        ] {
+            let mut mutated = base_block.clone();
+            mutated[lane * 4 + offset] = bad_byte;
+            let expected_escape =
+                String::from_utf8_lossy(&mutated[lane * 4..lane * 4 + 4]).into_owned();
+            assert_eq!(
+                decode_tmux_octal_bytes(&mutated),
+                Err(TmuxProtocolError::InvalidOctalEscape {
+                    escape: expected_escape,
+                }),
+                "failed to reject invalid digit at lane={lane} offset={offset} byte={bad_byte:#x}"
+            );
+        }
+
+        let mut literal_mid_block = base_block.clone();
+        literal_mid_block[lane * 4] = b'X';
+        let decoded = decode_tmux_octal_bytes(&literal_mid_block)?;
+        let mut expected = Vec::new();
+        for idx in 0..lane {
+            expected.push(0x80 + idx as u8);
+        }
+        expected.extend_from_slice(&literal_mid_block[lane * 4..lane * 4 + 4]);
+        for idx in (lane + 1)..19 {
+            expected.push(0x80 + idx as u8);
+        }
+        assert_eq!(
+            decoded, expected,
+            "mismatch when literal replaces slash at lane={lane}"
+        );
+    }
+
+    for run_escapes in [0usize, 1, 15, 16, 17, 31, 32] {
+        for tail in [&b"\\"[..], &b"\\0"[..], &b"\\01"[..]] {
+            let mut truncated = Vec::with_capacity(run_escapes * 4 + tail.len());
+            for idx in 0..run_escapes {
+                truncated.extend_from_slice(format!("\\{:03o}", idx as u8).as_bytes());
+            }
+            truncated.extend_from_slice(tail);
+            assert_eq!(
+                decode_tmux_octal_bytes(&truncated),
+                Err(TmuxProtocolError::InvalidOctalEscape {
+                    escape: String::from_utf8_lossy(tail).into_owned(),
+                }),
+                "failed to reject truncated tail {tail:?} after {run_escapes} escapes"
+            );
+        }
+    }
+
+    let mut parser = TmuxControlParser::new();
+    let ext_events = parser.feed(
+        concat!(
+            "%extended-output %0 42 extra:colon : \\342\\224\\200ok\\012\n",
+            "%extended-output %0 0 : \n",
+        )
+        .as_bytes(),
+    )?;
+    assert_eq!(
+        ext_events,
+        vec![
+            TmuxControlEvent::ExtendedOutput {
+                pane_id: "%0".into(),
+                age_ms: 42,
+                bytes: "─ok\n".as_bytes().to_vec(),
+            },
+            TmuxControlEvent::ExtendedOutput {
+                pane_id: "%0".into(),
+                age_ms: 0,
+                bytes: Vec::new(),
+            },
+        ]
+    );
+    for malformed in [
+        &b"%extended-output %0 0 :\n"[..],
+        &b"%extended-output %0 0: payload\n"[..],
+        &b"%extended-output %0 0 :payload\n"[..],
+    ] {
+        assert!(
+            matches!(
+                parser.feed(malformed),
+                Err(TmuxProtocolError::MalformedNotification { .. })
+            ),
+            "expected MalformedNotification for {malformed:?}"
+        );
+    }
+    Ok(())
+}
