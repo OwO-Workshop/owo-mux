@@ -1252,6 +1252,8 @@ pub enum ControlCommand {
         ambient_visible: Option<bool>,
         /// Optional ambient visualization preset selection.
         ambient_preset: Option<AmbientPreset>,
+        /// Optional opt-in flag passing skip-permissions flags to supported coding agents on launch.
+        dangerously_skip_permissions: Option<bool>,
     },
     /// Navigates cockpit UI overlays, modals, popovers, Sidebar mode, right-drawer tab, or Settings window.
     NavigateUi {
@@ -1594,6 +1596,7 @@ impl ControlCommand {
                         "terminal_font_size_px",
                         "ambient_visible",
                         "ambient_preset",
+                        "dangerously_skip_permissions",
                     ],
                 )?;
                 let theme_preset = optional_non_empty_string(name, args, "theme_preset")?
@@ -1648,6 +1651,8 @@ impl ControlCommand {
                 let ambient_preset = optional_non_empty_string(name, args, "ambient_preset")?
                     .map(|raw| parse_ambient_preset_arg(name, &raw))
                     .transpose()?;
+                let dangerously_skip_permissions =
+                    optional_bool(name, args, "dangerously_skip_permissions")?;
 
                 if theme_preset.is_none()
                     && attention_color.is_none()
@@ -1658,6 +1663,7 @@ impl ControlCommand {
                     && terminal_font_size_px.is_none()
                     && ambient_visible.is_none()
                     && ambient_preset.is_none()
+                    && dangerously_skip_permissions.is_none()
                 {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
@@ -1675,6 +1681,7 @@ impl ControlCommand {
                     terminal_font_size_px,
                     ambient_visible,
                     ambient_preset,
+                    dangerously_skip_permissions,
                 })
             }
             "navigate_ui" => {
@@ -2369,6 +2376,7 @@ impl ControlCommand {
                 terminal_font_size_px,
                 ambient_visible,
                 ambient_preset,
+                dangerously_skip_permissions,
             } => {
                 if let Some(preset) = theme_preset {
                     map.insert(
@@ -2410,6 +2418,12 @@ impl ControlCommand {
                     map.insert(
                         "ambient_preset".into(),
                         JsonValue::String(preset.slug().into()),
+                    );
+                }
+                if let Some(skip_permissions) = dangerously_skip_permissions {
+                    map.insert(
+                        "dangerously_skip_permissions".into(),
+                        JsonValue::Bool(*skip_permissions),
                     );
                 }
             }
@@ -3269,6 +3283,8 @@ pub struct SettingsStateSnapshot {
     pub ambient_visible: bool,
     /// Currently selected slow ambient visualization preset.
     pub ambient_preset: AmbientPreset,
+    /// Whether supported coding agents launch with skip-permissions flags enabled (off by default).
+    pub dangerously_skip_permissions: bool,
     /// Count of live Sessions carrying a per-Session Buddy sprite override.
     pub session_override_count: usize,
 }
@@ -3287,6 +3303,7 @@ impl Default for SettingsStateSnapshot {
             terminal_font_size_px: defaults.terminal_font_size_px,
             ambient_visible: false,
             ambient_preset: AmbientPreset::default(),
+            dangerously_skip_permissions: defaults.dangerously_skip_permissions,
             session_override_count: 0,
         }
     }
@@ -3365,6 +3382,10 @@ pub fn serialize_settings_state_payload(settings: &SettingsStateSnapshot) -> Jso
     out.insert(
         "ambient_preset".into(),
         JsonValue::String(settings.ambient_preset.slug().into()),
+    );
+    out.insert(
+        "dangerously_skip_permissions".into(),
+        JsonValue::Bool(settings.dangerously_skip_permissions),
     );
     out.insert(
         "session_override_count".into(),
@@ -5300,7 +5321,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "get_settings",
-            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, ambient_visible, ambient_preset, and session_override_count).",
+            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, ambient_visible, ambient_preset, dangerously_skip_permissions, and session_override_count).",
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(
@@ -5352,6 +5373,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "ambient_preset",
                         SchemaType::Scalar("string"),
                         "Ambient visualization preset: aurora_drift, liquid_plasma, breathing_moire, or lava_flow",
+                    ),
+                    (
+                        "dangerously_skip_permissions",
+                        SchemaType::Scalar("boolean"),
+                        "Pass skip-permissions flags when launching coding agents (agy, claude, codex); off by default",
                     ),
                 ],
                 &[],
@@ -6385,6 +6411,7 @@ impl SimControlServer {
             ),
             ambient_visible: self.ambient.is_visible(),
             ambient_preset: self.ambient.preset(),
+            dangerously_skip_permissions: self.app_settings.dangerously_skip_permissions,
             session_override_count,
         }
     }
@@ -6704,6 +6731,7 @@ impl ControlServer for SimControlServer {
                 terminal_font_size_px,
                 ambient_visible,
                 ambient_preset,
+                dangerously_skip_permissions,
             } => {
                 if let Some(next_preset) = theme_preset {
                     self.theme_preset = next_preset;
@@ -6746,6 +6774,9 @@ impl ControlServer for SimControlServer {
                 }
                 if let Some(preset) = ambient_preset {
                     self.ambient.set_preset(preset);
+                }
+                if let Some(skip_permissions) = dangerously_skip_permissions {
+                    self.app_settings.dangerously_skip_permissions = skip_permissions;
                 }
                 Ok(serialize_settings_state_payload(
                     &self.settings_state_snapshot(),

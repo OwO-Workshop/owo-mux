@@ -14,14 +14,16 @@ use code_buddy_core::{
     TICKET_SPINNER_FRAME_DURATION_MS, TICKET_SPINNER_FRAMES, TICKET_SYNC_STALE_THRESHOLD_MS,
     TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS, TicketFilter, TicketId, TicketRecord, TicketStageTone,
     TicketState, TicketStatusBarView, TicketSyncErrorKind, TicketSyncPhase, TicketsStatusBarInput,
-    TicketsStatusTone, build_agent_invocation, build_ticket_dispatch_prompt,
+    TicketsStatusTone, agent_skip_permissions_flag, apply_skip_permissions_flag,
+    build_agent_invocation, build_agent_invocation_with_options, build_ticket_dispatch_prompt,
     classify_ticket_sync_error, decode_working_directory_path, extract_fallback_blockers,
     extract_fallback_parent, format_relative_sync_age, group_tickets, is_ticket_sync_stale,
     match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
     next_relative_age_boundary_ms, parse_github_remote_url, parse_runbook_step_label,
-    parse_tickets_config, plan_worktree_dispatch, project_kanban_columns,
-    project_ticket_status_bar, project_tickets_status_bar, resolve_active_session_repo,
-    should_auto_refresh_visible_tickets, slugify_issue_title, tickets_next_deadline_ms,
+    parse_tickets_config, plan_worktree_dispatch, plan_worktree_dispatch_with_skip_permissions,
+    project_kanban_columns, project_ticket_status_bar, project_tickets_status_bar,
+    resolve_active_session_repo, should_auto_refresh_visible_tickets, slugify_issue_title,
+    tickets_next_deadline_ms,
 };
 #[cfg(feature = "sim")]
 use code_buddy_core::{SimTicketSource, TicketSource};
@@ -382,6 +384,112 @@ fn worktree_dispatch_planner_builds_paths_branches_and_validates_fields() -> Res
         vec!["seed prompt".to_string()]
     );
     assert!(build_agent_invocation("zsh", "seed prompt").is_empty());
+
+    assert_eq!(
+        agent_skip_permissions_flag("agy"),
+        Some("--dangerously-skip-permissions")
+    );
+    assert_eq!(
+        agent_skip_permissions_flag("/opt/homebrew/bin/agy"),
+        Some("--dangerously-skip-permissions")
+    );
+    assert_eq!(
+        agent_skip_permissions_flag("claude"),
+        Some("--dangerously-skip-permissions")
+    );
+    assert_eq!(
+        agent_skip_permissions_flag("/usr/local/bin/claude"),
+        Some("--dangerously-skip-permissions")
+    );
+    assert_eq!(
+        agent_skip_permissions_flag("codex"),
+        Some("--dangerously-bypass-approvals-and-sandbox")
+    );
+    assert_eq!(
+        agent_skip_permissions_flag("/opt/homebrew/bin/codex"),
+        Some("--dangerously-bypass-approvals-and-sandbox")
+    );
+    assert_eq!(agent_skip_permissions_flag("zsh"), None);
+    assert_eq!(agent_skip_permissions_flag("custom-agent"), None);
+
+    assert_eq!(
+        build_agent_invocation_with_options("agy", "seed prompt", false),
+        vec!["-i".to_string(), "seed prompt".to_string()]
+    );
+    assert_eq!(
+        build_agent_invocation_with_options("agy", "seed prompt", true),
+        vec![
+            "--dangerously-skip-permissions".to_string(),
+            "-i".to_string(),
+            "seed prompt".to_string(),
+        ]
+    );
+    assert_eq!(
+        build_agent_invocation_with_options("claude", "seed prompt", false),
+        vec!["seed prompt".to_string()]
+    );
+    assert_eq!(
+        build_agent_invocation_with_options("claude", "seed prompt", true),
+        vec![
+            "--dangerously-skip-permissions".to_string(),
+            "seed prompt".to_string(),
+        ]
+    );
+    assert_eq!(
+        build_agent_invocation_with_options("codex", "seed prompt", false),
+        vec!["seed prompt".to_string()]
+    );
+    assert_eq!(
+        build_agent_invocation_with_options("codex", "seed prompt", true),
+        vec![
+            "--dangerously-bypass-approvals-and-sandbox".to_string(),
+            "seed prompt".to_string(),
+        ]
+    );
+    assert!(build_agent_invocation_with_options("zsh", "seed prompt", true).is_empty());
+    assert_eq!(
+        build_agent_invocation_with_options("custom-agent", "seed prompt", true),
+        vec!["seed prompt".to_string()]
+    );
+
+    assert_eq!(
+        apply_skip_permissions_flag("claude", vec!["hello".into()], false),
+        vec!["hello".to_string()]
+    );
+    assert_eq!(
+        apply_skip_permissions_flag("claude", vec!["hello".into()], true),
+        vec![
+            "--dangerously-skip-permissions".to_string(),
+            "hello".to_string(),
+        ]
+    );
+    assert_eq!(
+        apply_skip_permissions_flag(
+            "claude",
+            vec!["--dangerously-skip-permissions".into(), "hello".into(),],
+            true
+        ),
+        vec![
+            "--dangerously-skip-permissions".to_string(),
+            "hello".to_string(),
+        ]
+    );
+
+    let skip_plan = plan_worktree_dispatch_with_skip_permissions(
+        &DispatchRequest {
+            ticket: ticket.clone(),
+            repo_root: "/Volumes/Tabletop/Office/code-buddy".into(),
+            host_id: HostId::new(DEFAULT_DISPATCH_HOST),
+            agent_command: "codex".into(),
+        },
+        true,
+    )?;
+    assert_eq!(skip_plan.agent_args.len(), 2);
+    assert_eq!(
+        skip_plan.agent_args[0],
+        "--dangerously-bypass-approvals-and-sandbox"
+    );
+    assert!(skip_plan.agent_args[1].contains(&ticket.url));
 
     assert!(matches!(
         plan_worktree_dispatch(&DispatchRequest {

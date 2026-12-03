@@ -135,6 +135,8 @@ pub struct AppSettings {
     pub default_sidebar_mode: DefaultSidebarMode,
     /// Active terminal monospace font size in logical pixels (`9..=28`, default `13`).
     pub terminal_font_size_px: u8,
+    /// When `true`, passes each coding agent's skip-permissions CLI flag on launch (off by default).
+    pub dangerously_skip_permissions: bool,
 }
 
 impl Default for AppSettings {
@@ -146,6 +148,7 @@ impl Default for AppSettings {
             show_inline_buddies: true,
             default_sidebar_mode: DefaultSidebarMode::default(),
             terminal_font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
+            dangerously_skip_permissions: false,
         }
     }
 }
@@ -232,6 +235,10 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
         JsonValue::Integer(i64::from(clamp_terminal_font_size_px(
             settings.terminal_font_size_px,
         ))),
+    );
+    root.insert(
+        "dangerously_skip_permissions".into(),
+        JsonValue::Bool(settings.dangerously_skip_permissions),
     );
     let mut serialized = JsonValue::Object(root).to_json_string();
     serialized.push('\n');
@@ -338,6 +345,16 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         }
     };
 
+    let dangerously_skip_permissions = match root.get("dangerously_skip_permissions") {
+        None | Some(JsonValue::Null) => defaults.dangerously_skip_permissions,
+        Some(JsonValue::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(SettingsPersistenceError::Parse(
+                "`dangerously_skip_permissions` must be a boolean or null".into(),
+            ));
+        }
+    };
+
     Ok(AppSettings {
         icon_pack,
         theme_preset,
@@ -345,6 +362,7 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         show_inline_buddies,
         default_sidebar_mode,
         terminal_font_size_px,
+        dangerously_skip_permissions,
     })
 }
 

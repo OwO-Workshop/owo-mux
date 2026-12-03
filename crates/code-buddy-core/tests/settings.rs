@@ -198,6 +198,7 @@ fn settings_serialize_parse_and_atomic_save_round_trip_with_owner_only_permissio
                             show_inline_buddies,
                             default_sidebar_mode,
                             terminal_font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
+                            dangerously_skip_permissions: false,
                         };
                         let serialized = serialize_app_settings(&expected);
                         assert!(serialized.ends_with('\n'));
@@ -242,6 +243,7 @@ fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() ->
             show_inline_buddies: false,
             default_sidebar_mode: DefaultSidebarMode::Condensed,
             terminal_font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
+            dangerously_skip_permissions: false,
         }
     );
 
@@ -467,6 +469,44 @@ fn terminal_font_size_clamps_steps_scales_line_height_and_persists_cleanly() -> 
         parse_app_settings(&serialize_app_settings(&unclamped))?.terminal_font_size_px,
         MAX_TERMINAL_FONT_SIZE_PX
     );
+
+    Ok(())
+}
+
+#[test]
+fn settings_dangerously_skip_permissions_defaults_false_round_trips_and_validates() -> TestResult {
+    assert!(!AppSettings::default().dangerously_skip_permissions);
+
+    let legacy_without_field = r#"{"version": 1, "theme_preset": "midnight"}"#;
+    assert!(!parse_app_settings(legacy_without_field)?.dangerously_skip_permissions);
+
+    let explicit_null = r#"{"version": 1, "dangerously_skip_permissions": null}"#;
+    assert!(!parse_app_settings(explicit_null)?.dangerously_skip_permissions);
+
+    let enabled = AppSettings {
+        dangerously_skip_permissions: true,
+        ..AppSettings::default()
+    };
+    let serialized = serialize_app_settings(&enabled);
+    assert!(serialized.contains("\"dangerously_skip_permissions\":true"));
+    assert_eq!(parse_app_settings(&serialized)?, enabled);
+
+    let disabled = AppSettings {
+        dangerously_skip_permissions: false,
+        ..AppSettings::default()
+    };
+    let serialized_off = serialize_app_settings(&disabled);
+    assert!(serialized_off.contains("\"dangerously_skip_permissions\":false"));
+    assert_eq!(parse_app_settings(&serialized_off)?, disabled);
+
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "dangerously_skip_permissions": "true"}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "dangerously_skip_permissions": 1}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
 
     Ok(())
 }

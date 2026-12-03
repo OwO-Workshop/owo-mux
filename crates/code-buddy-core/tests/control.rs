@@ -3442,6 +3442,12 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         initial.get("ambient_preset").and_then(JsonValue::as_str),
         Some("aurora_drift")
     );
+    assert_eq!(
+        initial
+            .get("dangerously_skip_permissions")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
 
     let mut sprite_args = BTreeMap::new();
     sprite_args.insert(
@@ -3475,6 +3481,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         "ambient_preset".into(),
         JsonValue::String("lava_flow".into()),
     );
+    update_args.insert("dangerously_skip_permissions".into(), JsonValue::Bool(true));
 
     let updated = extract_tool_payload(&call_tool(
         &mut server,
@@ -3532,6 +3539,12 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         updated.get("ambient_preset").and_then(JsonValue::as_str),
         Some("lava_flow")
     );
+    assert_eq!(
+        updated
+            .get("dangerously_skip_permissions")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
 
     let mut reset_attention = BTreeMap::new();
     reset_attention.insert(
@@ -3543,6 +3556,10 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         JsonValue::String("default".into()),
     );
     reset_attention.insert("terminal_font_size_px".into(), JsonValue::Float(14.0));
+    reset_attention.insert(
+        "dangerously_skip_permissions".into(),
+        JsonValue::Bool(false),
+    );
     let cleared = extract_tool_payload(&call_tool(
         &mut server,
         13,
@@ -3565,6 +3582,12 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
             .get("terminal_font_size_px")
             .and_then(JsonValue::as_u64),
         Some(14)
+    );
+    assert_eq!(
+        cleared
+            .get("dangerously_skip_permissions")
+            .and_then(JsonValue::as_bool),
+        Some(false)
     );
 
     let empty_err = call_tool(

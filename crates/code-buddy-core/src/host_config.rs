@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use crate::domain::{Host, HostId};
 use crate::error::CoreError;
+use crate::session_persistence::write_text_file_atomic;
 use crate::tmux_control::{DEFAULT_PAUSE_AFTER_SECS, quote_tmux_arg};
 
 /// Default local Host identifier when `[local]` is omitted from `config.toml`.
@@ -929,9 +930,11 @@ fn fnv1a_64_pair(first: &str, second: &str) -> u64 {
     hash
 }
 
-/// Validates that `host_id` is non-empty, does not start with `'-'`, and contains only ASCII `[A-Za-z0-9._-]`.
+/// Validates that `host_id` is non-empty, not `.` or `..`, does not start with `'-'`, and contains only ASCII `[A-Za-z0-9._-]`.
 fn validate_host_id(host_id: &str) -> Result<(), HostConfigError> {
     if host_id.trim().is_empty()
+        || host_id == "."
+        || host_id == ".."
         || host_id.starts_with('-')
         || !host_id.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
@@ -941,7 +944,7 @@ fn validate_host_id(host_id: &str) -> Result<(), HostConfigError> {
             host_id: host_id.to_string(),
             field: "id",
             reason:
-                "must start with an ASCII letter, digit, '_', or '.' and contain only ASCII letters, digits, '-', '_', or '.'"
+                "must start with an ASCII letter, digit, '_', or '.' (not '.'/'..') and contain only ASCII letters, digits, '-', '_', or '.'"
                     .into(),
         });
     }
@@ -1159,4 +1162,298 @@ fn parse_toml_string_array(raw: &str, line: usize) -> Result<Vec<String>, HostCo
         items.push(parse_toml_string(tail, line)?);
     }
     Ok(items)
+}
+
+/// Returns `true` when `key` can be serialized as an unquoted bare TOML table key (`[A-Za-z0-9_-]+`).
+fn is_bare_toml_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Formats `value` as a double-quoted TOML string literal with standard escape sequences.
+fn format_toml_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Formats the `[hosts.<id>]` TOML table header, quoting `host_id` when it is not a bare key.
+fn format_host_table_header(host_id: &str) -> String {
+    if is_bare_toml_key(host_id) {
+        format!("[hosts.{host_id}]")
+    } else {
+        format!("[hosts.{}]", format_toml_string(host_id))
+    }
+}
+
+/// Formats a validated `RemoteHostConfig` as a minimal `[hosts.<id>]` TOML table block.
+fn format_remote_host_toml_section(host: &RemoteHostConfig) -> String {
+    let mut lines = Vec::new();
+    lines.push(format_host_table_header(host.id.as_str()));
+    lines.push(format!("label = {}", format_toml_string(&host.label)));
+    lines.push(format!(
+        "ssh_alias = {}",
+        format_toml_string(&host.ssh_alias)
+    ));
+    if let Some(socket) = &host.tmux_socket {
+        lines.push(format!("tmux_socket = {}", format_toml_string(socket)));
+    }
+    if host.tmux_session != DEFAULT_TMUX_SESSION_NAME {
+        lines.push(format!(
+            "tmux_session = {}",
+            format_toml_string(&host.tmux_session)
+        ));
+    }
+    if !host.adopt_existing_sessions {
+        lines.push("adopt_existing_sessions = false".to_string());
+    }
+    if host.compression {
+        lines.push("compression = true".to_string());
+    }
+    if host.control_persist_secs != DEFAULT_CONTROL_PERSIST_SECS {
+        lines.push(format!(
+            "control_persist_secs = {}",
+            host.control_persist_secs
+        ));
+    }
+    if host.server_alive_interval_secs != DEFAULT_SERVER_ALIVE_INTERVAL_SECS {
+        lines.push(format!(
+            "server_alive_interval_secs = {}",
+            host.server_alive_interval_secs
+        ));
+    }
+    if host.server_alive_count_max != DEFAULT_SERVER_ALIVE_COUNT_MAX {
+        lines.push(format!(
+            "server_alive_count_max = {}",
+            host.server_alive_count_max
+        ));
+    }
+    if host.pause_after_secs != DEFAULT_PAUSE_AFTER_SECS {
+        lines.push(format!("pause_after_secs = {}", host.pause_after_secs));
+    }
+    if !host.local_forwards.is_empty() {
+        let formatted_items: Vec<String> = host
+            .local_forwards
+            .iter()
+            .map(|item| format_toml_string(item))
+            .collect();
+        lines.push(format!("local_forwards = [{}]", formatted_items.join(", ")));
+    }
+    if let Some(dir) = &host.default_working_directory {
+        lines.push(format!(
+            "default_working_directory = {}",
+            format_toml_string(dir)
+        ));
+    }
+    if let Some(dir) = &host.drop_staging_dir {
+        lines.push(format!("drop_staging_dir = {}", format_toml_string(dir)));
+    }
+    lines.join("\n")
+}
+
+/// Appends a validated `[hosts.<id>]` section to `source` while preserving all existing TOML sections verbatim (`PROG-064`, `PROG-075`).
+///
+/// Fails without mutating when `host` is invalid, `source` is malformed TOML, `host.id` matches
+/// the resolved `[local]` Host ID, or `host.id` already exists in `source`.
+pub fn add_remote_host_to_toml(
+    source: &str,
+    host: &RemoteHostConfig,
+) -> Result<String, HostConfigError> {
+    host.validate()?;
+    let existing = CodeBuddyConfig::parse_toml(source)?;
+    if existing.resolved_local_host().id == host.id {
+        return Err(HostConfigError::InvalidField {
+            host_id: host.id.to_string(),
+            field: "id",
+            reason: "cannot match the local host id".into(),
+        });
+    }
+    if existing.hosts.iter().any(|entry| entry.id == host.id) {
+        return Err(HostConfigError::DuplicateHostId(host.id.to_string()));
+    }
+
+    let section = format_remote_host_toml_section(host);
+    let updated = if source.trim().is_empty() {
+        format!("{section}\n")
+    } else {
+        let trimmed_end = source.trim_end_matches(['\n', '\r']);
+        format!("{trimmed_end}\n\n{section}\n")
+    };
+    CodeBuddyConfig::parse_toml(&updated)?;
+    Ok(updated)
+}
+
+/// Logical TOML section slice tracked while surgically removing one remote Host entry.
+enum TomlSectionKind {
+    /// Preamble or non-host section preserved verbatim.
+    Other,
+    /// Named `[hosts.<id>]` table with its parsed Host identifier.
+    NamedHost(String),
+    /// Array-of-tables `[[hosts]]` block whose `id = ...` key is resolved from its body.
+    ArrayHost(Option<String>),
+}
+
+/// Removes the `[hosts.<id>]` or `[[hosts]]` table matching `host_id` from `source`, preserving all other sections verbatim.
+///
+/// Returns `(updated_toml, true)` when an entry was removed, or `(source, false)` when `host_id` was absent.
+/// Fails without mutating if `source` is malformed TOML (`PROG-064`).
+pub fn remove_remote_host_from_toml(
+    source: &str,
+    host_id: &HostId,
+) -> Result<(String, bool), HostConfigError> {
+    let existing = CodeBuddyConfig::parse_toml(source)?;
+    if !existing.hosts.iter().any(|entry| &entry.id == host_id) {
+        return Ok((source.to_string(), false));
+    }
+
+    let mut sections: Vec<(TomlSectionKind, Vec<&str>)> = Vec::new();
+    let mut current_kind = TomlSectionKind::Other;
+    let mut current_lines: Vec<&str> = Vec::new();
+
+    for (index, raw_line) in source.lines().enumerate() {
+        let line_num = index + 1;
+        let stripped = strip_toml_comment(raw_line).trim();
+        if let Some(inner) = stripped
+            .strip_prefix("[[")
+            .and_then(|value| value.strip_suffix("]]"))
+        {
+            if !current_lines.is_empty() {
+                sections.push((current_kind, current_lines));
+                current_lines = Vec::new();
+            }
+            let header = inner.trim();
+            current_kind = if header == "hosts" {
+                TomlSectionKind::ArrayHost(None)
+            } else {
+                TomlSectionKind::Other
+            };
+            current_lines.push(raw_line);
+            continue;
+        }
+        if let Some(inner) = stripped
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+        {
+            if !current_lines.is_empty() {
+                sections.push((current_kind, current_lines));
+                current_lines = Vec::new();
+            }
+            let header = inner.trim();
+            current_kind = if let Some(raw_id) = header.strip_prefix("hosts.") {
+                TomlSectionKind::NamedHost(unquote_or_bare_key(raw_id.trim(), line_num)?)
+            } else {
+                TomlSectionKind::Other
+            };
+            current_lines.push(raw_line);
+            continue;
+        }
+
+        if let TomlSectionKind::ArrayHost(ref mut resolved_id) = current_kind
+            && !stripped.is_empty()
+            && let Ok((key, value)) = parse_key_value(stripped, line_num)
+            && key == "id"
+        {
+            *resolved_id = Some(parse_toml_string(value, line_num)?);
+        }
+        current_lines.push(raw_line);
+    }
+    if !current_lines.is_empty() {
+        sections.push((current_kind, current_lines));
+    }
+
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut removed = false;
+    for (kind, lines) in sections {
+        let is_target = match kind {
+            TomlSectionKind::NamedHost(id) => id == host_id.as_str(),
+            TomlSectionKind::ArrayHost(Some(id)) => id == host_id.as_str(),
+            TomlSectionKind::ArrayHost(None) | TomlSectionKind::Other => false,
+        };
+        if is_target {
+            removed = true;
+            continue;
+        }
+        kept_lines.extend(lines);
+    }
+
+    while kept_lines
+        .first()
+        .is_some_and(|line| line.trim().is_empty())
+    {
+        kept_lines.remove(0);
+    }
+    while kept_lines.last().is_some_and(|line| line.trim().is_empty()) {
+        kept_lines.pop();
+    }
+
+    let updated = if kept_lines.is_empty() {
+        String::new()
+    } else {
+        let mut joined = kept_lines.join("\n");
+        joined.push('\n');
+        joined
+    };
+    CodeBuddyConfig::parse_toml(&updated)?;
+    Ok((updated, removed))
+}
+
+/// Reads `path` (creating it if absent), appends a validated `[hosts.<id>]` entry, and writes atomically (`0o600`, `sync_all`, `rename`).
+pub fn add_remote_host_to_config_path(
+    path: &Path,
+    host: &RemoteHostConfig,
+) -> Result<(), HostConfigError> {
+    host.validate()?;
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            return Err(HostConfigError::Io {
+                path: path.display().to_string(),
+                message: err.to_string(),
+            });
+        }
+    };
+    let updated = add_remote_host_to_toml(&existing, host)?;
+    write_text_file_atomic(path, &updated).map_err(|(context, err)| HostConfigError::Io {
+        path: path.display().to_string(),
+        message: format!("{context}: {err}"),
+    })
+}
+
+/// Reads `path`, removes the remote Host matching `host_id` while preserving all other sections, and writes atomically if changed (`PROG-074`).
+pub fn remove_remote_host_from_config_path(
+    path: &Path,
+    host_id: &HostId,
+) -> Result<bool, HostConfigError> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(HostConfigError::Io {
+                path: path.display().to_string(),
+                message: err.to_string(),
+            });
+        }
+    };
+    let (updated, removed) = remove_remote_host_from_toml(&existing, host_id)?;
+    if removed {
+        write_text_file_atomic(path, &updated).map_err(|(context, err)| HostConfigError::Io {
+            path: path.display().to_string(),
+            message: format!("{context}: {err}"),
+        })?;
+    }
+    Ok(removed)
 }

@@ -197,6 +197,47 @@ where
         self.controller.register_host(host)
     }
 
+    /// Unregisters a remote SSH Host, detaching local controller/runtime state for any Sessions on that Host
+    /// without invoking `SessionBackend::close_session` so remote `tmux` panes stay alive.
+    pub fn unregister_remote_host(
+        &mut self,
+        host_id: &HostId,
+    ) -> Result<Vec<SessionId>, CoreError> {
+        if host_id == &self.local_host_id {
+            return Err(CoreError::backend(
+                "unregister host",
+                format!("cannot remove local host: {host_id}"),
+            ));
+        }
+        let target_host = self
+            .controller
+            .hosts()
+            .iter()
+            .find(|host| &host.id == host_id)
+            .ok_or_else(|| CoreError::UnknownHost(host_id.clone()))?;
+        if !matches!(target_host.kind, crate::domain::HostKind::RemoteSsh { .. }) {
+            return Err(CoreError::backend(
+                "unregister host",
+                format!("cannot remove non-remote host: {host_id}"),
+            ));
+        }
+        let detached_session_ids: Vec<SessionId> = self
+            .controller
+            .sessions()
+            .iter()
+            .filter(|session| &session.host_id == host_id)
+            .map(|session| session.id)
+            .collect();
+        for &session_id in &detached_session_ids {
+            self.controller.close_session(session_id)?;
+            self.remove_session_local_state(session_id);
+        }
+        self.controller.unregister_host(host_id)?;
+        self.cancel_pending_prompt_edits();
+        self.reconcile_all_focus_deferred();
+        Ok(detached_session_ids)
+    }
+
     /// Adopts an already-running local or remote `tmux` Session, registers its `SessionStateDetector`, and preserves active focus.
     pub fn adopt_session(
         &mut self,
@@ -296,9 +337,8 @@ where
         self.spawn_session(&host_id, title, None, Vec::new(), working_directory)
     }
 
-    /// Closes a Session cleanly across controller, PTY backend, detector, and terminal engine.
-    pub fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
-        self.controller.close_session(session_id)?;
+    /// Drops all per-Session runtime state maps for `session_id` (`RULE-027`).
+    fn remove_session_local_state(&mut self, session_id: SessionId) {
         self.terminals.remove(&session_id);
         self.detectors.remove(&session_id);
         self.agent_detectors.remove(&session_id);
@@ -315,6 +355,12 @@ where
         self.artifact_dirty_sessions.remove(&session_id);
         self.idle_shell_sessions.remove(&session_id);
         self.last_foreground_job_active.remove(&session_id);
+    }
+
+    /// Closes a Session cleanly across controller, PTY backend, detector, and terminal engine.
+    pub fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
+        self.controller.close_session(session_id)?;
+        self.remove_session_local_state(session_id);
         self.cancel_pending_prompt_edits();
         let close_result = match self.session_backend.close_session(session_id) {
             Ok(()) | Err(CoreError::UnknownSession(_)) => Ok(()),

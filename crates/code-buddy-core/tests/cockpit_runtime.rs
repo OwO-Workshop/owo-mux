@@ -1229,3 +1229,44 @@ fn runtime_osc7501_deferred_subagent_completion_survives_pty_output_and_foregrou
     );
     Ok(())
 }
+
+#[test]
+fn runtime_unregister_remote_host_detaches_sessions_without_killing_backend_panes()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let mini_id = HostId::new("mini");
+    runtime.register_host(Host::remote_ssh(mini_id.clone(), "Mac Mini", "mini"))?;
+
+    let local_session = runtime.spawn_local_session("local".into(), None)?;
+    let remote_session =
+        runtime.spawn_session(&mini_id, "remote".into(), None, Vec::new(), None)?;
+    assert_eq!(
+        runtime.controller().active_session_id(),
+        Some(remote_session)
+    );
+
+    assert!(matches!(
+        runtime.unregister_remote_host(&HostId::new("mbp")),
+        Err(CoreError::BackendFailure { context, .. }) if context == "unregister host"
+    ));
+    assert_eq!(
+        runtime.unregister_remote_host(&HostId::new("missing")),
+        Err(CoreError::UnknownHost(HostId::new("missing")))
+    );
+
+    let detached = runtime.unregister_remote_host(&mini_id)?;
+    assert_eq!(detached, vec![remote_session]);
+    assert_eq!(runtime.controller().hosts().len(), 1);
+    assert_eq!(runtime.controller().sessions().len(), 1);
+    assert_eq!(
+        runtime.controller().active_session_id(),
+        Some(local_session)
+    );
+    assert!(
+        runtime
+            .session_backend()
+            .spawn_config(remote_session)
+            .is_some()
+    );
+    Ok(())
+}

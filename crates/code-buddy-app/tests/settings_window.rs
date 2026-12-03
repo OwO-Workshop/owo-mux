@@ -1,13 +1,14 @@
 use code_buddy_app::settings_window::{
-    ATTENTION_COLOR_SWATCHES, SETTINGS_PREVIEW_MAX_ICONS, SETTINGS_WINDOW_HEIGHT_PX,
-    SETTINGS_WINDOW_WIDTH_PX, SettingsWindowKeyAction, apply_startup_app_settings,
-    pack_preview_strip, resolve_settings_window_key,
+    ATTENTION_COLOR_SWATCHES, AddRemoteHostField, AddRemoteHostFormState,
+    SETTINGS_PREVIEW_MAX_ICONS, SETTINGS_WINDOW_HEIGHT_PX, SETTINGS_WINDOW_WIDTH_PX,
+    SettingsWindowKeyAction, apply_startup_app_settings, pack_preview_strip,
+    resolve_settings_window_key,
 };
 use code_buddy_app::{APP_DISPLAY_NAME, SETTINGS_WINDOW_TITLE, build_app_menus};
 use code_buddy_core::{
-    AppSettings, BuddyIconId, BuddyStateController, CockpitRuntime, DefaultSidebarMode, Host,
-    HostId, IconPackId, KeyModifiers, PanelSlot, SimSessionBackend, SimTerminalBackend,
-    StandardBuddy, TerminalSize, ThemeColors, ThemePreset,
+    AppSettings, BuddyIconId, BuddyStateController, CockpitRuntime, DEFAULT_TMUX_SESSION_NAME,
+    DefaultSidebarMode, Host, HostId, IconPackId, KeyModifiers, PanelSlot, SimSessionBackend,
+    SimTerminalBackend, StandardBuddy, TerminalSize, ThemeColors, ThemePreset,
 };
 use gpui::{MenuItem, SystemMenuType};
 
@@ -179,6 +180,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         show_inline_buddies: false,
         default_sidebar_mode: DefaultSidebarMode::Condensed,
         terminal_font_size_px: 16,
+        dangerously_skip_permissions: false,
     };
     let (preset, colors) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &custom_settings)?;
@@ -208,6 +210,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         show_inline_buddies: true,
         default_sidebar_mode: DefaultSidebarMode::Expanded,
         terminal_font_size_px: 13,
+        dangerously_skip_permissions: true,
     };
     let (preset2, colors2) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &expanded_settings)?;
@@ -245,5 +248,77 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
     buddies.clear_all_sprite_overrides();
     assert!(!buddies.has_sprite_override(session_id));
     assert_eq!(buddies.note_override(session_id), Some("ship #107"));
+    Ok(())
+}
+
+#[test]
+fn add_remote_host_form_state_edits_cycles_fields_and_builds_validated_config() -> TestResult {
+    let mut form = AddRemoteHostFormState::new();
+    assert_eq!(form.active_field(), AddRemoteHostField::HostId);
+
+    assert!(form.build_remote_host_config().is_err());
+
+    form.insert_text("mini");
+    assert_eq!(form.field_value(AddRemoteHostField::HostId), "mini");
+
+    form.focus_next_field();
+    assert_eq!(form.active_field(), AddRemoteHostField::Label);
+    form.insert_text("Mac Mini");
+
+    form.focus_next_field();
+    assert_eq!(form.active_field(), AddRemoteHostField::SshAlias);
+    form.insert_text("mini-ssh");
+
+    form.focus_next_field();
+    assert_eq!(form.active_field(), AddRemoteHostField::TmuxSession);
+    form.insert_text("work-mux");
+
+    form.focus_next_field();
+    assert_eq!(
+        form.active_field(),
+        AddRemoteHostField::DefaultWorkingDirectory
+    );
+    form.insert_text("/Volumes/Tabletop/Office");
+
+    form.focus_next_field();
+    assert_eq!(form.active_field(), AddRemoteHostField::HostId);
+    form.focus_previous_field();
+    assert_eq!(
+        form.active_field(),
+        AddRemoteHostField::DefaultWorkingDirectory
+    );
+
+    let cfg = form.build_remote_host_config()?;
+    assert_eq!(cfg.id, HostId::new("mini"));
+    assert_eq!(cfg.label, "Mac Mini");
+    assert_eq!(cfg.ssh_alias, "mini-ssh");
+    assert_eq!(cfg.tmux_session, "work-mux");
+    assert_eq!(
+        cfg.default_working_directory.as_deref(),
+        Some("/Volumes/Tabletop/Office")
+    );
+
+    let mut minimal = AddRemoteHostFormState::new();
+    minimal.set_active_field(AddRemoteHostField::HostId);
+    minimal.insert_text("studio");
+    minimal.set_active_field(AddRemoteHostField::SshAlias);
+    minimal.insert_text("studio");
+    let minimal_cfg = minimal.build_remote_host_config()?;
+    assert_eq!(minimal_cfg.id, HostId::new("studio"));
+    assert_eq!(minimal_cfg.label, "studio");
+    assert_eq!(minimal_cfg.ssh_alias, "studio");
+    assert_eq!(minimal_cfg.tmux_session, DEFAULT_TMUX_SESSION_NAME);
+    assert_eq!(minimal_cfg.default_working_directory, None);
+
+    minimal.set_active_field(AddRemoteHostField::SshAlias);
+    minimal.backspace();
+    assert_eq!(minimal.field_value(AddRemoteHostField::SshAlias), "studi");
+    minimal.clear_active_field();
+    assert_eq!(minimal.field_value(AddRemoteHostField::SshAlias), "");
+    assert!(minimal.build_remote_host_config().is_err());
+
+    minimal.insert_text("-oProxyCommand=bad");
+    assert!(minimal.build_remote_host_config().is_err());
+
     Ok(())
 }

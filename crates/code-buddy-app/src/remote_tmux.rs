@@ -2990,6 +2990,14 @@ impl MultiHostSessionBackend {
         self.remotes.insert(host_id, backend);
     }
 
+    /// Removes and returns the remote SSH `tmux` backend for `host_id`, pruning its tracked session routes
+    /// so the caller can cleanly detach the worker off the UI thread without killing remote `tmux` panes.
+    pub fn remove_remote_host(&mut self, host_id: &HostId) -> Option<RemoteTmuxSessionBackend> {
+        let removed = self.remotes.remove(host_id)?;
+        self.session_hosts.retain(|_, owner| owner != host_id);
+        Some(removed)
+    }
+
     /// Idempotently detaches all local and remote `tmux -C` clients in parallel so sessions survive app exit without serializing timeouts.
     pub fn shutdown_all_tmux_clients(&mut self) {
         self.local.begin_shutdown_tmux();
