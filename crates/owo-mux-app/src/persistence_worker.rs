@@ -463,6 +463,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "intentionally triggers a writer panic to verify worker loop recovery"
+    )]
     fn panicking_writer_does_not_kill_worker_or_drop_subsequent_writes() -> Result<(), CoreError> {
         let recorded = Arc::new(Mutex::new(Vec::<(PathBuf, String)>::new()));
         let recorded_for_writer = Arc::clone(&recorded);

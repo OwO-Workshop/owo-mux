@@ -254,9 +254,7 @@ where
             }
         })
     {
-        eprintln!(
-            "owo-mux failed to spawn QoS fallback thread ({qos:?}): {err}; running inline"
-        );
+        eprintln!("owo-mux failed to spawn QoS fallback thread ({qos:?}): {err}; running inline");
         if let Some(work_fn) = lock_unpoisoned(&work_slot).take() {
             complete_qos_work(work_fn, &state);
         }
@@ -636,6 +634,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "intentionally triggers a panic to verify catch_unwind containment across FFI"
+    )]
     fn spawn_on_qos_queue_contains_panics_across_ffi_for_awaited_and_detached_tasks()
     -> Result<(), CoreError> {
         let awaited = catch_unwind(AssertUnwindSafe(|| {
@@ -664,7 +666,8 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
 
-        let after_panic = block_on_qos_future(spawn_on_qos_queue(ThreadQosClass::Utility, || 42u32));
+        let after_panic =
+            block_on_qos_future(spawn_on_qos_queue(ThreadQosClass::Utility, || 42u32));
         assert_eq!(after_panic, 42);
         Ok(())
     }
