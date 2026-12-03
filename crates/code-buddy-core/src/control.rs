@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::ambient::{AmbientPreset, AmbientSliverState};
 use crate::artifact_discovery::DiscoveredArtifact;
 #[cfg(any(test, feature = "sim"))]
 use crate::artifacts::ArtifactResolver;
@@ -22,7 +23,7 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::host_config::{CodeBuddyConfig, parse_toml_string, strip_toml_comment};
-use crate::icon_packs::BuddyIconId;
+use crate::icon_packs::{BuddyIconId, IconPackId};
 use crate::input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
 use crate::json::{JsonValue, decode_base64, parse_json};
 use crate::power::KeepAliveSummary;
@@ -32,10 +33,17 @@ use crate::runtime::CockpitRuntime;
 use crate::session_backend::SessionBackend;
 #[cfg(any(test, feature = "sim"))]
 use crate::session_backend::SimSessionBackend;
+use crate::session_persistence::SidebarMode;
+use crate::settings::{
+    AppSettings, DefaultSidebarMode, MAX_TERMINAL_FONT_SIZE_PX, MIN_TERMINAL_FONT_SIZE_PX,
+    clamp_terminal_font_size_px,
+};
 use crate::terminal::TerminalBackend;
 #[cfg(any(test, feature = "sim"))]
 use crate::terminal::{SimTerminalBackend, TerminalSize};
-use crate::theme::{ThemeColors, ThemeOverrides, ThemePreset};
+use crate::theme::{
+    ThemeColors, ThemeOverrides, ThemePreset, format_hex_rgb_color, parse_hex_rgb_color,
+};
 #[cfg(any(test, feature = "sim"))]
 use crate::tickets::{
     DEFAULT_DISPATCH_AGENT, DEFAULT_DISPATCH_HOST, DispatchRequest, TicketRecord, group_tickets,
@@ -274,6 +282,7 @@ impl CapabilityTier {
 pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
     match tool_name {
         "get_state"
+        | "get_settings"
         | "list_panels"
         | "get_keep_alive_status"
         | "list_sessions"
@@ -284,7 +293,9 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "activate"
         | "list_tickets"
         | "focus_ticket" => Some(CapabilityTier::Read),
-        "toggle_panel"
+        "update_settings"
+        | "navigate_ui"
+        | "toggle_panel"
         | "reset_layout"
         | "open_artifact"
         | "close_artifact"
@@ -308,6 +319,7 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "cancel_ticket_launcher"
         | "send_keys"
         | "read_terminal"
+        | "capture_screenshot"
         | "quit" => Some(CapabilityTier::Orchestrate),
         _ => None,
     }
@@ -985,11 +997,276 @@ pub fn parse_terminal_key_name(raw: &str) -> Result<TerminalKeyInput, ControlErr
     Ok(input)
 }
 
-/// Strongly-typed control command covering all 36 Code Buddy control/MCP tools.
+/// Requested mutation to the custom Needs-Attention highlight color in `update_settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionColorUpdate {
+    /// Clears any custom override so the active Theme Preset's default `status_attention` applies.
+    Default,
+    /// Applies an explicit `0xRRGGBB` highlight color override.
+    Color(u32),
+}
+
+impl AttentionColorUpdate {
+    /// Converts this update into the `Option<u32>` stored in `AppSettings::attention_color`.
+    pub const fn to_option(self) -> Option<u32> {
+        match self {
+            Self::Default => None,
+            Self::Color(rgb) => Some(rgb),
+        }
+    }
+
+    /// Formats this update as its canonical wire string (`"default"` or `"#RRGGBB"`).
+    pub fn to_wire_string(self) -> String {
+        match self {
+            Self::Default => "default".into(),
+            Self::Color(rgb) => format_hex_rgb_color(rgb),
+        }
+    }
+}
+
+/// Parses a Needs-Attention color specification (`#RRGGBB`, named swatch, or `"default"`) (`RULE-027`).
+pub fn parse_attention_color_spec(
+    tool: &str,
+    raw: &str,
+) -> Result<AttentionColorUpdate, ControlError> {
+    let trimmed = raw.trim();
+    if let Some(rgb) = parse_hex_rgb_color(trimmed) {
+        return Ok(AttentionColorUpdate::Color(rgb));
+    }
+    let normalized = trimmed.to_ascii_lowercase().replace(['_', ' '], "-");
+    match normalized.as_str() {
+        "default" | "palette-default" | "none" => Ok(AttentionColorUpdate::Default),
+        "amber" => Ok(AttentionColorUpdate::Color(0xFBBF24)),
+        "cyan" => Ok(AttentionColorUpdate::Color(0x22D3EE)),
+        "violet" => Ok(AttentionColorUpdate::Color(0xA78BFA)),
+        "emerald" => Ok(AttentionColorUpdate::Color(0x34D399)),
+        "coral" => Ok(AttentionColorUpdate::Color(0xFF7A59)),
+        "crisp-white" | "white" => Ok(AttentionColorUpdate::Color(0xF5F5F5)),
+        "crisp-ink" | "ink" => Ok(AttentionColorUpdate::Color(0x18181B)),
+        _ => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!(
+                "invalid attention_color `{raw}` (expected #RRGGBB, default, amber, cyan, violet, emerald, coral, crisp-white, or crisp-ink)"
+            ),
+        }),
+    }
+}
+
+/// Parses an `AmbientPreset` wire name (`aurora_drift`, `liquid_plasma`, `breathing_moire`, `lava_flow`), normalizing hyphens and spaces (`RULE-027`).
+pub fn parse_ambient_preset_arg(tool: &str, raw: &str) -> Result<AmbientPreset, ControlError> {
+    let normalized = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    AmbientPreset::from_slug(&normalized).ok_or_else(|| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: format!(
+            "unknown ambient preset `{raw}` (expected aurora_drift, liquid_plasma, breathing_moire, or lava_flow)"
+        ),
+    })
+}
+
+/// Parses a strict `DefaultSidebarMode` argument (`expanded` or `condensed`) (`RULE-027`).
+pub fn parse_default_sidebar_mode_arg(
+    tool: &str,
+    raw: &str,
+) -> Result<DefaultSidebarMode, ControlError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "expanded" => Ok(DefaultSidebarMode::Expanded),
+        "condensed" => Ok(DefaultSidebarMode::Condensed),
+        _ => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("unknown sidebar mode `{raw}` (expected expanded or condensed)"),
+        }),
+    }
+}
+
+/// Parses a strict live `SidebarMode` argument (`expanded` or `condensed`) (`RULE-027`).
+pub fn parse_sidebar_mode_arg(tool: &str, raw: &str) -> Result<SidebarMode, ControlError> {
+    parse_default_sidebar_mode_arg(tool, raw).map(DefaultSidebarMode::to_sidebar_mode)
+}
+
+/// Parses a right-drawer tab argument (`tickets` or `artifacts`/`artifact`) (`RULE-027`).
+pub fn parse_right_drawer_tab_arg(tool: &str, raw: &str) -> Result<RightDrawerTab, ControlError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tickets" => Ok(RightDrawerTab::Tickets),
+        "artifact" | "artifacts" => Ok(RightDrawerTab::Artifact),
+        _ => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("unknown right drawer tab `{raw}` (expected tickets or artifacts)"),
+        }),
+    }
+}
+
+/// Validates a numeric terminal font size in `9.0..=28.0` logical pixels and rounds to `u8` (`RULE-027`, `PROG-064`).
+pub fn parse_terminal_font_size_f64(tool: &str, value: f64) -> Result<u8, ControlError> {
+    let min = f64::from(MIN_TERMINAL_FONT_SIZE_PX);
+    let max = f64::from(MAX_TERMINAL_FONT_SIZE_PX);
+    if !value.is_finite() || value < min || value > max {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!(
+                "terminal_font_size_px must be within {MIN_TERMINAL_FONT_SIZE_PX}..={MAX_TERMINAL_FONT_SIZE_PX}, got `{value}`"
+            ),
+        });
+    }
+    Ok(clamp_terminal_font_size_px(value.round() as u8))
+}
+
+/// Strongly-typed UI navigation directive executed by `navigate_ui` (`code-buddy ctl ui ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiNavigationTarget {
+    /// Open or close the native macOS Settings window.
+    Settings {
+        /// `true` to open/focus Settings, `false` to close it.
+        open: bool,
+    },
+    /// Open or close the 4-column Tickets Kanban board zoom modal.
+    Kanban {
+        /// `true` to open Kanban, `false` to close it.
+        open: bool,
+    },
+    /// Open (targeting `ticket_id`) or close the Ticket Detail zoom modal.
+    TicketDetail {
+        /// `true` to open Ticket Detail, `false` to close it.
+        open: bool,
+        /// Target Ticket ID when `open` is `true`.
+        ticket_id: Option<TicketId>,
+    },
+    /// Open (with optional initial `query`) or close the Cmd+K Command Palette modal.
+    CommandPalette {
+        /// `true` to open Command Palette, `false` to close it.
+        open: bool,
+        /// Optional initial search query prefilled when opening.
+        query: Option<String>,
+    },
+    /// Open (targeting optional `session_id`, defaulting to active Session) or close the Buddy Character Picker popover.
+    IconPicker {
+        /// `true` to open the Buddy icon picker, `false` to close it.
+        open: bool,
+        /// Optional target Session ID when opening.
+        session_id: Option<SessionId>,
+    },
+    /// Open or close the floating Ambient Style Picker popover beneath the ambient bar.
+    AmbientPicker {
+        /// `true` to open the ambient style picker (showing the bar if hidden), `false` to close it.
+        open: bool,
+    },
+    /// Switch the Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
+    SidebarMode(SidebarMode),
+    /// Open the unified right drawer on `Tickets` or `Artifact` (`artifacts`).
+    RightTab(RightDrawerTab),
+}
+
+impl UiNavigationTarget {
+    /// Returns the canonical snake_case target identifier for wire serialization.
+    pub const fn target_wire_name(&self) -> &'static str {
+        match self {
+            Self::Settings { .. } => "settings",
+            Self::Kanban { .. } => "kanban",
+            Self::TicketDetail { .. } => "ticket_detail",
+            Self::CommandPalette { .. } => "command_palette",
+            Self::IconPicker { .. } => "icon_picker",
+            Self::AmbientPicker { .. } => "ambient_picker",
+            Self::SidebarMode(_) => "sidebar_mode",
+            Self::RightTab(_) => "right_tab",
+        }
+    }
+
+    /// Returns the canonical action wire identifier (`open`, `close`, `expanded`, `condensed`, `tickets`, `artifacts`).
+    pub const fn action_wire_name(&self) -> &'static str {
+        match self {
+            Self::Settings { open }
+            | Self::Kanban { open }
+            | Self::TicketDetail { open, .. }
+            | Self::CommandPalette { open, .. }
+            | Self::IconPicker { open, .. }
+            | Self::AmbientPicker { open } => {
+                if *open {
+                    "open"
+                } else {
+                    "close"
+                }
+            }
+            Self::SidebarMode(SidebarMode::Expanded) => "expanded",
+            Self::SidebarMode(SidebarMode::Condensed) => "condensed",
+            Self::RightTab(RightDrawerTab::Tickets) => "tickets",
+            Self::RightTab(RightDrawerTab::Artifact) => "artifacts",
+        }
+    }
+}
+
+/// Target Code Buddy macOS window captured by `capture_screenshot` (`code-buddy ctl screenshot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenshotWindow {
+    /// Primary Code Buddy cockpit window (`CockpitShell`).
+    #[default]
+    Main,
+    /// Native macOS Settings window (`SettingsWindow`).
+    Settings,
+}
+
+impl ScreenshotWindow {
+    /// Parses a case-insensitive screenshot target window (`main` or `settings`).
+    pub fn parse(tool: &str, raw: &str) -> Result<Self, ControlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "main" | "cockpit" => Ok(Self::Main),
+            "settings" => Ok(Self::Settings),
+            _ => Err(ControlError::InvalidParams {
+                tool: tool.into(),
+                message: format!("unknown screenshot window `{raw}` (expected main or settings)"),
+            }),
+        }
+    }
+
+    /// Returns the canonical lowercase wire identifier (`"main"` or `"settings"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Settings => "settings",
+        }
+    }
+}
+
+/// Strongly-typed control command covering all 40 Code Buddy control/MCP tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlCommand {
-    /// Reads the complete live cockpit state snapshot (Hosts, Sessions, Panels, Layout, Theme, Keep Alive, Artifacts, Tickets, Dispatch Launcher, and `last_error`).
+    /// Reads the complete live cockpit state snapshot (Hosts, Sessions, Panels, Layout, Theme, Settings, UI overlays, Windows, Keep Alive, Artifacts, Tickets, Dispatch Launcher, and `last_error`).
     GetState,
+    /// Reads all live `AppSettings` and ambient bar preferences alongside per-Session Buddy override count.
+    GetSettings,
+    /// Updates and persists one or more `AppSettings` or ambient bar preferences live across all windows.
+    UpdateSettings {
+        /// Optional Theme Preset update.
+        theme_preset: Option<ThemePreset>,
+        /// Optional custom Needs-Attention highlight color update (explicit RGB or reset to palette default).
+        attention_color: Option<AttentionColorUpdate>,
+        /// Optional workspace-wide Buddy Icon Pack update.
+        icon_pack: Option<IconPackId>,
+        /// When `true`, clears all per-Session Buddy sprite overrides so every Session uses the active Icon Pack.
+        apply_to_all: bool,
+        /// Optional inline Sidebar Buddy sprite visibility update.
+        show_inline_buddies: Option<bool>,
+        /// Optional persisted default Left Sessions Sidebar mode (`Expanded` or `Condensed`).
+        default_sidebar_mode: Option<DefaultSidebarMode>,
+        /// Optional terminal monospace font size in logical pixels (`9..=28`).
+        terminal_font_size_px: Option<u8>,
+        /// Optional top-middle ambient visualization bar visibility.
+        ambient_visible: Option<bool>,
+        /// Optional ambient visualization preset selection.
+        ambient_preset: Option<AmbientPreset>,
+    },
+    /// Navigates cockpit UI overlays, modals, popovers, Sidebar mode, right-drawer tab, or Settings window.
+    NavigateUi {
+        /// Validated UI navigation target and action.
+        target: UiNavigationTarget,
+    },
+    /// Captures a PNG screenshot of the main cockpit or Settings macOS window client-side via `screencapture -l <window_id>`.
+    CaptureScreenshot {
+        /// Target macOS window (`Main` or `Settings`).
+        window: ScreenshotWindow,
+        /// When `true` and targeting `Settings` while closed, opens Settings before capturing.
+        open: bool,
+        /// Optional explicit output PNG path (defaults under `/Volumes/Tabletop/.tmp/code-buddy-screenshots/` when mounted).
+        output: Option<String>,
+    },
     /// Lists all 5 built-in Panel slots and any registered WASM Panels with visibility metadata.
     ListPanels,
     /// Toggles visibility of a single built-in Panel slot (`sidebar`, `buddies_sliver`, `tickets`, `artifact`).
@@ -1194,6 +1471,7 @@ impl ControlCommand {
     pub const fn tier(&self) -> CapabilityTier {
         match self {
             Self::GetState
+            | Self::GetSettings
             | Self::ListPanels
             | Self::GetKeepAliveStatus
             | Self::ListSessions { .. }
@@ -1204,7 +1482,9 @@ impl ControlCommand {
             | Self::Activate
             | Self::ListTickets { .. }
             | Self::FocusTicket { .. } => CapabilityTier::Read,
-            Self::TogglePanel { .. }
+            Self::UpdateSettings { .. }
+            | Self::NavigateUi { .. }
+            | Self::TogglePanel { .. }
             | Self::ResetLayout
             | Self::OpenArtifact { .. }
             | Self::CloseArtifact
@@ -1227,6 +1507,7 @@ impl ControlCommand {
             | Self::CancelTicketLauncher
             | Self::SendKeys { .. }
             | Self::ReadTerminal { .. }
+            | Self::CaptureScreenshot { .. }
             | Self::Quit => CapabilityTier::Orchestrate,
         }
     }
@@ -1235,6 +1516,10 @@ impl ControlCommand {
     pub const fn tool_name(&self) -> &'static str {
         match self {
             Self::GetState => "get_state",
+            Self::GetSettings => "get_settings",
+            Self::UpdateSettings { .. } => "update_settings",
+            Self::NavigateUi { .. } => "navigate_ui",
+            Self::CaptureScreenshot { .. } => "capture_screenshot",
             Self::ListPanels => "list_panels",
             Self::TogglePanel { .. } => "toggle_panel",
             Self::ResetLayout => "reset_layout",
@@ -1290,6 +1575,307 @@ impl ControlCommand {
             "get_state" => {
                 reject_unknown_keys(name, args, &[])?;
                 Ok(Self::GetState)
+            }
+            "get_settings" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::GetSettings)
+            }
+            "update_settings" => {
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &[
+                        "theme_preset",
+                        "attention_color",
+                        "icon_pack",
+                        "apply_to_all",
+                        "show_inline_buddies",
+                        "default_sidebar_mode",
+                        "terminal_font_size_px",
+                        "ambient_visible",
+                        "ambient_preset",
+                    ],
+                )?;
+                let theme_preset = optional_non_empty_string(name, args, "theme_preset")?
+                    .map(|raw| {
+                        ThemePreset::parse(&raw).map_err(|err| ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: err.to_string(),
+                        })
+                    })
+                    .transpose()?;
+                let attention_color = match args.get("attention_color") {
+                    None => None,
+                    Some(JsonValue::Null) => Some(AttentionColorUpdate::Default),
+                    Some(JsonValue::String(raw)) => Some(parse_attention_color_spec(name, raw)?),
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message:
+                                "`attention_color` must be a #RRGGBB/swatch/default string or null"
+                                    .into(),
+                        });
+                    }
+                };
+                let icon_pack = optional_non_empty_string(name, args, "icon_pack")?
+                    .map(|raw| {
+                        IconPackId::parse(&raw).map_err(|err| ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: err.to_string(),
+                        })
+                    })
+                    .transpose()?;
+                let apply_to_all = optional_bool(name, args, "apply_to_all")?.unwrap_or(false);
+                let show_inline_buddies = optional_bool(name, args, "show_inline_buddies")?;
+                let default_sidebar_mode =
+                    optional_non_empty_string(name, args, "default_sidebar_mode")?
+                        .map(|raw| parse_default_sidebar_mode_arg(name, &raw))
+                        .transpose()?;
+                let terminal_font_size_px = match args.get("terminal_font_size_px") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Integer(num)) => {
+                        Some(parse_terminal_font_size_f64(name, *num as f64)?)
+                    }
+                    Some(JsonValue::Float(num)) => Some(parse_terminal_font_size_f64(name, *num)?),
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`terminal_font_size_px` must be a number in 9..=28".into(),
+                        });
+                    }
+                };
+                let ambient_visible = optional_bool(name, args, "ambient_visible")?;
+                let ambient_preset = optional_non_empty_string(name, args, "ambient_preset")?
+                    .map(|raw| parse_ambient_preset_arg(name, &raw))
+                    .transpose()?;
+
+                if theme_preset.is_none()
+                    && attention_color.is_none()
+                    && icon_pack.is_none()
+                    && !apply_to_all
+                    && show_inline_buddies.is_none()
+                    && default_sidebar_mode.is_none()
+                    && terminal_font_size_px.is_none()
+                    && ambient_visible.is_none()
+                    && ambient_preset.is_none()
+                {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: "specify at least one setting field to update".into(),
+                    });
+                }
+
+                Ok(Self::UpdateSettings {
+                    theme_preset,
+                    attention_color,
+                    icon_pack,
+                    apply_to_all,
+                    show_inline_buddies,
+                    default_sidebar_mode,
+                    terminal_font_size_px,
+                    ambient_visible,
+                    ambient_preset,
+                })
+            }
+            "navigate_ui" => {
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &["target", "action", "ticket_id", "query", "session_id"],
+                )?;
+                let raw_target = require_non_empty_string(name, args, "target")?;
+                let raw_action = require_non_empty_string(name, args, "action")?;
+                let normalized_target = raw_target.to_ascii_lowercase().replace('-', "_");
+                let normalized_action = raw_action.to_ascii_lowercase();
+                let has_ticket_id =
+                    matches!(args.get("ticket_id"), Some(v) if !matches!(v, JsonValue::Null));
+                let has_query =
+                    matches!(args.get("query"), Some(v) if !matches!(v, JsonValue::Null));
+                let has_session_id =
+                    matches!(args.get("session_id"), Some(v) if !matches!(v, JsonValue::Null));
+
+                let parse_open_close = |action: &str| -> Result<bool, ControlError> {
+                    match action {
+                        "open" => Ok(true),
+                        "close" => Ok(false),
+                        _ => Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: format!(
+                                "invalid action `{raw_action}` for `{normalized_target}` (expected `open` or `close`)"
+                            ),
+                        }),
+                    }
+                };
+
+                let target = match normalized_target.as_str() {
+                    "settings" => {
+                        if has_ticket_id || has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`settings` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                            });
+                        }
+                        UiNavigationTarget::Settings {
+                            open: parse_open_close(&normalized_action)?,
+                        }
+                    }
+                    "kanban" => {
+                        if has_ticket_id || has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message:
+                                    "`kanban` does not accept `ticket_id`, `query`, or `session_id`"
+                                        .into(),
+                            });
+                        }
+                        UiNavigationTarget::Kanban {
+                            open: parse_open_close(&normalized_action)?,
+                        }
+                    }
+                    "ticket_detail" => {
+                        if has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`ticket_detail` does not accept `query` or `session_id`"
+                                    .into(),
+                            });
+                        }
+                        let open = parse_open_close(&normalized_action)?;
+                        let ticket_id = if open {
+                            Some(TicketId::new(require_non_empty_string(
+                                name,
+                                args,
+                                "ticket_id",
+                            )?))
+                        } else {
+                            if has_ticket_id {
+                                return Err(ControlError::InvalidParams {
+                                    tool: name.into(),
+                                    message:
+                                        "`ticket_id` is only valid when opening `ticket_detail`"
+                                            .into(),
+                                });
+                            }
+                            None
+                        };
+                        UiNavigationTarget::TicketDetail { open, ticket_id }
+                    }
+                    "command_palette" => {
+                        if has_ticket_id || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message:
+                                    "`command_palette` does not accept `ticket_id` or `session_id`"
+                                        .into(),
+                            });
+                        }
+                        let open = parse_open_close(&normalized_action)?;
+                        let query = if open {
+                            match args.get("query") {
+                                None | Some(JsonValue::Null) => None,
+                                Some(JsonValue::String(text)) => Some(text.clone()),
+                                Some(_) => {
+                                    return Err(ControlError::InvalidParams {
+                                        tool: name.into(),
+                                        message: "field `query` must be a string".into(),
+                                    });
+                                }
+                            }
+                        } else {
+                            if has_query {
+                                return Err(ControlError::InvalidParams {
+                                    tool: name.into(),
+                                    message: "`query` is only valid when opening `command_palette`"
+                                        .into(),
+                                });
+                            }
+                            None
+                        };
+                        UiNavigationTarget::CommandPalette { open, query }
+                    }
+                    "icon_picker" => {
+                        if has_ticket_id || has_query {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`icon_picker` does not accept `ticket_id` or `query`"
+                                    .into(),
+                            });
+                        }
+                        let open = parse_open_close(&normalized_action)?;
+                        let session_id = if open {
+                            optional_session_id(name, args)?
+                        } else {
+                            if has_session_id {
+                                return Err(ControlError::InvalidParams {
+                                    tool: name.into(),
+                                    message:
+                                        "`session_id` is only valid when opening `icon_picker`"
+                                            .into(),
+                                });
+                            }
+                            None
+                        };
+                        UiNavigationTarget::IconPicker { open, session_id }
+                    }
+                    "ambient_picker" => {
+                        if has_ticket_id || has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`ambient_picker` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                            });
+                        }
+                        UiNavigationTarget::AmbientPicker {
+                            open: parse_open_close(&normalized_action)?,
+                        }
+                    }
+                    "sidebar_mode" => {
+                        if has_ticket_id || has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`sidebar_mode` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                            });
+                        }
+                        UiNavigationTarget::SidebarMode(parse_sidebar_mode_arg(
+                            name,
+                            &normalized_action,
+                        )?)
+                    }
+                    "right_tab" => {
+                        if has_ticket_id || has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`right_tab` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                            });
+                        }
+                        UiNavigationTarget::RightTab(parse_right_drawer_tab_arg(
+                            name,
+                            &normalized_action,
+                        )?)
+                    }
+                    _ => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: format!(
+                                "unknown UI navigation target `{raw_target}` (expected settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, sidebar_mode, or right_tab)"
+                            ),
+                        });
+                    }
+                };
+                Ok(Self::NavigateUi { target })
+            }
+            "capture_screenshot" => {
+                reject_unknown_keys(name, args, &["window", "open", "output"])?;
+                let window = optional_non_empty_string(name, args, "window")?
+                    .map(|raw| ScreenshotWindow::parse(name, &raw))
+                    .transpose()?
+                    .unwrap_or(ScreenshotWindow::Main);
+                let open = optional_bool(name, args, "open")?.unwrap_or(false);
+                let output = optional_non_empty_string(name, args, "output")?;
+                Ok(Self::CaptureScreenshot {
+                    window,
+                    open,
+                    output,
+                })
             }
             "list_panels" => {
                 reject_unknown_keys(name, args, &[])?;
@@ -1765,6 +2351,7 @@ impl ControlCommand {
         let mut map = BTreeMap::new();
         match self {
             Self::GetState
+            | Self::GetSettings
             | Self::ListPanels
             | Self::ResetLayout
             | Self::CloseArtifact
@@ -1772,6 +2359,103 @@ impl ControlCommand {
             | Self::ToggleKeepAlive
             | Self::ConfirmTicketLauncher
             | Self::CancelTicketLauncher => {}
+            Self::UpdateSettings {
+                theme_preset,
+                attention_color,
+                icon_pack,
+                apply_to_all,
+                show_inline_buddies,
+                default_sidebar_mode,
+                terminal_font_size_px,
+                ambient_visible,
+                ambient_preset,
+            } => {
+                if let Some(preset) = theme_preset {
+                    map.insert(
+                        "theme_preset".into(),
+                        JsonValue::String(preset.as_str().into()),
+                    );
+                }
+                if let Some(color) = attention_color {
+                    map.insert(
+                        "attention_color".into(),
+                        JsonValue::String(color.to_wire_string()),
+                    );
+                }
+                if let Some(pack) = icon_pack {
+                    map.insert("icon_pack".into(), JsonValue::String(pack.slug().into()));
+                }
+                if *apply_to_all {
+                    map.insert("apply_to_all".into(), JsonValue::Bool(true));
+                }
+                if let Some(show) = show_inline_buddies {
+                    map.insert("show_inline_buddies".into(), JsonValue::Bool(*show));
+                }
+                if let Some(mode) = default_sidebar_mode {
+                    map.insert(
+                        "default_sidebar_mode".into(),
+                        JsonValue::String(mode.slug().into()),
+                    );
+                }
+                if let Some(font_px) = terminal_font_size_px {
+                    map.insert(
+                        "terminal_font_size_px".into(),
+                        JsonValue::Integer(i64::from(*font_px)),
+                    );
+                }
+                if let Some(visible) = ambient_visible {
+                    map.insert("ambient_visible".into(), JsonValue::Bool(*visible));
+                }
+                if let Some(preset) = ambient_preset {
+                    map.insert(
+                        "ambient_preset".into(),
+                        JsonValue::String(preset.slug().into()),
+                    );
+                }
+            }
+            Self::NavigateUi { target } => {
+                map.insert(
+                    "target".into(),
+                    JsonValue::String(target.target_wire_name().into()),
+                );
+                map.insert(
+                    "action".into(),
+                    JsonValue::String(target.action_wire_name().into()),
+                );
+                match target {
+                    UiNavigationTarget::TicketDetail {
+                        ticket_id: Some(id),
+                        ..
+                    } => {
+                        map.insert("ticket_id".into(), JsonValue::String(id.as_str().into()));
+                    }
+                    UiNavigationTarget::CommandPalette {
+                        query: Some(text), ..
+                    } => {
+                        map.insert("query".into(), JsonValue::String(text.clone()));
+                    }
+                    UiNavigationTarget::IconPicker {
+                        session_id: Some(id),
+                        ..
+                    } => {
+                        map.insert("session_id".into(), session_id_to_json(*id));
+                    }
+                    _ => {}
+                }
+            }
+            Self::CaptureScreenshot {
+                window,
+                open,
+                output,
+            } => {
+                map.insert("window".into(), JsonValue::String(window.as_str().into()));
+                if *open {
+                    map.insert("open".into(), JsonValue::Bool(true));
+                }
+                if let Some(path) = output {
+                    map.insert("output".into(), JsonValue::String(path.clone()));
+                }
+            }
             Self::TogglePanel { slot } => {
                 map.insert("slot".into(), JsonValue::String(slot.as_str().into()));
             }
@@ -2564,6 +3248,202 @@ pub struct TicketsStateSnapshot {
     pub dispatch_launcher: DispatchLauncherSnapshot,
 }
 
+/// Pure-Rust snapshot of all live `AppSettings` and ambient bar preferences serialized by `get_settings`, `update_settings`, and `get_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsStateSnapshot {
+    /// Active cockpit Theme Preset.
+    pub theme_preset: ThemePreset,
+    /// Optional explicit Needs-Attention `0xRRGGBB` override (`None` = active palette default).
+    pub attention_color: Option<u32>,
+    /// Effective resolved `status_attention` RGB color (`attention_color` or active preset default).
+    pub effective_attention_color: u32,
+    /// Active workspace-wide Buddy Icon Pack.
+    pub icon_pack: IconPackId,
+    /// Whether inline Sidebar Buddy sprites are currently visible.
+    pub show_inline_buddies: bool,
+    /// Persisted preferred Left Sessions Sidebar mode (`Expanded` or `Condensed`).
+    pub default_sidebar_mode: DefaultSidebarMode,
+    /// Active terminal monospace font size in logical pixels (`9..=28`).
+    pub terminal_font_size_px: u8,
+    /// Whether the top-middle ambient visualization bar is currently visible.
+    pub ambient_visible: bool,
+    /// Currently selected slow ambient visualization preset.
+    pub ambient_preset: AmbientPreset,
+    /// Count of live Sessions carrying a per-Session Buddy sprite override.
+    pub session_override_count: usize,
+}
+
+impl Default for SettingsStateSnapshot {
+    fn default() -> Self {
+        let defaults = AppSettings::default();
+        let colors = ThemeColors::resolve(defaults.theme_preset, defaults.attention_color);
+        Self {
+            theme_preset: defaults.theme_preset,
+            attention_color: defaults.attention_color,
+            effective_attention_color: colors.status_attention,
+            icon_pack: defaults.icon_pack,
+            show_inline_buddies: defaults.show_inline_buddies,
+            default_sidebar_mode: defaults.default_sidebar_mode,
+            terminal_font_size_px: defaults.terminal_font_size_px,
+            ambient_visible: false,
+            ambient_preset: AmbientPreset::default(),
+            session_override_count: 0,
+        }
+    }
+}
+
+/// Live snapshot of cockpit UI overlays, modals, Sidebar mode, and right-drawer tab serialized in `get_state` and `navigate_ui`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UiStateSnapshot {
+    /// Whether the native macOS Settings window is currently open.
+    pub settings_open: bool,
+    /// Whether the 4-column Tickets Kanban board zoom modal is open/visible.
+    pub kanban_open: bool,
+    /// Canonical Ticket ID displayed inside the Ticket Detail zoom modal, if open.
+    pub ticket_detail_id: Option<TicketId>,
+    /// Whether the Cmd+K Command Palette modal is currently open.
+    pub command_palette_open: bool,
+    /// Whether the floating Buddy Character Picker popover is currently open.
+    pub icon_picker_open: bool,
+    /// Whether the floating Ambient Style Picker popover is currently open.
+    pub ambient_picker_open: bool,
+    /// Current live 2-state Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
+    pub sidebar_mode: SidebarMode,
+    /// Currently visible right-drawer tab (`Tickets` or `Artifact`), or `None` when collapsed.
+    pub right_tab: Option<RightDrawerTab>,
+}
+
+/// Live macOS `CGWindowID` metadata serialized under `windows` in `get_state` and `navigate_ui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WindowsStateSnapshot {
+    /// CoreGraphics `CGWindowID` (`NSWindow.windowNumber`) for the main `CockpitShell` window, if available.
+    pub main_window_id: Option<u32>,
+    /// CoreGraphics `CGWindowID` (`NSWindow.windowNumber`) for the native `SettingsWindow` while open.
+    pub settings_window_id: Option<u32>,
+}
+
+/// Shared serializer for `SettingsStateSnapshot` (`RULE-027`).
+pub fn serialize_settings_state_payload(settings: &SettingsStateSnapshot) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert(
+        "theme_preset".into(),
+        JsonValue::String(settings.theme_preset.as_str().into()),
+    );
+    out.insert(
+        "attention_color".into(),
+        match settings.attention_color {
+            Some(rgb) => JsonValue::String(format_hex_rgb_color(rgb)),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "effective_attention_color".into(),
+        JsonValue::String(format_hex_rgb_color(settings.effective_attention_color)),
+    );
+    out.insert(
+        "icon_pack".into(),
+        JsonValue::String(settings.icon_pack.slug().into()),
+    );
+    out.insert(
+        "show_inline_buddies".into(),
+        JsonValue::Bool(settings.show_inline_buddies),
+    );
+    out.insert(
+        "default_sidebar_mode".into(),
+        JsonValue::String(settings.default_sidebar_mode.slug().into()),
+    );
+    out.insert(
+        "terminal_font_size_px".into(),
+        JsonValue::Integer(i64::from(clamp_terminal_font_size_px(
+            settings.terminal_font_size_px,
+        ))),
+    );
+    out.insert(
+        "ambient_visible".into(),
+        JsonValue::Bool(settings.ambient_visible),
+    );
+    out.insert(
+        "ambient_preset".into(),
+        JsonValue::String(settings.ambient_preset.slug().into()),
+    );
+    out.insert(
+        "session_override_count".into(),
+        usize_to_json(settings.session_override_count),
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `UiStateSnapshot` (`RULE-027`).
+pub fn serialize_ui_state_payload(ui: &UiStateSnapshot) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("settings_open".into(), JsonValue::Bool(ui.settings_open));
+    out.insert("kanban_open".into(), JsonValue::Bool(ui.kanban_open));
+    out.insert(
+        "ticket_detail_id".into(),
+        optional_str_to_json(ui.ticket_detail_id.as_ref().map(TicketId::as_str)),
+    );
+    out.insert(
+        "command_palette_open".into(),
+        JsonValue::Bool(ui.command_palette_open),
+    );
+    out.insert(
+        "icon_picker_open".into(),
+        JsonValue::Bool(ui.icon_picker_open),
+    );
+    out.insert(
+        "ambient_picker_open".into(),
+        JsonValue::Bool(ui.ambient_picker_open),
+    );
+    out.insert(
+        "sidebar_mode".into(),
+        JsonValue::String(ui.sidebar_mode.as_str().into()),
+    );
+    out.insert(
+        "right_tab".into(),
+        match ui.right_tab {
+            Some(RightDrawerTab::Tickets) => JsonValue::String("tickets".into()),
+            Some(RightDrawerTab::Artifact) => JsonValue::String("artifacts".into()),
+            None => JsonValue::Null,
+        },
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `WindowsStateSnapshot` (`RULE-027`).
+pub fn serialize_windows_state_payload(windows: &WindowsStateSnapshot) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert(
+        "main_window_id".into(),
+        match windows.main_window_id {
+            Some(id) => JsonValue::Integer(i64::from(id)),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert(
+        "settings_window_id".into(),
+        match windows.settings_window_id {
+            Some(id) => JsonValue::Integer(i64::from(id)),
+            None => JsonValue::Null,
+        },
+    );
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `navigate_ui` responses (`RULE-027`).
+pub fn serialize_navigate_ui_payload(
+    target: &str,
+    action: &str,
+    ui: &UiStateSnapshot,
+    windows: &WindowsStateSnapshot,
+) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("target".into(), JsonValue::String(target.into()));
+    out.insert("action".into(), JsonValue::String(action.into()));
+    out.insert("ui".into(), serialize_ui_state_payload(ui));
+    out.insert("windows".into(), serialize_windows_state_payload(windows));
+    JsonValue::Object(out)
+}
+
 /// Borrowed snapshot of all live cockpit subsystems serialized by `serialize_cockpit_state` (`RULE-027`).
 pub struct CockpitStateSnapshot<'a> {
     /// Core cockpit state machine owning Hosts, Sessions, Panels, and Tickets.
@@ -2580,6 +3460,12 @@ pub struct CockpitStateSnapshot<'a> {
     pub theme_preset: ThemePreset,
     /// Active resolved theme RGB palette.
     pub theme_colors: ThemeColors,
+    /// Live application settings and ambient preferences snapshot.
+    pub settings: &'a SettingsStateSnapshot,
+    /// Live UI overlays, modals, Sidebar mode, and right-drawer tab snapshot.
+    pub ui: &'a UiStateSnapshot,
+    /// Live macOS window `CGWindowID` metadata snapshot.
+    pub windows: &'a WindowsStateSnapshot,
     /// Registered Rust -> WASM visualization Panels keyed by Panel ID.
     pub wasm_panels: &'a BTreeMap<String, RegisteredWasmPanel>,
     /// Registered WASM Panel ID currently loaded in the Artifact Panel, if any.
@@ -3037,6 +3923,15 @@ pub fn serialize_cockpit_state(snapshot: &CockpitStateSnapshot<'_>) -> JsonValue
         serialize_layout_payload(snapshot.controller),
     );
     out.insert("theme".into(), JsonValue::Object(theme));
+    out.insert(
+        "settings".into(),
+        serialize_settings_state_payload(snapshot.settings),
+    );
+    out.insert("ui".into(), serialize_ui_state_payload(snapshot.ui));
+    out.insert(
+        "windows".into(),
+        serialize_windows_state_payload(snapshot.windows),
+    );
     out.insert(
         "keep_alive".into(),
         serialize_keep_alive_payload(
@@ -3626,6 +4521,9 @@ fn is_ctl_tool_name(tool_name: &str) -> bool {
     matches!(
         tool_name,
         "get_state"
+            | "get_settings"
+            | "update_settings"
+            | "navigate_ui"
             | "activate"
             | "quit"
             | "list_sessions"
@@ -4397,8 +5295,101 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
     let mut tools = vec![
         tool_descriptor(
             "get_state",
-            "Inspect the complete live cockpit state (Hosts + connection status, tmux_hosts_synced readiness, Sessions, Panels, layout, theme, Keep Alive, active Artifact/WASM, Tickets + filter + Dispatch launcher, and last_error).",
+            "Inspect the complete live cockpit state (Hosts + connection status, tmux_hosts_synced readiness, Sessions, Panels, layout, theme, settings, UI overlays, macOS window_ids, Keep Alive, active Artifact/WASM, Tickets + filter + Dispatch launcher, and last_error).",
             json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "get_settings",
+            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, ambient_visible, ambient_preset, and session_override_count).",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "update_settings",
+            "Update and persist one or more Code Buddy preferences live across the main cockpit and Settings windows.",
+            json_object_schema(
+                &[
+                    (
+                        "theme_preset",
+                        SchemaType::Scalar("string"),
+                        "Theme preset: midnight, nord, gruvbox, catppuccin, tokyo_night, monochrome_dark, slate-light, or monochrome_light",
+                    ),
+                    (
+                        "attention_color",
+                        SchemaType::NullableString,
+                        "Needs-Attention highlight color (#RRGGBB, named swatch amber/cyan/violet/emerald/coral/crisp-white/crisp-ink, or 'default'/null to clear)",
+                    ),
+                    (
+                        "icon_pack",
+                        SchemaType::Scalar("string"),
+                        "Buddy Icon Pack: fitness_frenzy, standard (code_buddy_standard), or agent",
+                    ),
+                    (
+                        "apply_to_all",
+                        SchemaType::Scalar("boolean"),
+                        "When true, clears all per-Session Buddy sprite overrides immediately so every Session uses the active Icon Pack",
+                    ),
+                    (
+                        "show_inline_buddies",
+                        SchemaType::Scalar("boolean"),
+                        "Show or hide inline animated Buddy sprites in the Left Sessions Sidebar",
+                    ),
+                    (
+                        "default_sidebar_mode",
+                        SchemaType::Scalar("string"),
+                        "Preferred Left Sessions Sidebar mode: expanded or condensed",
+                    ),
+                    (
+                        "terminal_font_size_px",
+                        SchemaType::Scalar("number"),
+                        "Terminal monospace font size in logical pixels (9..=28)",
+                    ),
+                    (
+                        "ambient_visible",
+                        SchemaType::Scalar("boolean"),
+                        "Show or hide the top-middle ambient visualization bar",
+                    ),
+                    (
+                        "ambient_preset",
+                        SchemaType::Scalar("string"),
+                        "Ambient visualization preset: aurora_drift, liquid_plasma, breathing_moire, or lava_flow",
+                    ),
+                ],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "navigate_ui",
+            "Open, close, or switch Code Buddy UI surfaces (settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, sidebar_mode, right_tab) and return live UI + window_id metadata.",
+            json_object_schema(
+                &[
+                    (
+                        "target",
+                        SchemaType::Scalar("string"),
+                        "UI target: settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, sidebar_mode, or right_tab",
+                    ),
+                    (
+                        "action",
+                        SchemaType::Scalar("string"),
+                        "Action: open/close for overlays & Settings, expanded/condensed for sidebar_mode, tickets/artifacts for right_tab",
+                    ),
+                    (
+                        "ticket_id",
+                        SchemaType::Scalar("string"),
+                        "Required when opening ticket_detail (canonical Ticket id, e.g. owner/repo#137)",
+                    ),
+                    (
+                        "query",
+                        SchemaType::Scalar("string"),
+                        "Optional initial search query when opening command_palette",
+                    ),
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Optional target Session numeric id when opening icon_picker (defaults to active Session)",
+                    ),
+                ],
+                &["target", "action"],
+            ),
         ),
         tool_descriptor(
             "list_panels",
@@ -4935,6 +5926,30 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
             ),
         ));
         tools.push(tool_descriptor(
+            "capture_screenshot",
+            "[orchestrate] Capture a PNG screenshot of the main cockpit or Settings macOS window client-side via screencapture -l <window_id>.",
+            json_object_schema(
+                &[
+                    (
+                        "window",
+                        SchemaType::Scalar("string"),
+                        "Target macOS window: main (default) or settings",
+                    ),
+                    (
+                        "open",
+                        SchemaType::Scalar("boolean"),
+                        "When true and window is settings while closed, open Settings before capturing (default false)",
+                    ),
+                    (
+                        "output",
+                        SchemaType::Scalar("string"),
+                        "Optional explicit PNG output file path",
+                    ),
+                ],
+                &[],
+            ),
+        ));
+        tools.push(tool_descriptor(
             "quit",
             "[orchestrate] Cleanly quit the running Code Buddy desktop application and unlink control.sock.",
             json_object_schema(&[], &[]),
@@ -5157,6 +6172,30 @@ pub struct SimControlServer {
     theme_preset: ThemePreset,
     /// Resolved theme color tokens after applying any `set_theme` overrides.
     theme_colors: ThemeColors,
+    /// Persisted application preferences mirrored by `get_settings` and `update_settings`.
+    app_settings: AppSettings,
+    /// Simulated ambient bar visibility and preset state.
+    ambient: AmbientSliverState,
+    /// Live 2-state Left Sessions Sidebar mode.
+    sidebar_mode: SidebarMode,
+    /// Whether the simulated Settings window is currently open.
+    settings_open: bool,
+    /// Whether the simulated Tickets Kanban modal is currently open.
+    kanban_open: bool,
+    /// Canonical Ticket ID open inside the simulated Ticket Detail modal, if any.
+    ticket_detail_id: Option<TicketId>,
+    /// Whether the simulated Command Palette modal is currently open.
+    command_palette_open: bool,
+    /// Last simulated Command Palette query text, if open.
+    command_palette_query: Option<String>,
+    /// Whether the simulated Buddy Character Picker popover is currently open.
+    icon_picker_open: bool,
+    /// Whether the simulated Ambient Style Picker popover is currently open.
+    ambient_picker_open: bool,
+    /// Simulated macOS `CGWindowID` for the main cockpit window.
+    main_window_id: Option<u32>,
+    /// Simulated macOS `CGWindowID` for the Settings window while open.
+    settings_window_id: Option<u32>,
     /// Map of registered WASM Panels keyed by Panel ID.
     wasm_panels: BTreeMap<String, RegisteredWasmPanel>,
     /// Currently loaded registered WASM Panel ID, preserved while the Artifacts tab is hidden.
@@ -5220,6 +6259,18 @@ impl SimControlServer {
             tmux_hosts_synced: true,
             theme_preset: ThemePreset::Midnight,
             theme_colors: ThemeColors::default(),
+            app_settings: AppSettings::default(),
+            ambient: AmbientSliverState::default(),
+            sidebar_mode: SidebarMode::Expanded,
+            settings_open: false,
+            kanban_open: false,
+            ticket_detail_id: None,
+            command_palette_open: false,
+            command_palette_query: None,
+            icon_picker_open: false,
+            ambient_picker_open: false,
+            main_window_id: Some(1001),
+            settings_window_id: None,
             wasm_panels: BTreeMap::new(),
             active_wasm_id: None,
             active_artifact: None,
@@ -5301,6 +6352,63 @@ impl SimControlServer {
     /// Returns the currently active `ThemeColors`.
     pub const fn theme_colors(&self) -> ThemeColors {
         self.theme_colors
+    }
+
+    /// Sets the simulated macOS `CGWindowID` for the main cockpit window (`get_state` / screenshot tests).
+    pub fn set_main_window_id(&mut self, window_id: Option<u32>) {
+        self.main_window_id = window_id;
+    }
+
+    /// Sets the simulated macOS `CGWindowID` for the Settings window (`get_state` / screenshot tests).
+    pub fn set_settings_window_id(&mut self, window_id: Option<u32>) {
+        self.settings_window_id = window_id;
+        self.settings_open = window_id.is_some();
+    }
+
+    /// Builds a `SettingsStateSnapshot` reflecting current simulated preferences and Session override counts.
+    fn settings_state_snapshot(&self) -> SettingsStateSnapshot {
+        let controller = self.runtime.controller();
+        let session_override_count = controller
+            .sessions()
+            .iter()
+            .filter(|session| self.buddies.has_sprite_override(session.id))
+            .count();
+        SettingsStateSnapshot {
+            theme_preset: self.theme_preset,
+            attention_color: self.app_settings.attention_color,
+            effective_attention_color: self.theme_colors.status_attention,
+            icon_pack: self.buddies.active_pack(),
+            show_inline_buddies: controller.is_panel_visible(PanelSlot::BuddiesSliver),
+            default_sidebar_mode: self.app_settings.default_sidebar_mode,
+            terminal_font_size_px: clamp_terminal_font_size_px(
+                self.app_settings.terminal_font_size_px,
+            ),
+            ambient_visible: self.ambient.is_visible(),
+            ambient_preset: self.ambient.preset(),
+            session_override_count,
+        }
+    }
+
+    /// Builds a `UiStateSnapshot` reflecting current simulated overlays, modals, Sidebar mode, and right-drawer tab.
+    fn ui_state_snapshot(&self) -> UiStateSnapshot {
+        UiStateSnapshot {
+            settings_open: self.settings_open,
+            kanban_open: self.kanban_open,
+            ticket_detail_id: self.ticket_detail_id.clone(),
+            command_palette_open: self.command_palette_open,
+            icon_picker_open: self.icon_picker_open,
+            ambient_picker_open: self.ambient_picker_open,
+            sidebar_mode: self.sidebar_mode,
+            right_tab: self.runtime.controller().active_right_drawer_tab(),
+        }
+    }
+
+    /// Builds a `WindowsStateSnapshot` reflecting current simulated `CGWindowID`s.
+    fn windows_state_snapshot(&self) -> WindowsStateSnapshot {
+        WindowsStateSnapshot {
+            main_window_id: self.main_window_id,
+            settings_window_id: self.settings_window_id,
+        }
     }
 
     /// Replaces the simulated open Ticket records and syncs them into `CockpitController`.
@@ -5546,6 +6654,9 @@ impl ControlServer for SimControlServer {
                     .summary(controller.hosts(), controller.sessions());
                 let artifact = self.artifact_state_snapshot();
                 let tickets = self.tickets_state_snapshot();
+                let settings = self.settings_state_snapshot();
+                let ui = self.ui_state_snapshot();
+                let windows = self.windows_state_snapshot();
                 let mut host_statuses = BTreeMap::new();
                 for host in controller.hosts() {
                     let status = self
@@ -5566,6 +6677,9 @@ impl ControlServer for SimControlServer {
                     tmux_hosts_synced: self.tmux_hosts_synced,
                     theme_preset: self.theme_preset,
                     theme_colors: self.theme_colors,
+                    settings: &settings,
+                    ui: &ui,
+                    windows: &windows,
                     wasm_panels: &self.wasm_panels,
                     active_wasm_panel_id: self.active_wasm_id.as_deref(),
                     keep_alive_summary: &keep_alive_summary,
@@ -5576,6 +6690,209 @@ impl ControlServer for SimControlServer {
                     last_error: self.last_error.as_deref(),
                 };
                 Ok(serialize_cockpit_state(&snapshot))
+            }
+            ControlCommand::GetSettings => Ok(serialize_settings_state_payload(
+                &self.settings_state_snapshot(),
+            )),
+            ControlCommand::UpdateSettings {
+                theme_preset,
+                attention_color,
+                icon_pack,
+                apply_to_all,
+                show_inline_buddies,
+                default_sidebar_mode,
+                terminal_font_size_px,
+                ambient_visible,
+                ambient_preset,
+            } => {
+                if let Some(next_preset) = theme_preset {
+                    self.theme_preset = next_preset;
+                    self.app_settings.theme_preset = next_preset;
+                }
+                if let Some(next_attention) = attention_color {
+                    self.app_settings.attention_color = next_attention.to_option();
+                }
+                if theme_preset.is_some() || attention_color.is_some() {
+                    self.theme_colors =
+                        ThemeColors::resolve(self.theme_preset, self.app_settings.attention_color);
+                }
+                if let Some(pack) = icon_pack {
+                    self.buddies.set_active_pack(pack);
+                    self.app_settings.icon_pack = pack;
+                }
+                if apply_to_all {
+                    self.buddies.clear_all_sprite_overrides();
+                }
+                if let Some(visible) = show_inline_buddies {
+                    self.runtime
+                        .set_panel_visible(PanelSlot::BuddiesSliver, visible)?;
+                    self.app_settings.show_inline_buddies = visible;
+                    if !visible {
+                        self.icon_picker_open = false;
+                    }
+                }
+                if let Some(mode) = default_sidebar_mode {
+                    self.app_settings.default_sidebar_mode = mode;
+                    self.sidebar_mode = mode.to_sidebar_mode();
+                }
+                if let Some(font_px) = terminal_font_size_px {
+                    self.app_settings.terminal_font_size_px = clamp_terminal_font_size_px(font_px);
+                }
+                if let Some(visible) = ambient_visible {
+                    self.ambient.set_visible(visible);
+                    if !visible {
+                        self.ambient_picker_open = false;
+                    }
+                }
+                if let Some(preset) = ambient_preset {
+                    self.ambient.set_preset(preset);
+                }
+                Ok(serialize_settings_state_payload(
+                    &self.settings_state_snapshot(),
+                ))
+            }
+            ControlCommand::NavigateUi { target } => {
+                let target_name = target.target_wire_name();
+                let action_name = target.action_wire_name();
+                match target {
+                    UiNavigationTarget::Settings { open } => {
+                        self.settings_open = open;
+                        self.settings_window_id = if open {
+                            Some(self.settings_window_id.unwrap_or(1002))
+                        } else {
+                            None
+                        };
+                    }
+                    UiNavigationTarget::Kanban { open } => {
+                        self.kanban_open = open;
+                        if open {
+                            self.command_palette_open = false;
+                            self.command_palette_query = None;
+                            self.ticket_detail_id = None;
+                            self.icon_picker_open = false;
+                            self.ambient_picker_open = false;
+                        } else {
+                            self.ticket_detail_id = None;
+                        }
+                    }
+                    UiNavigationTarget::TicketDetail { open, ticket_id } => {
+                        if open {
+                            let id = ticket_id.ok_or_else(|| ControlError::InvalidParams {
+                                tool: "navigate_ui".into(),
+                                message: "missing required `ticket_id` for ticket_detail open"
+                                    .into(),
+                            })?;
+                            if !self.ticket_records.iter().any(|record| record.id == id) {
+                                return Err(ControlError::Core(CoreError::UnknownTicket(id)));
+                            }
+                            self.command_palette_open = false;
+                            self.command_palette_query = None;
+                            self.icon_picker_open = false;
+                            self.ambient_picker_open = false;
+                            self.ticket_detail_id = Some(id);
+                        } else {
+                            self.ticket_detail_id = None;
+                        }
+                    }
+                    UiNavigationTarget::CommandPalette { open, query } => {
+                        if open {
+                            self.kanban_open = false;
+                            self.ticket_detail_id = None;
+                            self.icon_picker_open = false;
+                            self.ambient_picker_open = false;
+                            self.command_palette_open = true;
+                            self.command_palette_query = query;
+                        } else {
+                            self.command_palette_open = false;
+                            self.command_palette_query = None;
+                        }
+                    }
+                    UiNavigationTarget::IconPicker { open, session_id } => {
+                        if open {
+                            let _target_session = resolve_target_session_id(
+                                self.runtime.controller(),
+                                session_id,
+                                "no active session for icon picker",
+                            )?;
+                            self.kanban_open = false;
+                            self.ticket_detail_id = None;
+                            self.command_palette_open = false;
+                            self.command_palette_query = None;
+                            self.ambient_picker_open = false;
+                            self.icon_picker_open = true;
+                        } else {
+                            self.icon_picker_open = false;
+                        }
+                    }
+                    UiNavigationTarget::AmbientPicker { open } => {
+                        if open {
+                            self.kanban_open = false;
+                            self.ticket_detail_id = None;
+                            self.command_palette_open = false;
+                            self.command_palette_query = None;
+                            self.icon_picker_open = false;
+                            self.ambient.set_visible(true);
+                            self.ambient_picker_open = true;
+                        } else {
+                            self.ambient_picker_open = false;
+                        }
+                    }
+                    UiNavigationTarget::SidebarMode(mode) => {
+                        self.sidebar_mode = mode;
+                    }
+                    UiNavigationTarget::RightTab(tab) => {
+                        self.runtime.select_right_drawer_tab(tab)?;
+                        self.sync_sim_drawer_side_effects();
+                    }
+                }
+                let ui = self.ui_state_snapshot();
+                let windows = self.windows_state_snapshot();
+                Ok(serialize_navigate_ui_payload(
+                    target_name,
+                    action_name,
+                    &ui,
+                    &windows,
+                ))
+            }
+            ControlCommand::CaptureScreenshot {
+                window,
+                open,
+                output,
+            } => {
+                let window_id = match window {
+                    ScreenshotWindow::Main => self.main_window_id.ok_or_else(|| {
+                        ControlError::ExecutionFailed(
+                            "main Code Buddy window id unavailable".into(),
+                        )
+                    })?,
+                    ScreenshotWindow::Settings => {
+                        if self.settings_window_id.is_none() {
+                            if open {
+                                self.settings_open = true;
+                                self.settings_window_id = Some(1002);
+                            } else {
+                                return Err(ControlError::ExecutionFailed(
+                                    "Settings window is not open; pass `open: true` or open Settings first".into(),
+                                ));
+                            }
+                        }
+                        self.settings_window_id.ok_or_else(|| {
+                            ControlError::ExecutionFailed("Settings window id unavailable".into())
+                        })?
+                    }
+                };
+                let resolved_path = output.unwrap_or_else(|| {
+                    format!(
+                        "/Volumes/Tabletop/.tmp/code-buddy-screenshots/code-buddy-{}-sim.png",
+                        window.as_str()
+                    )
+                });
+                let mut out = BTreeMap::new();
+                out.insert("window".into(), JsonValue::String(window.as_str().into()));
+                out.insert("window_id".into(), JsonValue::Integer(i64::from(window_id)));
+                out.insert("path".into(), JsonValue::String(resolved_path));
+                out.insert("bytes".into(), JsonValue::Integer(8));
+                Ok(JsonValue::Object(out))
             }
             ControlCommand::ListPanels => Ok(serialize_panels_payload(
                 self.runtime.controller().panels(),

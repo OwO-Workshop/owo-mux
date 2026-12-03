@@ -33,10 +33,10 @@ allow_orchestrate = false
 Code Buddy separates local CLI automation from untrusted agent MCP sessions on the same `0o600` socket:
 
 - **`code-buddy health`** sends JSON-RPC `"health"`, answered directly from a lock-free `UiHeartbeat` (plus a dedicated 4-slot overflow pool) without touching or blocking on the GPUI main thread (`PROG-013`).
-- **`code-buddy ctl`** sends JSON-RPC `"ctl/call"`, restricted to an explicit 32-command CLI allowlist with full parameter validation before any mutation (`PROG-064`). It does not require `--allow-orchestrate`, so local tools like `3-key Claude` work out of the box without exposing `orchestrate` tools to agents.
+- **`code-buddy ctl`** sends JSON-RPC `"ctl/call"`, restricted to an explicit 35-command CLI allowlist with full parameter validation before any mutation (`PROG-064`), plus client-side `code-buddy ctl screenshot` backed by `get_state` / `navigate_ui` and macOS `/usr/sbin/screencapture`. It does not require `--allow-orchestrate`, so local tools like `3-key Claude` work out of the box without exposing `orchestrate` tools to agents.
 - **`code-buddy mcp`** sends JSON-RPC `"tools/call"`, strictly enforcing `McpPolicy` fail-closed:
-  - **Default (`read` + `customize`, 25 tools):** `get_state`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`.
-  - **Opt-in (`orchestrate`, 11 tools — disabled by default):** `create_session`, `close_session`, `dispatch_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `confirm_ticket_launcher`, `cancel_ticket_launcher`, `send_keys`, `read_terminal`, `quit`. Enabling requires `[mcp] allow_orchestrate = true` (or `--allow-orchestrate` on both `code-buddy` and `code-buddy mcp`).
+  - **Default (`read` + `customize`, 28 tools):** `get_state`, `get_settings`, `update_settings`, `navigate_ui`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`.
+  - **Opt-in (`orchestrate`, 12 tools — disabled by default):** `create_session`, `close_session`, `dispatch_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `confirm_ticket_launcher`, `cancel_ticket_launcher`, `send_keys`, `read_terminal`, `capture_screenshot`, `quit`. Enabling requires `[mcp] allow_orchestrate = true` (or `--allow-orchestrate` on both `code-buddy` and `code-buddy mcp`).
 
 ## Exit Codes & Error Envelope
 
@@ -183,6 +183,18 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
       "working_directory": "/Volumes/Tabletop/Office/code-buddy"
     }
   ],
+  "settings": {
+    "ambient_preset": "aurora_drift",
+    "ambient_visible": false,
+    "attention_color": null,
+    "default_sidebar_mode": "expanded",
+    "effective_attention_color": "#FBBF24",
+    "icon_pack": "fitness_frenzy",
+    "session_override_count": 0,
+    "show_inline_buddies": true,
+    "terminal_font_size_px": 13,
+    "theme_preset": "midnight"
+  },
   "theme": {
     "colors": { "bg_window": "#0B0E14", "...": "..." },
     "preset": "midnight"
@@ -226,7 +238,21 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     "watched_repos": ["constdecimalserrno/code-buddy"]
   },
   "tmux_hosts_synced": true,
-  "wasm_panels": []
+  "ui": {
+    "ambient_picker_open": false,
+    "command_palette_open": false,
+    "icon_picker_open": false,
+    "kanban_open": false,
+    "right_tab": "artifacts",
+    "settings_open": false,
+    "sidebar_mode": "expanded",
+    "ticket_detail_id": null
+  },
+  "wasm_panels": [],
+  "windows": {
+    "main_window_id": 4242,
+    "settings_window_id": null
+  }
 }
 ```
 
@@ -325,6 +351,101 @@ code-buddy ctl tickets launcher cancel
 - `tickets launcher open|select-host|select-agent` -> returns the `dispatch_launcher` state object (`open`, `ticket_id`, `ticket_title`, `host_id`, `agent`, `repo_root`, `branch`, `worktree_path`, `preview_error`, `launching`, `error`).
 - `tickets launcher confirm` -> same response schema as `tickets dispatch`.
 - `tickets launcher cancel` -> `{"open": false, "was_open": true}`.
+
+### 8. Settings (`AppSettings` & Ambient Bar)
+
+```bash
+code-buddy ctl settings get
+code-buddy ctl settings set \
+  [--theme <midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light>] \
+  [--attention-color <#RRGGBB|amber|cyan|violet|emerald|coral|crisp-white|crisp-ink|default>] \
+  [--icon-pack <fitness_frenzy|standard|agent>] [--apply-to-all] \
+  [--show-inline-buddies <true|false>] \
+  [--default-sidebar-mode <expanded|condensed>] \
+  [--terminal-font-size <9..=28>] \
+  [--ambient-visible <true|false>] \
+  [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow>]
+```
+
+- `settings get` (`get_settings`, `CapabilityTier::Read`) and `settings set` (`update_settings`, `CapabilityTier::Customize`) return the full persisted preferences object:
+
+```json
+{
+  "ambient_preset": "lava_flow",
+  "ambient_visible": true,
+  "attention_color": "#22D3EE",
+  "default_sidebar_mode": "condensed",
+  "effective_attention_color": "#22D3EE",
+  "icon_pack": "code_buddy_standard",
+  "session_override_count": 0,
+  "show_inline_buddies": true,
+  "terminal_font_size_px": 16,
+  "theme_preset": "monochrome_dark"
+}
+```
+
+- Every mutation updates live UI state across the main cockpit and any open Settings window, clears terminal `shaped_row_cache` where needed, and persists atomically to `settings.json` / `ambient.json`.
+- `--apply-to-all` clears all per-Session Buddy sprite overrides immediately so every open Session uses the active Icon Pack (preserving custom Buddy notes).
+- Pass `--attention-color default` (or JSON `"default"` / `null` in MCP) to clear the custom Needs-Attention override back to the active theme preset's default.
+
+### 9. UI Navigation
+
+```bash
+code-buddy ctl ui settings (open | close)
+code-buddy ctl ui kanban (open | close)
+code-buddy ctl ui ticket-detail (open --ticket <ticket_id> | close)
+code-buddy ctl ui command-palette (open [--query <text>] | close)
+code-buddy ctl ui icon-picker (open [--session <id>] | close)
+code-buddy ctl ui ambient-picker (open | close)
+code-buddy ctl ui sidebar-mode (expanded | condensed)
+code-buddy ctl ui right-tab (tickets | artifacts)
+```
+
+Maps to MCP `navigate_ui` (`CapabilityTier::Customize`). Every command returns the target/action echo plus live `ui` overlay state and macOS `windows` (`CGWindowID`) metadata:
+
+```json
+{
+  "action": "open",
+  "target": "settings",
+  "ui": {
+    "ambient_picker_open": false,
+    "command_palette_open": false,
+    "icon_picker_open": false,
+    "kanban_open": false,
+    "right_tab": "tickets",
+    "settings_open": true,
+    "sidebar_mode": "expanded",
+    "ticket_detail_id": null
+  },
+  "windows": {
+    "main_window_id": 4242,
+    "settings_window_id": 4299
+  }
+}
+```
+
+### 10. macOS Window Screenshots
+
+```bash
+code-buddy ctl screenshot [--window main|settings] [--open] [--output <path>]
+```
+
+Also available via MCP `capture_screenshot` (`CapabilityTier::Orchestrate`, requiring `--allow-orchestrate`).
+
+- Queries the running desktop app over `control.sock` for the target window's macOS `CGWindowID` (`windows.main_window_id` or `windows.settings_window_id`).
+- If `--window settings` is requested while Settings is closed: fails cleanly with `execution_failed` unless `--open` is passed, in which case the CLI opens Settings first and waits briefly for `settings_window_id`.
+- Runs `/usr/sbin/screencapture -l <window_id> -x -o <path>` **client-side** in the calling CLI/MCP process so macOS Screen Recording TCC attributes to the calling terminal/agent rather than breaking across app rebuilds (override binary path via `CODE_BUDDY_SCREENCAPTURE_BIN` for offline tests).
+- Defaults `--output` to `/Volumes/Tabletop/.tmp/code-buddy-screenshots/code-buddy-<window>-<epoch_ms>.png` when `/Volumes/Tabletop` is mounted (otherwise `~/Library/Caches/code-buddy/screenshots/`).
+- Validates exit status, non-empty output, and the 8-byte PNG signature (`\x89PNG\r\n\x1a\n`), returning an actionable Screen Recording permission hint (*System Settings -> Privacy & Security -> Screen & System Audio Recording*) on TCC denial:
+
+```json
+{
+  "bytes": 184320,
+  "path": "/Volumes/Tabletop/.tmp/code-buddy-screenshots/code-buddy-main-1764734000000.png",
+  "window": "main",
+  "window_id": 4242
+}
+```
 
 ---
 

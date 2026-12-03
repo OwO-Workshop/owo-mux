@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -12,47 +12,47 @@ use std::time::{Duration, Instant};
 
 use code_buddy_core::{
     ActiveRepoResolution, AmbientPreset, AmbientSliverState, AppSettings, ArtifactResolver,
-    ArtifactStateSnapshot, ArtifactTarget, BuddyIconId, BuddySpriteCommand, ClickCursorTrigger,
-    CockpitController, CockpitRuntime, CockpitStateSnapshot, CodeBuddyConfig, ControlCommand,
-    ControlError, CoreError, CycleDirection, DEFAULT_TERMINAL_FONT_SIZE_PX, DefaultSidebarMode,
-    DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan,
-    DispatchRequest, FocusTarget, Host, HostConnectionStatus, HostId, HostKind, IconPackId,
-    JsonValue, KeepAliveController, KeyModifiers, LayoutPreset,
+    ArtifactStateSnapshot, ArtifactTarget, AttentionColorUpdate, BuddyIconId, BuddySpriteCommand,
+    ClickCursorTrigger, CockpitController, CockpitRuntime, CockpitStateSnapshot, CodeBuddyConfig,
+    ControlCommand, ControlError, CoreError, CycleDirection, DEFAULT_TERMINAL_FONT_SIZE_PX,
+    DefaultSidebarMode, DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot,
+    DispatchPlan, DispatchRequest, FocusTarget, Host, HostConnectionStatus, HostId, HostKind,
+    IconPackId, JsonValue, KeepAliveController, KeyModifiers, LayoutPreset,
     MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy, PaletteActionKind,
     PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
     PalettePrefixFilter, PanelSlot, PersistedSession, PowerAssertion, PumpOutcome,
     RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
-    SessionStatus, SidebarMode, SmartCopyTarget, TERMINAL_FONT_SIZE_STEP_PX,
+    SessionStatus, SettingsStateSnapshot, SidebarMode, SmartCopyTarget, TERMINAL_FONT_SIZE_STEP_PX,
     TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalKeyInput, TerminalMouseAction,
     TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
     ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord,
-    TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command,
-    apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
-    artifact_kind_wire_name, build_ticket_dispatch_prompt,
-    capture_persisted_sessions_preserving_order, clamp_terminal_font_size_px,
-    decode_working_directory_path, default_ambient_state_path, default_sessions_state_path,
-    default_settings_path, encode_primary_screen_cmd_shortcut, execute_get_session_status,
-    execute_list_sessions, execute_read_terminal, execute_send_keys, expand_tilde_path,
-    extract_logical_line_at, extract_word_at, file_url_to_html_path, format_dropped_paths,
-    format_shell_path, group_tickets, handle_removed_keep_alive_popover, is_safe_openable_url,
-    is_ticket_sync_stale, is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
-    load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
-    normalize_html_artifact_path, persisted_adoption_target_index, plan_worktree_dispatch,
-    resolve_active_session_repo, resolve_relative_artifact_path,
+    TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, UiHeartbeat, UiNavigationTarget,
+    UiStateSnapshot, WindowsStateSnapshot, apply_buddy_note_command, apply_buddy_sprite_command,
+    apply_layout_to_runtime, apply_restored_session_metadata, artifact_kind_wire_name,
+    build_ticket_dispatch_prompt, capture_persisted_sessions_preserving_order,
+    clamp_terminal_font_size_px, decode_working_directory_path, default_ambient_state_path,
+    default_sessions_state_path, default_settings_path, encode_primary_screen_cmd_shortcut,
+    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
+    expand_tilde_path, extract_logical_line_at, extract_word_at, file_url_to_html_path,
+    format_dropped_paths, format_shell_path, group_tickets, handle_removed_keep_alive_popover,
+    is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command, load_ambient_state,
+    load_app_settings_or_default, load_sessions_state, match_configured_repo_for_dir,
+    merge_repo_ticket_records, normalize_html_artifact_path, persisted_adoption_target_index,
+    plan_worktree_dispatch, resolve_active_session_repo, resolve_relative_artifact_path,
     resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
     save_ambient_state_atomic, save_app_settings_atomic, save_sessions_state_atomic,
     serialize_attention_result, serialize_close_result, serialize_cockpit_state,
     serialize_cycle_result, serialize_dispatch_launcher_payload, serialize_dispatch_result,
-    serialize_keep_alive_payload, serialize_layout_payload, serialize_panels_payload,
-    serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
-    should_auto_refresh_visible_tickets, terminal_line_height_for_font_size,
-    tickets_next_deadline_ms,
+    serialize_keep_alive_payload, serialize_layout_payload, serialize_navigate_ui_payload,
+    serialize_panels_payload, serialize_settings_state_payload, serialize_tickets_payload,
+    serialize_tickets_state_payload, session_id_to_json, should_auto_refresh_visible_tickets,
+    terminal_line_height_for_font_size, tickets_next_deadline_ms,
 };
 use gpui::{
-    AnyElement, AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
+    AnyElement, AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
     ExternalPaths, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, Subscription, Task, Window,
-    canvas, div, prelude::*, px, rgb,
+    WindowHandle, canvas, div, prelude::*, px, rgb,
 };
 
 use crate::control_socket::UnixControlListener;
@@ -66,6 +66,7 @@ use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_power::{MacOsPowerAssertion, probe_macos_power_environment};
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
+use crate::macos_window;
 use crate::panels::{
     AmbientFooterProps, AmbientSliverHost, ArtifactListProps, ArtifactPanelHost,
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
@@ -84,7 +85,7 @@ use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
     RemoteTmuxSessionBackend,
 };
-use crate::settings_window::{SettingsSnapshot, apply_startup_app_settings};
+use crate::settings_window::{self, SettingsSnapshot, SettingsWindow, apply_startup_app_settings};
 use crate::sidebar_rename::{InlineRenameOutcome, InlineSessionRename};
 use crate::terminal_canvas::{
     ShapedRowCache, TERMINAL_PADDING_PX, TerminalCanvasMetrics, TerminalContextMenuState,
@@ -270,6 +271,12 @@ pub struct CockpitShell {
     pending_terminal_focus: bool,
     /// Handle to the shell's GPUI window used to bring Code Buddy to the macOS foreground on demand.
     window_handle: AnyWindowHandle,
+    /// CoreGraphics `CGWindowID` (`NSWindow.windowNumber`) for this main cockpit window on macOS.
+    main_window_id: Option<u32>,
+    /// Shared single-instance handle slot for the native macOS Settings window.
+    settings_slot: Rc<Cell<Option<WindowHandle<SettingsWindow>>>>,
+    /// Shared live CoreGraphics `CGWindowID` published by the open `SettingsWindow`.
+    settings_window_id: Rc<Cell<Option<u32>>>,
     /// Shared lock-free UI loop heartbeat updated on wakeups and deadline ticks so `control.sock` health probes never block on GPUI.
     ui_heartbeat: Arc<UiHeartbeat>,
     /// Receiving end of control commands forwarded from `UnixControlListener`.
@@ -325,6 +332,24 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_options_and_settings_slot(
+            options,
+            Rc::new(Cell::new(None)),
+            Rc::new(Cell::new(None)),
+            window,
+            cx,
+        )
+    }
+
+    /// Initializes the desktop shell with shared single-instance `SettingsWindow` handle and `CGWindowID` cells.
+    pub fn new_with_options_and_settings_slot(
+        options: LaunchOptions,
+        settings_slot: Rc<Cell<Option<WindowHandle<SettingsWindow>>>>,
+        settings_window_id: Rc<Cell<Option<u32>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let main_window_id = macos_window::cg_window_id_from_window(window);
         let initial_size = TerminalSize::new_clamped(
             INITIAL_TERMINAL_COLS,
             INITIAL_TERMINAL_ROWS,
@@ -625,6 +650,9 @@ impl CockpitShell {
             in_flight_remote_drops: BTreeMap::new(),
             pending_terminal_focus: false,
             window_handle,
+            main_window_id,
+            settings_slot,
+            settings_window_id,
             ui_heartbeat,
             control_rx,
             _control_listener: control_listener,
@@ -1286,6 +1314,51 @@ impl CockpitShell {
             ControlCommand::ConfirmTicketLauncher => {
                 self.execute_control_confirm_launcher(reply, timed_out, cx)
             }
+            ControlCommand::NavigateUi {
+                target: UiNavigationTarget::Settings { open },
+            } => {
+                let slot = Rc::clone(&self.settings_slot);
+                let settings_window_id = Rc::clone(&self.settings_window_id);
+                let action = if open { "open" } else { "close" };
+                cx.spawn(async move |this, cx| {
+                    if timed_out.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let _ = cx.update(|cx| {
+                        if let Some(cockpit) = this.upgrade() {
+                            if open {
+                                settings_window::open_or_focus_settings_window(
+                                    &cockpit,
+                                    &slot,
+                                    &settings_window_id,
+                                    cx,
+                                );
+                            } else {
+                                settings_window::close_settings_window_if_open(
+                                    &slot,
+                                    &settings_window_id,
+                                    cx,
+                                );
+                            }
+                        }
+                    });
+                    let result = this
+                        .update(cx, |shell, cx| {
+                            cx.notify();
+                            let ui = shell.ui_state_snapshot(cx);
+                            let windows = shell.windows_state_snapshot(cx);
+                            serialize_navigate_ui_payload("settings", action, &ui, &windows)
+                        })
+                        .map_err(|err| {
+                            ControlError::ExecutionFailed(format!(
+                                "failed to inspect cockpit after settings navigation: {err}"
+                            ))
+                        });
+                    let _ = reply.send(result);
+                })
+                .detach();
+                false
+            }
             ControlCommand::Quit => {
                 self.control_rx = None;
                 self.persist_sessions_on_quit();
@@ -1338,6 +1411,9 @@ impl CockpitShell {
                     .summary(controller.hosts(), controller.sessions());
                 let artifact = self.build_artifact_state_snapshot();
                 let tickets = self.build_tickets_state_snapshot();
+                let settings = self.settings_state_snapshot();
+                let ui = self.ui_state_snapshot(cx);
+                let windows = self.windows_state_snapshot(cx);
                 let snapshot = CockpitStateSnapshot {
                     controller,
                     buddies: &self.buddies.controller,
@@ -1346,6 +1422,9 @@ impl CockpitShell {
                     tmux_hosts_synced,
                     theme_preset: self.theme_preset,
                     theme_colors: self.theme_colors,
+                    settings: &settings,
+                    ui: &ui,
+                    windows: &windows,
                     wasm_panels: &self.registered_wasm_panels,
                     active_wasm_panel_id: self.active_wasm_panel_id.as_deref(),
                     keep_alive_summary: &keep_alive_summary,
@@ -1357,6 +1436,78 @@ impl CockpitShell {
                 };
                 (Ok(serialize_cockpit_state(&snapshot)), false)
             }
+            ControlCommand::GetSettings => (
+                Ok(serialize_settings_state_payload(
+                    &self.settings_state_snapshot(),
+                )),
+                false,
+            ),
+            ControlCommand::UpdateSettings {
+                theme_preset,
+                attention_color,
+                icon_pack,
+                apply_to_all,
+                show_inline_buddies,
+                default_sidebar_mode,
+                terminal_font_size_px,
+                ambient_visible,
+                ambient_preset,
+            } => {
+                if theme_preset.is_some() || attention_color.is_some() {
+                    let _ = self.apply_theme_update(
+                        theme_preset,
+                        attention_color.map(AttentionColorUpdate::to_option),
+                        None,
+                        cx,
+                    );
+                }
+                if apply_to_all {
+                    let target_pack =
+                        icon_pack.unwrap_or_else(|| self.buddies.controller.active_pack());
+                    self.apply_icon_pack_to_all(target_pack, cx);
+                } else if let Some(pack) = icon_pack {
+                    self.set_active_icon_pack(pack, cx);
+                }
+                if let Some(visible) = show_inline_buddies {
+                    self.set_show_inline_buddies(visible, cx);
+                }
+                if let Some(mode) = default_sidebar_mode {
+                    self.set_default_sidebar_mode(mode, cx);
+                }
+                if let Some(font_px) = terminal_font_size_px {
+                    self.set_terminal_font_size_px(font_px, None, cx);
+                }
+                if let Some(visible) = ambient_visible
+                    && self.ambient_sliver.is_visible() != visible
+                {
+                    if let Err(err) = self.ambient_sliver.set_visible(visible) {
+                        return (Err(ControlError::Core(err)), false);
+                    }
+                    self.persist_ambient_state_now();
+                    self.reschedule_deadline_timer(cx);
+                }
+                if let Some(preset) = ambient_preset
+                    && self.ambient_sliver.preset() != preset
+                {
+                    self.ambient_sliver.set_preset(preset);
+                    self.persist_ambient_state_now();
+                }
+                cx.notify();
+                (
+                    Ok(serialize_settings_state_payload(
+                        &self.settings_state_snapshot(),
+                    )),
+                    true,
+                )
+            }
+            ControlCommand::NavigateUi { target } => self.execute_sync_navigate_ui(target, cx),
+            ControlCommand::CaptureScreenshot { .. } => (
+                Err(ControlError::ExecutionFailed(
+                    "capture_screenshot must be executed client-side via `code-buddy ctl screenshot` or `code-buddy mcp`"
+                        .into(),
+                )),
+                false,
+            ),
             ControlCommand::ListPanels => (
                 Ok(serialize_panels_payload(
                     self.runtime.controller().panels(),
@@ -2972,6 +3123,313 @@ impl CockpitShell {
         self.persist_sessions_now();
         self.reschedule_deadline_timer_if_sooner(cx);
         cx.notify();
+    }
+
+    /// Returns `true` when the single-instance native macOS Settings window is currently alive in `cx`,
+    /// pruning stale handle and `CGWindowID` cells if it closed out-of-band.
+    fn is_settings_window_open(&self, cx: &App) -> bool {
+        let Some(handle) = self.settings_slot.get() else {
+            self.settings_window_id.set(None);
+            return false;
+        };
+        if cx.windows().contains(&handle.into()) {
+            true
+        } else {
+            self.settings_slot.set(None);
+            self.settings_window_id.set(None);
+            false
+        }
+    }
+
+    /// Projects current live cockpit settings and ambient bar state into a `SettingsStateSnapshot` (`RULE-027`).
+    fn settings_state_snapshot(&self) -> SettingsStateSnapshot {
+        let snapshot = self.settings_snapshot();
+        SettingsStateSnapshot {
+            theme_preset: snapshot.theme_preset,
+            attention_color: snapshot.attention_color,
+            effective_attention_color: snapshot.theme_colors.status_attention,
+            icon_pack: snapshot.icon_pack,
+            show_inline_buddies: snapshot.show_inline_buddies,
+            default_sidebar_mode: snapshot.default_sidebar_mode,
+            terminal_font_size_px: snapshot.terminal_font_size_px,
+            ambient_visible: self.ambient_sliver.is_visible(),
+            ambient_preset: self.ambient_sliver.preset(),
+            session_override_count: snapshot.session_override_count,
+        }
+    }
+
+    /// Projects current open overlays, modals, Sidebar mode, and right-drawer tab into a `UiStateSnapshot` (`RULE-027`).
+    fn ui_state_snapshot(&self, cx: &App) -> UiStateSnapshot {
+        UiStateSnapshot {
+            settings_open: self.is_settings_window_open(cx),
+            kanban_open: self.kanban_modal.is_visible(),
+            ticket_detail_id: if self.ticket_detail_modal.is_visible() {
+                self.ticket_detail_modal.ticket_id.clone()
+            } else {
+                None
+            },
+            command_palette_open: self.command_palette.is_some(),
+            icon_picker_open: self.buddy_picker.is_some(),
+            ambient_picker_open: self.ambient_sliver.is_picker_open(),
+            sidebar_mode: self.sidebar_mode,
+            right_tab: self.runtime.controller().active_right_drawer_tab(),
+        }
+    }
+
+    /// Projects realized macOS `CGWindowID`s for the main cockpit and open Settings windows (`RULE-027`).
+    fn windows_state_snapshot(&self, cx: &App) -> WindowsStateSnapshot {
+        let settings_open = self.is_settings_window_open(cx);
+        WindowsStateSnapshot {
+            main_window_id: self.main_window_id,
+            settings_window_id: if settings_open {
+                self.settings_window_id.get()
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Executes synchronous `ControlCommand::NavigateUi` targets (all targets except async `Settings` window open/close).
+    fn execute_sync_navigate_ui(
+        &mut self,
+        target: UiNavigationTarget,
+        cx: &mut Context<Self>,
+    ) -> (Result<JsonValue, ControlError>, bool) {
+        let target_name = target.target_wire_name();
+        let action_name = target.action_wire_name();
+        match target {
+            UiNavigationTarget::Settings { .. } => (
+                Err(ControlError::ExecutionFailed(
+                    "settings navigation must run on the async control dispatcher".into(),
+                )),
+                false,
+            ),
+            UiNavigationTarget::Kanban { open } => {
+                if open {
+                    self.open_tickets_kanban_inner(cx);
+                    self.kanban_modal = ZoomModalState::Open;
+                    self.sync_modal_webview_occlusion();
+                } else {
+                    self.tickets.cancel_dispatch();
+                    self.ticket_detail_modal.close_immediately();
+                    self.kanban_modal = ZoomModalState::Closed;
+                    self.sync_modal_webview_occlusion();
+                    self.reschedule_deadline_timer(cx);
+                }
+                self.pending_terminal_focus = true;
+                cx.notify();
+                let ui = self.ui_state_snapshot(cx);
+                let windows = self.windows_state_snapshot(cx);
+                (
+                    Ok(serialize_navigate_ui_payload(
+                        target_name,
+                        action_name,
+                        &ui,
+                        &windows,
+                    )),
+                    true,
+                )
+            }
+            UiNavigationTarget::TicketDetail { open, ticket_id } => {
+                if open {
+                    let Some(id) = ticket_id else {
+                        return (
+                            Err(ControlError::InvalidParams {
+                                tool: "navigate_ui".into(),
+                                message: "missing required `ticket_id` for ticket_detail open"
+                                    .into(),
+                            }),
+                            false,
+                        );
+                    };
+                    let Some(record) = self
+                        .tickets
+                        .records
+                        .iter()
+                        .find(|candidate| candidate.id == id)
+                        .cloned()
+                    else {
+                        return (Err(ControlError::Core(CoreError::UnknownTicket(id))), false);
+                    };
+                    self.open_ticket_detail_inner(record, cx);
+                    self.ticket_detail_modal.zoom = ZoomModalState::Open;
+                    self.sync_modal_webview_occlusion();
+                } else {
+                    self.ticket_detail_modal.close_immediately();
+                    self.sync_modal_webview_occlusion();
+                    self.reschedule_deadline_timer(cx);
+                }
+                self.pending_terminal_focus = true;
+                cx.notify();
+                let ui = self.ui_state_snapshot(cx);
+                let windows = self.windows_state_snapshot(cx);
+                (
+                    Ok(serialize_navigate_ui_payload(
+                        target_name,
+                        action_name,
+                        &ui,
+                        &windows,
+                    )),
+                    true,
+                )
+            }
+            UiNavigationTarget::CommandPalette { open, query } => {
+                if open {
+                    self.open_command_palette_inner(query, cx);
+                } else {
+                    self.close_command_palette_state();
+                    self.reschedule_deadline_timer(cx);
+                }
+                self.pending_terminal_focus = true;
+                cx.notify();
+                let ui = self.ui_state_snapshot(cx);
+                let windows = self.windows_state_snapshot(cx);
+                (
+                    Ok(serialize_navigate_ui_payload(
+                        target_name,
+                        action_name,
+                        &ui,
+                        &windows,
+                    )),
+                    true,
+                )
+            }
+            UiNavigationTarget::IconPicker { open, session_id } => {
+                if open {
+                    let target_id = match resolve_target_session_id(
+                        self.runtime.controller(),
+                        session_id,
+                        "no active session for icon picker",
+                    ) {
+                        Ok(id) => id,
+                        Err(err) => return (Err(err), false),
+                    };
+                    self.close_full_window_modals_immediately(cx);
+                    self.dismiss_transient_overlays();
+                    let row_index = self
+                        .runtime
+                        .controller()
+                        .sessions()
+                        .iter()
+                        .position(|session| session.id == target_id)
+                        .unwrap_or(0);
+                    let anchor_y_px = 96.0 + (row_index as f32) * 56.0;
+                    let initial_pack = active_builtin_icon_for_session(
+                        self.runtime.controller(),
+                        &self.buddies.controller,
+                        target_id,
+                    )
+                    .map_or_else(|| self.buddies.controller.active_pack(), BuddyIconId::pack);
+                    self.buddy_picker = Some(BuddyCharacterPickerState {
+                        session_id: target_id,
+                        anchor_y_px,
+                        selected_pack: initial_pack,
+                    });
+                    self.reschedule_deadline_timer_if_sooner(cx);
+                } else {
+                    self.buddy_picker = None;
+                }
+                self.pending_terminal_focus = true;
+                cx.notify();
+                let ui = self.ui_state_snapshot(cx);
+                let windows = self.windows_state_snapshot(cx);
+                (
+                    Ok(serialize_navigate_ui_payload(
+                        target_name,
+                        action_name,
+                        &ui,
+                        &windows,
+                    )),
+                    true,
+                )
+            }
+            UiNavigationTarget::AmbientPicker { open } => {
+                if open {
+                    self.close_full_window_modals_immediately(cx);
+                    self.dismiss_transient_overlays();
+                    if !self.ambient_sliver.is_visible() {
+                        if let Err(err) = self.ambient_sliver.set_visible(true) {
+                            return (Err(ControlError::Core(err)), false);
+                        }
+                        self.persist_ambient_state_now();
+                    }
+                    let _ = self.ambient_sliver.set_picker_open(true);
+                    self.reschedule_deadline_timer(cx);
+                } else {
+                    let _ = self.ambient_sliver.set_picker_open(false);
+                }
+                self.pending_terminal_focus = true;
+                cx.notify();
+                let ui = self.ui_state_snapshot(cx);
+                let windows = self.windows_state_snapshot(cx);
+                (
+                    Ok(serialize_navigate_ui_payload(
+                        target_name,
+                        action_name,
+                        &ui,
+                        &windows,
+                    )),
+                    true,
+                )
+            }
+            UiNavigationTarget::SidebarMode(mode) => {
+                if !self.set_sidebar_mode(mode, cx) {
+                    let message = self
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "failed to update sidebar mode".into());
+                    return (Err(ControlError::ExecutionFailed(message)), false);
+                }
+                self.pending_terminal_focus = true;
+                cx.notify();
+                let ui = self.ui_state_snapshot(cx);
+                let windows = self.windows_state_snapshot(cx);
+                (
+                    Ok(serialize_navigate_ui_payload(
+                        target_name,
+                        action_name,
+                        &ui,
+                        &windows,
+                    )),
+                    true,
+                )
+            }
+            UiNavigationTarget::RightTab(tab) => {
+                if let Err(err) = self.runtime.select_right_drawer_tab(tab) {
+                    return (Err(ControlError::Core(err)), false);
+                }
+                self.last_error = None;
+                self.sync_right_drawer_side_effects(cx);
+                cx.notify();
+                let ui = self.ui_state_snapshot(cx);
+                let windows = self.windows_state_snapshot(cx);
+                (
+                    Ok(serialize_navigate_ui_payload(
+                        target_name,
+                        action_name,
+                        &ui,
+                        &windows,
+                    )),
+                    true,
+                )
+            }
+        }
+    }
+
+    /// Immediately closes any open full-window modal overlays (`command_palette`, `kanban_modal`, `ticket_detail_modal`)
+    /// and restores native `WKWebView`/ambient occlusion state (`RULE-027`).
+    fn close_full_window_modals_immediately(&mut self, cx: &mut Context<Self>) {
+        let had_modal = self.has_open_modal_overlay();
+        self.command_palette = None;
+        if self.kanban_modal.is_visible() {
+            self.tickets.cancel_dispatch();
+            self.kanban_modal = ZoomModalState::Closed;
+        }
+        self.ticket_detail_modal.close_immediately();
+        self.sync_modal_webview_occlusion();
+        if had_modal {
+            self.reschedule_deadline_timer(cx);
+        }
     }
 
     /// Returns a live snapshot of cockpit preferences and Session override counts for `SettingsWindow`.
@@ -6923,8 +7381,8 @@ impl CockpitShell {
         }
     }
 
-    /// Smoothly zooms the 4-column Tickets Kanban board out from the Tickets drawer, pausing the ambient bar and occluding the Artifact `WKWebView`.
-    pub(crate) fn open_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shared state transition opening the 4-column Tickets Kanban board modal (`RULE-027`).
+    fn open_tickets_kanban_inner(&mut self, cx: &mut Context<Self>) {
         self.runtime.cancel_pending_prompt_edits();
         self.command_palette = None;
         self.ticket_detail_modal.close_immediately();
@@ -6941,6 +7399,11 @@ impl CockpitShell {
         self.sync_modal_webview_occlusion();
         self.maybe_auto_refresh_stale_tickets(cx);
         self.reschedule_deadline_timer(cx);
+    }
+
+    /// Smoothly zooms the 4-column Tickets Kanban board out from the Tickets drawer, pausing the ambient bar and occluding the Artifact `WKWebView`.
+    pub(crate) fn open_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tickets_kanban_inner(cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -6968,13 +7431,8 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Smoothly zooms forward the Ticket Detail modal for `record` above Kanban (or from the Right Drawer) while occluding native `WKWebView`s.
-    pub(crate) fn open_ticket_detail(
-        &mut self,
-        record: TicketRecord,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Shared state transition opening the Ticket Detail modal for `record` (`RULE-027`).
+    fn open_ticket_detail_inner(&mut self, record: TicketRecord, cx: &mut Context<Self>) {
         self.runtime.cancel_pending_prompt_edits();
         self.command_palette = None;
         self.dismiss_transient_overlays();
@@ -6989,6 +7447,16 @@ impl CockpitShell {
         }
         self.sync_modal_webview_occlusion();
         self.reschedule_deadline_timer(cx);
+    }
+
+    /// Smoothly zooms forward the Ticket Detail modal for `record` above Kanban (or from the Right Drawer) while occluding native `WKWebView`s.
+    pub(crate) fn open_ticket_detail(
+        &mut self,
+        record: TicketRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_ticket_detail_inner(record, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -7122,8 +7590,12 @@ impl CockpitShell {
         }
     }
 
-    /// Opens the Cmd+K Command Palette, occludes native `WKWebView`s non-destructively, and launches off-thread file indexing with stale-while-revalidate caching.
-    pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shared state transition opening the Cmd+K Command Palette with an optional prefilled query (`RULE-027`).
+    fn open_command_palette_inner(
+        &mut self,
+        initial_query: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.runtime.cancel_pending_prompt_edits();
         let closed_kanban = self.kanban_modal.is_visible() || self.ticket_detail_modal.is_visible();
         if self.kanban_modal.is_visible() {
@@ -7199,14 +7671,19 @@ impl CockpitShell {
             None => (Vec::new(), None, None, false, false, false),
         };
 
-        self.command_palette = Some(CommandPaletteState::new(
+        let mut palette = CommandPaletteState::new(
             static_items,
             initial_files,
             file_target_key,
             file_target_label,
             files_loading,
             files_truncated,
-        ));
+        );
+        if let Some(query) = initial_query {
+            palette.input.set_query(&query);
+            palette.refresh_ranking();
+        }
+        self.command_palette = Some(palette);
         self.sync_modal_webview_occlusion();
         if closed_kanban || self.ambient_sliver.is_visible() {
             self.reschedule_deadline_timer(cx);
@@ -7214,6 +7691,11 @@ impl CockpitShell {
         if should_fetch && let Some(target) = file_target {
             self.spawn_workspace_file_index(target, cx);
         }
+    }
+
+    /// Opens the Cmd+K Command Palette, occludes native `WKWebView`s non-destructively, and launches off-thread file indexing with stale-while-revalidate caching.
+    pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_command_palette_inner(None, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -8089,6 +8571,9 @@ fn format_command_palette_session_meta(
 
 impl Render for CockpitShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.main_window_id.is_none() {
+            self.main_window_id = macos_window::cg_window_id_from_window(window);
+        }
         if self.pending_terminal_focus {
             self.pending_terminal_focus = false;
             self.focus_handle.focus(window);

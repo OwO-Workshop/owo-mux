@@ -37,6 +37,7 @@ ghostty-vt = "=0.9.0"
 image = { version = "=0.25.10", default-features = false }
 png = { version = "=0.18.1", default-features = false }
 portable-pty = "=0.9.0"
+raw-window-handle = "=0.6.2"
 wry = { version = "=0.58.2", default-features = false }
 
 [dev-dependencies]

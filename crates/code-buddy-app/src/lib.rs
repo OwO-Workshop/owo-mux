@@ -12,6 +12,7 @@ mod ghostty_backend;
 mod local_pty;
 mod macos_power;
 pub mod macos_qos;
+pub mod macos_window;
 mod panels;
 pub mod remote_artifact;
 mod remote_tmux;
@@ -129,6 +130,9 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             cx,
         );
 
+        let settings_slot: Rc<Cell<Option<WindowHandle<SettingsWindow>>>> =
+            Rc::new(Cell::new(None));
+        let settings_window_id: Rc<Cell<Option<u32>>> = Rc::new(Cell::new(None));
         let mut cockpit_entity: Option<Entity<CockpitShell>> = None;
         let open_result = cx.open_window(
             WindowOptions {
@@ -141,8 +145,15 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             },
             |window, cx| {
                 cx.activate(true);
-                let entity =
-                    cx.new(|cx| CockpitShell::new_with_options(options.clone(), window, cx));
+                let entity = cx.new(|cx| {
+                    CockpitShell::new_with_options_and_settings_slot(
+                        options.clone(),
+                        Rc::clone(&settings_slot),
+                        Rc::clone(&settings_window_id),
+                        window,
+                        cx,
+                    )
+                });
                 cockpit_entity = Some(entity.clone());
                 entity
             },
@@ -150,20 +161,21 @@ pub fn launch_app_with_options(options: LaunchOptions) {
 
         match open_result {
             Ok(window_handle) => {
-                let settings_slot: Rc<Cell<Option<WindowHandle<SettingsWindow>>>> =
-                    Rc::new(Cell::new(None));
                 let cockpit_weak: Option<WeakEntity<CockpitShell>> =
                     cockpit_entity.take().map(|entity| entity.downgrade());
                 if let Some(weak_for_action) = cockpit_weak.clone() {
                     let slot_for_action = Rc::clone(&settings_slot);
+                    let win_id_for_action = Rc::clone(&settings_window_id);
                     cx.on_action(move |_: &OpenSettings, cx| {
                         let weak_for_defer = weak_for_action.clone();
                         let slot_for_defer = Rc::clone(&slot_for_action);
+                        let win_id_for_defer = Rc::clone(&win_id_for_action);
                         cx.defer(move |cx| {
                             if let Some(cockpit) = weak_for_defer.upgrade() {
                                 settings_window::open_or_focus_settings_window(
                                     &cockpit,
                                     &slot_for_defer,
+                                    &win_id_for_defer,
                                     cx,
                                 );
                             }
@@ -171,6 +183,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                     });
                 }
                 let slot_for_close = Rc::clone(&settings_slot);
+                let win_id_for_close = Rc::clone(&settings_window_id);
                 let quitting = Rc::new(Cell::new(false));
                 cx.on_window_closed(move |cx| {
                     let windows = cx.windows();
@@ -178,10 +191,15 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                         && !windows.contains(&settings_handle.into())
                     {
                         slot_for_close.set(None);
+                        win_id_for_close.set(None);
                     }
                     let main_handle: AnyWindowHandle = window_handle.into();
                     if !windows.contains(&main_handle) && !quitting.replace(true) {
-                        settings_window::close_settings_window_if_open(&slot_for_close, cx);
+                        settings_window::close_settings_window_if_open(
+                            &slot_for_close,
+                            &win_id_for_close,
+                            cx,
+                        );
                         cx.quit();
                     }
                 })

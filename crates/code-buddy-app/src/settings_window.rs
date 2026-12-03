@@ -16,6 +16,7 @@ use gpui::{
 
 use crate::buddy_sprites::BuddySpriteAtlas;
 use crate::cockpit_shell::{CockpitShell, to_key_modifiers};
+use crate::macos_window;
 use crate::panels::{resolve_icon_sprite_source, simple_tooltip_builder};
 
 /// Default width in logical pixels of the native macOS Settings window (520 px fits 8 preview sprites and 4 wrapping theme swatches per row cleanly).
@@ -223,10 +224,15 @@ pub(crate) fn settings_window_options(cx: &App) -> WindowOptions {
 pub(crate) fn open_or_focus_settings_window(
     cockpit: &Entity<CockpitShell>,
     slot: &Rc<Cell<Option<WindowHandle<SettingsWindow>>>>,
+    settings_window_id: &Rc<Cell<Option<u32>>>,
     cx: &mut App,
 ) {
     if let Some(handle) = slot.get() {
         let activated = handle.update(cx, |view, window, _cx| {
+            if let Some(id) = macos_window::cg_window_id_from_window(window) {
+                view.own_window_id = Some(id);
+                view.settings_window_id.set(Some(id));
+            }
             view.focus_handle.focus(window);
             window.activate_window();
             window.refresh();
@@ -239,12 +245,14 @@ pub(crate) fn open_or_focus_settings_window(
             return;
         }
         slot.set(None);
+        settings_window_id.set(None);
     }
 
     let cockpit_entity = cockpit.clone();
+    let shared_window_id = Rc::clone(settings_window_id);
     let options = settings_window_options(cx);
     match cx.open_window(options, move |window, cx| {
-        cx.new(|cx| SettingsWindow::new(cockpit_entity, window, cx))
+        cx.new(|cx| SettingsWindow::new(cockpit_entity, shared_window_id, window, cx))
     }) {
         Ok(handle) => {
             slot.set(Some(handle));
@@ -254,16 +262,19 @@ pub(crate) fn open_or_focus_settings_window(
             .detach();
         }
         Err(err) => {
+            settings_window_id.set(None);
             eprintln!("code-buddy failed to open Settings window: {err}");
         }
     }
 }
 
-/// Closes the Settings window if one is currently open (called when the main cockpit window closes).
+/// Closes the Settings window if one is currently open (called when the main cockpit window closes or via `ctl ui settings close`).
 pub(crate) fn close_settings_window_if_open(
     slot: &Rc<Cell<Option<WindowHandle<SettingsWindow>>>>,
+    settings_window_id: &Rc<Cell<Option<u32>>>,
     cx: &mut App,
 ) {
+    settings_window_id.set(None);
     if let Some(handle) = slot.take() {
         let _ = handle.update(cx, |_view, window, _cx| {
             window.remove_window();
@@ -275,6 +286,10 @@ pub(crate) fn close_settings_window_if_open(
 pub struct SettingsWindow {
     /// Weak handle to the main `CockpitShell` entity so Settings never prevents cockpit teardown.
     cockpit: WeakEntity<CockpitShell>,
+    /// Shared cell publishing this Settings window's live macOS `CGWindowID` to `CockpitShell`.
+    settings_window_id: Rc<Cell<Option<u32>>>,
+    /// Last `CGWindowID` captured for this window instance so `Drop` only clears its own ID.
+    own_window_id: Option<u32>,
     /// Focus handle keeping `Esc` and `Cmd+W` key handling active inside the Settings window.
     focus_handle: FocusHandle,
     /// Lazy built-in BGRA8 `RenderImage` cache backing live animated Icon Pack preview strips.
@@ -293,12 +308,27 @@ pub struct SettingsWindow {
     animation_task: Option<Task<()>>,
 }
 
+impl Drop for SettingsWindow {
+    fn drop(&mut self) {
+        if self.own_window_id.is_some() && self.settings_window_id.get() == self.own_window_id {
+            self.settings_window_id.set(None);
+        }
+    }
+}
+
 impl SettingsWindow {
-    /// Creates a new `SettingsWindow` bound live to `cockpit` and focuses its root keyboard handler.
-    pub fn new(cockpit: Entity<CockpitShell>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Creates a new `SettingsWindow` bound live to `cockpit`, records its macOS `CGWindowID`, and focuses its root keyboard handler.
+    pub fn new(
+        cockpit: Entity<CockpitShell>,
+        settings_window_id: Rc<Cell<Option<u32>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
         let window_is_active = window.is_window_active();
+        let own_window_id = macos_window::cg_window_id_from_window(window);
+        settings_window_id.set(own_window_id);
         let initial_snapshot = cockpit.read(cx).settings_snapshot();
 
         let cockpit_subscription = cx.observe(&cockpit, |view, cockpit, cx| {
@@ -319,6 +349,8 @@ impl SettingsWindow {
 
         let mut view = Self {
             cockpit: cockpit.downgrade(),
+            settings_window_id,
+            own_window_id,
             focus_handle,
             sprites: BuddySpriteAtlas::new(),
             last_snapshot: initial_snapshot,
@@ -1175,7 +1207,13 @@ fn render_terminal_font_size_row(
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.own_window_id.is_none()
+            && let Some(id) = macos_window::cg_window_id_from_window(window)
+        {
+            self.own_window_id = Some(id);
+            self.settings_window_id.set(Some(id));
+        }
         let Some(cockpit) = self.cockpit.upgrade() else {
             return div().size_full().into_any_element();
         };
