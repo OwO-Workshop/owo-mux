@@ -265,9 +265,9 @@ pub struct CockpitShell {
     user_switched_session: bool,
     /// Tracks whether `persist_sessions_on_quit` already flushed state during app shutdown so `Drop` avoids duplicate I/O.
     persisted_on_shutdown: bool,
-    /// Fingerprint of all live Session working directories for debounced `sessions.json` saves.
+    /// Fingerprint of all live Session titles and working directories for debounced `sessions.json` saves.
     last_sessions_cwd_hash: u64,
-    /// Monotonic timestamp when a working-directory change first dirtied persisted session state.
+    /// Monotonic timestamp when a title or working-directory change first dirtied persisted session state.
     sessions_cwd_dirty_since_ms: Option<u64>,
     /// Sub-line vertical scroll remainder carried across high-resolution macOS trackpad wheel events.
     scroll_pixel_remainder: f32,
@@ -1253,7 +1253,7 @@ impl CockpitShell {
         self.refresh_open_session_tracker();
     }
 
-    /// Marks persisted session state dirty when any live Session's working directory changes.
+    /// Marks persisted session state dirty when any live Session's working directory or title changes.
     fn check_sessions_cwd_dirty(&mut self, now_ms: u64) {
         let next_hash = compute_sessions_cwd_hash(self.runtime.controller());
         if next_hash != self.last_sessions_cwd_hash {
@@ -1264,7 +1264,7 @@ impl CockpitShell {
         }
     }
 
-    /// Flushes debounced working-directory changes to `sessions.json` once `SESSIONS_CWD_SAVE_DEBOUNCE_MS` has elapsed.
+    /// Flushes debounced working-directory and title changes to `sessions.json` once `SESSIONS_CWD_SAVE_DEBOUNCE_MS` has elapsed.
     fn flush_debounced_sessions_if_due(&mut self, now_ms: u64) {
         if let Some(dirty_since) = self.sessions_cwd_dirty_since_ms
             && now_ms >= dirty_since
@@ -11286,6 +11286,9 @@ fn reconcile_discovered_panes_into_runtime(
                         );
                     }
                     if let Some((saved_slot, saved)) = matched_persisted {
+                        if let Some(pane_title) = pane.pane.pane_title.as_deref() {
+                            runtime.seed_terminal_title_baseline(session_id, pane_title);
+                        }
                         if !user_reordered_sessions {
                             if let Some(target_index) = persisted_adoption_target_index(
                                 runtime.controller().sessions(),
@@ -11622,11 +11625,12 @@ fn parse_trailing_session_number(title: &str) -> Option<u64> {
     trimmed.parse::<u64>().ok()
 }
 
-/// Computes a deterministic hash fingerprint over every live Session's `(id, working_directory)`.
+/// Computes a deterministic hash fingerprint over every live Session's `(id, title, working_directory)`.
 fn compute_sessions_cwd_hash(controller: &CockpitController) -> u64 {
     let mut hasher = DefaultHasher::new();
     for session in controller.sessions() {
         session.id.raw().hash(&mut hasher);
+        session.title.as_str().hash(&mut hasher);
         session.working_directory.as_deref().hash(&mut hasher);
     }
     hasher.finish()
@@ -15041,5 +15045,22 @@ mod tests {
             target_id
         ));
         assert!(stale_pending.is_none());
+    }
+
+    #[test]
+    fn compute_sessions_cwd_hash_detects_session_title_changes_for_debounced_persistence()
+    -> Result<(), CoreError> {
+        let local_id = HostId::new("local");
+        let mut controller = CockpitController::new(Host::local(local_id.clone(), "Local"));
+        let session_id = controller.create_session(&local_id, "zsh".into(), None)?;
+
+        let initial_hash = compute_sessions_cwd_hash(&controller);
+        controller.set_session_title(session_id, "zsh".into())?;
+        assert_eq!(compute_sessions_cwd_hash(&controller), initial_hash);
+
+        controller.set_session_title(session_id, "Auth Refactor".into())?;
+        let renamed_hash = compute_sessions_cwd_hash(&controller);
+        assert_ne!(renamed_hash, initial_hash);
+        Ok(())
     }
 }
