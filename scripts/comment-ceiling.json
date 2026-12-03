@@ -20,6 +20,7 @@
     "crates/code-buddy-app/src/local_pty.rs",
     "crates/code-buddy-app/src/macos_power.rs",
     "crates/code-buddy-app/src/macos_qos.rs",
+    "crates/code-buddy-app/src/macos_window.rs",
     "crates/code-buddy-app/src/main.rs",
     "crates/code-buddy-app/src/panels/ambient_sliver.rs",
     "crates/code-buddy-app/src/panels/artifact_webview.rs",
