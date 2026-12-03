@@ -85,6 +85,10 @@ const WORKER_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_millis(250);
 const WORKER_FIFO_SHUTDOWN_SLICE: Duration = Duration::from_millis(120);
 /// Poll interval while waiting for graceful worker exit during `shutdown`.
 const WORKER_SHUTDOWN_POLL_SLICE: Duration = Duration::from_millis(10);
+/// Delay between `tmux` bounce `refresh-client -C` and restoring exact dimensions so `SIGWINCH` does not coalesce.
+const TMUX_REDRAW_RESTORE_DELAY: Duration = Duration::from_millis(40);
+/// Settle delay after restoring `tmux` dimensions so full-screen TUIs finish repainting before `capture-pane`.
+const TMUX_REDRAW_CAPTURE_DELAY: Duration = Duration::from_millis(50);
 
 /// Live connection status for a remote SSH Host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -757,6 +761,15 @@ enum PendingCommand {
     },
 }
 
+/// Staged hard-redraw timer for a `tmux` pane preventing `SIGWINCH` coalescing and premature `capture-pane`.
+#[derive(Debug, Clone, Copy)]
+enum PendingRedrawStage {
+    /// Waiting to restore the pane's exact `TerminalSize` after the bounce resize took effect.
+    RestoreSize { at: Instant },
+    /// Waiting for the TUI to finish repainting at the restored size before issuing `capture-pane`.
+    CapturePane { at: Instant },
+}
+
 /// Per-Session remote `tmux` pane state owned by `RemoteWorker`.
 struct BoundPane {
     pane_id: String,
@@ -764,7 +777,8 @@ struct BoundPane {
     size: TerminalSize,
     adopted: bool,
     exited: bool,
-    awaiting_capture_sync: bool,
+    pending_capture_syncs: usize,
+    pending_redraw: Option<PendingRedrawStage>,
     needs_resync: bool,
     passthrough: TmuxPassthroughUnwrapper,
     output_tx: SyncSender<Vec<u8>>,
@@ -1355,10 +1369,15 @@ impl SessionBackend for RemoteTmuxSessionBackend {
     }
 
     fn refresh_metadata(&mut self) {
-        let _ = self.enqueue_command(
+        if let Err(err) = self.enqueue_command(
             "refresh remote tmux metadata",
             WorkerCommand::RefreshMetadata,
-        );
+        ) {
+            eprintln!(
+                "code-buddy remote tmux ({}) metadata refresh enqueue failed: {err}",
+                self.host_id
+            );
+        }
     }
 
     fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
@@ -1580,11 +1599,12 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 continue;
             }
 
-            let timeout = self.time_until_next_liveness_poll();
+            let timeout = self.time_until_next_timer();
             match self.worker_rx.recv_timeout(timeout) {
                 Ok(WorkerInput::Command(WorkerCommand::Shutdown)) => break,
                 Ok(WorkerInput::Command(command)) => {
                     self.handle_command(command);
+                    self.advance_pending_redraws();
                 }
                 Ok(WorkerInput::Wire { generation, event }) => {
                     if self
@@ -1595,6 +1615,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         self.confirm_handshake_if_needed();
                         self.handle_wire_event(event);
                     }
+                    self.advance_pending_redraws();
                 }
                 Ok(WorkerInput::Disconnected { generation, reason }) => {
                     if self
@@ -1606,7 +1627,10 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    self.trigger_liveness_poll();
+                    self.advance_pending_redraws();
+                    if self.time_until_next_liveness_poll().is_zero() {
+                        self.trigger_liveness_poll();
+                    }
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -1713,7 +1737,8 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         for session_id in bound_ids {
             if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
                 bound.passthrough.clear();
-                bound.awaiting_capture_sync = true;
+                bound.pending_redraw = None;
+                bound.pending_capture_syncs = 1;
                 bound.needs_resync = false;
                 let resize_cmd = encode_refresh_client_size(Some(&bound.window_id), bound.size)
                     .map_err(CoreError::from)?;
@@ -1814,6 +1839,10 @@ impl<T: TmuxTransport> RemoteWorker<T> {
 
     fn mark_disconnected(&mut self, reason: String) {
         self.flow.clear();
+        for bound in self.sessions_by_id.values_mut() {
+            bound.pending_capture_syncs = 0;
+            bound.pending_redraw = None;
+        }
         if let Some(mut conn) = self.connection.take() {
             while let Some(pending) = conn.pending_commands.pop_front() {
                 if let PendingCommand::SpawnWindow { reply_tx, .. } = pending {
@@ -1858,7 +1887,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         pane: &TmuxPaneInfo,
         size: TerminalSize,
         adopted: bool,
-        awaiting_capture_sync: bool,
+        pending_capture_syncs: usize,
         output_tx: SyncSender<Vec<u8>>,
     ) {
         let pane_id = pane.pane_id.clone();
@@ -1873,7 +1902,8 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 size,
                 adopted,
                 exited: pane.is_dead,
-                awaiting_capture_sync,
+                pending_capture_syncs,
+                pending_redraw: None,
                 needs_resync: false,
                 passthrough: TmuxPassthroughUnwrapper::new(),
                 output_tx,
@@ -2002,7 +2032,15 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 }
                 let pane_id = pane.pane_id.clone();
                 let window_id = pane.window_id.clone();
-                self.bind_pane(session_id, &pane, size, true, true, output_tx);
+                let initial_capture_syncs = usize::from(self.connection.is_some());
+                self.bind_pane(
+                    session_id,
+                    &pane,
+                    size,
+                    true,
+                    initial_capture_syncs,
+                    output_tx,
+                );
 
                 let write_err = if let Some(conn) = self.connection.as_mut() {
                     let initial_step = if self.options.configure_isolated_server {
@@ -2072,6 +2110,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     return;
                 };
                 bound.size = size;
+                bound.pending_redraw = None;
                 let window_id = bound.window_id.clone();
                 let write_err = if let Some(conn) = self.connection.as_mut() {
                     encode_refresh_client_size(Some(&window_id), size)
@@ -2094,40 +2133,53 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 }
                 bound.size = size;
                 bound.passthrough.clear();
-                bound.awaiting_capture_sync = true;
                 bound.needs_resync = false;
+                if self.connection.is_none() {
+                    bound.pending_redraw = None;
+                    return;
+                }
                 let window_id = bound.window_id.clone();
                 let pane_id = bound.pane_id.clone();
-                let write_err = if let Some(conn) = self.connection.as_mut() {
-                    let bounce_step = match compute_redraw_bounce_size(size) {
-                        Some(bounce) => encode_refresh_client_size(Some(&window_id), bounce)
+                let bounce_size = compute_redraw_bounce_size(size);
+                let restore_at =
+                    bounce_size.and_then(|_| Instant::now().checked_add(TMUX_REDRAW_RESTORE_DELAY));
+                if let (Some(bounce), Some(at)) = (bounce_size, restore_at) {
+                    bound.pending_redraw = Some(PendingRedrawStage::RestoreSize { at });
+                    let write_err = if let Some(conn) = self.connection.as_mut() {
+                        encode_refresh_client_size(Some(&window_id), bounce)
                             .map_err(CoreError::from)
-                            .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore)),
-                        None => Ok(()),
+                            .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                            .err()
+                    } else {
+                        None
                     };
-                    bounce_step
-                        .and_then(|()| {
-                            encode_refresh_client_size(Some(&window_id), size)
-                                .map_err(CoreError::from)
-                        })
-                        .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
-                        .and_then(|()| encode_capture_pane(&pane_id).map_err(CoreError::from))
-                        .and_then(|cmd| {
-                            conn.write_command(
-                                &cmd,
-                                PendingCommand::CapturePane {
-                                    session_id,
-                                    clear_first: true,
-                                },
-                            )
-                        })
-                        .err()
+                    if let Some(err) = write_err {
+                        self.mark_disconnected(err.to_string());
+                    }
                 } else {
-                    bound.awaiting_capture_sync = false;
-                    None
-                };
-                if let Some(err) = write_err {
-                    self.mark_disconnected(err.to_string());
+                    bound.pending_redraw = None;
+                    bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
+                    let write_err = if let Some(conn) = self.connection.as_mut() {
+                        encode_refresh_client_size(Some(&window_id), size)
+                            .map_err(CoreError::from)
+                            .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                            .and_then(|()| encode_capture_pane(&pane_id).map_err(CoreError::from))
+                            .and_then(|cmd| {
+                                conn.write_command(
+                                    &cmd,
+                                    PendingCommand::CapturePane {
+                                        session_id,
+                                        clear_first: true,
+                                    },
+                                )
+                            })
+                            .err()
+                    } else {
+                        None
+                    };
+                    if let Some(err) = write_err {
+                        self.mark_disconnected(err.to_string());
+                    }
                 }
             }
             WorkerCommand::RefreshMetadata => {
@@ -2182,7 +2234,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 if let Some(&session_id) = self.session_by_pane.get(&pane_id)
                     && let Some(bound) = self.sessions_by_id.get_mut(&session_id)
                 {
-                    if bound.awaiting_capture_sync {
+                    if bound.pending_capture_syncs > 0 || bound.pending_redraw.is_some() {
                         return;
                     }
                     let clean_bytes = bound.passthrough.feed(bytes);
@@ -2197,10 +2249,11 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             TmuxControlEvent::Pause { pane_id } => {
                 if let Ok(Some(recovery)) = self.flow.on_pause(&pane_id) {
                     let target_session = self.session_by_pane.get(&pane_id).copied();
-                    if let Some(session_id) = target_session
+                    if self.connection.is_some()
+                        && let Some(session_id) = target_session
                         && let Some(bound) = self.sessions_by_id.get_mut(&session_id)
                     {
-                        bound.awaiting_capture_sync = true;
+                        bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
                         bound.passthrough.clear();
                     }
                     let capture_pending = match target_session {
@@ -2292,7 +2345,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 clear_first,
             }) => {
                 if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
-                    bound.awaiting_capture_sync = false;
+                    bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_sub(1);
                 }
                 if block.is_error {
                     self.emit_lifecycle(SessionOutputEvent::Error {
@@ -2324,7 +2377,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         let pane = panes.remove(0);
                         let pane_id = pane.pane_id.clone();
                         let window_id = pane.window_id.clone();
-                        self.bind_pane(session_id, &pane, size, false, false, output_tx);
+                        self.bind_pane(session_id, &pane, size, false, 0, output_tx);
 
                         let write_err = if let Some(conn) = self.connection.as_mut() {
                             encode_set_remain_on_exit(&pane_id, true)
@@ -2463,11 +2516,17 @@ impl<T: TmuxTransport> RemoteWorker<T> {
     }
 
     fn schedule_pending_resyncs(&mut self) {
+        if self.connection.is_none() {
+            return;
+        }
         let mut to_resync: Vec<(SessionId, String)> = self
             .sessions_by_id
             .iter()
             .filter(|(_, bound)| {
-                bound.needs_resync && !bound.awaiting_capture_sync && !bound.exited
+                bound.needs_resync
+                    && bound.pending_capture_syncs == 0
+                    && bound.pending_redraw.is_none()
+                    && !bound.exited
             })
             .map(|(&session_id, bound)| (session_id, bound.pane_id.clone()))
             .collect();
@@ -2476,7 +2535,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         for (session_id, pane_id) in to_resync {
             if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
                 bound.needs_resync = false;
-                bound.awaiting_capture_sync = true;
+                bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
                 bound.passthrough.clear();
             }
             let write_err = if let Some(conn) = self.connection.as_mut() {
@@ -2502,6 +2561,120 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         }
     }
 
+    /// Executes any due staged hard-redraw transitions (`RestoreSize` -> `CapturePane`) without blocking the worker loop.
+    fn advance_pending_redraws(&mut self) {
+        if self.connection.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let mut due: Vec<(SessionId, PendingRedrawStage)> = self
+            .sessions_by_id
+            .iter()
+            .filter_map(|(&session_id, bound)| {
+                let stage = bound.pending_redraw?;
+                let at = match stage {
+                    PendingRedrawStage::RestoreSize { at }
+                    | PendingRedrawStage::CapturePane { at } => at,
+                };
+                (at <= now).then_some((session_id, stage))
+            })
+            .collect();
+        due.sort_by_key(|(session_id, _)| *session_id);
+
+        for (session_id, stage) in due {
+            match stage {
+                PendingRedrawStage::RestoreSize { .. } => {
+                    let Some(bound) = self.sessions_by_id.get_mut(&session_id) else {
+                        continue;
+                    };
+                    if bound.exited {
+                        bound.pending_redraw = None;
+                        continue;
+                    }
+                    let target_size = bound.size;
+                    let window_id = bound.window_id.clone();
+                    let pane_id = bound.pane_id.clone();
+                    let capture_at = Instant::now().checked_add(TMUX_REDRAW_CAPTURE_DELAY);
+                    if let Some(at) = capture_at {
+                        bound.pending_redraw = Some(PendingRedrawStage::CapturePane { at });
+                        let write_err = if let Some(conn) = self.connection.as_mut() {
+                            encode_refresh_client_size(Some(&window_id), target_size)
+                                .map_err(CoreError::from)
+                                .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                                .err()
+                        } else {
+                            None
+                        };
+                        if let Some(err) = write_err {
+                            self.mark_disconnected(err.to_string());
+                            return;
+                        }
+                    } else {
+                        bound.pending_redraw = None;
+                        bound.passthrough.clear();
+                        bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
+                        let write_err = if let Some(conn) = self.connection.as_mut() {
+                            encode_refresh_client_size(Some(&window_id), target_size)
+                                .map_err(CoreError::from)
+                                .and_then(|cmd| conn.write_command(&cmd, PendingCommand::Ignore))
+                                .and_then(|()| {
+                                    encode_capture_pane(&pane_id).map_err(CoreError::from)
+                                })
+                                .and_then(|cmd| {
+                                    conn.write_command(
+                                        &cmd,
+                                        PendingCommand::CapturePane {
+                                            session_id,
+                                            clear_first: true,
+                                        },
+                                    )
+                                })
+                                .err()
+                        } else {
+                            None
+                        };
+                        if let Some(err) = write_err {
+                            self.mark_disconnected(err.to_string());
+                            return;
+                        }
+                    }
+                }
+                PendingRedrawStage::CapturePane { .. } => {
+                    let Some(bound) = self.sessions_by_id.get_mut(&session_id) else {
+                        continue;
+                    };
+                    bound.pending_redraw = None;
+                    if bound.exited {
+                        continue;
+                    }
+                    bound.passthrough.clear();
+                    bound.pending_capture_syncs = bound.pending_capture_syncs.saturating_add(1);
+                    let pane_id = bound.pane_id.clone();
+                    let write_err = if let Some(conn) = self.connection.as_mut() {
+                        encode_capture_pane(&pane_id)
+                            .map_err(CoreError::from)
+                            .and_then(|cmd| {
+                                conn.write_command(
+                                    &cmd,
+                                    PendingCommand::CapturePane {
+                                        session_id,
+                                        clear_first: true,
+                                    },
+                                )
+                            })
+                            .err()
+                    } else {
+                        None
+                    };
+                    if let Some(err) = write_err {
+                        self.mark_disconnected(err.to_string());
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     fn trigger_liveness_poll(&mut self) {
         self.last_liveness_poll = Instant::now();
         let write_err = if let Some(conn) = self.connection.as_mut() {
@@ -2518,6 +2691,22 @@ impl<T: TmuxTransport> RemoteWorker<T> {
     fn time_until_next_liveness_poll(&self) -> Duration {
         let elapsed = self.last_liveness_poll.elapsed();
         self.liveness_poll_interval.saturating_sub(elapsed)
+    }
+
+    /// Returns the shortest remaining wait across the liveness poll interval and any staged pane redraw timers.
+    fn time_until_next_timer(&self) -> Duration {
+        let mut timeout = self.time_until_next_liveness_poll();
+        let now = Instant::now();
+        for bound in self.sessions_by_id.values() {
+            if let Some(stage) = bound.pending_redraw {
+                let at = match stage {
+                    PendingRedrawStage::RestoreSize { at }
+                    | PendingRedrawStage::CapturePane { at } => at,
+                };
+                timeout = timeout.min(at.saturating_duration_since(now));
+            }
+        }
+        timeout
     }
 
     fn emit_output(&mut self, session_id: SessionId, bytes: Vec<u8>) {

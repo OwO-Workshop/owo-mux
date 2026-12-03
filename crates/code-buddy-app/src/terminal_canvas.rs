@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
 use code_buddy_core::{
-    ABSENT_ROW_ID, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG, SessionId,
-    SmartCopyTarget, TerminalCell, TerminalCellPoint, TerminalCellStyle, TerminalGridGeometry,
-    TerminalMouseButton, TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalSelection,
-    TerminalSelectionMode, TerminalSize, TerminalSnapshot, ThemeColors, extract_selected_text,
-    hit_test_terminal_cell, is_safe_openable_url, resolve_smart_copy_target,
+    ABSENT_ROW_ID, DEFAULT_TERMINAL_BG, DEFAULT_TERMINAL_CURSOR, DEFAULT_TERMINAL_FG,
+    DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TERMINAL_LINE_HEIGHT_PX, SessionId, SmartCopyTarget,
+    TerminalCell, TerminalCellPoint, TerminalCellStyle, TerminalGridGeometry, TerminalMouseButton,
+    TerminalMouseSurface, TerminalPalette, TerminalRgb, TerminalSelection, TerminalSelectionMode,
+    TerminalSize, TerminalSnapshot, ThemeColors, extract_selected_text, hit_test_terminal_cell,
+    is_safe_openable_url, resolve_smart_copy_target,
 };
 use gpui::{
     App, Bounds, ContentMask, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point,
@@ -23,9 +24,9 @@ use crate::theme::{
 /// Default monospace font family on macOS for terminal cells.
 pub const TERMINAL_FONT_FAMILY: &str = "Menlo";
 /// Terminal font size in logical pixels (standard crisp Retina terminal size).
-pub const TERMINAL_FONT_SIZE_PX: f32 = 13.0;
+pub const TERMINAL_FONT_SIZE_PX: f32 = DEFAULT_TERMINAL_FONT_SIZE_PX as f32;
 /// Terminal line height in logical pixels (~1.46x font size for comfortable line spacing).
-pub const TERMINAL_LINE_HEIGHT_PX: f32 = 19.0;
+pub const TERMINAL_LINE_HEIGHT_PX: f32 = DEFAULT_TERMINAL_LINE_HEIGHT_PX;
 /// Inner horizontal/vertical padding around the terminal cell grid.
 pub const TERMINAL_PADDING_PX: f32 = 10.0;
 /// Fallback monospace advance width when CoreText reports zero width.

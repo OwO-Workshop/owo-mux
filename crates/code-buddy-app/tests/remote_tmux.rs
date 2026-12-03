@@ -2142,13 +2142,34 @@ fn remote_tmux_force_redraw_bounces_resize_resyncs_capture_and_refreshes_metadat
     assert!(adopt_capture.starts_with("capture-pane -t %7 "));
     conn.send_wire("%begin 300 4 1\ninitial line\n%end 300 4 1\n");
 
-    let _ = backend.poll_events();
+    let init_deadline = Instant::now() + Duration::from_secs(2);
+    let mut initial_text = String::new();
+    while Instant::now() < init_deadline && !initial_text.contains("initial line") {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Output {
+                session_id: evt_id,
+                bytes,
+            } = event
+                && evt_id == session_id
+            {
+                initial_text.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        if !initial_text.contains("initial line") {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(
+        initial_text.contains("initial line"),
+        "expected initial capture replay before force redraw, got {initial_text:?}"
+    );
 
     backend.force_redraw_session(session_id, target_size)?;
 
     let bounce_cmd = conn.recv_command(Duration::from_secs(2))?;
     assert_eq!(bounce_cmd, "refresh-client -C @2:99x32\n");
     conn.send_wire("%begin 300 5 1\n%end 300 5 1\n");
+    conn.send_wire("%output %7 intermediate-bounce-noise\n");
 
     let restore_cmd = conn.recv_command(Duration::from_secs(2))?;
     assert_eq!(restore_cmd, "refresh-client -C @2:100x32\n");
@@ -2176,6 +2197,10 @@ fn remote_tmux_force_redraw_bounces_resize_resyncs_capture_and_refreshes_metadat
         }
     }
     let replay_text = String::from_utf8_lossy(&replayed);
+    assert!(
+        !replay_text.contains("intermediate-bounce-noise"),
+        "expected intermediate bounce output to stay suppressed until capture-pane completes, got {replay_text:?}"
+    );
     assert!(
         replay_text.contains("\x1b[0m\x1b[3J\x1b[2J\x1b[H"),
         "expected full resync clear prefix in replay, got {replay_text:?}"
@@ -2206,6 +2231,140 @@ fn remote_tmux_force_redraw_bounces_resize_resyncs_capture_and_refreshes_metadat
     assert_eq!(
         backend.session_working_directory(session_id).as_deref(),
         Some("/Volumes/Tabletop/Office/code-buddy")
+    );
+    Ok(())
+}
+
+#[test]
+fn remote_tmux_resize_cancels_pending_redraw_and_overlapping_captures_stay_suppressed()
+-> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+
+    let mut host_config = RemoteHostConfig::new(HostId::new("mini"), "Mac Mini", "mini")?;
+    host_config.adopt_existing_sessions = true;
+
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        host_config,
+        transport,
+        Duration::from_millis(20),
+        Duration::from_secs(60),
+    )?;
+
+    let pause_cmd = conn.recv_command(Duration::from_secs(2))?;
+    assert!(pause_cmd.starts_with("refresh-client -f pause-after="));
+    conn.send_wire("%begin 310 1 1\n%end 310 1 1\n");
+
+    let list_cmd = conn.recv_command(Duration::from_secs(2))?;
+    assert!(list_cmd.starts_with("list-panes "));
+    conn.send_wire(
+        "%begin 310 2 1\n$0\tcode-buddy\t@4\tbash\t%9\t/tmp\t0\t\t\t6100\tbash\tbash\n%end 310 2 1\n",
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut discovered = Vec::new();
+    while Instant::now() < deadline && discovered.is_empty() {
+        discovered = backend.drain_discovered_panes();
+        if discovered.is_empty() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(discovered.len(), 1);
+
+    let session_id = SessionId::new(88);
+    let initial_size = TerminalSize::new(100, 32, 8, 19)?;
+    let resized_size = TerminalSize::new(120, 40, 8, 19)?;
+    backend.adopt_pane(session_id, &discovered[0], initial_size)?;
+
+    let adopt_resize = conn.recv_command(Duration::from_secs(2))?;
+    assert_eq!(adopt_resize, "refresh-client -C @4:100x32\n");
+    conn.send_wire("%begin 310 3 1\n%end 310 3 1\n");
+
+    let adopt_capture = conn.recv_command(Duration::from_secs(2))?;
+    assert!(adopt_capture.starts_with("capture-pane -t %9 "));
+    conn.send_wire("%begin 310 4 1\ninitial\n%end 310 4 1\n");
+    let init_deadline = Instant::now() + Duration::from_secs(2);
+    let mut init_text = String::new();
+    while Instant::now() < init_deadline && !init_text.contains("initial") {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Output {
+                session_id: evt_id,
+                bytes,
+            } = event
+                && evt_id == session_id
+            {
+                init_text.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        if !init_text.contains("initial") {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(
+        init_text.contains("initial"),
+        "expected initial capture before redraw test, got {init_text:?}"
+    );
+
+    backend.force_redraw_session(session_id, initial_size)?;
+    let bounce_cmd = conn.recv_command(Duration::from_secs(2))?;
+    assert_eq!(bounce_cmd, "refresh-client -C @4:99x32\n");
+    conn.send_wire("%begin 310 5 1\n%end 310 5 1\n");
+
+    backend.resize_session(session_id, resized_size)?;
+    let explicit_resize = conn.recv_command(Duration::from_secs(2))?;
+    assert_eq!(explicit_resize, "refresh-client -C @4:120x40\n");
+    conn.send_wire("%begin 310 6 1\n%end 310 6 1\n");
+
+    assert!(
+        conn.recv_command(Duration::from_millis(150)).is_err(),
+        "stale redraw restore/capture must stay cancelled after explicit resize"
+    );
+
+    let tiny_size = TerminalSize::new(2, 2, 8, 19)?;
+    backend.force_redraw_session(session_id, tiny_size)?;
+    backend.force_redraw_session(session_id, tiny_size)?;
+
+    let first_resize = conn.recv_command(Duration::from_secs(2))?;
+    assert_eq!(first_resize, "refresh-client -C @4:2x2\n");
+    let first_capture = conn.recv_command(Duration::from_secs(2))?;
+    assert!(first_capture.starts_with("capture-pane -t %9 "));
+    let second_resize = conn.recv_command(Duration::from_secs(2))?;
+    assert_eq!(second_resize, "refresh-client -C @4:2x2\n");
+    let second_capture = conn.recv_command(Duration::from_secs(2))?;
+    assert!(second_capture.starts_with("capture-pane -t %9 "));
+
+    conn.send_wire("%begin 310 7 1\n%end 310 7 1\n");
+    conn.send_wire("%begin 310 8 1\nfirst capture\n%end 310 8 1\n");
+    conn.send_wire("%output %9 between-overlapping-captures\n");
+    conn.send_wire("%begin 310 9 1\n%end 310 9 1\n");
+    conn.send_wire("%begin 310 10 1\nsecond capture\n%end 310 10 1\n");
+    conn.send_wire("%output %9 live-after-second\n");
+
+    let collect_deadline = Instant::now() + Duration::from_secs(2);
+    let mut collected = String::new();
+    while Instant::now() < collect_deadline && !collected.contains("live-after-second") {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Output {
+                session_id: evt_id,
+                bytes,
+            } = event
+                && evt_id == session_id
+            {
+                collected.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        if !collected.contains("live-after-second") {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    assert!(
+        !collected.contains("between-overlapping-captures"),
+        "output between overlapping capture-pane syncs must remain suppressed, got {collected:?}"
+    );
+    assert!(
+        collected.contains("second capture") && collected.contains("live-after-second"),
+        "expected final capture replay and subsequent live output, got {collected:?}"
     );
     Ok(())
 }

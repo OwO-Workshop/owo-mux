@@ -1060,7 +1060,9 @@ fn local_pty_force_redraw_triggers_sigwinch_and_restores_exact_winsize() -> Resu
     backend.force_redraw_session(session_id, initial_size)?;
 
     let winch_deadline = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < winch_deadline && !output.contains("WINCH:28 92") {
+    while Instant::now() < winch_deadline
+        && (!output.contains("WINCH:28 91") || !output.contains("WINCH:28 92"))
+    {
         for event in backend.poll_events() {
             if let SessionOutputEvent::Output {
                 session_id: evt_id,
@@ -1071,10 +1073,14 @@ fn local_pty_force_redraw_triggers_sigwinch_and_restores_exact_winsize() -> Resu
                 output.push_str(&String::from_utf8_lossy(&bytes));
             }
         }
-        if !output.contains("WINCH:28 92") {
+        if !output.contains("WINCH:28 91") || !output.contains("WINCH:28 92") {
             std::thread::sleep(Duration::from_millis(15));
         }
     }
+    assert!(
+        output.contains("WINCH:28 91"),
+        "expected SIGWINCH trap to observe bounce 28x91 winsize without coalescing, got {output:?}"
+    );
     assert!(
         output.contains("WINCH:28 92"),
         "expected SIGWINCH trap to observe restored exact 28x92 winsize, got {output:?}"
@@ -1084,6 +1090,80 @@ fn local_pty_force_redraw_triggers_sigwinch_and_restores_exact_winsize() -> Resu
     assert_eq!(
         backend.force_redraw_session(unknown_id, initial_size),
         Err(CoreError::UnknownSession(unknown_id))
+    );
+    backend.close_session(session_id)?;
+    Ok(())
+}
+
+#[test]
+fn local_pty_resize_cancels_pending_redraw_restore() -> Result<(), CoreError> {
+    let mut backend = LocalPtySessionBackend::new();
+    let session_id = SessionId::new(251);
+    let initial_size = TerminalSize::new(92, 28, 8, 19)?;
+    let resized_size = TerminalSize::new(110, 30, 8, 19)?;
+    let cwd = std::env::current_dir()
+        .map(|path| path.to_string_lossy().into_owned())
+        .ok();
+    backend.spawn_session(SessionSpawnConfig {
+        session_id,
+        host_id: HostId::new("mbp"),
+        title: None,
+        program: Some("/bin/sh".into()),
+        args: vec![
+            "-c".into(),
+            "trap 'printf \"WINCH:%s\\n\" \"$(stty size)\"' WINCH; echo READY; i=0; while [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; printf \"FINAL:%s\\n\" \"$(stty size)\"".into(),
+        ],
+        working_directory: cwd,
+        initial_size,
+    })?;
+
+    let ready_deadline = Instant::now() + Duration::from_secs(4);
+    let mut output = String::new();
+    while Instant::now() < ready_deadline && !output.contains("READY") {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Output {
+                session_id: evt_id,
+                bytes,
+            } = event
+                && evt_id == session_id
+            {
+                output.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        if !output.contains("READY") {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    assert!(
+        output.contains("READY"),
+        "expected shell trap to arm before resize override test, got {output:?}"
+    );
+
+    backend.force_redraw_session(session_id, initial_size)?;
+    backend.resize_session(session_id, resized_size)?;
+
+    let settle_deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < settle_deadline {
+        for event in backend.poll_events() {
+            if let SessionOutputEvent::Output {
+                session_id: evt_id,
+                bytes,
+            } = event
+                && evt_id == session_id
+            {
+                output.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(
+        output.contains("WINCH:30 110"),
+        "expected explicit resize to reach child, got {output:?}"
+    );
+    assert!(
+        !output.contains("WINCH:28 92"),
+        "pending redraw restore must be cancelled by newer resize, got {output:?}"
     );
     backend.close_session(session_id)?;
     Ok(())

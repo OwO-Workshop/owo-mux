@@ -43,8 +43,8 @@ use code_buddy_core::{
     serialize_cycle_result, serialize_dispatch_launcher_payload, serialize_dispatch_result,
     serialize_keep_alive_payload, serialize_layout_payload, serialize_panels_payload,
     serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
-    should_auto_refresh_visible_tickets, step_terminal_font_size_px,
-    take_matching_persisted_remote, terminal_line_height_for_font_size, tickets_next_deadline_ms,
+    should_auto_refresh_visible_tickets, take_matching_persisted_remote,
+    terminal_line_height_for_font_size, tickets_next_deadline_ms,
 };
 use gpui::{
     AnyElement, AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
@@ -2921,6 +2921,7 @@ impl CockpitShell {
         self.cached_cell_width = None;
         *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
         self.terminal_selection.clear();
+        self.terminal_selection.dismiss_context_menu();
         self.scroll_pixel_remainder = 0.0;
         self.cached_snapshot = None;
         self.snapshot_dirty = true;
@@ -2942,8 +2943,10 @@ impl CockpitShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let step = i8::try_from(TERMINAL_FONT_SIZE_STEP_PX).unwrap_or(1);
-        let next = step_terminal_font_size_px(self.app_settings.terminal_font_size_px, step);
+        let next = clamp_terminal_font_size_px(
+            clamp_terminal_font_size_px(self.app_settings.terminal_font_size_px)
+                .saturating_add(TERMINAL_FONT_SIZE_STEP_PX),
+        );
         self.set_terminal_font_size_px(next, window, cx);
     }
 
@@ -2953,11 +2956,10 @@ impl CockpitShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let step = i8::try_from(TERMINAL_FONT_SIZE_STEP_PX)
-            .ok()
-            .and_then(i8::checked_neg)
-            .unwrap_or(-1);
-        let next = step_terminal_font_size_px(self.app_settings.terminal_font_size_px, step);
+        let next = clamp_terminal_font_size_px(
+            clamp_terminal_font_size_px(self.app_settings.terminal_font_size_px)
+                .saturating_sub(TERMINAL_FONT_SIZE_STEP_PX),
+        );
         self.set_terminal_font_size_px(next, window, cx);
     }
 
@@ -2975,11 +2977,13 @@ impl CockpitShell {
     pub(crate) fn refresh_all_and_redraw_terminal(&mut self, cx: &mut Context<Self>) {
         *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
         self.terminal_selection.clear();
+        self.terminal_selection.dismiss_context_menu();
         self.cached_snapshot = None;
         self.snapshot_dirty = true;
         if let Err(err) = self.runtime.hard_redraw_active_session() {
             self.last_error = Some(err.to_string());
         }
+        self.pty_wakeup_signal.signal();
         self.refresh_tickets(cx);
     }
 

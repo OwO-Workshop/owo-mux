@@ -1047,7 +1047,7 @@ fn render_terminal_font_size_row(
                         .when(can_decrease, |el| {
                             el.cursor_pointer()
                                 .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                                .tooltip(simple_tooltip_builder("Zoom Out Terminal (⌘-)", colors))
+                                .tooltip(simple_tooltip_builder("Zoom Out Terminal (⌘−)", colors))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|view, _, _window, cx| {

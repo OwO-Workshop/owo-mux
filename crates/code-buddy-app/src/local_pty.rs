@@ -38,6 +38,8 @@ const PROBE_MIN_STAGGER_SLICE: Duration = Duration::from_millis(20);
 const PROBE_WARMUP_DURATION: Duration = Duration::from_secs(2);
 /// Window after an authoritative OSC 7 cwd update during which `proc_pidinfo` cwd probes are skipped.
 const OSC7_CWD_FRESHNESS_WINDOW: Duration = Duration::from_secs(10);
+/// Delay between the redraw bounce `TIOCSWINSZ` and restoring the exact size so `SIGWINCH` does not coalesce in TUIs.
+const REDRAW_BOUNCE_RESTORE_DELAY: Duration = Duration::from_millis(40);
 /// POSIX `EIO` (errno 5 on macOS/BSD), returned when reading a PTY master after slave exit.
 const POSIX_EIO_ERRNO: i32 = 5;
 /// POSIX `ESRCH` (errno 3 on macOS/BSD), returned when signaling an already-exited child process.
@@ -76,6 +78,16 @@ struct ProbeTarget {
     warmup_until: Option<Instant>,
 }
 
+/// Scheduled post-bounce `TIOCSWINSZ` restore keeping `SIGWINCH` distinct so TUIs observe the bounce size before restoring.
+struct PendingRedrawRestore {
+    /// Shared master PTY handle resized back to `target_size` once `restore_at` elapses.
+    master: SharedMasterPty,
+    /// Exact viewport dimensions restored after the bounce window.
+    target_size: TerminalSize,
+    /// Monotonic deadline when the restore resize executes.
+    restore_at: Instant,
+}
+
 /// Shared registry and cached OS probe results updated exclusively by the background `QOS_CLASS_UTILITY` probe thread.
 #[derive(Default)]
 struct PtyProbeState {
@@ -91,6 +103,8 @@ struct PtyProbeState {
     shutdown: bool,
     /// Session requesting an immediate priority probe after spawn or Enter submission.
     priority_session: Option<SessionId>,
+    /// Pending delayed `TIOCSWINSZ` restores scheduled by `force_redraw_session` (cancelled on explicit resize or close).
+    pending_redraw_restores: HashMap<SessionId, PendingRedrawRestore>,
 }
 
 /// Live handles and metadata for one local PTY Session owned by `LocalPtySessionBackend`.
@@ -518,6 +532,12 @@ impl SessionBackend for LocalPtySessionBackend {
             .sessions
             .get_mut(&session_id)
             .ok_or(CoreError::UnknownSession(session_id))?;
+        {
+            let (lock, _) = &*self.probe_state;
+            if let Ok(mut guard) = lock.lock() {
+                guard.pending_redraw_restores.remove(&session_id);
+            }
+        }
         let master = session
             .master
             .lock()
@@ -532,23 +552,59 @@ impl SessionBackend for LocalPtySessionBackend {
         session_id: SessionId,
         size: TerminalSize,
     ) -> Result<(), CoreError> {
-        let session = self
-            .sessions
-            .get_mut(&session_id)
-            .ok_or(CoreError::UnknownSession(session_id))?;
-        let master = session.master.lock().map_err(|_| {
-            CoreError::backend("force redraw local pty", "pty master lock poisoned")
-        })?;
-        if let Some(bounce) = compute_redraw_bounce_size(size) {
-            let _ = master.resize(to_pty_size(bounce));
-        }
-        let restore_result = master
-            .resize(to_pty_size(size))
-            .map_err(|err| CoreError::backend("force redraw local pty", err.to_string()));
-        drop(master);
+        let master_handle = {
+            let session = self
+                .sessions
+                .get_mut(&session_id)
+                .ok_or(CoreError::UnknownSession(session_id))?;
+            Arc::clone(&session.master)
+        };
+        let mut scheduled_restore = None;
+        let immediate_result = {
+            let master = master_handle.lock().map_err(|_| {
+                CoreError::backend("force redraw local pty", "pty master lock poisoned")
+            })?;
+            if let Some(bounce) = compute_redraw_bounce_size(size) {
+                match master.resize(to_pty_size(bounce)) {
+                    Ok(()) => {
+                        scheduled_restore = Instant::now()
+                            .checked_add(REDRAW_BOUNCE_RESTORE_DELAY)
+                            .map(|restore_at| PendingRedrawRestore {
+                                master: Arc::clone(&master_handle),
+                                target_size: size,
+                                restore_at,
+                            });
+                        if scheduled_restore.is_none() {
+                            master.resize(to_pty_size(size)).map_err(|err| {
+                                CoreError::backend("force redraw local pty", err.to_string())
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Err(bounce_err) => {
+                        eprintln!(
+                            "code-buddy local pty redraw bounce resize failed for {session_id}: {bounce_err}"
+                        );
+                        master.resize(to_pty_size(size)).map_err(|err| {
+                            CoreError::backend("force redraw local pty", err.to_string())
+                        })
+                    }
+                }
+            } else {
+                master
+                    .resize(to_pty_size(size))
+                    .map_err(|err| CoreError::backend("force redraw local pty", err.to_string()))
+            }
+        };
 
         let (lock, cvar) = &*self.probe_state;
         if let Ok(mut guard) = lock.lock() {
+            if let Some(pending) = scheduled_restore {
+                guard.pending_redraw_restores.insert(session_id, pending);
+            } else {
+                guard.pending_redraw_restores.remove(&session_id);
+            }
             if let Some(target) = guard
                 .targets
                 .iter_mut()
@@ -560,7 +616,7 @@ impl SessionBackend for LocalPtySessionBackend {
             guard.priority_session = Some(session_id);
             cvar.notify_one();
         }
-        restore_result
+        immediate_result
     }
 
     fn refresh_metadata(&mut self) {
@@ -587,6 +643,7 @@ impl SessionBackend for LocalPtySessionBackend {
                 guard.cached_liveness.remove(&session_id);
                 guard.cached_cwds.remove(&session_id);
                 guard.cached_foreground_commands.remove(&session_id);
+                guard.pending_redraw_restores.remove(&session_id);
                 cvar.notify_one();
             }
         }
@@ -723,6 +780,7 @@ impl Drop for LocalPtySessionBackend {
             guard.shutdown = true;
             guard.targets.clear();
             guard.priority_session = None;
+            guard.pending_redraw_restores.clear();
             cvar.notify_all();
         }
         if let Some(handle) = self.probe_thread.take()
@@ -792,14 +850,18 @@ fn run_pty_probe_loop(
     apply_thread_qos(ThreadQosClass::Utility);
     let (lock, cvar) = &*probe_state;
     let mut round_robin_cursor = 0usize;
+    let mut next_probe_at = Instant::now();
 
     loop {
-        let (batch, sleep_after) = {
+        let (due_restores, batch) = {
             let mut guard = match lock.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            while guard.targets.is_empty() && !guard.shutdown {
+            while guard.targets.is_empty()
+                && guard.pending_redraw_restores.is_empty()
+                && !guard.shutdown
+            {
                 guard = match cvar.wait(guard) {
                     Ok(guard) => guard,
                     Err(poisoned) => poisoned.into_inner(),
@@ -810,126 +872,187 @@ fn run_pty_probe_loop(
             }
 
             let now = Instant::now();
+            let due_ids: Vec<SessionId> = guard
+                .pending_redraw_restores
+                .iter()
+                .filter(|(_, pending)| pending.restore_at <= now)
+                .map(|(&session_id, _)| session_id)
+                .collect();
+            let due_restores: Vec<(SessionId, PendingRedrawRestore)> = due_ids
+                .into_iter()
+                .filter_map(|session_id| {
+                    guard
+                        .pending_redraw_restores
+                        .remove(&session_id)
+                        .map(|pending| (session_id, pending))
+                })
+                .collect();
+
             let priority_session = guard.priority_session.take();
             let count = guard.targets.len();
-            let any_active_or_warming = guard.targets.iter().any(|entry| {
-                entry.warmup_until.is_some_and(|until| now < until)
-                    || guard
-                        .cached_liveness
-                        .get(&entry.session_id)
-                        .is_some_and(|liveness| liveness.foreground_job_active)
-            });
+            let should_probe = count > 0 && (priority_session.is_some() || now >= next_probe_at);
+            let batch = if should_probe {
+                let any_active_or_warming = guard.targets.iter().any(|entry| {
+                    entry.warmup_until.is_some_and(|until| now < until)
+                        || guard
+                            .cached_liveness
+                            .get(&entry.session_id)
+                            .is_some_and(|liveness| liveness.foreground_job_active)
+                });
 
-            if let Some(priority_id) = priority_session
-                && let Some(target) = guard
-                    .targets
-                    .iter()
-                    .find(|entry| entry.session_id == priority_id)
-            {
-                let snapshot = snapshot_probe_target(target, &guard.cached_cwds, now);
-                let divisor = u32::try_from(count).unwrap_or(u32::MAX).max(1);
-                let sleep_after = if any_active_or_warming {
-                    (PROBE_ACTIVE_INTERVAL / divisor).max(PROBE_MIN_STAGGER_SLICE)
+                let (batch, sleep_after) = if let Some(priority_id) = priority_session
+                    && let Some(target) = guard
+                        .targets
+                        .iter()
+                        .find(|entry| entry.session_id == priority_id)
+                {
+                    let snapshot = snapshot_probe_target(target, &guard.cached_cwds, now);
+                    let divisor = u32::try_from(count).unwrap_or(u32::MAX).max(1);
+                    let sleep_after = if any_active_or_warming {
+                        (PROBE_ACTIVE_INTERVAL / divisor).max(PROBE_MIN_STAGGER_SLICE)
+                    } else {
+                        PROBE_IDLE_INTERVAL
+                    };
+                    (vec![snapshot], sleep_after)
+                } else if any_active_or_warming {
+                    let index = round_robin_cursor % count;
+                    round_robin_cursor = round_robin_cursor.wrapping_add(1);
+                    let snapshot =
+                        snapshot_probe_target(&guard.targets[index], &guard.cached_cwds, now);
+                    let divisor = u32::try_from(count).unwrap_or(u32::MAX).max(1);
+                    let sleep_after =
+                        (PROBE_ACTIVE_INTERVAL / divisor).max(PROBE_MIN_STAGGER_SLICE);
+                    (vec![snapshot], sleep_after)
                 } else {
-                    PROBE_IDLE_INTERVAL
+                    // Probe all idle Sessions in a single 1 Hz wakeup so N idle Sessions never multiply timer wakeups.
+                    let batch: Vec<ProbeSnapshot> = guard
+                        .targets
+                        .iter()
+                        .map(|target| snapshot_probe_target(target, &guard.cached_cwds, now))
+                        .collect();
+                    (batch, PROBE_IDLE_INTERVAL)
                 };
-                (vec![snapshot], sleep_after)
-            } else if any_active_or_warming {
-                let index = round_robin_cursor % count;
-                round_robin_cursor = round_robin_cursor.wrapping_add(1);
-                let snapshot =
-                    snapshot_probe_target(&guard.targets[index], &guard.cached_cwds, now);
-                let divisor = u32::try_from(count).unwrap_or(u32::MAX).max(1);
-                let sleep_after = (PROBE_ACTIVE_INTERVAL / divisor).max(PROBE_MIN_STAGGER_SLICE);
-                (vec![snapshot], sleep_after)
+                next_probe_at = now.checked_add(sleep_after).unwrap_or(now);
+                batch
             } else {
-                // Probe all idle Sessions in a single 1 Hz wakeup so N idle Sessions never multiply timer wakeups.
-                let batch: Vec<ProbeSnapshot> = guard
-                    .targets
-                    .iter()
-                    .map(|target| snapshot_probe_target(target, &guard.cached_cwds, now))
-                    .collect();
-                (batch, PROBE_IDLE_INTERVAL)
-            }
+                Vec::new()
+            };
+
+            (due_restores, batch)
         };
 
-        let results: Vec<ProbeResult> = batch.iter().map(probe_single_pty_target).collect();
-
-        let mut changed = false;
-        {
-            let mut guard = match lock.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            if guard.shutdown {
-                return;
-            }
-            for ProbeResult {
-                session_id,
-                liveness: probed_liveness,
-                cwd: probed_cwd,
-                foreground_command: probed_cmd,
-            } in results
-            {
-                if !guard
-                    .targets
-                    .iter()
-                    .any(|entry| entry.session_id == session_id)
-                {
-                    continue;
-                }
-                if let Some(liveness) = probed_liveness
-                    && guard.cached_liveness.get(&session_id).copied() != Some(liveness)
-                {
-                    guard.cached_liveness.insert(session_id, liveness);
-                    changed = true;
-                }
-                if let Some(dir) = probed_cwd
-                    && guard.cached_cwds.get(&session_id).map(String::as_str) != Some(dir.as_str())
-                {
-                    guard.cached_cwds.insert(session_id, dir);
-                    changed = true;
-                }
-                match probed_cmd {
-                    Some(cmd) => {
-                        if guard
-                            .cached_foreground_commands
-                            .get(&session_id)
-                            .map(String::as_str)
-                            != Some(cmd.as_str())
-                        {
-                            guard.cached_foreground_commands.insert(session_id, cmd);
-                            changed = true;
-                        }
+        for (session_id, restore) in due_restores {
+            match restore.master.lock() {
+                Ok(master) => {
+                    if let Err(err) = master.resize(to_pty_size(restore.target_size)) {
+                        eprintln!(
+                            "code-buddy local pty redraw restore resize failed for {session_id}: {err}"
+                        );
                     }
-                    None if probed_liveness
-                        .is_some_and(|liveness| !liveness.foreground_job_active)
-                        && guard
-                            .cached_foreground_commands
-                            .remove(&session_id)
-                            .is_some() =>
+                }
+                Err(_) => {
+                    eprintln!(
+                        "code-buddy local pty redraw restore skipped for {session_id}: pty master lock poisoned"
+                    );
+                }
+            }
+        }
+
+        if !batch.is_empty() {
+            let results: Vec<ProbeResult> = batch.iter().map(probe_single_pty_target).collect();
+
+            let mut changed = false;
+            {
+                let mut guard = match lock.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if guard.shutdown {
+                    return;
+                }
+                for ProbeResult {
+                    session_id,
+                    liveness: probed_liveness,
+                    cwd: probed_cwd,
+                    foreground_command: probed_cmd,
+                } in results
+                {
+                    if !guard
+                        .targets
+                        .iter()
+                        .any(|entry| entry.session_id == session_id)
                     {
+                        continue;
+                    }
+                    if let Some(liveness) = probed_liveness
+                        && guard.cached_liveness.get(&session_id).copied() != Some(liveness)
+                    {
+                        guard.cached_liveness.insert(session_id, liveness);
                         changed = true;
                     }
-                    None => {}
+                    if let Some(dir) = probed_cwd
+                        && guard.cached_cwds.get(&session_id).map(String::as_str)
+                            != Some(dir.as_str())
+                    {
+                        guard.cached_cwds.insert(session_id, dir);
+                        changed = true;
+                    }
+                    match probed_cmd {
+                        Some(cmd) => {
+                            if guard
+                                .cached_foreground_commands
+                                .get(&session_id)
+                                .map(String::as_str)
+                                != Some(cmd.as_str())
+                            {
+                                guard.cached_foreground_commands.insert(session_id, cmd);
+                                changed = true;
+                            }
+                        }
+                        None if probed_liveness
+                            .is_some_and(|liveness| !liveness.foreground_job_active)
+                            && guard
+                                .cached_foreground_commands
+                                .remove(&session_id)
+                                .is_some() =>
+                        {
+                            changed = true;
+                        }
+                        None => {}
+                    }
+                }
+            }
+
+            if changed {
+                metadata_dirty.store(true, Ordering::Release);
+                if let Some(signal) = &wakeup {
+                    signal.signal();
                 }
             }
         }
 
-        if changed {
-            metadata_dirty.store(true, Ordering::Release);
-            if let Some(signal) = &wakeup {
-                signal.signal();
-            }
-        }
-
-        if !sleep_after.is_zero() {
-            let guard = match lock.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
+        let guard = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.priority_session.is_none() && !guard.shutdown {
+            let now = Instant::now();
+            let earliest_restore = guard
+                .pending_redraw_restores
+                .values()
+                .map(|pending| pending.restore_at)
+                .min();
+            let wake_at = match (guard.targets.is_empty(), earliest_restore) {
+                (true, Some(restore_at)) => Some(restore_at),
+                (true, None) => None,
+                (false, Some(restore_at)) => Some(restore_at.min(next_probe_at)),
+                (false, None) => Some(next_probe_at),
             };
-            if guard.priority_session.is_none() && !guard.shutdown {
-                let _ = cvar.wait_timeout(guard, sleep_after);
+            if let Some(wake_at) = wake_at {
+                let wait = wake_at.saturating_duration_since(now);
+                if !wait.is_zero() {
+                    let _ = cvar.wait_timeout(guard, wait);
+                }
             }
         }
     }

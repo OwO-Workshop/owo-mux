@@ -896,12 +896,45 @@ fn hard_redraw_active_session_bounces_resize_restores_exact_size_and_refreshes_m
     );
     assert_eq!(runtime.session_backend().redraw_count(session_id), Some(2));
 
+    let unknown_id = SessionId::new(9_999);
+    assert_eq!(
+        runtime
+            .session_backend_mut()
+            .force_redraw_session(unknown_id, expected_size),
+        Err(CoreError::UnknownSession(unknown_id))
+    );
+
+    runtime
+        .session_backend_mut()
+        .set_working_directory(session_id, Some("/repo-updated".into()))?;
+    runtime.pump_events_at(1_000)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/repo-updated")
+    );
+    runtime
+        .session_backend_mut()
+        .set_working_directory(session_id, Some("/repo-fresh".into()))?;
+    assert!(runtime.hard_redraw_active_session()?);
+    runtime.pump_events_at(1_050)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .and_then(|s| s.working_directory.as_deref()),
+        Some("/repo-fresh")
+    );
+    assert!(!runtime.has_pending_cursor_move());
+
     runtime
         .session_backend_mut()
         .push_exit(session_id, Some(0))?;
     runtime.pump_events()?;
     assert!(!runtime.hard_redraw_active_session()?);
-    assert_eq!(runtime.session_backend().redraw_count(session_id), Some(2));
-    assert_eq!(runtime.session_backend().metadata_refresh_count(), 4);
+    assert_eq!(runtime.session_backend().redraw_count(session_id), Some(3));
+    assert_eq!(runtime.session_backend().metadata_refresh_count(), 5);
     Ok(())
 }

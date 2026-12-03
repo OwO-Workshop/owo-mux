@@ -23,7 +23,7 @@ pub const MAX_TERMINAL_FONT_SIZE_PX: u8 = 28;
 /// Step increment in logical pixels applied by `Cmd+` / `Cmd-` terminal font zoom.
 pub const TERMINAL_FONT_SIZE_STEP_PX: u8 = 1;
 /// Baseline line height in logical pixels paired with `DEFAULT_TERMINAL_FONT_SIZE_PX` (`13 px -> 19 px`).
-const DEFAULT_TERMINAL_LINE_HEIGHT_PX: f32 = 19.0;
+pub const DEFAULT_TERMINAL_LINE_HEIGHT_PX: f32 = 19.0;
 /// Minimum extra vertical leading in logical pixels above any terminal font size.
 const MIN_LINE_HEIGHT_LEAD_PX: f32 = 2.0;
 
