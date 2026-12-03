@@ -578,7 +578,7 @@ pub fn parse_palette_query(raw: &str) -> ParsedPaletteQuery<'_> {
 pub enum PaletteActionKind {
     /// Spawns a new local terminal Session (`Cmd+N`).
     NewSession,
-    /// Toggles the Left Sessions Sidebar (`Cmd+\`).
+    /// Switches the Left Sessions Sidebar between Expanded and Condensed (`Cmd+\`).
     ToggleSidebar,
     /// Toggles the collapsible right drawer (`Cmd+B`).
     ToggleRightDrawer,
@@ -596,8 +596,6 @@ pub enum PaletteActionKind {
     NextAmbientPreset,
     /// Applies one of the built-in `ThemePreset` palettes.
     SetTheme(ThemePreset),
-    /// Toggles the unprivileged macOS Keep Alive IOKit assertion.
-    ToggleKeepAlive,
     /// Triggers a full refresh (Tickets, tmux metadata, and active terminal hard redraw) (`Cmd+R`).
     RefreshTickets,
     /// Increases terminal font size by one step (`Cmd+` / `Cmd=`).

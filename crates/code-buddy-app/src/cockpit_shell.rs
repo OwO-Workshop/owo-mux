@@ -20,7 +20,7 @@ use code_buddy_core::{
     JsonValue, KeepAliveController, KeyModifiers, LayoutPreset,
     MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy, PaletteActionKind,
     PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
-    PalettePrefixFilter, PanelSlot, PersistedSession, PopoverAction, PumpOutcome,
+    PalettePrefixFilter, PanelSlot, PersistedSession, PowerAssertion, PumpOutcome,
     RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
     SessionStatus, SidebarMode, SmartCopyTarget, TERMINAL_FONT_SIZE_STEP_PX,
     TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalKeyInput, TerminalMouseAction,
@@ -28,15 +28,16 @@ use code_buddy_core::{
     ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord,
     TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command,
     apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
-    artifact_kind_wire_name, capture_persisted_sessions, clamp_terminal_font_size_px,
-    decode_working_directory_path, default_ambient_state_path, default_sessions_state_path,
-    default_settings_path, encode_primary_screen_cmd_shortcut, execute_get_session_status,
-    execute_list_sessions, execute_read_terminal, execute_send_keys, expand_tilde_path,
-    extract_logical_line_at, extract_word_at, file_url_to_html_path, format_dropped_paths,
-    format_shell_path, group_tickets, is_safe_openable_url, is_ticket_sync_stale,
-    is_valid_agent_command, load_ambient_state, load_app_settings_or_default, load_sessions_state,
-    match_configured_repo_for_dir, merge_repo_ticket_records, normalize_html_artifact_path,
-    plan_worktree_dispatch, resolve_active_session_repo, resolve_relative_artifact_path,
+    artifact_kind_wire_name, build_ticket_dispatch_prompt, capture_persisted_sessions,
+    clamp_terminal_font_size_px, decode_working_directory_path, default_ambient_state_path,
+    default_sessions_state_path, default_settings_path, encode_primary_screen_cmd_shortcut,
+    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
+    expand_tilde_path, extract_logical_line_at, extract_word_at, file_url_to_html_path,
+    format_dropped_paths, format_shell_path, group_tickets, handle_removed_keep_alive_popover,
+    is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command, load_ambient_state,
+    load_app_settings_or_default, load_sessions_state, match_configured_repo_for_dir,
+    merge_repo_ticket_records, normalize_html_artifact_path, plan_worktree_dispatch,
+    resolve_active_session_repo, resolve_relative_artifact_path,
     resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
     save_ambient_state_atomic, save_app_settings_atomic, save_sessions_state_atomic,
     serialize_attention_result, serialize_close_result, serialize_cockpit_state,
@@ -67,12 +68,11 @@ use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
 use crate::panels::{
     AmbientFooterProps, AmbientSliverHost, ArtifactListProps, ArtifactPanelHost,
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
-    CommandPaletteState, KanbanModalState, KanbanModalViewport, KeepAlivePanelProps,
-    RightDrawerProps, SidebarRestoreChipState, TicketsPanelState, active_builtin_icon_for_session,
-    apply_buddy_picker_sprite, render_ambient_sliver, render_buddy_character_picker,
-    render_command_palette, render_keep_alive_popover, render_right_drawer, render_sidebar_panel,
-    render_sidebar_restore_chip, render_tickets_kanban_modal, select_buddy_picker_pack,
-    toggle_buddy_character_picker,
+    CommandPaletteState, RightDrawerProps, TicketDetailModalState, TicketsPanelState,
+    ZoomModalState, ZoomModalViewport, active_builtin_icon_for_session, apply_buddy_picker_sprite,
+    render_ambient_sliver, render_buddy_character_picker, render_command_palette,
+    render_right_drawer, render_sidebar_panel, render_ticket_detail_modal,
+    render_tickets_kanban_modal, select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 use crate::remote_artifact::{
     RemoteArtifactCache, RemoteArtifactFetchTracker, RemoteArtifactRequest,
@@ -104,7 +104,7 @@ use crate::{LaunchOptions, ResetLayout, ToggleCommandPalette, ToggleTicketsKanba
 
 /// Maximum idle sleep between `UiHeartbeat` refreshes (0.5 Hz, well inside `health`'s 5 s stall threshold).
 const UI_HEARTBEAT_IDLE_INTERVAL_MS: u64 = 2_000;
-/// Interval in milliseconds between background IOKit AC/battery and display probes while Keep Alive or its popover is active.
+/// Interval in milliseconds between background IOKit AC/battery and display probes while Keep Alive is active.
 const POWER_ENV_PROBE_INTERVAL_MS: u64 = 2_000;
 /// Minimum non-zero sleep duration in milliseconds when scheduling the deadline timer task.
 const MIN_DEADLINE_SLEEP_MS: u64 = 1;
@@ -138,6 +138,8 @@ const CONTROL_COMMAND_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
 const SESSIONS_CWD_SAVE_DEBOUNCE_MS: u64 = 1_000;
 /// Brief delay after replying to `quit` so the control socket flushes the JSON response before `[NSApp terminate:]` runs (`PROG-051`).
 const CONTROL_QUIT_FLUSH_DELAY: Duration = Duration::from_millis(50);
+/// Brief delay between bracketed paste and Enter (`\r`) during coordinated Ticket Dispatch so TUI harnesses flush paste buffers before submitting (`PROG-051`).
+const COORDINATED_DISPATCH_SUBMIT_DELAY: Duration = Duration::from_millis(50);
 /// Extra top inset in logical pixels above the terminal surface while the 56 px ambient bar is visible so row 0 stays crisp beneath the downward drop shadow.
 const AMBIENT_TERMINAL_TOP_INSET_PX: f32 = 4.0;
 
@@ -168,9 +170,7 @@ pub struct CockpitShell {
     window_is_active: bool,
     /// Unprivileged IOKit `IOPMAssertion` controller and AC/battery/display clamshell probe state.
     keep_alive: KeepAliveController<MacOsPowerAssertion>,
-    /// Whether the Keep Alive clamshell status popover is open beside the Sidebar footer.
-    keep_alive_popover_open: bool,
-    /// Latest IOKit power/display probe error displayed inside the Keep Alive popover.
+    /// Latest IOKit power/display assertion or probe error surfaced through `get_keep_alive_status`.
     keep_alive_error: Option<String>,
     /// Next monotonic millisecond deadline for a background Keep Alive power/display probe, or `None` when inactive.
     next_power_probe_ms: Option<u64>,
@@ -190,10 +190,8 @@ pub struct CockpitShell {
     terminal_selection: TerminalSelectionState,
     /// Active inline rename editor state for a Sidebar Session row, if any.
     sidebar_rename: Option<InlineSessionRename>,
-    /// Current 3-state display mode of the Left Sessions Sidebar (`Expanded`, `Condensed`, or `Hidden`).
+    /// Current 2-state display mode of the Left Sessions Sidebar (`Expanded` or `Condensed`).
     sidebar_mode: SidebarMode,
-    /// Last non-hidden Left Sessions Sidebar mode restored when toggling back from `Hidden` (`Cmd+\` or `»`).
-    last_visible_sidebar_mode: SidebarMode,
     /// Active right-click context menu target and window coordinates for a Sidebar Session row, if any.
     sidebar_context_menu: Option<(SessionId, Point<Pixels>)>,
     /// Active floating Buddy character picker targeting a Sidebar Session row, if any.
@@ -252,6 +250,8 @@ pub struct CockpitShell {
     active_wasm_panel_id: Option<String>,
     /// Tickets currently undergoing background worktree creation to block duplicate concurrent dispatches.
     in_flight_dispatches: HashSet<TicketId>,
+    /// Active Sessions with a coordinated Ticket dispatch paste awaiting its delayed `\r` submit.
+    in_flight_coordinated_dispatches: HashSet<SessionId>,
     /// Monotonic sequence counter generating unique remote staging directory identifiers per drop.
     next_file_drop_sequence: u64,
     /// Active background remote file-drop transfers keyed by drop sequence -> Host label for the floating status overlay.
@@ -291,7 +291,9 @@ pub struct CockpitShell {
     /// Active Cmd+K fuzzy search & command palette modal state, present only while open.
     command_palette: Option<CommandPaletteState>,
     /// Lifecycle and zoom animation state for the 4-column Tickets Kanban board pop-up modal.
-    kanban_modal: KanbanModalState,
+    kanban_modal: ZoomModalState,
+    /// Lifecycle and zoom animation state for the clickable Ticket Detail pop-up modal layered above Kanban.
+    ticket_detail_modal: TicketDetailModalState,
     /// 30-second per-`(HostId, root_dir)` cache and generation tracker for off-thread workspace file indexing.
     file_index_cache: FileIndexCache,
     /// `(HostId, root_dir)` currently being scanned by `file_index_task` to deduplicate overlapping scans.
@@ -413,13 +415,9 @@ impl CockpitShell {
                 &mut buddies,
                 sessions_state_path.as_deref(),
                 home_dir.as_deref(),
+                app_settings.default_sidebar_mode.to_sidebar_mode(),
                 &mut last_error,
             );
-        let last_visible_sidebar_mode = if sidebar_mode.is_visible() {
-            sidebar_mode
-        } else {
-            SidebarMode::Expanded
-        };
         let last_sessions_cwd_hash = compute_sessions_cwd_hash(runtime.controller());
         let window_is_active = window.is_window_active();
         if let Err(err) = runtime.set_window_focused(window_is_active)
@@ -428,7 +426,11 @@ impl CockpitShell {
             last_error = Some(err.to_string());
         }
 
-        let keep_alive = KeepAliveController::new(MacOsPowerAssertion::new());
+        let mut keep_alive = KeepAliveController::new(MacOsPowerAssertion::new());
+        let keep_alive_error = enable_startup_keep_alive(&mut keep_alive);
+        if let Some(ref err_msg) = keep_alive_error {
+            eprintln!("code-buddy failed to enable default Keep Alive assertion: {err_msg}");
+        }
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
@@ -442,7 +444,9 @@ impl CockpitShell {
             shell.ambient_sliver.set_window_active(is_active);
             if !is_active {
                 shell.close_command_palette_on_blur();
-                if shell.kanban_modal.snap_on_blur() {
+                let kanban_snapped = shell.kanban_modal.snap_on_blur();
+                let detail_snapped = shell.ticket_detail_modal.snap_on_blur();
+                if kanban_snapped || detail_snapped {
                     shell.sync_modal_webview_occlusion();
                 }
                 shell.terminal_selection.end_interaction();
@@ -557,8 +561,7 @@ impl CockpitShell {
             buddies,
             window_is_active,
             keep_alive,
-            keep_alive_popover_open: false,
-            keep_alive_error: None,
+            keep_alive_error,
             next_power_probe_ms: None,
             power_probe_in_flight: false,
             focus_handle,
@@ -569,7 +572,6 @@ impl CockpitShell {
             terminal_selection: TerminalSelectionState::new(INITIAL_CELL_WIDTH_PX as f32),
             sidebar_rename: None,
             sidebar_mode,
-            last_visible_sidebar_mode,
             sidebar_context_menu: None,
             buddy_picker: None,
             sessions_state_path,
@@ -599,6 +601,7 @@ impl CockpitShell {
             registered_wasm_panels: BTreeMap::new(),
             active_wasm_panel_id: None,
             in_flight_dispatches: HashSet::new(),
+            in_flight_coordinated_dispatches: HashSet::new(),
             next_file_drop_sequence: INITIAL_FILE_DROP_SEQUENCE,
             in_flight_remote_drops: BTreeMap::new(),
             pending_terminal_focus: false,
@@ -618,11 +621,15 @@ impl CockpitShell {
             deadline_timer_task: None,
             hot_reload_task: None,
             command_palette: None,
-            kanban_modal: KanbanModalState::Closed,
+            kanban_modal: ZoomModalState::Closed,
+            ticket_detail_modal: TicketDetailModalState::default(),
             file_index_cache: FileIndexCache::new(),
             in_flight_file_index_key: None,
             file_index_task: None,
         };
+        if shell.keep_alive.is_enabled() {
+            shell.trigger_keep_alive_environment_probe(cx);
+        }
         shell.reschedule_deadline_timer(cx);
         shell.pty_wakeup_signal.signal();
         shell.refresh_tickets(cx);
@@ -678,22 +685,30 @@ impl CockpitShell {
         should_notify
     }
 
-    /// Returns `true` while the right-hand drawer is open on the `Tickets` tab or the Kanban board modal is visible.
+    /// Returns `true` while the right-hand drawer is open on the `Tickets` tab or a Tickets zoom modal is visible.
     fn is_tickets_visible(&self) -> bool {
         self.runtime
             .controller()
             .is_panel_visible(PanelSlot::Tickets)
             || self.kanban_modal.is_visible()
+            || self.ticket_detail_modal.is_visible()
     }
 
-    /// Returns `true` when the open Tickets Kanban board displays at least one live linked-Session Buddy.
+    /// Returns `true` when an open Tickets modal displays at least one live linked-Session Buddy.
     fn kanban_buddies_visible(&self) -> bool {
-        self.kanban_modal.is_visible()
-            && !self
-                .runtime
-                .controller()
-                .linked_sessions_by_ticket()
-                .is_empty()
+        let linked = self.runtime.controller().linked_sessions_by_ticket();
+        if linked.is_empty() {
+            return false;
+        }
+        if self.kanban_modal.is_visible() {
+            return true;
+        }
+        self.ticket_detail_modal.is_visible()
+            && self
+                .ticket_detail_modal
+                .ticket_id
+                .as_ref()
+                .is_some_and(|ticket_id| linked.contains_key(ticket_id))
     }
 
     /// Computes the earliest upcoming monotonic millisecond deadline for Buddy frames, ambient bar frames, runtime timers, debounced saves, power probes, Tickets status/auto-refresh, or idle heartbeat.
@@ -710,7 +725,7 @@ impl CockpitShell {
         let sessions_flush_deadline = self
             .sessions_cwd_dirty_since_ms
             .map(|since| since.saturating_add(SESSIONS_CWD_SAVE_DEBOUNCE_MS));
-        let power_probe_deadline = if self.keep_alive.is_enabled() || self.keep_alive_popover_open {
+        let power_probe_deadline = if self.keep_alive.is_enabled() {
             self.next_power_probe_ms
         } else {
             None
@@ -784,7 +799,7 @@ impl CockpitShell {
         let now_ms = self.elapsed_ms();
         let mut should_notify = self.pump_runtime_and_side_effects(now_ms, cx);
 
-        if self.keep_alive.is_enabled() || self.keep_alive_popover_open {
+        if self.keep_alive.is_enabled() {
             if self
                 .next_power_probe_ms
                 .is_none_or(|deadline| now_ms >= deadline)
@@ -1094,6 +1109,13 @@ impl CockpitShell {
         self._control_listener = None;
     }
 
+    /// Explicitly releases the macOS Keep Alive IOKit assertion before app exit so `[NSApp terminate:]` never relies solely on process-exit reaping.
+    pub(crate) fn shutdown_keep_alive(&mut self) {
+        if let Err(err) = self.keep_alive.disable() {
+            eprintln!("code-buddy failed to release Keep Alive assertion on quit: {err}");
+        }
+    }
+
     /// Invalidates in-flight remote Artifact pulls and immediately deletes the `0o700` temp cache on disk before exit.
     ///
     /// Calls `RemoteArtifactCache::cleanup` explicitly so `[NSApp terminate:]` cannot leak any
@@ -1144,11 +1166,7 @@ impl CockpitShell {
     /// Resets Panel visibility to `LayoutPreset::Default`, expands the Left Sidebar, restores default right-drawer widths,
     /// invalidates the docked Artifact `WKWebView` host, persists `sessions.json`, and clears transient overlays and `last_error` (`RULE-027`).
     fn apply_reset_layout(&mut self, cx: &mut Context<Self>) -> Result<JsonValue, ControlError> {
-        let layout = apply_default_layout_reset(
-            &mut self.runtime,
-            &mut self.sidebar_mode,
-            &mut self.last_visible_sidebar_mode,
-        )?;
+        let layout = apply_default_layout_reset(&mut self.runtime, &mut self.sidebar_mode)?;
         self.right_drawer_resize.reset_all();
         self.artifact_panel.invalidate_bounds();
         self.sync_right_drawer_side_effects(cx);
@@ -1159,7 +1177,7 @@ impl CockpitShell {
         Ok(layout)
     }
 
-    /// Restores the default Panel visibility layout and right-drawer widths (`Cmd+Shift+0`) so hidden Sidebar/Buddies can always return.
+    /// Restores the default Panel visibility layout, Expanded Sidebar mode, and right-drawer widths (`Cmd+Shift+0`).
     pub(crate) fn reset_panel_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = self.apply_reset_layout(cx) {
             self.last_error = Some(err.to_string());
@@ -1243,6 +1261,7 @@ impl CockpitShell {
                     if let Err(err) = this.update(cx, |shell, _cx| {
                         shell.shutdown_sessions();
                         shell.shutdown_control_socket();
+                        shell.shutdown_keep_alive();
                         shell.cleanup_remote_artifact_cache();
                     }) {
                         eprintln!("code-buddy control quit socket cleanup skipped: {err}");
@@ -1292,7 +1311,7 @@ impl CockpitShell {
                     wasm_panels: &self.registered_wasm_panels,
                     active_wasm_panel_id: self.active_wasm_panel_id.as_deref(),
                     keep_alive_summary: &keep_alive_summary,
-                    keep_alive_popover_open: self.keep_alive_popover_open,
+                    keep_alive_popover_open: false,
                     keep_alive_error: self.keep_alive_error.as_deref(),
                     artifact: &artifact,
                     tickets: &tickets,
@@ -1311,7 +1330,6 @@ impl CockpitShell {
             ControlCommand::TogglePanel { slot } => match self.runtime.toggle_panel(slot) {
                 Ok(visible) => {
                     self.sync_right_drawer_side_effects(cx);
-                    self.sync_sidebar_side_effects(cx);
                     self.last_error = None;
                     let mut out = BTreeMap::new();
                     out.insert("slot".into(), JsonValue::String(slot.as_str().into()));
@@ -1508,7 +1526,10 @@ impl CockpitShell {
                 );
                 if result.is_ok() {
                     self.sync_right_drawer_side_effects(cx);
-                    self.sync_sidebar_side_effects(cx);
+                    if let Some(layout_preset) = preset {
+                        let target_mode = sidebar_mode_for_layout_preset(layout_preset);
+                        self.set_sidebar_mode(target_mode, cx);
+                    }
                 }
                 let changed = result.is_ok();
                 (result, changed)
@@ -1531,7 +1552,7 @@ impl CockpitShell {
                 (
                     Ok(serialize_keep_alive_payload(
                         &summary,
-                        self.keep_alive_popover_open,
+                        false,
                         self.keep_alive_error.as_deref(),
                     )),
                     false,
@@ -1539,9 +1560,18 @@ impl CockpitShell {
             }
             ControlCommand::ToggleKeepAlive => (self.apply_keep_alive_toggle(cx), true),
             ControlCommand::SetKeepAlivePopover { action } => {
-                let result = self.apply_keep_alive_popover(action, cx);
-                let changed = result.is_ok();
-                (result, changed)
+                let controller = self.runtime.controller();
+                let summary = self
+                    .keep_alive
+                    .summary(controller.hosts(), controller.sessions());
+                (
+                    handle_removed_keep_alive_popover(
+                        action,
+                        &summary,
+                        self.keep_alive_error.as_deref(),
+                    ),
+                    false,
+                )
             }
             ControlCommand::SetBuddySprite { session_id, sprite } => {
                 let result = apply_buddy_sprite_command(
@@ -2381,16 +2411,27 @@ impl CockpitShell {
             self.tickets.dispatch_launcher = None;
             self.tickets.dispatch_task = None;
         }
+        let closed_detail_on_dispatch = if self.ticket_detail_modal.is_interactive() {
+            self.ticket_detail_modal.close(self.elapsed_ms());
+            if !self.window_is_active {
+                self.ticket_detail_modal.snap_on_blur();
+            }
+            true
+        } else {
+            false
+        };
         let closed_kanban_on_dispatch = if self.kanban_modal.is_interactive() {
             self.kanban_modal.start_close(self.elapsed_ms());
             if !self.window_is_active {
                 self.kanban_modal.snap_on_blur();
             }
-            self.sync_modal_webview_occlusion();
             true
         } else {
             false
         };
+        if closed_detail_on_dispatch || closed_kanban_on_dispatch {
+            self.sync_modal_webview_occlusion();
+        }
         self.sync_active_session_repo(cx);
         self.sync_tickets_to_controller();
         self.last_error = None;
@@ -2399,7 +2440,7 @@ impl CockpitShell {
         self.pending_terminal_focus = true;
         self.user_switched_session = true;
         self.persist_sessions_now();
-        if closed_kanban_on_dispatch {
+        if closed_detail_on_dispatch || closed_kanban_on_dispatch {
             self.reschedule_deadline_timer(cx);
         } else {
             self.reschedule_deadline_timer_if_sooner(cx);
@@ -2679,7 +2720,6 @@ impl CockpitShell {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
-        self.keep_alive_popover_open = false;
         self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
     }
@@ -2730,7 +2770,7 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Enters inline rename mode on `session_id`'s Sidebar row, auto-expanding a Condensed or Hidden Sidebar first
+    /// Enters inline rename mode on `session_id`'s Sidebar row, auto-expanding a Condensed Sidebar first
     /// so the inline editor is visible and focusing the shell so all keystrokes stay out of the PTY.
     pub(crate) fn start_session_rename(
         &mut self,
@@ -2793,7 +2833,7 @@ impl CockpitShell {
     /// Opens or toggles the floating Buddy character picker beside `session_id`'s Sidebar row.
     ///
     /// No-ops if `session_id` no longer exists; otherwise dismisses sibling transient overlays
-    /// (inline rename, context menus, Keep Alive popover, Artifact URL focus), focuses the shell
+    /// (inline rename, context menus, ambient picker), focuses the shell
     /// so `Escape` and keyboard guards intercept input cleanly, and toggles `buddy_picker`.
     pub(crate) fn toggle_buddy_character_picker(
         &mut self,
@@ -2807,7 +2847,6 @@ impl CockpitShell {
         }
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
-        self.keep_alive_popover_open = false;
         self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
         let initial_pack = active_builtin_icon_for_session(
@@ -3089,11 +3128,7 @@ impl CockpitShell {
         mode: DefaultSidebarMode,
         cx: &mut Context<Self>,
     ) {
-        let target_sidebar_mode = match mode {
-            DefaultSidebarMode::Expanded => SidebarMode::Expanded,
-            DefaultSidebarMode::Condensed => SidebarMode::Condensed,
-            DefaultSidebarMode::Hidden => SidebarMode::Hidden,
-        };
+        let target_sidebar_mode = mode.to_sidebar_mode();
         if self.app_settings.default_sidebar_mode == mode
             && self.sidebar_mode == target_sidebar_mode
         {
@@ -3232,17 +3267,9 @@ impl CockpitShell {
         }
     }
 
-    /// Returns the current logical pixel width occupied by the Left Sessions Sidebar (`264.0`, `60.0`, or `0.0`).
+    /// Returns the current logical pixel width occupied by the Left Sessions Sidebar (`264.0` or `60.0`).
     fn current_sidebar_width_px(&self) -> f32 {
-        if self
-            .runtime
-            .controller()
-            .is_panel_visible(PanelSlot::Sidebar)
-        {
-            sidebar_width_px(self.sidebar_mode)
-        } else {
-            0.0
-        }
+        sidebar_width_px(self.sidebar_mode)
     }
 
     /// Runs shared side effects after any `SidebarMode` change: dismisses incompatible overlays,
@@ -3250,10 +3277,8 @@ impl CockpitShell {
     fn finish_sidebar_mode_change(&mut self, cx: &mut Context<Self>) {
         dismiss_sidebar_overlays_for_mode(
             self.sidebar_mode,
-            &mut self.keep_alive_popover_open,
             &mut self.sidebar_rename,
             &mut self.sidebar_context_menu,
-            &mut self.buddy_picker,
         );
         self.terminal_selection.dismiss_context_menu();
         self.ambient_sliver.set_picker_open(false);
@@ -3265,12 +3290,7 @@ impl CockpitShell {
     /// Applies `next_mode` via `apply_sidebar_mode_transition`, running shared side effects when the mode changed
     /// and recording any backend error in `last_error` (`RULE-027`). Returns `true` on success.
     fn set_sidebar_mode(&mut self, next_mode: SidebarMode, cx: &mut Context<Self>) -> bool {
-        match apply_sidebar_mode_transition(
-            &mut self.runtime,
-            &mut self.sidebar_mode,
-            &mut self.last_visible_sidebar_mode,
-            next_mode,
-        ) {
+        match apply_sidebar_mode_transition(&mut self.runtime, &mut self.sidebar_mode, next_mode) {
             Ok(changed) => {
                 self.last_error = None;
                 if changed {
@@ -3285,36 +3305,9 @@ impl CockpitShell {
         }
     }
 
-    /// Reconciles `sidebar_mode` and transient overlays after MCP `toggle_panel` or `set_layout` updates `PanelSlot::Sidebar` (`RULE-027`).
-    fn sync_sidebar_side_effects(&mut self, cx: &mut Context<Self>) {
-        let sidebar_visible = self
-            .runtime
-            .controller()
-            .is_panel_visible(PanelSlot::Sidebar);
-        if sync_sidebar_mode_from_panel_visibility(
-            sidebar_visible,
-            &mut self.sidebar_mode,
-            &mut self.last_visible_sidebar_mode,
-        ) {
-            self.finish_sidebar_mode_change(cx);
-        }
-    }
-
-    /// Toggles the Left Sessions Sidebar between `Expanded` (`264 px`) and `Condensed` (`60 px` icon rail),
-    /// expanding from `Hidden` if invoked while hidden.
+    /// Toggles the Left Sessions Sidebar between `Expanded` (`264 px`) and `Condensed` (`60 px` icon rail).
     pub(crate) fn toggle_sidebar_condensed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next_mode = self.sidebar_mode.toggle_condensed();
-        if self.set_sidebar_mode(next_mode, cx) {
-            self.focus_handle.focus(window);
-        }
-        cx.notify();
-    }
-
-    /// Toggles Left Sessions Sidebar visibility (`«` / `»` controls and `Cmd+\`), remembering whether the Sidebar
-    /// was `Expanded` or `Condensed` before hiding so restoring returns to the user's previous visible width.
-    pub(crate) fn toggle_sidebar_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next_mode =
-            toggle_sidebar_visibility_target(self.sidebar_mode, self.last_visible_sidebar_mode);
         if self.set_sidebar_mode(next_mode, cx) {
             self.focus_handle.focus(window);
         }
@@ -3424,9 +3417,100 @@ impl CockpitShell {
         }
     }
 
-    /// Switches the Tickets Panel filter; clicking `CurrentRepo` immediately refreshes the active Session's cwd and triggers repo discovery/auto-fetch.
-    pub(crate) fn set_ticket_filter(&mut self, filter: TicketFilter, cx: &mut Context<Self>) {
-        self.apply_ticket_filter(filter, cx);
+    /// Dismisses any transient coordinated-Dispatch status notice banner inside the Tickets UI.
+    pub(crate) fn dismiss_ticket_dispatch_notice(&mut self, cx: &mut Context<Self>) {
+        if self.tickets.dispatch_notice.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Sends a coordinated `/ticket-runbook` sub-agent dispatch prompt into the currently active driver Session
+    /// via bracketed paste followed by a separate delayed `\r` submit write, without overwriting `linked_ticket_id`.
+    pub(crate) fn dispatch_ticket_to_active_session(
+        &mut self,
+        record: TicketRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active_session_id) = self.runtime.controller().active_session_id() else {
+            self.tickets.dispatch_notice = Some(format!(
+                "Open a Session first to dispatch #{}",
+                record.number
+            ));
+            cx.notify();
+            return;
+        };
+
+        if !self
+            .in_flight_coordinated_dispatches
+            .insert(active_session_id)
+        {
+            self.tickets.dispatch_notice = Some(format!(
+                "Dispatch already submitting to active Session; retry #{} in a moment",
+                record.number
+            ));
+            cx.notify();
+            return;
+        }
+
+        let prompt = build_ticket_dispatch_prompt(&record);
+        self.runtime.set_timestamp_ms(self.elapsed_ms());
+        if let Err(err) = self
+            .runtime
+            .send_paste_to_session(active_session_id, &prompt)
+        {
+            self.in_flight_coordinated_dispatches
+                .remove(&active_session_id);
+            self.tickets.dispatch_notice = Some(format!(
+                "Failed to dispatch #{} to active Session: {err}",
+                record.number
+            ));
+            cx.notify();
+            return;
+        }
+
+        self.tickets.dispatch_notice = None;
+        self.snapshot_dirty = true;
+        self.terminal_selection.clear();
+        self.close_ticket_detail(window, cx);
+        self.close_tickets_kanban(window, cx);
+        self.focus_handle.focus(window);
+        self.reschedule_deadline_timer_if_sooner(cx);
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(COORDINATED_DISPATCH_SUBMIT_DELAY)
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell
+                    .in_flight_coordinated_dispatches
+                    .remove(&active_session_id);
+                if shell
+                    .runtime
+                    .controller()
+                    .session(active_session_id)
+                    .is_none()
+                {
+                    return;
+                }
+                shell.runtime.set_timestamp_ms(shell.elapsed_ms());
+                match shell.runtime.send_raw_input(active_session_id, b"\r") {
+                    Ok(()) => {
+                        shell.snapshot_dirty = true;
+                        shell.reschedule_deadline_timer_if_sooner(cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        shell.tickets.dispatch_notice = Some(format!(
+                            "Failed to submit dispatch for #{}: {err}",
+                            record.number
+                        ));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -4239,7 +4323,7 @@ impl CockpitShell {
         self.tickets.rebuild_grouped(self.runtime.controller());
     }
 
-    /// Toggles the unprivileged macOS Keep Alive IOKit assertion, dismissing Sidebar menus only on success (`RULE-027`, `PROG-064`).
+    /// Toggles the unprivileged macOS Keep Alive IOKit assertion via headless MCP/CLI control, dismissing Sidebar menus only on success (`RULE-027`, `PROG-064`).
     fn apply_keep_alive_toggle(
         &mut self,
         cx: &mut Context<Self>,
@@ -4250,7 +4334,8 @@ impl CockpitShell {
                 self.sidebar_context_menu = None;
                 self.buddy_picker = None;
                 self.last_error = None;
-                if state.enabled || self.keep_alive_popover_open {
+                if state.enabled {
+                    self.keep_alive_error = None;
                     self.trigger_keep_alive_environment_probe(cx);
                     self.reschedule_deadline_timer_if_sooner(cx);
                 } else {
@@ -4263,7 +4348,7 @@ impl CockpitShell {
                     .summary(controller.hosts(), controller.sessions());
                 Ok(serialize_keep_alive_payload(
                     &summary,
-                    self.keep_alive_popover_open,
+                    false,
                     self.keep_alive_error.as_deref(),
                 ))
             }
@@ -4272,62 +4357,6 @@ impl CockpitShell {
                 Err(ControlError::Core(err))
             }
         }
-    }
-
-    /// Applies `action` to the Keep Alive popover, refusing to open while the Sidebar is hidden (`RULE-027`, `PROG-064`).
-    fn apply_keep_alive_popover(
-        &mut self,
-        action: PopoverAction,
-        cx: &mut Context<Self>,
-    ) -> Result<JsonValue, ControlError> {
-        let next_open = match action {
-            PopoverAction::Open => true,
-            PopoverAction::Close => false,
-            PopoverAction::Toggle => !self.keep_alive_popover_open,
-        };
-        if next_open
-            && !self
-                .runtime
-                .controller()
-                .is_panel_visible(PanelSlot::Sidebar)
-        {
-            return Err(ControlError::ExecutionFailed(
-                "cannot open Keep Alive popover while Sidebar is hidden".into(),
-            ));
-        }
-        self.keep_alive_popover_open = next_open;
-        if next_open {
-            self.terminal_selection.dismiss_context_menu();
-            self.sidebar_rename = None;
-            self.sidebar_context_menu = None;
-            self.buddy_picker = None;
-            self.ambient_sliver.set_picker_open(false);
-            self.trigger_keep_alive_environment_probe(cx);
-            self.reschedule_deadline_timer_if_sooner(cx);
-        } else if !self.keep_alive.is_enabled() {
-            self.next_power_probe_ms = None;
-        }
-        let controller = self.runtime.controller();
-        let summary = self
-            .keep_alive
-            .summary(controller.hosts(), controller.sessions());
-        Ok(serialize_keep_alive_payload(
-            &summary,
-            self.keep_alive_popover_open,
-            self.keep_alive_error.as_deref(),
-        ))
-    }
-
-    /// Toggles the unprivileged macOS Keep Alive IOKit assertion and triggers an off-thread power/display refresh.
-    pub(crate) fn toggle_keep_alive(&mut self, cx: &mut Context<Self>) {
-        let _ = self.apply_keep_alive_toggle(cx);
-        cx.notify();
-    }
-
-    /// Toggles visibility of the Keep Alive clamshell popover, triggering an off-thread power probe when opened.
-    pub(crate) fn toggle_keep_alive_popover(&mut self, cx: &mut Context<Self>) {
-        let _ = self.apply_keep_alive_popover(PopoverAction::Toggle, cx);
-        cx.notify();
     }
 
     /// Dispatches macOS IOKit/CoreGraphics power and display probes on a `QOS_CLASS_UTILITY` background task off the GPUI main thread.
@@ -4354,7 +4383,7 @@ impl CockpitShell {
                         shell.keep_alive.apply_probed_environment(env) || cleared_error
                     }
                     Err(err) => {
-                        if !shell.keep_alive.is_enabled() && !shell.keep_alive_popover_open {
+                        if !shell.keep_alive.is_enabled() {
                             false
                         } else {
                             let next_error = Some(err.to_string());
@@ -4847,7 +4876,7 @@ impl CockpitShell {
         let closed_menu = self.terminal_selection.dismiss_context_menu();
         if self.command_palette.is_some()
             || self.kanban_modal.is_visible()
-            || self.keep_alive_popover_open
+            || self.ticket_detail_modal.is_visible()
             || self.ambient_sliver.is_picker_open()
             || self.sidebar_context_menu.is_some()
             || self.buddy_picker.is_some()
@@ -5331,7 +5360,6 @@ impl CockpitShell {
     /// Returns `true` when any modal, floating menu, or popover overlay is open above the terminal surface.
     fn has_open_overlay(&self, active_id: Option<SessionId>) -> bool {
         self.has_open_modal_overlay()
-            || self.keep_alive_popover_open
             || self.ambient_sliver.is_picker_open()
             || self.sidebar_context_menu.is_some()
             || self.buddy_picker.is_some()
@@ -5363,7 +5391,6 @@ impl CockpitShell {
     /// Focuses the terminal surface, dismisses non-terminal overlays, and stops event propagation.
     fn focus_terminal_from_pointer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window);
-        self.keep_alive_popover_open = false;
         self.ambient_sliver.set_picker_open(false);
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
@@ -5500,7 +5527,6 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window);
-        self.keep_alive_popover_open = false;
         self.buddy_picker = None;
         self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.end_drag();
@@ -5637,8 +5663,8 @@ impl CockpitShell {
             self.handle_command_palette_key_down(event, window, cx);
             return;
         }
-        if self.kanban_modal.is_visible() {
-            self.handle_tickets_kanban_key_down(event, window, cx);
+        if self.ticket_detail_modal.is_visible() || self.kanban_modal.is_visible() {
+            self.handle_tickets_modal_key_down(event, window, cx);
             return;
         }
         let keystroke = &event.keystroke;
@@ -5926,7 +5952,7 @@ impl CockpitShell {
                 platform: true,
             },
         ) {
-            self.toggle_sidebar_panel(window, cx);
+            self.toggle_sidebar_condensed(window, cx);
             return true;
         }
 
@@ -6702,7 +6728,9 @@ impl CockpitShell {
 
     /// Returns `true` while any full-window modal overlay is open and native `WKWebView`s must stay occluded.
     pub(crate) fn has_open_modal_overlay(&self) -> bool {
-        self.command_palette.is_some() || self.kanban_modal.is_visible()
+        self.command_palette.is_some()
+            || self.kanban_modal.is_visible()
+            || self.ticket_detail_modal.is_visible()
     }
 
     /// Pauses the native ambient bar and hides/restores the docked Artifact `WKWebView`
@@ -6745,6 +6773,7 @@ impl CockpitShell {
     pub(crate) fn open_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.runtime.cancel_pending_prompt_edits();
         self.command_palette = None;
+        self.ticket_detail_modal.close_immediately();
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
         if self.right_drawer_resize.end_drag() {
@@ -6769,6 +6798,12 @@ impl CockpitShell {
         }
         self.tickets.cancel_dispatch();
         let now_ms = self.elapsed_ms();
+        if self.ticket_detail_modal.is_visible() {
+            self.ticket_detail_modal.close(now_ms);
+            if !self.window_is_active {
+                self.ticket_detail_modal.snap_on_blur();
+            }
+        }
         self.kanban_modal.start_close(now_ms);
         if !self.window_is_active {
             self.kanban_modal.snap_on_blur();
@@ -6777,6 +6812,59 @@ impl CockpitShell {
         self.reschedule_deadline_timer(cx);
         self.focus_handle.focus(window);
         cx.notify();
+    }
+
+    /// Smoothly zooms forward the Ticket Detail modal for `record` above Kanban (or from the Right Drawer) while occluding native `WKWebView`s.
+    pub(crate) fn open_ticket_detail(
+        &mut self,
+        record: TicketRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.runtime.cancel_pending_prompt_edits();
+        self.command_palette = None;
+        self.dismiss_transient_overlays();
+        self.terminal_selection.end_interaction();
+        if self.right_drawer_resize.end_drag() {
+            self.artifact_panel.invalidate_bounds();
+        }
+        let now_ms = self.elapsed_ms();
+        self.ticket_detail_modal.open(record, now_ms);
+        if !self.window_is_active {
+            self.ticket_detail_modal.snap_on_blur();
+        }
+        self.sync_modal_webview_occlusion();
+        self.reschedule_deadline_timer(cx);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Smoothly zooms the Ticket Detail modal closed without dismissing the Kanban board behind it.
+    pub(crate) fn close_ticket_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ticket_detail_modal.is_visible() {
+            return;
+        }
+        let now_ms = self.elapsed_ms();
+        self.ticket_detail_modal.close(now_ms);
+        if !self.window_is_active {
+            self.ticket_detail_modal.snap_on_blur();
+        }
+        self.sync_modal_webview_occlusion();
+        self.reschedule_deadline_timer(cx);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Focuses the live Session linked to `ticket_id` and smoothly closes Ticket Detail and Kanban modals.
+    pub(crate) fn focus_ticket_from_detail(
+        &mut self,
+        ticket_id: &TicketId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_ticket_by_id(ticket_id, window, cx);
+        self.close_ticket_detail(window, cx);
+        self.close_tickets_kanban(window, cx);
     }
 
     /// Focuses the live Session linked to `ticket_id` and smoothly zooms the Tickets Kanban board back down.
@@ -6797,8 +6885,8 @@ impl CockpitShell {
         }
     }
 
-    /// Handles keyboard input while the Tickets Kanban board modal is open, keeping keys from leaking into the terminal behind it.
-    fn handle_tickets_kanban_key_down(
+    /// Handles keyboard input while Ticket Detail and/or Tickets Kanban modals are open, keeping keys from leaking into the terminal behind them.
+    fn handle_tickets_modal_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -6828,22 +6916,29 @@ impl CockpitShell {
         if !modifiers.control && !modifiers.alt && !modifiers.shift {
             match keystroke.key.as_str() {
                 "escape" => {
-                    match resolve_kanban_escape_action(
+                    match resolve_tickets_modal_escape_action(
+                        self.ticket_detail_modal.is_interactive(),
                         self.tickets.has_open_dispatch_launcher(),
                         self.kanban_modal.is_interactive(),
                     ) {
-                        KanbanEscapeAction::CancelDispatchLauncher => {
+                        TicketsModalEscapeAction::CloseDetail => {
+                            self.close_ticket_detail(window, cx);
+                        }
+                        TicketsModalEscapeAction::CancelDispatchLauncher => {
                             self.cancel_ticket_dispatch(cx);
                         }
-                        KanbanEscapeAction::CloseBoard => {
+                        TicketsModalEscapeAction::CloseBoard => {
                             self.close_tickets_kanban(window, cx);
                         }
-                        KanbanEscapeAction::Ignore => {}
+                        TicketsModalEscapeAction::Ignore => {}
                     }
                     cx.stop_propagation();
                     return;
                 }
-                "enter" if self.tickets.has_open_dispatch_launcher() => {
+                "enter"
+                    if !self.ticket_detail_modal.is_interactive()
+                        && self.tickets.has_open_dispatch_launcher() =>
+                {
                     self.confirm_ticket_dispatch(window, cx);
                     cx.stop_propagation();
                     return;
@@ -6876,9 +6971,9 @@ impl CockpitShell {
     /// Opens the Cmd+K Command Palette, occludes native `WKWebView`s non-destructively, and launches off-thread file indexing with stale-while-revalidate caching.
     pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.runtime.cancel_pending_prompt_edits();
-        let closed_kanban = self.kanban_modal.is_visible();
-        if closed_kanban {
-            self.kanban_modal = KanbanModalState::Closed;
+        let closed_kanban = self.kanban_modal.is_visible() || self.ticket_detail_modal.is_visible();
+        if self.kanban_modal.is_visible() {
+            self.kanban_modal = ZoomModalState::Closed;
             if !self
                 .runtime
                 .controller()
@@ -6887,6 +6982,7 @@ impl CockpitShell {
                 self.tickets.cancel_dispatch();
             }
         }
+        self.ticket_detail_modal.close_immediately();
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
         if self.right_drawer_resize.end_drag() {
@@ -7245,11 +7341,6 @@ impl CockpitShell {
         }
 
         let unread_attention = controller.unread_attention_count();
-        let keep_alive_subtitle = if self.keep_alive.is_enabled() {
-            "Currently ON — click or press Enter to disable"
-        } else {
-            "Currently OFF — prevent idle sleep while agents run"
-        };
         let attention_subtitle = if unread_attention > 0 {
             format!("{unread_attention} Session(s) waiting for input")
         } else {
@@ -7293,8 +7384,8 @@ impl CockpitShell {
             QuickActionSpec {
                 id: "action:toggle-sidebar",
                 title: "Toggle Sidebar",
-                subtitle: "Show or hide the Left Sessions Sidebar".into(),
-                keywords: "sidebar panel collapse expand",
+                subtitle: "Switch Left Sessions Sidebar between Expanded and Condensed".into(),
+                keywords: "sidebar panel condense expand rail",
                 shortcut: Some("⌘\\"),
                 kind: PaletteActionKind::ToggleSidebar,
             },
@@ -7354,14 +7445,6 @@ impl CockpitShell {
                 keywords: "ambient preset cycle visualization",
                 shortcut: None,
                 kind: PaletteActionKind::NextAmbientPreset,
-            },
-            QuickActionSpec {
-                id: "action:toggle-keep-alive",
-                title: "Toggle Keep Alive",
-                subtitle: keep_alive_subtitle.into(),
-                keywords: "keep alive caffeine sleep power clamshell",
-                shortcut: None,
-                kind: PaletteActionKind::ToggleKeepAlive,
             },
             QuickActionSpec {
                 id: "action:refresh-tickets",
@@ -7636,7 +7719,7 @@ impl CockpitShell {
             },
             PaletteItemKind::Action(action) => match action {
                 PaletteActionKind::NewSession => self.spawn_new_session(window, cx),
-                PaletteActionKind::ToggleSidebar => self.toggle_sidebar_panel(window, cx),
+                PaletteActionKind::ToggleSidebar => self.toggle_sidebar_condensed(window, cx),
                 PaletteActionKind::ToggleRightDrawer => self.toggle_right_drawer(window, cx),
                 PaletteActionKind::ToggleTicketsPanel => self.toggle_tickets_panel(window, cx),
                 PaletteActionKind::OpenTicketsKanban => self.open_tickets_kanban(window, cx),
@@ -7645,7 +7728,6 @@ impl CockpitShell {
                 PaletteActionKind::ToggleAmbientSliver => self.toggle_ambient_sliver(window, cx),
                 PaletteActionKind::NextAmbientPreset => self.next_ambient_preset(window, cx),
                 PaletteActionKind::SetTheme(preset) => self.set_theme_preset(preset, cx),
-                PaletteActionKind::ToggleKeepAlive => self.toggle_keep_alive(cx),
                 PaletteActionKind::RefreshTickets => self.refresh_all_and_redraw_terminal(cx),
                 PaletteActionKind::ZoomInTerminal => self.zoom_in_terminal_font(Some(window), cx),
                 PaletteActionKind::ZoomOutTerminal => self.zoom_out_terminal_font(Some(window), cx),
@@ -7860,22 +7942,34 @@ impl Render for CockpitShell {
         let colors = self.theme_colors;
         let is_focused = self.focus_handle.is_focused(window);
         let now_ms = self.elapsed_ms();
-        let mut kanban_finished_closing = false;
+        let mut modal_finished_closing = false;
         if self.kanban_modal.is_animating() {
             let transitioned = if self.window_is_active {
                 self.kanban_modal.advance(now_ms)
             } else {
                 self.kanban_modal.snap_on_blur()
             };
-            if self.kanban_modal.is_animating() && self.window_is_active {
-                window.request_animation_frame();
-            }
             if transitioned && !self.kanban_modal.is_visible() {
-                kanban_finished_closing = true;
+                modal_finished_closing = true;
             }
         }
+        if self.ticket_detail_modal.is_animating() {
+            let transitioned = if self.window_is_active {
+                self.ticket_detail_modal.advance(now_ms)
+            } else {
+                self.ticket_detail_modal.snap_on_blur()
+            };
+            if transitioned && !self.ticket_detail_modal.is_visible() {
+                modal_finished_closing = true;
+            }
+        }
+        if (self.kanban_modal.is_animating() || self.ticket_detail_modal.is_animating())
+            && self.window_is_active
+        {
+            window.request_animation_frame();
+        }
         self.sync_modal_webview_occlusion();
-        if kanban_finished_closing {
+        if modal_finished_closing {
             self.reschedule_deadline_timer(cx);
         }
         self.ambient_sliver.prepare_frame_for_render(now_ms);
@@ -7883,43 +7977,30 @@ impl Render for CockpitShell {
             cx.drop_image(retired, Some(window));
         }
         let controller = self.runtime.controller();
-        let sidebar_visible = controller.is_panel_visible(PanelSlot::Sidebar);
         let sidebar_mode = self.sidebar_mode;
         let sidebar_width_px = self.current_sidebar_width_px();
         let active_right_tab = controller.active_right_drawer_tab();
-        let keep_alive_summary = self
-            .keep_alive
-            .summary(controller.hosts(), controller.sessions());
-        let popover_open = sidebar_visible && self.keep_alive_popover_open;
         let viewport_size = window.viewport_size();
         let viewport_width_px = f32::from(viewport_size.width);
-        let keep_alive_error = self.keep_alive_error.clone();
         let active_session_id = controller.active_session_id();
-        let sidebar_context_menu = if sidebar_visible {
-            self.sidebar_context_menu
-                .filter(|(session_id, _)| controller.session(*session_id).is_some())
-        } else {
-            None
-        };
-        let active_sidebar_rename = if sidebar_visible && sidebar_mode == SidebarMode::Expanded {
+        let sidebar_context_menu = self
+            .sidebar_context_menu
+            .filter(|(session_id, _)| controller.session(*session_id).is_some());
+        let active_sidebar_rename = if sidebar_mode == SidebarMode::Expanded {
             self.sidebar_rename
                 .as_ref()
                 .filter(|rename| controller.session(rename.session_id()).is_some())
         } else {
             None
         };
-        let active_buddy_picker = if sidebar_visible {
-            self.buddy_picker
-                .filter(|picker| controller.session(picker.session_id).is_some())
-        } else {
-            None
-        };
+        let active_buddy_picker = self
+            .buddy_picker
+            .filter(|picker| controller.session(picker.session_id).is_some());
         let ambient_visible = self.ambient_sliver.is_visible();
         let ambient_props = AmbientFooterProps {
             visible: ambient_visible,
             preset: self.ambient_sliver.preset(),
         };
-        let sidebar_restore_chip = SidebarRestoreChipState::from_controller(controller);
         let is_resizing_right_drawer = self.right_drawer_resize.is_dragging();
         let resize_drag_capture = is_resizing_right_drawer.then(|| {
             let move_entity = cx.entity().clone();
@@ -7956,24 +8037,18 @@ impl Render for CockpitShell {
             .absolute()
             .size_0()
         });
-        let sidebar_panel = sidebar_visible.then(|| {
-            render_sidebar_panel(
-                controller,
-                &mut self.buddies,
-                sidebar_mode,
-                active_sidebar_rename,
-                active_buddy_picker.map(|picker| picker.session_id),
-                now_ms,
-                KeepAlivePanelProps {
-                    summary: &keep_alive_summary,
-                    popover_open,
-                },
-                ambient_props,
-                colors,
-                window,
-                cx,
-            )
-        });
+        let sidebar_panel = render_sidebar_panel(
+            controller,
+            &mut self.buddies,
+            sidebar_mode,
+            active_sidebar_rename,
+            active_buddy_picker.map(|picker| picker.session_id),
+            now_ms,
+            ambient_props,
+            colors,
+            window,
+            cx,
+        );
         let artifact_right_inset_px = if active_right_tab == Some(RightDrawerTab::Artifact) {
             self.right_drawer_resize.resolved_width_px(
                 RightDrawerTab::Artifact,
@@ -8005,17 +8080,33 @@ impl Render for CockpitShell {
             self.right_drawer_resize
                 .resolved_width_px(tab, viewport_width_px, sidebar_width_px)
         });
-        let kanban_modal_overlay = self.kanban_modal.is_visible().then(|| {
+        let modal_viewport = ZoomModalViewport {
+            width_px: viewport_width_px,
+            height_px: f32::from(viewport_size.height),
+            right_drawer_width_px,
+        };
+        let kanban_visible = self.kanban_modal.is_visible();
+        let kanban_modal_overlay = kanban_visible.then(|| {
             render_tickets_kanban_modal(
                 controller,
                 &mut self.tickets,
                 &mut self.buddies,
                 self.kanban_modal,
-                KanbanModalViewport {
-                    width_px: viewport_width_px,
-                    height_px: f32::from(viewport_size.height),
-                    right_drawer_width_px,
-                },
+                modal_viewport,
+                now_ms,
+                colors,
+                window,
+                cx,
+            )
+        });
+        let ticket_detail_modal_overlay = self.ticket_detail_modal.is_visible().then(|| {
+            render_ticket_detail_modal(
+                controller,
+                &self.tickets,
+                &mut self.buddies,
+                &self.ticket_detail_modal,
+                modal_viewport,
+                kanban_visible,
                 now_ms,
                 colors,
                 window,
@@ -8036,10 +8127,6 @@ impl Render for CockpitShell {
                 cx.listener(|shell, _, _window, cx| {
                     shell.runtime.cancel_pending_prompt_edits();
                     let mut changed = false;
-                    if shell.keep_alive_popover_open {
-                        shell.keep_alive_popover_open = false;
-                        changed = true;
-                    }
                     if shell.ambient_sliver.set_picker_open(false) {
                         changed = true;
                     }
@@ -8097,7 +8184,7 @@ impl Render for CockpitShell {
             .flex_row()
             .bg(rgb(colors.bg_window))
             .text_color(rgb(colors.text_primary))
-            .when_some(sidebar_panel, |el, panel| el.child(panel))
+            .child(sidebar_panel)
             .child(
                 div()
                     .id("center-column")
@@ -8148,19 +8235,6 @@ impl Render for CockpitShell {
                     cx,
                 ))
             })
-            .when_some(sidebar_restore_chip, |el, chip_state| {
-                el.child(render_sidebar_restore_chip(chip_state, colors, cx))
-            })
-            .when(popover_open, |el| {
-                el.child(render_keep_alive_popover(
-                    &keep_alive_summary,
-                    keep_alive_error.as_deref(),
-                    viewport_width_px,
-                    sidebar_width_px,
-                    colors,
-                    cx,
-                ))
-            })
             .when_some(buddy_picker_overlay, |el, picker| el.child(picker))
             .when_some(
                 self.terminal_selection.context_menu_for(active_session_id),
@@ -8172,6 +8246,7 @@ impl Render for CockpitShell {
                 el.child(self.render_sidebar_context_menu(session_id, click_pos, viewport_size, cx))
             })
             .when_some(kanban_modal_overlay, |el, modal| el.child(modal))
+            .when_some(ticket_detail_modal_overlay, |el, modal| el.child(modal))
             .when_some(self.command_palette.as_ref(), |el, palette| {
                 el.child(render_command_palette(
                     palette,
@@ -8287,12 +8362,14 @@ where
 }
 
 /// Restores persisted local Sessions in order on startup (or queues tmux metadata for adoption),
-/// restores persisted `SidebarMode` while syncing `PanelSlot::Sidebar` visibility, and returns unmatched metadata, next label counter, and mode.
+/// restores persisted `SidebarMode` (defaulting to `default_sidebar_mode` when `sessions.json` is absent),
+/// and returns unmatched metadata, next label counter, and mode.
 fn restore_startup_sessions(
     runtime: &mut LiveRuntime,
     buddies: &mut BuddiesSliverState,
     sessions_state_path: Option<&Path>,
     home_dir: Option<&str>,
+    default_sidebar_mode: SidebarMode,
     last_error: &mut Option<String>,
 ) -> (Vec<PersistedSession>, u64, SidebarMode) {
     let uses_local_tmux = runtime.session_backend().uses_local_tmux();
@@ -8300,7 +8377,7 @@ fn restore_startup_sessions(
     let mut restored_local_count: u64 = 0;
     let mut pending_local_count: u64 = 0;
     let mut max_seen_label_number: u64 = 0;
-    let mut restored_sidebar_mode = SidebarMode::Expanded;
+    let mut restored_sidebar_mode = default_sidebar_mode;
 
     let loaded_state = match sessions_state_path {
         Some(path) => match load_sessions_state(path) {
@@ -8321,14 +8398,6 @@ fn restore_startup_sessions(
 
     if let Some(state) = loaded_state {
         restored_sidebar_mode = state.sidebar_mode;
-        if !restored_sidebar_mode.is_visible()
-            && let Err(err) = runtime.set_panel_visible(PanelSlot::Sidebar, false)
-        {
-            if last_error.is_none() {
-                *last_error = Some(err.to_string());
-            }
-            restored_sidebar_mode = SidebarMode::Expanded;
-        }
         let local_host_id = runtime.local_host_id().clone();
         let registered_host_ids: HashSet<HostId> = runtime
             .controller()
@@ -8575,28 +8644,33 @@ fn is_toggle_tickets_kanban_shortcut(key: &str, modifiers: KeyModifiers) -> bool
         && key.eq_ignore_ascii_case("k")
 }
 
-/// Precedence outcome when pressing `Escape` while the Tickets Kanban board modal is open.
+/// Precedence outcome when pressing `Escape` while Tickets modal overlays (Detail and/or Kanban) are open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KanbanEscapeAction {
-    /// First `Escape` closes the inline Dispatch launcher while keeping the Kanban board open.
+enum TicketsModalEscapeAction {
+    /// Close the topmost Ticket Detail zoom modal without dismissing the Kanban board behind it.
+    CloseDetail,
+    /// Cancel the inline Dispatch launcher while keeping the Kanban board open.
     CancelDispatchLauncher,
-    /// Second `Escape` (or `Escape` with no launcher open) zooms the Kanban board closed.
+    /// Zoom the Kanban board closed.
     CloseBoard,
-    /// No-op when the Kanban board is already closing or closed.
+    /// No-op when every open Tickets modal is already closing or closed.
     Ignore,
 }
 
-/// Resolves `Escape` precedence inside the Tickets Kanban modal: cancel Dispatch launcher first, close board second.
-const fn resolve_kanban_escape_action(
+/// Resolves `Escape` precedence across stacked Tickets modals: Detail first, Dispatch launcher second, Kanban board third.
+const fn resolve_tickets_modal_escape_action(
+    detail_interactive: bool,
     has_dispatch_launcher: bool,
     kanban_interactive: bool,
-) -> KanbanEscapeAction {
-    if !kanban_interactive {
-        KanbanEscapeAction::Ignore
+) -> TicketsModalEscapeAction {
+    if detail_interactive {
+        TicketsModalEscapeAction::CloseDetail
+    } else if !kanban_interactive {
+        TicketsModalEscapeAction::Ignore
     } else if has_dispatch_launcher {
-        KanbanEscapeAction::CancelDispatchLauncher
+        TicketsModalEscapeAction::CancelDispatchLauncher
     } else {
-        KanbanEscapeAction::CloseBoard
+        TicketsModalEscapeAction::CloseBoard
     }
 }
 
@@ -8861,106 +8935,61 @@ const fn is_cmd_click_open_url_gesture(click_count: usize, modifiers: KeyModifie
         && !modifiers.shift
 }
 
-/// Computes the target `SidebarMode` when toggling visibility (`«` / `»` / `Cmd+\`): hides when visible,
-/// or restores `last_visible_sidebar_mode` (defaulting to `Expanded`) when hidden.
-const fn toggle_sidebar_visibility_target(
-    current: SidebarMode,
-    last_visible: SidebarMode,
-) -> SidebarMode {
-    if current.is_visible() {
-        SidebarMode::Hidden
-    } else if last_visible.is_visible() {
-        last_visible
-    } else {
-        SidebarMode::Expanded
+/// Enables default lid-safe Keep Alive on startup, returning any OS assertion error message without crashing (`RULE-025`).
+fn enable_startup_keep_alive<P: PowerAssertion>(
+    keep_alive: &mut KeepAliveController<P>,
+) -> Option<String> {
+    match keep_alive.enable() {
+        Ok(_) => None,
+        Err(err) => Some(err.to_string()),
     }
 }
 
-/// Applies `next_mode` to `runtime` and updates `(sidebar_mode, last_visible_sidebar_mode)` atomically (`PROG-064`, `RULE-027`).
+/// Maps a named `LayoutPreset` to the target 2-state `SidebarMode` (`Focus` condenses to `60 px`; `Default` and `Review` expand to `264 px`).
+const fn sidebar_mode_for_layout_preset(preset: LayoutPreset) -> SidebarMode {
+    match preset {
+        LayoutPreset::Focus => SidebarMode::Condensed,
+        LayoutPreset::Default | LayoutPreset::Review => SidebarMode::Expanded,
+    }
+}
+
+/// Applies `next_mode` to `runtime` and updates `sidebar_mode` atomically (`PROG-064`, `RULE-027`).
 ///
-/// Updates `PanelSlot::Sidebar` visibility before mutating local mode fields so backend errors leave UI state consistent.
-/// Returns `Ok(true)` when `sidebar_mode` changed.
+/// Ensures `PanelSlot::Sidebar` stays visible before mutating `sidebar_mode`. Returns `Ok(true)` when `sidebar_mode` changed.
 fn apply_sidebar_mode_transition<S: SessionBackend, T: TerminalBackend>(
     runtime: &mut CockpitRuntime<S, T>,
     sidebar_mode: &mut SidebarMode,
-    last_visible_sidebar_mode: &mut SidebarMode,
     next_mode: SidebarMode,
 ) -> Result<bool, CoreError> {
     let previous = *sidebar_mode;
-    let target_visible = next_mode.is_visible();
-    if runtime.controller().is_panel_visible(PanelSlot::Sidebar) != target_visible {
-        runtime.set_panel_visible(PanelSlot::Sidebar, target_visible)?;
-    }
-    if next_mode.is_visible() {
-        *last_visible_sidebar_mode = next_mode;
-    } else if previous.is_visible() {
-        *last_visible_sidebar_mode = previous;
+    if !runtime.controller().is_panel_visible(PanelSlot::Sidebar) {
+        runtime.set_panel_visible(PanelSlot::Sidebar, true)?;
     }
     *sidebar_mode = next_mode;
     Ok(previous != next_mode)
 }
 
-/// Reconciles `(sidebar_mode, last_visible_sidebar_mode)` from external `PanelSlot::Sidebar` visibility changes (MCP `toggle_panel` / `set_layout`).
-/// Returns `true` when `sidebar_mode` changed.
-fn sync_sidebar_mode_from_panel_visibility(
-    sidebar_visible: bool,
-    sidebar_mode: &mut SidebarMode,
-    last_visible_sidebar_mode: &mut SidebarMode,
-) -> bool {
-    if sidebar_visible {
-        if *sidebar_mode == SidebarMode::Hidden {
-            *sidebar_mode = if last_visible_sidebar_mode.is_visible() {
-                *last_visible_sidebar_mode
-            } else {
-                SidebarMode::Expanded
-            };
-            true
-        } else {
-            false
-        }
-    } else if sidebar_mode.is_visible() {
-        *last_visible_sidebar_mode = *sidebar_mode;
-        *sidebar_mode = SidebarMode::Hidden;
-        true
-    } else {
-        false
-    }
-}
-
-/// Resets runtime panel visibility to `LayoutPreset::Default` and expands `(sidebar_mode, last_visible_sidebar_mode)` (`RULE-027`).
+/// Resets runtime panel visibility to `LayoutPreset::Default` and expands `sidebar_mode` (`RULE-027`).
 fn apply_default_layout_reset<S: SessionBackend, T: TerminalBackend>(
     runtime: &mut CockpitRuntime<S, T>,
     sidebar_mode: &mut SidebarMode,
-    last_visible_sidebar_mode: &mut SidebarMode,
 ) -> Result<JsonValue, ControlError> {
     let layout =
         apply_layout_to_runtime(runtime, Some(LayoutPreset::Default), None, None, None, None)?;
-    apply_sidebar_mode_transition(
-        runtime,
-        sidebar_mode,
-        last_visible_sidebar_mode,
-        SidebarMode::Expanded,
-    )?;
+    apply_sidebar_mode_transition(runtime, sidebar_mode, SidebarMode::Expanded)?;
     Ok(layout)
 }
 
 /// Dismisses incompatible Sidebar overlays after a `SidebarMode` transition (`RULE-027`):
-/// always clears `sidebar_context_menu` (anchored to stale pixel coordinates), closes `sidebar_rename`
-/// outside `Expanded`, and closes `keep_alive_popover_open` and `buddy_picker` when `Hidden`.
+/// always clears `sidebar_context_menu` (anchored to stale pixel coordinates) and closes `sidebar_rename`
+/// outside `Expanded`.
 fn dismiss_sidebar_overlays_for_mode(
     mode: SidebarMode,
-    keep_alive_popover_open: &mut bool,
     sidebar_rename: &mut Option<InlineSessionRename>,
     sidebar_context_menu: &mut Option<(SessionId, Point<Pixels>)>,
-    buddy_picker: &mut Option<BuddyCharacterPickerState>,
 ) {
     *sidebar_context_menu = None;
     match mode {
-        SidebarMode::Hidden => {
-            *keep_alive_popover_open = false;
-            *sidebar_rename = None;
-            *buddy_picker = None;
-        }
         SidebarMode::Condensed => {
             *sidebar_rename = None;
         }
@@ -9351,102 +9380,39 @@ mod tests {
         }
     }
 
-    /// Verifies Sidebar collapse/restore toggles `PanelSlot::Sidebar`, closes Keep Alive popover,
-    /// pauses inline Buddy polling, and projects the minimized restore chip with unread `NeedsAttention` counts.
+    /// Verifies `PanelSlot::Sidebar` cannot be hidden, `Expanded <-> Condensed` transitions dismiss incompatible
+    /// overlays, and inline Buddy polling stays active while the Sidebar remains visible.
     #[test]
-    fn sidebar_collapse_restore_closes_popover_pauses_buddies_and_projects_attention_badge()
+    fn sidebar_never_hides_and_mode_transitions_dismiss_incompatible_overlays()
     -> Result<(), CoreError> {
         let mut runtime = build_sim_runtime()?;
         let mut buddies = BuddiesSliverState::new();
         let s1 = runtime.spawn_local_session("one".into(), None)?;
-        let s2 = runtime.spawn_local_session("two".into(), None)?;
+        let _s2 = runtime.spawn_local_session("two".into(), None)?;
         runtime.focus_session(s1)?;
 
         assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
-        assert_eq!(
-            SidebarRestoreChipState::from_controller(runtime.controller()),
-            None
-        );
         assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, None, 0));
 
-        let mut keep_alive_popover_open = true;
+        assert_eq!(
+            runtime.toggle_panel(PanelSlot::Sidebar),
+            Err(CoreError::backend(
+                "set panel visibility",
+                "Left Sessions Sidebar cannot be hidden",
+            ))
+        );
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+        assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, None, 500));
+
         let mut sidebar_rename = Some(InlineSessionRename::new(s1, "one"));
         let mut sidebar_context_menu = Some((s1, Point::new(px(24.0), px(48.0))));
-        let mut buddy_picker = Some(BuddyCharacterPickerState {
-            session_id: s1,
-            anchor_y_px: 96.0,
-            selected_pack: IconPackId::FitnessFrenzy,
-        });
-        let visible_after_collapse = runtime.toggle_panel(PanelSlot::Sidebar)?;
         dismiss_sidebar_overlays_for_mode(
-            if visible_after_collapse {
-                SidebarMode::Expanded
-            } else {
-                SidebarMode::Hidden
-            },
-            &mut keep_alive_popover_open,
+            SidebarMode::Condensed,
             &mut sidebar_rename,
             &mut sidebar_context_menu,
-            &mut buddy_picker,
         );
-        assert!(!visible_after_collapse);
-        assert!(!keep_alive_popover_open);
         assert!(sidebar_rename.is_none());
         assert!(sidebar_context_menu.is_none());
-        assert!(buddy_picker.is_none());
-        assert!(!runtime.controller().is_panel_visible(PanelSlot::Sidebar));
-        assert!(!buddies.poll_frame_changed_if_visible(runtime.controller(), true, None, 500));
-        assert_eq!(
-            SidebarRestoreChipState::from_controller(runtime.controller()),
-            Some(SidebarRestoreChipState {
-                unread_attention_count: 0,
-            })
-        );
-        assert!(
-            !SidebarRestoreChipState::from_controller(runtime.controller())
-                .is_some_and(SidebarRestoreChipState::has_attention_badge)
-        );
-
-        runtime
-            .session_backend_mut()
-            .push_output(s2, b"\x07".to_vec())?;
-        runtime.pump_events_at(600)?;
-        let chip_with_attention = SidebarRestoreChipState::from_controller(runtime.controller());
-        assert_eq!(
-            chip_with_attention,
-            Some(SidebarRestoreChipState {
-                unread_attention_count: 1,
-            })
-        );
-        assert!(chip_with_attention.is_some_and(SidebarRestoreChipState::has_attention_badge));
-
-        runtime.focus_session(s2)?;
-        assert_eq!(
-            SidebarRestoreChipState::from_controller(runtime.controller()),
-            Some(SidebarRestoreChipState {
-                unread_attention_count: 0,
-            })
-        );
-
-        let visible_after_restore = runtime.toggle_panel(PanelSlot::Sidebar)?;
-        dismiss_sidebar_overlays_for_mode(
-            if visible_after_restore {
-                SidebarMode::Expanded
-            } else {
-                SidebarMode::Hidden
-            },
-            &mut keep_alive_popover_open,
-            &mut sidebar_rename,
-            &mut sidebar_context_menu,
-            &mut buddy_picker,
-        );
-        assert!(visible_after_restore);
-        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
-        assert_eq!(
-            SidebarRestoreChipState::from_controller(runtime.controller()),
-            None
-        );
-        assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, None, 1_000));
 
         Ok(())
     }
@@ -9764,6 +9730,7 @@ mod tests {
             &mut buddies,
             Some(&temp_path),
             Some("/tmp"),
+            SidebarMode::Expanded,
             &mut last_error,
         );
 
@@ -9781,20 +9748,35 @@ mod tests {
         );
         assert_eq!(next_label, 5);
 
-        let hidden_state = code_buddy_core::PersistedSessionsState::default()
-            .with_sidebar_mode(SidebarMode::Hidden);
-        save_sessions_state_atomic(&temp_path, &hidden_state)
-            .map_err(|err| CoreError::backend("save hidden sessions", err.to_string()))?;
+        std::fs::write(
+            &temp_path,
+            r#"{"version":1,"sidebar_mode":"hidden","sessions":[]}"#,
+        )
+        .map_err(|err| CoreError::backend("write legacy hidden sessions", err.to_string()))?;
         let (_pending_hidden, _next_hidden, restored_hidden_mode) = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
             Some(&temp_path),
             Some("/tmp"),
+            SidebarMode::Expanded,
             &mut last_error,
         );
         assert_eq!(last_error, None);
-        assert_eq!(restored_hidden_mode, SidebarMode::Hidden);
-        assert!(!runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+        assert_eq!(restored_hidden_mode, SidebarMode::Condensed);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+
+        let missing_path = temp_path.with_file_name("missing-sessions.json");
+        let (_pending_missing, _next_missing, default_mode) = restore_startup_sessions(
+            &mut runtime,
+            &mut buddies,
+            Some(&missing_path),
+            Some("/tmp"),
+            SidebarMode::Condensed,
+            &mut last_error,
+        );
+        assert_eq!(last_error, None);
+        assert_eq!(default_mode, SidebarMode::Condensed);
+        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
         Ok(())
     }
 
@@ -10170,206 +10152,89 @@ mod tests {
         let mut runtime = build_sim_runtime()?;
         let s1 = runtime.spawn_local_session("one".into(), None)?;
         let mut sidebar_mode = SidebarMode::Expanded;
-        let mut last_visible_sidebar_mode = SidebarMode::Expanded;
 
         let condensed_target = sidebar_mode.toggle_condensed();
         assert!(apply_sidebar_mode_transition(
             &mut runtime,
             &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
             condensed_target,
         )?);
         assert_eq!(sidebar_mode, SidebarMode::Condensed);
-        assert_eq!(last_visible_sidebar_mode, SidebarMode::Condensed);
         assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
         assert_eq!(
             crate::theme::sidebar_width_px(sidebar_mode),
             crate::theme::SIDEBAR_CONDENSED_WIDTH_PX
         );
 
-        let mut keep_alive_popover_open = true;
         let mut sidebar_rename = Some(InlineSessionRename::new(s1, "one"));
         let mut sidebar_context_menu = Some((s1, Point::new(px(24.0), px(48.0))));
-        let mut buddy_picker = Some(BuddyCharacterPickerState {
-            session_id: s1,
-            anchor_y_px: 96.0,
-            selected_pack: IconPackId::default(),
-        });
         dismiss_sidebar_overlays_for_mode(
             SidebarMode::Condensed,
-            &mut keep_alive_popover_open,
             &mut sidebar_rename,
             &mut sidebar_context_menu,
-            &mut buddy_picker,
         );
-        assert!(keep_alive_popover_open);
         assert!(sidebar_rename.is_none());
         assert!(sidebar_context_menu.is_none());
-        assert!(buddy_picker.is_some());
 
-        let hide_target = toggle_sidebar_visibility_target(sidebar_mode, last_visible_sidebar_mode);
-        assert_eq!(hide_target, SidebarMode::Hidden);
-        assert!(apply_sidebar_mode_transition(
+        assert!(!apply_sidebar_mode_transition(
             &mut runtime,
             &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
-            hide_target,
+            SidebarMode::Condensed,
         )?);
-        assert_eq!(sidebar_mode, SidebarMode::Hidden);
-        assert_eq!(last_visible_sidebar_mode, SidebarMode::Condensed);
-        assert!(!runtime.controller().is_panel_visible(PanelSlot::Sidebar));
-        dismiss_sidebar_overlays_for_mode(
-            sidebar_mode,
-            &mut keep_alive_popover_open,
-            &mut sidebar_rename,
-            &mut sidebar_context_menu,
-            &mut buddy_picker,
-        );
-        assert!(!keep_alive_popover_open);
-        assert!(buddy_picker.is_none());
-
-        let restore_target =
-            toggle_sidebar_visibility_target(sidebar_mode, last_visible_sidebar_mode);
-        assert_eq!(restore_target, SidebarMode::Condensed);
-        assert!(apply_sidebar_mode_transition(
-            &mut runtime,
-            &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
-            restore_target,
-        )?);
-        assert_eq!(sidebar_mode, SidebarMode::Condensed);
-        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
-
-        assert!(sync_sidebar_mode_from_panel_visibility(
-            false,
-            &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
-        ));
-        assert_eq!(sidebar_mode, SidebarMode::Hidden);
-        assert_eq!(last_visible_sidebar_mode, SidebarMode::Condensed);
-        assert!(!sync_sidebar_mode_from_panel_visibility(
-            false,
-            &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
-        ));
-        assert!(sync_sidebar_mode_from_panel_visibility(
-            true,
-            &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
-        ));
         assert_eq!(sidebar_mode, SidebarMode::Condensed);
 
         let expanded_target = sidebar_mode.toggle_condensed();
         assert!(apply_sidebar_mode_transition(
             &mut runtime,
             &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
             expanded_target,
         )?);
         assert_eq!(sidebar_mode, SidebarMode::Expanded);
-        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
         assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+        assert_eq!(
+            crate::theme::sidebar_width_px(sidebar_mode),
+            crate::theme::SIDEBAR_WIDTH_PX
+        );
 
-        let mut expanded_keep_alive = true;
-        let mut expanded_rename = None;
+        let mut expanded_rename = Some(InlineSessionRename::new(s1, "one"));
         let mut expanded_context_menu = Some((s1, Point::new(px(30.0), px(72.0))));
-        let mut expanded_buddy_picker = Some(BuddyCharacterPickerState {
-            session_id: s1,
-            anchor_y_px: 120.0,
-            selected_pack: IconPackId::default(),
-        });
         dismiss_sidebar_overlays_for_mode(
             SidebarMode::Expanded,
-            &mut expanded_keep_alive,
             &mut expanded_rename,
             &mut expanded_context_menu,
-            &mut expanded_buddy_picker,
         );
-        assert!(expanded_keep_alive);
+        assert!(expanded_rename.is_some());
         assert!(expanded_context_menu.is_none());
-        assert!(expanded_buddy_picker.is_some());
 
         assert!(!apply_sidebar_mode_transition(
             &mut runtime,
             &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
             SidebarMode::Expanded,
         )?);
-        assert_eq!(sidebar_mode, SidebarMode::Expanded);
-        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
+
+        assert_eq!(
+            sidebar_mode_for_layout_preset(LayoutPreset::Focus),
+            SidebarMode::Condensed
+        );
+        assert_eq!(
+            sidebar_mode_for_layout_preset(LayoutPreset::Default),
+            SidebarMode::Expanded
+        );
+        assert_eq!(
+            sidebar_mode_for_layout_preset(LayoutPreset::Review),
+            SidebarMode::Expanded
+        );
 
         assert!(apply_sidebar_mode_transition(
             &mut runtime,
             &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
-            SidebarMode::Condensed,
+            sidebar_mode_for_layout_preset(LayoutPreset::Focus),
         )?);
-        assert!(!apply_sidebar_mode_transition(
-            &mut runtime,
-            &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
-            SidebarMode::Condensed,
-        )?);
-        assert!(apply_sidebar_mode_transition(
-            &mut runtime,
-            &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
-            SidebarMode::Hidden,
-        )?);
-        assert!(!apply_sidebar_mode_transition(
-            &mut runtime,
-            &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
-            SidebarMode::Hidden,
-        )?);
-        assert_eq!(last_visible_sidebar_mode, SidebarMode::Condensed);
+        assert_eq!(sidebar_mode, SidebarMode::Condensed);
 
-        assert!(apply_sidebar_mode_transition(
-            &mut runtime,
-            &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
-            SidebarMode::Expanded,
-        )?);
+        apply_default_layout_reset(&mut runtime, &mut sidebar_mode)
+            .map_err(|err| CoreError::backend("reset layout from condensed", err.to_string()))?;
         assert_eq!(sidebar_mode, SidebarMode::Expanded);
-        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
-        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
-
-        assert!(apply_sidebar_mode_transition(
-            &mut runtime,
-            &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
-            SidebarMode::Condensed,
-        )?);
-        apply_default_layout_reset(
-            &mut runtime,
-            &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
-        )
-        .map_err(|err| CoreError::backend("reset layout from condensed", err.to_string()))?;
-        assert_eq!(sidebar_mode, SidebarMode::Expanded);
-        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
-        assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
-
-        assert!(apply_sidebar_mode_transition(
-            &mut runtime,
-            &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
-            SidebarMode::Condensed,
-        )?);
-        assert!(apply_sidebar_mode_transition(
-            &mut runtime,
-            &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
-            SidebarMode::Hidden,
-        )?);
-        apply_default_layout_reset(
-            &mut runtime,
-            &mut sidebar_mode,
-            &mut last_visible_sidebar_mode,
-        )
-        .map_err(|err| CoreError::backend("reset layout from hidden", err.to_string()))?;
-        assert_eq!(sidebar_mode, SidebarMode::Expanded);
-        assert_eq!(last_visible_sidebar_mode, SidebarMode::Expanded);
         assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
 
         let buddies = code_buddy_core::BuddyStateController::new();
@@ -10380,6 +10245,44 @@ mod tests {
             .map_err(|err| CoreError::backend("parse sessions", err.to_string()))?;
         assert_eq!(decoded.sidebar_mode, SidebarMode::Condensed);
 
+        Ok(())
+    }
+
+    #[test]
+    fn startup_keep_alive_enables_by_default_releases_on_drop_and_surfaces_fault_without_panic()
+    -> Result<(), CoreError> {
+        let sim =
+            code_buddy_core::SimPowerAssertion::new(code_buddy_core::PowerEnvironment::default());
+        {
+            let mut keep_alive = KeepAliveController::new(sim.clone());
+            assert!(!keep_alive.is_enabled());
+            assert_eq!(enable_startup_keep_alive(&mut keep_alive), None);
+            assert!(keep_alive.is_enabled());
+            assert_eq!(sim.active_handle_count()?, 1);
+            assert_eq!(sim.acquire_count()?, 1);
+        }
+        assert_eq!(sim.active_handle_count()?, 0);
+        assert_eq!(sim.release_count()?, 1);
+
+        let mut shutdown_keep_alive = KeepAliveController::new(sim.clone());
+        assert_eq!(enable_startup_keep_alive(&mut shutdown_keep_alive), None);
+        assert_eq!(sim.active_handle_count()?, 1);
+        assert!(!shutdown_keep_alive.disable()?.enabled);
+        assert!(!shutdown_keep_alive.disable()?.enabled);
+        assert_eq!(sim.active_handle_count()?, 0);
+        assert_eq!(sim.release_count()?, 2);
+
+        let failing_sim =
+            code_buddy_core::SimPowerAssertion::new(code_buddy_core::PowerEnvironment::default());
+        failing_sim.fail_next_acquire("IOKit assertion unavailable")?;
+        let mut failing_keep_alive = KeepAliveController::new(failing_sim.clone());
+        let err = enable_startup_keep_alive(&mut failing_keep_alive);
+        assert_eq!(
+            err.as_deref(),
+            Some("acquire_idle_sleep_assertion: IOKit assertion unavailable")
+        );
+        assert!(!failing_keep_alive.is_enabled());
+        assert_eq!(failing_sim.active_handle_count()?, 0);
         Ok(())
     }
 
@@ -10407,22 +10310,34 @@ mod tests {
     }
 
     #[test]
-    fn kanban_escape_action_cancels_dispatch_launcher_before_closing_board() {
+    fn tickets_modal_escape_action_closes_detail_before_launcher_and_board() {
         assert_eq!(
-            resolve_kanban_escape_action(true, true),
-            KanbanEscapeAction::CancelDispatchLauncher
+            resolve_tickets_modal_escape_action(true, true, true),
+            TicketsModalEscapeAction::CloseDetail
         );
         assert_eq!(
-            resolve_kanban_escape_action(false, true),
-            KanbanEscapeAction::CloseBoard
+            resolve_tickets_modal_escape_action(true, false, true),
+            TicketsModalEscapeAction::CloseDetail
         );
         assert_eq!(
-            resolve_kanban_escape_action(true, false),
-            KanbanEscapeAction::Ignore
+            resolve_tickets_modal_escape_action(true, false, false),
+            TicketsModalEscapeAction::CloseDetail
         );
         assert_eq!(
-            resolve_kanban_escape_action(false, false),
-            KanbanEscapeAction::Ignore
+            resolve_tickets_modal_escape_action(false, true, true),
+            TicketsModalEscapeAction::CancelDispatchLauncher
+        );
+        assert_eq!(
+            resolve_tickets_modal_escape_action(false, false, true),
+            TicketsModalEscapeAction::CloseBoard
+        );
+        assert_eq!(
+            resolve_tickets_modal_escape_action(false, true, false),
+            TicketsModalEscapeAction::Ignore
+        );
+        assert_eq!(
+            resolve_tickets_modal_escape_action(false, false, false),
+            TicketsModalEscapeAction::Ignore
         );
     }
 

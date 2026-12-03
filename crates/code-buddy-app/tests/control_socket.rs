@@ -107,6 +107,9 @@ fn sample_ticket(number: u64, title: &str) -> Result<TicketRecord, Box<dyn std::
         sub_issue_completed: 0,
         open_blocker_count: 0,
         blocked_by_numbers: Vec::new(),
+        updated_at: None,
+        author: None,
+        comment_count: 0,
     })
 }
 
@@ -2317,27 +2320,21 @@ fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_ticket
 
     let (ptog_code, ptog_json) =
         run_ctl_cli_command(&["ctl", "panels", "toggle", "sidebar", "--socket", &sock_str])?;
-    assert_eq!(ptog_code, Some(0));
+    assert_eq!(ptog_code, Some(1));
     assert_eq!(
-        ptog_json.get("visible").and_then(JsonValue::as_bool),
-        Some(false)
-    );
-
-    let (ka_hidden_code, ka_hidden_json) = run_ctl_cli_command(&[
-        "ctl",
-        "keep-alive",
-        "popover",
-        "open",
-        "--socket",
-        &sock_str,
-    ])?;
-    assert_eq!(ka_hidden_code, Some(1));
-    assert_eq!(
-        ka_hidden_json
+        ptog_json
             .get("error")
             .and_then(|e| e.get("code"))
             .and_then(JsonValue::as_str),
         Some("execution_failed")
+    );
+
+    let (tickets_tog_code, tickets_tog_json) =
+        run_ctl_cli_command(&["ctl", "panels", "toggle", "tickets", "--socket", &sock_str])?;
+    assert_eq!(tickets_tog_code, Some(0));
+    assert_eq!(
+        tickets_tog_json.get("visible").and_then(JsonValue::as_bool),
+        Some(false)
     );
 
     let (term_tog_code, term_tog_json) =
@@ -2388,6 +2385,28 @@ fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_ticket
         Some("nord")
     );
 
+    let (ka_init_code, ka_init_json) =
+        run_ctl_cli_command(&["ctl", "keep-alive", "status", "--socket", &sock_str])?;
+    assert_eq!(ka_init_code, Some(0));
+    assert_eq!(
+        ka_init_json.get("enabled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        ka_init_json
+            .get("popover_open")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let (ka_tog_off_code, ka_tog_off_json) =
+        run_ctl_cli_command(&["ctl", "keep-alive", "toggle", "--socket", &sock_str])?;
+    assert_eq!(ka_tog_off_code, Some(0));
+    assert_eq!(
+        ka_tog_off_json.get("enabled").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
     let (ka_tog_code, ka_tog_json) =
         run_ctl_cli_command(&["ctl", "keep-alive", "toggle", "--socket", &sock_str])?;
     assert_eq!(ka_tog_code, Some(0));
@@ -2396,7 +2415,7 @@ fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_ticket
         Some(true)
     );
 
-    let (ka_pop_code, ka_pop_json) = run_ctl_cli_command(&[
+    let (ka_pop_open_code, ka_pop_open_json) = run_ctl_cli_command(&[
         "ctl",
         "keep-alive",
         "popover",
@@ -2404,10 +2423,29 @@ fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_ticket
         "--socket",
         &sock_str,
     ])?;
-    assert_eq!(ka_pop_code, Some(0));
+    assert_eq!(ka_pop_open_code, Some(1));
     assert_eq!(
-        ka_pop_json.get("popover_open").and_then(JsonValue::as_bool),
-        Some(true)
+        ka_pop_open_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("execution_failed")
+    );
+
+    let (ka_pop_close_code, ka_pop_close_json) = run_ctl_cli_command(&[
+        "ctl",
+        "keep-alive",
+        "popover",
+        "close",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(ka_pop_close_code, Some(0));
+    assert_eq!(
+        ka_pop_close_json
+            .get("popover_open")
+            .and_then(JsonValue::as_bool),
+        Some(false)
     );
 
     let (ka_stat_code, ka_stat_json) =
@@ -2421,7 +2459,7 @@ fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_ticket
         ka_stat_json
             .get("popover_open")
             .and_then(JsonValue::as_bool),
-        Some(true)
+        Some(false)
     );
 
     let (art_open_code, art_open_json) = run_ctl_cli_command(&[

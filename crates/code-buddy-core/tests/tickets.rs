@@ -9,17 +9,19 @@ use std::task::{Context, Poll, Waker};
 use code_buddy_core::{
     ActiveRepoResolution, CockpitController, CoreError, DEFAULT_DISPATCH_AGENT,
     DEFAULT_DISPATCH_HOST, DispatchRequest, Host, HostId, KanbanBoardColumns, KanbanTicket,
-    NEEDS_INFO_LABEL, NEEDS_TRIAGE_LABEL, READY_FOR_AGENT_LABEL, READY_FOR_HUMAN_LABEL, RepoSlug,
-    SessionId, SessionStatus, TICKET_SPINNER_FRAME_DURATION_MS, TICKET_SPINNER_FRAMES,
-    TICKET_SYNC_STALE_THRESHOLD_MS, TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS, TicketFilter,
-    TicketId, TicketRecord, TicketState, TicketSyncErrorKind, TicketSyncPhase,
-    TicketsStatusBarInput, TicketsStatusTone, build_agent_invocation, classify_ticket_sync_error,
-    decode_working_directory_path, extract_fallback_blockers, extract_fallback_parent,
-    format_relative_sync_age, group_tickets, is_ticket_sync_stale, match_configured_repo_for_dir,
-    merge_repo_ticket_records, merge_watched_repos, next_relative_age_boundary_ms,
-    parse_github_remote_url, parse_tickets_config, plan_worktree_dispatch, project_kanban_columns,
-    project_tickets_status_bar, resolve_active_session_repo, should_auto_refresh_visible_tickets,
-    slugify_issue_title, tickets_next_deadline_ms,
+    NEEDS_INFO_LABEL, NEEDS_TRIAGE_LABEL, READY_FOR_AGENT_LABEL, READY_FOR_HUMAN_LABEL,
+    RUNBOOK_TOTAL_STEPS, RepoSlug, RunbookStepProgress, SessionId, SessionStatus, SubIssueProgress,
+    TICKET_SPINNER_FRAME_DURATION_MS, TICKET_SPINNER_FRAMES, TICKET_SYNC_STALE_THRESHOLD_MS,
+    TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS, TicketFilter, TicketId, TicketRecord, TicketStageTone,
+    TicketState, TicketStatusBarView, TicketSyncErrorKind, TicketSyncPhase, TicketsStatusBarInput,
+    TicketsStatusTone, build_agent_invocation, build_ticket_dispatch_prompt,
+    classify_ticket_sync_error, decode_working_directory_path, extract_fallback_blockers,
+    extract_fallback_parent, format_relative_sync_age, group_tickets, is_ticket_sync_stale,
+    match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
+    next_relative_age_boundary_ms, parse_github_remote_url, parse_runbook_step_label,
+    parse_tickets_config, plan_worktree_dispatch, project_kanban_columns,
+    project_ticket_status_bar, project_tickets_status_bar, resolve_active_session_repo,
+    should_auto_refresh_visible_tickets, slugify_issue_title, tickets_next_deadline_ms,
 };
 #[cfg(feature = "sim")]
 use code_buddy_core::{SimTicketSource, TicketSource};
@@ -53,6 +55,9 @@ fn sample_ticket(repo: &RepoSlug, number: u64, title: &str) -> TicketRecord {
         sub_issue_completed: 0,
         open_blocker_count: 0,
         blocked_by_numbers: Vec::new(),
+        updated_at: None,
+        author: None,
+        comment_count: 0,
     }
 }
 
@@ -1406,5 +1411,266 @@ fn kanban_projection_routes_four_columns_sorts_priorities_and_preserves_open_blo
     assert_eq!(drawer_grouped.active.len(), 4);
     assert_eq!(drawer_grouped.blocked.len(), 2);
     assert_eq!(drawer_grouped.frontier.len(), 6);
+    Ok(())
+}
+
+#[test]
+fn ticket_display_title_trims_and_falls_back_to_ticket_number() -> Result<(), CoreError> {
+    let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+
+    let normal = sample_ticket(&repo, 136, "  Tickets header cleanup  ");
+    assert_eq!(normal.display_title(), "Tickets header cleanup");
+
+    let empty = sample_ticket(&repo, 136, "");
+    assert_eq!(empty.display_title(), "Ticket #136");
+
+    let whitespace_only = sample_ticket(&repo, 42, " \t\r\n ");
+    assert_eq!(whitespace_only.display_title(), "Ticket #42");
+    Ok(())
+}
+
+#[test]
+fn build_ticket_dispatch_prompt_sanitizes_control_chars_and_handles_missing_title_or_unsafe_url()
+-> Result<(), CoreError> {
+    let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+    let mut dirty = sample_ticket(&repo, 136, "Build:\nTickets\r\tmodal\x1b[31m  cleanup");
+    dirty.url = "https://github.com/constdecimalserrno/code-buddy/issues/136\n".to_string();
+
+    let prompt = build_ticket_dispatch_prompt(&dirty);
+    assert!(!prompt.chars().any(char::is_control));
+    assert!(prompt.contains("#136"));
+    assert!(prompt.contains("Build: Tickets modal [31m cleanup"));
+    assert!(prompt.contains("/ticket-runbook"));
+    assert!(prompt.contains("sub-agent"));
+    assert!(prompt.contains("https://github.com/constdecimalserrno/code-buddy/issues/136"));
+
+    let mut untitled_unsafe = sample_ticket(&repo, 99, "   ");
+    untitled_unsafe.url = "javascript:alert(1)".to_string();
+    let fallback_prompt = build_ticket_dispatch_prompt(&untitled_unsafe);
+    assert!(!fallback_prompt.chars().any(char::is_control));
+    assert!(fallback_prompt.contains("#99"));
+    assert!(fallback_prompt.contains("Ticket #99"));
+    assert!(fallback_prompt.contains("/ticket-runbook"));
+    assert!(!fallback_prompt.contains("javascript:"));
+    assert!(fallback_prompt.contains("constdecimalserrno/code-buddy"));
+    Ok(())
+}
+
+#[test]
+fn parse_runbook_step_label_parses_steps_01_to_13_and_rejects_invalid_labels() {
+    assert_eq!(RUNBOOK_TOTAL_STEPS, 13);
+
+    let step1 = parse_runbook_step_label("runbook:01-plan");
+    assert_eq!(
+        step1,
+        Some(RunbookStepProgress {
+            step_number: 1,
+            total_steps: 13,
+            step_label: "Plan".to_string(),
+            progress_fraction: 1.0 / 13.0,
+        })
+    );
+
+    let step7 = parse_runbook_step_label("RUNBOOK:07-pr");
+    assert_eq!(
+        step7,
+        Some(RunbookStepProgress {
+            step_number: 7,
+            total_steps: 13,
+            step_label: "PR".to_string(),
+            progress_fraction: 7.0 / 13.0,
+        })
+    );
+
+    let step8 = parse_runbook_step_label("runbook:08-sign-off");
+    assert_eq!(
+        step8,
+        Some(RunbookStepProgress {
+            step_number: 8,
+            total_steps: 13,
+            step_label: "Sign Off".to_string(),
+            progress_fraction: 8.0 / 13.0,
+        })
+    );
+
+    let step13 = parse_runbook_step_label("runbook:13-human-review");
+    assert_eq!(
+        step13,
+        Some(RunbookStepProgress {
+            step_number: 13,
+            total_steps: 13,
+            step_label: "Human Review".to_string(),
+            progress_fraction: 1.0,
+        })
+    );
+
+    let bare_step = parse_runbook_step_label("runbook:04");
+    assert_eq!(
+        bare_step
+            .as_ref()
+            .map(|step| (step.step_number, step.step_label.as_str())),
+        Some((4, "Reviews"))
+    );
+
+    for invalid in [
+        "",
+        "ready-for-agent",
+        "runbook:",
+        "runbook:00-zero",
+        "runbook:14-overflow",
+        "runbook:abc-plan",
+        "not-runbook:03-implement",
+        "type: 🐛 bug",
+        "area: — em-dash",
+    ] {
+        assert_eq!(
+            parse_runbook_step_label(invalid),
+            None,
+            "expected None for {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn project_ticket_status_bar_covers_runbook_triage_blockers_sub_issues_sessions_and_closed()
+-> Result<(), CoreError> {
+    let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+
+    let mut ready_record = sample_ticket(&repo, 136, "Detail modal");
+    ready_record.labels = vec![
+        READY_FOR_AGENT_LABEL.to_string(),
+        "runbook:03-implement".to_string(),
+        "runbook:07-pr".to_string(),
+    ];
+    ready_record.sub_issue_total = 4;
+    ready_record.sub_issue_completed = 3;
+    ready_record.updated_at = Some("2026-12-02T17:15:30Z".to_string());
+
+    let ready_view: TicketStatusBarView = project_ticket_status_bar(&ready_record, None, &[]);
+    assert_eq!(ready_view.stage_tone, TicketStageTone::Ready);
+    assert_eq!(ready_view.stage_label, "Ready for Agent");
+    assert_eq!(
+        ready_view.runbook_step,
+        Some(RunbookStepProgress {
+            step_number: 7,
+            total_steps: 13,
+            step_label: "PR".to_string(),
+            progress_fraction: 7.0 / 13.0,
+        })
+    );
+    assert_eq!(
+        ready_view.sub_issues,
+        Some(SubIssueProgress {
+            completed: 3,
+            total: 4,
+            progress_fraction: 0.75,
+        })
+    );
+    assert_eq!(
+        ready_view.updated_summary.as_deref(),
+        Some("Updated 2026-12-02 17:15 UTC")
+    );
+
+    let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
+    let session_id = controller.create_session(&HostId::new("mbp"), "Driver".into(), None)?;
+    let running_session = controller
+        .session(session_id)
+        .ok_or(CoreError::UnknownSession(session_id))?;
+    let active_view = project_ticket_status_bar(&ready_record, Some(running_session), &[]);
+    assert_eq!(active_view.stage_tone, TicketStageTone::Active);
+    assert_eq!(active_view.stage_label, "Active · Running");
+
+    controller.set_session_status(session_id, SessionStatus::NeedsAttention)?;
+    let attn_session = controller
+        .session(session_id)
+        .ok_or(CoreError::UnknownSession(session_id))?;
+    let attn_view = project_ticket_status_bar(&ready_record, Some(attn_session), &[]);
+    assert_eq!(attn_view.stage_tone, TicketStageTone::Attention);
+    assert_eq!(attn_view.stage_label, "Needs Attention");
+
+    controller.set_session_status(session_id, SessionStatus::Error)?;
+    let err_session = controller
+        .session(session_id)
+        .ok_or(CoreError::UnknownSession(session_id))?;
+    let err_view = project_ticket_status_bar(&ready_record, Some(err_session), &[]);
+    assert_eq!(err_view.stage_tone, TicketStageTone::Error);
+    assert_eq!(err_view.stage_label, "Session Error");
+
+    let mut blocked = sample_ticket(&repo, 137, "Blocked work");
+    blocked.open_blocker_count = 2;
+    let blocked_view = project_ticket_status_bar(&blocked, None, &[]);
+    assert_eq!(blocked_view.stage_tone, TicketStageTone::Blocked);
+    assert_eq!(blocked_view.stage_label, "Blocked (2)");
+    assert_eq!(blocked_view.active_blocker_count, 2);
+
+    let mut human = sample_ticket(&repo, 138, "Human signoff");
+    human.labels = vec![READY_FOR_HUMAN_LABEL.to_string()];
+    let human_view = project_ticket_status_bar(&human, None, &[]);
+    assert_eq!(human_view.stage_tone, TicketStageTone::Attention);
+    assert_eq!(human_view.stage_label, "Ready for Human");
+
+    let mut triage = sample_ticket(&repo, 139, "Needs triage");
+    triage.labels = vec![NEEDS_TRIAGE_LABEL.to_string()];
+    assert_eq!(
+        project_ticket_status_bar(&triage, None, &[]).stage_label,
+        "Needs Triage"
+    );
+
+    let mut info = sample_ticket(&repo, 140, "Needs info");
+    info.labels = vec![NEEDS_INFO_LABEL.to_string()];
+    assert_eq!(
+        project_ticket_status_bar(&info, None, &[]).stage_label,
+        "Needs Info"
+    );
+
+    let plain = sample_ticket(&repo, 141, "Plain open issue");
+    let plain_view = project_ticket_status_bar(&plain, None, &[]);
+    assert_eq!(plain_view.stage_tone, TicketStageTone::Open);
+    assert_eq!(plain_view.stage_label, "Frontier");
+    assert_eq!(plain_view.runbook_step, None);
+    assert_eq!(plain_view.sub_issues, None);
+    assert_eq!(plain_view.updated_summary, None);
+
+    let mut closed = sample_ticket(&repo, 142, "Already done");
+    closed.is_open = false;
+    let closed_view = project_ticket_status_bar(&closed, Some(err_session), &[]);
+    assert_eq!(closed_view.stage_tone, TicketStageTone::Closed);
+    assert_eq!(closed_view.stage_label, "Closed");
+    Ok(())
+}
+
+#[test]
+fn project_ticket_status_bar_filters_closed_fallback_blockers_and_handles_non_ascii_updated_at()
+-> Result<(), CoreError> {
+    let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+
+    let mut closed_blocker = sample_ticket(&repo, 12, "Completed blocker");
+    closed_blocker.is_open = false;
+    let open_blocker = sample_ticket(&repo, 13, "Still open blocker");
+
+    let mut frontier_with_closed_ref = sample_ticket(&repo, 20, "Unblocked now");
+    frontier_with_closed_ref.blocked_by_numbers = vec![12, 12, 20];
+    frontier_with_closed_ref.updated_at = Some("1234567890Tab🐛".to_string());
+
+    let records_only_closed = vec![closed_blocker.clone(), frontier_with_closed_ref.clone()];
+    let frontier_view =
+        project_ticket_status_bar(&frontier_with_closed_ref, None, &records_only_closed);
+    assert_eq!(frontier_view.stage_tone, TicketStageTone::Open);
+    assert_eq!(frontier_view.stage_label, "Frontier");
+    assert_eq!(frontier_view.active_blocker_count, 0);
+    assert!(frontier_view.open_blocker_numbers.is_empty());
+    assert_eq!(
+        frontier_view.updated_summary.as_deref(),
+        Some("Updated 1234567890Tab🐛")
+    );
+
+    let mut mixed_blockers = sample_ticket(&repo, 21, "Blocked by open #13");
+    mixed_blockers.blocked_by_numbers = vec![12, 13, 13, 21];
+    let records_with_open = vec![closed_blocker, open_blocker, mixed_blockers.clone()];
+    let blocked_view = project_ticket_status_bar(&mixed_blockers, None, &records_with_open);
+    assert_eq!(blocked_view.stage_tone, TicketStageTone::Blocked);
+    assert_eq!(blocked_view.stage_label, "Blocked (1)");
+    assert_eq!(blocked_view.active_blocker_count, 1);
+    assert_eq!(blocked_view.open_blocker_numbers, vec![13]);
     Ok(())
 }

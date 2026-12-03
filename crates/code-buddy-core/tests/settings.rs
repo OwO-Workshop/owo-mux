@@ -156,21 +156,20 @@ fn defaults_paths_and_theme_preset_metadata_match_contract() {
 
     assert_eq!(
         DefaultSidebarMode::ALL,
-        [
-            DefaultSidebarMode::Expanded,
-            DefaultSidebarMode::Condensed,
-            DefaultSidebarMode::Hidden,
-        ]
+        [DefaultSidebarMode::Expanded, DefaultSidebarMode::Condensed]
     );
-    assert!(DefaultSidebarMode::Expanded.is_sidebar_visible());
-    assert!(DefaultSidebarMode::Condensed.is_sidebar_visible());
-    assert!(!DefaultSidebarMode::Hidden.is_sidebar_visible());
+    assert_eq!(
+        DefaultSidebarMode::Expanded.to_sidebar_mode(),
+        code_buddy_core::SidebarMode::Expanded
+    );
+    assert_eq!(
+        DefaultSidebarMode::Condensed.to_sidebar_mode(),
+        code_buddy_core::SidebarMode::Condensed
+    );
     assert_eq!(DefaultSidebarMode::Expanded.slug(), "expanded");
     assert_eq!(DefaultSidebarMode::Condensed.slug(), "condensed");
-    assert_eq!(DefaultSidebarMode::Hidden.slug(), "hidden");
     assert_eq!(DefaultSidebarMode::Expanded.label(), "Expanded");
     assert_eq!(DefaultSidebarMode::Condensed.label(), "Condensed");
-    assert_eq!(DefaultSidebarMode::Hidden.label(), "Hidden");
 }
 
 #[test]
@@ -267,6 +266,19 @@ fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() ->
             theme_preset: ThemePreset::Nord,
             ..AppSettings::default()
         }
+    );
+
+    let legacy_hidden = r#"{"version": 1, "default_sidebar_mode": "  HIDDEN  "}"#;
+    assert_eq!(
+        parse_app_settings(legacy_hidden)?,
+        AppSettings {
+            default_sidebar_mode: DefaultSidebarMode::Condensed,
+            ..AppSettings::default()
+        }
+    );
+    assert_eq!(
+        DefaultSidebarMode::parse("hidden")?,
+        DefaultSidebarMode::Condensed
     );
 
     let explicit_nulls = r#"{

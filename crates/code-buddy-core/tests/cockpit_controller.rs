@@ -237,3 +237,42 @@ fn right_drawer_tabs_are_mutually_exclusive_and_toggle_remembers_last_active_tab
     assert_eq!(controller.last_right_drawer_tab(), RightDrawerTab::Tickets);
     Ok(())
 }
+
+#[test]
+fn sidebar_and_terminal_panels_cannot_be_hidden() -> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    assert!(controller.is_panel_visible(PanelSlot::Sidebar));
+    assert!(controller.is_panel_visible(PanelSlot::Terminal));
+
+    let hide_sidebar = controller.set_panel_visible(PanelSlot::Sidebar, false);
+    assert_eq!(
+        hide_sidebar,
+        Err(CoreError::backend(
+            "set panel visibility",
+            "Left Sessions Sidebar cannot be hidden",
+        ))
+    );
+    assert!(controller.is_panel_visible(PanelSlot::Sidebar));
+
+    let toggle_sidebar = controller.toggle_panel(PanelSlot::Sidebar);
+    assert_eq!(
+        toggle_sidebar,
+        Err(CoreError::backend(
+            "set panel visibility",
+            "Left Sessions Sidebar cannot be hidden",
+        ))
+    );
+    assert!(controller.is_panel_visible(PanelSlot::Sidebar));
+    assert!(controller.set_panel_visible(PanelSlot::Sidebar, true)?);
+
+    let hide_terminal = controller.set_panel_visible(PanelSlot::Terminal, false);
+    assert_eq!(
+        hide_terminal,
+        Err(CoreError::backend(
+            "set panel visibility",
+            "center Terminal Panel cannot be hidden",
+        ))
+    );
+    assert!(controller.is_panel_visible(PanelSlot::Terminal));
+    Ok(())
+}

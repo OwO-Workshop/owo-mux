@@ -531,6 +531,30 @@ fn convert_issue_value(
 
     let blocked_by_numbers = extract_fallback_blockers(&body);
 
+    let updated_at = map
+        .get("updated_at")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string);
+
+    let author = map
+        .get("user")
+        .and_then(|entry| match entry {
+            JsonValue::Object(obj) => obj.get("login").and_then(JsonValue::as_str),
+            JsonValue::String(login) => Some(login.as_str()),
+            _ => None,
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string);
+
+    let comment_count = map
+        .get("comments")
+        .and_then(JsonValue::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(0);
+
     Ok(Some(TicketRecord {
         id: repo.ticket_id(number),
         repository: repo.clone(),
@@ -546,6 +570,9 @@ fn convert_issue_value(
         sub_issue_completed,
         open_blocker_count,
         blocked_by_numbers,
+        updated_at,
+        author,
+        comment_count,
     }))
 }
 
