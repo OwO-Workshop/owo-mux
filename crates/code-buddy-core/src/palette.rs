@@ -52,20 +52,10 @@ const PENALTY_LEADING_CHAR_DP: i32 = 1;
 /// Upper bound on the leading-offset penalty so deep matches remain comparable to shorter ones (`i32` DP scale).
 const MAX_LEADING_PENALTY_DP: i32 = 18;
 
-/// Bonus awarded when a query character immediately follows the previous matched character.
-const SCORE_CONSECUTIVE_BONUS: i64 = SCORE_CONSECUTIVE_BONUS_DP as i64;
 /// Bonus awarded when a token matches a contiguous prefix of the candidate or its filename basename.
 const SCORE_EXACT_PREFIX_BONUS: i64 = 48;
 /// Bonus awarded when a token equals the entire candidate or its entire filename basename.
 const SCORE_EXACT_MATCH_BONUS: i64 = 96;
-/// Penalty applied when starting a non-consecutive gap between two matched characters.
-const PENALTY_GAP_START: i64 = PENALTY_GAP_START_DP as i64;
-/// Per-character extension penalty for longer unmatched gaps between matched characters.
-const PENALTY_GAP_EXTENSION: i64 = PENALTY_GAP_EXTENSION_DP as i64;
-/// Per-character leading offset penalty before the first matched character (capped by `MAX_LEADING_PENALTY`).
-const PENALTY_LEADING_CHAR: i64 = PENALTY_LEADING_CHAR_DP as i64;
-/// Upper bound on the leading-offset penalty so deep matches remain comparable to shorter ones.
-const MAX_LEADING_PENALTY: i64 = MAX_LEADING_PENALTY_DP as i64;
 /// Tie-breaking divisor translating candidate length into a mild preference for shorter labels.
 const PENALTY_CANDIDATE_LENGTH_DIVISOR: i64 = 4;
 /// Upper bound on the candidate-length tie-breaker so long labels never turn valid matches negative.
@@ -118,6 +108,17 @@ impl QueryToken {
     }
 }
 
+/// Searchable field matched by a query token during multi-token pre-filtering.
+#[derive(Clone, Copy)]
+enum MatchedField {
+    /// Primary display title.
+    Title,
+    /// Secondary subtitle line.
+    Subtitle,
+    /// Hidden search keywords.
+    Keywords,
+}
+
 /// Reusable scratch buffers hoisted across candidates in `rank_palette_items` to avoid per-candidate `Vec` allocations.
 #[derive(Default)]
 struct FuzzyScratch {
@@ -143,6 +144,8 @@ struct FuzzyScratch {
     curr_open_gap_pos: Vec<u16>,
     /// Flattened `token_len * candidate_len` backtrack table storing prior matched column indices.
     prev_match: Vec<u16>,
+    /// Reusable buffer storing winning field assignments for multi-token queries.
+    matched_fields: Vec<MatchedField>,
     /// Reusable buffer storing one token's backtracked character indices.
     token_indices: Vec<usize>,
     /// Reusable buffer accumulating matched character indices inside `item.title`.
@@ -231,13 +234,10 @@ fn is_subsequence_of_str(token_lower: &[char], text: &str) -> bool {
 #[inline]
 fn is_subsequence_token(token: &QueryToken, text: &str) -> bool {
     if let Some(needle_ascii) = token.ascii_lower.as_deref() {
-        if text.is_ascii() {
-            return simd::is_ascii_subsequence_ci(needle_ascii, text.as_bytes());
-        }
         if simd::is_ascii_subsequence_ci(needle_ascii, text.as_bytes()) {
             return true;
         }
-        if !token.has_unicode_ascii_fold_target {
+        if !token.has_unicode_ascii_fold_target || text.is_ascii() {
             return false;
         }
     }
@@ -351,11 +351,13 @@ fn greedy_fallback_into<T: Copy + Eq>(
         score = score.saturating_add(bonus_at(pos));
         if let Some(prev) = prev_pos {
             if pos == prev.saturating_add(1) {
-                score = score.saturating_add(SCORE_CONSECUTIVE_BONUS);
+                score = score.saturating_add(i64::from(SCORE_CONSECUTIVE_BONUS_DP));
             } else {
                 let gap = pos.saturating_sub(prev).saturating_sub(1) as i64;
-                let penalty = PENALTY_GAP_START
-                    .saturating_add(gap.saturating_sub(1).saturating_mul(PENALTY_GAP_EXTENSION));
+                let penalty = i64::from(PENALTY_GAP_START_DP).saturating_add(
+                    gap.saturating_sub(1)
+                        .saturating_mul(i64::from(PENALTY_GAP_EXTENSION_DP)),
+                );
                 score = score.saturating_sub(penalty);
             }
         } else {
@@ -365,8 +367,8 @@ fn greedy_fallback_into<T: Copy + Eq>(
                 pos
             };
             let lead_penalty = (relative_lead as i64)
-                .saturating_mul(PENALTY_LEADING_CHAR)
-                .min(MAX_LEADING_PENALTY);
+                .saturating_mul(i64::from(PENALTY_LEADING_CHAR_DP))
+                .min(i64::from(MAX_LEADING_PENALTY_DP));
             score = score.saturating_sub(lead_penalty);
         }
         out_indices.push(pos);
@@ -392,6 +394,7 @@ fn run_affine_dp_into<T: Copy + Eq>(
 ) -> Option<i64> {
     let token_len = token_lower.len();
     let candidate_len = cand_lower.len();
+    debug_assert!(candidate_len <= usize::from(u16::MAX));
     scratch.ensure_dp_capacity(token_len, candidate_len);
 
     let bonuses = &scratch.bonuses[..candidate_len];
@@ -1035,6 +1038,26 @@ pub(crate) fn tokenize_query_lower(query: &str) -> Vec<QueryToken> {
     query.split_whitespace().map(QueryToken::from_str).collect()
 }
 
+/// Picks the highest-priority field (`title`, `subtitle`, then `keywords`) containing `token` as a subsequence.
+#[inline]
+fn find_matching_field(
+    token: &QueryToken,
+    title: &str,
+    subtitle: &str,
+    keywords: &str,
+) -> Option<MatchedField> {
+    if !title.is_empty() && is_subsequence_token(token, title) {
+        return Some(MatchedField::Title);
+    }
+    if !subtitle.is_empty() && is_subsequence_token(token, subtitle) {
+        return Some(MatchedField::Subtitle);
+    }
+    if !keywords.is_empty() && is_subsequence_token(token, keywords) {
+        return Some(MatchedField::Keywords);
+    }
+    None
+}
+
 /// Scores pre-lowercased query `tokens` against `(title, subtitle, keywords)` into reusable `scratch` buffers (`RULE-027`).
 ///
 /// When `collect_indices` is `true`, sorted deduplicated highlight indices are left in
@@ -1055,14 +1078,10 @@ fn score_text_fields_with_scratch(
         return Some(0);
     }
 
-    if tokens.len() > 1
-        && !tokens.iter().all(|token| {
-            (!title.is_empty() && is_subsequence_token(token, title))
-                || (!subtitle.is_empty() && is_subsequence_token(token, subtitle))
-                || (!keywords.is_empty() && is_subsequence_token(token, keywords))
-        })
-    {
-        return None;
+    scratch.matched_fields.clear();
+    for token in tokens {
+        let field = find_matching_field(token, title, subtitle, keywords)?;
+        scratch.matched_fields.push(field);
     }
 
     if collect_indices {
@@ -1072,46 +1091,35 @@ fn score_text_fields_with_scratch(
 
     let mut total_score: i64 = 0;
 
-    for token in tokens {
-        if !title.is_empty()
-            && is_subsequence_token(token, title)
-            && let Some(score) = score_token_against_text(token, title, true, scratch)
-        {
-            total_score = total_score
-                .saturating_add(score)
-                .saturating_add(TITLE_MATCH_BONUS);
-            if collect_indices {
-                scratch
-                    .title_indices
-                    .extend_from_slice(&scratch.token_indices);
+    for (idx, token) in tokens.iter().enumerate() {
+        match scratch.matched_fields[idx] {
+            MatchedField::Title => {
+                let score = score_token_against_text(token, title, true, scratch)?;
+                total_score = total_score
+                    .saturating_add(score)
+                    .saturating_add(TITLE_MATCH_BONUS);
+                if collect_indices {
+                    scratch
+                        .title_indices
+                        .extend_from_slice(&scratch.token_indices);
+                }
             }
-            continue;
-        }
-
-        if !subtitle.is_empty()
-            && is_subsequence_token(token, subtitle)
-            && let Some(score) = score_token_against_text(token, subtitle, true, scratch)
-        {
-            total_score = total_score
-                .saturating_add((score / SUBTITLE_MATCH_DIVISOR).max(MIN_POSITIVE_TOKEN_SCORE));
-            if collect_indices {
-                scratch
-                    .subtitle_indices
-                    .extend_from_slice(&scratch.token_indices);
+            MatchedField::Subtitle => {
+                let score = score_token_against_text(token, subtitle, true, scratch)?;
+                total_score = total_score
+                    .saturating_add((score / SUBTITLE_MATCH_DIVISOR).max(MIN_POSITIVE_TOKEN_SCORE));
+                if collect_indices {
+                    scratch
+                        .subtitle_indices
+                        .extend_from_slice(&scratch.token_indices);
+                }
             }
-            continue;
+            MatchedField::Keywords => {
+                let score = score_token_against_text(token, keywords, false, scratch)?;
+                total_score = total_score
+                    .saturating_add((score / KEYWORD_MATCH_DIVISOR).max(MIN_POSITIVE_TOKEN_SCORE));
+            }
         }
-
-        if !keywords.is_empty()
-            && is_subsequence_token(token, keywords)
-            && let Some(score) = score_token_against_text(token, keywords, false, scratch)
-        {
-            total_score = total_score
-                .saturating_add((score / KEYWORD_MATCH_DIVISOR).max(MIN_POSITIVE_TOKEN_SCORE));
-            continue;
-        }
-
-        return None;
     }
 
     if collect_indices {
@@ -1237,12 +1245,12 @@ pub fn rank_palette_items(
         scored.select_nth_unstable_by(max_results, cmp_scored);
         scored.truncate(max_results);
     }
-    scored.sort_by(cmp_scored);
+    scored.sort_unstable_by(cmp_scored);
 
     let mut results = Vec::with_capacity(scored.len());
     for (item_index, score) in scored {
         let item = &items[item_index];
-        let _ = score_text_fields_with_scratch(
+        let rescored = score_text_fields_with_scratch(
             &tokens,
             &item.title,
             &item.subtitle,
@@ -1250,6 +1258,7 @@ pub fn rank_palette_items(
             &mut scratch,
             true,
         );
+        debug_assert!(rescored.is_some());
         results.push(RankedPaletteItem {
             item: item.clone(),
             score,

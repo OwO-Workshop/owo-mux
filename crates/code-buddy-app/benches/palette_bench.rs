@@ -6,7 +6,7 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, compiler_fence};
 use std::time::Instant;
 
 use code_buddy_core::{
@@ -27,10 +27,16 @@ const P50: usize = 50;
 const P95: usize = 95;
 /// Workspace root directory placeholder used across synthetic file items (`MUX-02`).
 const BENCH_WORKSPACE_ROOT: &str = "/workspace/repo";
+/// Number of non-file items (Session + Actions) prepended to the benchmark corpus.
+const EXTRA_NON_FILE_ITEMS: usize = 3;
+/// Stride distributing file extensions across generated synthetic paths.
+const EXTENSION_STRIDE: usize = 7;
+/// Number of synthetic files grouped into each shard subdirectory.
+const FILES_PER_SHARD: usize = 50;
 
 /// Toggle enabling allocation counting only during dedicated alloc-measurement passes.
 static TRACK_ALLOCS: AtomicBool = AtomicBool::new(false);
-/// Total heap allocations (`alloc` + `realloc`) observed while `TRACK_ALLOCS` is active.
+/// Total heap allocations (`alloc` + `alloc_zeroed` + `realloc`) observed while `TRACK_ALLOCS` is active.
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Zero-dependency delegating global allocator that counts heap allocations when enabled.
@@ -38,25 +44,40 @@ struct CountingAllocator;
 
 /// Safety: delegates every allocation operation directly to `std::alloc::System` with unchanged layout/pointer contracts.
 unsafe impl GlobalAlloc for CountingAllocator {
+    /// Delegates to `System::alloc` and increments `ALLOC_COUNT` when tracking is enabled.
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACK_ALLOCS.load(Ordering::Relaxed) {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() && TRACK_ALLOCS.load(Ordering::Acquire) {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
-        unsafe { System.alloc(layout) }
+        ptr
     }
 
+    /// Delegates to `System::alloc_zeroed` so zero-initialized buffers match system `calloc` behavior.
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() && TRACK_ALLOCS.load(Ordering::Acquire) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    /// Delegates deallocation directly to `System::dealloc`.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) }
     }
 
+    /// Delegates reallocation directly to `System::realloc` and increments `ALLOC_COUNT` when tracking is enabled.
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACK_ALLOCS.load(Ordering::Relaxed) {
+        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        if !new_ptr.is_null() && TRACK_ALLOCS.load(Ordering::Acquire) {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
-        unsafe { System.realloc(ptr, layout, new_size) }
+        new_ptr
     }
 }
 
+/// Global allocator installation for exact per-keystroke heap allocation counting.
 #[global_allocator]
 static GLOBAL_ALLOC: CountingAllocator = CountingAllocator;
 
@@ -74,6 +95,7 @@ struct PaletteQueryMetrics {
 
 /// Builds a deterministic 10,000-file + Sessions + Actions Command Palette corpus using generic paths.
 fn build_palette_corpus() -> Vec<PaletteItem> {
+    /// Synthetic top-level source directories modeled after a multi-crate workspace.
     const TOP_DIRS: [&str; 6] = [
         "crates/core/src",
         "crates/app/src/panels",
@@ -82,6 +104,7 @@ fn build_palette_corpus() -> Vec<PaletteItem> {
         "services/worker/src/handlers",
         "tests/integration/fixtures",
     ];
+    /// Synthetic feature sub-modules combined with `TOP_DIRS`.
     const SUB_MODULES: [&str; 10] = [
         "auth",
         "billing",
@@ -94,6 +117,7 @@ fn build_palette_corpus() -> Vec<PaletteItem> {
         "storage",
         "telemetry",
     ];
+    /// Synthetic file stems combined with numeric indices.
     const STEMS: [&str; 10] = [
         "controller",
         "dispatch",
@@ -106,10 +130,11 @@ fn build_palette_corpus() -> Vec<PaletteItem> {
         "scanner",
         "state",
     ];
+    /// Synthetic file extensions distributed across the corpus.
     const EXTENSIONS: [&str; 5] = ["rs", "ts", "tsx", "toml", "md"];
 
     let host_id = HostId::new("local");
-    let mut items = Vec::with_capacity(WORKSPACE_FILE_COUNT + 8);
+    let mut items = Vec::with_capacity(WORKSPACE_FILE_COUNT + EXTRA_NON_FILE_ITEMS);
 
     items.push(PaletteItem {
         id: "session:1".into(),
@@ -176,8 +201,8 @@ fn build_palette_corpus() -> Vec<PaletteItem> {
         let dir = TOP_DIRS[idx % TOP_DIRS.len()];
         let sub = SUB_MODULES[(idx / TOP_DIRS.len()) % SUB_MODULES.len()];
         let stem = STEMS[(idx / (TOP_DIRS.len() * SUB_MODULES.len())) % STEMS.len()];
-        let ext = EXTENSIONS[(idx / 7) % EXTENSIONS.len()];
-        let shard = idx / 50;
+        let ext = EXTENSIONS[(idx / EXTENSION_STRIDE) % EXTENSIONS.len()];
+        let shard = idx / FILES_PER_SHARD;
         let rel = format!("{dir}/{sub}/shard_{shard:03}/{stem}_{idx:04}.{ext}");
         items.push(PaletteItem {
             id: format!("file:local:{rel}"),
@@ -226,15 +251,17 @@ fn bench_query(items: &[PaletteItem], query: &str) -> PaletteQueryMetrics {
         samples_us.push(elapsed_us);
     }
 
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    TRACK_ALLOCS.store(true, Ordering::SeqCst);
+    ALLOC_COUNT.store(0, Ordering::Release);
+    TRACK_ALLOCS.store(true, Ordering::Release);
+    compiler_fence(Ordering::SeqCst);
     let ranked = rank_palette_items(
         black_box(query),
         black_box(items),
         DEFAULT_MAX_PALETTE_RESULTS,
     );
-    TRACK_ALLOCS.store(false, Ordering::SeqCst);
-    let allocs_per_keystroke = ALLOC_COUNT.load(Ordering::SeqCst);
+    compiler_fence(Ordering::SeqCst);
+    TRACK_ALLOCS.store(false, Ordering::Release);
+    let allocs_per_keystroke = ALLOC_COUNT.load(Ordering::Acquire);
     black_box(ranked);
 
     PaletteQueryMetrics {

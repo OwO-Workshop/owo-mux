@@ -45,10 +45,6 @@ const ASCII_CAN: u8 = 0x18;
 const ASCII_SUB: u8 = 0x1A;
 /// Exclusive upper bound of ASCII C0 control characters (`0x00..0x20`).
 const ASCII_CONTROL_LIMIT: u8 = 0x20;
-/// Lower bound of CSI parameter/intermediate bytes (`0x20..=0x3F`).
-const CSI_PARAM_MIN: u8 = 0x20;
-/// Upper bound of CSI parameter/intermediate bytes (`0x20..=0x3F`).
-const CSI_PARAM_MAX: u8 = 0x3F;
 /// Lower bound of CSI final bytes (`0x40..=0x7E`).
 const CSI_FINAL_MIN: u8 = 0x40;
 /// Upper bound of CSI final bytes (`0x40..=0x7E`).
@@ -541,7 +537,7 @@ fn is_wrapped_tail_of(full_path: &str, raw_layer1_path: Option<&str>) -> bool {
 /// ANSI stripping state for `ArtifactStreamScanner` across arbitrary PTY chunk boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum StripState {
-    /// Scanning normal visible UTF-8 bytes until `ESC` or `\n`.
+    /// Scanning normal visible UTF-8 bytes until `ESC`, `\n`, or `\r`.
     #[default]
     Ground,
     /// Saw `ESC`; waiting for control-sequence introducer byte.
@@ -609,7 +605,11 @@ impl ArtifactStreamScanner {
                                 if self.line_buffer.is_empty() && !self.line_truncated {
                                     if match_offset > 0 {
                                         let bounded_end = match_offset.min(MAX_STREAM_LINE_BYTES);
-                                        self.process_completed_line(&remaining[..bounded_end], out);
+                                        process_completed_line(
+                                            &remaining[..bounded_end],
+                                            &mut self.pending_header,
+                                            out,
+                                        );
                                     }
                                 } else {
                                     self.append_segment_bounded(&remaining[..match_offset]);
@@ -665,18 +665,6 @@ impl ArtifactStreamScanner {
         self.flush_line(out);
     }
 
-    /// Fast-filters and parses one completed plain-text line slice in place without copying into `self.line_buffer`.
-    fn process_completed_line(&mut self, line: &[u8], out: &mut Vec<RawArtifactCandidate>) {
-        if line.is_empty() {
-            return;
-        }
-        let needs_parse = self.pending_header.is_some() || line_may_contain_artifact(line);
-        if needs_parse {
-            let text = String::from_utf8_lossy(line);
-            extract_artifacts_from_line(&text, &mut self.pending_header, out);
-        }
-    }
-
     /// Appends a `\r`-free visible byte slice into `self.line_buffer`, bounding growth at `MAX_STREAM_LINE_BYTES`.
     fn append_segment_bounded(&mut self, slice: &[u8]) {
         if self.line_truncated || slice.is_empty() {
@@ -702,9 +690,6 @@ impl ArtifactStreamScanner {
                 self.enter_escape(byte);
             }
             StripState::Csi => {
-                if (CSI_PARAM_MIN..=CSI_PARAM_MAX).contains(&byte) {
-                    return;
-                }
                 if (CSI_FINAL_MIN..=CSI_FINAL_MAX).contains(&byte) {
                     self.strip_state = StripState::Ground;
                     match byte {
@@ -780,14 +765,24 @@ impl ArtifactStreamScanner {
             self.line_truncated = false;
             return;
         }
-        let needs_parse =
-            self.pending_header.is_some() || line_may_contain_artifact(&self.line_buffer);
-        if needs_parse {
-            let text = String::from_utf8_lossy(&self.line_buffer);
-            extract_artifacts_from_line(&text, &mut self.pending_header, out);
-        }
+        process_completed_line(&self.line_buffer, &mut self.pending_header, out);
         self.line_buffer.clear();
         self.line_truncated = false;
+    }
+}
+
+/// Fast-filters and parses one completed plain-text line slice into `out`, updating `pending_header` (`RULE-027`).
+fn process_completed_line(
+    line: &[u8],
+    pending_header: &mut Option<PendingArtifactHeader>,
+    out: &mut Vec<RawArtifactCandidate>,
+) {
+    if line.is_empty() {
+        return;
+    }
+    if pending_header.is_some() || line_may_contain_artifact(line) {
+        let text = String::from_utf8_lossy(line);
+        extract_artifacts_from_line(&text, pending_header, out);
     }
 }
 

@@ -145,9 +145,6 @@ pub fn is_ascii_subsequence_ci(needle_lower: &[u8], haystack: &[u8]) -> bool {
     if needle_lower.is_empty() {
         return true;
     }
-    if haystack.len() < needle_lower.len() {
-        return false;
-    }
     let mut cursor = 0usize;
     for (idx, &raw_needle) in needle_lower.iter().enumerate() {
         let remaining_needle = needle_lower.len() - idx;
@@ -474,54 +471,74 @@ mod neon {
         .map(|offset| NEON_LANE_BYTES + offset)
     }
 
-    /// Evaluates 16 consecutive dual-trigram starts (`"art"` || `".ht"`) using adjacent vectors via `vextq_u8`.
-    #[inline]
-    #[target_feature(enable = "neon")]
-    #[allow(clippy::too_many_arguments)]
-    fn trigram_hit_ext(
-        raw0: uint8x16_t,
-        lower0: uint8x16_t,
-        lower1: uint8x16_t,
+    /// Pre-splatted NEON constant vectors shared by the `"art"` || `".ht"` dual-trigram matcher.
+    #[derive(Clone, Copy)]
+    struct ArtifactHintVectors {
+        /// Bit 5 ASCII lowercase fold mask (`0x20`).
+        v_low: uint8x16_t,
+        /// Splatted lowercase `'a'`.
         v_a: uint8x16_t,
+        /// Splatted lowercase `'r'`.
         v_r: uint8x16_t,
+        /// Splatted lowercase `'t'`.
         v_t: uint8x16_t,
+        /// Splatted literal `'.'`.
         v_dot: uint8x16_t,
+        /// Splatted lowercase `'h'`.
         v_h: uint8x16_t,
-    ) -> uint8x16_t {
-        let l1 = vextq_u8::<1>(lower0, lower1);
-        let l2 = vextq_u8::<2>(lower0, lower1);
-        let art_prefix = vandq_u8(vceqq_u8(lower0, v_a), vceqq_u8(l1, v_r));
-        let dot_h_prefix = vandq_u8(vceqq_u8(raw0, v_dot), vceqq_u8(l1, v_h));
-        vandq_u8(vorrq_u8(art_prefix, dot_h_prefix), vceqq_u8(l2, v_t))
     }
 
-    /// Evaluates 16 consecutive dual-trigram starts (`"art"` || `".ht"`) at `offset` using three overlapping 16 B loads.
-    #[inline]
-    #[target_feature(enable = "neon")]
-    #[allow(clippy::too_many_arguments)]
-    fn trigram_hit_window(
-        haystack: &[u8],
-        offset: usize,
-        v_low: uint8x16_t,
-        v_a: uint8x16_t,
-        v_r: uint8x16_t,
-        v_t: uint8x16_t,
-        v_dot: uint8x16_t,
-        v_h: uint8x16_t,
-    ) -> bool {
-        if haystack.len().saturating_sub(offset) < TRIGRAM_MIN_NEON_BYTES {
-            return false;
+    impl ArtifactHintVectors {
+        /// Broadcasts all six constant byte lanes into NEON registers once per scan.
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn new() -> Self {
+            Self {
+                v_low: vdupq_n_u8(ASCII_LOWER_BIT),
+                v_a: vdupq_n_u8(b'a'),
+                v_r: vdupq_n_u8(b'r'),
+                v_t: vdupq_n_u8(b't'),
+                v_dot: vdupq_n_u8(b'.'),
+                v_h: vdupq_n_u8(b'h'),
+            }
         }
-        let raw0 = load_u8x16(haystack, offset);
-        let raw1 = load_u8x16(haystack, offset + 1);
-        let raw2 = load_u8x16(haystack, offset + 2);
-        let l0 = vorrq_u8(raw0, v_low);
-        let l1 = vorrq_u8(raw1, v_low);
-        let l2 = vorrq_u8(raw2, v_low);
-        let art_prefix = vandq_u8(vceqq_u8(l0, v_a), vceqq_u8(l1, v_r));
-        let dot_h_prefix = vandq_u8(vceqq_u8(raw0, v_dot), vceqq_u8(l1, v_h));
-        let hit = vandq_u8(vorrq_u8(art_prefix, dot_h_prefix), vceqq_u8(l2, v_t));
-        vmaxvq_u8(hit) != 0
+
+        /// Computes the 16-lane match mask for `"art"` || `".ht"` given raw lane 0 and lowercased lanes 0..=2.
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn eval(
+            self,
+            raw0: uint8x16_t,
+            l0: uint8x16_t,
+            l1: uint8x16_t,
+            l2: uint8x16_t,
+        ) -> uint8x16_t {
+            let art_prefix = vandq_u8(vceqq_u8(l0, self.v_a), vceqq_u8(l1, self.v_r));
+            let dot_h_prefix = vandq_u8(vceqq_u8(raw0, self.v_dot), vceqq_u8(l1, self.v_h));
+            vandq_u8(vorrq_u8(art_prefix, dot_h_prefix), vceqq_u8(l2, self.v_t))
+        }
+
+        /// Evaluates 16 consecutive dual-trigram starts using adjacent vectors via `vextq_u8`.
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn hit_ext(self, raw0: uint8x16_t, lower0: uint8x16_t, lower1: uint8x16_t) -> uint8x16_t {
+            let l1 = vextq_u8::<1>(lower0, lower1);
+            let l2 = vextq_u8::<2>(lower0, lower1);
+            self.eval(raw0, lower0, l1, l2)
+        }
+
+        /// Evaluates 16 consecutive dual-trigram starts at `offset` using three overlapping 16 B loads.
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn hit_window(self, haystack: &[u8], offset: usize) -> bool {
+            let raw0 = load_u8x16(haystack, offset);
+            let raw1 = load_u8x16(haystack, offset + 1);
+            let raw2 = load_u8x16(haystack, offset + 2);
+            let l0 = vorrq_u8(raw0, self.v_low);
+            let l1 = vorrq_u8(raw1, self.v_low);
+            let l2 = vorrq_u8(raw2, self.v_low);
+            vmaxvq_u8(self.eval(raw0, l0, l1, l2)) != 0
+        }
     }
 
     /// Single-pass 64 B/iter ARM64 NEON dual-trigram matcher for ASCII case-insensitive `"art"` or `".ht"`.
@@ -533,31 +550,26 @@ mod neon {
             return contains_artifact_hint_scalar(haystack);
         }
 
-        let v_low = vdupq_n_u8(ASCII_LOWER_BIT);
-        let v_a = vdupq_n_u8(b'a');
-        let v_r = vdupq_n_u8(b'r');
-        let v_t = vdupq_n_u8(b't');
-        let v_dot = vdupq_n_u8(b'.');
-        let v_h = vdupq_n_u8(b'h');
+        let vecs = ArtifactHintVectors::new();
 
         let mut offset = 0usize;
         let mut v0 = load_u8x16(haystack, 0);
-        let mut l0 = vorrq_u8(v0, v_low);
+        let mut l0 = vorrq_u8(v0, vecs.v_low);
 
         while len - offset >= TRIGRAM_CHUNK_LOOKAHEAD_BYTES {
             let v1 = load_u8x16(haystack, offset + NEON_LANE2_OFFSET);
             let v2 = load_u8x16(haystack, offset + NEON_LANE3_OFFSET);
             let v3 = load_u8x16(haystack, offset + NEON_LANE4_OFFSET);
             let v4 = load_u8x16(haystack, offset + NEON_CHUNK_BYTES);
-            let l1 = vorrq_u8(v1, v_low);
-            let l2 = vorrq_u8(v2, v_low);
-            let l3 = vorrq_u8(v3, v_low);
-            let l4 = vorrq_u8(v4, v_low);
+            let l1 = vorrq_u8(v1, vecs.v_low);
+            let l2 = vorrq_u8(v2, vecs.v_low);
+            let l3 = vorrq_u8(v3, vecs.v_low);
+            let l4 = vorrq_u8(v4, vecs.v_low);
 
-            let hit0 = trigram_hit_ext(v0, l0, l1, v_a, v_r, v_t, v_dot, v_h);
-            let hit1 = trigram_hit_ext(v1, l1, l2, v_a, v_r, v_t, v_dot, v_h);
-            let hit2 = trigram_hit_ext(v2, l2, l3, v_a, v_r, v_t, v_dot, v_h);
-            let hit3 = trigram_hit_ext(v3, l3, l4, v_a, v_r, v_t, v_dot, v_h);
+            let hit0 = vecs.hit_ext(v0, l0, l1);
+            let hit1 = vecs.hit_ext(v1, l1, l2);
+            let hit2 = vecs.hit_ext(v2, l2, l3);
+            let hit3 = vecs.hit_ext(v3, l3, l4);
             let any = vorrq_u8(vorrq_u8(hit0, hit1), vorrq_u8(hit2, hit3));
             if vmaxvq_u8(any) != 0 {
                 return true;
@@ -569,9 +581,8 @@ mod neon {
 
         while len - offset >= TRIGRAM_LANE_LOOKAHEAD_BYTES {
             let v1 = load_u8x16(haystack, offset + NEON_LANE_BYTES);
-            let l1 = vorrq_u8(v1, v_low);
-            let hit = trigram_hit_ext(v0, l0, l1, v_a, v_r, v_t, v_dot, v_h);
-            if vmaxvq_u8(hit) != 0 {
+            let l1 = vorrq_u8(v1, vecs.v_low);
+            if vmaxvq_u8(vecs.hit_ext(v0, l0, l1)) != 0 {
                 return true;
             }
             offset += NEON_LANE_BYTES;
@@ -579,22 +590,11 @@ mod neon {
             l0 = l1;
         }
 
-        if len - offset > TRIGRAM_MIN_NEON_BYTES
-            && trigram_hit_window(haystack, offset, v_low, v_a, v_r, v_t, v_dot, v_h)
-        {
+        if len - offset > TRIGRAM_MIN_NEON_BYTES && vecs.hit_window(haystack, offset) {
             return true;
         }
 
-        trigram_hit_window(
-            haystack,
-            len - TRIGRAM_MIN_NEON_BYTES,
-            v_low,
-            v_a,
-            v_r,
-            v_t,
-            v_dot,
-            v_h,
-        )
+        vecs.hit_window(haystack, len - TRIGRAM_MIN_NEON_BYTES)
     }
 }
 

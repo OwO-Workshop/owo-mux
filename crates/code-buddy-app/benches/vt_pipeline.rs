@@ -125,16 +125,19 @@ fn build_tmux_mixed_corpus() -> Vec<u8> {
     build_corpus(&LINES, false)
 }
 
-/// Builds a 10 MiB realistic coding-agent build log with sparse HTML and `artifact pull` discoveries (~0.4% of lines).
+/// Builds a 10 MiB realistic coding-agent build log with sparse HTML artifact path discoveries (~0.4% of lines).
 fn build_artifact_sparse_corpus() -> Vec<u8> {
+    /// Representative non-artifact build and test log lines repeated between sparse artifact emissions.
     const NORMAL_LINES: [&[u8]; 4] = [
         b"\x1b[1;38;2;122;184;255m   Compiling\x1b[0m \x1b[38;5;252mcode-buddy-core\x1b[0m v0.1.0 (/workspace/repo/crates/code-buddy-core)\r\n",
         b"test palette::fuzzy_match_prefers_basename_matches ... ok\r\n",
         b"\x1b[38;2;148;163;184mrunning 128 tests\x1b[0m across workspace targets with zero warnings\r\n",
         b"    Finished `release` profile [optimized] target(s) in 3.84s\r\n",
     ];
+    /// Synthetic HTML artifact line emitted periodically to exercise exact match extraction.
     const ARTIFACT_LINE: &[u8] =
         b"\x1b[32mSaved report:\x1b[0m /workspace/repo/artifacts/perf-report.html\r\n";
+    /// Interval between emitted artifact lines (1 in 256 lines approximates realistic agent output).
     const NORMAL_LINES_PER_ARTIFACT: usize = 256;
 
     let mut out = Vec::with_capacity(CORPUS_BYTES);
