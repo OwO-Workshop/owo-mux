@@ -117,7 +117,7 @@ struct LiveLocalPtySession {
     write_tx: SyncSender<Vec<u8>>,
     /// Thread-safe child process killer used on `close_session` and backend `Drop`.
     killer: Box<dyn ChildKiller + Send + Sync>,
-    /// Atomic hint letting the Session's reader thread promote to `UserInitiated` when active or `Utility` when background.
+    /// Atomic hint letting the Session's reader thread promote to `UserInteractive` when active or `Utility` when background.
     is_active: Arc<AtomicBool>,
 }
 
@@ -358,7 +358,7 @@ impl SessionBackend for LocalPtySessionBackend {
         let writer_thread = thread::Builder::new()
             .name(format!("owo-mux-pty-in-{}", session_id.raw()))
             .spawn(move || {
-                apply_thread_qos(ThreadQosClass::UserInitiated);
+                apply_thread_qos(ThreadQosClass::UserInteractive);
                 while let Ok(payload) = write_rx.recv() {
                     if let Err(err) = writer.write_all(&payload).and_then(|()| writer.flush()) {
                         let _ = write_error_tx.send(SessionOutputEvent::Error {

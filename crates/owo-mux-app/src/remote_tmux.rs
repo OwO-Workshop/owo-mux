@@ -365,7 +365,7 @@ fn transport_connection_from_child(
         if let Err(err) = thread::Builder::new()
             .name(stderr_thread_name)
             .spawn(move || {
-                apply_thread_qos(ThreadQosClass::Utility);
+                apply_thread_qos(ThreadQosClass::Background);
                 let mut captured = Vec::new();
                 let mut chunk = [0_u8; STDERR_READ_CHUNK_BYTES];
                 loop {

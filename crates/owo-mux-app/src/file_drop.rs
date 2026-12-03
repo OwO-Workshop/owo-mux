@@ -12,6 +12,8 @@ use owo_mux_core::{
     is_valid_absolute_remote_dir, shell_single_quote,
 };
 
+use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
+
 /// Subdirectory under the resolved staging root holding per-drop folders.
 pub const DROP_STAGING_SUBDIR: &str = "owo-mux-drops";
 /// Stdout marker emitted by the remote staging script with the resolved absolute drop directory.
@@ -462,6 +464,7 @@ fn stream_tar_batch(
 
     let (receiver_result, tar_status_result, tar_stderr_bytes) = std::thread::scope(|scope| {
         let stderr_reader = scope.spawn(move || -> Vec<u8> {
+            apply_thread_qos(ThreadQosClass::Background);
             let mut buffer = Vec::new();
             if let Some(reader) = tar_stderr {
                 let _ = reader
