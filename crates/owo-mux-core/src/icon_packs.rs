@@ -1,32 +1,20 @@
 use crate::agent_detect::DetectedAgentKind;
-use crate::buddies::{BuddyError, parse_species_name, species_index};
-use crate::domain::{BuddySpecies, Session};
+use crate::buddies::BuddyError;
+use crate::domain::Session;
 
-/// Number of animation frames per pose for every built-in `CodeBuddyStandard` companion.
+/// Number of animation frames per pose for every built-in `OwOStandard` companion.
 pub const STANDARD_BUDDY_FRAME_COUNT: usize = 8;
 
-/// Built-in Fitness Frenzy icons exposed in the Choose Character picker via `IconPackId::FitnessFrenzy::icons()`.
-const FITNESS_FRENZY_ICONS: [BuddyIconId; BuddySpecies::DEFAULT_ROTATION.len()] = [
-    BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo),
-    BuddyIconId::FitnessFrenzy(BuddySpecies::Crypto),
-    BuddyIconId::FitnessFrenzy(BuddySpecies::Jumper),
-    BuddyIconId::FitnessFrenzy(BuddySpecies::Shiney),
-    BuddyIconId::FitnessFrenzy(BuddySpecies::MrMelts),
-    BuddyIconId::FitnessFrenzy(BuddySpecies::Cake),
-    BuddyIconId::FitnessFrenzy(BuddySpecies::Caky3),
-    BuddyIconId::FitnessFrenzy(BuddySpecies::MiniCoach),
-];
-
-/// Built-in Code Buddy Standard icons exposed via `IconPackId::CodeBuddyStandard::icons()`.
-const CODE_BUDDY_STANDARD_ICONS: [BuddyIconId; StandardBuddy::ALL.len()] = [
-    BuddyIconId::CodeBuddyStandard(StandardBuddy::Squircle),
-    BuddyIconId::CodeBuddyStandard(StandardBuddy::Pill),
-    BuddyIconId::CodeBuddyStandard(StandardBuddy::Spark),
-    BuddyIconId::CodeBuddyStandard(StandardBuddy::Hex),
-    BuddyIconId::CodeBuddyStandard(StandardBuddy::Cloud),
-    BuddyIconId::CodeBuddyStandard(StandardBuddy::Cube),
-    BuddyIconId::CodeBuddyStandard(StandardBuddy::Orbit),
-    BuddyIconId::CodeBuddyStandard(StandardBuddy::Ghost),
+/// Built-in OwO Standard icons exposed via `IconPackId::OwOStandard::icons()`.
+const OWO_STANDARD_ICONS: [BuddyIconId; StandardBuddy::ALL.len()] = [
+    BuddyIconId::OwOStandard(StandardBuddy::Pincer),
+    BuddyIconId::OwOStandard(StandardBuddy::OwoBot),
+    BuddyIconId::OwOStandard(StandardBuddy::Neko),
+    BuddyIconId::OwOStandard(StandardBuddy::Clack),
+    BuddyIconId::OwOStandard(StandardBuddy::Pip),
+    BuddyIconId::OwOStandard(StandardBuddy::Hex),
+    BuddyIconId::OwOStandard(StandardBuddy::Spark),
+    BuddyIconId::OwOStandard(StandardBuddy::Wisp),
 ];
 
 /// Built-in Agent (Auto) icons exposed via `IconPackId::Agent::icons()`.
@@ -34,11 +22,12 @@ const AGENT_ICONS: [BuddyIconId; DetectedAgentKind::ALL.len()] = [
     BuddyIconId::Agent(DetectedAgentKind::ClaudeCode),
     BuddyIconId::Agent(DetectedAgentKind::GeminiAntigravity),
     BuddyIconId::Agent(DetectedAgentKind::Codex),
+    BuddyIconId::Agent(DetectedAgentKind::OpenCli),
     BuddyIconId::Agent(DetectedAgentKind::Shell),
 ];
 
 /// Borrowed Session metadata passed into `IconPackId::resolve_default_icon` so context-driven
-/// packs (such as the live `"Agent"` auto-detect pack) plug in without changing call sites.
+/// packs (such as the live `"Agent (Auto)"` pack) plug in without changing call sites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SessionIconContext<'a> {
     /// Current display title of the Session.
@@ -60,33 +49,29 @@ impl<'a> SessionIconContext<'a> {
 /// Registered animated Buddy icon packs selectable across the workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum IconPackId {
-    /// Original 8-pet pixel-art Fitness Frenzy sprite pack.
+    /// Clean-room 8-character minimal 2-color OwO Standard pixel companion kit (`pincer` #1 flagship).
     #[default]
-    FitnessFrenzy,
-    /// Friendly anti-aliased geometric companions rendered via analytical SDFs (Grokbot / Muse vibe).
-    CodeBuddyStandard,
+    OwOStandard,
     /// Context-driven pack that morphs live to match the coding agent running in each Session.
     Agent,
 }
 
 impl IconPackId {
     /// Ordered list of every registered icon pack rendered in pickers and Settings strips.
-    pub const ALL: [Self; 3] = [Self::FitnessFrenzy, Self::CodeBuddyStandard, Self::Agent];
+    pub const ALL: [Self; 2] = [Self::OwOStandard, Self::Agent];
 
     /// Zero-based index matching `IconPackId::ALL`.
     pub const fn index(self) -> usize {
         match self {
-            Self::FitnessFrenzy => 0,
-            Self::CodeBuddyStandard => 1,
-            Self::Agent => 2,
+            Self::OwOStandard => 0,
+            Self::Agent => 1,
         }
     }
 
     /// Canonical snake_case identifier used in `sessions.json`, `settings.json`, and MCP payloads.
     pub const fn slug(self) -> &'static str {
         match self {
-            Self::FitnessFrenzy => "fitness_frenzy",
-            Self::CodeBuddyStandard => "code_buddy_standard",
+            Self::OwOStandard => "owo_standard",
             Self::Agent => "agent",
         }
     }
@@ -94,8 +79,7 @@ impl IconPackId {
     /// Human-readable pack tab and Settings heading label.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::FitnessFrenzy => "Fitness Frenzy",
-            Self::CodeBuddyStandard => "Code Buddy",
+            Self::OwOStandard => "OwO",
             Self::Agent => "Agent (Auto)",
         }
     }
@@ -103,8 +87,7 @@ impl IconPackId {
     /// Returns the ordered selectable icons belonging to this pack without allocating.
     pub const fn icons(self) -> &'static [BuddyIconId] {
         match self {
-            Self::FitnessFrenzy => &FITNESS_FRENZY_ICONS,
-            Self::CodeBuddyStandard => &CODE_BUDDY_STANDARD_ICONS,
+            Self::OwOStandard => &OWO_STANDARD_ICONS,
             Self::Agent => &AGENT_ICONS,
         }
     }
@@ -116,12 +99,7 @@ impl IconPackId {
         ctx: &SessionIconContext<'_>,
     ) -> BuddyIconId {
         match self {
-            Self::FitnessFrenzy => {
-                BuddyIconId::FitnessFrenzy(BuddySpecies::from_sequence(slot_index))
-            }
-            Self::CodeBuddyStandard => {
-                BuddyIconId::CodeBuddyStandard(StandardBuddy::from_sequence(slot_index))
-            }
+            Self::OwOStandard => BuddyIconId::OwOStandard(StandardBuddy::from_sequence(slot_index)),
             Self::Agent => {
                 let kind = ctx
                     .detected_agent
@@ -132,52 +110,54 @@ impl IconPackId {
         }
     }
 
-    /// Parses a case-insensitive icon pack slug or display label.
+    /// Parses a case-insensitive icon pack slug, display label, or 1-release migration alias.
     ///
+    /// Legacy standard and retired pack slugs normalize cleanly onto `IconPackId::OwOStandard`
+    /// so pre-rebrand configs and MCP scripts migrate without failing restore.
     /// Returns `Err(BuddyError::UnknownIconPack)` when `raw` does not match any registered pack.
     pub fn parse(raw: &str) -> Result<Self, BuddyError> {
         let normalized = normalize_identifier(raw);
         match normalized.as_str() {
-            "fitnessfrenzy" => Ok(Self::FitnessFrenzy),
-            "codebuddystandard" | "codebuddy" | "standard" => Ok(Self::CodeBuddyStandard),
+            "owostandard" | "owo" | "codebuddystandard" | "codebuddy" | "standard"
+            | "fitnessfrenzy" => Ok(Self::OwOStandard),
             "agent" | "agentauto" | "auto" => Ok(Self::Agent),
             _ => Err(BuddyError::UnknownIconPack(raw.trim().to_string())),
         }
     }
 }
 
-/// Eight animated geometric companions shipping in the `CodeBuddyStandard` icon pack.
+/// Eight clean-room 2-color Pincer-family pixel companions shipping in `IconPackId::OwOStandard`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StandardBuddy {
-    /// Rounded indigo squircle companion ("Buddy").
-    Squircle,
-    /// Friendly emerald capsule companion ("Pip").
-    Pill,
-    /// Four-point amber diamond star companion ("Nova").
-    Spark,
-    /// Soft rounded cyan hexagon companion ("Hex").
+    /// Flagship blocky pixel crab with raised claws and 4 legs (`#FF6A5C`, "Pincer").
+    Pincer,
+    /// Blocky invader-bot with 2 antenna nubs and 2 feet (`#8DB4FF`, "Owo").
+    OwoBot,
+    /// Blocky pixel cat with 2 triangle ears and tiny tail (`#7C5CFF`, "Neko").
+    Neko,
+    /// Blocky keycap-critter with top switch stem and 2 feet (`#C8A86B`, "Clack").
+    Clack,
+    /// Blocky blob/frog-bot with tiny arms and 2 feet (`#56D364`, "Pip").
+    Pip,
+    /// Blocky hex chip-critter with 2 feelers and 3 pin-feet (`#39C5CF`, "Hex").
     Hex,
-    /// Pillowy sky-blue cloud companion ("Puff").
-    Cloud,
-    /// Soft beveled coral cube companion ("Bit").
-    Cube,
-    /// Violet orb with tilted orbital ring companion ("Orb").
-    Orbit,
-    /// Teal wavy-hemmed friendly ghost companion ("Wisp").
-    Ghost,
+    /// Blocky axolotl/star-tuft critter with side frills and 2 feet (`#E3B341`, "Spark").
+    Spark,
+    /// Blocky 3-bump wavy pixel ghost (`#949494`, "Wisp").
+    Wisp,
 }
 
 impl StandardBuddy {
-    /// Complete ordered roster of all 8 `CodeBuddyStandard` companions.
+    /// Complete ordered roster of all 8 `OwOStandard` companions (`pincer` #1 flagship).
     pub const ALL: [Self; 8] = [
-        Self::Squircle,
-        Self::Pill,
-        Self::Spark,
+        Self::Pincer,
+        Self::OwoBot,
+        Self::Neko,
+        Self::Clack,
+        Self::Pip,
         Self::Hex,
-        Self::Cloud,
-        Self::Cube,
-        Self::Orbit,
-        Self::Ghost,
+        Self::Spark,
+        Self::Wisp,
     ];
 
     /// Picks a deterministic default companion for a zero-based sequence index.
@@ -185,17 +165,17 @@ impl StandardBuddy {
         Self::ALL[sequence_index % Self::ALL.len()]
     }
 
-    /// Zero-based index matching `StandardBuddy::ALL`.
+    /// Zero-based index matching `StandardBuddy::ALL` and row group in `owo-buddies-sheet.png`.
     pub const fn index(self) -> usize {
         match self {
-            Self::Squircle => 0,
-            Self::Pill => 1,
-            Self::Spark => 2,
-            Self::Hex => 3,
-            Self::Cloud => 4,
-            Self::Cube => 5,
-            Self::Orbit => 6,
-            Self::Ghost => 7,
+            Self::Pincer => 0,
+            Self::OwoBot => 1,
+            Self::Neko => 2,
+            Self::Clack => 3,
+            Self::Pip => 4,
+            Self::Hex => 5,
+            Self::Spark => 6,
+            Self::Wisp => 7,
         }
     }
 
@@ -208,28 +188,42 @@ impl StandardBuddy {
     /// Friendly display name rendered in the Buddy Character Picker.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Squircle => "Buddy",
-            Self::Pill => "Pip",
-            Self::Spark => "Nova",
+            Self::Pincer => "Pincer",
+            Self::OwoBot => "Owo",
+            Self::Neko => "Neko",
+            Self::Clack => "Clack",
+            Self::Pip => "Pip",
             Self::Hex => "Hex",
-            Self::Cloud => "Puff",
-            Self::Cube => "Bit",
-            Self::Orbit => "Orb",
-            Self::Ghost => "Wisp",
+            Self::Spark => "Spark",
+            Self::Wisp => "Wisp",
         }
     }
 
-    /// Canonical snake_case identifier used in `"<pack>:<slug>"` wire IDs.
+    /// Canonical snake_case identifier used in `"<pack>:<slug>"` wire IDs and MCP payloads.
     pub const fn slug(self) -> &'static str {
         match self {
-            Self::Squircle => "squircle",
-            Self::Pill => "pill",
-            Self::Spark => "spark",
+            Self::Pincer => "pincer",
+            Self::OwoBot => "owo_bot",
+            Self::Neko => "neko",
+            Self::Clack => "clack",
+            Self::Pip => "pip",
             Self::Hex => "hex",
-            Self::Cloud => "cloud",
-            Self::Cube => "cube",
-            Self::Orbit => "orbit",
-            Self::Ghost => "ghost",
+            Self::Spark => "spark",
+            Self::Wisp => "wisp",
+        }
+    }
+
+    /// Canonical flat signature RGB color from `owo-spec/tokens/tokens.json` paired with `#FFFFFF`.
+    pub const fn signature_rgb(self) -> [u8; 3] {
+        match self {
+            Self::Pincer => [0xFF, 0x6A, 0x5C],
+            Self::OwoBot => [0x8D, 0xB4, 0xFF],
+            Self::Neko => [0x7C, 0x5C, 0xFF],
+            Self::Clack => [0xC8, 0xA8, 0x6B],
+            Self::Pip => [0x56, 0xD3, 0x64],
+            Self::Hex => [0x39, 0xC5, 0xCF],
+            Self::Spark => [0xE3, 0xB3, 0x41],
+            Self::Wisp => [0x94, 0x94, 0x94],
         }
     }
 
@@ -239,14 +233,14 @@ impl StandardBuddy {
     pub fn parse(raw: &str) -> Result<Self, BuddyError> {
         let normalized = normalize_identifier(raw);
         match normalized.as_str() {
-            "squircle" | "buddy" => Ok(Self::Squircle),
-            "pill" | "pip" => Ok(Self::Pill),
-            "spark" | "nova" => Ok(Self::Spark),
-            "hex" => Ok(Self::Hex),
-            "cloud" | "puff" => Ok(Self::Cloud),
-            "cube" | "bit" => Ok(Self::Cube),
-            "orbit" | "orb" => Ok(Self::Orbit),
-            "ghost" | "wisp" => Ok(Self::Ghost),
+            "pincer" | "crab" => Ok(Self::Pincer),
+            "owobot" | "owo" => Ok(Self::OwoBot),
+            "neko" | "cat" => Ok(Self::Neko),
+            "clack" | "keycap" => Ok(Self::Clack),
+            "pip" | "frog" => Ok(Self::Pip),
+            "hex" | "chip" => Ok(Self::Hex),
+            "spark" | "axolotl" => Ok(Self::Spark),
+            "wisp" | "ghost" => Ok(Self::Wisp),
             _ => Err(BuddyError::UnknownIconId(raw.trim().to_string())),
         }
     }
@@ -255,43 +249,37 @@ impl StandardBuddy {
 /// Unified built-in icon identifier spanning every registered `IconPackId`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuddyIconId {
-    /// Pixel-art pet from the Fitness Frenzy pack.
-    FitnessFrenzy(BuddySpecies),
-    /// Anti-aliased geometric companion from the Code Buddy Standard pack.
-    CodeBuddyStandard(StandardBuddy),
+    /// Clean-room 2-color pixel companion from the OwO Standard pack.
+    OwOStandard(StandardBuddy),
     /// Live auto-detected coding agent or shell icon from the Agent pack.
     Agent(DetectedAgentKind),
 }
 
 impl BuddyIconId {
     /// Total count of built-in icons across all packs, sizing flat O(1) sprite-atlas caches.
-    pub const TOTAL_COUNT: usize =
-        BuddySpecies::ALL.len() + StandardBuddy::ALL.len() + DetectedAgentKind::ALL.len();
+    pub const TOTAL_COUNT: usize = StandardBuddy::ALL.len() + DetectedAgentKind::ALL.len();
 
     /// Returns the owning `IconPackId` for this icon.
     pub const fn pack(self) -> IconPackId {
         match self {
-            Self::FitnessFrenzy(_) => IconPackId::FitnessFrenzy,
-            Self::CodeBuddyStandard(_) => IconPackId::CodeBuddyStandard,
+            Self::OwOStandard(_) => IconPackId::OwOStandard,
             Self::Agent(_) => IconPackId::Agent,
         }
     }
 
     /// Returns a contiguous zero-based index (`0..Self::TOTAL_COUNT`) for zero-alloc frame signatures
-    /// and flat `BuddySpriteAtlas` lookups (`0..13` matches `species_index` for backward compatibility).
+    /// and flat `BuddySpriteAtlas` lookups.
     pub const fn dense_index(self) -> usize {
         match self {
-            Self::FitnessFrenzy(species) => species_index(species),
-            Self::CodeBuddyStandard(buddy) => BuddySpecies::ALL.len() + buddy.index(),
-            Self::Agent(kind) => BuddySpecies::ALL.len() + StandardBuddy::ALL.len() + kind.index(),
+            Self::OwOStandard(buddy) => buddy.index(),
+            Self::Agent(kind) => StandardBuddy::ALL.len() + kind.index(),
         }
     }
 
     /// Number of deterministic animation frames per pose for this icon.
     pub const fn frame_count(self) -> usize {
         match self {
-            Self::FitnessFrenzy(species) => species.frame_count(),
-            Self::CodeBuddyStandard(buddy) => buddy.frame_count(),
+            Self::OwOStandard(buddy) => buddy.frame_count(),
             Self::Agent(kind) => kind.frame_count(),
         }
     }
@@ -299,17 +287,15 @@ impl BuddyIconId {
     /// Human-readable character display label shown in the picker grid.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::FitnessFrenzy(species) => species.label(),
-            Self::CodeBuddyStandard(buddy) => buddy.label(),
+            Self::OwOStandard(buddy) => buddy.label(),
             Self::Agent(kind) => kind.label(),
         }
     }
 
-    /// Character slug within its pack (for example `"mumbo"`, `"squircle"`, or `"claude_code"`).
+    /// Character slug within its pack (for example `"pincer"` or `"claude_code"`).
     pub const fn slug(self) -> &'static str {
         match self {
-            Self::FitnessFrenzy(species) => species.slug(),
-            Self::CodeBuddyStandard(buddy) => buddy.slug(),
+            Self::OwOStandard(buddy) => buddy.slug(),
             Self::Agent(kind) => kind.slug(),
         }
     }
@@ -330,11 +316,8 @@ impl BuddyIconId {
         };
         let pack = IconPackId::parse(raw_pack)?;
         match pack {
-            IconPackId::FitnessFrenzy => parse_species_name(raw_character)
-                .map(Self::FitnessFrenzy)
-                .map_err(|_| BuddyError::UnknownIconId(trimmed.to_string())),
-            IconPackId::CodeBuddyStandard => StandardBuddy::parse(raw_character)
-                .map(Self::CodeBuddyStandard)
+            IconPackId::OwOStandard => StandardBuddy::parse(raw_character)
+                .map(Self::OwOStandard)
                 .map_err(|_| BuddyError::UnknownIconId(trimmed.to_string())),
             IconPackId::Agent => DetectedAgentKind::parse(raw_character)
                 .map(Self::Agent)
@@ -342,11 +325,11 @@ impl BuddyIconId {
         }
     }
 
-    /// Extracts the underlying Fitness Frenzy `BuddySpecies` when this icon belongs to Pack 1.
-    pub const fn as_fitness_frenzy(self) -> Option<BuddySpecies> {
+    /// Extracts the underlying `StandardBuddy` when this icon belongs to `IconPackId::OwOStandard`.
+    pub const fn as_owo_standard(self) -> Option<StandardBuddy> {
         match self {
-            Self::FitnessFrenzy(species) => Some(species),
-            Self::CodeBuddyStandard(_) | Self::Agent(_) => None,
+            Self::OwOStandard(buddy) => Some(buddy),
+            Self::Agent(_) => None,
         }
     }
 }

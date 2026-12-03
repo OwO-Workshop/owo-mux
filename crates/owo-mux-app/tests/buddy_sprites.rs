@@ -1,42 +1,110 @@
 use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{DevicePixels, size};
 use owo_mux_app::buddy_sprites::{
     BUDDY_SPRITE_LOGICAL_PX, BUDDY_SPRITE_UPSCALE_FACTOR, BuddySpriteAtlas,
-    MAX_CACHED_CUSTOM_SPRITES, MAX_UPSCALED_SPRITE_DIM, ROBOT_BACKGROUND_KEY_RGBA, SpriteError,
-    build_render_image_from_rgba, decode_rgba_png, render_buddy_base_sprite, upscale_nearest_rgba,
+    MAX_CACHED_CUSTOM_SPRITES, MAX_UPSCALED_SPRITE_DIM, SpriteError, build_render_image_from_rgba,
+    decode_rgba_png, render_buddy_base_sprite, upscale_nearest_rgba,
 };
-use owo_mux_core::{BUDDY_SPRITE_GRID_SIZE, BuddyPose, BuddySpecies, CustomSpriteGrid};
+use owo_mux_app::standard_pack::{
+    OWO_MARKER_CELL_DIM, OWO_MARKER_COUNT, OWO_SNOOZING_LUMA_SCALE, STANDARD_SPRITE_PIXEL_DIM,
+    render_marker_rgba,
+};
+use owo_mux_core::{
+    BUDDY_SPRITE_GRID_SIZE, BuddyPose, BuddySpecies, CustomSpriteGrid, STANDARD_BUDDY_FRAME_COUNT,
+    StandardBuddy,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Uniformly dims an RGB triplet by `OWO_SNOOZING_LUMA_SCALE` matching `generate_owo_buddies.py`.
+fn expected_snoozing_rgb(rgb: [u8; 3]) -> [u8; 3] {
+    [
+        (f32::from(rgb[0]) * OWO_SNOOZING_LUMA_SCALE)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f32::from(rgb[1]) * OWO_SNOOZING_LUMA_SCALE)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f32::from(rgb[2]) * OWO_SNOOZING_LUMA_SCALE)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    ]
+}
+
 #[test]
-fn renders_real_fitness_frenzy_sprites_for_every_species_pose_and_frame() -> TestResult {
-    let expected_len = BUDDY_SPRITE_GRID_SIZE * BUDDY_SPRITE_GRID_SIZE * 4;
+fn renders_all_8_owo_buddies_with_strict_2_color_invariant_and_4x_logical_blocks() -> TestResult {
+    assert_eq!(BUDDY_SPRITE_GRID_SIZE, 16);
+    assert_eq!(BUDDY_SPRITE_UPSCALE_FACTOR, 4);
+    assert_eq!(STANDARD_SPRITE_PIXEL_DIM, 64);
+
+    let dim = STANDARD_SPRITE_PIXEL_DIM as usize;
+    let scale = BUDDY_SPRITE_UPSCALE_FACTOR as usize;
+    let expected_len = dim * dim * 4;
     let mut typing_frame_zero_by_species = HashSet::new();
 
     for species in BuddySpecies::ALL {
         let mut pose_frame_zeros = HashSet::new();
+        let full_sig = species.signature_rgb();
+        let full_white = [255u8, 255, 255];
+        let dim_sig = expected_snoozing_rgb(full_sig);
+        let dim_white = expected_snoozing_rgb(full_white);
+
         for pose in BuddyPose::ALL {
+            let expected_colors: HashSet<[u8; 3]> = if pose == BuddyPose::Snoozing {
+                HashSet::from([dim_sig, dim_white])
+            } else {
+                HashSet::from([full_sig, full_white])
+            };
+
             let mut frames_for_pose = HashSet::new();
             for frame_index in 0..species.frame_count() {
                 let sprite = render_buddy_base_sprite(species, pose, frame_index)?;
-                assert_eq!(sprite.width, BUDDY_SPRITE_GRID_SIZE as u32);
-                assert_eq!(sprite.height, BUDDY_SPRITE_GRID_SIZE as u32);
+                assert_eq!(sprite.width, STANDARD_SPRITE_PIXEL_DIM);
+                assert_eq!(sprite.height, STANDARD_SPRITE_PIXEL_DIM);
                 assert_eq!(sprite.rgba.len(), expected_len);
 
-                let opaque_pixels = sprite
-                    .rgba
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .filter(|pixel| pixel[3] > 0)
-                    .count();
+                let mut opaque_pixels = 0usize;
+                let mut observed_colors = HashSet::new();
+                for px in sprite.rgba.as_chunks::<4>().0 {
+                    assert!(
+                        px[3] == 0 || px[3] == 255,
+                        "{species:?} {pose:?} frame {frame_index} had semi-transparent alpha {}",
+                        px[3]
+                    );
+                    if px[3] == 255 {
+                        opaque_pixels += 1;
+                        observed_colors.insert([px[0], px[1], px[2]]);
+                    }
+                }
                 assert!(
-                    opaque_pixels >= 64,
+                    opaque_pixels >= 256,
                     "{species:?} {pose:?} frame {frame_index} had too few visible pixels ({opaque_pixels})"
                 );
+                assert_eq!(
+                    observed_colors, expected_colors,
+                    "{species:?} {pose:?} frame {frame_index} violated strict 2-color invariant"
+                );
+
+                for ly in 0..BUDDY_SPRITE_GRID_SIZE {
+                    for lx in 0..BUDDY_SPRITE_GRID_SIZE {
+                        let base_off = ((ly * scale) * dim + (lx * scale)) * 4;
+                        let block_px = &sprite.rgba[base_off..base_off + 4];
+                        for dy in 0..scale {
+                            for dx in 0..scale {
+                                let off = ((ly * scale + dy) * dim + (lx * scale + dx)) * 4;
+                                assert_eq!(
+                                    &sprite.rgba[off..off + 4],
+                                    block_px,
+                                    "{species:?} {pose:?} frame {frame_index} logical pixel ({lx},{ly}) was not a crisp 4x4 block"
+                                );
+                            }
+                        }
+                    }
+                }
 
                 if frame_index == 0 {
                     pose_frame_zeros.insert(sprite.rgba.clone());
@@ -48,8 +116,8 @@ fn renders_real_fitness_frenzy_sprites_for_every_species_pose_and_frame() -> Tes
             }
 
             assert!(
-                frames_for_pose.len() >= 2,
-                "{species:?} {pose:?} must animate across frames (saw only {} unique frame)",
+                frames_for_pose.len() >= 4,
+                "{species:?} {pose:?} must animate across frames (saw only {} unique frames)",
                 frames_for_pose.len()
             );
         }
@@ -63,149 +131,110 @@ fn renders_real_fitness_frenzy_sprites_for_every_species_pose_and_frame() -> Tes
 
     assert_eq!(
         typing_frame_zero_by_species.len(),
-        BuddySpecies::ALL.len(),
-        "all {} Fitness Frenzy Buddy species must have distinct pixel art",
-        BuddySpecies::ALL.len()
+        StandardBuddy::ALL.len(),
+        "all 8 OwOStandard characters must have distinct pixel art"
     );
     Ok(())
 }
 
 #[test]
-fn lil_coach_keys_out_purple_backdrop_and_switches_between_idle_and_run_rows() -> TestResult {
-    for pose in BuddyPose::ALL {
-        for frame_index in 0..BuddySpecies::LilCoach.frame_count() {
-            let sprite = render_buddy_base_sprite(BuddySpecies::LilCoach, pose, frame_index)?;
-            let purple_pixels = sprite
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|pixel| **pixel == ROBOT_BACKGROUND_KEY_RGBA)
-                .count();
-            assert_eq!(
-                purple_pixels, 0,
-                "LilCoach {pose:?} frame {frame_index} leaked unkeyed purple backdrop pixels"
-            );
-
-            assert_eq!(sprite.rgba[3], 0);
+fn markers_strip_and_all_8_svg_masters_satisfy_grid_and_two_color_contract() -> TestResult {
+    for marker_index in 0..OWO_MARKER_COUNT {
+        let marker = render_marker_rgba(marker_index)?;
+        assert_eq!(marker.width, OWO_MARKER_CELL_DIM);
+        assert_eq!(marker.height, OWO_MARKER_CELL_DIM);
+        assert_eq!(
+            marker.rgba.len(),
+            (OWO_MARKER_CELL_DIM * OWO_MARKER_CELL_DIM * 4) as usize
+        );
+        let mut opaque_colors = HashSet::new();
+        for px in marker.rgba.as_chunks::<4>().0 {
+            assert!(px[3] == 0 || px[3] == 255);
+            if px[3] == 255 {
+                opaque_colors.insert([px[0], px[1], px[2]]);
+            }
         }
+        assert!(
+            !opaque_colors.is_empty() && opaque_colors.len() <= 2,
+            "marker {marker_index} must use 1..=2 opaque colors, got {opaque_colors:?}"
+        );
     }
+    assert!(matches!(
+        render_marker_rgba(OWO_MARKER_COUNT),
+        Err(SpriteError::InvalidDimensions { .. })
+    ));
 
-    let run_sprite = render_buddy_base_sprite(BuddySpecies::LilCoach, BuddyPose::Typing, 0)?;
-    let idle_sprite = render_buddy_base_sprite(BuddySpecies::LilCoach, BuddyPose::Snoozing, 0)?;
-    let run_mask: Vec<bool> = run_sprite
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|px| px[3] > 0)
-        .collect();
-    let idle_mask: Vec<bool> = idle_sprite
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|px| px[3] > 0)
-        .collect();
-    assert_ne!(
-        run_mask, idle_mask,
-        "LilCoach Typing (RUN) and Snoozing (IDLE) must come from distinct animation rows"
-    );
+    let svg_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/owo-buddies/svg");
+    for buddy in StandardBuddy::ALL {
+        let svg_path = svg_dir.join(format!("{}.svg", buddy.slug()));
+        let svg = fs::read_to_string(&svg_path)?;
+        assert!(
+            svg.contains("viewBox=\"0 0 16 16\""),
+            "{} must declare viewBox=\"0 0 16 16\"",
+            svg_path.display()
+        );
+        assert!(
+            svg.contains("shape-rendering=\"crispEdges\""),
+            "{} must declare shape-rendering=\"crispEdges\"",
+            svg_path.display()
+        );
 
-    for pose in [BuddyPose::Waving, BuddyPose::Alarmed] {
-        let last_frame = render_buddy_base_sprite(BuddySpecies::LilCoach, pose, 6)?;
-        let first_frame = render_buddy_base_sprite(BuddySpecies::LilCoach, pose, 0)?;
-        assert_ne!(
-            last_frame.rgba, first_frame.rgba,
-            "LilCoach {pose:?} stalled across the 6 -> 0 wrap boundary"
+        let mut fills = HashSet::new();
+        let mut cursor = svg.as_str();
+        while let Some(pos) = cursor.find("fill=\"") {
+            let rest = &cursor[pos + 6..];
+            let Some(end) = rest.find('"') else {
+                break;
+            };
+            fills.insert(rest[..end].to_ascii_uppercase());
+            cursor = &rest[end + 1..];
+        }
+        let sig = buddy.signature_rgb();
+        let expected_sig_hex = format!("#{:02X}{:02X}{:02X}", sig[0], sig[1], sig[2]);
+        let expected_fills = HashSet::from([expected_sig_hex, "#FFFFFF".to_string()]);
+        assert_eq!(
+            fills,
+            expected_fills,
+            "{} must use strictly 2 fill colors",
+            svg_path.display()
         );
     }
     Ok(())
 }
 
 #[test]
-fn poses_composite_real_misc_markers_and_dim_snoozing_buddies() -> TestResult {
-    let grid = BUDDY_SPRITE_GRID_SIZE;
-    let typing = render_buddy_base_sprite(BuddySpecies::Mumbo, BuddyPose::Typing, 0)?;
-    let waving = render_buddy_base_sprite(BuddySpecies::Mumbo, BuddyPose::Waving, 0)?;
-    let snoozing = render_buddy_base_sprite(BuddySpecies::Mumbo, BuddyPose::Snoozing, 0)?;
-    let alarmed = render_buddy_base_sprite(BuddySpecies::Mumbo, BuddyPose::Alarmed, 0)?;
+fn poses_dim_snoozing_luminance_and_render_floating_badges_on_waving_snoozing_alarmed() -> TestResult
+{
+    let typing = render_buddy_base_sprite(StandardBuddy::Pincer, BuddyPose::Typing, 0)?;
+    let typing_blink = render_buddy_base_sprite(StandardBuddy::Pincer, BuddyPose::Typing, 6)?;
+    let waving = render_buddy_base_sprite(StandardBuddy::Pincer, BuddyPose::Waving, 1)?;
+    let snoozing = render_buddy_base_sprite(StandardBuddy::Pincer, BuddyPose::Snoozing, 0)?;
+    let alarmed_0 = render_buddy_base_sprite(StandardBuddy::Pincer, BuddyPose::Alarmed, 0)?;
+    let alarmed_1 = render_buddy_base_sprite(StandardBuddy::Pincer, BuddyPose::Alarmed, 1)?;
 
-    let count_marker_yellow = |rgba: &[u8]| -> usize {
-        let mut count = 0usize;
-        for y in 0..=15 {
-            for x in 26..grid {
-                let off = (y * grid + x) * 4;
-                let [r, g, b, a] = [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]];
-                if a == 255 && r >= 190 && g >= 180 && b <= 80 {
-                    count += 1;
-                }
+    assert_ne!(typing.rgba, typing_blink.rgba, "Typing frame 6 must blink");
+    assert_ne!(
+        alarmed_0.rgba, alarmed_1.rgba,
+        "Alarmed must shake between frames 0 and 1"
+    );
+    assert_ne!(typing.rgba, waving.rgba);
+
+    let mean_luma = |rgba: &[u8]| -> f64 {
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for px in rgba.as_chunks::<4>().0 {
+            if px[3] == 255 {
+                sum += u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]);
+                count += 1;
             }
         }
-        count
+        sum as f64 / count.max(1) as f64
     };
-    assert_eq!(count_marker_yellow(&typing.rgba), 0);
+    let typing_luma = mean_luma(&typing.rgba);
+    let snoozing_luma = mean_luma(&snoozing.rgba);
     assert!(
-        count_marker_yellow(&waving.rgba) >= 15,
-        "Waving pose must composite real yellow mark__! pixels"
-    );
-
-    let count_marker_red = |rgba: &[u8]| -> usize {
-        let mut count = 0usize;
-        for y in 0..=14 {
-            for x in 20..grid {
-                let off = (y * grid + x) * 4;
-                let [r, g, b, a] = [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]];
-                if a == 255 && r >= 170 && g <= 95 && b <= 95 {
-                    count += 1;
-                }
-            }
-        }
-        count
-    };
-    assert_eq!(count_marker_red(&typing.rgba), 0);
-    assert!(
-        count_marker_red(&alarmed.rgba) >= 20,
-        "Alarmed pose must composite real red-tinted mark__? pixels"
-    );
-
-    let typing_luma: u64 = typing
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|px| px[3] > 0)
-        .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
-        .sum();
-    let snoozing_luma: u64 = snoozing
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|px| px[3] > 0)
-        .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
-        .sum();
-    assert!(
-        snoozing_luma > 0 && snoozing_luma < typing_luma,
-        "Snoozing sprite luminance ({snoozing_luma}) must remain visible yet dimmed below Typing ({typing_luma})"
-    );
-    let typing_mask: Vec<bool> = typing
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|px| px[3] > 0)
-        .collect();
-    let snoozing_mask: Vec<bool> = snoozing
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|px| px[3] > 0)
-        .collect();
-    assert_eq!(
-        typing_mask, snoozing_mask,
-        "Snoozing pets.png sprite must keep the exact same silhouette mask as Typing"
+        snoozing_luma > 0.0 && snoozing_luma < typing_luma * 0.75,
+        "Snoozing sprite mean luminance ({snoozing_luma:.1}) must be dimmed ~62% below Typing ({typing_luma:.1})"
     );
     Ok(())
 }
@@ -229,7 +258,6 @@ fn png_decoder_rejects_corrupted_and_oversized_bytes() -> TestResult {
     crc_input.extend_from_slice(b"IHDR");
     crc_input.extend_from_slice(&ihdr);
     crafted.extend_from_slice(&reference_crc32(&crc_input).to_be_bytes());
-    // Minimal IDAT chunk header so `png::Decoder::read_info` stops before pixel decode.
     crafted.extend_from_slice(&0u32.to_be_bytes());
     crafted.extend_from_slice(b"IDAT");
     crafted.extend_from_slice(&reference_crc32(b"IDAT").to_be_bytes());
@@ -364,7 +392,7 @@ fn direct_bgra_render_image_swizzles_rb_channels_and_upscales_nearest_neighbor()
         0x11, 0x22, 0x33, 0xFF, 0xAA, 0xBB, 0xCC, 0x80, 0x44, 0x55, 0x66, 0xEE, 0x77, 0x88, 0x99,
         0x00,
     ];
-    let img = build_render_image_from_rgba(&src_rgba, 2, 2, BUDDY_SPRITE_UPSCALE_FACTOR)?;
+    let img = build_render_image_from_rgba(&src_rgba, 2, 2, 2)?;
     assert_eq!(img.frame_count(), 1);
     assert_eq!(img.size(0), size(DevicePixels(4), DevicePixels(4)));
     let bytes = img.as_bytes(0).ok_or("missing BGRA frame bytes")?;
@@ -411,14 +439,14 @@ fn direct_bgra_render_image_swizzles_rb_channels_and_upscales_nearest_neighbor()
 #[test]
 fn sprite_atlas_caches_lazily_warms_once_and_evicts_custom_sprites_lru() -> TestResult {
     assert_eq!(BUDDY_SPRITE_LOGICAL_PX, 32.0);
-    assert_eq!(BUDDY_SPRITE_UPSCALE_FACTOR, 2);
+    assert_eq!(BUDDY_SPRITE_UPSCALE_FACTOR, 4);
 
     let mut atlas = BuddySpriteAtlas::new();
     for species in BuddySpecies::ALL {
         for pose in BuddyPose::ALL {
             let warmed = atlas.take_pose_frames_to_warm(species, pose)?;
             let warmed_frames = warmed.ok_or("expected initial warm frames")?;
-            assert_eq!(warmed_frames.len(), species.frame_count());
+            assert_eq!(warmed_frames.len(), STANDARD_BUDDY_FRAME_COUNT);
             assert!(atlas.take_pose_frames_to_warm(species, pose)?.is_none());
 
             for frame_index in 0..species.frame_count() {
@@ -432,21 +460,13 @@ fn sprite_atlas_caches_lazily_warms_once_and_evicts_custom_sprites_lru() -> Test
         }
     }
 
-    let wrapped_robot = atlas.builtin_image(BuddySpecies::LilCoach, BuddyPose::Waving, 42)?;
-    let expected_robot = atlas.builtin_image(
-        BuddySpecies::LilCoach,
+    let wrapped = atlas.builtin_image(BuddySpecies::Pincer, BuddyPose::Waving, 42)?;
+    let expected = atlas.builtin_image(
+        BuddySpecies::Pincer,
         BuddyPose::Waving,
-        42 % BuddySpecies::LilCoach.frame_count(),
+        42 % BuddySpecies::Pincer.frame_count(),
     )?;
-    assert!(Arc::ptr_eq(&wrapped_robot, &expected_robot));
-
-    let wrapped_pet = atlas.builtin_image(BuddySpecies::Diamond, BuddyPose::Typing, 42)?;
-    let expected_pet = atlas.builtin_image(
-        BuddySpecies::Diamond,
-        BuddyPose::Typing,
-        42 % BuddySpecies::Diamond.frame_count(),
-    )?;
-    assert!(Arc::ptr_eq(&wrapped_pet, &expected_pet));
+    assert!(Arc::ptr_eq(&wrapped, &expected));
 
     let first_grid = CustomSpriteGrid::new(4, 4, vec![1u8; 4 * 4 * 4])?;
     let second_grid = CustomSpriteGrid::new(4, 4, vec![2u8; 4 * 4 * 4])?;

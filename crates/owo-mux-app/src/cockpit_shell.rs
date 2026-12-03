@@ -97,9 +97,9 @@ use crate::panels::{
     detect_completed_tickets, error_should_offer_configure_hosts, render_ambient_sliver,
     render_buddy_character_picker, render_command_palette, render_right_drawer,
     render_runbook_step_popover, render_session_tracker, render_sidebar_panel, render_status_bar,
-    render_system_monitor_modal,
-    render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
-    select_buddy_picker_custom_tab, select_buddy_picker_pack, toggle_buddy_character_picker,
+    render_system_monitor_modal, render_ticket_detail_modal, render_tickets_kanban_modal,
+    render_toast_overlay, select_buddy_picker_custom_tab, select_buddy_picker_pack,
+    toggle_buddy_character_picker,
 };
 use crate::persistence_worker::PersistenceWorker;
 use crate::remote_artifact::{
@@ -242,9 +242,8 @@ impl CachedHostUsage {
 
     /// Estimates the Host's current wall-clock Unix epoch seconds at `now` by advancing `collected_at_epoch_secs` monotonically.
     fn estimated_now_epoch_secs_at(&self, now: Instant) -> i64 {
-        let elapsed_secs =
-            i64::try_from(now.saturating_duration_since(self.fetched_at).as_secs())
-                .unwrap_or(i64::MAX);
+        let elapsed_secs = i64::try_from(now.saturating_duration_since(self.fetched_at).as_secs())
+            .unwrap_or(i64::MAX);
         self.collected_at_epoch_secs.saturating_add(elapsed_secs)
     }
 
@@ -14326,7 +14325,7 @@ mod tests {
         let mut buddy_picker = Some(BuddyCharacterPickerState {
             session_id: SessionId::new(1),
             anchor_y_px: 120.0,
-            selected_pack: IconPackId::FitnessFrenzy,
+            selected_pack: IconPackId::OwOStandard,
             custom_tab_selected: false,
         });
 
@@ -16030,19 +16029,19 @@ mod tests {
         let s3 = controller.create_session(&HostId::new("local"), "three".into(), None)?;
 
         let mut buddies = owo_mux_core::BuddyStateController::new();
-        buddies.set_species_override(s1, owo_mux_core::BuddySpecies::Diamond);
+        buddies.set_species_override(s1, owo_mux_core::BuddySpecies::Wisp);
         buddies.set_custom_sprite(s2, 4, 4, vec![255u8; 4 * 4 * 4])?;
         buddies.set_note(s2, Some("keep note".into()))?;
         buddies.set_icon_override(
             s3,
-            BuddyIconId::CodeBuddyStandard(owo_mux_core::StandardBuddy::Orbit),
+            BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::Spark),
         );
 
         let mut app_settings = AppSettings::default();
         let mut picker = Some(BuddyCharacterPickerState {
             session_id: s1,
             anchor_y_px: 120.0,
-            selected_pack: IconPackId::FitnessFrenzy,
+            selected_pack: IconPackId::OwOStandard,
             custom_tab_selected: false,
         });
         let mut pending_remote = vec![(
@@ -16052,8 +16051,8 @@ mod tests {
                 title: "Remote".into(),
                 working_directory: None,
                 linked_ticket_id: None,
-                buddy_species: Some(owo_mux_core::BuddySpecies::Gold),
-                buddy_icon: Some(BuddyIconId::FitnessFrenzy(owo_mux_core::BuddySpecies::Gold)),
+                buddy_species: Some(owo_mux_core::BuddySpecies::Clack),
+                buddy_icon: Some(BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::Clack)),
                 buddy_note: Some("remote note".into()),
                 active: false,
                 tmux_pane_id: Some("%4".into()),
@@ -16065,13 +16064,13 @@ mod tests {
             &mut app_settings,
             &mut picker,
             &mut pending_remote,
-            IconPackId::CodeBuddyStandard,
+            IconPackId::Agent,
         ));
-        assert_eq!(buddies.active_pack(), IconPackId::CodeBuddyStandard);
-        assert_eq!(app_settings.icon_pack, IconPackId::CodeBuddyStandard);
+        assert_eq!(buddies.active_pack(), IconPackId::Agent);
+        assert_eq!(app_settings.icon_pack, IconPackId::Agent);
         assert_eq!(
             picker.map(|state| state.selected_pack),
-            Some(IconPackId::CodeBuddyStandard)
+            Some(IconPackId::Agent)
         );
         assert!(!buddies.has_any_sprite_overrides());
         assert_eq!(buddies.note_override(s2), Some("keep note"));
@@ -16082,19 +16081,26 @@ mod tests {
             Some("remote note")
         );
 
+        assert!(apply_icon_pack_to_all_state(
+            &mut buddies,
+            &mut app_settings,
+            &mut picker,
+            &mut pending_remote,
+            IconPackId::OwOStandard,
+        ));
         let projected = buddies.project_buddies(&controller, 0);
         assert_eq!(
             projected[0].icon,
-            BuddyIconId::CodeBuddyStandard(owo_mux_core::StandardBuddy::Squircle)
+            BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::Pincer)
         );
         assert_eq!(
             projected[1].icon,
-            BuddyIconId::CodeBuddyStandard(owo_mux_core::StandardBuddy::Pill)
+            BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::OwoBot)
         );
         assert!(projected[1].custom_sprite.is_none());
         assert_eq!(
             projected[2].icon,
-            BuddyIconId::CodeBuddyStandard(owo_mux_core::StandardBuddy::Spark)
+            BuddyIconId::OwOStandard(owo_mux_core::StandardBuddy::Neko)
         );
 
         assert!(!apply_icon_pack_to_all_state(
@@ -16102,16 +16108,16 @@ mod tests {
             &mut app_settings,
             &mut picker,
             &mut pending_remote,
-            IconPackId::CodeBuddyStandard,
+            IconPackId::OwOStandard,
         ));
 
-        buddies.set_species_override(s1, owo_mux_core::BuddySpecies::Cake);
+        buddies.set_species_override(s1, owo_mux_core::BuddySpecies::Hex);
         assert!(apply_icon_pack_to_all_state(
             &mut buddies,
             &mut app_settings,
             &mut picker,
             &mut pending_remote,
-            IconPackId::CodeBuddyStandard,
+            IconPackId::OwOStandard,
         ));
         assert!(!buddies.has_any_sprite_overrides());
         Ok(())

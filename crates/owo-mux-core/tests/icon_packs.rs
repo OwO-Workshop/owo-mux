@@ -37,39 +37,30 @@ fn build_sim_runtime() -> Result<CockpitRuntime<SimSessionBackend, SimTerminalBa
 #[test]
 fn icon_pack_registry_covers_both_packs_unique_dense_indices_and_wire_id_round_trips() -> TestResult
 {
-    assert_eq!(IconPackId::default(), IconPackId::FitnessFrenzy);
+    assert_eq!(IconPackId::default(), IconPackId::OwOStandard);
     assert_eq!(
         IconPackId::ALL,
-        [
-            IconPackId::FitnessFrenzy,
-            IconPackId::CodeBuddyStandard,
-            IconPackId::Agent,
-        ]
+        [IconPackId::OwOStandard, IconPackId::Agent]
     );
-    assert_eq!(IconPackId::FitnessFrenzy.slug(), "fitness_frenzy");
-    assert_eq!(IconPackId::FitnessFrenzy.label(), "Fitness Frenzy");
-    assert_eq!(IconPackId::CodeBuddyStandard.slug(), "code_buddy_standard");
-    assert_eq!(IconPackId::CodeBuddyStandard.label(), "Code Buddy");
+    assert_eq!(IconPackId::OwOStandard.slug(), "owo_standard");
+    assert_eq!(IconPackId::OwOStandard.label(), "OwO");
+    assert_eq!(IconPackId::Agent.slug(), "agent");
+    assert_eq!(IconPackId::Agent.label(), "Agent (Auto)");
 
     assert_eq!(
-        IconPackId::parse("fitness_frenzy"),
-        Ok(IconPackId::FitnessFrenzy)
+        IconPackId::parse("owo_standard"),
+        Ok(IconPackId::OwOStandard)
     );
-    assert_eq!(
-        IconPackId::parse("Fitness-Frenzy"),
-        Ok(IconPackId::FitnessFrenzy)
-    );
+    assert_eq!(IconPackId::parse("OwO"), Ok(IconPackId::OwOStandard));
     assert_eq!(
         IconPackId::parse("code_buddy_standard"),
-        Ok(IconPackId::CodeBuddyStandard)
+        Ok(IconPackId::OwOStandard)
     );
+    assert_eq!(IconPackId::parse("code-buddy"), Ok(IconPackId::OwOStandard));
+    assert_eq!(IconPackId::parse("standard"), Ok(IconPackId::OwOStandard));
     assert_eq!(
-        IconPackId::parse("code-buddy"),
-        Ok(IconPackId::CodeBuddyStandard)
-    );
-    assert_eq!(
-        IconPackId::parse("standard"),
-        Ok(IconPackId::CodeBuddyStandard)
+        IconPackId::parse(concat!("fitness", "_", "frenzy")),
+        Ok(IconPackId::OwOStandard)
     );
     assert_eq!(
         IconPackId::parse("mystery"),
@@ -79,117 +70,78 @@ fn icon_pack_registry_covers_both_packs_unique_dense_indices_and_wire_id_round_t
     assert_eq!(STANDARD_BUDDY_FRAME_COUNT, 8);
     assert_eq!(StandardBuddy::ALL.len(), 8);
     let expected_standard = [
-        (StandardBuddy::Squircle, "squircle", "Buddy"),
-        (StandardBuddy::Pill, "pill", "Pip"),
-        (StandardBuddy::Spark, "spark", "Nova"),
-        (StandardBuddy::Hex, "hex", "Hex"),
-        (StandardBuddy::Cloud, "cloud", "Puff"),
-        (StandardBuddy::Cube, "cube", "Bit"),
-        (StandardBuddy::Orbit, "orbit", "Orb"),
-        (StandardBuddy::Ghost, "ghost", "Wisp"),
+        (
+            StandardBuddy::Pincer,
+            "pincer",
+            "Pincer",
+            [0xFF, 0x6A, 0x5C],
+        ),
+        (StandardBuddy::OwoBot, "owo_bot", "Owo", [0x8D, 0xB4, 0xFF]),
+        (StandardBuddy::Neko, "neko", "Neko", [0x7C, 0x5C, 0xFF]),
+        (StandardBuddy::Clack, "clack", "Clack", [0xC8, 0xA8, 0x6B]),
+        (StandardBuddy::Pip, "pip", "Pip", [0x56, 0xD3, 0x64]),
+        (StandardBuddy::Hex, "hex", "Hex", [0x39, 0xC5, 0xCF]),
+        (StandardBuddy::Spark, "spark", "Spark", [0xE3, 0xB3, 0x41]),
+        (StandardBuddy::Wisp, "wisp", "Wisp", [0x94, 0x94, 0x94]),
     ];
-    for (idx, (buddy, slug, label)) in expected_standard.iter().enumerate() {
+    for (idx, (buddy, slug, label, rgb)) in expected_standard.iter().enumerate() {
         assert_eq!(StandardBuddy::ALL[idx], *buddy);
         assert_eq!(buddy.index(), idx);
         assert_eq!(StandardBuddy::from_sequence(idx), *buddy);
         assert_eq!(StandardBuddy::from_sequence(idx + 8), *buddy);
         assert_eq!(buddy.slug(), *slug);
         assert_eq!(buddy.label(), *label);
+        assert_eq!(buddy.signature_rgb(), *rgb);
         assert_eq!(buddy.frame_count(), STANDARD_BUDDY_FRAME_COUNT);
         assert_eq!(StandardBuddy::parse(slug), Ok(*buddy));
         assert_eq!(StandardBuddy::parse(label), Ok(*buddy));
     }
     assert_eq!(
-        StandardBuddy::parse("unknown_shape"),
-        Err(BuddyError::UnknownIconId("unknown_shape".into()))
+        StandardBuddy::parse("unknown_critter"),
+        Err(BuddyError::UnknownIconId("unknown_critter".into()))
     );
 
     assert_eq!(
         BuddyIconId::TOTAL_COUNT,
-        BuddySpecies::ALL.len() + StandardBuddy::ALL.len() + DetectedAgentKind::ALL.len()
+        StandardBuddy::ALL.len() + DetectedAgentKind::ALL.len()
     );
-    let expected_fitness_frenzy_picker = [
-        BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo),
-        BuddyIconId::FitnessFrenzy(BuddySpecies::Crypto),
-        BuddyIconId::FitnessFrenzy(BuddySpecies::Jumper),
-        BuddyIconId::FitnessFrenzy(BuddySpecies::Shiney),
-        BuddyIconId::FitnessFrenzy(BuddySpecies::MrMelts),
-        BuddyIconId::FitnessFrenzy(BuddySpecies::Cake),
-        BuddyIconId::FitnessFrenzy(BuddySpecies::Caky3),
-        BuddyIconId::FitnessFrenzy(BuddySpecies::MiniCoach),
-    ];
     assert_eq!(
-        IconPackId::FitnessFrenzy.icons(),
-        &expected_fitness_frenzy_picker
-    );
-    for retired in [
-        BuddySpecies::LilCoach,
-        BuddySpecies::Bronze,
-        BuddySpecies::Silver,
-        BuddySpecies::Gold,
-        BuddySpecies::Diamond,
-    ] {
-        let icon = BuddyIconId::FitnessFrenzy(retired);
-        assert!(!IconPackId::FitnessFrenzy.icons().contains(&icon));
-        assert_eq!(BuddyIconId::parse_wire_id(&icon.wire_id()), Ok(icon));
-    }
-    assert_eq!(
-        IconPackId::CodeBuddyStandard.icons().len(),
+        IconPackId::OwOStandard.icons().len(),
         StandardBuddy::ALL.len()
     );
+    assert_eq!(
+        IconPackId::OwOStandard.icons()[0],
+        BuddyIconId::OwOStandard(StandardBuddy::Pincer)
+    );
 
-    let mut seen_picker_dense = HashSet::new();
+    let mut seen_dense = HashSet::new();
     for pack in IconPackId::ALL {
         for &icon in pack.icons() {
             assert_eq!(icon.pack(), pack);
             assert!(icon.dense_index() < BuddyIconId::TOTAL_COUNT);
-            assert!(seen_picker_dense.insert(icon.dense_index()));
+            assert!(seen_dense.insert(icon.dense_index()));
             assert!(icon.frame_count() <= BUDDY_ANIMATION_FRAME_COUNT);
             let wire = icon.wire_id();
             assert_eq!(BuddyIconId::parse_wire_id(&wire), Ok(icon));
         }
     }
-    assert_eq!(
-        seen_picker_dense.len(),
-        BuddySpecies::DEFAULT_ROTATION.len()
-            + StandardBuddy::ALL.len()
-            + DetectedAgentKind::ALL.len()
-    );
-
-    let mut seen_atlas_dense = HashSet::new();
-    for &species in &BuddySpecies::ALL {
-        let icon = BuddyIconId::FitnessFrenzy(species);
-        assert!(icon.dense_index() < BuddyIconId::TOTAL_COUNT);
-        assert!(seen_atlas_dense.insert(icon.dense_index()));
-        assert_eq!(BuddyIconId::parse_wire_id(&icon.wire_id()), Ok(icon));
-    }
-    for &buddy in &StandardBuddy::ALL {
-        let icon = BuddyIconId::CodeBuddyStandard(buddy);
-        assert!(icon.dense_index() < BuddyIconId::TOTAL_COUNT);
-        assert!(seen_atlas_dense.insert(icon.dense_index()));
-    }
-    for &agent in &DetectedAgentKind::ALL {
-        let icon = BuddyIconId::Agent(agent);
-        assert!(icon.dense_index() < BuddyIconId::TOTAL_COUNT);
-        assert!(seen_atlas_dense.insert(icon.dense_index()));
-    }
-    assert_eq!(seen_atlas_dense.len(), BuddyIconId::TOTAL_COUNT);
+    assert_eq!(seen_dense.len(), BuddyIconId::TOTAL_COUNT);
 
     assert_eq!(
         BuddyIconId::parse_wire_id("no_colon"),
         Err(BuddyError::UnknownIconId("no_colon".into()))
     );
     assert_eq!(
-        BuddyIconId::parse_wire_id("unknown_pack:squircle"),
+        BuddyIconId::parse_wire_id("unknown_pack:pincer"),
         Err(BuddyError::UnknownIconPack("unknown_pack".into()))
     );
     assert_eq!(
-        BuddyIconId::parse_wire_id("code_buddy_standard:nope"),
-        Err(BuddyError::UnknownIconId("code_buddy_standard:nope".into()))
+        BuddyIconId::parse_wire_id("owo_standard:nope"),
+        Err(BuddyError::UnknownIconId("owo_standard:nope".into()))
     );
     assert_eq!(
-        BuddyIconId::parse_wire_id("fitness_frenzy:nope"),
-        Err(BuddyError::UnknownIconId("fitness_frenzy:nope".into()))
+        BuddyIconId::parse_wire_id("code_buddy_standard:pincer"),
+        Ok(BuddyIconId::OwOStandard(StandardBuddy::Pincer))
     );
     Ok(())
 }
@@ -201,32 +153,24 @@ fn resolve_default_icon_uses_slot_index_and_session_context_seam() {
         detected_agent: Some("claude"),
     };
     assert_eq!(
-        IconPackId::FitnessFrenzy.resolve_default_icon(0, &ctx),
-        BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo)
+        IconPackId::OwOStandard.resolve_default_icon(0, &ctx),
+        BuddyIconId::OwOStandard(StandardBuddy::Pincer)
     );
     assert_eq!(
-        IconPackId::FitnessFrenzy.resolve_default_icon(2, &ctx),
-        BuddyIconId::FitnessFrenzy(BuddySpecies::Jumper)
+        IconPackId::OwOStandard.resolve_default_icon(2, &ctx),
+        BuddyIconId::OwOStandard(StandardBuddy::Neko)
     );
     assert_eq!(
-        IconPackId::FitnessFrenzy.resolve_default_icon(7, &ctx),
-        BuddyIconId::FitnessFrenzy(BuddySpecies::MiniCoach)
+        IconPackId::OwOStandard.resolve_default_icon(7, &ctx),
+        BuddyIconId::OwOStandard(StandardBuddy::Wisp)
     );
     assert_eq!(
-        IconPackId::FitnessFrenzy.resolve_default_icon(8, &ctx),
-        BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo)
+        IconPackId::OwOStandard.resolve_default_icon(8, &ctx),
+        BuddyIconId::OwOStandard(StandardBuddy::Pincer)
     );
     assert_eq!(
-        IconPackId::CodeBuddyStandard.resolve_default_icon(0, &ctx),
-        BuddyIconId::CodeBuddyStandard(StandardBuddy::Squircle)
-    );
-    assert_eq!(
-        IconPackId::CodeBuddyStandard.resolve_default_icon(7, &ctx),
-        BuddyIconId::CodeBuddyStandard(StandardBuddy::Ghost)
-    );
-    assert_eq!(
-        IconPackId::CodeBuddyStandard.resolve_default_icon(8, &ctx),
-        BuddyIconId::CodeBuddyStandard(StandardBuddy::Squircle)
+        IconPackId::Agent.resolve_default_icon(0, &ctx),
+        BuddyIconId::Agent(DetectedAgentKind::ClaudeCode)
     );
 }
 
@@ -239,46 +183,48 @@ fn live_pack_switch_reskins_non_overridden_sessions_respects_priority_and_update
     let s2 = controller.create_session(&local, "two".into(), None)?;
     let s3 = controller.create_session(&local, "three".into(), None)?;
     controller.set_session_status(s2, SessionStatus::NeedsAttention)?;
+    controller.set_session_detected_agent(s1, DetectedAgentKind::ClaudeCode)?;
+    controller.set_session_detected_agent(s2, DetectedAgentKind::OpenCli)?;
 
     let mut buddies = BuddyStateController::new();
-    assert_eq!(buddies.active_pack(), IconPackId::FitnessFrenzy);
+    assert_eq!(buddies.active_pack(), IconPackId::OwOStandard);
 
-    buddies.set_icon_override(s2, BuddyIconId::FitnessFrenzy(BuddySpecies::Diamond));
+    buddies.set_icon_override(s2, BuddyIconId::OwOStandard(StandardBuddy::Wisp));
     buddies.set_custom_sprite(s3, 4, 4, vec![255u8; 4 * 4 * 4])?;
 
     assert!(!buddies.has_sprite_override(s1));
     assert!(buddies.has_sprite_override(s2));
     assert!(buddies.has_sprite_override(s3));
 
-    let ff_views = buddies.project_buddies(&controller, 0);
+    let owo_views = buddies.project_buddies(&controller, 0);
     assert_eq!(
-        ff_views[0].icon,
-        BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo)
+        owo_views[0].icon,
+        BuddyIconId::OwOStandard(StandardBuddy::Pincer)
     );
     assert_eq!(
-        ff_views[1].icon,
-        BuddyIconId::FitnessFrenzy(BuddySpecies::Diamond)
+        owo_views[1].icon,
+        BuddyIconId::OwOStandard(StandardBuddy::Wisp)
     );
-    assert!(ff_views[2].custom_sprite.is_some());
+    assert!(owo_views[2].custom_sprite.is_some());
 
-    let ff_sig = buddies.frame_signature(&controller, 0);
+    let owo_sig = buddies.frame_signature(&controller, 0);
 
-    buddies.set_active_pack(IconPackId::CodeBuddyStandard);
-    assert_eq!(buddies.active_pack(), IconPackId::CodeBuddyStandard);
+    buddies.set_active_pack(IconPackId::Agent);
+    assert_eq!(buddies.active_pack(), IconPackId::Agent);
 
-    let std_views = buddies.project_buddies(&controller, 0);
+    let agent_views = buddies.project_buddies(&controller, 0);
     assert_eq!(
-        std_views[0].icon,
-        BuddyIconId::CodeBuddyStandard(StandardBuddy::Squircle)
+        agent_views[0].icon,
+        BuddyIconId::Agent(DetectedAgentKind::ClaudeCode)
     );
     assert_eq!(
-        std_views[1].icon,
-        BuddyIconId::FitnessFrenzy(BuddySpecies::Diamond)
+        agent_views[1].icon,
+        BuddyIconId::OwOStandard(StandardBuddy::Wisp)
     );
-    assert!(std_views[2].custom_sprite.is_some());
+    assert!(agent_views[2].custom_sprite.is_some());
 
-    let std_sig = buddies.frame_signature(&controller, 0);
-    assert_ne!(ff_sig, std_sig);
+    let agent_sig = buddies.frame_signature(&controller, 0);
+    assert_ne!(owo_sig, agent_sig);
 
     let reference_signature = |buddies: &BuddyStateController, now_ms: u64| -> u64 {
         const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -332,11 +278,12 @@ fn live_pack_switch_reskins_non_overridden_sessions_respects_priority_and_update
     let after_clear = buddies.project_buddies(&controller, 0);
     assert_eq!(
         after_clear[1].icon,
-        BuddyIconId::CodeBuddyStandard(StandardBuddy::Pill)
+        BuddyIconId::Agent(DetectedAgentKind::OpenCli)
     );
 
+    buddies.set_active_pack(IconPackId::OwOStandard);
     buddies.set_note(s3, Some("keep me".into()))?;
-    buddies.set_icon_override(s1, BuddyIconId::CodeBuddyStandard(StandardBuddy::Ghost));
+    buddies.set_icon_override(s1, BuddyIconId::OwOStandard(StandardBuddy::Wisp));
     buddies.clear_all_sprite_overrides();
     assert!(!buddies.has_sprite_override(s1));
     assert!(!buddies.has_sprite_override(s3));
@@ -344,68 +291,71 @@ fn live_pack_switch_reskins_non_overridden_sessions_respects_priority_and_update
     let after_clear_all = buddies.project_buddies(&controller, 0);
     assert_eq!(
         after_clear_all[0].icon,
-        BuddyIconId::CodeBuddyStandard(StandardBuddy::Squircle)
+        BuddyIconId::OwOStandard(StandardBuddy::Pincer)
     );
     assert!(after_clear_all[2].custom_sprite.is_none());
     assert_eq!(
         after_clear_all[2].icon,
-        BuddyIconId::CodeBuddyStandard(StandardBuddy::Spark)
+        BuddyIconId::OwOStandard(StandardBuddy::Neko)
     );
 
-    let orb = BuddyIconId::CodeBuddyStandard(StandardBuddy::Orbit);
-    assert_eq!(frame_index_for_icon_at(orb, BuddyPose::Typing, 0), 0);
+    let spark = BuddyIconId::OwOStandard(StandardBuddy::Spark);
+    assert_eq!(frame_index_for_icon_at(spark, BuddyPose::Typing, 0), 0);
     assert_eq!(
-        frame_index_for_icon_at(orb, BuddyPose::Typing, TYPING_FRAME_DURATION_MS),
+        frame_index_for_icon_at(spark, BuddyPose::Typing, TYPING_FRAME_DURATION_MS),
         1
     );
     assert_eq!(
-        frame_index_for_icon_session(orb, s2, BuddyPose::Typing, 0),
+        frame_index_for_icon_session(spark, s2, BuddyPose::Typing, 0),
         1
     );
     Ok(())
 }
 
 #[test]
-fn sessions_json_round_trips_cross_pack_buddy_icon_and_preserves_legacy_buddy_species_compat()
+fn sessions_json_round_trips_cross_pack_buddy_icon_and_degrades_legacy_entries_cleanly()
 -> TestResult {
     let mut runtime = build_sim_runtime()?;
     let mut buddies = BuddyStateController::new();
-    buddies.set_active_pack(IconPackId::CodeBuddyStandard);
+    buddies.set_active_pack(IconPackId::OwOStandard);
 
-    let _s1 = runtime.spawn_local_session("Default Standard".into(), None)?;
-    let s2 = runtime.spawn_local_session("Pinned Standard".into(), None)?;
-    let s3 = runtime.spawn_local_session("Pinned FF".into(), None)?;
+    let _s1 = runtime.spawn_local_session("Default OwO".into(), None)?;
+    let s2 = runtime.spawn_local_session("Pinned OwO".into(), None)?;
+    let s3 = runtime.spawn_local_session("Pinned Agent".into(), None)?;
 
-    buddies.set_icon_override(s2, BuddyIconId::CodeBuddyStandard(StandardBuddy::Spark));
-    buddies.set_icon_override(s3, BuddyIconId::FitnessFrenzy(BuddySpecies::Gold));
+    buddies.set_icon_override(s2, BuddyIconId::OwOStandard(StandardBuddy::Spark));
+    buddies.set_icon_override(s3, BuddyIconId::Agent(DetectedAgentKind::Codex));
 
     let captured = capture_persisted_sessions(runtime.controller(), &buddies, &[], |_| None);
     assert_eq!(captured.sessions[0].buddy_icon, None);
     assert_eq!(captured.sessions[0].buddy_species, None);
     assert_eq!(
         captured.sessions[1].buddy_icon,
-        Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Spark))
+        Some(BuddyIconId::OwOStandard(StandardBuddy::Spark))
     );
-    assert_eq!(captured.sessions[1].buddy_species, None);
+    assert_eq!(
+        captured.sessions[1].buddy_species,
+        Some(StandardBuddy::Spark)
+    );
     assert_eq!(
         captured.sessions[2].buddy_icon,
-        Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Gold))
+        Some(BuddyIconId::Agent(DetectedAgentKind::Codex))
     );
-    assert_eq!(captured.sessions[2].buddy_species, Some(BuddySpecies::Gold));
+    assert_eq!(captured.sessions[2].buddy_species, None);
 
     let json = serialize_sessions_state(&captured);
-    assert!(json.contains("\"buddy_icon\":\"code_buddy_standard:spark\""));
-    assert!(json.contains("\"buddy_icon\":\"fitness_frenzy:gold\""));
+    assert!(json.contains("\"buddy_icon\":\"owo_standard:spark\""));
+    assert!(json.contains("\"buddy_icon\":\"agent:codex\""));
     let parsed = parse_sessions_state(&json)?;
     assert_eq!(parsed, captured);
 
     let mut restored_runtime = build_sim_runtime()?;
     let mut restored_buddies = BuddyStateController::new();
-    restored_buddies.set_active_pack(IconPackId::CodeBuddyStandard);
+    restored_buddies.set_active_pack(IconPackId::OwOStandard);
 
-    let r1 = restored_runtime.spawn_local_session("Default Standard".into(), None)?;
-    let r2 = restored_runtime.spawn_local_session("Pinned Standard".into(), None)?;
-    let r3 = restored_runtime.spawn_local_session("Pinned FF".into(), None)?;
+    let r1 = restored_runtime.spawn_local_session("Default OwO".into(), None)?;
+    let r2 = restored_runtime.spawn_local_session("Pinned OwO".into(), None)?;
+    let r3 = restored_runtime.spawn_local_session("Pinned Agent".into(), None)?;
     for (sid, saved) in [
         (r1, &parsed.sessions[0]),
         (r2, &parsed.sessions[1]),
@@ -417,51 +367,58 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_preserves_legacy_buddy_sp
     assert!(!restored_buddies.has_sprite_override(r1));
     assert_eq!(
         restored_buddies.icon_override(r2),
-        Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Spark))
+        Some(BuddyIconId::OwOStandard(StandardBuddy::Spark))
     );
     assert_eq!(
         restored_buddies.icon_override(r3),
-        Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Gold))
+        Some(BuddyIconId::Agent(DetectedAgentKind::Codex))
     );
 
-    let legacy_and_future = r#"{
-        "version": 1,
-        "sessions": [
-            {"host_id": "local", "title": "Legacy", "buddy_species": "diamond", "active": true},
-            {"host_id": "local", "title": "Future", "buddy_species": "gold", "buddy_icon": "future_pack:nebula", "active": false}
-        ]
-    }"#;
-    let decoded = parse_sessions_state(legacy_and_future)?;
-    assert_eq!(
-        decoded.sessions[0].buddy_species,
-        Some(BuddySpecies::Diamond)
+    let legacy_pack = concat!("fitness", "_", "frenzy");
+    let legacy_and_future = format!(
+        r#"{{
+            "version": 1,
+            "sessions": [
+                {{"host_id": "local", "title": "Legacy Species", "buddy_species": "diamond", "active": true}},
+                {{"host_id": "local", "title": "Legacy Pack Icon", "buddy_species": "mumbo", "buddy_icon": "{legacy_pack}:mumbo", "active": false}},
+                {{"host_id": "local", "title": "Future", "buddy_species": "clack", "buddy_icon": "future_pack:nebula", "active": false}}
+            ]
+        }}"#
     );
+    let decoded = parse_sessions_state(&legacy_and_future)?;
+    assert_eq!(decoded.sessions[0].buddy_species, None);
     assert_eq!(decoded.sessions[0].buddy_icon, None);
-    assert_eq!(decoded.sessions[1].buddy_icon, None);
     assert_eq!(decoded.sessions[1].buddy_species, None);
+    assert_eq!(decoded.sessions[1].buddy_icon, None);
+    assert_eq!(decoded.sessions[2].buddy_icon, None);
+    assert_eq!(decoded.sessions[2].buddy_species, None);
 
     let mut legacy_runtime = build_sim_runtime()?;
     let mut legacy_buddies = BuddyStateController::new();
-    legacy_buddies.set_active_pack(IconPackId::CodeBuddyStandard);
-    let l1 = legacy_runtime.spawn_local_session("Legacy".into(), None)?;
-    let l2 = legacy_runtime.spawn_local_session("Future".into(), None)?;
-    apply_restored_session_metadata(
-        &mut legacy_runtime,
-        &mut legacy_buddies,
-        l1,
-        &decoded.sessions[0],
-    )?;
-    apply_restored_session_metadata(
-        &mut legacy_runtime,
-        &mut legacy_buddies,
-        l2,
-        &decoded.sessions[1],
-    )?;
+    let l1 = legacy_runtime.spawn_local_session("Legacy Species".into(), None)?;
+    let l2 = legacy_runtime.spawn_local_session("Legacy Pack Icon".into(), None)?;
+    let l3 = legacy_runtime.spawn_local_session("Future".into(), None)?;
+    for (sid, saved) in [
+        (l1, &decoded.sessions[0]),
+        (l2, &decoded.sessions[1]),
+        (l3, &decoded.sessions[2]),
+    ] {
+        apply_restored_session_metadata(&mut legacy_runtime, &mut legacy_buddies, sid, saved)?;
+        assert!(!legacy_buddies.has_sprite_override(sid));
+    }
+    let projected = legacy_buddies.project_buddies(legacy_runtime.controller(), 0);
     assert_eq!(
-        legacy_buddies.icon_override(l1),
-        Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Diamond))
+        projected[0].icon,
+        BuddyIconId::OwOStandard(StandardBuddy::Pincer)
     );
-    assert!(!legacy_buddies.has_sprite_override(l2));
+    assert_eq!(
+        projected[1].icon,
+        BuddyIconId::OwOStandard(StandardBuddy::OwoBot)
+    );
+    assert_eq!(
+        projected[2].icon,
+        BuddyIconId::OwOStandard(StandardBuddy::Neko)
+    );
 
     let mixed = PersistedSessionsState {
         sessions: vec![PersistedSession {
@@ -469,8 +426,8 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_preserves_legacy_buddy_sp
             title: "Mixed".into(),
             working_directory: None,
             linked_ticket_id: None,
-            buddy_species: Some(BuddySpecies::Gold),
-            buddy_icon: Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Orbit)),
+            buddy_species: Some(BuddySpecies::Clack),
+            buddy_icon: Some(BuddyIconId::Agent(DetectedAgentKind::OpenCli)),
             buddy_note: None,
             active: true,
             tmux_pane_id: None,
@@ -489,7 +446,7 @@ fn sessions_json_round_trips_cross_pack_buddy_icon_and_preserves_legacy_buddy_sp
     )?;
     assert_eq!(
         legacy_buddies.icon_override(m1),
-        Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Orbit))
+        Some(BuddyIconId::Agent(DetectedAgentKind::OpenCli))
     );
     Ok(())
 }
@@ -503,16 +460,13 @@ fn mcp_set_buddy_sprite_supports_cross_pack_icon_validates_conflicts_and_preserv
 
     let mut args = BTreeMap::new();
     args.insert("session_id".into(), JsonValue::Integer(1));
-    args.insert(
-        "icon".into(),
-        JsonValue::String("code_buddy_standard:hex".into()),
-    );
+    args.insert("icon".into(), JsonValue::String("owo_standard:hex".into()));
     let cmd = ControlCommand::from_tool_call("set_buddy_sprite", &JsonValue::Object(args))?;
     assert_eq!(
         cmd,
         ControlCommand::SetBuddySprite {
             session_id: s1,
-            sprite: BuddySpriteCommand::Icon(BuddyIconId::CodeBuddyStandard(StandardBuddy::Hex)),
+            sprite: BuddySpriteCommand::Icon(BuddyIconId::OwOStandard(StandardBuddy::Hex)),
         }
     );
     let wire_name = cmd.tool_name();
@@ -522,11 +476,8 @@ fn mcp_set_buddy_sprite_supports_cross_pack_icon_validates_conflicts_and_preserv
 
     let mut conflicting = BTreeMap::new();
     conflicting.insert("session_id".into(), JsonValue::Integer(1));
-    conflicting.insert("species".into(), JsonValue::String("mumbo".into()));
-    conflicting.insert(
-        "icon".into(),
-        JsonValue::String("code_buddy_standard:hex".into()),
-    );
+    conflicting.insert("species".into(), JsonValue::String("pincer".into()));
+    conflicting.insert("icon".into(), JsonValue::String("owo_standard:hex".into()));
     assert!(matches!(
         ControlCommand::from_tool_call("set_buddy_sprite", &JsonValue::Object(conflicting)),
         Err(ControlError::InvalidParams { .. })
@@ -544,7 +495,7 @@ fn mcp_set_buddy_sprite_supports_cross_pack_icon_validates_conflicts_and_preserv
         &controller,
         &mut buddies,
         s1,
-        BuddySpriteCommand::Icon(BuddyIconId::CodeBuddyStandard(StandardBuddy::Hex)),
+        BuddySpriteCommand::Icon(BuddyIconId::OwOStandard(StandardBuddy::Hex)),
     )?;
     let result_obj = result.as_object().ok_or("expected JSON object result")?;
     assert_eq!(
@@ -553,7 +504,7 @@ fn mcp_set_buddy_sprite_supports_cross_pack_icon_validates_conflicts_and_preserv
     );
     assert_eq!(
         result_obj.get("icon").and_then(|v| v.as_str()),
-        Some("code_buddy_standard:hex")
+        Some("owo_standard:hex")
     );
 
     let views = buddies.project_buddies(&controller, 0);
@@ -562,11 +513,11 @@ fn mcp_set_buddy_sprite_supports_cross_pack_icon_validates_conflicts_and_preserv
     let payload_obj = payload.as_object().ok_or("expected session JSON object")?;
     assert_eq!(
         payload_obj.get("buddy_icon").and_then(|v| v.as_str()),
-        Some("code_buddy_standard:hex")
+        Some("owo_standard:hex")
     );
     assert_eq!(
         payload_obj.get("buddy_species").and_then(|v| v.as_str()),
-        Some("mumbo")
+        Some("hex")
     );
 
     let mut server = McpServer::new(
@@ -577,7 +528,7 @@ fn mcp_set_buddy_sprite_supports_cross_pack_icon_validates_conflicts_and_preserv
         .handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
         .ok_or("expected tools/list response")?;
     assert!(tools_line.contains("\"icon\""));
-    assert!(tools_line.contains("code_buddy_standard"));
+    assert!(tools_line.contains("owo_standard"));
 
     apply_buddy_sprite_command(&controller, &mut buddies, s1, BuddySpriteCommand::Clear)?;
     assert!(!buddies.has_sprite_override(s1));

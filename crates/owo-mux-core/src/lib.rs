@@ -83,7 +83,6 @@ pub use buddies::{
     MAX_PILL_LABEL_CHARS, SNOOZING_FRAME_DURATION_MS, TYPING_FRAME_DURATION_MS,
     WAVING_FRAME_DURATION_MS, compact_pill_label, frame_index_at, frame_index_for_icon_at,
     frame_index_for_icon_session, frame_index_for_session, parse_species_name, pose_for_status,
-    species_index,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use control::SimControlServer;
@@ -99,18 +98,17 @@ pub use control::{
     MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer,
     NotificationSettingsUpdate, PopoverAction, RegisteredWasmPanel, ScreenshotWindow,
     SettingsStateSnapshot, StatusBarSettingsUpdate, TicketsStateSnapshot, ToastActionRequest,
-    UiHeartbeat,
-    UiNavigationTarget, UiStateSnapshot, WindowsStateSnapshot, apply_buddy_note_command,
-    apply_buddy_sprite_command, apply_layout_to_runtime, artifact_kind_wire_name, current_epoch_ms,
-    decode_control_health_response, decode_control_socket_response,
-    default_app_control_socket_path, detect_layout_preset, encode_control_ctl_request,
-    encode_control_health_request, encode_control_socket_request, evaluate_ui_heartbeat,
-    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
-    execute_set_theme, handle_control_socket_line, handle_control_socket_line_with_health,
-    handle_removed_keep_alive_popover, jsonrpc_error_line, parse_ambient_or_custom_arg,
-    parse_ambient_preset_arg, parse_attention_color_spec, parse_default_sidebar_mode_arg,
-    parse_mcp_config, parse_one_based_index_str, parse_panel_slot, parse_right_drawer_tab_arg,
-    parse_session_id_str, parse_session_status, parse_sidebar_mode_arg,
+    UiHeartbeat, UiNavigationTarget, UiStateSnapshot, WindowsStateSnapshot,
+    apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
+    artifact_kind_wire_name, current_epoch_ms, decode_control_health_response,
+    decode_control_socket_response, default_app_control_socket_path, detect_layout_preset,
+    encode_control_ctl_request, encode_control_health_request, encode_control_socket_request,
+    evaluate_ui_heartbeat, execute_get_session_status, execute_list_sessions,
+    execute_read_terminal, execute_send_keys, execute_set_theme, handle_control_socket_line,
+    handle_control_socket_line_with_health, handle_removed_keep_alive_popover, jsonrpc_error_line,
+    parse_ambient_or_custom_arg, parse_ambient_preset_arg, parse_attention_color_spec,
+    parse_default_sidebar_mode_arg, parse_mcp_config, parse_one_based_index_str, parse_panel_slot,
+    parse_right_drawer_tab_arg, parse_session_id_str, parse_session_status, parse_sidebar_mode_arg,
     parse_terminal_font_size_f64, parse_terminal_key_name, parse_theme_or_custom_palette_arg,
     parse_ticket_filter, parse_ticket_state, parse_toast_action_arg,
     parse_toast_auto_dismiss_secs_f64, resolve_target_session_id, serialize_ambients_list_payload,
@@ -119,17 +117,18 @@ pub use control::{
     serialize_cycle_result, serialize_dismiss_toasts_payload, serialize_dispatch_launcher_payload,
     serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
     serialize_navigate_ui_payload, serialize_palettes_list_payload, serialize_panels_payload,
-    serialize_send_toast_payload, serialize_session_payload, serialize_settings_state_payload, serialize_tickets_payload,
-    serialize_tickets_state_payload, serialize_ui_state_payload, serialize_windows_state_payload,
-    session_id_to_json, tool_tier_by_name, validate_unix_socket_path, validate_wasm_panel_id,
+    serialize_send_toast_payload, serialize_session_payload, serialize_settings_state_payload,
+    serialize_tickets_payload, serialize_tickets_state_payload, serialize_ui_state_payload,
+    serialize_windows_state_payload, session_id_to_json, tool_tier_by_name,
+    validate_unix_socket_path, validate_wasm_panel_id,
 };
 pub use controller::CockpitController;
 pub use domain::{
     Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies,
     CONTEXT_USAGE_HIGH_THRESHOLD_PERCENT, CONTEXT_USAGE_MODERATE_THRESHOLD_PERCENT,
-    ContextUsageLevel, Host, HostId, HostKind, KeepAliveState, PETS_SHEET_FRAME_COUNT, Panel,
-    PanelId, PanelSlot, ROBOT_SHEET_FRAME_COUNT, RightDrawerTab, Session, SessionId, SessionStatus,
-    SessionTelemetry, Ticket, TicketId, TicketState,
+    ContextUsageLevel, Host, HostId, HostKind, KeepAliveState, Panel, PanelId, PanelSlot,
+    RightDrawerTab, Session, SessionId, SessionStatus, SessionTelemetry, Ticket, TicketId,
+    TicketState,
 };
 pub use error::CoreError;
 pub use host_config::{
@@ -252,10 +251,9 @@ pub use system_metrics::{
     classify_status_bar_context_tone, classify_status_bar_pace_tone, classify_status_bar_plan_tone,
     compute_cpu_metrics, format_bytes, format_duration_compact, format_status_bar_pace,
     load_usage_cache_from_home, normalize_plan_percent, parse_collected_metrics_output,
-    parse_collected_usage_output,
-    parse_cpu_ticks, parse_df_storage, parse_linux_meminfo, parse_macos_memory,
-    parse_macos_swap_usage, parse_ps_memory_by_process, parse_top_cpu_usage, parse_usage_tsv,
-    project_status_bar, usage_cache_candidate_paths, usage_percent,
+    parse_collected_usage_output, parse_cpu_ticks, parse_df_storage, parse_linux_meminfo,
+    parse_macos_memory, parse_macos_swap_usage, parse_ps_memory_by_process, parse_top_cpu_usage,
+    parse_usage_tsv, project_status_bar, usage_cache_candidate_paths, usage_percent,
 };
 pub use telemetry::{
     FOOTER_TELEMETRY_TAIL_ROWS, FooterScanResult, TELEMETRY_POLL_INTERVAL_MS,

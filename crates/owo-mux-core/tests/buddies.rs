@@ -5,7 +5,7 @@ use owo_mux_core::{
     MAX_PILL_LABEL_CHARS, SNOOZING_FRAME_DURATION_MS, SessionId, SessionStatus,
     TYPING_FRAME_DURATION_MS, Ticket, TicketId, TicketState, WAVING_FRAME_DURATION_MS,
     compact_pill_label, frame_index_at, frame_index_for_session, parse_species_name,
-    pose_for_status, species_index,
+    pose_for_status,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -29,9 +29,9 @@ fn maps_every_session_status_to_its_expected_buddy_pose() {
 }
 
 #[test]
-fn animation_frame_boundaries_advance_deterministically_for_eight_and_seven_frame_sheets() {
+fn animation_frame_boundaries_advance_deterministically_for_eight_frame_owo_sheets() {
     assert_eq!(BUDDY_ANIMATION_FRAME_COUNT, 8);
-    assert_eq!(BUDDY_SPRITE_GRID_SIZE, 32);
+    assert_eq!(BUDDY_SPRITE_GRID_SIZE, 16);
     assert_eq!(TYPING_FRAME_DURATION_MS, 125);
     assert_eq!(WAVING_FRAME_DURATION_MS, 125);
     assert_eq!(SNOOZING_FRAME_DURATION_MS, 500);
@@ -45,37 +45,26 @@ fn animation_frame_boundaries_advance_deterministically_for_eight_and_seven_fram
     ];
 
     for (pose, duration_ms) in cases {
-        assert_eq!(BuddySpecies::Mumbo.frame_count(), 8);
-        assert_eq!(frame_index_at(BuddySpecies::Mumbo, pose, 0), 0);
+        assert_eq!(BuddySpecies::Pincer.frame_count(), 8);
+        assert_eq!(frame_index_at(BuddySpecies::Pincer, pose, 0), 0);
         assert_eq!(
-            frame_index_at(BuddySpecies::Mumbo, pose, duration_ms - 1),
+            frame_index_at(BuddySpecies::Pincer, pose, duration_ms - 1),
             0
         );
-        assert_eq!(frame_index_at(BuddySpecies::Mumbo, pose, duration_ms), 1);
+        assert_eq!(frame_index_at(BuddySpecies::Pincer, pose, duration_ms), 1);
         assert_eq!(
-            frame_index_at(BuddySpecies::Mumbo, pose, duration_ms * 8 - 1),
+            frame_index_at(BuddySpecies::Pincer, pose, duration_ms * 8 - 1),
             7
         );
         assert_eq!(
             frame_index_at(
-                BuddySpecies::Mumbo,
+                BuddySpecies::Pincer,
                 pose,
                 duration_ms * BUDDY_ANIMATION_FRAME_COUNT as u64
             ),
             0
         );
-        assert!(frame_index_at(BuddySpecies::Mumbo, pose, u64::MAX) < BUDDY_ANIMATION_FRAME_COUNT);
-
-        assert_eq!(BuddySpecies::LilCoach.frame_count(), 7);
-        assert_eq!(
-            frame_index_at(BuddySpecies::LilCoach, pose, duration_ms * 7 - 1),
-            6
-        );
-        assert_eq!(
-            frame_index_at(BuddySpecies::LilCoach, pose, duration_ms * 7),
-            0
-        );
-        assert!(frame_index_at(BuddySpecies::LilCoach, pose, u64::MAX) < 7);
+        assert!(frame_index_at(BuddySpecies::Pincer, pose, u64::MAX) < BUDDY_ANIMATION_FRAME_COUNT);
     }
 }
 
@@ -87,20 +76,20 @@ fn session_frame_stagger_uses_whole_frames_without_mid_frame_repaint_churn() {
     let session_8 = SessionId::new(8);
 
     assert_eq!(
-        frame_index_for_session(BuddySpecies::Mumbo, session_1, BuddyPose::Typing, 0),
+        frame_index_for_session(BuddySpecies::Pincer, session_1, BuddyPose::Typing, 0),
         0
     );
     assert_eq!(
-        frame_index_for_session(BuddySpecies::Mumbo, session_2, BuddyPose::Typing, 0),
+        frame_index_for_session(BuddySpecies::Pincer, session_2, BuddyPose::Typing, 0),
         1
     );
     assert_eq!(
-        frame_index_for_session(BuddySpecies::Mumbo, session_3, BuddyPose::Typing, 0),
+        frame_index_for_session(BuddySpecies::Pincer, session_3, BuddyPose::Typing, 0),
         2
     );
     assert_eq!(
         frame_index_for_session(
-            BuddySpecies::Mumbo,
+            BuddySpecies::Pincer,
             session_2,
             BuddyPose::Typing,
             TYPING_FRAME_DURATION_MS - 1
@@ -109,7 +98,7 @@ fn session_frame_stagger_uses_whole_frames_without_mid_frame_repaint_churn() {
     );
     assert_eq!(
         frame_index_for_session(
-            BuddySpecies::Mumbo,
+            BuddySpecies::Pincer,
             session_2,
             BuddyPose::Typing,
             TYPING_FRAME_DURATION_MS
@@ -118,20 +107,16 @@ fn session_frame_stagger_uses_whole_frames_without_mid_frame_repaint_churn() {
     );
 
     assert_eq!(
-        frame_index_for_session(BuddySpecies::LilCoach, session_8, BuddyPose::Typing, 0),
-        0
-    );
-    assert_eq!(
-        frame_index_for_session(BuddySpecies::Mumbo, session_8, BuddyPose::Typing, 0),
+        frame_index_for_session(BuddySpecies::Pincer, session_8, BuddyPose::Typing, 0),
         7
     );
     assert!(
         frame_index_for_session(
-            BuddySpecies::LilCoach,
+            BuddySpecies::Wisp,
             SessionId::new(0),
             BuddyPose::Alarmed,
             u64::MAX
-        ) < BuddySpecies::LilCoach.frame_count()
+        ) < BuddySpecies::Wisp.frame_count()
     );
 }
 
@@ -175,59 +160,41 @@ fn compact_pill_label_prefers_linked_ticket_then_project_folder_then_session_tit
 }
 
 #[test]
-fn species_parser_handles_fitness_frenzy_names_aliases_legacy_names_and_rejects_unknown() {
+fn species_parser_handles_owo_standard_names_aliases_and_rejects_unknown() {
     for (idx, species) in BuddySpecies::ALL.iter().enumerate() {
-        assert_eq!(species_index(*species), idx);
+        assert_eq!(species.index(), idx);
         assert_eq!(parse_species_name(species.slug()), Ok(*species));
         assert_eq!(parse_species_name(species.label()), Ok(*species));
     }
 
     assert_eq!(
-        BuddySpecies::DEFAULT_ROTATION,
+        BuddySpecies::ALL,
         [
-            BuddySpecies::Mumbo,
-            BuddySpecies::Crypto,
-            BuddySpecies::Jumper,
-            BuddySpecies::Shiney,
-            BuddySpecies::MrMelts,
-            BuddySpecies::Cake,
-            BuddySpecies::Caky3,
-            BuddySpecies::MiniCoach,
+            BuddySpecies::Pincer,
+            BuddySpecies::OwoBot,
+            BuddySpecies::Neko,
+            BuddySpecies::Clack,
+            BuddySpecies::Pip,
+            BuddySpecies::Hex,
+            BuddySpecies::Spark,
+            BuddySpecies::Wisp,
         ]
     );
-    assert_eq!(BuddySpecies::ALL.len(), 13);
-    assert_eq!(BuddySpecies::from_sequence(0), BuddySpecies::Mumbo);
-    assert_eq!(BuddySpecies::from_sequence(1), BuddySpecies::Crypto);
-    assert_eq!(BuddySpecies::from_sequence(2), BuddySpecies::Jumper);
-    assert_eq!(BuddySpecies::from_sequence(7), BuddySpecies::MiniCoach);
-    assert_eq!(BuddySpecies::from_sequence(8), BuddySpecies::Mumbo);
+    assert_eq!(BuddySpecies::ALL.len(), 8);
+    assert_eq!(BuddySpecies::from_sequence(0), BuddySpecies::Pincer);
+    assert_eq!(BuddySpecies::from_sequence(1), BuddySpecies::OwoBot);
+    assert_eq!(BuddySpecies::from_sequence(2), BuddySpecies::Neko);
+    assert_eq!(BuddySpecies::from_sequence(7), BuddySpecies::Wisp);
+    assert_eq!(BuddySpecies::from_sequence(8), BuddySpecies::Pincer);
 
-    assert_eq!(parse_species_name("penguin"), Ok(BuddySpecies::Mumbo));
-    assert_eq!(parse_species_name("alien"), Ok(BuddySpecies::Crypto));
-    assert_eq!(parse_species_name("robot"), Ok(BuddySpecies::LilCoach));
-    assert_eq!(parse_species_name("lil-coach"), Ok(BuddySpecies::LilCoach));
-    assert_eq!(parse_species_name("game"), Ok(BuddySpecies::Jumper));
-    assert_eq!(parse_species_name("coin"), Ok(BuddySpecies::Shiney));
-    assert_eq!(parse_species_name("Mr. Melts"), Ok(BuddySpecies::MrMelts));
-    assert_eq!(parse_species_name("cone"), Ok(BuddySpecies::MrMelts));
-    assert_eq!(parse_species_name("hbd"), Ok(BuddySpecies::Cake));
-    assert_eq!(parse_species_name("rs"), Ok(BuddySpecies::Caky3));
-    assert_eq!(
-        parse_species_name("mini-coach"),
-        Ok(BuddySpecies::MiniCoach)
-    );
-    assert_eq!(parse_species_name("bronze"), Ok(BuddySpecies::Bronze));
-    assert_eq!(parse_species_name("silver"), Ok(BuddySpecies::Silver));
-    assert_eq!(parse_species_name("gold"), Ok(BuddySpecies::Gold));
-    assert_eq!(parse_species_name("diamond"), Ok(BuddySpecies::Diamond));
-
-    assert_eq!(parse_species_name("red_panda"), Ok(BuddySpecies::Mumbo));
-    assert_eq!(parse_species_name("red-panda"), Ok(BuddySpecies::Mumbo));
-    assert_eq!(parse_species_name("cat"), Ok(BuddySpecies::Crypto));
-    assert_eq!(parse_species_name("frog"), Ok(BuddySpecies::LilCoach));
-    assert_eq!(parse_species_name("fox"), Ok(BuddySpecies::Jumper));
-    assert_eq!(parse_species_name("capybara"), Ok(BuddySpecies::Shiney));
-    assert_eq!(parse_species_name("owl"), Ok(BuddySpecies::MrMelts));
+    assert_eq!(parse_species_name("crab"), Ok(BuddySpecies::Pincer));
+    assert_eq!(parse_species_name("owo-bot"), Ok(BuddySpecies::OwoBot));
+    assert_eq!(parse_species_name("cat"), Ok(BuddySpecies::Neko));
+    assert_eq!(parse_species_name("keycap"), Ok(BuddySpecies::Clack));
+    assert_eq!(parse_species_name("frog"), Ok(BuddySpecies::Pip));
+    assert_eq!(parse_species_name("chip"), Ok(BuddySpecies::Hex));
+    assert_eq!(parse_species_name("axolotl"), Ok(BuddySpecies::Spark));
+    assert_eq!(parse_species_name("ghost"), Ok(BuddySpecies::Wisp));
 
     assert_eq!(
         parse_species_name("dragon"),
@@ -254,7 +221,7 @@ fn projects_live_status_transitions_active_focus_and_remote_lid_safe_badges() ->
     assert_eq!(views.len(), 2);
 
     assert_eq!(views[0].session_id, local_session);
-    assert_eq!(views[0].species, BuddySpecies::Mumbo);
+    assert_eq!(views[0].species, BuddySpecies::Pincer);
     assert_eq!(views[0].pose, BuddyPose::Waving);
     assert!(!views[0].is_active);
     assert!(views[0].unread_attention);
@@ -262,7 +229,7 @@ fn projects_live_status_transitions_active_focus_and_remote_lid_safe_badges() ->
     assert_eq!(views[0].lid_safe_badge, None);
 
     assert_eq!(views[1].session_id, remote_session);
-    assert_eq!(views[1].species, BuddySpecies::Crypto);
+    assert_eq!(views[1].species, BuddySpecies::OwoBot);
     assert_eq!(views[1].pose, BuddyPose::Alarmed);
     assert!(views[1].is_active);
     assert!(!views[1].unread_attention);
@@ -291,7 +258,7 @@ fn dispatched_ticket_buddy_note_strips_redundant_ticket_number_and_truncates() -
         id: ticket_id.clone(),
         number: 27,
         repository: "owo-workshop/owo-mux".into(),
-        title: "Build: Use actual Fitness Frenzy sprite pets & animations".into(),
+        title: "Build: Use clean-room OwO Standard pixel sprites & animations".into(),
         state: TicketState::Active,
         linked_session_id: None,
     }]);
@@ -300,7 +267,7 @@ fn dispatched_ticket_buddy_note_strips_redundant_ticket_number_and_truncates() -
     controller.link_session_to_ticket(
         session_id,
         ticket_id,
-        Some("#27 Build: Use actual Fitness Frenzy sprite pets & animations".into()),
+        Some("#27 Build: Use clean-room OwO Standard pixel sprites & animations".into()),
     )?;
 
     let buddy_controller = BuddyStateController::new();
@@ -326,11 +293,11 @@ fn buddy_overrides_validate_inputs_preserve_state_on_error_and_prune_closed_sess
 
     let mut buddy_controller = BuddyStateController::new();
 
-    buddy_controller.set_species_override(session_a, BuddySpecies::Diamond);
+    buddy_controller.set_species_override(session_a, BuddySpecies::Wisp);
     buddy_controller.set_note(session_a, Some("  reviewing PR  ".into()))?;
 
     let views = buddy_controller.project_buddies(&controller, 0);
-    assert_eq!(views[0].species, BuddySpecies::Diamond);
+    assert_eq!(views[0].species, BuddySpecies::Wisp);
     assert_eq!(views[0].note.as_deref(), Some("reviewing PR"));
 
     assert_eq!(
@@ -389,7 +356,7 @@ fn buddy_overrides_validate_inputs_preserve_state_on_error_and_prune_closed_sess
     );
     assert_eq!(
         buddy_controller.project_buddies(&controller, 0)[0].species,
-        BuddySpecies::Diamond
+        BuddySpecies::Wisp
     );
 
     buddy_controller.set_custom_sprite(
@@ -414,11 +381,11 @@ fn buddy_overrides_validate_inputs_preserve_state_on_error_and_prune_closed_sess
 
     buddy_controller.clear_sprite_override(session_a);
     let cleared = buddy_controller.project_buddies(&controller, 0);
-    assert_eq!(cleared[0].species, BuddySpecies::Mumbo);
+    assert_eq!(cleared[0].species, BuddySpecies::Pincer);
     assert!(cleared[0].custom_sprite.is_none());
 
-    buddy_controller.set_species_override(session_a, BuddySpecies::LilCoach);
-    buddy_controller.set_species_override(session_b, BuddySpecies::Jumper);
+    buddy_controller.set_species_override(session_a, BuddySpecies::Clack);
+    buddy_controller.set_species_override(session_b, BuddySpecies::Neko);
     controller.close_session(session_a)?;
     buddy_controller.prune_closed_sessions(controller.sessions());
     assert!(!buddy_controller.has_customization(session_a));
@@ -618,7 +585,7 @@ fn has_any_sprite_overrides_tracks_icon_and_custom_overrides_only() -> TestResul
     buddy_controller.set_note(s1, Some("just a note".into()))?;
     assert!(!buddy_controller.has_any_sprite_overrides());
 
-    buddy_controller.set_species_override(s1, BuddySpecies::Cake);
+    buddy_controller.set_species_override(s1, BuddySpecies::Spark);
     assert!(buddy_controller.has_any_sprite_overrides());
 
     buddy_controller.set_custom_sprite(s2, 4, 4, vec![255u8; 4 * 4 * 4])?;

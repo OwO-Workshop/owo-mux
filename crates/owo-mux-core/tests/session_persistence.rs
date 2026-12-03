@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use owo_mux_core::{
     BuddyIconId, BuddySpecies, BuddyStateController, CockpitRuntime, CoreError, Host, HostId,
     IconPackId, PersistedSession, PersistedSessionsState, SessionId, SessionPersistenceError,
-    SidebarMode, SimSessionBackend, SimTerminalBackend, StandardBuddy, TerminalSize, TicketId,
+    SidebarMode, SimSessionBackend, SimTerminalBackend, TerminalSize, TicketId,
     apply_restored_session_metadata, capture_persisted_sessions, clear_dismissed_remote_pane,
     default_sessions_state_path, is_remote_pane_dismissed, load_sessions_state,
     parse_sessions_state, record_dismissed_remote_pane, resolve_restored_working_directory,
@@ -86,7 +86,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 title: "API \"Gateway\"\nProd".into(),
                 working_directory: Some("/home/user/api".into()),
                 linked_ticket_id: Some(TicketId::new("owner/repo#31")),
-                buddy_species: Some(BuddySpecies::Diamond),
+                buddy_species: Some(BuddySpecies::Wisp),
                 buddy_icon: None,
                 buddy_note: Some("Shipping v2".into()),
                 active: false,
@@ -97,7 +97,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 title: "Remote Fuzzer".into(),
                 working_directory: Some("/workspace/owo-mux".into()),
                 linked_ticket_id: None,
-                buddy_species: Some(BuddySpecies::LilCoach),
+                buddy_species: Some(BuddySpecies::Clack),
                 buddy_icon: None,
                 buddy_note: None,
                 active: true,
@@ -131,7 +131,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             title: "First".into(),
             working_directory: Some("/home/user".into()),
             linked_ticket_id: None,
-            buddy_species: Some(BuddySpecies::Mumbo),
+            buddy_species: Some(BuddySpecies::Pincer),
             buddy_icon: None,
             buddy_note: Some("hello".into()),
             active: true,
@@ -149,7 +149,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             title: "Second".into(),
             working_directory: None,
             linked_ticket_id: Some(TicketId::new("owner/repo#42")),
-            buddy_species: Some(BuddySpecies::Gold),
+            buddy_species: Some(BuddySpecies::Spark),
             buddy_icon: None,
             buddy_note: None,
             active: true,
@@ -198,7 +198,7 @@ fn parse_sessions_state_enforces_single_active_marker_and_tolerates_unknown_spec
         "version": 1,
         "sessions": [
             {"host_id": "local", "title": "One", "active": true, "buddy_species": "future_pet"},
-            {"host_id": "local", "title": "Two", "active": true, "buddy_species": "silver"}
+            {"host_id": "local", "title": "Two", "active": true, "buddy_species": "hex"}
         ]
     }"#;
     let parsed = parse_sessions_state(raw)?;
@@ -206,7 +206,7 @@ fn parse_sessions_state_enforces_single_active_marker_and_tolerates_unknown_spec
     assert!(parsed.sessions[0].active);
     assert_eq!(parsed.sessions[0].buddy_species, None);
     assert!(!parsed.sessions[1].active);
-    assert_eq!(parsed.sessions[1].buddy_species, Some(BuddySpecies::Silver));
+    assert_eq!(parsed.sessions[1].buddy_species, Some(BuddySpecies::Hex));
     Ok(())
 }
 
@@ -260,7 +260,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
     )?;
     runtime.focus_session(s2)?;
     runtime.link_session_to_ticket(s1, TicketId::new("owner/repo#31"), Some("#31 Fix".into()))?;
-    buddies.set_species_override(s2, BuddySpecies::Diamond);
+    buddies.set_species_override(s2, BuddySpecies::Wisp);
     buddies.set_note(s2, Some("Custom Note".into()))?;
 
     let mut pending_remote = vec![
@@ -269,7 +269,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
             title: "Offline Pane".into(),
             working_directory: Some("/workspace/blog".into()),
             linked_ticket_id: Some(TicketId::new("owner/repo#99")),
-            buddy_species: Some(BuddySpecies::Bronze),
+            buddy_species: Some(BuddySpecies::Pip),
             buddy_icon: None,
             buddy_note: Some("Pending".into()),
             active: true,
@@ -313,10 +313,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
     assert!(!captured.sessions[0].active);
 
     assert_eq!(captured.sessions[1].title, "Frontend");
-    assert_eq!(
-        captured.sessions[1].buddy_species,
-        Some(BuddySpecies::Diamond)
-    );
+    assert_eq!(captured.sessions[1].buddy_species, Some(BuddySpecies::Wisp));
     assert_eq!(
         captured.sessions[1].buddy_note.as_deref(),
         Some("Custom Note")
@@ -356,7 +353,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
     );
     assert_eq!(
         buddies.species_override(adopted_id),
-        Some(BuddySpecies::Bronze)
+        Some(BuddySpecies::Pip)
     );
     assert_eq!(
         runtime
@@ -385,14 +382,14 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
         title: "Local".into(),
         working_directory: None,
         linked_ticket_id: None,
-        buddy_species: Some(BuddySpecies::Gold),
+        buddy_species: Some(BuddySpecies::Spark),
         buddy_icon: None,
         buddy_note: Some("Standalone note".into()),
         active: true,
         tmux_pane_id: None,
     };
     apply_restored_session_metadata(&mut runtime, &mut buddies, s1, &standalone)?;
-    assert_eq!(buddies.species_override(s1), Some(BuddySpecies::Gold));
+    assert_eq!(buddies.species_override(s1), Some(BuddySpecies::Spark));
     assert_eq!(buddies.note_override(s1), Some("Standalone note"));
 
     let s2 = runtime.spawn_local_session("Oversized".into(), None)?;
@@ -402,14 +399,14 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
         title: "Oversized".into(),
         working_directory: None,
         linked_ticket_id: None,
-        buddy_species: Some(BuddySpecies::Silver),
+        buddy_species: Some(BuddySpecies::Hex),
         buddy_icon: None,
         buddy_note: Some(oversized_note),
         active: false,
         tmux_pane_id: None,
     };
     apply_restored_session_metadata(&mut runtime, &mut buddies, s2, &hand_edited)?;
-    assert_eq!(buddies.species_override(s2), Some(BuddySpecies::Silver));
+    assert_eq!(buddies.species_override(s2), Some(BuddySpecies::Hex));
     assert_eq!(buddies.note_override(s2), None);
 
     let missing_id = SessionId::new(999);
@@ -541,16 +538,16 @@ fn parse_and_serialize_sessions_state_handles_sidebar_mode_compat_and_validation
 }
 
 #[test]
-fn capture_and_restore_never_auto_pins_default_fitness_frenzy_sessions_on_relaunch_or_reorder()
+fn capture_and_restore_never_auto_pins_default_owo_standard_sessions_on_relaunch_or_reorder()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut runtime = build_sim_runtime()?;
     let mut buddies = BuddyStateController::new();
-    assert_eq!(buddies.active_pack(), IconPackId::FitnessFrenzy);
+    assert_eq!(buddies.active_pack(), IconPackId::OwOStandard);
 
     let s1 = runtime.spawn_local_session("First".into(), None)?;
     let _s2 = runtime.spawn_local_session("Second".into(), None)?;
     let s3 = runtime.spawn_local_session("Explicitly Pinned".into(), None)?;
-    buddies.set_species_override(s3, BuddySpecies::Mumbo);
+    buddies.set_species_override(s3, BuddySpecies::Pincer);
 
     runtime.close_session(s1)?;
     buddies.prune_closed_sessions(runtime.controller().sessions());
@@ -563,11 +560,11 @@ fn capture_and_restore_never_auto_pins_default_fitness_frenzy_sessions_on_relaun
     assert_eq!(captured.sessions[1].title, "Explicitly Pinned");
     assert_eq!(
         captured.sessions[1].buddy_species,
-        Some(BuddySpecies::Mumbo)
+        Some(BuddySpecies::Pincer)
     );
     assert_eq!(
         captured.sessions[1].buddy_icon,
-        Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo))
+        Some(BuddyIconId::OwOStandard(BuddySpecies::Pincer))
     );
 
     let encoded = serialize_sessions_state(&captured);
@@ -593,18 +590,18 @@ fn capture_and_restore_never_auto_pins_default_fitness_frenzy_sessions_on_relaun
     assert!(!restored_buddies.has_sprite_override(r1));
     assert_eq!(
         restored_buddies.icon_override(r2),
-        Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo))
+        Some(BuddyIconId::OwOStandard(BuddySpecies::Pincer))
     );
 
-    restored_buddies.set_active_pack(IconPackId::CodeBuddyStandard);
+    restored_buddies.set_active_pack(IconPackId::Agent);
     let projected = restored_buddies.project_buddies(restored_runtime.controller(), 0);
     assert_eq!(
         projected[0].icon,
-        BuddyIconId::CodeBuddyStandard(StandardBuddy::Squircle)
+        BuddyIconId::Agent(owo_mux_core::DetectedAgentKind::Shell)
     );
     assert_eq!(
         projected[1].icon,
-        BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo)
+        BuddyIconId::OwOStandard(BuddySpecies::Pincer)
     );
     Ok(())
 }

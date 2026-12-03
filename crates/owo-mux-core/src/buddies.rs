@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::controller::CockpitController;
 use crate::domain::{BuddySpecies, Session, SessionId, SessionStatus};
-use crate::icon_packs::{BuddyIconId, IconPackId, SessionIconContext, normalize_identifier};
+use crate::icon_packs::{BuddyIconId, IconPackId, SessionIconContext, StandardBuddy};
 use crate::power::{
     LID_SAFE_BADGE_PREFIX, LID_SAFE_BADGE_SUFFIX, lid_safe_badge_host_name, lid_safe_badge_label,
 };
@@ -14,19 +14,19 @@ const ELLIPSIS_CHAR: char = '\u{2026}';
 /// UTF-8 string slice matching `ELLIPSIS_CHAR` (`RULE-027`).
 const ELLIPSIS_UTF8: &str = "\u{2026}";
 
-/// Maximum number of deterministic animation frames cycled per built-in Buddy pose (`pets.png` has 8 frames; `LilCoach` has 7).
+/// Number of deterministic animation frames cycled per built-in Buddy pose across all 4 poses.
 pub const BUDDY_ANIMATION_FRAME_COUNT: usize = 8;
-/// Logical art canvas width and height (32x32 pixels) for built-in Fitness Frenzy pixel-art Buddies.
-pub const BUDDY_SPRITE_GRID_SIZE: usize = 32;
+/// Logical pixel grid width and height (`16x16` upscaled 4x to `64x64` Retina) for built-in OwO Standard Buddies.
+pub const BUDDY_SPRITE_GRID_SIZE: usize = 16;
 /// Maximum allowed width or height in pixels for an agent-supplied custom RGBA Buddy sprite.
 pub const MAX_CUSTOM_SPRITE_DIM: u32 = 128;
-/// Frame duration in milliseconds for `BuddyPose::Typing` (8 fps, matching Fitness Frenzy `targetFPS = 8`).
+/// Frame duration in milliseconds for `BuddyPose::Typing` (8 fps).
 pub const TYPING_FRAME_DURATION_MS: u64 = 125;
-/// Frame duration in milliseconds for `BuddyPose::Waving` (8 fps lively hop with `!` marker).
+/// Frame duration in milliseconds for `BuddyPose::Waving` (8 fps lively hop with `!` badge).
 pub const WAVING_FRAME_DURATION_MS: u64 = 125;
-/// Frame duration in milliseconds for `BuddyPose::Snoozing` (2 fps slow gentle idle).
+/// Frame duration in milliseconds for `BuddyPose::Snoozing` (2 fps dimmed rest with drifting `z`).
 pub const SNOOZING_FRAME_DURATION_MS: u64 = 500;
-/// Frame duration in milliseconds for `BuddyPose::Alarmed` (~9 fps urgent error wiggle with `?` marker).
+/// Frame duration in milliseconds for `BuddyPose::Alarmed` (~9 fps urgent shake with `?` badge).
 pub const ALARMED_FRAME_DURATION_MS: u64 = 110;
 /// Maximum character count for a compact Ticket/project pill underneath a Buddy.
 pub const MAX_PILL_LABEL_CHARS: usize = 16;
@@ -44,13 +44,13 @@ const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 /// Visual animation pose derived from a Session's live status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuddyPose {
-    /// Session is actively running (`SessionStatus::Running`) — lively 8 FPS sprite animation (`LilCoach` plays `RUN`).
+    /// Session is actively running (`SessionStatus::Running`) — lively 8 FPS sprite animation with blink on frame 6.
     Typing,
-    /// Session requires user input (`SessionStatus::NeedsAttention`) — energetic hop with Fitness Frenzy `!` marker.
+    /// Session requires user input (`SessionStatus::NeedsAttention`) — energetic hop with white `!` badge.
     Waving,
-    /// Session is stopped (`SessionStatus::Stopped`) — slow dimmed idle (`LilCoach` plays `IDLE`).
+    /// Session is stopped (`SessionStatus::Stopped`) — slow ~62% dimmed rest with drifting white `z`.
     Snoozing,
-    /// Session encountered an error (`SessionStatus::Error`) — urgent wiggle with alert-red Fitness Frenzy `?` marker.
+    /// Session encountered an error (`SessionStatus::Error`) — urgent shake with flashing white `?` badge.
     Alarmed,
 }
 
@@ -313,7 +313,7 @@ struct BuddyCustomization {
 pub struct BuddyViewState {
     /// Owning Session identifier for this projected Buddy.
     pub session_id: SessionId,
-    /// Effective Fitness Frenzy species (matches `icon` for Pack 1, or the Session's assigned species for Pack 2+).
+    /// Effective OwO Standard species (matches `icon` for Pack 1, or the Session's assigned species for Pack 2).
     pub species: BuddySpecies,
     /// Effective built-in icon across all registered Icon Packs used when `custom_sprite` is `None`.
     pub icon: BuddyIconId,
@@ -354,7 +354,7 @@ pub struct BuddyStateController {
 }
 
 impl BuddyStateController {
-    /// Creates a Buddy controller with default `IconPackId::FitnessFrenzy` and no overrides.
+    /// Creates a Buddy controller with default `IconPackId::OwOStandard` and no overrides.
     pub fn new() -> Self {
         Self::default()
     }
@@ -459,9 +459,9 @@ impl BuddyStateController {
         entry.sprite_override = Some(BuddySpriteOverride::Icon(icon));
     }
 
-    /// Overrides the built-in species displayed for a Session's Buddy (Pack 1 backward-compatible wrapper).
+    /// Overrides the built-in species displayed for a Session's Buddy (Pack 1 `OwOStandard` wrapper).
     pub fn set_species_override(&mut self, session_id: SessionId, species: BuddySpecies) {
-        self.set_icon_override(session_id, BuddyIconId::FitnessFrenzy(species));
+        self.set_icon_override(session_id, BuddyIconId::OwOStandard(species));
     }
 
     /// Validates and attaches a custom RGBA pixel-art grid for a Session's Buddy.
@@ -562,10 +562,10 @@ impl BuddyStateController {
         }
     }
 
-    /// Returns the explicit Fitness Frenzy species override stored for `session_id`, if any.
+    /// Returns the explicit `OwOStandard` species override stored for `session_id`, if any.
     pub fn species_override(&self, session_id: SessionId) -> Option<BuddySpecies> {
         self.icon_override(session_id)
-            .and_then(BuddyIconId::as_fitness_frenzy)
+            .and_then(BuddyIconId::as_owo_standard)
     }
 
     /// Returns the explicit custom Buddy note override stored for `session_id`, if any.
@@ -662,11 +662,11 @@ impl BuddyStateController {
         Option<&'a CustomSpriteGrid>,
         Option<&'a str>,
     ) {
-        let assigned_species = buddy.map_or(BuddySpecies::Mumbo, |b| b.species);
+        let assigned_species = buddy.map_or(StandardBuddy::Pincer, |b| b.species);
         let slot_index = usize::try_from(session.id.raw().saturating_sub(1)).unwrap_or(0);
         let context = SessionIconContext::from_session(session);
         let default_icon = self.active_pack.resolve_default_icon(slot_index, &context);
-        let default_species = default_icon.as_fitness_frenzy().unwrap_or(assigned_species);
+        let default_species = default_icon.as_owo_standard().unwrap_or(assigned_species);
 
         match self
             .customizations
@@ -684,9 +684,7 @@ impl BuddyStateController {
             ),
             Some(BuddySpriteOverride::Icon(override_icon)) => (
                 *override_icon,
-                override_icon
-                    .as_fitness_frenzy()
-                    .unwrap_or(assigned_species),
+                override_icon.as_owo_standard().unwrap_or(assigned_species),
                 None,
                 None,
             ),
@@ -830,7 +828,7 @@ pub const fn frame_index_for_icon_at(icon: BuddyIconId, pose: BuddyPose, now_ms:
 
 /// Returns the deterministic animation frame index (`0..species.frame_count()`) at `now_ms`.
 pub const fn frame_index_at(species: BuddySpecies, pose: BuddyPose, now_ms: u64) -> usize {
-    frame_index_for_icon_at(BuddyIconId::FitnessFrenzy(species), pose, now_ms)
+    frame_index_for_icon_at(BuddyIconId::OwOStandard(species), pose, now_ms)
 }
 
 /// Returns the deterministic animation frame index for a specific Session and `BuddyIconId` with whole-frame stagger.
@@ -858,53 +856,13 @@ pub const fn frame_index_for_session(
     pose: BuddyPose,
     now_ms: u64,
 ) -> usize {
-    frame_index_for_icon_session(
-        BuddyIconId::FitnessFrenzy(species),
-        session_id,
-        pose,
-        now_ms,
-    )
+    frame_index_for_icon_session(BuddyIconId::OwOStandard(species), session_id, pose, now_ms)
 }
 
-/// Returns the zero-based index of a `BuddySpecies` matching `BuddySpecies::ALL`.
-pub const fn species_index(species: BuddySpecies) -> usize {
-    match species {
-        BuddySpecies::Mumbo => 0,
-        BuddySpecies::Crypto => 1,
-        BuddySpecies::LilCoach => 2,
-        BuddySpecies::Jumper => 3,
-        BuddySpecies::Shiney => 4,
-        BuddySpecies::MrMelts => 5,
-        BuddySpecies::Cake => 6,
-        BuddySpecies::Caky3 => 7,
-        BuddySpecies::MiniCoach => 8,
-        BuddySpecies::Bronze => 9,
-        BuddySpecies::Silver => 10,
-        BuddySpecies::Gold => 11,
-        BuddySpecies::Diamond => 12,
-    }
-}
-
-/// Parses a case-insensitive Fitness Frenzy pet name, internal sheet alias, or legacy species alias.
+/// Parses a case-insensitive `OwOStandard` companion slug or friendly display name.
 pub fn parse_species_name(raw_name: &str) -> Result<BuddySpecies, BuddyError> {
-    let normalized = normalize_identifier(raw_name);
-
-    match normalized.as_str() {
-        "mumbo" | "penguin" | "redpanda" => Ok(BuddySpecies::Mumbo),
-        "crypto" | "alien" | "ufo" | "cat" => Ok(BuddySpecies::Crypto),
-        "lilcoach" | "robot" | "coach" | "frog" => Ok(BuddySpecies::LilCoach),
-        "jumper" | "game" | "pong" | "fox" => Ok(BuddySpecies::Jumper),
-        "shiney" | "shiny" | "coin" | "capybara" => Ok(BuddySpecies::Shiney),
-        "mrmelts" | "cone" | "icecream" | "owl" => Ok(BuddySpecies::MrMelts),
-        "cake" | "hbd" => Ok(BuddySpecies::Cake),
-        "caky3" | "rs" | "osrs" => Ok(BuddySpecies::Caky3),
-        "minicoach" => Ok(BuddySpecies::MiniCoach),
-        "bronze" | "bronzecup" | "bronzetrophy" => Ok(BuddySpecies::Bronze),
-        "silver" | "silvercup" | "silvertrophy" => Ok(BuddySpecies::Silver),
-        "gold" | "goldcup" | "goldtrophy" => Ok(BuddySpecies::Gold),
-        "diamond" | "diamondcup" | "diamondtrophy" => Ok(BuddySpecies::Diamond),
-        _ => Err(BuddyError::UnknownSpeciesName(raw_name.trim().to_string())),
-    }
+    StandardBuddy::parse(raw_name)
+        .map_err(|_| BuddyError::UnknownSpeciesName(raw_name.trim().to_string()))
 }
 
 /// Derives the compact Ticket or project pill label displayed underneath a Buddy.

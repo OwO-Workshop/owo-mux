@@ -733,7 +733,7 @@ mod tests {
             host_id: HostId::new(host),
             working_directory: Some("/home/user/project".into()),
             tmux_pane_id: None,
-            buddy_species: Some(BuddySpecies::Crypto),
+            buddy_species: Some(BuddySpecies::OwoBot),
             buddy_icon: None,
             linked_ticket_id: None,
             closed_at_ms,
@@ -796,10 +796,10 @@ mod tests {
         ));
 
         let mut icon_entry = sample_history("Icon test", "local", 3_000);
-        icon_entry.buddy_icon = Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Spark));
-        assert_eq!(history_row_badge_label(&icon_entry), "Nova");
+        icon_entry.buddy_icon = Some(BuddyIconId::OwOStandard(StandardBuddy::Spark));
+        assert_eq!(history_row_badge_label(&icon_entry), "Spark");
         icon_entry.buddy_icon = None;
-        assert_eq!(history_row_badge_label(&icon_entry), "Crypto");
+        assert_eq!(history_row_badge_label(&icon_entry), "Owo");
         icon_entry.buddy_species = None;
         assert_eq!(history_row_badge_label(&icon_entry), "History");
 
