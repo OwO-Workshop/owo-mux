@@ -1,4 +1,4 @@
-//! GPUI desktop shell and real macOS adapters for Code Buddy.
+//! GPUI desktop shell and real macOS adapters for OwO Mux (`code-buddy`).
 
 pub mod agent_sprites;
 pub mod artifact_server;
@@ -103,12 +103,12 @@ pub struct LaunchOptions {
     pub socket_path: Option<PathBuf>,
 }
 
-/// Launches the native macOS GPUI Code Buddy desktop window with default options.
+/// Launches the native macOS GPUI OwO Mux desktop window with default options.
 pub fn launch_app() {
     launch_app_with_options(LaunchOptions::default());
 }
 
-/// Launches the native macOS GPUI Code Buddy desktop window with explicit `LaunchOptions`.
+/// Launches the native macOS GPUI OwO Mux desktop window with explicit `LaunchOptions`.
 ///
 /// Binds global menu actions (`Cmd+,`, `Cmd+Q`, `Cmd+K`, `Cmd+Shift+K`, `Cmd+Shift+0`), opens a centered
 /// `CockpitShell` window, wires the single-instance native Settings window lifecycle, hooks

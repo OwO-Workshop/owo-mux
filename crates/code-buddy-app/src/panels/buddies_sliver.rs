@@ -914,23 +914,23 @@ pub(crate) fn render_buddy_character_picker(
 
 /// Static UI copy and element identifiers for the Sidebar bottom Reload (`⌘R`) control (`PROG-051`, `RULE-027`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SidebarReloadControlSpec {
+struct SidebarReloadControlSpec {
     /// Stable GPUI element identifier for the Expanded Reload button.
-    pub(crate) expanded_id: &'static str,
+    expanded_id: &'static str,
     /// Stable GPUI element identifier for the Condensed icon Reload button.
-    pub(crate) condensed_id: &'static str,
+    condensed_id: &'static str,
     /// Primary text label displayed in the Expanded Reload button.
-    pub(crate) label: &'static str,
+    label: &'static str,
     /// Compact macOS shortcut hint aligned to the right of the Expanded Reload button.
-    pub(crate) shortcut_label: &'static str,
+    shortcut_label: &'static str,
     /// Compact refresh glyph displayed inside the Condensed Reload button.
-    pub(crate) condensed_glyph: &'static str,
+    condensed_glyph: &'static str,
     /// Hover tooltip copy shown on the Reload button (`"Reload (⌘R)"`).
-    pub(crate) tooltip: &'static str,
+    tooltip: &'static str,
 }
 
 /// Single source of truth for the Expanded and Condensed Sidebar bottom Reload (`⌘R`) control.
-pub(crate) const SIDEBAR_RELOAD_CONTROL: SidebarReloadControlSpec = SidebarReloadControlSpec {
+const SIDEBAR_RELOAD_CONTROL: SidebarReloadControlSpec = SidebarReloadControlSpec {
     expanded_id: "sidebar-reload-all",
     condensed_id: "condensed-reload-all",
     label: "Reload",

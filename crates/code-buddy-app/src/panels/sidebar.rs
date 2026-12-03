@@ -334,17 +334,14 @@ struct HostCarouselItem {
     element_id: String,
     /// Compact pill copy (`+ <host_id>`).
     label: String,
-    /// Plain-English hover tooltip naming the target Host display name and transport.
+    /// Plain-English hover tooltip naming the target Host label and transport.
     tooltip: String,
-    /// `true` for remote SSH Hosts so remote pills render ahead of local Hosts.
-    is_remote: bool,
 }
 
 /// Projects all registered Hosts into the Sidebar Host carousel order: remote SSH Hosts first
-/// (in registration order), followed by local Host(s) so every configured Host is one click away.
+/// (in registration order), followed by all non-remote Hosts so every configured Host is one click away.
 fn build_host_carousel_items(hosts: &[Host]) -> Vec<HostCarouselItem> {
     let to_item = |host: &Host| {
-        let is_remote = matches!(host.kind, HostKind::RemoteSsh { .. });
         let tooltip = match &host.kind {
             HostKind::Local => format!("New local Session on {}", host.label),
             HostKind::RemoteSsh { .. } => format!("New SSH Session on {}", host.label),
@@ -354,7 +351,6 @@ fn build_host_carousel_items(hosts: &[Host]) -> Vec<HostCarouselItem> {
             element_id: format!("new-host-session-{}", host.id),
             label: format!("+ {}", host.id),
             tooltip,
-            is_remote,
         }
     };
     hosts
@@ -363,7 +359,7 @@ fn build_host_carousel_items(hosts: &[Host]) -> Vec<HostCarouselItem> {
         .chain(
             hosts
                 .iter()
-                .filter(|host| matches!(host.kind, HostKind::Local)),
+                .filter(|host| !matches!(host.kind, HostKind::RemoteSsh { .. })),
         )
         .map(to_item)
         .collect()
@@ -389,12 +385,27 @@ pub(crate) fn resolve_default_spawn_host(controller: &CockpitController) -> Opti
         .map(|host| host.id.clone())
 }
 
-/// Formats the hover tooltip for the static blue `+` button targeting `default_host`.
-fn format_quick_new_session_tooltip(default_host: Option<&HostId>) -> String {
-    match default_host {
-        Some(host_id) => format!("New Session on {host_id} (⌘N)"),
-        None => "New Session (⌘N)".to_string(),
+/// Formats the hover tooltip for the static blue `+` button targeting `default_host`, appending `(⌘N)`
+/// only when targeting the local Host (since `⌘N` always spawns locally).
+fn format_quick_new_session_tooltip(
+    default_host: Option<&HostId>,
+    targets_local_host: bool,
+) -> String {
+    match (default_host, targets_local_host) {
+        (Some(host_id), true) => format!("New Session on {host_id} (⌘N)"),
+        (Some(host_id), false) => format!("New Session on {host_id}"),
+        (None, _) => "New Session (⌘N)".to_string(),
     }
+}
+
+/// Returns `true` when `default_host` resolves to a registered local Host (matching `⌘N` behavior).
+fn is_local_host_target(controller: &CockpitController, default_host: Option<&HostId>) -> bool {
+    default_host.is_some_and(|host_id| {
+        controller
+            .hosts()
+            .iter()
+            .any(|host| &host.id == host_id && matches!(host.kind, HostKind::Local))
+    })
 }
 
 /// Pure view model for the plain unbordered status, telemetry, and optional Buddy note beneath a Sidebar Session title.
@@ -513,15 +524,14 @@ fn render_sidebar_mode_toggle_button(
     id: &'static str,
     glyph: &'static str,
     tooltip: &'static str,
-    compact: bool,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
     div()
         .id(id)
         .px_1p5()
-        .when(compact, |el| el.py_0p5().rounded_sm())
-        .when(!compact, |el| el.py_1().rounded_md())
+        .py_1()
+        .rounded_md()
         .bg(rgb(colors.bg_surface))
         .border_1()
         .border_color(rgb(colors.border_subtle))
@@ -825,7 +835,10 @@ fn render_condensed_sidebar_panel(
     let sessions = controller.sessions();
     let active_visual_drag = active_drag.filter(|drag| drag.is_dragging);
     let default_spawn_host = resolve_default_spawn_host(controller);
-    let quick_new_tooltip = format_quick_new_session_tooltip(default_spawn_host.as_ref());
+    let quick_new_tooltip = format_quick_new_session_tooltip(
+        default_spawn_host.as_ref(),
+        is_local_host_target(controller, default_spawn_host.as_ref()),
+    );
     let buddies_visible = controller.is_panel_visible(PanelSlot::BuddiesSliver);
     let projected_buddies = if buddies_visible {
         buddies_state.controller.project_buddies(controller, now_ms)
@@ -1000,7 +1013,7 @@ fn render_condensed_sidebar_panel(
     }
 
     let footer_controls = render_condensed_sidebar_footer_controls(controller, colors, cx);
-    let accent_fg = theme::contrasting_foreground_for_bg(colors.accent_primary);
+    let accent_foreground = theme::contrasting_foreground_for_bg(colors.accent_primary);
 
     div()
         .flex_shrink_0()
@@ -1027,7 +1040,6 @@ fn render_condensed_sidebar_panel(
                     "sidebar-expand-button",
                     "›",
                     "Expand Sidebar (⌘\\)",
-                    false,
                     colors,
                     cx,
                 )),
@@ -1049,7 +1061,13 @@ fn render_condensed_sidebar_panel(
                         .py_0p5()
                         .rounded_md()
                         .bg(rgb(colors.accent_primary))
-                        .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
+                        .border_1()
+                        .border_color(rgb(colors.accent_primary))
+                        .hover(|style| {
+                            style
+                                .bg(rgb(colors.accent_primary_hover))
+                                .border_color(rgb(colors.accent_primary_hover))
+                        })
                         .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
                         .cursor_pointer()
                         .flex()
@@ -1057,7 +1075,7 @@ fn render_condensed_sidebar_panel(
                         .justify_center()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(accent_fg))
+                        .text_color(rgb(accent_foreground))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|shell, _, window, cx| {
@@ -1130,8 +1148,11 @@ pub(crate) fn render_sidebar_panel(
         .any(|host| matches!(host.kind, HostKind::RemoteSsh { .. }));
     let host_carousel_items = build_host_carousel_items(hosts);
     let default_spawn_host = resolve_default_spawn_host(controller);
-    let quick_new_tooltip = format_quick_new_session_tooltip(default_spawn_host.as_ref());
-    let accent_fg = theme::contrasting_foreground_for_bg(colors.accent_primary);
+    let quick_new_tooltip = format_quick_new_session_tooltip(
+        default_spawn_host.as_ref(),
+        is_local_host_target(controller, default_spawn_host.as_ref()),
+    );
+    let accent_foreground = theme::contrasting_foreground_for_bg(colors.accent_primary);
 
     let mut session_list = div()
         .id("sidebar-session-list")
@@ -1477,12 +1498,18 @@ pub(crate) fn render_sidebar_panel(
                 .py_0p5()
                 .rounded_md()
                 .bg(rgb(colors.accent_primary))
-                .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
+                .border_1()
+                .border_color(rgb(colors.accent_primary))
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.accent_primary_hover))
+                        .border_color(rgb(colors.accent_primary_hover))
+                })
                 .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
                 .cursor_pointer()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(accent_fg))
+                .text_color(rgb(accent_foreground))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|shell, _, window, cx| {
@@ -1527,7 +1554,6 @@ pub(crate) fn render_sidebar_panel(
                     "sidebar-condense-button",
                     "‹",
                     "Condense Sidebar (⌘\\)",
-                    false,
                     colors,
                     cx,
                 )),
@@ -1593,8 +1619,8 @@ mod tests {
         ShortcutStripAction, SidebarItemSpan, build_host_carousel_items,
         build_sidebar_row_subtitle, compute_drop_slot_index, drop_slot_to_target_index,
         format_condensed_session_tooltip, format_quick_new_session_tooltip,
-        format_unread_attention_label, normalize_sidebar_note, resolve_default_spawn_host,
-        resolve_session_item_palette,
+        format_unread_attention_label, is_local_host_target, normalize_sidebar_note,
+        resolve_default_spawn_host, resolve_session_item_palette,
     };
     use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
     use crate::theme::{self, session_status_label};
@@ -1688,13 +1714,15 @@ mod tests {
     #[test]
     fn host_carousel_lists_all_registered_hosts_with_remote_first_and_resolves_default_spawn_host()
     -> Result<(), code_buddy_core::CoreError> {
+        assert!(build_host_carousel_items(&[]).is_empty());
+
         let local_only = vec![Host::local(HostId::new("mbp"), "MacBook Pro")];
         let local_items = build_host_carousel_items(&local_only);
         assert_eq!(local_items.len(), 1);
         assert_eq!(local_items[0].host_id, HostId::new("mbp"));
         assert_eq!(local_items[0].label, "+ mbp");
         assert_eq!(local_items[0].element_id, "new-host-session-mbp");
-        assert!(!local_items[0].is_remote);
+        assert_eq!(local_items[0].tooltip, "New local Session on MacBook Pro");
 
         let multi_hosts = vec![
             Host::local(HostId::new("mbp"), "MacBook Pro"),
@@ -1704,9 +1732,9 @@ mod tests {
         let multi_items = build_host_carousel_items(&multi_hosts);
         let labels: Vec<&str> = multi_items.iter().map(|item| item.label.as_str()).collect();
         assert_eq!(labels, vec!["+ mini", "+ gpu", "+ mbp"]);
-        assert!(multi_items[0].is_remote);
-        assert!(multi_items[1].is_remote);
-        assert!(!multi_items[2].is_remote);
+        assert_eq!(multi_items[0].tooltip, "New SSH Session on Mac Mini");
+        assert_eq!(multi_items[1].tooltip, "New SSH Session on GPU Box");
+        assert_eq!(multi_items[2].tooltip, "New local Session on MacBook Pro");
         let unique_ids: HashSet<&str> = multi_items
             .iter()
             .map(|item| item.element_id.as_str())
@@ -1715,22 +1743,33 @@ mod tests {
 
         let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
         controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"))?;
+        let default_host = resolve_default_spawn_host(&controller);
+        assert_eq!(default_host, Some(HostId::new("mbp")));
+        assert!(is_local_host_target(&controller, default_host.as_ref()));
         assert_eq!(
-            resolve_default_spawn_host(&controller),
-            Some(HostId::new("mbp"))
-        );
-        assert_eq!(
-            format_quick_new_session_tooltip(Some(&HostId::new("mbp"))),
+            format_quick_new_session_tooltip(default_host.as_ref(), true),
             "New Session on mbp (⌘N)"
         );
-        assert_eq!(format_quick_new_session_tooltip(None), "New Session (⌘N)");
+        assert_eq!(
+            format_quick_new_session_tooltip(None, false),
+            "New Session (⌘N)"
+        );
 
         let remote_session =
             controller.create_session(&HostId::new("mini"), "remote".to_string(), None)?;
         controller.focus_session(remote_session)?;
+        let remote_default = resolve_default_spawn_host(&controller);
+        assert_eq!(remote_default, Some(HostId::new("mini")));
+        assert!(!is_local_host_target(&controller, remote_default.as_ref()));
+        assert_eq!(
+            format_quick_new_session_tooltip(remote_default.as_ref(), false),
+            "New Session on mini"
+        );
+
+        controller.close_session(remote_session)?;
         assert_eq!(
             resolve_default_spawn_host(&controller),
-            Some(HostId::new("mini"))
+            Some(HostId::new("mbp"))
         );
 
         let local_session =
