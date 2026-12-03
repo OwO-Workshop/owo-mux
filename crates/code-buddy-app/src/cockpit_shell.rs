@@ -61,7 +61,7 @@ use crate::file_index::{
     FileCacheStatus, FileIndexCache, FileIndexTarget, RemoteFileIndexTarget, WorkspaceFileIndex,
     index_workspace_target, join_workspace_path,
 };
-use crate::gh_tickets::load_tickets_config;
+use crate::gh_tickets::{GhTicketSource, load_tickets_config};
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_power::{MacOsPowerAssertion, probe_macos_power_environment};
@@ -382,6 +382,7 @@ impl CockpitShell {
         );
 
         let mut remote_host_configs: HashMap<HostId, RemoteHostConfig> = HashMap::new();
+        let mut ordered_remote_host_configs: Vec<RemoteHostConfig> = Vec::new();
         for remote_host_config in loaded_config.effective_remote_hosts() {
             let host = remote_host_config.to_host();
             let host_id = host.id.clone();
@@ -405,6 +406,7 @@ impl CockpitShell {
                 continue;
             }
             remote_host_configs.insert(host_id.clone(), remote_host_config.clone());
+            ordered_remote_host_configs.push(remote_host_config.clone());
             runtime
                 .session_backend_mut()
                 .add_remote_host(host_id, remote_backend);
@@ -414,7 +416,13 @@ impl CockpitShell {
             Ok(config) => (config, None),
             Err(err) => (TicketsConfig::default(), Some(err.to_string())),
         };
-        let tickets = TicketsPanelState::new(tickets_config, config_error);
+        let mut tickets = TicketsPanelState::new(tickets_config, config_error);
+        if !ordered_remote_host_configs.is_empty() {
+            tickets.source = Arc::new(GhTicketSource::with_prioritized_remote_hosts(
+                &ordered_remote_host_configs,
+                Some(&tickets.config.default_host),
+            ));
+        }
 
         let mut buddies = BuddiesSliverState::new();
         let home_dir = std::env::var("HOME")
