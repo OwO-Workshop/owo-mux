@@ -357,6 +357,8 @@ fn settings_ambient_bar_snapshot_and_preset_ids_cover_all_presets_including_aqua
     let hidden_aquarium = SettingsSnapshot {
         icon_pack: IconPackId::FitnessFrenzy,
         theme_preset: ThemePreset::Midnight,
+        custom_palette_id: None,
+        custom_palettes: Vec::new(),
         attention_color: None,
         theme_colors: ThemeColors::from_preset(ThemePreset::Midnight),
         show_inline_buddies: true,
@@ -364,6 +366,8 @@ fn settings_ambient_bar_snapshot_and_preset_ids_cover_all_presets_including_aqua
         terminal_font_size_px: 13,
         ambient_visible: false,
         ambient_preset: AmbientPreset::Aquarium,
+        custom_ambient_id: None,
+        custom_ambients: Vec::new(),
         dangerously_skip_permissions: false,
         confirm_close_session: true,
         keep_alive_enabled: true,

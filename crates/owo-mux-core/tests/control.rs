@@ -286,7 +286,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 30);
+    assert_eq!(tool_names.len(), 39);
     for expected in [
         "get_state",
         "get_settings",
@@ -303,6 +303,15 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         "reload_panel",
         "set_layout",
         "set_theme",
+        "create_palette",
+        "list_palettes",
+        "delete_palette",
+        "create_ambient",
+        "list_ambients",
+        "delete_ambient",
+        "create_buddy_sprite",
+        "list_buddy_sprites",
+        "delete_buddy_sprite",
         "get_keep_alive_status",
         "toggle_keep_alive",
         "set_keep_alive_popover",
@@ -358,7 +367,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 42);
+    assert_eq!(opt_in_names.len(), 51);
     for orchestrate_tool in [
         "create_session",
         "dispatch_ticket",
@@ -4675,6 +4684,241 @@ fn mcp_status_bar_settings_get_update_flat_nested_and_validation_parity() -> Tes
     let nested_tier_cmd =
         ControlCommand::from_tool_call("update_settings", &JsonValue::Object(nested_tier_args))?;
     assert_eq!(nested_tier_cmd.tier(), CapabilityTier::Customize);
+
+    Ok(())
+}
+
+#[test]
+fn custom_asset_mcp_tools_are_customize_tier_and_support_full_crud_and_activation() -> TestResult {
+    let asset_tools = [
+        "create_palette",
+        "list_palettes",
+        "delete_palette",
+        "create_ambient",
+        "list_ambients",
+        "delete_ambient",
+        "create_buddy_sprite",
+        "list_buddy_sprites",
+        "delete_buddy_sprite",
+    ];
+    for tool_name in asset_tools {
+        assert_eq!(
+            owo_mux_core::tool_tier_by_name(tool_name),
+            Some(CapabilityTier::Customize),
+            "{tool_name} must be gated at CapabilityTier::Customize (not Orchestrate)"
+        );
+    }
+
+    let backend = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::with_orchestrate(false), backend);
+
+    let list_line = server
+        .handle_json_line(r#"{"jsonrpc":"2.0","id":200,"method":"tools/list","params":{}}"#)
+        .ok_or("expected tools/list reply")?;
+    let list_json = parse_json(&list_line)?;
+    let tool_names: Vec<&str> = list_json
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .ok_or("expected tools array")?
+        .iter()
+        .filter_map(|item| item.get("name").and_then(JsonValue::as_str))
+        .collect();
+    for tool_name in asset_tools {
+        assert!(
+            tool_names.contains(&tool_name),
+            "default customize-tier tools/list must advertise {tool_name}"
+        );
+    }
+
+    let create_palette_args = parse_json(
+        r##"{"id":"aurora_neon","label":"Aurora Neon","base_preset":"midnight","colors":{"bg_window":"#0D0820","border_accent":"#FF4FD8"},"activate":true}"##,
+    )?;
+    let created_palette = extract_tool_payload(&call_tool(
+        &mut server,
+        201,
+        "create_palette",
+        create_palette_args,
+    )?)?;
+    assert_eq!(
+        created_palette
+            .get("activated")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(server.backend().theme_colors().bg_window, 0x0D0820);
+
+    let palettes_list = extract_tool_payload(&call_tool(
+        &mut server,
+        202,
+        "list_palettes",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        palettes_list
+            .get("active_palette")
+            .and_then(JsonValue::as_str),
+        Some("aurora_neon")
+    );
+    assert_eq!(
+        palettes_list
+            .get("active_is_custom")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let set_theme_back = extract_tool_payload(&call_tool(
+        &mut server,
+        203,
+        "set_theme",
+        parse_json(r#"{"preset":"aurora_neon"}"#)?,
+    )?)?;
+    assert_eq!(
+        set_theme_back.get("preset").and_then(JsonValue::as_str),
+        Some("aurora_neon")
+    );
+
+    let deleted_palette = extract_tool_payload(&call_tool(
+        &mut server,
+        204,
+        "delete_palette",
+        parse_json(r#"{"id":"aurora_neon"}"#)?,
+    )?)?;
+    assert_eq!(
+        deleted_palette
+            .get("reset_to_builtin")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let create_ambient_args = parse_json(
+        r##"{"id":"coral_wave","label":"Coral Wave","gradient":[{"pos":0.0,"color":"#101828"},{"pos":1.0,"color":"#F97316"}],"layers":[{"kind":"wave","color":"#38BDF8","opacity":0.4}],"particles":[{"motion":"float","color":"#FFFFFF","count":6}],"events":[{"kind":"streak","color":"#FDE047","period_ms":8000,"duration_ms":2000,"offset_ms":500}],"activate":true}"##,
+    )?;
+    let created_ambient = extract_tool_payload(&call_tool(
+        &mut server,
+        205,
+        "create_ambient",
+        create_ambient_args,
+    )?)?;
+    assert_eq!(
+        created_ambient
+            .get("activated")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let ambients_list = extract_tool_payload(&call_tool(
+        &mut server,
+        206,
+        "list_ambients",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        ambients_list
+            .get("active_ambient")
+            .and_then(JsonValue::as_str),
+        Some("coral_wave")
+    );
+
+    let settings_updated = extract_tool_payload(&call_tool(
+        &mut server,
+        207,
+        "update_settings",
+        parse_json(r#"{"ambient_preset":"coral_wave"}"#)?,
+    )?)?;
+    assert_eq!(
+        settings_updated
+            .get("custom_ambient_id")
+            .and_then(JsonValue::as_str),
+        Some("coral_wave")
+    );
+
+    let deleted_ambient = extract_tool_payload(&call_tool(
+        &mut server,
+        208,
+        "delete_ambient",
+        parse_json(r#"{"id":"coral_wave"}"#)?,
+    )?)?;
+    assert_eq!(
+        deleted_ambient
+            .get("reset_to_builtin")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let create_buddy_args = parse_json(
+        r##"{"id":"astro_cat","label":"Astro Cat","description":"Custom test mascot","frames":{"idle":{"format":"pixel_grid","palette":{".":"#00000000","A":"#38BDF8"},"rows":[".AA.","AAAA"]},"working":[{"format":"pixel_grid","palette":{".":"#00000000","A":"#FDE047"},"rows":["AAAA",".AA."]}]},"apply_to_all":true}"##,
+    )?;
+    let created_buddy = extract_tool_payload(&call_tool(
+        &mut server,
+        209,
+        "create_buddy_sprite",
+        create_buddy_args,
+    )?)?;
+    assert_eq!(
+        created_buddy
+            .get("applied_to_all")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        server.backend().buddies().active_custom_buddy_id(),
+        Some("astro_cat")
+    );
+
+    let buddies_list = extract_tool_payload(&call_tool(
+        &mut server,
+        210,
+        "list_buddy_sprites",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        buddies_list
+            .get("active_workspace_buddy_id")
+            .and_then(JsonValue::as_str),
+        Some("astro_cat")
+    );
+
+    let set_session_buddy = extract_tool_payload(&call_tool(
+        &mut server,
+        211,
+        "set_buddy_sprite",
+        parse_json(r#"{"session_id":1,"custom_buddy_id":"astro_cat"}"#)?,
+    )?)?;
+    assert_eq!(
+        set_session_buddy
+            .get("custom_buddy_id")
+            .and_then(JsonValue::as_str),
+        Some("astro_cat")
+    );
+
+    let deleted_buddy = extract_tool_payload(&call_tool(
+        &mut server,
+        212,
+        "delete_buddy_sprite",
+        parse_json(r#"{"id":"astro_cat"}"#)?,
+    )?)?;
+    assert_eq!(
+        deleted_buddy
+            .get("cleared_references")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(server.backend().buddies().active_custom_buddy_id(), None);
+
+    let bad_traversal = call_tool(
+        &mut server,
+        213,
+        "delete_palette",
+        parse_json(r#"{"id":"../etc/passwd"}"#)?,
+    )?;
+    assert_eq!(
+        bad_traversal
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
 
     Ok(())
 }

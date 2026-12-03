@@ -490,7 +490,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(30)
+            Some(39)
         );
         assert_eq!(
             responses[3]
@@ -594,7 +594,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(42)
+            Some(51)
         );
         assert_eq!(
             responses[1]
@@ -634,7 +634,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(42)
+            Some(51)
         );
         assert_eq!(
             responses[1]
@@ -1878,6 +1878,24 @@ fn ctl_cli_parser_covers_tier4_state_panels_theme_keep_alive_artifact_wasm_and_t
         CliCommand::Ctl {
             command: ControlCommand::SetTheme {
                 preset: Some(ThemePreset::Nord),
+                custom_palette_id: None,
+                overrides: ThemeOverrides::default(),
+            },
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "theme".into(),
+            "set".into(),
+            "neon-pink".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::SetTheme {
+                preset: None,
+                custom_palette_id: Some("neon-pink".into()),
                 overrides: ThemeOverrides::default(),
             },
             socket_path: None,
@@ -1889,7 +1907,7 @@ fn ctl_cli_parser_covers_tier4_state_panels_theme_keep_alive_artifact_wasm_and_t
             "ctl".into(),
             "theme".into(),
             "set".into(),
-            "neon-pink".into(),
+            "../neon-pink".into(),
         ]),
         Err(CliError::InvalidValue { .. })
     ));
@@ -2758,14 +2776,17 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
         CliCommand::Ctl {
             command: ControlCommand::UpdateSettings {
                 theme_preset: Some(ThemePreset::MonochromeDark),
+                custom_palette_id: None,
                 attention_color: Some(AttentionColorUpdate::Color(0x22D3EE)),
                 icon_pack: Some(IconPackId::CodeBuddyStandard),
+                custom_buddy_id: None,
                 apply_to_all: true,
                 show_inline_buddies: Some(false),
                 default_sidebar_mode: Some(DefaultSidebarMode::Condensed),
                 terminal_font_size_px: Some(16),
                 ambient_visible: Some(true),
                 ambient_preset: Some(AmbientPreset::LavaFlow),
+                custom_ambient_id: None,
                 dangerously_skip_permissions: Some(true),
                 confirm_close_session: Some(false),
                 keep_alive_enabled: None,
@@ -2788,14 +2809,17 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
         CliCommand::Ctl {
             command: ControlCommand::UpdateSettings {
                 theme_preset: None,
+                custom_palette_id: None,
                 attention_color: None,
                 icon_pack: None,
+                custom_buddy_id: None,
                 apply_to_all: false,
                 show_inline_buddies: None,
                 default_sidebar_mode: None,
                 terminal_font_size_px: None,
                 ambient_visible: None,
                 ambient_preset: None,
+                custom_ambient_id: None,
                 dangerously_skip_permissions: Some(false),
                 confirm_close_session: None,
                 keep_alive_enabled: None,
@@ -2818,14 +2842,17 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
         CliCommand::Ctl {
             command: ControlCommand::UpdateSettings {
                 theme_preset: None,
+                custom_palette_id: None,
                 attention_color: None,
                 icon_pack: None,
+                custom_buddy_id: None,
                 apply_to_all: false,
                 show_inline_buddies: None,
                 default_sidebar_mode: None,
                 terminal_font_size_px: None,
                 ambient_visible: None,
                 ambient_preset: None,
+                custom_ambient_id: None,
                 dangerously_skip_permissions: None,
                 confirm_close_session: Some(true),
                 keep_alive_enabled: None,
@@ -2850,14 +2877,17 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
         CliCommand::Ctl {
             command: ControlCommand::UpdateSettings {
                 theme_preset: None,
+                custom_palette_id: None,
                 attention_color: None,
                 icon_pack: None,
+                custom_buddy_id: None,
                 apply_to_all: false,
                 show_inline_buddies: None,
                 default_sidebar_mode: None,
                 terminal_font_size_px: None,
                 ambient_visible: Some(true),
                 ambient_preset: Some(AmbientPreset::Aquarium),
+                custom_ambient_id: None,
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
@@ -2882,14 +2912,17 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
         CliCommand::Ctl {
             command: ControlCommand::UpdateSettings {
                 theme_preset: None,
+                custom_palette_id: None,
                 attention_color: None,
                 icon_pack: None,
+                custom_buddy_id: None,
                 apply_to_all: false,
                 show_inline_buddies: None,
                 default_sidebar_mode: None,
                 terminal_font_size_px: None,
                 ambient_visible: Some(false),
                 ambient_preset: Some(AmbientPreset::Space),
+                custom_ambient_id: None,
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
@@ -2912,14 +2945,17 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
         CliCommand::Ctl {
             command: ControlCommand::UpdateSettings {
                 theme_preset: None,
+                custom_palette_id: None,
                 attention_color: None,
                 icon_pack: None,
+                custom_buddy_id: None,
                 apply_to_all: false,
                 show_inline_buddies: None,
                 default_sidebar_mode: None,
                 terminal_font_size_px: None,
                 ambient_visible: None,
                 ambient_preset: None,
+                custom_ambient_id: None,
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: Some(false),
@@ -3576,14 +3612,17 @@ fn ctl_notification_settings_and_toast_commands_parse_and_execute_end_to_end() -
         CliCommand::Ctl {
             command: ControlCommand::UpdateSettings {
                 theme_preset: None,
+                custom_palette_id: None,
                 attention_color: None,
                 icon_pack: None,
+                custom_buddy_id: None,
                 apply_to_all: false,
                 show_inline_buddies: None,
                 default_sidebar_mode: None,
                 terminal_font_size_px: None,
                 ambient_visible: None,
                 ambient_preset: None,
+                custom_ambient_id: None,
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
@@ -3783,14 +3822,17 @@ fn cli_status_bar_settings_flags_parse_validate_and_round_trip_over_socket() -> 
         CliCommand::Ctl {
             command: ControlCommand::UpdateSettings {
                 theme_preset: None,
+                custom_palette_id: None,
                 attention_color: None,
                 icon_pack: None,
+                custom_buddy_id: None,
                 apply_to_all: false,
                 show_inline_buddies: None,
                 default_sidebar_mode: None,
                 terminal_font_size_px: None,
                 ambient_visible: None,
                 ambient_preset: None,
+                custom_ambient_id: None,
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
@@ -3893,4 +3935,402 @@ fn peer_euid_check_accepts_owner_and_rejects_mismatched_uids() {
     assert!(owo_mux_app::control_socket::check_peer_euid_match(501, 501).is_ok());
     assert!(owo_mux_app::control_socket::check_peer_euid_match(0, 501).is_err());
     assert!(owo_mux_app::control_socket::check_peer_euid_match(502, 501).is_err());
+}
+
+#[test]
+fn cli_parses_custom_palettes_ambients_and_buddies_commands_and_rejects_invalid_inputs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let usage = cli_usage_text();
+    assert!(usage.contains("owo-mux ctl palettes create"));
+    assert!(usage.contains("owo-mux ctl ambients create"));
+    assert!(usage.contains("owo-mux ctl buddies use"));
+
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "palettes".into(),
+            "list".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::ListPalettes,
+            socket_path: None,
+        }
+    );
+
+    let created_palette = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "palettes".into(),
+        "create".into(),
+        "--id".into(),
+        "sunset_coral".into(),
+        "--label".into(),
+        "Sunset Coral".into(),
+        "--base".into(),
+        "midnight".into(),
+        "--color".into(),
+        "accent_primary=#FF6B6B".into(),
+        "--activate".into(),
+    ])?;
+    match created_palette {
+        CliCommand::Ctl {
+            command: ControlCommand::CreatePalette { palette, activate },
+            socket_path: None,
+        } => {
+            assert_eq!(palette.id, "sunset_coral");
+            assert_eq!(palette.label, "Sunset Coral");
+            assert_eq!(palette.colors.accent_primary, 0xFF6B6B);
+            assert!(activate);
+        }
+        other => return Err(format!("unexpected parsed palette command: {other:?}").into()),
+    }
+
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "palettes".into(),
+            "delete".into(),
+            "sunset_coral".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::DeletePalette {
+                id: "sunset_coral".into(),
+            },
+            socket_path: None,
+        }
+    );
+    assert!(matches!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "palettes".into(),
+            "delete".into(),
+            "midnight".into(),
+        ]),
+        Err(CliError::InvalidValue { flag: "<id>", .. })
+    ));
+
+    let ambient_json = r##"{"id":"neon_reef","label":"Neon Reef","gradient":[{"pos":0.0,"color":"#06131E"},{"pos":1.0,"color":"#0D3B4C"}],"layers":[{"kind":"wave","color":"#22D3EE","amplitude":0.4,"frequency":1.2,"speed":0.6,"opacity":0.5}]}"##;
+    let created_ambient = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "ambients".into(),
+        "create".into(),
+        "--json".into(),
+        ambient_json.into(),
+        "--activate".into(),
+    ])?;
+    match created_ambient {
+        CliCommand::Ctl {
+            command: ControlCommand::CreateAmbient { spec, activate },
+            socket_path: None,
+        } => {
+            assert_eq!(spec.id, "neon_reef");
+            assert_eq!(spec.label, "Neon Reef");
+            assert!(activate);
+        }
+        other => return Err(format!("unexpected parsed ambient command: {other:?}").into()),
+    }
+
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "ambients".into(),
+            "list".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::ListAmbients,
+            socket_path: None,
+        }
+    );
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "ambients".into(),
+            "delete".into(),
+            "neon_reef".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::DeleteAmbient {
+                id: "neon_reef".into(),
+            },
+            socket_path: None,
+        }
+    );
+
+    let buddy_json = r##"{"id":"pixel_owl","label":"Pixel Owl","frames":{"idle":[{"format":"pixel_grid","palette":{".":null,"X":"#FBBF24"},"rows":["..","XX"]}]}}"##;
+    let created_buddy = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "buddies".into(),
+        "create".into(),
+        "--json".into(),
+        buddy_json.into(),
+        "--apply-to-all".into(),
+    ])?;
+    match created_buddy {
+        CliCommand::Ctl {
+            command:
+                ControlCommand::CreateBuddySprite {
+                    id,
+                    label,
+                    apply_to_all,
+                    ..
+                },
+            socket_path: None,
+        } => {
+            assert_eq!(id, "pixel_owl");
+            assert_eq!(label.as_deref(), Some("Pixel Owl"));
+            assert!(apply_to_all);
+        }
+        other => return Err(format!("unexpected parsed buddy command: {other:?}").into()),
+    }
+
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "buddies".into(),
+            "use".into(),
+            "pixel_owl".into(),
+            "--session".into(),
+            "1".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::SetBuddySprite {
+                session_id: SessionId::new(1),
+                sprite: owo_mux_core::BuddySpriteCommand::CustomBuddy {
+                    id: "pixel_owl".into(),
+                },
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "buddies".into(),
+            "use".into(),
+            "pixel_owl".into(),
+            "--all".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                theme_preset: None,
+                custom_palette_id: None,
+                attention_color: None,
+                icon_pack: None,
+                custom_buddy_id: Some(Some("pixel_owl".into())),
+                apply_to_all: true,
+                show_inline_buddies: None,
+                default_sidebar_mode: None,
+                terminal_font_size_px: None,
+                ambient_visible: None,
+                ambient_preset: None,
+                custom_ambient_id: None,
+                dangerously_skip_permissions: None,
+                confirm_close_session: None,
+                keep_alive_enabled: None,
+                notifications: owo_mux_core::NotificationSettingsUpdate::default(),
+                status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
+            },
+            socket_path: None,
+        }
+    );
+
+    assert!(matches!(
+        parse_cli_args([
+            "owo-mux".into(),
+            "ctl".into(),
+            "buddies".into(),
+            "use".into(),
+            "pixel_owl".into(),
+        ]),
+        Err(CliError::InvalidValue { .. })
+    ));
+
+    let settings_custom = parse_cli_args([
+        "owo-mux".into(),
+        "ctl".into(),
+        "settings".into(),
+        "set".into(),
+        "--theme".into(),
+        "sunset_coral".into(),
+        "--ambient-preset".into(),
+        "neon_reef".into(),
+        "--custom-buddy".into(),
+        "none".into(),
+    ])?;
+    assert_eq!(
+        settings_custom,
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                theme_preset: None,
+                custom_palette_id: Some("sunset_coral".into()),
+                attention_color: None,
+                icon_pack: None,
+                custom_buddy_id: Some(None),
+                apply_to_all: false,
+                show_inline_buddies: None,
+                default_sidebar_mode: None,
+                terminal_font_size_px: None,
+                ambient_visible: None,
+                ambient_preset: None,
+                custom_ambient_id: Some("neon_reef".into()),
+                dangerously_skip_permissions: None,
+                confirm_close_session: None,
+                keep_alive_enabled: None,
+                notifications: owo_mux_core::NotificationSettingsUpdate::default(),
+                status_bar: owo_mux_core::StatusBarSettingsUpdate::default(),
+            },
+            socket_path: None,
+        }
+    );
+
+    Ok(())
+}
+
+#[test]
+fn ctl_custom_asset_commands_round_trip_over_unix_control_socket()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = ShortTempDir::new("ctl-custom-assets")?;
+    let socket_path = dir.path().join("ctl.sock");
+    let sock_str = socket_path.to_string_lossy().into_owned();
+    let server = Arc::new(Mutex::new(SimControlServer::new_with_local_session()?));
+    let _listener = spawn_sim_listener(socket_path, McpPolicy::default(), Arc::clone(&server))?;
+
+    let (create_pal_code, create_pal_json) = run_ctl_cli_command(&[
+        "ctl",
+        "palettes",
+        "create",
+        "--id",
+        "copper_dusk",
+        "--label",
+        "Copper Dusk",
+        "--base",
+        "midnight",
+        "--color",
+        "accent_primary=#F59E0B",
+        "--activate",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(create_pal_code, Some(0));
+    assert_eq!(
+        create_pal_json
+            .get("palette")
+            .and_then(|p| p.get("id"))
+            .and_then(JsonValue::as_str),
+        Some("copper_dusk")
+    );
+    assert_eq!(
+        create_pal_json.get("activated").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let (list_pal_code, list_pal_json) =
+        run_ctl_cli_command(&["ctl", "palettes", "list", "--socket", &sock_str])?;
+    assert_eq!(list_pal_code, Some(0));
+    assert_eq!(
+        list_pal_json
+            .get("active_palette")
+            .and_then(JsonValue::as_str),
+        Some("copper_dusk")
+    );
+    assert_eq!(
+        list_pal_json
+            .get("active_is_custom")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let ambient_file = dir.path().join("reef.json");
+    fs::write(
+        &ambient_file,
+        r##"{"id":"coral_reef","label":"Coral Reef","gradient":[{"pos":0.0,"color":"#061522"},{"pos":1.0,"color":"#0F4C5C"}],"layers":[{"kind":"wave","color":"#38BDF8","amplitude":0.3,"frequency":1.5,"speed":0.5,"opacity":0.4}]}"##,
+    )?;
+    let ambient_file_str = ambient_file.to_string_lossy().into_owned();
+    let (create_amb_code, create_amb_json) = run_ctl_cli_command(&[
+        "ctl",
+        "ambients",
+        "create",
+        "--file",
+        &ambient_file_str,
+        "--activate",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(create_amb_code, Some(0));
+    assert_eq!(
+        create_amb_json
+            .get("ambient")
+            .and_then(|a| a.get("id"))
+            .and_then(JsonValue::as_str),
+        Some("coral_reef")
+    );
+
+    let (create_buddy_code, create_buddy_json) = run_ctl_cli_command(&[
+        "ctl",
+        "buddies",
+        "create",
+        "--json",
+        r##"{"id":"tiny_bot","label":"Tiny Bot","frames":{"idle":[{"format":"pixel_grid","palette":{".":null,"X":"#38BDF8"},"rows":["XX","XX"]}]}}"##,
+        "--apply-to-all",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(create_buddy_code, Some(0));
+    assert_eq!(
+        create_buddy_json
+            .get("buddy")
+            .and_then(|b| b.get("id"))
+            .and_then(JsonValue::as_str),
+        Some("tiny_bot")
+    );
+
+    let (list_buddy_code, list_buddy_json) =
+        run_ctl_cli_command(&["ctl", "buddies", "list", "--socket", &sock_str])?;
+    assert_eq!(list_buddy_code, Some(0));
+    assert_eq!(
+        list_buddy_json
+            .get("active_workspace_buddy_id")
+            .and_then(JsonValue::as_str),
+        Some("tiny_bot")
+    );
+
+    let (del_pal_code, _) = run_ctl_cli_command(&[
+        "ctl",
+        "palettes",
+        "delete",
+        "copper_dusk",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(del_pal_code, Some(0));
+    let (del_amb_code, _) = run_ctl_cli_command(&[
+        "ctl",
+        "ambients",
+        "delete",
+        "coral_reef",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(del_amb_code, Some(0));
+    let (del_buddy_code, _) = run_ctl_cli_command(&[
+        "ctl",
+        "buddies",
+        "delete",
+        "tiny_bot",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(del_buddy_code, Some(0));
+
+    Ok(())
 }

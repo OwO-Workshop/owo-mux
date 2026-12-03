@@ -91,6 +91,15 @@ impl JsonValue {
         }
     }
 
+    /// Returns a finite `f64` when this value is a `JsonValue::Float` or `JsonValue::Integer`.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Float(num) if num.is_finite() => Some(*num),
+            Self::Integer(num) => Some(*num as f64),
+            _ => None,
+        }
+    }
+
     /// Serializes this value into compact, single-line RFC 8259 JSON safe for newline-delimited framing.
     pub fn to_json_string(&self) -> String {
         let mut out = String::new();
@@ -573,6 +582,44 @@ pub(crate) fn decode_base64_bounded(
         index += 4;
     }
     Ok(out)
+}
+
+/// Standard RFC 4648 base64 encoding alphabet.
+const BASE64_ENCODE_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encodes `input` bytes into standard padded RFC 4648 base64 (`RULE-027`).
+pub fn encode_base64(input: &[u8]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, remainder) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let triple = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(BASE64_ENCODE_ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(BASE64_ENCODE_ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(BASE64_ENCODE_ALPHABET[((triple >> 6) & 0x3F) as usize] as char);
+        out.push(BASE64_ENCODE_ALPHABET[(triple & 0x3F) as usize] as char);
+    }
+    match remainder {
+        [a] => {
+            let triple = u32::from(*a) << 16;
+            out.push(BASE64_ENCODE_ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(BASE64_ENCODE_ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let triple = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(BASE64_ENCODE_ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(BASE64_ENCODE_ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+            out.push(BASE64_ENCODE_ALPHABET[((triple >> 6) & 0x3F) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Decodes one standard RFC 4648 base64 character into its 6-bit value.

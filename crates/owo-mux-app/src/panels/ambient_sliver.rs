@@ -5,13 +5,14 @@ use core_video::pixel_buffer::CVPixelBuffer;
 #[cfg(target_os = "macos")]
 use gpui::surface;
 use gpui::{
-    BoxShadow, Context, FontWeight, ImageSource, MouseButton, ObjectFit, RenderImage, div, img,
-    point, prelude::*, px, rgb, rgba,
+    BoxShadow, Context, FontWeight, ImageSource, MouseButton, ObjectFit, RenderImage, SharedString,
+    div, img, point, prelude::*, px, rgb, rgba,
 };
 use image::{Frame, RgbaImage};
 use owo_mux_core::{
     AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_INTERVAL_MS, AMBIENT_FRAME_WIDTH, AmbientPreset,
-    AmbientSliverState, CoreError, ThemeColors, render_ambient_frame_bgra,
+    AmbientSliverState, CoreError, CustomAmbientSpec, ThemeColors, render_ambient_frame_bgra,
+    render_custom_ambient_frame_bgra,
 };
 
 use crate::cockpit_shell::CockpitShell;
@@ -53,6 +54,8 @@ const AMBIENT_SHADOW_DIFFUSE_BLUR_PX: f32 = 20.0;
 pub struct AmbientSliverHost {
     /// Pure-Rust visibility and preset selection persisted to `ambient.json`.
     state: AmbientSliverState,
+    /// Optional active declarative custom ambient specification overriding `state.preset()`.
+    custom_spec: Option<Arc<CustomAmbientSpec>>,
     /// Mirrors whether the parent GPUI window is active so animation freezes at 0 Hz on blur.
     window_is_active: bool,
     /// Explicit pause flag freezing frame advancement while keeping the last frame visible.
@@ -84,6 +87,7 @@ impl AmbientSliverHost {
     pub fn new(initial_state: AmbientSliverState, window_is_active: bool) -> Self {
         Self {
             state: initial_state,
+            custom_spec: None,
             window_is_active,
             paused: false,
             occluded: false,
@@ -100,9 +104,14 @@ impl AmbientSliverHost {
         }
     }
 
-    /// Returns the current visibility and preset state snapshot.
-    pub const fn state(&self) -> AmbientSliverState {
-        self.state
+    /// Returns a cloned snapshot of the current visibility and preset state.
+    pub fn state(&self) -> AmbientSliverState {
+        self.state.clone()
+    }
+
+    /// Returns the active custom ambient slug if a declarative custom ambient is currently rendered.
+    pub fn custom_ambient_id(&self) -> Option<&str> {
+        self.custom_spec.as_deref().map(|spec| spec.id.as_str())
     }
 
     /// Returns whether the top-middle ambient bar is toggled visible.
@@ -176,11 +185,37 @@ impl AmbientSliverHost {
         Ok(())
     }
 
-    /// Switches the active preset and immediately refreshes the cached frame while visible.
+    /// Switches to a built-in preset, clears any custom ambient override, and refreshes the cached frame while visible.
     pub fn set_preset(&mut self, preset: AmbientPreset) {
-        let changed = self.state.preset() != preset;
+        let changed = self.state.preset() != preset || self.custom_spec.is_some();
+        self.custom_spec = None;
         self.state.set_preset(preset);
         if self.state.is_visible() && (changed || !self.has_ready_frame()) {
+            self.render_and_store_frame();
+        }
+    }
+
+    /// Activates a declarative custom procedural ambient spec and refreshes the cached frame while visible.
+    pub fn set_custom_ambient(&mut self, spec: Arc<CustomAmbientSpec>) {
+        let changed = self
+            .custom_spec
+            .as_deref()
+            .is_none_or(|current| current != spec.as_ref());
+        self.state.set_custom_ambient_id(Some(spec.id.clone()));
+        self.custom_spec = Some(spec);
+        if self.state.is_visible() && (changed || !self.has_ready_frame()) {
+            self.render_and_store_frame();
+        }
+    }
+
+    /// Clears any active custom ambient override and reverts to the persisted built-in preset.
+    pub fn clear_custom_ambient(&mut self) {
+        if self.custom_spec.is_none() && self.state.custom_ambient_id().is_none() {
+            return;
+        }
+        self.custom_spec = None;
+        self.state.set_custom_ambient_id(None);
+        if self.state.is_visible() {
             self.render_and_store_frame();
         }
     }
@@ -358,28 +393,33 @@ impl AmbientSliverHost {
         }
     }
 
-    /// Renders `(preset, phase_ms)` into the macOS zero-copy NV12 `CVPixelBuffer` ring, falling back to BGRA8 `RenderImage` on error or non-macOS.
+    /// Renders the active preset or custom spec into the macOS zero-copy NV12 `CVPixelBuffer` ring, falling back to BGRA8 `RenderImage` on error or non-macOS.
     fn render_and_store_frame(&mut self) {
         let preset = self.state.preset();
+        let custom_spec = self.custom_spec.clone();
         #[cfg(target_os = "macos")]
         if !self.surface_fallback_active {
-            let result = self.render_into_surface_ring(preset, self.phase_ms);
+            let result =
+                self.render_into_surface_ring(preset, custom_spec.as_deref(), self.phase_ms);
             if self.handle_surface_render_result(result) {
                 return;
             }
         }
 
-        let Some(next_frame) = build_ambient_frame_image(preset, self.phase_ms) else {
+        let Some(next_frame) =
+            build_ambient_frame_image(preset, custom_spec.as_deref(), self.phase_ms)
+        else {
             return;
         };
         self.retire_cached_frame(Some(next_frame));
     }
 
-    /// Lazily allocates the macOS triple-buffered `CVPixelBuffer` ring and renders `(preset, phase_ms)` into its next slot.
+    /// Lazily allocates the macOS triple-buffered `CVPixelBuffer` ring and renders the active ambient into its next slot.
     #[cfg(target_os = "macos")]
     fn render_into_surface_ring(
         &mut self,
         preset: AmbientPreset,
+        custom_spec: Option<&CustomAmbientSpec>,
         phase_ms: u64,
     ) -> Result<(), CoreError> {
         let ring = match self.surface_ring.as_mut() {
@@ -392,20 +432,33 @@ impl AmbientSliverHost {
                 self.surface_ring.insert(created)
             }
         };
-        ring.render_next_frame(preset, phase_ms)
+        ring.render_next_frame(preset, custom_spec, phase_ms)
     }
 }
 
 /// Renders one `AMBIENT_FRAME_WIDTH x AMBIENT_FRAME_HEIGHT` ambient frame directly into BGRA8 bytes in a single pass.
-fn render_ambient_bgra_bytes(preset: AmbientPreset, phase_ms: u64) -> Option<Vec<u8>> {
+fn render_ambient_bgra_bytes(
+    preset: AmbientPreset,
+    custom_spec: Option<&CustomAmbientSpec>,
+    phase_ms: u64,
+) -> Option<Vec<u8>> {
     let mut buffer = vec![0u8; AMBIENT_FRAME_BYTES];
-    let written = render_ambient_frame_bgra(
-        preset,
-        AMBIENT_FRAME_WIDTH,
-        AMBIENT_FRAME_HEIGHT,
-        phase_ms,
-        &mut buffer,
-    )?;
+    let written = match custom_spec {
+        Some(spec) => render_custom_ambient_frame_bgra(
+            spec,
+            AMBIENT_FRAME_WIDTH,
+            AMBIENT_FRAME_HEIGHT,
+            phase_ms,
+            &mut buffer,
+        )?,
+        None => render_ambient_frame_bgra(
+            preset,
+            AMBIENT_FRAME_WIDTH,
+            AMBIENT_FRAME_HEIGHT,
+            phase_ms,
+            &mut buffer,
+        )?,
+    };
     if written != AMBIENT_FRAME_BYTES {
         return None;
     }
@@ -425,7 +478,10 @@ mod macos_surface {
         kCVPixelBufferMetalCompatibilityKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     };
     use core_video::r#return::{CVReturn, kCVReturnSuccess};
-    use owo_mux_core::{AmbientPreset, CoreError, render_ambient_nv12_planes};
+    use owo_mux_core::{
+        AmbientPreset, CoreError, CustomAmbientSpec, render_ambient_nv12_planes,
+        render_custom_ambient_nv12_planes,
+    };
 
     /// Number of `IOSurface`-backed `CVPixelBuffer` slots rotated per frame so CPU writes never race Metal reads.
     pub(super) const AMBIENT_SURFACE_RING_SIZE: usize = 3;
@@ -712,11 +768,19 @@ mod macos_surface {
         pub(super) fn render_next_frame(
             &mut self,
             preset: AmbientPreset,
+            custom_spec: Option<&CustomAmbientSpec>,
             phase_ms: u64,
         ) -> Result<(), CoreError> {
             let slot = self.next_write_slot;
             let buffer = &self.buffers[slot];
-            write_nv12_frame_to_buffer(buffer, preset, self.width, self.height, phase_ms)?;
+            write_nv12_frame_to_buffer(
+                buffer,
+                preset,
+                custom_spec,
+                self.width,
+                self.height,
+                phase_ms,
+            )?;
             self.active_slot = Some(slot);
             self.next_write_slot = (slot + 1) % AMBIENT_SURFACE_RING_SIZE;
             Ok(())
@@ -731,6 +795,7 @@ mod macos_surface {
     fn write_nv12_frame_to_buffer(
         buffer: &CVPixelBuffer,
         preset: AmbientPreset,
+        custom_spec: Option<&CustomAmbientSpec>,
         width: usize,
         height: usize,
         phase_ms: u64,
@@ -808,10 +873,15 @@ mod macos_surface {
                 slice::from_raw_parts_mut(c_ptr, c_len),
             )
         };
-        render_ambient_nv12_planes(
-            preset, width, height, phase_ms, y_slice, y_stride, c_slice, c_stride,
-        )
-        .ok_or_else(|| {
+        let rendered = match custom_spec {
+            Some(spec) => render_custom_ambient_nv12_planes(
+                spec, width, height, phase_ms, y_slice, y_stride, c_slice, c_stride,
+            ),
+            None => render_ambient_nv12_planes(
+                preset, width, height, phase_ms, y_slice, y_stride, c_slice, c_stride,
+            ),
+        };
+        rendered.ok_or_else(|| {
             CoreError::backend(
                 "render_ambient_nv12_planes",
                 "failed to synthesize NV12 planes into CVPixelBuffer",
@@ -823,8 +893,12 @@ mod macos_surface {
 }
 
 /// Wraps a rendered BGRA8 ambient frame into a single-frame GPUI `RenderImage`.
-fn build_ambient_frame_image(preset: AmbientPreset, phase_ms: u64) -> Option<Arc<RenderImage>> {
-    let bgra = render_ambient_bgra_bytes(preset, phase_ms)?;
+fn build_ambient_frame_image(
+    preset: AmbientPreset,
+    custom_spec: Option<&CustomAmbientSpec>,
+    phase_ms: u64,
+) -> Option<Arc<RenderImage>> {
+    let bgra = render_ambient_bgra_bytes(preset, custom_spec, phase_ms)?;
     let width = u32::try_from(AMBIENT_FRAME_WIDTH).ok()?;
     let height = u32::try_from(AMBIENT_FRAME_HEIGHT).ok()?;
     let image = RgbaImage::from_raw(width, height, bgra)?;
@@ -869,10 +943,12 @@ fn ambient_bar_drop_shadows() -> Vec<BoxShadow> {
 /// without bleeding horizontally into neighboring panels.
 pub(crate) fn render_ambient_sliver(
     host: &AmbientSliverHost,
+    custom_ambients: &[(&str, &str)],
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
     let active_preset = host.preset();
+    let active_custom_id = host.custom_ambient_id();
     #[cfg(target_os = "macos")]
     let surface_frame = host.current_surface();
     let frame_source = host.current_frame().map(ImageSource::Render);
@@ -920,7 +996,9 @@ pub(crate) fn render_ambient_sliver(
         )
         .child(canvas_slot);
 
-    let popover = picker_open.then(|| render_ambient_style_popover(active_preset, colors, cx));
+    let popover = picker_open.then(|| {
+        render_ambient_style_popover(active_preset, active_custom_id, custom_ambients, colors, cx)
+    });
 
     div()
         .id("ambient-sliver-layer")
@@ -949,9 +1027,11 @@ pub(crate) fn render_ambient_sliver(
 }
 
 /// Renders the compact floating GPUI popover anchored beneath `#ambient-wasm-sliver` listing all
-/// built-in ambient styles with an active check indicator plus the `Hide Ambient Bar` action.
+/// built-in and saved custom ambient styles with an active check indicator plus the `Hide Ambient Bar` action.
 fn render_ambient_style_popover(
     active_preset: AmbientPreset,
+    active_custom_id: Option<&str>,
+    custom_ambients: &[(&str, &str)],
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
@@ -986,7 +1066,7 @@ fn render_ambient_style_popover(
         );
 
     for preset in AmbientPreset::ALL {
-        let is_selected = preset == active_preset;
+        let is_selected = active_custom_id.is_none() && preset == active_preset;
         card = card.child(
             div()
                 .id(ambient_preset_row_id(preset))
@@ -1028,6 +1108,66 @@ fn render_ambient_style_popover(
                     )
                 }),
         );
+    }
+
+    if !custom_ambients.is_empty() {
+        card = card
+            .child(div().h_px().my_1().bg(rgb(colors.border_subtle)))
+            .child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(colors.text_muted))
+                    .child("Custom"),
+            );
+        for &(id, label) in custom_ambients {
+            let is_selected = active_custom_id == Some(id);
+            let id_owned = id.to_string();
+            let label_owned = label.to_string();
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!("ambient-popover-custom-{id}")))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .when(is_selected, |el| {
+                        el.bg(rgb(colors.bg_surface_active))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(colors.text_primary))
+                    })
+                    .when(!is_selected, |el| {
+                        el.text_color(rgb(colors.text_secondary)).hover(|style| {
+                            style
+                                .bg(rgb(colors.bg_surface_hover))
+                                .text_color(rgb(colors.text_primary))
+                        })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, window, cx| {
+                            cx.stop_propagation();
+                            shell.select_custom_ambient(&id_owned, window, cx);
+                        }),
+                    )
+                    .child(label_owned)
+                    .when(is_selected, |el| {
+                        el.child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(colors.accent_primary))
+                                .child("✓"),
+                        )
+                    }),
+            );
+        }
     }
 
     card.child(div().h_px().my_1().bg(rgb(colors.border_subtle)))
@@ -1073,7 +1213,7 @@ mod tests {
     fn render_ambient_bgra_bytes_matches_native_shader_with_rb_channel_swizzle() -> TestResult {
         for preset in AmbientPreset::ALL {
             let phase_ms = 4_200;
-            let bgra = render_ambient_bgra_bytes(preset, phase_ms)
+            let bgra = render_ambient_bgra_bytes(preset, None, phase_ms)
                 .ok_or("expected valid BGRA ambient frame")?;
             assert_eq!(bgra.len(), AMBIENT_FRAME_BYTES);
 
@@ -1372,5 +1512,38 @@ mod tests {
         let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
         assert_eq!(ids.len(), AmbientPreset::ALL.len());
         assert_eq!(unique.len(), ids.len());
+    }
+
+    #[test]
+    fn host_renders_custom_declarative_ambient_in_nv12_and_bgra_fallback_modes() -> TestResult {
+        let spec = CustomAmbientSpec::parse_json(
+            r##"{"version":1,"id":"sunset_waves","label":"Sunset Waves","speed":1.0,"gradient":[{"pos":0.0,"color":"#12091E"},{"pos":1.0,"color":"#3B1740"}],"layers":[{"kind":"wave","color":"#F97316","amplitude":0.4,"frequency":1.6,"speed":0.8,"opacity":0.55}],"particles":[{"motion":"drift","color":"#FDE047","count":6,"size":0.04,"speed":0.4,"opacity":0.7}],"events":[{"kind":"streak","color":"#FFFFFF","period_ms":3000,"duration_ms":600,"intensity":0.8}]}"##,
+        )?;
+        let spec_arc = Arc::new(spec);
+        let interval = u64::from(AMBIENT_FRAME_INTERVAL_MS);
+
+        let mut host = AmbientSliverHost::new(
+            AmbientSliverState::new(true, AmbientPreset::AuroraDrift),
+            true,
+        );
+        host.set_custom_ambient(Arc::clone(&spec_arc));
+        assert_eq!(host.custom_ambient_id(), Some("sunset_waves"));
+
+        host.prepare_frame_for_render(100);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(host.current_surface().is_some());
+            assert!(host.advance_frame_if_due(100 + interval));
+            assert!(host.current_surface().is_some());
+            host.surface_ring = None;
+            host.surface_fallback_active = true;
+        }
+        host.prepare_frame_for_render(100 + interval * 2);
+        assert!(host.current_frame().is_some());
+
+        host.set_preset(AmbientPreset::Space);
+        assert_eq!(host.custom_ambient_id(), None);
+        assert_eq!(host.preset(), AmbientPreset::Space);
+        Ok(())
     }
 }
