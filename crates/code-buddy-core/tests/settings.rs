@@ -201,6 +201,7 @@ fn settings_serialize_parse_and_atomic_save_round_trip_with_owner_only_permissio
                             dangerously_skip_permissions: false,
                             confirm_close_session: true,
                             keep_alive_enabled: true,
+                            notifications: code_buddy_core::NotificationSettings::default(),
                         };
                         let serialized = serialize_app_settings(&expected);
                         assert!(serialized.ends_with('\n'));
@@ -248,6 +249,7 @@ fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() ->
             dangerously_skip_permissions: false,
             confirm_close_session: true,
             keep_alive_enabled: true,
+            notifications: code_buddy_core::NotificationSettings::default(),
         }
     );
 
@@ -547,6 +549,83 @@ fn settings_confirm_close_session_defaults_true_round_trips_and_validates() -> T
     ));
     assert!(matches!(
         parse_app_settings(r#"{"version": 1, "confirm_close_session": 0}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn settings_notifications_default_round_trip_clamp_and_validate() -> TestResult {
+    let defaults = AppSettings::default().notifications;
+    assert!(defaults.toast_enabled);
+    assert!(defaults.bell_enabled);
+    assert!(defaults.auto_dismiss);
+    assert_eq!(defaults.auto_dismiss_secs, 6);
+    assert!(defaults.notify_on_attention);
+    assert!(defaults.notify_on_error);
+    assert!(defaults.notify_on_info);
+    assert_eq!(defaults.toast_info_color, None);
+    assert_eq!(defaults.toast_attention_color, None);
+    assert_eq!(defaults.toast_error_color, None);
+    assert_eq!(defaults.toast_success_color, None);
+
+    let legacy_without_notifications = r#"{"version": 1, "theme_preset": "midnight"}"#;
+    assert_eq!(
+        parse_app_settings(legacy_without_notifications)?.notifications,
+        defaults
+    );
+
+    let null_notifications = r#"{"version": 1, "notifications": null}"#;
+    assert_eq!(
+        parse_app_settings(null_notifications)?.notifications,
+        defaults
+    );
+
+    let clamped_low =
+        parse_app_settings(r#"{"version": 1, "notifications": {"auto_dismiss_secs": 1}}"#)?;
+    assert_eq!(clamped_low.notifications.auto_dismiss_secs, 2);
+
+    let clamped_high =
+        parse_app_settings(r#"{"version": 1, "notifications": {"auto_dismiss_secs": 120}}"#)?;
+    assert_eq!(clamped_high.notifications.auto_dismiss_secs, 60);
+
+    let custom = AppSettings {
+        notifications: code_buddy_core::NotificationSettings {
+            toast_enabled: true,
+            bell_enabled: false,
+            auto_dismiss: false,
+            auto_dismiss_secs: 15,
+            notify_on_attention: true,
+            notify_on_error: false,
+            notify_on_info: true,
+            toast_info_color: Some(0x38BDF8),
+            toast_attention_color: Some(0xF59E0B),
+            toast_error_color: Some(0xEF4444),
+            toast_success_color: Some(0x10B981),
+        },
+        ..AppSettings::default()
+    };
+    let serialized = serialize_app_settings(&custom);
+    assert!(serialized.contains("\"notifications\":{"));
+    assert!(serialized.contains("\"toast_info_color\":\"#38BDF8\""));
+    assert!(serialized.contains("\"auto_dismiss\":false"));
+    assert_eq!(parse_app_settings(&serialized)?, custom);
+
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "notifications": "invalid"}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "notifications": {"toast_enabled": "yes"}}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "notifications": {"auto_dismiss_secs": "6s"}}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r##"{"version": 1, "notifications": {"toast_error_color": "#ZZZ"}}"##),
         Err(SettingsPersistenceError::Parse(_))
     ));
 

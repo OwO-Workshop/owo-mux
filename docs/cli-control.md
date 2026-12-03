@@ -33,9 +33,9 @@ allow_orchestrate = false
 Code Buddy separates local CLI automation from untrusted agent MCP sessions on the same `0o600` socket:
 
 - **`code-buddy health`** sends JSON-RPC `"health"`, answered directly from a lock-free `UiHeartbeat` (plus a dedicated 4-slot overflow pool) without touching or blocking on the GPUI main thread (`PROG-013`).
-- **`code-buddy ctl`** sends JSON-RPC `"ctl/call"`, restricted to an explicit 35-command CLI allowlist with full parameter validation before any mutation (`PROG-064`), plus client-side `code-buddy ctl screenshot` backed by `get_state` / `navigate_ui` and macOS `/usr/sbin/screencapture`. It does not require `--allow-orchestrate`, so local tools like `3-key Claude` work out of the box without exposing `orchestrate` tools to agents.
+- **`code-buddy ctl`** sends JSON-RPC `"ctl/call"`, restricted to an explicit 37-command CLI allowlist with full parameter validation before any mutation (`PROG-064`), plus client-side `code-buddy ctl screenshot` backed by `get_state` / `navigate_ui` and macOS `/usr/sbin/screencapture`. It does not require `--allow-orchestrate`, so local tools like `3-key Claude` work out of the box without exposing `orchestrate` tools to agents.
 - **`code-buddy mcp`** sends JSON-RPC `"tools/call"`, strictly enforcing `McpPolicy` fail-closed:
-  - **Default (`read` + `customize`, 28 tools):** `get_state`, `get_settings`, `update_settings`, `navigate_ui`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`.
+  - **Default (`read` + `customize`, 30 tools):** `get_state`, `get_settings`, `update_settings`, `send_toast`, `dismiss_toasts`, `navigate_ui`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`.
   - **Opt-in (`orchestrate`, 12 tools — disabled by default):** `create_session`, `close_session`, `dispatch_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `confirm_ticket_launcher`, `cancel_ticket_launcher`, `send_keys`, `read_terminal`, `capture_screenshot`, `quit`. Enabling requires `[mcp] allow_orchestrate = true` (or `--allow-orchestrate` on both `code-buddy` and `code-buddy mcp`).
 
 ## Exit Codes & Error Envelope
@@ -193,6 +193,25 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     "effective_attention_color": "#FBBF24",
     "icon_pack": "fitness_frenzy",
     "keep_alive_enabled": true,
+    "notifications": {
+      "auto_dismiss": true,
+      "auto_dismiss_secs": 6,
+      "bell_enabled": true,
+      "effective_colors": {
+        "attention": "#FBBF24",
+        "error": "#F87171",
+        "info": "#4C8DFF",
+        "success": "#34D399"
+      },
+      "notify_on_attention": true,
+      "notify_on_error": true,
+      "notify_on_info": true,
+      "toast_attention_color": null,
+      "toast_enabled": true,
+      "toast_error_color": null,
+      "toast_info_color": null,
+      "toast_success_color": null
+    },
     "session_override_count": 0,
     "show_inline_buddies": true,
     "terminal_font_size_px": 13,
@@ -371,7 +390,18 @@ code-buddy ctl settings set \
   [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space>] \
   [--dangerously-skip-permissions <true|false>] \
   [--confirm-close-session <true|false>] \
-  [--keep-alive <true|false>]
+  [--keep-alive <true|false>] \
+  [--toast-enabled <true|false>] \
+  [--bell-enabled <true|false>] \
+  [--auto-dismiss <true|false>] \
+  [--auto-dismiss-secs <2..=60>] \
+  [--notify-on-attention <true|false>] \
+  [--notify-on-error <true|false>] \
+  [--notify-on-info <true|false>] \
+  [--toast-info-color <#RRGGBB|swatch|default>] \
+  [--toast-attention-color <#RRGGBB|swatch|default>] \
+  [--toast-error-color <#RRGGBB|swatch|default>] \
+  [--toast-success-color <#RRGGBB|swatch|default>]
 ```
 
 - `settings get` (`get_settings`, `CapabilityTier::Read`) and `settings set` (`update_settings`, `CapabilityTier::Customize`) return the full persisted preferences object:
@@ -387,6 +417,25 @@ code-buddy ctl settings set \
   "effective_attention_color": "#22D3EE",
   "icon_pack": "code_buddy_standard",
   "keep_alive_enabled": true,
+  "notifications": {
+    "auto_dismiss": true,
+    "auto_dismiss_secs": 6,
+    "bell_enabled": true,
+    "effective_colors": {
+      "attention": "#22D3EE",
+      "error": "#EF4444",
+      "info": "#E5E5E5",
+      "success": "#D4D4D4"
+    },
+    "notify_on_attention": true,
+    "notify_on_error": true,
+    "notify_on_info": true,
+    "toast_attention_color": null,
+    "toast_enabled": true,
+    "toast_error_color": null,
+    "toast_info_color": null,
+    "toast_success_color": null
+  },
   "session_override_count": 0,
   "show_inline_buddies": true,
   "terminal_font_size_px": 16,
@@ -396,8 +445,27 @@ code-buddy ctl settings set \
 
 - Every mutation updates live UI state across the main cockpit and any open Settings window, clears terminal `shaped_row_cache` where needed, and persists atomically to `settings.json` / `ambient.json`.
 - `--apply-to-all` clears all per-Session Buddy sprite overrides immediately so every open Session uses the active Icon Pack (preserving custom Buddy notes).
-- Pass `--attention-color default` (or JSON `"default"` / `null` in MCP) to clear the custom Needs-Attention override back to the active theme preset's default.
+- Pass `--attention-color default` (or JSON `"default"` / `null` in MCP) to clear the custom Needs-Attention override back to the active theme preset's default. The same `#RRGGBB`, named swatch, or `"default"` / `null` syntax works for `--toast-info-color`, `--toast-attention-color`, `--toast-error-color`, and `--toast-success-color`.
 - Updating `dangerously_skip_permissions` via MCP `update_settings` requires the opt-in `orchestrate` tier (`--allow-orchestrate` or `[mcp] allow_orchestrate = true`), while local `code-buddy ctl settings set --dangerously-skip-permissions <true|false>` is always permitted.
+
+### 8b. Toast Notifications & Bell (`customize` tier)
+
+```bash
+code-buddy ctl toast send \
+  [--kind <info|attention|error|success>] \
+  --title <text> \
+  [--body <text>] \
+  [--session <id>] \
+  [--action <open_settings|configure>] \
+  [--action-label <text>]
+code-buddy ctl toast dismiss [<toast_id>]
+```
+
+Maps to MCP `send_toast` and `dismiss_toasts` (`CapabilityTier::Customize`, enabled by default):
+
+- `toast send` -> `{"active_count": 1, "bell_played": false, "shown": true, "suppressed": false, "toast": {"action": {"label": "Configure", "type": "open_settings"}, "body": "SSH connection refused", "created_at_ms": 1200, "expires_at_ms": 7200, "id": 1, "kind": "error", "session_id": null, "title": "Host devbox unreachable"}}`
+- `toast dismiss [<toast_id>]` -> `{"dismissed": 1, "remaining": 0}` (omit `<toast_id>` to dismiss all active toasts).
+- Both `toast send` and automatic runtime alerts honor persisted `notifications` settings (`toast_enabled`, `bell_enabled`, `auto_dismiss`, `auto_dismiss_secs`, and category toggles). When `auto_dismiss` is `false` or no toasts are active, the cockpit stays at 0 Hz idle without polling.
 
 ### 9. UI Navigation
 

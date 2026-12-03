@@ -15,24 +15,26 @@ use code_buddy_core::{
     ArtifactStateSnapshot, ArtifactTarget, AttentionColorUpdate, BuddyIconId, BuddySpriteCommand,
     ClickCursorTrigger, CockpitController, CockpitRuntime, CockpitStateSnapshot, CodeBuddyConfig,
     ControlCommand, ControlError, CoreError, CycleDirection, DEFAULT_TERMINAL_FONT_SIZE_PX,
-    DefaultSidebarMode, DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot,
-    DispatchPlan, DispatchRequest, FocusTarget, Host, HostConnectionStatus, HostId, HostKind,
-    IconPackId, JsonValue, KeepAliveController, KeyModifiers, LayoutPreset,
-    MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy, PaletteActionKind,
-    PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
-    PalettePrefixFilter, PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion,
-    PumpOutcome, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab,
-    SYSTEM_MONITOR_POLL_INTERVAL_MS, SessionBackend, SessionHistory, SessionHistoryEntry,
-    SessionHistoryError, SessionId, SessionStatus, SessionTrackerItem, SettingsStateSnapshot,
-    SidebarMode, SmartCopyTarget, TERMINAL_FONT_SIZE_STEP_PX, TICKET_SYNC_STALE_THRESHOLD_MS,
-    TerminalBackend, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
-    TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot, ThemeColors,
-    ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase,
-    TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo, UiHeartbeat, UiNavigationTarget,
-    UiStateSnapshot, UnattachedPaneItem, WindowsStateSnapshot, add_remote_host_to_config_path,
-    apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
-    apply_restored_session_metadata, apply_skip_permissions_flag, artifact_kind_wire_name,
-    build_attach_pane_palette_item, build_reopen_session_palette_item,
+    DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode, DiscoveredArtifact,
+    DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget,
+    Host, HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
+    KeyModifiers, LayoutPreset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy,
+    NotificationSettingsUpdate, PaletteActionKind, PaletteArtifactAction, PaletteCategory,
+    PaletteItem, PaletteItemKind, PaletteKeyAction, PalettePrefixFilter, PanelSlot,
+    PersistedSession, PersistedSessionsState, PowerAssertion, PumpOutcome, RegisteredWasmPanel,
+    RemoteHostConfig, RepoSlug, RightDrawerTab, SYSTEM_MONITOR_POLL_INTERVAL_MS, SessionBackend,
+    SessionHistory, SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
+    SessionTrackerItem, SettingsStateSnapshot, SidebarMode, SmartCopyTarget,
+    TERMINAL_FONT_SIZE_STEP_PX, TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalKeyInput,
+    TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize,
+    TerminalSnapshot, ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId,
+    TicketRecord, TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo,
+    ToastActionButton, ToastCenter, ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome,
+    ToastRequest, UiHeartbeat, UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem,
+    WindowsStateSnapshot, add_remote_host_to_config_path, apply_buddy_note_command,
+    apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
+    apply_skip_permissions_flag, artifact_kind_wire_name, build_attach_pane_palette_item,
+    build_reopen_session_palette_item,
     build_ticket_dispatch_prompt, capture_closed_session_history_entry,
     capture_persisted_sessions_preserving_order, clamp_terminal_font_size_px,
     clear_dismissed_remote_pane, current_epoch_ms, decode_working_directory_path,
@@ -49,11 +51,12 @@ use code_buddy_core::{
     resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
     save_ambient_state_atomic, save_app_settings_atomic, save_session_history_atomic,
     save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
-    serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
-    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
-    serialize_navigate_ui_payload, serialize_panels_payload, serialize_settings_state_payload,
-    serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
-    should_auto_adopt_discovered_remote_pane, should_auto_refresh_visible_tickets,
+    serialize_cockpit_state, serialize_cycle_result, serialize_dismiss_toasts_payload,
+    serialize_dispatch_launcher_payload, serialize_dispatch_result, serialize_keep_alive_payload,
+    serialize_layout_payload, serialize_navigate_ui_payload, serialize_panels_payload,
+    serialize_send_toast_payload, serialize_settings_state_payload, serialize_tickets_payload,
+    serialize_tickets_state_payload, session_id_to_json, should_auto_adopt_discovered_remote_pane,
+    should_auto_refresh_visible_tickets, step_toast_auto_dismiss_secs,
     terminal_line_height_for_font_size, tickets_next_deadline_ms,
 };
 use gpui::{
@@ -77,14 +80,16 @@ use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
 use crate::macos_window;
 use crate::panels::{
     AmbientSliverHost, ArtifactListProps, ArtifactPanelHost, BuddiesSliverState,
-    BuddyCharacterPickerState, BuddyCharacterPickerViewport, CommandPaletteState, MonitorHostPill,
-    RightDrawerProps, RunbookPopoverViewport, SessionDragReorderState, SessionTrackerState,
-    SidebarItemSpan, SystemMonitorRenderProps, SystemMonitorState, TicketDetailModalState,
-    TicketsPanelState, ZoomModalState, ZoomModalViewport, active_builtin_icon_for_session,
-    apply_buddy_picker_sprite, render_ambient_sliver, render_buddy_character_picker,
+    BuddyCharacterPickerState, BuddyCharacterPickerViewport, CommandPaletteState, MacOsBellPlayer,
+    MonitorHostPill, RightDrawerProps, RunbookPopoverViewport, SessionDragReorderState,
+    SessionTrackerState, SidebarItemSpan, SystemMonitorRenderProps, SystemMonitorState,
+    TicketDetailModalState, TicketsPanelState, ZoomModalState, ZoomModalViewport,
+    active_builtin_icon_for_session, apply_buddy_picker_sprite, detect_completed_tickets,
+    error_should_offer_configure_hosts, render_ambient_sliver, render_buddy_character_picker,
     render_command_palette, render_right_drawer, render_runbook_step_popover,
     render_session_tracker, render_sidebar_panel, render_system_monitor_modal,
-    render_ticket_detail_modal, render_tickets_kanban_modal, select_buddy_picker_pack,
+    render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
+    select_buddy_picker_pack,
     toggle_buddy_character_picker,
 };
 use crate::remote_artifact::{
@@ -286,8 +291,14 @@ pub struct CockpitShell {
     remote_artifact_fetch: RemoteArtifactFetchTracker,
     /// Unified user-resized width override and active drag session for the right drawer.
     right_drawer_resize: RightPanelResizeState,
-    /// Latest top-level runtime or startup error rendered in the Terminal Panel banner.
+    /// Latest top-level runtime or startup error mirrored in `get_state` and surfaced via Error toasts.
     last_error: Option<String>,
+    /// Last `last_error` value already surfaced as a bottom-right Error toast so repeated renders never spam duplicates.
+    last_toasted_error: Option<String>,
+    /// Pure-Rust bottom-right toast queue, deduplication, auto-dismiss deadlines, and Session attention transition tracker.
+    toasts: ToastCenter,
+    /// Non-blocking macOS AppKit Bell player behind the testable `BellPlayer` seam.
+    bell_player: MacOsBellPlayer,
     /// Right-hand Tickets Panel state, caches, background sync handles, and Dispatch launcher.
     tickets: TicketsPanelState,
     /// Tracks previous `PanelSlot::Tickets` visibility so hidden-to-visible transitions trigger stale auto-refresh once.
@@ -745,6 +756,9 @@ impl CockpitShell {
             remote_artifact_fetch: RemoteArtifactFetchTracker::new(),
             right_drawer_resize: RightPanelResizeState::new(),
             last_error,
+            last_toasted_error: None,
+            toasts: ToastCenter::new(),
+            bell_player: MacOsBellPlayer::new(),
             tickets,
             tickets_was_visible,
             remote_host_configs,
@@ -791,6 +805,8 @@ impl CockpitShell {
         if shell.keep_alive.is_enabled() {
             shell.trigger_keep_alive_environment_probe(cx);
         }
+        let startup_ms = shell.elapsed_ms();
+        shell.sync_last_error_toast(startup_ms);
         shell.reschedule_deadline_timer(cx);
         shell.pty_wakeup_signal.signal();
         shell.refresh_tickets(cx);
@@ -829,6 +845,18 @@ impl CockpitShell {
         }
 
         if self.sync_active_session_repo_if_cwd_changed(cx) {
+            should_notify = true;
+        }
+
+        if self.toasts.sync_session_attention_transitions(
+            self.runtime.controller().sessions(),
+            &self.app_settings.notifications,
+            now_ms,
+            &mut self.bell_player,
+        ) {
+            should_notify = true;
+        }
+        if self.sync_last_error_toast(now_ms) {
             should_notify = true;
         }
 
@@ -900,6 +928,7 @@ impl CockpitShell {
             self.tickets.has_watched_repos(),
             now_ms,
         );
+        let toast_deadline = self.toasts.next_deadline_ms();
         compute_next_shell_deadline_ms(
             now_ms,
             buddy_deadline,
@@ -908,6 +937,7 @@ impl CockpitShell {
             sessions_flush_deadline,
             power_probe_deadline,
             tickets_deadline,
+            toast_deadline,
         )
     }
 
@@ -982,6 +1012,10 @@ impl CockpitShell {
         }
 
         if self.ambient_sliver.advance_frame_if_due(now_ms) {
+            should_notify = true;
+        }
+
+        if self.toasts.prune_expired(now_ms) {
             should_notify = true;
         }
 
@@ -1148,6 +1182,12 @@ impl CockpitShell {
         }
         self.dismiss_transient_overlays();
         self.last_error = None;
+        self.last_toasted_error = None;
+        if let Some(active_id) = self.runtime.controller().active_session_id()
+            && self.toasts.dismiss_for_session(active_id)
+        {
+            self.reschedule_deadline_timer(cx);
+        }
         self.snapshot_dirty = true;
         self.scroll_pixel_remainder = 0.0;
         self.persist_sessions_now();
@@ -1533,6 +1573,7 @@ impl CockpitShell {
                 dangerously_skip_permissions,
                 confirm_close_session,
                 keep_alive_enabled,
+                notifications,
             } => {
                 if let Some(enabled) = keep_alive_enabled
                     && let Err(err) = self.set_keep_alive_enabled(enabled, cx)
@@ -1577,12 +1618,66 @@ impl CockpitShell {
                 if let Some(enabled) = confirm_close_session {
                     self.set_confirm_close_session(enabled, cx);
                 }
+                if !notifications.is_empty() {
+                    self.apply_notification_settings_update(notifications, cx);
+                }
                 cx.notify();
                 (
                     Ok(serialize_settings_state_payload(
                         &self.settings_state_snapshot(),
                     )),
                     true,
+                )
+            }
+            ControlCommand::SendToast {
+                kind,
+                title,
+                body,
+                session_id,
+                action,
+                action_label,
+            } => {
+                if let Some(sid) = session_id
+                    && self.runtime.controller().session(sid).is_none()
+                {
+                    return (
+                        Err(ControlError::ExecutionFailed(format!(
+                            "session {sid} does not exist"
+                        ))),
+                        false,
+                    );
+                }
+                let mut request = ToastRequest::new(kind, title);
+                if let Some(body_text) = body {
+                    request = request.with_body(body_text);
+                }
+                if let Some(sid) = session_id {
+                    request = request.with_session_id(sid);
+                }
+                if let Some(act) = action {
+                    request = request.with_action(act.into_button(action_label.as_deref()));
+                }
+                let outcome = self.push_toast(request, cx);
+                let created = outcome.toast_id.and_then(|id| self.toasts.get(id));
+                let payload =
+                    serialize_send_toast_payload(outcome, created, self.toasts.toasts().len());
+                (Ok(payload), outcome.shown)
+            }
+            ControlCommand::DismissToasts { toast_id } => {
+                let dismissed = match toast_id {
+                    Some(id) => usize::from(self.toasts.dismiss(id)),
+                    None => self.toasts.dismiss_all(),
+                };
+                if dismissed > 0 {
+                    self.reschedule_deadline_timer(cx);
+                    cx.notify();
+                }
+                (
+                    Ok(serialize_dismiss_toasts_payload(
+                        dismissed,
+                        self.toasts.toasts().len(),
+                    )),
+                    dismissed > 0,
                 )
             }
             ControlCommand::NavigateUi { target } => self.execute_sync_navigate_ui(target, cx),
@@ -3167,6 +3262,12 @@ impl CockpitShell {
     ) {
         self.dismiss_transient_overlays();
         self.last_error = None;
+        self.last_toasted_error = None;
+        if let Some(active_id) = self.runtime.controller().active_session_id()
+            && self.toasts.dismiss_for_session(active_id)
+        {
+            self.reschedule_deadline_timer(cx);
+        }
         self.snapshot_dirty = true;
         self.scroll_pixel_remainder = 0.0;
         self.user_switched_session = true;
@@ -3394,6 +3495,7 @@ impl CockpitShell {
             dangerously_skip_permissions: snapshot.dangerously_skip_permissions,
             confirm_close_session: snapshot.confirm_close_session,
             keep_alive_enabled: snapshot.keep_alive_enabled,
+            notifications: snapshot.notifications,
             session_override_count: snapshot.session_override_count,
         }
     }
@@ -3755,6 +3857,7 @@ impl CockpitShell {
             confirm_close_session: self.app_settings.confirm_close_session,
             keep_alive_enabled: self.keep_alive.is_enabled(),
             keep_alive_headline: keep_alive_summary.headline,
+            notifications: self.app_settings.notifications,
             session_override_count,
             hosts,
         }
@@ -4055,6 +4158,283 @@ impl CockpitShell {
         }
     }
 
+    /// Applies a partial `NotificationSettingsUpdate`, reconciles active toast timers, persists `settings.json`, and reschedules deadlines (`RULE-027`).
+    fn apply_notification_settings_update(
+        &mut self,
+        update: NotificationSettingsUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.app_settings.notifications;
+        update.apply_to(&mut self.app_settings.notifications);
+        if self.app_settings.notifications == before {
+            return;
+        }
+        let now_ms = self.elapsed_ms();
+        self.toasts
+            .on_settings_updated(&self.app_settings.notifications, now_ms);
+        self.persist_settings_now();
+        self.reschedule_deadline_timer(cx);
+        cx.notify();
+    }
+
+    /// Toggles `notifications.toast_enabled` and persists `settings.json`.
+    pub(crate) fn toggle_toast_enabled(&mut self, cx: &mut Context<Self>) {
+        let next = !self.app_settings.notifications.toast_enabled;
+        self.apply_notification_settings_update(
+            NotificationSettingsUpdate {
+                toast_enabled: Some(next),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    /// Toggles `notifications.bell_enabled` and persists `settings.json`.
+    pub(crate) fn toggle_bell_enabled(&mut self, cx: &mut Context<Self>) {
+        let next = !self.app_settings.notifications.bell_enabled;
+        self.apply_notification_settings_update(
+            NotificationSettingsUpdate {
+                bell_enabled: Some(next),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    /// Switches between auto-dismiss (`true`) and click-to-dismiss (`false`) modes and persists `settings.json`.
+    pub(crate) fn set_toast_auto_dismiss(&mut self, auto_dismiss: bool, cx: &mut Context<Self>) {
+        self.apply_notification_settings_update(
+            NotificationSettingsUpdate {
+                auto_dismiss: Some(auto_dismiss),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    /// Steps `notifications.auto_dismiss_secs` by signed `delta` (clamped `2..=60`) and persists `settings.json`.
+    pub(crate) fn step_toast_auto_dismiss_secs(&mut self, delta: i64, cx: &mut Context<Self>) {
+        let next =
+            step_toast_auto_dismiss_secs(self.app_settings.notifications.auto_dismiss_secs, delta);
+        self.apply_notification_settings_update(
+            NotificationSettingsUpdate {
+                auto_dismiss_secs: Some(next),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    /// Resets `notifications.auto_dismiss_secs` to `DEFAULT_TOAST_AUTO_DISMISS_SECS` (`6 s`) and persists `settings.json`.
+    pub(crate) fn reset_toast_auto_dismiss_secs(&mut self, cx: &mut Context<Self>) {
+        self.apply_notification_settings_update(
+            NotificationSettingsUpdate {
+                auto_dismiss_secs: Some(DEFAULT_TOAST_AUTO_DISMISS_SECS),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    /// Toggles `notifications.notify_on_attention` and persists `settings.json`.
+    pub(crate) fn toggle_notify_on_attention(&mut self, cx: &mut Context<Self>) {
+        let next = !self.app_settings.notifications.notify_on_attention;
+        self.apply_notification_settings_update(
+            NotificationSettingsUpdate {
+                notify_on_attention: Some(next),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    /// Toggles `notifications.notify_on_error` and persists `settings.json`.
+    pub(crate) fn toggle_notify_on_error(&mut self, cx: &mut Context<Self>) {
+        let next = !self.app_settings.notifications.notify_on_error;
+        self.apply_notification_settings_update(
+            NotificationSettingsUpdate {
+                notify_on_error: Some(next),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    /// Toggles `notifications.notify_on_info` and persists `settings.json`.
+    pub(crate) fn toggle_notify_on_info(&mut self, cx: &mut Context<Self>) {
+        let next = !self.app_settings.notifications.notify_on_info;
+        self.apply_notification_settings_update(
+            NotificationSettingsUpdate {
+                notify_on_info: Some(next),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    /// Sets or clears (`None`) a custom `#RRGGBB` accent override for `kind` and persists `settings.json`.
+    pub(crate) fn set_toast_kind_color(
+        &mut self,
+        kind: ToastKind,
+        color: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let spec = match color {
+            Some(rgb) => AttentionColorUpdate::Color(rgb & 0x00FF_FFFF),
+            None => AttentionColorUpdate::Default,
+        };
+        let mut patch = NotificationSettingsUpdate::default();
+        match kind {
+            ToastKind::Info => patch.toast_info_color = Some(spec),
+            ToastKind::NeedsAttention => patch.toast_attention_color = Some(spec),
+            ToastKind::Error => patch.toast_error_color = Some(spec),
+            ToastKind::Success => patch.toast_success_color = Some(spec),
+        }
+        self.apply_notification_settings_update(patch, cx);
+    }
+
+    /// Enqueues a preview toast and optional Bell chime from the Settings window's `Test Toast` button.
+    pub(crate) fn send_test_notification_toast(&mut self, cx: &mut Context<Self>) {
+        let _ = self.push_toast(
+            ToastRequest::new(ToastKind::Success, "Test notification")
+                .with_body("Bottom-right toasts and Bell chime are active."),
+            cx,
+        );
+    }
+
+    /// Pushes a toast request through `ToastCenter`, rescheduling the 0 Hz deadline timer when an auto-dismiss deadline becomes active.
+    fn push_toast(&mut self, request: ToastRequest, cx: &mut Context<Self>) -> ToastPushOutcome {
+        let now_ms = self.elapsed_ms();
+        let outcome = self.toasts.push(
+            request,
+            &self.app_settings.notifications,
+            now_ms,
+            &mut self.bell_player,
+        );
+        if outcome.shown {
+            self.reschedule_deadline_timer_if_sooner(cx);
+            cx.notify();
+        }
+        outcome
+    }
+
+    /// Surfaces any newly recorded `last_error` as a deduplicated bottom-right Error toast (attaching `"Configure"` on Host errors).
+    fn sync_last_error_toast(&mut self, now_ms: u64) -> bool {
+        if self.last_error == self.last_toasted_error {
+            return false;
+        }
+        self.last_toasted_error = self.last_error.clone();
+        let Some(message) = self.last_error.clone() else {
+            return false;
+        };
+        let mut request = ToastRequest::new(ToastKind::Error, "Error")
+            .with_body(message.clone())
+            .with_dedupe_key(format!("error:{message}"));
+        if error_should_offer_configure_hosts(&message) {
+            request = request.with_action(ToastActionButton::configure_settings());
+        }
+        self.toasts
+            .push(
+                request,
+                &self.app_settings.notifications,
+                now_ms,
+                &mut self.bell_player,
+            )
+            .shown
+    }
+
+    /// Emits deduplicated `Success` toasts + Bell for Tickets that disappeared from `repo`'s open list after a prior sync.
+    fn notify_completed_tickets_for_repo(
+        &mut self,
+        repo: &RepoSlug,
+        fresh_open_tickets: &[TicketRecord],
+        now_ms: u64,
+    ) -> bool {
+        if !self.tickets.repo_last_synced_ms.contains_key(repo) {
+            return false;
+        }
+        let completed = detect_completed_tickets(&self.tickets.records, repo, fresh_open_tickets);
+        let mut shown_any = false;
+        for (ticket_id, number, title) in completed {
+            let request =
+                ToastRequest::new(ToastKind::Success, format!("Ticket #{number} completed"))
+                    .with_body(title)
+                    .with_dedupe_key(format!("ticket-done:{ticket_id}"));
+            if self
+                .toasts
+                .push(
+                    request,
+                    &self.app_settings.notifications,
+                    now_ms,
+                    &mut self.bell_player,
+                )
+                .shown
+            {
+                shown_any = true;
+            }
+        }
+        shown_any
+    }
+
+    /// Handles a click on a toast card body: focuses the target Session for `NeedsAttention` toasts and dismisses the toast.
+    pub(crate) fn handle_toast_body_click(
+        &mut self,
+        toast_id: ToastId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(outcome) = self.toasts.click_toast(toast_id) else {
+            return;
+        };
+        self.apply_toast_click_outcome(outcome, window, cx);
+        self.reschedule_deadline_timer(cx);
+        cx.notify();
+    }
+
+    /// Handles a click on a toast card's action button (such as `"Configure"` on Host errors) and dismisses the toast.
+    pub(crate) fn handle_toast_action_click(
+        &mut self,
+        toast_id: ToastId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(outcome) = self.toasts.trigger_toast_action(toast_id) else {
+            return;
+        };
+        self.apply_toast_click_outcome(outcome, window, cx);
+        self.reschedule_deadline_timer(cx);
+        cx.notify();
+    }
+
+    /// Dismisses toast `toast_id` from its `×` button without switching Sessions or opening Settings.
+    pub(crate) fn dismiss_toast_by_id(&mut self, toast_id: ToastId, cx: &mut Context<Self>) {
+        if self.toasts.dismiss(toast_id) {
+            self.reschedule_deadline_timer(cx);
+            cx.notify();
+        }
+    }
+
+    /// Routes a `ToastClickOutcome` to Session focus, Settings window, or Ticket focus (`RULE-027`).
+    fn apply_toast_click_outcome(
+        &mut self,
+        outcome: ToastClickOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            ToastClickOutcome::DismissedOnly => {}
+            ToastClickOutcome::FocusSession(session_id) => {
+                self.focus_session_by_id(session_id, window, cx);
+            }
+            ToastClickOutcome::OpenSettings => {
+                self.open_settings_window(cx);
+            }
+            ToastClickOutcome::FocusTicket(ticket_id) => {
+                self.focus_ticket_by_id(&ticket_id, window, cx);
+            }
+        }
+    }
+
     /// Persists a validated remote SSH Host into `config.toml` and hot-registers its live `tmux` backend so it appears immediately in the Sidebar Host carousel.
     pub(crate) fn add_remote_host(
         &mut self,
@@ -4118,12 +4498,18 @@ impl CockpitShell {
             return Err(err.to_string());
         }
 
+        let host_label = config.label.clone();
         self.remote_host_configs.insert(host_id.clone(), config);
         self.pruned_remote_hosts.remove(&host_id);
         self.runtime
             .session_backend_mut()
             .add_remote_host(host_id, remote_backend);
         self.last_error = None;
+        self.last_toasted_error = None;
+        let _ = self.push_toast(
+            ToastRequest::new(ToastKind::Info, format!("Added remote Host {host_label}")),
+            cx,
+        );
         self.pty_wakeup_signal.signal();
         self.reschedule_deadline_timer_if_sooner(cx);
         cx.notify();
@@ -4933,6 +5319,11 @@ impl CockpitShell {
                         Ok(open_tickets) => {
                             if !is_stale {
                                 let now_ms = shell.elapsed_ms();
+                                shell.notify_completed_tickets_for_repo(
+                                    repo,
+                                    &open_tickets,
+                                    now_ms,
+                                );
                                 shell.tickets.record_repo_synced(repo, now_ms);
                                 merge_repo_ticket_records(
                                     &mut shell.tickets.records,
@@ -5378,6 +5769,7 @@ impl CockpitShell {
                     Ok(open_tickets) => {
                         if is_current_generation {
                             let now_ms = shell.elapsed_ms();
+                            shell.notify_completed_tickets_for_repo(&repo, &open_tickets, now_ms);
                             shell.tickets.record_repo_synced(&repo, now_ms);
                             shell.tickets.discovered_repos.insert(repo.clone());
                             merge_repo_ticket_records(
@@ -5652,6 +6044,13 @@ impl CockpitShell {
             Err(err) => {
                 self.remote_artifact_fetch.invalidate();
                 self.artifact_panel.set_remote_error(&err);
+                let mut req = ToastRequest::new(ToastKind::Error, "Remote Host error")
+                    .with_body(err.to_string())
+                    .with_dedupe_key(format!("remote-artifact-error:{err}"));
+                if self.artifact_panel.show_configure_hosts() {
+                    req = req.with_action(ToastActionButton::configure_settings());
+                }
+                let _ = self.push_toast(req, cx);
                 return;
             }
         };
@@ -7566,18 +7965,6 @@ impl CockpitShell {
             .on_scroll_wheel(cx.listener(|shell, event, _window, cx| {
                 shell.handle_scroll_wheel(event, cx);
             }))
-            .when_some(self.last_error.clone(), |el, error_msg| {
-                el.child(
-                    div()
-                        .flex_shrink_0()
-                        .px_3()
-                        .py_1()
-                        .bg(rgb(colors.status_error))
-                        .text_xs()
-                        .text_color(rgb(colors.bg_window))
-                        .child(error_msg),
-                )
-            })
             .child(if has_active_session {
                 div()
                     .id("terminal-surface-wrapper")
@@ -10054,6 +10441,9 @@ impl Render for CockpitShell {
         let colors = self.theme_colors;
         let is_focused = self.focus_handle.is_focused(window);
         let now_ms = self.elapsed_ms();
+        if self.sync_last_error_toast(now_ms) {
+            self.reschedule_deadline_timer_if_sooner(cx);
+        }
         let mut modal_finished_closing = false;
         if self.kanban_modal.is_animating() {
             let transitioned = if self.window_is_active {
@@ -10281,6 +10671,13 @@ impl Render for CockpitShell {
             cx,
         );
 
+        let toast_overlay = render_toast_overlay(
+            self.toasts.toasts(),
+            &self.app_settings.notifications,
+            colors,
+            cx,
+        );
+
         div()
             .id("code-buddy-root")
             .relative()
@@ -10492,6 +10889,7 @@ impl Render for CockpitShell {
                     cx,
                 ))
             })
+            .when_some(toast_overlay, |el, overlay| el.child(overlay))
             .when_some(resize_drag_capture, |el, capture| el.child(capture))
             .when_some(sidebar_drag_capture, |el, capture| el.child(capture))
     }
@@ -11032,17 +11430,14 @@ fn attach_unadopted_remote_pane_in_runtime(
         })?;
     let pane = unadopted_remote_panes.remove(position);
     let title = pane.display_title();
-    let session_id = match runtime.adopt_session(
-        &pane.host_id,
-        title,
-        pane.pane.working_directory.clone(),
-    ) {
-        Ok(id) => id,
-        Err(err) => {
-            unadopted_remote_panes.insert(position, pane);
-            return Err(err);
-        }
-    };
+    let session_id =
+        match runtime.adopt_session(&pane.host_id, title, pane.pane.working_directory.clone()) {
+            Ok(id) => id,
+            Err(err) => {
+                unadopted_remote_panes.insert(position, pane);
+                return Err(err);
+            }
+        };
     let viewport = runtime.viewport_size();
     if let Err(err) = runtime
         .session_backend_mut()
@@ -11683,7 +12078,8 @@ fn is_refresh_all_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
 }
 
 /// Computes the exact earliest next wakeup deadline across Buddy animation frames, ambient bar frames, runtime silence/telemetry timers,
-/// debounced session saves, active Keep Alive probes, Tickets status/auto-refresh deadlines, and the 0.5 Hz idle `UiHeartbeat` ceiling.
+/// debounced session saves, active Keep Alive probes, Tickets status/auto-refresh deadlines, active toast auto-dismiss deadlines, and the 0.5 Hz idle `UiHeartbeat` ceiling.
+#[allow(clippy::too_many_arguments)]
 fn compute_next_shell_deadline_ms(
     now_ms: u64,
     buddy_deadline_ms: Option<u64>,
@@ -11692,6 +12088,7 @@ fn compute_next_shell_deadline_ms(
     sessions_flush_deadline_ms: Option<u64>,
     power_probe_deadline_ms: Option<u64>,
     tickets_deadline_ms: Option<u64>,
+    toast_deadline_ms: Option<u64>,
 ) -> u64 {
     let mut deadline = now_ms.saturating_add(UI_HEARTBEAT_IDLE_INTERVAL_MS);
     for candidate in [
@@ -11701,6 +12098,7 @@ fn compute_next_shell_deadline_ms(
         sessions_flush_deadline_ms,
         power_probe_deadline_ms,
         tickets_deadline_ms,
+        toast_deadline_ms,
     ]
     .into_iter()
     .flatten()
@@ -12713,7 +13111,9 @@ mod tests {
     }
 
     /// One-shot scripted `TmuxTransport` fixture backed by in-memory channels (`RULE-027`).
-    struct OneShotTestTransport(std::sync::Mutex<Option<crate::remote_tmux::TmuxTransportConnection>>);
+    struct OneShotTestTransport(
+        std::sync::Mutex<Option<crate::remote_tmux::TmuxTransportConnection>>,
+    );
 
     impl OneShotTestTransport {
         /// Builds a one-shot transport together with `(wire_tx, cmd_rx)` channels for scripted `tmux -C` exchanges.
@@ -12994,7 +13394,10 @@ mod tests {
         );
         assert_eq!(restored.pending_remote_sessions.len(), 1);
         assert_eq!(
-            restored.pending_remote_sessions[0].1.tmux_pane_id.as_deref(),
+            restored.pending_remote_sessions[0]
+                .1
+                .tmux_pane_id
+                .as_deref(),
             Some("%7")
         );
         assert!(restored.startup_fallback_shell_pending);
@@ -13016,16 +13419,10 @@ mod tests {
             false
         ));
         assert!(!should_bootstrap_local_tmux_session(
-            None,
-            &mbp,
-            &with_mini,
-            true
+            None, &mbp, &with_mini, true
         ));
         assert!(should_bootstrap_local_tmux_session(
-            None,
-            &mbp,
-            &with_mini,
-            false
+            None, &mbp, &with_mini, false
         ));
 
         let remote_only = PersistedSessionsState {
@@ -13189,7 +13586,12 @@ mod tests {
         {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(runtime.session_backend().synced_tmux_host_ids().contains(&mini));
+        assert!(
+            runtime
+                .session_backend()
+                .synced_tmux_host_ids()
+                .contains(&mini)
+        );
 
         let mut pruned_hosts = HashSet::new();
         let mut unadopted = Vec::new();
@@ -13265,7 +13667,10 @@ mod tests {
             "%2",
         )?;
         assert_eq!(
-            runtime.session_backend().session_tmux_pane_id(reattached_id).as_deref(),
+            runtime
+                .session_backend()
+                .session_tmux_pane_id(reattached_id)
+                .as_deref(),
             Some("%2")
         );
         assert!(!code_buddy_core::is_remote_pane_dismissed(
@@ -13512,7 +13917,7 @@ mod tests {
     #[test]
     fn compute_next_shell_deadline_ms_selects_earliest_due_or_idle_heartbeat_ceiling() {
         assert_eq!(
-            compute_next_shell_deadline_ms(1_000, None, None, None, None, None, None),
+            compute_next_shell_deadline_ms(1_000, None, None, None, None, None, None, None),
             1_000 + UI_HEARTBEAT_IDLE_INTERVAL_MS
         );
         assert_eq!(
@@ -13524,6 +13929,7 @@ mod tests {
                 Some(2_000),
                 Some(3_000),
                 Some(1_250),
+                Some(7_000),
             ),
             1_041
         );
@@ -13536,6 +13942,7 @@ mod tests {
                 Some(2_000),
                 Some(3_000),
                 Some(1_250),
+                None,
             ),
             1_125
         );
@@ -13547,12 +13954,22 @@ mod tests {
                 Some(1_500),
                 Some(1_800),
                 None,
-                Some(1_250)
+                Some(1_250),
+                Some(1_100),
             ),
-            1_250
+            1_100
         );
         assert_eq!(
-            compute_next_shell_deadline_ms(1_000, None, None, Some(9_000), None, Some(5_000), None),
+            compute_next_shell_deadline_ms(
+                1_000,
+                None,
+                None,
+                Some(9_000),
+                None,
+                Some(5_000),
+                None,
+                None,
+            ),
             1_000 + UI_HEARTBEAT_IDLE_INTERVAL_MS
         );
     }

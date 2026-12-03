@@ -26,6 +26,38 @@ pub const TERMINAL_FONT_SIZE_STEP_PX: u8 = 1;
 pub const DEFAULT_TERMINAL_LINE_HEIGHT_PX: f32 = 19.0;
 /// Minimum extra vertical leading in logical pixels above any terminal font size.
 const MIN_LINE_HEIGHT_LEAD_PX: f32 = 2.0;
+/// Default auto-dismiss timeout in seconds for bottom-right toast notifications (`6 s` balances readability with low clutter).
+pub const DEFAULT_TOAST_AUTO_DISMISS_SECS: u64 = 6;
+/// Minimum allowed auto-dismiss timeout in seconds so users always have time to read a toast.
+pub const MIN_TOAST_AUTO_DISMISS_SECS: u64 = 2;
+/// Maximum allowed auto-dismiss timeout in seconds before users should switch to click-to-dismiss mode.
+pub const MAX_TOAST_AUTO_DISMISS_SECS: u64 = 60;
+
+/// Clamps `secs` into the supported `[MIN_TOAST_AUTO_DISMISS_SECS, MAX_TOAST_AUTO_DISMISS_SECS]` range.
+pub const fn clamp_toast_auto_dismiss_secs(secs: u64) -> u64 {
+    if secs < MIN_TOAST_AUTO_DISMISS_SECS {
+        MIN_TOAST_AUTO_DISMISS_SECS
+    } else if secs > MAX_TOAST_AUTO_DISMISS_SECS {
+        MAX_TOAST_AUTO_DISMISS_SECS
+    } else {
+        secs
+    }
+}
+
+/// Adjusts `current_secs` by signed `delta` and clamps the result into `2..=60` seconds without overflow.
+pub const fn step_toast_auto_dismiss_secs(current_secs: u64, delta: i64) -> u64 {
+    let base = clamp_toast_auto_dismiss_secs(current_secs) as i128;
+    let next = base + (delta as i128);
+    let min = MIN_TOAST_AUTO_DISMISS_SECS as i128;
+    let max = MAX_TOAST_AUTO_DISMISS_SECS as i128;
+    if next < min {
+        MIN_TOAST_AUTO_DISMISS_SECS
+    } else if next > max {
+        MAX_TOAST_AUTO_DISMISS_SECS
+    } else {
+        next as u64
+    }
+}
 
 /// Clamps `font_size_px` into the supported `[MIN_TERMINAL_FONT_SIZE_PX, MAX_TERMINAL_FONT_SIZE_PX]` range.
 pub const fn clamp_terminal_font_size_px(font_size_px: u8) -> u8 {
@@ -120,6 +152,51 @@ impl DefaultSidebarMode {
     }
 }
 
+/// Persisted toast notification and macOS Bell preferences nested inside `AppSettings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotificationSettings {
+    /// When `true`, renders bottom-right toast overlays for enabled notification categories.
+    pub toast_enabled: bool,
+    /// When `true`, triggers a non-blocking macOS system alert chime on `NeedsAttention` and completion events.
+    pub bell_enabled: bool,
+    /// When `true`, toasts auto-dismiss after `auto_dismiss_secs`; when `false`, toasts stay until clicked or dismissed.
+    pub auto_dismiss: bool,
+    /// Auto-dismiss lifetime in seconds (`2..=60`, default `6`).
+    pub auto_dismiss_secs: u64,
+    /// Whether unfocused Session `NeedsAttention` transitions trigger notifications and Bell.
+    pub notify_on_attention: bool,
+    /// Whether runtime and Host errors trigger Error toasts.
+    pub notify_on_error: bool,
+    /// Whether informational and Ticket-Done completion alerts trigger notifications.
+    pub notify_on_info: bool,
+    /// Optional `#RRGGBB` accent override for `Info` toasts (`None` inherits the active theme's `border_accent`).
+    pub toast_info_color: Option<u32>,
+    /// Optional `#RRGGBB` accent override for `NeedsAttention` toasts (`None` inherits `status_attention`).
+    pub toast_attention_color: Option<u32>,
+    /// Optional `#RRGGBB` accent override for `Error` toasts (`None` inherits `status_error`).
+    pub toast_error_color: Option<u32>,
+    /// Optional `#RRGGBB` accent override for `Success` / Ticket-Done toasts (`None` inherits `status_running`).
+    pub toast_success_color: Option<u32>,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            toast_enabled: true,
+            bell_enabled: true,
+            auto_dismiss: true,
+            auto_dismiss_secs: DEFAULT_TOAST_AUTO_DISMISS_SECS,
+            notify_on_attention: true,
+            notify_on_error: true,
+            notify_on_info: true,
+            toast_info_color: None,
+            toast_attention_color: None,
+            toast_error_color: None,
+            toast_success_color: None,
+        }
+    }
+}
+
 /// User-configured application preferences persisted atomically to `settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSettings {
@@ -141,6 +218,8 @@ pub struct AppSettings {
     pub confirm_close_session: bool,
     /// When `true`, OwO Mux holds an unprivileged macOS Keep Alive idle-sleep assertion while running (on by default).
     pub keep_alive_enabled: bool,
+    /// Toast overlay and macOS Bell notification preferences.
+    pub notifications: NotificationSettings,
 }
 
 impl Default for AppSettings {
@@ -155,6 +234,7 @@ impl Default for AppSettings {
             dangerously_skip_permissions: false,
             confirm_close_session: true,
             keep_alive_enabled: true,
+            notifications: NotificationSettings::default(),
         }
     }
 }
@@ -254,9 +334,180 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
         "keep_alive_enabled".into(),
         JsonValue::Bool(settings.keep_alive_enabled),
     );
+    root.insert(
+        "notifications".into(),
+        serialize_notification_settings(&settings.notifications),
+    );
     let mut serialized = JsonValue::Object(root).to_json_string();
     serialized.push('\n');
     serialized
+}
+
+/// Serializes `NotificationSettings` into a JSON object for `settings.json` (`RULE-027`).
+fn serialize_notification_settings(notifications: &NotificationSettings) -> JsonValue {
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        "toast_enabled".into(),
+        JsonValue::Bool(notifications.toast_enabled),
+    );
+    obj.insert(
+        "bell_enabled".into(),
+        JsonValue::Bool(notifications.bell_enabled),
+    );
+    obj.insert(
+        "auto_dismiss".into(),
+        JsonValue::Bool(notifications.auto_dismiss),
+    );
+    obj.insert(
+        "auto_dismiss_secs".into(),
+        JsonValue::Integer(clamp_toast_auto_dismiss_secs(notifications.auto_dismiss_secs) as i64),
+    );
+    obj.insert(
+        "notify_on_attention".into(),
+        JsonValue::Bool(notifications.notify_on_attention),
+    );
+    obj.insert(
+        "notify_on_error".into(),
+        JsonValue::Bool(notifications.notify_on_error),
+    );
+    obj.insert(
+        "notify_on_info".into(),
+        JsonValue::Bool(notifications.notify_on_info),
+    );
+    obj.insert(
+        "toast_info_color".into(),
+        optional_hex_color_json(notifications.toast_info_color),
+    );
+    obj.insert(
+        "toast_attention_color".into(),
+        optional_hex_color_json(notifications.toast_attention_color),
+    );
+    obj.insert(
+        "toast_error_color".into(),
+        optional_hex_color_json(notifications.toast_error_color),
+    );
+    obj.insert(
+        "toast_success_color".into(),
+        optional_hex_color_json(notifications.toast_success_color),
+    );
+    JsonValue::Object(obj)
+}
+
+/// Encodes an optional 24-bit RGB override as `#RRGGBB` or JSON `null` (`RULE-027`).
+fn optional_hex_color_json(color: Option<u32>) -> JsonValue {
+    match color {
+        Some(rgb) => JsonValue::String(format_hex_rgb_color(rgb)),
+        None => JsonValue::Null,
+    }
+}
+
+/// Parses an optional boolean field inside a `settings.json` object, falling back to `default` when omitted or `null`.
+fn parse_optional_bool_field(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    default: bool,
+) -> Result<bool, SettingsPersistenceError> {
+    match obj.get(key) {
+        None | Some(JsonValue::Null) => Ok(default),
+        Some(JsonValue::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(SettingsPersistenceError::Parse(format!(
+            "`{key}` must be a boolean or null"
+        ))),
+    }
+}
+
+/// Parses an optional `#RRGGBB` hex color field inside a `settings.json` object, falling back to `default` when omitted or `null`.
+fn parse_optional_hex_color_field(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    default: Option<u32>,
+) -> Result<Option<u32>, SettingsPersistenceError> {
+    match obj.get(key) {
+        None | Some(JsonValue::Null) => Ok(default),
+        Some(JsonValue::String(raw)) => Ok(Some(parse_hex_rgb_color(raw).ok_or_else(|| {
+            SettingsPersistenceError::Parse(format!("invalid `{key}` `{raw}` (expected #RRGGBB)"))
+        })?)),
+        Some(_) => Err(SettingsPersistenceError::Parse(format!(
+            "`{key}` must be a #RRGGBB string or null"
+        ))),
+    }
+}
+
+/// Parses and validates the optional nested `notifications` object from `settings.json`.
+fn parse_notification_settings(
+    value: Option<&JsonValue>,
+) -> Result<NotificationSettings, SettingsPersistenceError> {
+    let defaults = NotificationSettings::default();
+    let obj = match value {
+        None | Some(JsonValue::Null) => return Ok(defaults),
+        Some(JsonValue::Object(map)) => map,
+        Some(_) => {
+            return Err(SettingsPersistenceError::Parse(
+                "`notifications` must be a JSON object or null".into(),
+            ));
+        }
+    };
+
+    let auto_dismiss_secs = match obj.get("auto_dismiss_secs") {
+        None | Some(JsonValue::Null) => defaults.auto_dismiss_secs,
+        Some(JsonValue::Integer(raw)) => {
+            let clamped = (*raw).clamp(
+                MIN_TOAST_AUTO_DISMISS_SECS as i64,
+                MAX_TOAST_AUTO_DISMISS_SECS as i64,
+            );
+            clamped as u64
+        }
+        Some(JsonValue::Float(raw)) if raw.is_finite() => {
+            let clamped = raw.round().clamp(
+                MIN_TOAST_AUTO_DISMISS_SECS as f64,
+                MAX_TOAST_AUTO_DISMISS_SECS as f64,
+            );
+            clamped as u64
+        }
+        Some(_) => {
+            return Err(SettingsPersistenceError::Parse(
+                "`notifications.auto_dismiss_secs` must be a number or null".into(),
+            ));
+        }
+    };
+
+    Ok(NotificationSettings {
+        toast_enabled: parse_optional_bool_field(obj, "toast_enabled", defaults.toast_enabled)?,
+        bell_enabled: parse_optional_bool_field(obj, "bell_enabled", defaults.bell_enabled)?,
+        auto_dismiss: parse_optional_bool_field(obj, "auto_dismiss", defaults.auto_dismiss)?,
+        auto_dismiss_secs,
+        notify_on_attention: parse_optional_bool_field(
+            obj,
+            "notify_on_attention",
+            defaults.notify_on_attention,
+        )?,
+        notify_on_error: parse_optional_bool_field(
+            obj,
+            "notify_on_error",
+            defaults.notify_on_error,
+        )?,
+        notify_on_info: parse_optional_bool_field(obj, "notify_on_info", defaults.notify_on_info)?,
+        toast_info_color: parse_optional_hex_color_field(
+            obj,
+            "toast_info_color",
+            defaults.toast_info_color,
+        )?,
+        toast_attention_color: parse_optional_hex_color_field(
+            obj,
+            "toast_attention_color",
+            defaults.toast_attention_color,
+        )?,
+        toast_error_color: parse_optional_hex_color_field(
+            obj,
+            "toast_error_color",
+            defaults.toast_error_color,
+        )?,
+        toast_success_color: parse_optional_hex_color_field(
+            obj,
+            "toast_success_color",
+            defaults.toast_success_color,
+        )?,
+    })
 }
 
 /// Parses and validates a `settings.json` document into `AppSettings`.
@@ -388,6 +639,7 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
             ));
         }
     };
+    let notifications = parse_notification_settings(root.get("notifications"))?;
 
     Ok(AppSettings {
         icon_pack,
@@ -399,6 +651,7 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         dangerously_skip_permissions,
         confirm_close_session,
         keep_alive_enabled,
+        notifications,
     })
 }
 

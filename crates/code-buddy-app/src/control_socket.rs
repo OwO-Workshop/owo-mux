@@ -16,16 +16,18 @@ use code_buddy_core::{
     CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, DefaultSidebarMode, FocusTarget,
     HealthReport, HealthStatus, HostId, IconPackId, JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR,
     JsonValue, LayoutPreset, MAX_CONTROL_MESSAGE_BYTES, MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES,
-    McpConfig, McpPolicy, McpServer, PopoverAction, RepoSlug, RightDrawerTab, ScreenshotWindow,
-    SessionId, SessionStatus, SidebarMode, ThemeOverrides, ThemePreset, TicketId, TicketState,
-    UiHeartbeat, UiNavigationTarget, current_epoch_ms, decode_control_health_response,
+    McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, PopoverAction, RepoSlug,
+    RightDrawerTab, ScreenshotWindow, SessionId, SessionStatus, SidebarMode, ThemeOverrides,
+    ThemePreset, TicketId, TicketState, ToastActionRequest, ToastId, ToastKind, UiHeartbeat,
+    UiNavigationTarget, current_epoch_ms, decode_control_health_response,
     decode_control_socket_response, encode_control_ctl_request, encode_control_health_request,
     encode_control_socket_request, expand_tilde_path, handle_control_socket_line_with_health,
     is_valid_agent_command, jsonrpc_error_line, parse_ambient_preset_arg,
     parse_attention_color_spec, parse_default_sidebar_mode_arg, parse_one_based_index_str,
     parse_panel_slot, parse_right_drawer_tab_arg, parse_session_id_str, parse_session_status,
     parse_sidebar_mode_arg, parse_terminal_font_size_f64, parse_terminal_key_name,
-    parse_ticket_filter, parse_ticket_state, validate_unix_socket_path, validate_wasm_panel_id,
+    parse_ticket_filter, parse_ticket_state, parse_toast_action_arg,
+    parse_toast_auto_dismiss_secs_f64, validate_unix_socket_path, validate_wasm_panel_id,
 };
 
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
@@ -168,7 +170,9 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   code-buddy ctl tickets dispatch <ticket_id> [--host <id>] [--agent <agy|claude|codex>]
   code-buddy ctl tickets launcher (open <ticket_id> | select-host <id> | select-agent <agent> | confirm | cancel)
   code-buddy ctl settings get
-  code-buddy ctl settings set [--theme <preset>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <fitness_frenzy|standard|agent>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>]
+  code-buddy ctl settings set [--theme <preset>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <fitness_frenzy|standard|agent>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>] [--toast-enabled <bool>] [--bell-enabled <bool>] [--auto-dismiss <bool>] [--auto-dismiss-secs <2..=60>] [--notify-on-attention <bool>] [--notify-on-error <bool>] [--notify-on-info <bool>] [--toast-info-color <#RRGGBB|swatch|default>] [--toast-attention-color <#RRGGBB|swatch|default>] [--toast-error-color <#RRGGBB|swatch|default>] [--toast-success-color <#RRGGBB|swatch|default>]
+  code-buddy ctl toast send [--kind <info|attention|error|success>] --title <text> [--body <text>] [--session <id>] [--action <open_settings|configure>] [--action-label <text>]
+  code-buddy ctl toast dismiss [<toast_id>]
   code-buddy ctl ui settings (open | close)
   code-buddy ctl ui kanban (open | close)
   code-buddy ctl ui system-monitor (open | close)
@@ -346,6 +350,7 @@ fn parse_ctl_args(args: Vec<String>) -> Result<CliCommand, CliError> {
         "wasm" => parse_ctl_wasm_args(cursor, socket_path),
         "tickets" => parse_ctl_tickets_args(cursor, socket_path),
         "settings" => parse_ctl_settings_args(cursor, socket_path),
+        "toast" => parse_ctl_toast_args(cursor, socket_path),
         "ui" => parse_ctl_ui_args(cursor, socket_path),
         "screenshot" => parse_ctl_screenshot_args(cursor, socket_path),
         _ => Err(CliError::UnknownArgument {
@@ -1682,6 +1687,7 @@ fn parse_ctl_settings_set(
     let mut dangerously_skip_permissions: Option<bool> = None;
     let mut confirm_close_session: Option<bool> = None;
     let mut keep_alive_enabled: Option<bool> = None;
+    let mut notifications = NotificationSettingsUpdate::default();
 
     while let Some(arg) = cursor.next() {
         if arg == "-h" || arg == "--help" {
@@ -1804,6 +1810,104 @@ fn parse_ctl_settings_set(
             keep_alive_enabled = Some(parse_cli_bool("--keep-alive", &value)?);
             continue;
         }
+        if let Some(value) = take_validated_option(&arg, "--toast-enabled", &mut cursor)? {
+            reject_duplicate_option(&notifications.toast_enabled, "--toast-enabled")?;
+            notifications.toast_enabled = Some(parse_cli_bool("--toast-enabled", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--bell-enabled", &mut cursor)? {
+            reject_duplicate_option(&notifications.bell_enabled, "--bell-enabled")?;
+            notifications.bell_enabled = Some(parse_cli_bool("--bell-enabled", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--auto-dismiss", &mut cursor)? {
+            reject_duplicate_option(&notifications.auto_dismiss, "--auto-dismiss")?;
+            notifications.auto_dismiss = Some(parse_cli_bool("--auto-dismiss", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--auto-dismiss-secs", &mut cursor)? {
+            reject_duplicate_option(&notifications.auto_dismiss_secs, "--auto-dismiss-secs")?;
+            let parsed_f64 = value.parse::<f64>().map_err(|_| CliError::InvalidValue {
+                flag: "--auto-dismiss-secs",
+                message: format!("expected number in 2..=60, got `{value}`"),
+            })?;
+            notifications.auto_dismiss_secs = Some(
+                parse_toast_auto_dismiss_secs_f64("update_settings", parsed_f64).map_err(
+                    |err| CliError::InvalidValue {
+                        flag: "--auto-dismiss-secs",
+                        message: err.to_string(),
+                    },
+                )?,
+            );
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--notify-on-attention", &mut cursor)? {
+            reject_duplicate_option(&notifications.notify_on_attention, "--notify-on-attention")?;
+            notifications.notify_on_attention =
+                Some(parse_cli_bool("--notify-on-attention", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--notify-on-error", &mut cursor)? {
+            reject_duplicate_option(&notifications.notify_on_error, "--notify-on-error")?;
+            notifications.notify_on_error = Some(parse_cli_bool("--notify-on-error", &value)?);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--notify-on-info", &mut cursor)? {
+            reject_duplicate_option(&notifications.notify_on_info, "--notify-on-info")?;
+            notifications.notify_on_info = Some(parse_cli_bool("--notify-on-info", &value)?);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--toast-info-color", &mut cursor)? {
+            reject_duplicate_option(&notifications.toast_info_color, "--toast-info-color")?;
+            notifications.toast_info_color = Some(
+                parse_attention_color_spec("update_settings", &value).map_err(|err| {
+                    CliError::InvalidValue {
+                        flag: "--toast-info-color",
+                        message: err.to_string(),
+                    }
+                })?,
+            );
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--toast-attention-color", &mut cursor)? {
+            reject_duplicate_option(
+                &notifications.toast_attention_color,
+                "--toast-attention-color",
+            )?;
+            notifications.toast_attention_color = Some(
+                parse_attention_color_spec("update_settings", &value).map_err(|err| {
+                    CliError::InvalidValue {
+                        flag: "--toast-attention-color",
+                        message: err.to_string(),
+                    }
+                })?,
+            );
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--toast-error-color", &mut cursor)? {
+            reject_duplicate_option(&notifications.toast_error_color, "--toast-error-color")?;
+            notifications.toast_error_color = Some(
+                parse_attention_color_spec("update_settings", &value).map_err(|err| {
+                    CliError::InvalidValue {
+                        flag: "--toast-error-color",
+                        message: err.to_string(),
+                    }
+                })?,
+            );
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--toast-success-color", &mut cursor)? {
+            reject_duplicate_option(&notifications.toast_success_color, "--toast-success-color")?;
+            notifications.toast_success_color = Some(
+                parse_attention_color_spec("update_settings", &value).map_err(|err| {
+                    CliError::InvalidValue {
+                        flag: "--toast-success-color",
+                        message: err.to_string(),
+                    }
+                })?,
+            );
+            continue;
+        }
         return Err(CliError::UnknownArgument {
             command: "code-buddy ctl settings set",
             argument: arg,
@@ -1822,6 +1926,7 @@ fn parse_ctl_settings_set(
         && dangerously_skip_permissions.is_none()
         && confirm_close_session.is_none()
         && keep_alive_enabled.is_none()
+        && notifications.is_empty()
     {
         return Err(CliError::InvalidValue {
             flag: "settings set",
@@ -1843,7 +1948,167 @@ fn parse_ctl_settings_set(
             dangerously_skip_permissions,
             confirm_close_session,
             keep_alive_enabled,
+            notifications,
         },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl toast (send | dismiss) ...`.
+fn parse_ctl_toast_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let action =
+        match consume_subcommand_token("code-buddy ctl toast", &mut cursor, &mut socket_path)? {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
+    match action.as_str() {
+        "send" => parse_ctl_toast_send(cursor, socket_path),
+        "dismiss" => parse_ctl_toast_dismiss(cursor, socket_path),
+        _ => Err(CliError::UnknownArgument {
+            command: "code-buddy ctl toast",
+            argument: action,
+        }),
+    }
+}
+
+/// Parses `code-buddy ctl toast send [--kind <kind>] --title <text> [--body <text>] [--session <id>] [--action <open_settings|configure>] [--action-label <text>]`.
+fn parse_ctl_toast_send(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut kind: Option<ToastKind> = None;
+    let mut title: Option<String> = None;
+    let mut body: Option<String> = None;
+    let mut session_id: Option<SessionId> = None;
+    let mut action: Option<ToastActionRequest> = None;
+    let mut action_label: Option<String> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--kind", &mut cursor)? {
+            reject_duplicate_option(&kind, "--kind")?;
+            kind = Some(ToastKind::parse("send_toast", &value).map_err(|err| {
+                CliError::InvalidValue {
+                    flag: "--kind",
+                    message: err.to_string(),
+                }
+            })?);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--title", &mut cursor)? {
+            reject_duplicate_option(&title, "--title")?;
+            title = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--body", &mut cursor)? {
+            reject_duplicate_option(&body, "--body")?;
+            body = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--session", &mut cursor)? {
+            reject_duplicate_option(&session_id, "--session")?;
+            session_id = Some(parse_session_id_str("send_toast", &value).map_err(|err| {
+                CliError::InvalidValue {
+                    flag: "--session",
+                    message: err.to_string(),
+                }
+            })?);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--action", &mut cursor)? {
+            reject_duplicate_option(&action, "--action")?;
+            action = Some(parse_toast_action_arg("send_toast", &value).map_err(|err| {
+                CliError::InvalidValue {
+                    flag: "--action",
+                    message: err.to_string(),
+                }
+            })?);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--action-label", &mut cursor)? {
+            reject_duplicate_option(&action_label, "--action-label")?;
+            action_label = Some(value);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "code-buddy ctl toast send",
+            argument: arg,
+        });
+    }
+
+    let Some(title) = title else {
+        return Err(CliError::MissingValue("--title"));
+    };
+    if action_label.is_some() && action.is_none() {
+        return Err(CliError::InvalidValue {
+            flag: "--action-label",
+            message: "`--action-label` requires `--action`".into(),
+        });
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::SendToast {
+            kind: kind.unwrap_or(ToastKind::Info),
+            title,
+            body,
+            session_id,
+            action,
+            action_label,
+        },
+        socket_path,
+    })
+}
+
+/// Parses `code-buddy ctl toast dismiss [<toast_id>]`.
+fn parse_ctl_toast_dismiss(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut toast_id: Option<ToastId> = None;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(CliError::UnknownArgument {
+                command: "code-buddy ctl toast dismiss",
+                argument: arg,
+            });
+        }
+        if toast_id.is_some() {
+            return Err(CliError::UnknownArgument {
+                command: "code-buddy ctl toast dismiss",
+                argument: arg,
+            });
+        }
+        let parsed = arg
+            .trim()
+            .strip_prefix("toast-")
+            .unwrap_or(arg.trim())
+            .parse::<u64>()
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| CliError::InvalidValue {
+                flag: "<toast_id>",
+                message: format!("expected positive integer toast id, got `{arg}`"),
+            })?;
+        toast_id = Some(ToastId::new(parsed));
+    }
+
+    Ok(CliCommand::Ctl {
+        command: ControlCommand::DismissToasts { toast_id },
         socket_path,
     })
 }

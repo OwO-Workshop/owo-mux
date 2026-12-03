@@ -6,6 +6,7 @@ mod session_tracker;
 mod sidebar;
 mod system_monitor;
 mod tickets;
+mod toast_overlay;
 
 use code_buddy_core::{
     CockpitController, ContextUsageLevel, RightDrawerTab, SessionStatus, ThemeColors,
@@ -39,6 +40,10 @@ pub(crate) use tickets::{
     RunbookPopoverViewport, TicketDetailModalState, TicketsPanelState, ZoomModalState,
     ZoomModalViewport, render_runbook_step_popover, render_ticket_detail_modal,
     render_tickets_kanban_modal, render_tickets_tab_content,
+};
+pub(crate) use toast_overlay::{
+    MacOsBellPlayer, detect_completed_tickets, error_should_offer_configure_hosts,
+    render_toast_overlay,
 };
 
 /// Diameter in logical pixels of the status indicator dot on right-drawer tab pills (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
