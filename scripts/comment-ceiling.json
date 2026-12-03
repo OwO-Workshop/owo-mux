@@ -34,6 +34,7 @@
     "crates/owo-mux-app/src/settings_window.rs",
     "crates/owo-mux-app/src/sidebar_rename.rs",
     "crates/owo-mux-app/src/standard_pack.rs",
+    "crates/owo-mux-app/src/terminal_bridge.rs",
     "crates/owo-mux-app/src/terminal_canvas.rs",
     "crates/owo-mux-app/src/theme.rs",
     "crates/owo-mux-app/src/wakeup.rs",
@@ -79,6 +80,7 @@
     "crates/owo-mux-core/src/state_detector.rs",
     "crates/owo-mux-core/src/telemetry.rs",
     "crates/owo-mux-core/src/terminal.rs",
+    "crates/owo-mux-core/src/terminal_bridge.rs",
     "crates/owo-mux-core/src/theme.rs",
     "crates/owo-mux-core/src/tickets.rs",
     "crates/owo-mux-core/src/tmux_control.rs",
@@ -104,6 +106,7 @@
     "crates/owo-mux-core/tests/settings.rs",
     "crates/owo-mux-core/tests/state_detector.rs",
     "crates/owo-mux-core/tests/telemetry.rs",
+    "crates/owo-mux-core/tests/terminal_bridge.rs",
     "crates/owo-mux-core/tests/terminal_selection.rs",
     "crates/owo-mux-core/tests/tickets.rs",
     "crates/owo-mux-core/tests/tmux_control.rs"

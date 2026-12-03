@@ -213,6 +213,25 @@ where
         self.viewport_size
     }
 
+    /// Returns whether the active `Running` Session is currently inside post-Enter thinking grace or actively bursting.
+    pub fn active_session_running_phase(
+        &self,
+        now_ms: u64,
+    ) -> crate::terminal_bridge::ActiveRunningPhase {
+        let Some(active_id) = self.controller.active_session_id() else {
+            return crate::terminal_bridge::ActiveRunningPhase::Working;
+        };
+        if self
+            .detectors
+            .get(&active_id)
+            .is_some_and(|detector| detector.is_thinking_grace(now_ms))
+        {
+            crate::terminal_bridge::ActiveRunningPhase::Thinking
+        } else {
+            crate::terminal_bridge::ActiveRunningPhase::Working
+        }
+    }
+
     /// Registers an additional Host (for example a remote SSH Host loaded from `config.toml`).
     pub fn register_host(&mut self, host: Host) -> Result<(), CoreError> {
         self.controller.register_host(host)

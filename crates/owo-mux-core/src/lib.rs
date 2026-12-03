@@ -30,6 +30,7 @@ mod state_detector;
 mod system_metrics;
 mod telemetry;
 mod terminal;
+mod terminal_bridge;
 mod theme;
 mod tickets;
 mod tmux_control;
@@ -274,6 +275,28 @@ pub use terminal::{
     ShellIntegrationEvent, TerminalBackend, TerminalCell, TerminalCellStyle, TerminalCursor,
     TerminalEvent, TerminalPalette, TerminalProgressState, TerminalRgb, TerminalRowMeta,
     TerminalScroll, TerminalSize, TerminalSnapshot,
+};
+#[cfg(any(test, feature = "sim"))]
+pub use terminal_bridge::SimTerminalBridge;
+pub use terminal_bridge::{
+    ActiveRunningPhase, DEFAULT_BRIDGE_DEBOUNCE_MS, DEFAULT_BRIDGE_RECONNECT_INITIAL_MS,
+    DEFAULT_BRIDGE_RECONNECT_MAX_MS, DEFAULT_BRIDGE_SLEEP_AFTER_SECS, DecodedWireFrame,
+    HAPPY_TRANSIENT_DURATION_MS, MAX_BRIDGE_DEBOUNCE_MS, MAX_BRIDGE_RECONNECT_INITIAL_MS,
+    MAX_BRIDGE_RECONNECT_MAX_MS, MAX_BRIDGE_SLEEP_AFTER_SECS, MIN_BRIDGE_RECONNECT_INITIAL_MS,
+    MIN_BRIDGE_SLEEP_AFTER_SECS, OWO_AVATAR_SUBTITLE_MAX_BYTES, OWO_CRC16_INITIAL_VALUE,
+    OWO_CRC16_POLYNOMIAL, OWO_PROTOCOL_CRC_BYTES, OWO_PROTOCOL_FRAME_DELIMITER,
+    OWO_PROTOCOL_HEADER_BYTES, OWO_PROTOCOL_MAX_COBS_BYTES, OWO_PROTOCOL_MAX_PAYLOAD_BYTES,
+    OWO_PROTOCOL_MAX_PERCENT, OWO_PROTOCOL_MAX_RAW_FRAME_BYTES, OWO_PROTOCOL_MIN_RAW_FRAME_BYTES,
+    OWO_PROTOCOL_VERSION_V1, OWO_TOKEN_ALERT_HEX, OWO_TOKEN_HAPPY_HEX, OWO_TOKEN_IDLE_HEX,
+    OWO_TOKEN_SLEEPING_HEX, OWO_TOKEN_THINKING_HEX, OWO_TOKEN_WORKING_HEX,
+    OWO_USB_DEFAULT_BAUD_RATE, OWO_USB_ESPRESSIF_VENDOR_ID, OWO_USB_SILABS_CP2102N_VENDOR_ID,
+    OwOAvatarState, OwOFoleyClip, OwORgbMode, OwoWireFrameType, SerialPortCandidate,
+    TerminalBridgeConfig, TerminalBridgePort, TerminalBridgeProtocolError, TerminalBridgeSnapshot,
+    TerminalBridgeUpdate, WireFrameStreamDecoder, advance_terminal_bridge_state,
+    compute_crc16_ccitt_false, decode_canonical_cobs, derive_terminal_bridge_state,
+    encode_avatar_set_frame, encode_canonical_cobs, encode_foley_play_frame, encode_hello_frame,
+    encode_rgb_set_frame, encode_update_frames, pack_wire_frame, select_terminal_serial_ports,
+    truncate_subtitle_utf8, unpack_wire_frame, validate_hello_response_frame,
 };
 pub use theme::{
     ThemeColors, ThemeOverrides, ThemePreset, format_hex_rgb_color, parse_hex_rgb_color,

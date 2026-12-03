@@ -721,6 +721,16 @@ impl SessionStateDetector {
         self.osc7501_active || self.progress_active
     }
 
+    /// Returns `true` when this Session is `Running` inside post-Enter grace without a recent output burst.
+    pub fn is_thinking_grace(&self, now_ms: u64) -> bool {
+        let in_grace = self
+            .enter_grace_until_ms
+            .is_some_and(|until| now_ms < until);
+        let recent_burst = self.activity_window_bytes >= OUTPUT_BURST_THRESHOLD_BYTES
+            && now_ms.saturating_sub(self.activity_window_start_ms) < OUTPUT_ACTIVITY_WINDOW_MS;
+        self.status == SessionStatus::Running && in_grace && !recent_burst
+    }
+
     /// Returns `true` when bottom visible viewport rows display an active working/thinking/interrupt indicator
     /// and do not show an interactive permission/confirmation dialog.
     ///

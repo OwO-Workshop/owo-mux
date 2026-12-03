@@ -68,7 +68,8 @@ use owo_mux_core::{
     serialize_settings_state_payload,
     serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
     should_auto_adopt_discovered_remote_pane, should_auto_refresh_visible_tickets,
-    step_toast_auto_dismiss_secs, terminal_line_height_for_font_size, tickets_next_deadline_ms,
+    TerminalBridgeConfig, step_toast_auto_dismiss_secs, terminal_line_height_for_font_size,
+    tickets_next_deadline_ms,
 };
 
 use crate::buddy_sprites::decode_rgba_png;
@@ -103,6 +104,7 @@ use crate::panels::{
     select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 use crate::persistence_worker::PersistenceWorker;
+use crate::terminal_bridge::TerminalBridgeController;
 use crate::remote_artifact::{
     RemoteArtifactCache, RemoteArtifactFetchTracker, RemoteArtifactRequest,
     build_remote_artifact_fetch_command, fetch_remote_artifact, resolve_remote_artifact_request,
@@ -639,6 +641,8 @@ pub struct CockpitShell {
     persisted_on_shutdown: bool,
     /// Coalescing `QOS_CLASS_UTILITY` background writer offloading atomic persistence off the GPUI main thread.
     persistence_worker: PersistenceWorker,
+    /// Optional fail-closed OwO Terminal S1-Audio hardware state bridge (`None` when `[terminal_bridge].enabled = false`).
+    terminal_bridge: Option<TerminalBridgeController>,
     /// Fingerprint of all live Session titles and working directories for debounced `sessions.json` saves.
     last_sessions_cwd_hash: u64,
     /// Monotonic timestamp when a title or working-directory change first dirtied persisted session state.
@@ -852,6 +856,16 @@ impl CockpitShell {
             Ok(config) => (config, None),
             Err(err) => (TicketsConfig::default(), Some(err.to_string())),
         };
+        let terminal_bridge_config = match TerminalBridgeConfig::load_default() {
+            Ok(config) => config,
+            Err(err) => {
+                if last_error.is_none() {
+                    last_error = Some(err.to_string());
+                }
+                TerminalBridgeConfig::default()
+            }
+        };
+        let terminal_bridge = TerminalBridgeController::start_if_enabled(terminal_bridge_config);
         let scrubbed_env_vars = tickets_config.agents.all_scrub_env_vars();
         let extra_telemetry_keywords = tickets_config.agents.all_telemetry_keywords();
         let installed_agents = detect_installed_agents(&tickets_config.agents);
@@ -1263,6 +1277,7 @@ impl CockpitShell {
             user_switched_session: false,
             persisted_on_shutdown: false,
             persistence_worker: PersistenceWorker::new(),
+            terminal_bridge,
             last_sessions_cwd_hash,
             sessions_cwd_dirty_since_ms: None,
             scroll_pixel_remainder: 0.0,
@@ -1336,6 +1351,7 @@ impl CockpitShell {
         }
         let startup_ms = shell.elapsed_ms();
         shell.sync_last_error_toast(startup_ms);
+        shell.sync_terminal_bridge(startup_ms);
         shell.sync_status_bar_usage_poll_task(cx);
         shell.reschedule_deadline_timer(cx);
         shell.pty_wakeup_signal.signal();
@@ -1465,6 +1481,7 @@ impl CockpitShell {
         if self.sync_last_error_toast(now_ms) {
             inputs.toast_changed = true;
         }
+        self.sync_terminal_bridge(now_ms);
 
         route_panel_dirty_mask(inputs)
     }
@@ -1538,7 +1555,7 @@ impl CockpitShell {
             now_ms,
         );
         let toast_deadline = self.toasts.next_deadline_ms();
-        compute_next_shell_deadline_ms(
+        let base_deadline = compute_next_shell_deadline_ms(
             now_ms,
             buddy_deadline,
             ambient_deadline,
@@ -1547,7 +1564,30 @@ impl CockpitShell {
             power_probe_deadline,
             tickets_deadline,
             toast_deadline,
-        )
+        );
+        match self
+            .terminal_bridge
+            .as_ref()
+            .and_then(TerminalBridgeController::next_deadline_ms)
+        {
+            Some(bridge_deadline) => base_deadline.min(bridge_deadline),
+            None => base_deadline,
+        }
+    }
+
+    /// Mirrors aggregated cockpit session state to the optional OwO Terminal hardware bridge (no-op when disabled).
+    fn sync_terminal_bridge(&mut self, now_ms: u64) {
+        let Some(bridge) = self.terminal_bridge.as_mut() else {
+            return;
+        };
+        let active_phase = self.runtime.active_session_running_phase(now_ms);
+        let controller = self.runtime.controller();
+        bridge.sync(
+            controller.sessions(),
+            controller.active_session_id(),
+            active_phase,
+            now_ms,
+        );
     }
 
     /// Re-arms `deadline_timer_task` only when a newly active timer deadline precedes the currently scheduled wakeup.
@@ -1828,6 +1868,9 @@ impl CockpitShell {
 
     /// Flushes all pending persistence writes synchronously during `on_app_quit` and marks shutdown persistence complete.
     pub(crate) fn persist_sessions_on_quit(&mut self) {
+        if let Some(bridge) = self.terminal_bridge.as_mut() {
+            bridge.shutdown_and_join();
+        }
         if self.persisted_on_shutdown {
             self.persistence_worker.flush_and_join();
             return;
@@ -12682,6 +12725,9 @@ impl Render for CockpitShell {
 
 impl Drop for CockpitShell {
     fn drop(&mut self) {
+        if let Some(bridge) = self.terminal_bridge.as_mut() {
+            bridge.shutdown_and_join();
+        }
         if !self.persisted_on_shutdown {
             self.persist_sessions_now();
         }
