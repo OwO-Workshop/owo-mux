@@ -10,7 +10,8 @@ use code_buddy_core::{
     ActiveRepoResolution, CockpitController, CoreError, DEFAULT_DISPATCH_AGENT,
     DEFAULT_DISPATCH_HOST, DispatchRequest, Host, HostId, KanbanBoardColumns, KanbanTicket,
     NEEDS_INFO_LABEL, NEEDS_TRIAGE_LABEL, READY_FOR_AGENT_LABEL, READY_FOR_HUMAN_LABEL,
-    RUNBOOK_TOTAL_STEPS, RepoSlug, RunbookStepProgress, SessionId, SessionStatus, SubIssueProgress,
+    RUNBOOK_TOTAL_STEPS, RepoSlug, RunbookPopoverStep, RunbookProgressPopoverView,
+    RunbookStepProgress, RunbookStepStatus, SessionId, SessionStatus, SubIssueProgress,
     TICKET_SPINNER_FRAME_DURATION_MS, TICKET_SPINNER_FRAMES, TICKET_SYNC_STALE_THRESHOLD_MS,
     TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS, TicketFilter, TicketId, TicketRecord, TicketStageTone,
     TicketState, TicketStatusBarView, TicketSyncErrorKind, TicketSyncPhase, TicketsStatusBarInput,
@@ -19,9 +20,10 @@ use code_buddy_core::{
     classify_ticket_sync_error, decode_working_directory_path, extract_fallback_blockers,
     extract_fallback_parent, format_relative_sync_age, group_tickets, is_ticket_sync_stale,
     match_configured_repo_for_dir, merge_repo_ticket_records, merge_watched_repos,
-    next_relative_age_boundary_ms, parse_github_remote_url, parse_runbook_step_label,
-    parse_tickets_config, plan_worktree_dispatch, plan_worktree_dispatch_with_skip_permissions,
-    project_kanban_columns, project_ticket_status_bar, project_tickets_status_bar,
+    next_relative_age_boundary_ms, parse_github_remote_url, parse_runbook_rollout_checklist,
+    parse_runbook_step_label, parse_tickets_config, plan_worktree_dispatch,
+    plan_worktree_dispatch_with_skip_permissions, project_kanban_columns,
+    project_runbook_progress_popover, project_ticket_status_bar, project_tickets_status_bar,
     resolve_active_session_repo, should_auto_refresh_visible_tickets, slugify_issue_title,
     tickets_next_deadline_ms,
 };
@@ -1542,7 +1544,7 @@ fn build_ticket_dispatch_prompt_sanitizes_control_chars_and_handles_missing_titl
 }
 
 #[test]
-fn parse_runbook_step_label_parses_steps_01_to_13_and_rejects_invalid_labels() {
+fn parse_runbook_step_label_parses_canonical_custom_and_rejects_invalid_labels() {
     assert_eq!(RUNBOOK_TOTAL_STEPS, 13);
 
     let step1 = parse_runbook_step_label("runbook:01-plan");
@@ -1550,10 +1552,23 @@ fn parse_runbook_step_label_parses_steps_01_to_13_and_rejects_invalid_labels() {
         step1,
         Some(RunbookStepProgress {
             step_number: 1,
-            total_steps: 13,
-            step_label: "Plan".to_string(),
-            progress_fraction: 1.0 / 13.0,
+            total_steps: Some(13),
+            step_name: "Plan".to_string(),
+            raw_label: "runbook:01-plan".to_string(),
         })
+    );
+    assert_eq!(
+        step1
+            .as_ref()
+            .map(RunbookStepProgress::pill_label)
+            .as_deref(),
+        Some("Step 1/13 · Plan")
+    );
+    assert_eq!(
+        step1
+            .as_ref()
+            .and_then(RunbookStepProgress::progress_fraction),
+        Some(1.0 / 13.0)
     );
 
     let step7 = parse_runbook_step_label("RUNBOOK:07-pr");
@@ -1561,10 +1576,17 @@ fn parse_runbook_step_label_parses_steps_01_to_13_and_rejects_invalid_labels() {
         step7,
         Some(RunbookStepProgress {
             step_number: 7,
-            total_steps: 13,
-            step_label: "PR".to_string(),
-            progress_fraction: 7.0 / 13.0,
+            total_steps: Some(13),
+            step_name: "PR".to_string(),
+            raw_label: "RUNBOOK:07-pr".to_string(),
         })
+    );
+    assert_eq!(
+        step7
+            .as_ref()
+            .map(RunbookStepProgress::pill_label)
+            .as_deref(),
+        Some("Step 7/13 · PR")
     );
 
     let step8 = parse_runbook_step_label("runbook:08-sign-off");
@@ -1572,9 +1594,9 @@ fn parse_runbook_step_label_parses_steps_01_to_13_and_rejects_invalid_labels() {
         step8,
         Some(RunbookStepProgress {
             step_number: 8,
-            total_steps: 13,
-            step_label: "Sign Off".to_string(),
-            progress_fraction: 8.0 / 13.0,
+            total_steps: Some(13),
+            step_name: "Sign Off".to_string(),
+            raw_label: "runbook:08-sign-off".to_string(),
         })
     );
 
@@ -1583,18 +1605,69 @@ fn parse_runbook_step_label_parses_steps_01_to_13_and_rejects_invalid_labels() {
         step13,
         Some(RunbookStepProgress {
             step_number: 13,
-            total_steps: 13,
-            step_label: "Human Review".to_string(),
-            progress_fraction: 1.0,
+            total_steps: Some(13),
+            step_name: "Human Review".to_string(),
+            raw_label: "runbook:13-human-review".to_string(),
         })
+    );
+    assert_eq!(
+        step13
+            .as_ref()
+            .and_then(RunbookStepProgress::progress_fraction),
+        Some(1.0)
     );
 
     let bare_step = parse_runbook_step_label("runbook:04");
     assert_eq!(
-        bare_step
+        bare_step,
+        Some(RunbookStepProgress {
+            step_number: 4,
+            total_steps: Some(13),
+            step_name: "Reviews".to_string(),
+            raw_label: "runbook:04".to_string(),
+        })
+    );
+
+    let custom_high = parse_runbook_step_label("runbook:14-post-release");
+    assert_eq!(
+        custom_high,
+        Some(RunbookStepProgress {
+            step_number: 14,
+            total_steps: None,
+            step_name: "Post Release".to_string(),
+            raw_label: "runbook:14-post-release".to_string(),
+        })
+    );
+    assert_eq!(
+        custom_high
             .as_ref()
-            .map(|step| (step.step_number, step.step_label.as_str())),
-        Some((4, "Reviews"))
+            .map(RunbookStepProgress::pill_label)
+            .as_deref(),
+        Some("Step 14 · Post Release")
+    );
+    assert_eq!(
+        custom_high
+            .as_ref()
+            .and_then(RunbookStepProgress::progress_fraction),
+        None
+    );
+
+    let custom_workflow = parse_runbook_step_label("runbook:02-qa-gate");
+    assert_eq!(
+        custom_workflow,
+        Some(RunbookStepProgress {
+            step_number: 2,
+            total_steps: None,
+            step_name: "Qa Gate".to_string(),
+            raw_label: "runbook:02-qa-gate".to_string(),
+        })
+    );
+    assert_eq!(
+        custom_workflow
+            .as_ref()
+            .map(RunbookStepProgress::pill_label)
+            .as_deref(),
+        Some("Step 2 · Qa Gate")
     );
 
     for invalid in [
@@ -1602,8 +1675,13 @@ fn parse_runbook_step_label_parses_steps_01_to_13_and_rejects_invalid_labels() {
         "ready-for-agent",
         "runbook:",
         "runbook:00-zero",
-        "runbook:14-overflow",
+        "runbook:0-zero",
+        "runbook:256-overflow",
         "runbook:abc-plan",
+        "runbook:03-",
+        "runbook:03---",
+        "runbook:03implement",
+        "runbook:14",
         "not-runbook:03-implement",
         "type: 🐛 bug",
         "area: — em-dash",
@@ -1614,6 +1692,117 @@ fn parse_runbook_step_label_parses_steps_01_to_13_and_rejects_invalid_labels() {
             "expected None for {invalid:?}"
         );
     }
+}
+
+#[test]
+fn runbook_progress_and_popover_are_opt_in_and_infer_rollout_checklists() -> Result<(), CoreError> {
+    let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
+
+    let mut unlabeled_with_checklist = sample_ticket(&repo, 200, "No runbook label");
+    unlabeled_with_checklist.labels = vec![READY_FOR_AGENT_LABEL.to_string()];
+    unlabeled_with_checklist.body =
+        "## Rollout\n- [x] 1. Research and plan\n- [ ] 2. Workspace\n".to_string();
+    assert_eq!(unlabeled_with_checklist.runbook_step_progress(), None);
+    assert_eq!(
+        project_runbook_progress_popover(&unlabeled_with_checklist),
+        None
+    );
+
+    let mut standard_no_checklist = sample_ticket(&repo, 201, "Standard 13-step");
+    standard_no_checklist.labels = vec!["runbook:03-implement".to_string()];
+    standard_no_checklist.body =
+        "## Acceptance Criteria\n- [ ] Unrelated box A\n- [x] Unrelated box B\n".to_string();
+    let standard_view: RunbookProgressPopoverView =
+        project_runbook_progress_popover(&standard_no_checklist)
+            .ok_or_else(|| CoreError::backend("test", "expected standard popover view"))?;
+    assert_eq!(
+        standard_view.progress,
+        RunbookStepProgress {
+            step_number: 3,
+            total_steps: Some(13),
+            step_name: "Implement".to_string(),
+            raw_label: "runbook:03-implement".to_string(),
+        }
+    );
+    assert!(!standard_view.from_checklist);
+    assert_eq!(standard_view.steps.len(), 13);
+    assert_eq!(standard_view.completed_count, 2);
+    assert_eq!(
+        standard_view.steps[0],
+        RunbookPopoverStep {
+            step_number: 1,
+            label: "Plan".to_string(),
+            status: RunbookStepStatus::Completed,
+        }
+    );
+    assert_eq!(
+        standard_view.steps[2],
+        RunbookPopoverStep {
+            step_number: 3,
+            label: "Implement".to_string(),
+            status: RunbookStepStatus::Current,
+        }
+    );
+    assert_eq!(
+        standard_view.steps[12],
+        RunbookPopoverStep {
+            step_number: 13,
+            label: "Human Review".to_string(),
+            status: RunbookStepStatus::Remaining,
+        }
+    );
+
+    let mut checklist_ticket = sample_ticket(&repo, 202, "Custom 5-step with rollout checklist");
+    checklist_ticket.labels = vec!["runbook:03-verify".to_string()];
+    checklist_ticket.body = concat!(
+        "## Summary\n- [ ] Ignore summary task\n\n",
+        "## Rollout\n",
+        "- [x] 1. Spec\n",
+        "- [X] 2. Build\n",
+        "- [ ] 3. Verify\n",
+        "- [-] 4. Canary (n/a: local only)\n",
+        "- [ ] 5. Ship\n\n",
+        "## Notes\n- [ ] Ignore notes task\n",
+    )
+    .to_string();
+    assert_eq!(
+        parse_runbook_rollout_checklist(&checklist_ticket.body).len(),
+        5
+    );
+    assert_eq!(
+        checklist_ticket.runbook_step_progress(),
+        Some(RunbookStepProgress {
+            step_number: 3,
+            total_steps: Some(5),
+            step_name: "Verify".to_string(),
+            raw_label: "runbook:03-verify".to_string(),
+        })
+    );
+    let checklist_view = project_runbook_progress_popover(&checklist_ticket)
+        .ok_or_else(|| CoreError::backend("test", "expected checklist popover view"))?;
+    assert!(checklist_view.from_checklist);
+    assert_eq!(checklist_view.completed_count, 2);
+    assert_eq!(checklist_view.steps.len(), 5);
+    assert_eq!(checklist_view.steps[0].status, RunbookStepStatus::Completed);
+    assert_eq!(checklist_view.steps[0].label, "Spec");
+    assert_eq!(checklist_view.steps[1].status, RunbookStepStatus::Completed);
+    assert_eq!(checklist_view.steps[2].status, RunbookStepStatus::Current);
+    assert_eq!(checklist_view.steps[2].label, "Verify");
+    assert_eq!(checklist_view.steps[3].status, RunbookStepStatus::Skipped);
+    assert_eq!(checklist_view.steps[4].status, RunbookStepStatus::Remaining);
+
+    let mut custom_no_checklist = sample_ticket(&repo, 203, "Custom step without checklist");
+    custom_no_checklist.labels = vec!["runbook:15-release".to_string()];
+    let custom_view = project_runbook_progress_popover(&custom_no_checklist)
+        .ok_or_else(|| CoreError::backend("test", "expected custom popover view"))?;
+    assert_eq!(custom_view.progress.total_steps, None);
+    assert!(!custom_view.from_checklist);
+    assert_eq!(custom_view.steps.len(), 15);
+    assert_eq!(custom_view.completed_count, 14);
+    assert_eq!(custom_view.steps[14].step_number, 15);
+    assert_eq!(custom_view.steps[14].label, "Release");
+    assert_eq!(custom_view.steps[14].status, RunbookStepStatus::Current);
+    Ok(())
 }
 
 #[test]
@@ -1638,9 +1827,9 @@ fn project_ticket_status_bar_covers_runbook_triage_blockers_sub_issues_sessions_
         ready_view.runbook_step,
         Some(RunbookStepProgress {
             step_number: 7,
-            total_steps: 13,
-            step_label: "PR".to_string(),
-            progress_fraction: 7.0 / 13.0,
+            total_steps: Some(13),
+            step_name: "PR".to_string(),
+            raw_label: "runbook:07-pr".to_string(),
         })
     );
     assert_eq!(

@@ -32,8 +32,9 @@ pub(crate) use sidebar::{
     SessionDragReorderState, SidebarItemSpan, render_sidebar_panel, resolve_default_spawn_host,
 };
 pub(crate) use tickets::{
-    TicketDetailModalState, TicketsPanelState, ZoomModalState, ZoomModalViewport,
-    render_ticket_detail_modal, render_tickets_kanban_modal, render_tickets_tab_content,
+    RunbookPopoverViewport, TicketDetailModalState, TicketsPanelState, ZoomModalState,
+    ZoomModalViewport, render_runbook_step_popover, render_ticket_detail_modal,
+    render_tickets_kanban_modal, render_tickets_tab_content,
 };
 
 /// Diameter in logical pixels of the status indicator dot on right-drawer tab pills (6 px matches `TICKET_STATUS_DOT_PX` alongside `text_xs` labels).
