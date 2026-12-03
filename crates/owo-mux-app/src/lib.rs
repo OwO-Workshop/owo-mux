@@ -44,15 +44,17 @@ pub use gh_tickets::{
 };
 pub use ghostty_backend::GhosttyTerminalBackend;
 pub use local_pty::{DEFAULT_TERM_PROGRAM, LocalPtySessionBackend};
-pub use macos_power::{MacOsPowerAssertion, probe_macos_power_environment};
+pub use macos_power::{
+    MacOsPowerAssertion, MacOsPowerEnvironmentObserver, probe_macos_power_environment,
+};
 pub use macos_qos::{
     QosQueueTask, ScopedThreadQos, ThreadQosClass, apply_thread_qos, current_thread_qos,
     set_current_thread_qos, spawn_on_qos_queue,
 };
 pub use remote_tmux::{
-    DiscoveredRemotePane, LocalSessionBackend, LocalTmuxTransport, MultiHostSessionBackend,
-    RemoteConnectionStatus, RemoteTmuxOptions, RemoteTmuxSessionBackend, TmuxTransport,
-    TmuxTransportConnection, parse_tmux_version, probe_local_tmux_binary_from,
+    AdaptiveLivenessPollBackoff, DiscoveredRemotePane, LocalSessionBackend, LocalTmuxTransport,
+    MultiHostSessionBackend, RemoteConnectionStatus, RemoteTmuxOptions, RemoteTmuxSessionBackend,
+    TmuxTransport, TmuxTransportConnection, parse_tmux_version, probe_local_tmux_binary_from,
 };
 pub use settings_window::SettingsWindow;
 pub use sidebar_rename::{InlineRenameOutcome, InlineSessionRename, MAX_SESSION_TITLE_CHARS};

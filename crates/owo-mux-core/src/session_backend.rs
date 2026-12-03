@@ -40,6 +40,19 @@ pub struct SessionProcessLiveness {
     pub foreground_job_active: bool,
 }
 
+/// Single-lock snapshot of cached backend metadata (liveness, CWD, foreground command, and pane title) for one Session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionMetadataSnapshot {
+    /// Latest OS or transport foreground process liveness, when available.
+    pub liveness: Option<SessionProcessLiveness>,
+    /// Latest OS or transport working directory, when available.
+    pub working_directory: Option<String>,
+    /// Latest OS or transport foreground command (`proc_name` / `#{pane_current_command}`), when available.
+    pub foreground_command: Option<String>,
+    /// Latest transport pane title (`#{pane_title}`), when available.
+    pub pane_title: Option<String>,
+}
+
 /// Configuration passed to a `SessionBackend` when starting a new Session process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSpawnConfig {
@@ -124,9 +137,29 @@ pub trait SessionBackend {
     ) {
     }
 
-    /// Returns `true` when background probes refreshed cached liveness or cwd metadata since the last poll.
+    /// Returns `true` when this backend accurately raises `take_metadata_dirty()` on every cached
+    /// liveness, working directory, foreground command, or pane title change.
+    ///
+    /// Defaults to `false` so simulated or mock test backends without dirty tracking continue to be
+    /// polled on timer intervals.
+    fn tracks_metadata_dirty(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when background probes refreshed cached liveness, cwd, command, or title metadata since the last poll.
     fn take_metadata_dirty(&mut self) -> bool {
         false
+    }
+
+    /// Captures liveness, working directory, foreground command, and pane title for `session_id`
+    /// in a single backend lock acquisition where supported.
+    fn session_metadata_snapshot(&self, session_id: SessionId) -> SessionMetadataSnapshot {
+        SessionMetadataSnapshot {
+            liveness: self.session_liveness(session_id),
+            working_directory: self.session_working_directory(session_id),
+            foreground_command: self.session_foreground_command(session_id),
+            pane_title: self.session_pane_title(session_id),
+        }
     }
 
     /// Inspects OS-level foreground process liveness (`tcgetpgrp` / remote `tmux`) when supported.

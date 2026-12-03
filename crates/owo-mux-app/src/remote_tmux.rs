@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 
 use owo_mux_core::{
     CoreError, HostId, LocalHostConfig, RemoteHostConfig, SessionBackend, SessionId,
-    SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig, TerminalSize, TmuxCommandBlock,
-    TmuxControlEvent, TmuxControlParser, TmuxFlowController, TmuxPaneInfo,
-    TmuxPassthroughUnwrapper, build_remote_tmux_command, build_ssh_control_args,
+    SessionMetadataSnapshot, SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig,
+    TerminalSize, TmuxCommandBlock, TmuxControlEvent, TmuxControlParser, TmuxFlowController,
+    TmuxPaneInfo, TmuxPassthroughUnwrapper, build_remote_tmux_command, build_ssh_control_args,
     compute_redraw_bounce_size, default_control_socket_path, encode_capture_pane,
     encode_detach_client, encode_kill_pane, encode_list_panes, encode_new_window,
     encode_refresh_client_pause_after, encode_refresh_client_size, encode_send_keys_hex,
@@ -55,8 +55,12 @@ const DEFAULT_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 /// Multiplier applied to reconnect backoff after each consecutive failed attempt.
 const RECONNECT_BACKOFF_MULTIPLIER: u32 = 2;
-/// Interval for refreshing `list-panes -s` to detect new remote sessions and `pane_dead_status`.
+/// Base interval for refreshing `list-panes -s` while any pane is active (`1 s`, `PROG-051`).
 const DEFAULT_PANE_LIVENESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Exponential multiplier doubling the idle `list-panes -s` interval after each all-idle poll (`PROG-051`).
+const IDLE_PANE_POLL_BACKOFF_MULTIPLIER: u32 = 2;
+/// Maximum idle backoff factor relative to the base poll interval (`1 s -> 2 s -> 4 s -> 8 s`, `PROG-051`).
+const IDLE_PANE_POLL_MAX_MULTIPLIER: u32 = 8;
 /// Maximum wait time for a synchronous `new-window` response when connected.
 const SPAWN_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Slice sleep used while backing off so `Drop` wakes and joins cleanly without blocking.
@@ -596,11 +600,84 @@ impl TmuxTransport for LocalTmuxTransport {
     }
 }
 
-/// Atomically cached Layer-2 liveness and agent-detection metadata for a single remote `tmux` pane.
+/// Pure adaptive backoff state machine governing `tmux list-panes -s` polling cadence (`RULE-024`).
+///
+/// Holds `base_interval` (1 s in production) while any bound pane runs a foreground job or recent
+/// I/O/topology activity occurred, doubles after consecutive all-idle polls up to `8x` base (8 s),
+/// and resets immediately to `base_interval` on output, input writes, topology notifications, or reconnect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveLivenessPollBackoff {
+    base_interval: Duration,
+    max_interval: Duration,
+    current_interval: Duration,
+    activity_since_last_poll: bool,
+}
+
+impl AdaptiveLivenessPollBackoff {
+    /// Creates an adaptive poll backoff anchored at `base_interval` with an `8x` idle ceiling.
+    pub fn new(base_interval: Duration) -> Self {
+        let max_interval = base_interval
+            .saturating_mul(IDLE_PANE_POLL_MAX_MULTIPLIER)
+            .max(base_interval);
+        Self {
+            base_interval,
+            max_interval,
+            current_interval: base_interval,
+            activity_since_last_poll: true,
+        }
+    }
+
+    /// Returns the active polling interval currently in effect.
+    pub const fn current_interval(&self) -> Duration {
+        self.current_interval
+    }
+
+    /// Returns the fast base polling interval used while panes are active.
+    pub const fn base_interval(&self) -> Duration {
+        self.base_interval
+    }
+
+    /// Returns the maximum idle polling interval cap.
+    pub const fn max_interval(&self) -> Duration {
+        self.max_interval
+    }
+
+    /// Immediately resets the polling interval to `base_interval` and latches recent activity until the next poll completes.
+    pub fn record_activity(&mut self) {
+        self.current_interval = self.base_interval;
+        self.activity_since_last_poll = true;
+    }
+
+    /// Resets the state machine after establishing a fresh `tmux -C` connection so the first timed poll stays at `base_interval`.
+    pub fn reset(&mut self) {
+        self.current_interval = self.base_interval;
+        self.activity_since_last_poll = true;
+    }
+
+    /// Advances the backoff after a `list-panes -s` reconciliation pass finishes.
+    ///
+    /// Keeps `base_interval` when any bound pane is active or activity arrived since the last poll;
+    /// otherwise doubles `current_interval` up to `max_interval`.
+    pub fn on_poll_completed(&mut self, any_pane_active_or_changed: bool) {
+        if any_pane_active_or_changed || self.activity_since_last_poll {
+            self.current_interval = self.base_interval;
+        } else {
+            self.current_interval = self
+                .current_interval
+                .saturating_mul(IDLE_PANE_POLL_BACKOFF_MULTIPLIER)
+                .min(self.max_interval);
+        }
+        self.activity_since_last_poll = false;
+    }
+}
+
+/// Atomically cached Layer-2 liveness, working directory, and agent-detection metadata for a single `tmux` pane.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct PaneRuntimeMetadata {
     /// Latest polled Layer-2 foreground job liveness (`false` when dead or at an idle shell).
     liveness: Option<SessionProcessLiveness>,
+    /// Latest live `#{pane_current_path}` preserved across polls when omitted.
+    working_directory: Option<String>,
     /// Latest live `#{pane_current_command}` (`None` when `pane.is_dead`).
     foreground_command: Option<String>,
     /// Latest live `#{pane_title}` (`None` when `pane.is_dead`).
@@ -621,21 +698,30 @@ fn liveness_from_pane(pane: &TmuxPaneInfo) -> Option<SessionProcessLiveness> {
         })
 }
 
-/// Builds an atomic `PaneRuntimeMetadata` snapshot from a polled `TmuxPaneInfo` row.
+/// Builds an atomic `PaneRuntimeMetadata` snapshot from a polled `TmuxPaneInfo` row, preserving `previous_cwd` if absent.
 ///
 /// Clears foreground command and pane title when `pane.is_dead` is `true` so exited panes
 /// under `remain-on-exit` never resurrect a stale agent icon.
-fn runtime_metadata_from_pane(pane: &TmuxPaneInfo) -> PaneRuntimeMetadata {
+fn runtime_metadata_from_pane(
+    pane: &TmuxPaneInfo,
+    previous_cwd: Option<&str>,
+) -> PaneRuntimeMetadata {
     let liveness = liveness_from_pane(pane);
+    let working_directory = pane
+        .working_directory
+        .clone()
+        .or_else(|| previous_cwd.map(ToString::to_string));
     if pane.is_dead {
         return PaneRuntimeMetadata {
             liveness,
+            working_directory,
             foreground_command: None,
             pane_title: None,
         };
     }
     PaneRuntimeMetadata {
         liveness,
+        working_directory,
         foreground_command: pane.current_command.clone(),
         pane_title: pane.pane_title.clone(),
     }
@@ -904,7 +990,6 @@ pub struct RemoteTmuxSessionBackend {
     lifecycle_rx: Receiver<SessionOutputEvent>,
     discovered_rx: Receiver<DiscoveredRemotePane>,
     known_sessions: Arc<Mutex<HashSet<SessionId>>>,
-    session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
     session_runtime_metadata: Arc<Mutex<HashMap<SessionId, PaneRuntimeMetadata>>>,
     session_pane_ids: Arc<Mutex<HashMap<SessionId, String>>>,
     session_pane_infos: Arc<Mutex<HashMap<SessionId, (DiscoveredRemotePane, bool)>>>,
@@ -1095,7 +1180,6 @@ impl RemoteTmuxSessionBackend {
         let (discovered_tx, discovered_rx) =
             mpsc::sync_channel::<DiscoveredRemotePane>(MAX_QUEUED_DISCOVERED_PANES);
         let known_sessions = Arc::new(Mutex::new(HashSet::new()));
-        let session_cwds = Arc::new(Mutex::new(HashMap::new()));
         let session_runtime_metadata = Arc::new(Mutex::new(HashMap::new()));
         let session_pane_ids = Arc::new(Mutex::new(HashMap::new()));
         let session_pane_infos = Arc::new(Mutex::new(HashMap::new()));
@@ -1128,7 +1212,6 @@ impl RemoteTmuxSessionBackend {
             lifecycle_tx,
             discovered_tx,
             known_sessions: Arc::clone(&known_sessions),
-            session_cwds: Arc::clone(&session_cwds),
             session_runtime_metadata: Arc::clone(&session_runtime_metadata),
             session_pane_ids: Arc::clone(&session_pane_ids),
             session_pane_infos: Arc::clone(&session_pane_infos),
@@ -1142,7 +1225,7 @@ impl RemoteTmuxSessionBackend {
             worker_exited: Arc::clone(&worker_exited),
             force_shutdown: Arc::clone(&force_shutdown),
             initial_reconnect_backoff: clamped_backoff,
-            liveness_poll_interval,
+            liveness_backoff: AdaptiveLivenessPollBackoff::new(liveness_poll_interval),
             generation: 0,
             connection: None,
             pending_reconnect_reason: None,
@@ -1175,7 +1258,6 @@ impl RemoteTmuxSessionBackend {
             lifecycle_rx,
             discovered_rx,
             known_sessions,
-            session_cwds,
             session_runtime_metadata,
             session_pane_ids,
             session_pane_infos,
@@ -1323,7 +1405,10 @@ impl RemoteTmuxSessionBackend {
             pane_ids.insert(session_id, discovered.pane.pane_id.clone());
         }
         if let Ok(mut map) = self.session_runtime_metadata.lock() {
-            map.insert(session_id, runtime_metadata_from_pane(&discovered.pane));
+            map.insert(
+                session_id,
+                runtime_metadata_from_pane(&discovered.pane, None),
+            );
         }
         if let Ok(mut infos) = self.session_pane_infos.lock() {
             infos.insert(session_id, (discovered.clone(), true));
@@ -1541,9 +1626,6 @@ impl SessionBackend for RemoteTmuxSessionBackend {
         if let Ok(mut sessions) = self.known_sessions.lock() {
             sessions.remove(&session_id);
         }
-        if let Ok(mut cwds) = self.session_cwds.lock() {
-            cwds.remove(&session_id);
-        }
         if let Ok(mut metadata) = self.session_runtime_metadata.lock() {
             metadata.remove(&session_id);
         }
@@ -1630,8 +1712,27 @@ impl SessionBackend for RemoteTmuxSessionBackend {
         events
     }
 
+    fn tracks_metadata_dirty(&self) -> bool {
+        true
+    }
+
     fn take_metadata_dirty(&mut self) -> bool {
         self.metadata_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    fn session_metadata_snapshot(&self, session_id: SessionId) -> SessionMetadataSnapshot {
+        self.session_runtime_metadata
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.get(&session_id).map(|meta| SessionMetadataSnapshot {
+                    liveness: meta.liveness,
+                    working_directory: meta.working_directory.clone(),
+                    foreground_command: meta.foreground_command.clone(),
+                    pane_title: meta.pane_title.clone(),
+                })
+            })
+            .unwrap_or_default()
     }
 
     fn session_liveness(&self, session_id: SessionId) -> Option<SessionProcessLiveness> {
@@ -1642,10 +1743,11 @@ impl SessionBackend for RemoteTmuxSessionBackend {
     }
 
     fn session_working_directory(&self, session_id: SessionId) -> Option<String> {
-        self.session_cwds
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(&session_id).cloned())
+        self.session_runtime_metadata.lock().ok().and_then(|guard| {
+            guard
+                .get(&session_id)
+                .and_then(|meta| meta.working_directory.clone())
+        })
     }
 
     fn session_foreground_command(&self, session_id: SessionId) -> Option<String> {
@@ -1683,7 +1785,6 @@ struct RemoteWorker<T: TmuxTransport> {
     lifecycle_tx: Sender<SessionOutputEvent>,
     discovered_tx: SyncSender<DiscoveredRemotePane>,
     known_sessions: Arc<Mutex<HashSet<SessionId>>>,
-    session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
     session_runtime_metadata: Arc<Mutex<HashMap<SessionId, PaneRuntimeMetadata>>>,
     session_pane_ids: Arc<Mutex<HashMap<SessionId, String>>>,
     session_pane_infos: Arc<Mutex<HashMap<SessionId, (DiscoveredRemotePane, bool)>>>,
@@ -1697,7 +1798,7 @@ struct RemoteWorker<T: TmuxTransport> {
     worker_exited: Arc<AtomicBool>,
     force_shutdown: SharedShutdownHook,
     initial_reconnect_backoff: Duration,
-    liveness_poll_interval: Duration,
+    liveness_backoff: AdaptiveLivenessPollBackoff,
     generation: u64,
     connection: Option<ActiveConnection>,
     pending_reconnect_reason: Option<String>,
@@ -1868,13 +1969,19 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         break;
                     }
                     self.advance_pending_redraws();
-                    if self.connection.is_some() && self.time_until_next_liveness_poll().is_zero() {
+                    if self.connection.is_some()
+                        && !self.has_in_flight_list_panes()
+                        && self.time_until_next_liveness_poll().is_zero()
+                    {
                         self.trigger_liveness_poll();
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     self.advance_pending_redraws();
-                    if self.connection.is_some() && self.time_until_next_liveness_poll().is_zero() {
+                    if self.connection.is_some()
+                        && !self.has_in_flight_list_panes()
+                        && self.time_until_next_liveness_poll().is_zero()
+                    {
                         self.trigger_liveness_poll();
                     }
                 }
@@ -2005,6 +2112,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
 
         self.flow.clear();
         self.connection = Some(active);
+        self.liveness_backoff.reset();
         self.last_liveness_poll = Instant::now();
         Ok(())
     }
@@ -2187,43 +2295,31 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 self.unattached_dirty.store(true, Ordering::Release);
             }
         }
-        if let Some(dir) = pane.working_directory.as_deref() {
-            self.update_session_working_directory(session_id, dir);
-        }
-        self.update_session_runtime_metadata(session_id, pane);
+        let _ = self.update_session_runtime_metadata(session_id, pane);
     }
 
-    fn update_session_working_directory(&self, session_id: SessionId, dir: &str) {
+    /// Atomically updates cached liveness, working directory (`#{pane_current_path}`), foreground command (`#{pane_current_command}`), and pane title (`#{pane_title}`), returning `true` when any field changed.
+    fn update_session_runtime_metadata(&self, session_id: SessionId, pane: &TmuxPaneInfo) -> bool {
         let mut changed = false;
-        if let Ok(mut cwds) = self.session_cwds.lock()
-            && cwds.get(&session_id).map(String::as_str) != Some(dir)
-        {
-            cwds.insert(session_id, dir.to_string());
-            changed = true;
+        if let Ok(mut map) = self.session_runtime_metadata.lock() {
+            let previous_cwd = map
+                .get(&session_id)
+                .and_then(|existing| existing.working_directory.as_deref());
+            let next = runtime_metadata_from_pane(pane, previous_cwd);
+            if map.get(&session_id) != Some(&next) {
+                map.insert(session_id, next);
+                changed = true;
+            }
         }
         if changed {
             self.metadata_dirty.store(true, Ordering::Release);
             self.signal_wakeup();
         }
-    }
-
-    /// Atomically updates cached liveness, foreground command (`#{pane_current_command}`), and pane title (`#{pane_title}`).
-    fn update_session_runtime_metadata(&self, session_id: SessionId, pane: &TmuxPaneInfo) {
-        let next = runtime_metadata_from_pane(pane);
-        let mut changed = false;
-        if let Ok(mut map) = self.session_runtime_metadata.lock()
-            && map.get(&session_id) != Some(&next)
-        {
-            map.insert(session_id, next);
-            changed = true;
-        }
-        if changed {
-            self.metadata_dirty.store(true, Ordering::Release);
-            self.signal_wakeup();
-        }
+        changed
     }
 
     fn handle_command(&mut self, command: WorkerCommand) {
+        self.liveness_backoff.record_activity();
         match command {
             WorkerCommand::SpawnSession {
                 config,
@@ -2458,9 +2554,6 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 if let Ok(mut sessions) = self.known_sessions.lock() {
                     sessions.remove(&session_id);
                 }
-                if let Ok(mut cwds) = self.session_cwds.lock() {
-                    cwds.remove(&session_id);
-                }
                 if let Ok(mut metadata) = self.session_runtime_metadata.lock() {
                     metadata.remove(&session_id);
                 }
@@ -2543,6 +2636,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         pending_outputs: &mut Vec<(SessionId, Vec<u8>)>,
         needs_wakeup: &mut bool,
     ) {
+        self.liveness_backoff.record_activity();
         let Some(&session_id) = self.session_by_pane.get(pane_id) else {
             return;
         };
@@ -2666,16 +2760,18 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             | TmuxControlEvent::WindowRenamed { .. }
             | TmuxControlEvent::LayoutChange(_)
             | TmuxControlEvent::SessionsChanged => {
+                self.liveness_backoff.record_activity();
                 self.trigger_liveness_poll();
             }
             TmuxControlEvent::Exit { reason } => {
                 let message = reason.unwrap_or_else(|| "tmux control client exited".to_string());
                 self.mark_disconnected(message);
             }
+            TmuxControlEvent::SessionChanged { .. } | TmuxControlEvent::SessionRenamed { .. } => {
+                self.liveness_backoff.record_activity();
+            }
             TmuxControlEvent::ControlModeEntered
             | TmuxControlEvent::ControlModeExited
-            | TmuxControlEvent::SessionChanged { .. }
-            | TmuxControlEvent::SessionRenamed { .. }
             | TmuxControlEvent::Other { .. } => {}
         }
     }
@@ -2799,6 +2895,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             self.kill_bootstrap_pane_on_next_list = false;
         }
         let mut bootstrap_panes_to_kill = Vec::new();
+        let mut any_pane_active_or_changed = false;
 
         for pane in panes {
             live_pane_ids.insert(pane.pane_id.clone());
@@ -2811,15 +2908,17 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     bound_adopted = bound.adopted;
                     if pane.is_dead && !bound.exited {
                         bound.exited = true;
+                        any_pane_active_or_changed = true;
                         let exit_code = pane.effective_exit_code();
                         self.emit_lifecycle(SessionOutputEvent::Exited {
                             session_id,
                             exit_code,
                         });
+                    } else if !bound.exited
+                        && liveness_from_pane(&pane).is_some_and(|live| live.foreground_job_active)
+                    {
+                        any_pane_active_or_changed = true;
                     }
-                }
-                if let Some(dir) = pane.working_directory.as_deref() {
-                    self.update_session_working_directory(session_id, dir);
                 }
                 if let Ok(mut infos) = self.session_pane_infos.lock() {
                     infos.insert(
@@ -2833,7 +2932,9 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                         ),
                     );
                 }
-                self.update_session_runtime_metadata(session_id, &pane);
+                if self.update_session_runtime_metadata(session_id, &pane) {
+                    any_pane_active_or_changed = true;
+                }
                 continue;
             }
 
@@ -2861,6 +2962,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 // Insert into `announced_panes` only after enqueue succeeds so a full queue retries next poll.
                 if self.discovered_tx.try_send(discovered).is_ok() {
                     self.announced_panes.insert(pane_id);
+                    any_pane_active_or_changed = true;
                     self.signal_wakeup();
                 } else {
                     all_discovered_enqueued = false;
@@ -2910,6 +3012,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             .collect();
 
         for session_id in disappeared {
+            any_pane_active_or_changed = true;
             if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
                 bound.exited = true;
             }
@@ -2918,6 +3021,9 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 exit_code: None,
             });
         }
+
+        self.liveness_backoff
+            .on_poll_completed(any_pane_active_or_changed);
     }
 
     fn schedule_pending_resyncs(&mut self) {
@@ -3098,9 +3204,20 @@ impl<T: TmuxTransport> RemoteWorker<T> {
         }
     }
 
+    /// Returns `true` while at least one `list-panes -s` response is already awaiting its `%end` block.
+    fn has_in_flight_list_panes(&self) -> bool {
+        self.connection.as_ref().is_some_and(|conn| {
+            conn.pending_commands
+                .iter()
+                .any(|pending| matches!(pending, PendingCommand::ListPanes))
+        })
+    }
+
     fn time_until_next_liveness_poll(&self) -> Duration {
         let elapsed = self.last_liveness_poll.elapsed();
-        self.liveness_poll_interval.saturating_sub(elapsed)
+        self.liveness_backoff
+            .current_interval()
+            .saturating_sub(elapsed)
     }
 
     /// Returns the shortest remaining wait across the liveness poll interval and any staged pane redraw timers.
@@ -3394,10 +3511,24 @@ impl SessionBackend for LocalSessionBackend {
         }
     }
 
+    fn tracks_metadata_dirty(&self) -> bool {
+        match self {
+            Self::Tmux(backend) => backend.tracks_metadata_dirty(),
+            Self::Pty(backend) => backend.tracks_metadata_dirty(),
+        }
+    }
+
     fn take_metadata_dirty(&mut self) -> bool {
         match self {
             Self::Tmux(backend) => backend.take_metadata_dirty(),
             Self::Pty(backend) => backend.take_metadata_dirty(),
+        }
+    }
+
+    fn session_metadata_snapshot(&self, session_id: SessionId) -> SessionMetadataSnapshot {
+        match self {
+            Self::Tmux(backend) => backend.session_metadata_snapshot(session_id),
+            Self::Pty(backend) => backend.session_metadata_snapshot(session_id),
         }
     }
 
@@ -3784,12 +3915,28 @@ impl SessionBackend for MultiHostSessionBackend {
         }
     }
 
+    fn tracks_metadata_dirty(&self) -> bool {
+        self.local.tracks_metadata_dirty()
+            && self
+                .remotes
+                .values()
+                .all(SessionBackend::tracks_metadata_dirty)
+    }
+
     fn take_metadata_dirty(&mut self) -> bool {
         let mut dirty = self.local.take_metadata_dirty();
         for remote in self.remotes.values_mut() {
             dirty |= remote.take_metadata_dirty();
         }
         dirty
+    }
+
+    fn session_metadata_snapshot(&self, session_id: SessionId) -> SessionMetadataSnapshot {
+        self.session_hosts
+            .get(&session_id)
+            .and_then(|host_id| self.backend_for_host(host_id))
+            .map(|backend| backend.session_metadata_snapshot(session_id))
+            .unwrap_or_default()
     }
 
     fn session_liveness(&self, session_id: SessionId) -> Option<SessionProcessLiveness> {
@@ -3831,8 +3978,9 @@ mod tests {
     };
 
     use super::{
-        MAX_COALESCED_WORKER_OUTPUT_BYTES, MAX_QUEUED_WORKER_COMMANDS, RemoteTmuxSessionBackend,
-        TmuxTransport, TmuxTransportConnection, release_command_slot, try_reserve_command_slot,
+        AdaptiveLivenessPollBackoff, MAX_COALESCED_WORKER_OUTPUT_BYTES, MAX_QUEUED_WORKER_COMMANDS,
+        RemoteTmuxSessionBackend, TmuxTransport, TmuxTransportConnection, release_command_slot,
+        try_reserve_command_slot,
     };
 
     /// Channel pair used to deterministically pause and release `UnitChannelWriter`.
@@ -3938,8 +4086,16 @@ mod tests {
         gate: WriteGateSlot,
     }
 
-    /// Builds a connected `RemoteTmuxSessionBackend` with `pane_count` adopted panes (`%0`, `%1`, ...) and instrumented stdin.
+    /// Builds a connected `RemoteTmuxSessionBackend` with `pane_count` adopted panes (`%0`, `%1`, ...) and a default 30 s poll interval.
     fn setup_unit_backend_with_panes(pane_count: usize) -> Result<UnitBackendHarness, CoreError> {
+        setup_unit_backend_with_panes_and_poll(pane_count, Duration::from_secs(30))
+    }
+
+    /// Builds a connected `RemoteTmuxSessionBackend` with `pane_count` adopted panes and explicit base `liveness_poll_interval`.
+    fn setup_unit_backend_with_panes_and_poll(
+        pane_count: usize,
+        liveness_poll_interval: Duration,
+    ) -> Result<UnitBackendHarness, CoreError> {
         let (server_out_tx, server_out_rx) = mpsc::channel();
         let (client_in_tx, client_in_rx) = mpsc::channel();
         let shutdown_tx = server_out_tx.clone();
@@ -3969,7 +4125,7 @@ mod tests {
             config,
             transport,
             Duration::from_millis(25),
-            Duration::from_secs(30),
+            liveness_poll_interval,
         )?;
 
         send_unit_wire(&server_out_tx, b"%begin 1 1 0\n%end 1 1 0\n")?;
@@ -4336,6 +4492,162 @@ mod tests {
             recovered_cmd,
             "send-keys -t %0 -H 72 65 63 6f 76 65 72 65 64\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_liveness_poll_backoff_doubles_when_idle_and_resets_immediately_on_activity() {
+        let base = Duration::from_secs(1);
+        let mut backoff = AdaptiveLivenessPollBackoff::new(base);
+        assert_eq!(backoff.base_interval(), Duration::from_secs(1));
+        assert_eq!(backoff.max_interval(), Duration::from_secs(8));
+        assert_eq!(backoff.current_interval(), Duration::from_secs(1));
+
+        backoff.on_poll_completed(false);
+        assert_eq!(backoff.current_interval(), Duration::from_secs(1));
+
+        backoff.on_poll_completed(false);
+        assert_eq!(backoff.current_interval(), Duration::from_secs(2));
+
+        backoff.on_poll_completed(false);
+        assert_eq!(backoff.current_interval(), Duration::from_secs(4));
+
+        backoff.on_poll_completed(false);
+        assert_eq!(backoff.current_interval(), Duration::from_secs(8));
+
+        backoff.on_poll_completed(false);
+        assert_eq!(backoff.current_interval(), Duration::from_secs(8));
+
+        backoff.on_poll_completed(true);
+        assert_eq!(backoff.current_interval(), Duration::from_secs(1));
+
+        backoff.on_poll_completed(false);
+        assert_eq!(backoff.current_interval(), Duration::from_secs(2));
+        backoff.on_poll_completed(false);
+        assert_eq!(backoff.current_interval(), Duration::from_secs(4));
+
+        backoff.record_activity();
+        assert_eq!(backoff.current_interval(), Duration::from_secs(1));
+        backoff.on_poll_completed(false);
+        assert_eq!(backoff.current_interval(), Duration::from_secs(1));
+        backoff.on_poll_completed(false);
+        assert_eq!(backoff.current_interval(), Duration::from_secs(2));
+
+        backoff.reset();
+        assert_eq!(backoff.current_interval(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn remote_tmux_worker_backs_off_idle_list_panes_and_resets_on_output_input_and_topology()
+    -> Result<(), CoreError> {
+        let base = Duration::from_millis(40);
+        let UnitBackendHarness {
+            mut backend,
+            server_out_tx,
+            client_in_rx,
+            session_ids,
+            ..
+        } = setup_unit_backend_with_panes_and_poll(1, base)?;
+        let session_id = session_ids[0];
+        assert!(backend.tracks_metadata_dirty());
+        let initial_snapshot = backend.session_metadata_snapshot(session_id);
+        assert_eq!(
+            initial_snapshot.working_directory.as_deref(),
+            Some("/workspace")
+        );
+        assert_eq!(initial_snapshot.foreground_command.as_deref(), Some("zsh"));
+
+        let idle_reply =
+            "$0\twork\t@0\tzsh\t%0\t/workspace\t0\t\t\t100\tzsh\tdevbox\n";
+        let mut seq = 30_u64;
+        let mut poll_gaps = Vec::new();
+        let mut last_poll_at = Instant::now();
+        for _ in 0..4 {
+            let cmd = client_in_rx
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|err| CoreError::backend("wait idle list-panes", err.to_string()))?;
+            assert!(cmd.starts_with("list-panes "));
+            let now = Instant::now();
+            poll_gaps.push(now.saturating_duration_since(last_poll_at));
+            last_poll_at = now;
+            send_unit_wire(
+                &server_out_tx,
+                format!("%begin 6 {seq} 1\n{idle_reply}%end 6 {seq} 1\n").as_bytes(),
+            )?;
+            seq += 1;
+        }
+        assert!(
+            poll_gaps[3] > Duration::from_millis(120),
+            "expected 4th idle list-panes interval to back off well above 40ms base, got {:?}",
+            poll_gaps
+        );
+
+        let _ = backend.take_metadata_dirty();
+        let before_output_reset = Instant::now();
+        thread::sleep(Duration::from_millis(45));
+        send_unit_wire(&server_out_tx, b"%output %0 hi\\012\n")?;
+        let reset_cmd = client_in_rx
+            .recv_timeout(Duration::from_millis(180))
+            .map_err(|err| CoreError::backend("wait post-output list-panes", err.to_string()))?;
+        assert!(reset_cmd.starts_with("list-panes "));
+        assert!(
+            before_output_reset.elapsed() < Duration::from_millis(220),
+            "expected %output to immediately reset backoff to base interval"
+        );
+        send_unit_wire(
+            &server_out_tx,
+            format!(
+                "%begin 6 {seq} 1\n$0\twork\t@0\tclaude\t%0\t/workspace/repo\t0\t\t\t100\tclaude\t✳ Claude Code\n%end 6 {seq} 1\n"
+            )
+            .as_bytes(),
+        )?;
+        seq += 1;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !backend.take_metadata_dirty() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let updated = backend.session_metadata_snapshot(session_id);
+        assert_eq!(
+            updated.working_directory.as_deref(),
+            Some("/workspace/repo")
+        );
+        assert_eq!(updated.foreground_command.as_deref(), Some("claude"));
+        assert_eq!(updated.pane_title.as_deref(), Some("✳ Claude Code"));
+        assert_eq!(
+            updated.liveness,
+            Some(owo_mux_core::SessionProcessLiveness {
+                foreground_job_active: true,
+            })
+        );
+
+        backend.write_input(session_id, b"ls\n")?;
+        let mut saw_send_keys = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !saw_send_keys {
+            let cmd = client_in_rx
+                .recv_timeout(Duration::from_secs(1))
+                .map_err(|err| CoreError::backend("wait write_input", err.to_string()))?;
+            if cmd.starts_with("send-keys ") {
+                saw_send_keys = true;
+            }
+            send_unit_wire(
+                &server_out_tx,
+                format!("%begin 6 {seq} 1\n{idle_reply}%end 6 {seq} 1\n").as_bytes(),
+            )?;
+            seq += 1;
+        }
+        assert!(saw_send_keys);
+
+        send_unit_wire(&server_out_tx, b"%window-add @1\n")?;
+        let topo_cmd = client_in_rx
+            .recv_timeout(Duration::from_millis(200))
+            .map_err(|err| CoreError::backend("wait topology list-panes", err.to_string()))?;
+        assert!(topo_cmd.starts_with("list-panes "));
+        send_unit_wire(
+            &server_out_tx,
+            format!("%begin 6 {seq} 1\n{idle_reply}%end 6 {seq} 1\n").as_bytes(),
+        )?;
         Ok(())
     }
 }
