@@ -12,12 +12,12 @@ use crate::cockpit_shell::CockpitShell;
 use crate::panels::status_color;
 use crate::theme;
 
-/// Semi-transparent dark scrim behind the centered Command Palette modal card (`~47%` alpha black).
-const PALETTE_BACKDROP_RGBA: u32 = 0x0000_0078;
-/// Width in logical pixels of the focused text caret inside the Command Palette query input.
-const PALETTE_CARET_WIDTH_PX: f32 = 1.5;
-/// Height in logical pixels of the focused text caret inside the Command Palette query input (`text_sm`).
-const PALETTE_CARET_HEIGHT_PX: f32 = 15.0;
+/// Semi-transparent dark scrim behind centered search modals (`~47%` alpha black).
+pub(crate) const PALETTE_BACKDROP_RGBA: u32 = 0x0000_0078;
+/// Width in logical pixels of the focused text caret inside centered modal search inputs.
+pub(crate) const PALETTE_CARET_WIDTH_PX: f32 = 1.5;
+/// Height in logical pixels of the focused text caret inside centered modal search inputs (`text_sm`).
+pub(crate) const PALETTE_CARET_HEIGHT_PX: f32 = 15.0;
 /// Minimum modal card width in logical pixels on very narrow windows.
 const PALETTE_MIN_WIDTH_PX: f32 = 300.0;
 /// Absolute floor width in logical pixels when the window itself is narrower than `PALETTE_MIN_WIDTH_PX`.
@@ -28,8 +28,8 @@ const PALETTE_MIN_HEIGHT_PX: f32 = 220.0;
 const PALETTE_FLOOR_HEIGHT_PX: f32 = 140.0;
 /// Reserved vertical clearance (top offset + bottom margin) when clamping modal card height.
 const PALETTE_VERTICAL_CHROME_RESERVE_PX: f32 = 104.0;
-/// Diameter in logical pixels of the live Session status dot rendered on Session rows inside the palette.
-const PALETTE_STATUS_DOT_PX: f32 = 7.0;
+/// Diameter in logical pixels of the live Session status dot rendered on Session rows inside search modals.
+pub(crate) const PALETTE_STATUS_DOT_PX: f32 = 7.0;
 /// Compact header badge text shown when workspace file indexing hits the 10,000-file / 1 MiB safety cap.
 const PALETTE_TRUNCATED_CAP_LABEL: &str = "10k file cap";
 
@@ -211,7 +211,7 @@ pub(crate) fn compute_palette_dimensions(
 }
 
 /// Builds a GPUI `StyledText` highlighting matched character indices with bold accent styling (`RULE-027`).
-fn render_highlighted_text(
+pub(crate) fn render_highlighted_text(
     text: &str,
     matched_indices: &[usize],
     highlight_color: u32,
@@ -250,6 +250,10 @@ pub(crate) fn footer_action_hint(selected: Option<&RankedPaletteItem>) -> &'stat
             ..
         } => "↵ Open Dispatch   ⌘C Copy   ↑↓ Navigate   Esc Close",
         PaletteItemKind::Session { .. } => "↵ Focus Session   ↑↓ / ^N^P Navigate   Esc Close",
+        PaletteItemKind::AttachUnattachedPane(_) => {
+            "↵ Attach Live Pane   ↑↓ / ^N^P Navigate   Esc Close"
+        }
+        PaletteItemKind::ReopenSession(_) => "↵ Reopen Session   ↑↓ / ^N^P Navigate   Esc Close",
         PaletteItemKind::Artifact(_) => "↵ Open Artifact   ↑↓ / ^N^P Navigate   Esc Close",
         PaletteItemKind::Action(_) => "↵ Run Action   ↑↓ / ^N^P Navigate   Esc Close",
     }
@@ -259,6 +263,7 @@ pub(crate) fn footer_action_hint(selected: Option<&RankedPaletteItem>) -> &'stat
 const fn category_badge_color(category: PaletteCategory, colors: ThemeColors) -> u32 {
     match category {
         PaletteCategory::Session => colors.status_running,
+        PaletteCategory::History => colors.context_warn,
         PaletteCategory::File => colors.border_accent,
         PaletteCategory::Ticket => colors.status_attention,
         PaletteCategory::Artifact => colors.accent_primary,
@@ -417,6 +422,7 @@ pub(crate) fn render_command_palette(
 
             let session_dot = match &ranked.item.kind {
                 PaletteItemKind::Session { status, .. } => Some(status_color(*status, colors)),
+                PaletteItemKind::AttachUnattachedPane(_) => Some(colors.status_running),
                 _ => None,
             };
 
@@ -424,6 +430,7 @@ pub(crate) fn render_command_palette(
                 PaletteItemKind::Session {
                     is_active: true, ..
                 } => Some(("active", colors.status_running)),
+                PaletteItemKind::AttachUnattachedPane(_) => Some(("live", colors.status_running)),
                 _ => ranked
                     .item
                     .shortcut

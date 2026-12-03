@@ -2,6 +2,7 @@ mod ambient_sliver;
 mod artifact_webview;
 mod buddies_sliver;
 mod command_palette;
+mod session_tracker;
 mod sidebar;
 mod tickets;
 
@@ -26,6 +27,7 @@ pub(crate) use buddies_sliver::{
     resolve_icon_sprite_source, select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 pub(crate) use command_palette::{CommandPaletteState, render_command_palette};
+pub(crate) use session_tracker::{SessionTrackerState, render_session_tracker};
 pub(crate) use sidebar::{
     SessionDragReorderState, SidebarItemSpan, render_sidebar_panel, resolve_default_spawn_host,
 };

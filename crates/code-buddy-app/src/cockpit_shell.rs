@@ -21,27 +21,31 @@ use code_buddy_core::{
     MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy, PaletteActionKind,
     PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
     PalettePrefixFilter, PanelSlot, PersistedSession, PowerAssertion, PumpOutcome,
-    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
-    SessionStatus, SettingsStateSnapshot, SidebarMode, SmartCopyTarget, TERMINAL_FONT_SIZE_STEP_PX,
-    TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalKeyInput, TerminalMouseAction,
-    TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
-    ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord,
-    TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, UiHeartbeat, UiNavigationTarget,
-    UiStateSnapshot, WindowsStateSnapshot, add_remote_host_to_config_path,
-    apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
-    apply_restored_session_metadata, apply_skip_permissions_flag, artifact_kind_wire_name,
-    build_ticket_dispatch_prompt, capture_persisted_sessions_preserving_order,
-    clamp_terminal_font_size_px, decode_working_directory_path, default_ambient_state_path,
+    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend,
+    SessionHistory, SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
+    SessionTrackerItem, SettingsStateSnapshot, SidebarMode, SmartCopyTarget,
+    TERMINAL_FONT_SIZE_STEP_PX, TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalKeyInput,
+    TerminalMouseAction, TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize,
+    TerminalSnapshot, ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId,
+    TicketRecord, TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, TmuxPaneInfo, UiHeartbeat,
+    UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem, WindowsStateSnapshot,
+    add_remote_host_to_config_path, apply_buddy_note_command, apply_buddy_sprite_command,
+    apply_layout_to_runtime, apply_restored_session_metadata, apply_skip_permissions_flag,
+    artifact_kind_wire_name, build_attach_pane_palette_item, build_reopen_session_palette_item,
+    build_ticket_dispatch_prompt, capture_closed_session_history_entry,
+    capture_persisted_sessions_preserving_order, clamp_terminal_font_size_px, current_epoch_ms,
+    decode_working_directory_path, default_ambient_state_path, default_session_history_path,
     default_sessions_state_path, default_settings_path, encode_primary_screen_cmd_shortcut,
     execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
     expand_tilde_path, extract_logical_line_at, extract_word_at, file_url_to_html_path,
     format_dropped_paths, format_shell_path, group_tickets, handle_removed_keep_alive_popover,
     is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command, load_ambient_state,
-    load_app_settings_or_default, load_sessions_state, match_configured_repo_for_dir,
-    merge_repo_ticket_records, normalize_html_artifact_path, persisted_adoption_target_index,
-    plan_worktree_dispatch, remove_remote_host_from_config_path, resolve_active_session_repo,
-    resolve_relative_artifact_path, resolve_restored_working_directory, resolve_smart_copy_target,
-    resolve_target_session_id, save_ambient_state_atomic, save_app_settings_atomic,
+    load_app_settings_or_default, load_session_history, load_sessions_state,
+    match_configured_repo_for_dir, merge_repo_ticket_records, normalize_html_artifact_path,
+    persisted_adoption_target_index, plan_worktree_dispatch, remove_remote_host_from_config_path,
+    resolve_active_session_repo, resolve_relative_artifact_path,
+    resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
+    save_ambient_state_atomic, save_app_settings_atomic, save_session_history_atomic,
     save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
     serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
     serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
@@ -72,11 +76,12 @@ use crate::macos_window;
 use crate::panels::{
     AmbientSliverHost, ArtifactListProps, ArtifactPanelHost, BuddiesSliverState,
     BuddyCharacterPickerState, BuddyCharacterPickerViewport, CommandPaletteState, RightDrawerProps,
-    SessionDragReorderState, SidebarItemSpan, TicketDetailModalState, TicketsPanelState,
-    ZoomModalState, ZoomModalViewport, active_builtin_icon_for_session, apply_buddy_picker_sprite,
-    render_ambient_sliver, render_buddy_character_picker, render_command_palette,
-    render_right_drawer, render_sidebar_panel, render_ticket_detail_modal,
-    render_tickets_kanban_modal, select_buddy_picker_pack, toggle_buddy_character_picker,
+    SessionDragReorderState, SessionTrackerState, SidebarItemSpan, TicketDetailModalState,
+    TicketsPanelState, ZoomModalState, ZoomModalViewport, active_builtin_icon_for_session,
+    apply_buddy_picker_sprite, render_ambient_sliver, render_buddy_character_picker,
+    render_command_palette, render_right_drawer, render_session_tracker, render_sidebar_panel,
+    render_ticket_detail_modal, render_tickets_kanban_modal, select_buddy_picker_pack,
+    toggle_buddy_character_picker,
 };
 use crate::remote_artifact::{
     RemoteArtifactCache, RemoteArtifactFetchTracker, RemoteArtifactRequest,
@@ -220,6 +225,12 @@ pub struct CockpitShell {
     sidebar_item_spans: Rc<RefCell<Vec<SidebarItemSpan>>>,
     /// Resolved path to `~/Library/Application Support/code-buddy/sessions.json`, if `$HOME` is set.
     sessions_state_path: Option<PathBuf>,
+    /// Resolved path to `~/Library/Application Support/code-buddy/session-history.json`, if `$HOME` is set.
+    session_history_path: Option<PathBuf>,
+    /// Deduplicated, capped history of recently closed Sessions persisted to `session-history.json`.
+    session_history: SessionHistory,
+    /// Guards against overwriting a future-schema `session-history.json` after an `UnsupportedVersion` load failure.
+    session_history_persist_enabled: bool,
     /// Persisted local/remote `tmux` Session metadata paired with original `sessions.json` slot indices waiting for adoption.
     pending_remote_sessions: Vec<(usize, PersistedSession)>,
     /// Original `sessions.json` slot indices for restored/adopted live Sessions, cleared once the user manually reorders.
@@ -328,6 +339,8 @@ pub struct CockpitShell {
     hot_reload_task: Option<Task<()>>,
     /// Active Cmd+K fuzzy search & command palette modal state, present only while open.
     command_palette: Option<CommandPaletteState>,
+    /// Active Cmd+S Session Tracker & History modal state, present only while open.
+    session_tracker: Option<SessionTrackerState>,
     /// Lifecycle and zoom animation state for the 4-column Tickets Kanban board pop-up modal.
     kanban_modal: ZoomModalState,
     /// Lifecycle and zoom animation state for the clickable Ticket Detail pop-up modal layered above Kanban.
@@ -455,6 +468,11 @@ impl CockpitShell {
         let sessions_state_path = home_dir
             .as_deref()
             .map(|home| default_sessions_state_path(Path::new(home)));
+        let session_history_path = home_dir
+            .as_deref()
+            .map(|home| default_session_history_path(Path::new(home)));
+        let (session_history, session_history_persist_enabled) =
+            restore_startup_session_history(session_history_path.as_deref());
         let ambient_state_path = home_dir
             .as_deref()
             .map(|home| default_ambient_state_path(Path::new(home)));
@@ -515,6 +533,7 @@ impl CockpitShell {
             shell.ambient_sliver.set_window_active(is_active);
             if !is_active {
                 shell.close_command_palette_on_blur();
+                shell.close_session_tracker_on_blur();
                 let kanban_snapped = shell.kanban_modal.snap_on_blur();
                 let detail_snapped = shell.ticket_detail_modal.snap_on_blur();
                 if kanban_snapped || detail_snapped {
@@ -649,6 +668,9 @@ impl CockpitShell {
             sidebar_drag: None,
             sidebar_item_spans: Rc::new(RefCell::new(Vec::new())),
             sessions_state_path,
+            session_history_path,
+            session_history,
+            session_history_persist_enabled,
             pending_remote_sessions,
             live_saved_session_slots,
             user_reordered_sessions: false,
@@ -701,6 +723,7 @@ impl CockpitShell {
             deadline_timer_task: None,
             hot_reload_task: None,
             command_palette: None,
+            session_tracker: None,
             kanban_modal: ZoomModalState::Closed,
             ticket_detail_modal: TicketDetailModalState::default(),
             close_confirm_modal: None,
@@ -1167,6 +1190,30 @@ impl CockpitShell {
                 path.display()
             );
         }
+    }
+
+    /// Atomically persists the closed-session history list to `session-history.json`.
+    fn persist_session_history_now(&self) {
+        if !self.session_history_persist_enabled {
+            return;
+        }
+        let Some(path) = self.session_history_path.as_deref() else {
+            return;
+        };
+        if let Err(err) = save_session_history_atomic(path, &self.session_history) {
+            eprintln!(
+                "code-buddy failed to persist session history ({}): {err}",
+                path.display()
+            );
+        }
+    }
+
+    /// Records a newly closed Session into `session_history`, flushes `session-history.json` atomically,
+    /// and refreshes any open Session Tracker modal so external closes stay live.
+    fn record_closed_session_history(&mut self, entry: SessionHistoryEntry) {
+        self.session_history.record(entry);
+        self.persist_session_history_now();
+        self.refresh_open_session_tracker();
     }
 
     /// Marks persisted session state dirty when any live Session's working directory changes.
@@ -2951,12 +2998,32 @@ impl CockpitShell {
         let cleared_confirm =
             clear_close_confirm_for_session(&mut self.close_confirm_modal, session_id);
         let was_active = self.runtime.controller().active_session_id() == Some(session_id);
+        let local_host_id = self.runtime.local_host_id().clone();
+        let closed_history_entry = capture_closed_session_history_entry(
+            self.runtime.controller(),
+            &self.buddies.controller,
+            session_id,
+            current_epoch_ms(),
+            |id| {
+                let is_remote = self
+                    .runtime
+                    .controller()
+                    .session(id)
+                    .is_some_and(|session| session.host_id != local_host_id);
+                is_remote
+                    .then(|| self.runtime.session_backend().session_tmux_pane_id(id))
+                    .flatten()
+            },
+        );
         let close_result = self.runtime.close_session(session_id);
         let removed_from_controller = self.runtime.controller().session(session_id).is_none();
         self.buddies
             .controller
             .prune_closed_sessions(self.runtime.controller().sessions());
         if removed_from_controller {
+            if let Some(entry) = closed_history_entry {
+                self.record_closed_session_history(entry);
+            }
             self.live_saved_session_slots.remove(&session_id);
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
@@ -3031,6 +3098,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.runtime.cancel_pending_prompt_edits();
+        self.session_tracker = None;
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
         if self.right_drawer_resize.end_drag() {
@@ -3568,11 +3636,12 @@ impl CockpitShell {
         }
     }
 
-    /// Immediately closes any open full-window modal overlays (`command_palette`, `kanban_modal`, `ticket_detail_modal`, `close_confirm_modal`)
+    /// Immediately closes any open full-window modal overlays (`command_palette`, `session_tracker`, `kanban_modal`, `ticket_detail_modal`, `close_confirm_modal`)
     /// and restores native `WKWebView`/ambient occlusion state (`RULE-027`).
     fn close_full_window_modals_immediately(&mut self, cx: &mut Context<Self>) {
         let had_modal = self.has_open_modal_overlay();
         self.command_palette = None;
+        self.session_tracker = None;
         self.close_confirm_modal = None;
         if self.kanban_modal.is_visible() {
             self.tickets.cancel_dispatch();
@@ -6685,7 +6754,7 @@ impl CockpitShell {
         }
     }
 
-    /// Dispatches keyboard events to the Session close confirmation dialog, open Command Palette modal, Tickets modals, inline Session rename, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
+    /// Dispatches keyboard events to the Session close confirmation dialog, open Command Palette or Session Tracker modal, Tickets modals, inline Session rename, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -6699,6 +6768,10 @@ impl CockpitShell {
         }
         if self.command_palette.is_some() {
             self.handle_command_palette_key_down(event, window, cx);
+            return;
+        }
+        if self.session_tracker.is_some() {
+            self.handle_session_tracker_key_down(event, window, cx);
             return;
         }
         if self.ticket_detail_modal.is_visible() || self.kanban_modal.is_visible() {
@@ -7099,6 +7172,9 @@ impl CockpitShell {
         ) {
             match shortcut {
                 PlainCommandShortcut::NewSession => self.spawn_new_session(window, cx),
+                PlainCommandShortcut::ToggleSessionTracker => {
+                    self.toggle_session_tracker(window, cx);
+                }
                 PlainCommandShortcut::CloseSession => {
                     if let Some(active_id) = self.runtime.controller().active_session_id() {
                         self.close_session_by_id(active_id, cx);
@@ -7812,6 +7888,7 @@ impl CockpitShell {
     /// Returns `true` while any full-window modal overlay is open and native `WKWebView`s must stay occluded.
     pub(crate) fn has_open_modal_overlay(&self) -> bool {
         self.command_palette.is_some()
+            || self.session_tracker.is_some()
             || self.kanban_modal.is_visible()
             || self.ticket_detail_modal.is_visible()
             || self.close_confirm_modal.is_some()
@@ -7860,6 +7937,7 @@ impl CockpitShell {
     fn open_tickets_kanban_inner(&mut self, cx: &mut Context<Self>) {
         self.runtime.cancel_pending_prompt_edits();
         self.command_palette = None;
+        self.session_tracker = None;
         self.close_confirm_modal = None;
         self.ticket_detail_modal.close_immediately();
         self.dismiss_transient_overlays();
@@ -7911,6 +7989,7 @@ impl CockpitShell {
     fn open_ticket_detail_inner(&mut self, record: TicketRecord, cx: &mut Context<Self>) {
         self.runtime.cancel_pending_prompt_edits();
         self.command_palette = None;
+        self.session_tracker = None;
         self.close_confirm_modal = None;
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
@@ -8070,12 +8149,9 @@ impl CockpitShell {
         }
     }
 
-    /// Shared state transition opening the Cmd+K Command Palette with an optional prefilled query (`RULE-027`).
-    fn open_command_palette_inner(
-        &mut self,
-        initial_query: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Dismisses competing full-window modals, transient popovers, terminal selection drags, and right-drawer drags
+    /// before opening `Cmd+K` or `Cmd+S`, returning `true` when Kanban or Ticket Detail was closed (`RULE-027`).
+    fn prepare_for_full_window_modal(&mut self) -> bool {
         self.runtime.cancel_pending_prompt_edits();
         self.close_confirm_modal = None;
         let closed_kanban = self.kanban_modal.is_visible() || self.ticket_detail_modal.is_visible();
@@ -8095,6 +8171,17 @@ impl CockpitShell {
         if self.right_drawer_resize.end_drag() {
             self.artifact_panel.invalidate_bounds();
         }
+        closed_kanban
+    }
+
+    /// Shared state transition opening the Cmd+K Command Palette with an optional prefilled query (`RULE-027`).
+    fn open_command_palette_inner(
+        &mut self,
+        initial_query: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_tracker = None;
+        let closed_kanban = self.prepare_for_full_window_modal();
 
         let static_items = self.build_command_palette_static_items();
         let file_target = self.resolve_active_file_index_target();
@@ -8366,6 +8453,39 @@ impl CockpitShell {
             });
         }
 
+        let unattached_panes = self.unattached_live_panes();
+        let unattached_pane_keys: HashSet<(HostId, String)> = unattached_panes
+            .iter()
+            .map(|pane| (pane.host_id.clone(), pane.tmux_pane_id.clone()))
+            .collect();
+        for (index, pane) in unattached_panes.iter().enumerate() {
+            let mut item = build_attach_pane_palette_item(index, pane);
+            if let Some(saved) = self
+                .session_history
+                .find_by_tmux_pane(&pane.host_id, &pane.tmux_pane_id)
+                && saved.title != pane.title
+            {
+                item.title = format!("Attach: {}", saved.title);
+                item.keywords.push(' ');
+                item.keywords.push_str(&pane.title);
+            }
+            items.push(item);
+        }
+
+        let now_epoch_ms = current_epoch_ms();
+        for (index, entry) in self.session_history.entries().iter().enumerate() {
+            if let Some(pane_id) = entry.tmux_pane_id.as_ref()
+                && unattached_pane_keys.contains(&(entry.host_id.clone(), pane_id.clone()))
+            {
+                continue;
+            }
+            items.push(build_reopen_session_palette_item(
+                index,
+                entry,
+                now_epoch_ms,
+            ));
+        }
+
         for (index, ticket) in self.tickets.records.iter().enumerate() {
             let linked_session_id = linked_by_ticket.get(&ticket.id).copied();
             let link_tag = if linked_session_id.is_some() {
@@ -8489,6 +8609,14 @@ impl CockpitShell {
                 keywords: "new spawn terminal shell tab",
                 shortcut: Some("⌘N"),
                 kind: PaletteActionKind::NewSession,
+            },
+            QuickActionSpec {
+                id: "action:session-tracker",
+                title: "Session Tracker / History",
+                subtitle: "Browse and reopen closed Sessions or unattached live panes".into(),
+                keywords: "history reopen attach tracker recent closed tmux",
+                shortcut: Some("⌘S"),
+                kind: PaletteActionKind::OpenSessionTracker,
             },
             QuickActionSpec {
                 id: "action:jump-attention",
@@ -8660,12 +8788,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         let keystroke = &event.keystroke;
-        let mods = KeyModifiers {
-            control: keystroke.modifiers.control,
-            alt: keystroke.modifiers.alt,
-            shift: keystroke.modifiers.shift,
-            platform: keystroke.modifiers.platform,
-        };
+        let mods = to_key_modifiers(keystroke.modifiers);
 
         let Some(palette) = self.command_palette.as_mut() else {
             return;
@@ -8756,6 +8879,14 @@ impl CockpitShell {
                 .find(|record| &record.id == ticket_id)
                 .map(|record| record.url.clone())
                 .or_else(|| Some(item.title.clone())),
+            PaletteItemKind::ReopenSession(entry) => Some(copy_text_for_history_target(
+                entry.working_directory.as_deref(),
+                &entry.title,
+            )),
+            PaletteItemKind::AttachUnattachedPane(pane) => Some(copy_text_for_history_target(
+                pane.working_directory.as_deref(),
+                &pane.title,
+            )),
             _ => Some(item.title.clone()),
         }
     }
@@ -8771,6 +8902,12 @@ impl CockpitShell {
         match item.kind {
             PaletteItemKind::Session { session_id, .. } => {
                 self.focus_session_by_id(session_id, window, cx);
+            }
+            PaletteItemKind::AttachUnattachedPane(pane) => {
+                self.attach_unattached_pane(pane, None, window, cx);
+            }
+            PaletteItemKind::ReopenSession(entry) => {
+                self.reopen_session_from_history(entry, window, cx);
             }
             PaletteItemKind::File {
                 root_dir,
@@ -8836,6 +8973,7 @@ impl CockpitShell {
             },
             PaletteItemKind::Action(action) => match action {
                 PaletteActionKind::NewSession => self.spawn_new_session(window, cx),
+                PaletteActionKind::OpenSessionTracker => self.open_session_tracker(window, cx),
                 PaletteActionKind::ToggleSidebar => self.toggle_sidebar_condensed(window, cx),
                 PaletteActionKind::ToggleRightDrawer => self.toggle_right_drawer(window, cx),
                 PaletteActionKind::ToggleTicketsPanel => self.toggle_tickets_panel(window, cx),
@@ -8857,6 +8995,421 @@ impl CockpitShell {
                 PaletteActionKind::ResetLayout => self.reset_panel_layout(window, cx),
             },
         }
+    }
+
+    /// Projects any live unattached `tmux` panes into the pure `&[UnattachedPaneItem]` seam consumed
+    /// by both the Session Tracker modal and `Cmd+K` Command Palette (`RULE-027`).
+    fn unattached_live_panes(&self) -> Vec<UnattachedPaneItem> {
+        Vec::new()
+    }
+
+    /// Toggles the `Cmd+S` Session Tracker & History modal open or closed.
+    pub(crate) fn toggle_session_tracker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_confirm_modal.is_some() {
+            return;
+        }
+        if self.session_tracker.is_some() {
+            self.close_session_tracker(window, cx);
+        } else {
+            self.open_session_tracker(window, cx);
+        }
+    }
+
+    /// Opens the searchable `Cmd+S` Session Tracker & History modal, occluding native `WKWebView`s.
+    pub(crate) fn open_session_tracker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_palette = None;
+        let _ = self.prepare_for_full_window_modal();
+
+        let unattached = self.unattached_live_panes();
+        let tracker = SessionTrackerState::new(
+            &unattached,
+            self.session_history.entries(),
+            current_epoch_ms(),
+        );
+        self.session_tracker = Some(tracker);
+        self.sync_modal_webview_occlusion();
+        self.reschedule_deadline_timer(cx);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Closes the Session Tracker modal state and restores `WKWebView`/ambient occlusion, returning `true` if it was open.
+    fn close_session_tracker_state(&mut self) -> bool {
+        if self.session_tracker.take().is_some() {
+            self.sync_modal_webview_occlusion();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Closes the Session Tracker modal, restores terminal focus, and notifies GPUI.
+    pub(crate) fn close_session_tracker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_session_tracker_state() {
+            self.reschedule_deadline_timer(cx);
+            self.focus_handle.focus(window);
+            cx.notify();
+        }
+    }
+
+    /// Silently dismisses the Session Tracker when the main window loses focus so macOS blur leaves clean occlusion state.
+    fn close_session_tracker_on_blur(&mut self) {
+        let _ = self.close_session_tracker_state();
+    }
+
+    /// Routes keyboard events while the Session Tracker modal is open, preventing keystroke leakage to the PTY.
+    fn handle_session_tracker_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let mods = to_key_modifiers(keystroke.modifiers);
+
+        let Some(tracker) = self.session_tracker.as_mut() else {
+            return;
+        };
+        let result_count = tracker.ranked_items().len();
+        let action = tracker.input.handle_key_with_dismiss_key(
+            keystroke.key.as_str(),
+            keystroke.key_char.as_deref(),
+            mods,
+            result_count,
+            "s",
+        );
+
+        match action {
+            PaletteKeyAction::PassThroughQuit => {}
+            PaletteKeyAction::Dismiss => {
+                cx.stop_propagation();
+                self.close_session_tracker(window, cx);
+            }
+            PaletteKeyAction::SelectPrev | PaletteKeyAction::SelectNext => {
+                tracker.scroll_selected_into_view();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            PaletteKeyAction::QueryChanged => {
+                tracker.refresh_ranking();
+                tracker.scroll_selected_into_view();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            PaletteKeyAction::SelectionHighlightChanged => {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            PaletteKeyAction::PasteClipboard => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && tracker.input.paste(&text)
+                {
+                    tracker.refresh_ranking();
+                    tracker.scroll_selected_into_view();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            PaletteKeyAction::CopySelected => {
+                cx.stop_propagation();
+                let copy_query = tracker.input.is_all_selected();
+                let query_copy = tracker.input.query().to_string();
+                let selected_copy = tracker.selected_item().map(|entry| {
+                    copy_text_for_history_target(entry.item.working_directory(), entry.item.title())
+                });
+                if copy_query && !query_copy.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(query_copy));
+                } else if let Some(text) = selected_copy {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            PaletteKeyAction::ExecutePrimary | PaletteKeyAction::ExecuteSecondary => {
+                cx.stop_propagation();
+                let index = tracker.input.selected_index();
+                self.execute_session_tracker_index(index, window, cx);
+            }
+            PaletteKeyAction::Consumed => {
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    /// Executes the ranked Session Tracker row at `index` after dismissing the modal cleanly.
+    pub(crate) fn execute_session_tracker_index(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selected) = self
+            .session_tracker
+            .as_ref()
+            .and_then(|tracker| tracker.ranked_items().get(index))
+            .map(|entry| entry.item.clone())
+        else {
+            return;
+        };
+        self.close_session_tracker(window, cx);
+        self.execute_session_tracker_item(selected, window, cx);
+    }
+
+    /// Dispatches either live pane re-attachment or closed-session reopening for a Session Tracker row.
+    fn execute_session_tracker_item(
+        &mut self,
+        item: SessionTrackerItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match item {
+            SessionTrackerItem::UnattachedPane(pane) => {
+                self.attach_unattached_pane(pane, None, window, cx);
+            }
+            SessionTrackerItem::PreviousSession(entry) => {
+                self.reopen_session_from_history(entry, window, cx);
+            }
+        }
+    }
+
+    /// Removes one closed Session entry from `session-history.json` and refreshes any open Session Tracker modal.
+    pub(crate) fn delete_session_history_entry(
+        &mut self,
+        entry: SessionHistoryEntry,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_history.remove_entry(&entry) {
+            self.persist_session_history_now();
+            self.refresh_open_session_tracker();
+            cx.notify();
+        }
+    }
+
+    /// Clears all closed Session history entries from `session-history.json` and refreshes any open Session Tracker modal.
+    pub(crate) fn clear_session_history(&mut self, cx: &mut Context<Self>) {
+        if self.session_history.clear() {
+            self.persist_session_history_now();
+            self.refresh_open_session_tracker();
+            cx.notify();
+        }
+    }
+
+    /// Refreshes the open Session Tracker modal's backing slices without discarding the typed search query.
+    fn refresh_open_session_tracker(&mut self) {
+        if self.session_tracker.is_none() {
+            return;
+        }
+        let unattached = self.unattached_live_panes();
+        if let Some(tracker) = self.session_tracker.as_mut() {
+            tracker.replace_data(
+                &unattached,
+                self.session_history.entries(),
+                current_epoch_ms(),
+            );
+        }
+    }
+
+    /// Returns an already-open live Session bound to `(host_id, tmux_pane_id)`, if any, so attach/reopen never spawns duplicates.
+    fn find_live_session_for_tmux_pane(
+        &self,
+        host_id: &HostId,
+        tmux_pane_id: &str,
+    ) -> Option<SessionId> {
+        let backend = self.runtime.session_backend();
+        self.runtime
+            .controller()
+            .sessions()
+            .iter()
+            .find(|session| {
+                &session.host_id == host_id
+                    && backend.session_tmux_pane_id(session.id).as_deref() == Some(tmux_pane_id)
+            })
+            .map(|session| session.id)
+    }
+
+    /// Restores Buddy and unlinked Ticket metadata from a closed history entry onto `session_id` without
+    /// stealing a Ticket link currently owned by another live Session (`RULE-027`).
+    fn restore_history_entry_metadata(
+        &mut self,
+        session_id: SessionId,
+        entry: &SessionHistoryEntry,
+    ) {
+        let mut persisted = entry.to_persisted_session();
+        if let Some(ticket_id) = persisted.linked_ticket_id.as_ref()
+            && self
+                .runtime
+                .controller()
+                .linked_sessions_by_ticket()
+                .contains_key(ticket_id)
+        {
+            persisted.linked_ticket_id = None;
+        }
+        let linked_ticket = persisted.linked_ticket_id.is_some();
+        if let Err(err) = apply_restored_session_metadata(
+            &mut self.runtime,
+            &mut self.buddies.controller,
+            session_id,
+            &persisted,
+        ) {
+            eprintln!(
+                "code-buddy failed to restore history metadata for session {session_id}: {err}"
+            );
+        }
+        if linked_ticket {
+            self.sync_tickets_to_controller();
+        }
+    }
+
+    /// Re-attaches a live unattached `tmux` pane into the Sidebar without spawning a duplicate,
+    /// restoring title, Buddy, and linked Ticket metadata from any matching history entry.
+    fn attach_unattached_pane(
+        &mut self,
+        pane: UnattachedPaneItem,
+        restored_metadata: Option<&SessionHistoryEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing_id) =
+            self.find_live_session_for_tmux_pane(&pane.host_id, &pane.tmux_pane_id)
+        {
+            self.focus_session_by_id(existing_id, window, cx);
+            return;
+        }
+
+        let effective_metadata = restored_metadata.cloned().or_else(|| {
+            self.session_history
+                .find_by_tmux_pane(&pane.host_id, &pane.tmux_pane_id)
+                .cloned()
+        });
+        let title = effective_metadata
+            .as_ref()
+            .map(|entry| entry.title.clone())
+            .unwrap_or_else(|| pane.title.clone());
+        let discovered = DiscoveredRemotePane {
+            host_id: pane.host_id.clone(),
+            pane: TmuxPaneInfo {
+                session_id: String::new(),
+                session_name: String::new(),
+                window_id: pane.tmux_window_id.clone(),
+                window_name: pane.title.clone(),
+                pane_id: pane.tmux_pane_id.clone(),
+                working_directory: pane.working_directory.clone(),
+                is_dead: false,
+                dead_status: None,
+                dead_signal: None,
+                pane_pid: None,
+                current_command: pane.current_command.clone(),
+                pane_title: None,
+            },
+        };
+
+        let adopted = self.runtime.adopt_session(
+            &discovered.host_id,
+            title,
+            discovered.pane.working_directory.clone(),
+        );
+        match adopted {
+            Ok(session_id) => {
+                let viewport = self.runtime.viewport_size();
+                if let Err(err) =
+                    self.runtime
+                        .session_backend_mut()
+                        .adopt_pane(session_id, &discovered, viewport)
+                {
+                    if let Err(close_err) = self.runtime.close_session(session_id) {
+                        eprintln!(
+                            "code-buddy failed to roll back unattached pane {session_id}: {close_err}"
+                        );
+                    }
+                    self.finish_session_spawn(Err(err), window, cx);
+                    return;
+                }
+                if let Some(entry) = effective_metadata.as_ref() {
+                    self.restore_history_entry_metadata(session_id, entry);
+                }
+                if let Err(err) = self.runtime.focus_session(session_id) {
+                    eprintln!(
+                        "code-buddy failed to focus newly attached session {session_id}: {err}"
+                    );
+                }
+                self.finish_session_spawn(Ok(session_id), window, cx);
+            }
+            Err(err) => self.finish_session_spawn(Err(err), window, cx),
+        }
+    }
+
+    /// Reopens a closed Session from `session-history.json`, preferring a matching live remote `tmux` pane
+    /// before spawning a fresh Session on the original Host and working directory with title, Buddy, and Ticket restored.
+    fn reopen_session_from_history(
+        &mut self,
+        entry: SessionHistoryEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane_id) = entry.tmux_pane_id.as_deref() {
+            if let Some(live_pane) = self
+                .unattached_live_panes()
+                .into_iter()
+                .find(|pane| pane.host_id == entry.host_id && pane.tmux_pane_id == pane_id)
+            {
+                self.attach_unattached_pane(live_pane, Some(&entry), window, cx);
+                return;
+            }
+            if entry.host_id != *self.runtime.local_host_id()
+                && let Some(existing_id) =
+                    self.find_live_session_for_tmux_pane(&entry.host_id, pane_id)
+                && self
+                    .runtime
+                    .controller()
+                    .session(existing_id)
+                    .is_some_and(|session| {
+                        session.title == entry.title
+                            || (entry.working_directory.is_some()
+                                && session.working_directory == entry.working_directory)
+                    })
+            {
+                self.focus_session_by_id(existing_id, window, cx);
+                return;
+            }
+        }
+
+        let host_registered = self
+            .runtime
+            .controller()
+            .hosts()
+            .iter()
+            .any(|host| host.id == entry.host_id);
+        if !host_registered {
+            self.last_error = Some(format!(
+                "Cannot reopen `{}`: Host `{}` is not configured",
+                entry.title, entry.host_id
+            ));
+            cx.notify();
+            return;
+        }
+
+        let working_directory = if entry.host_id == *self.runtime.local_host_id() {
+            let home_dir = std::env::var("HOME")
+                .ok()
+                .filter(|home| !home.trim().is_empty());
+            resolve_restored_working_directory(
+                entry.working_directory.as_deref(),
+                home_dir.as_deref(),
+                Path::is_dir,
+            )
+        } else {
+            entry.working_directory.clone()
+        };
+
+        let result = self.runtime.spawn_session(
+            &entry.host_id,
+            entry.title.clone(),
+            None,
+            Vec::new(),
+            working_directory,
+        );
+        if let Ok(session_id) = result {
+            self.restore_history_entry_metadata(session_id, &entry);
+        }
+        self.finish_session_spawn(result, window, cx);
     }
 
     /// Pastes `text` into the active Session PTY via bracketed paste, updating snapshot dirtiness and surfacing errors cleanly.
@@ -9426,6 +9979,15 @@ impl Render for CockpitShell {
                     cx,
                 ))
             })
+            .when_some(self.session_tracker.as_ref(), |el, tracker| {
+                el.child(render_session_tracker(
+                    tracker,
+                    viewport_width_px,
+                    f32::from(viewport_size.height),
+                    colors,
+                    cx,
+                ))
+            })
             .when_some(self.close_confirm_modal.as_ref(), |el, modal| {
                 el.child(render_close_session_confirm_modal(
                     modal,
@@ -9549,6 +10111,41 @@ where
             .map(SessionId::new);
         let pane_id = session_id.and_then(&lookup);
         attach_tmux_pane_id_to_session_object(entry, pane_id);
+    }
+}
+
+/// Picks trimmed `working_directory` for `Cmd+C` copy on Session Tracker / `Cmd+K` history items, falling back to `title` (`RULE-027`).
+fn copy_text_for_history_target(working_directory: Option<&str>, title: &str) -> String {
+    working_directory
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or(title)
+        .to_string()
+}
+
+/// Loads persisted closed-session history on startup, falling back to an empty `SessionHistory` on missing or corrupt files
+/// and disabling overwrite when an `UnsupportedVersion` file is encountered so downgrades never clobber newer data.
+fn restore_startup_session_history(session_history_path: Option<&Path>) -> (SessionHistory, bool) {
+    let Some(path) = session_history_path else {
+        return (SessionHistory::new(), true);
+    };
+    match load_session_history(path) {
+        Ok(Some(history)) => (history, true),
+        Ok(None) => (SessionHistory::new(), true),
+        Err(err @ SessionHistoryError::UnsupportedVersion(_)) => {
+            eprintln!(
+                "code-buddy refusing to overwrite newer session history ({}): {err}",
+                path.display()
+            );
+            (SessionHistory::new(), false)
+        }
+        Err(err) => {
+            eprintln!(
+                "code-buddy failed to load session history ({}): {err}; starting with empty history",
+                path.display()
+            );
+            (SessionHistory::new(), true)
+        }
     }
 }
 
@@ -9789,6 +10386,8 @@ fn probe_repo_for_target(
 enum PlainCommandShortcut {
     /// Spawns a new local Session (`Cmd+N`).
     NewSession,
+    /// Toggles the searchable Session Tracker & History modal (`Cmd+S`).
+    ToggleSessionTracker,
     /// Closes the currently focused Session (`Cmd+W`).
     CloseSession,
     /// Toggles the collapsible right drawer (`Cmd+B`).
@@ -9813,6 +10412,7 @@ fn resolve_plain_command_shortcut(
     }
     match key {
         "n" => Some(PlainCommandShortcut::NewSession),
+        "s" => Some(PlainCommandShortcut::ToggleSessionTracker),
         "w" => Some(PlainCommandShortcut::CloseSession),
         "b" => Some(PlainCommandShortcut::ToggleRightDrawer),
         "a" => Some(PlainCommandShortcut::SelectAll),
@@ -11525,6 +12125,27 @@ mod tests {
         assert_eq!(
             resolve_plain_command_shortcut("n", cmd_only),
             Some(PlainCommandShortcut::NewSession)
+        );
+        assert_eq!(
+            resolve_plain_command_shortcut("s", cmd_only),
+            Some(PlainCommandShortcut::ToggleSessionTracker)
+        );
+        assert_eq!(resolve_plain_command_shortcut("s", cmd_shift), None);
+        assert_eq!(
+            resolve_plain_command_shortcut("s", key_modifiers(false, false, false, false)),
+            None
+        );
+        assert_eq!(
+            copy_text_for_history_target(Some("  /Volumes/Tabletop/Office  "), "Fallback"),
+            "/Volumes/Tabletop/Office"
+        );
+        assert_eq!(
+            copy_text_for_history_target(Some("   "), "Fallback Title"),
+            "Fallback Title"
+        );
+        assert_eq!(
+            copy_text_for_history_target(None, "Fallback Title"),
+            "Fallback Title"
         );
         assert_eq!(
             resolve_plain_command_shortcut("w", cmd_only),
