@@ -1297,7 +1297,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_buddy_polling_pauses_when_sidebar_hidden_buddies_hidden_inactive_or_empty()
+    fn inline_buddy_polling_pauses_when_buddies_hidden_inactive_or_empty_and_rejects_sidebar_hide()
     -> TestResult {
         let mut controller = build_controller_with_local_and_remote_hosts()?;
         let mut buddies = BuddiesSliverState::new();

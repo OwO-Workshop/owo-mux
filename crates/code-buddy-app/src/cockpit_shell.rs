@@ -1089,6 +1089,13 @@ impl CockpitShell {
         self._control_listener = None;
     }
 
+    /// Explicitly releases the macOS Keep Alive IOKit assertion before app exit so `[NSApp terminate:]` never relies solely on process-exit reaping.
+    pub(crate) fn shutdown_keep_alive(&mut self) {
+        if let Err(err) = self.keep_alive.disable() {
+            eprintln!("code-buddy failed to release Keep Alive assertion on quit: {err}");
+        }
+    }
+
     /// Invalidates in-flight remote Artifact pulls and immediately deletes the `0o700` temp cache on disk before exit.
     ///
     /// Calls `RemoteArtifactCache::cleanup` explicitly so `[NSApp terminate:]` cannot leak any
@@ -1234,6 +1241,7 @@ impl CockpitShell {
                     if let Err(err) = this.update(cx, |shell, _cx| {
                         shell.shutdown_sessions();
                         shell.shutdown_control_socket();
+                        shell.shutdown_keep_alive();
                         shell.cleanup_remote_artifact_cache();
                     }) {
                         eprintln!("code-buddy control quit socket cleanup skipped: {err}");
@@ -4106,6 +4114,7 @@ impl CockpitShell {
                 self.buddy_picker = None;
                 self.last_error = None;
                 if state.enabled {
+                    self.keep_alive_error = None;
                     self.trigger_keep_alive_environment_probe(cx);
                     self.reschedule_deadline_timer_if_sooner(cx);
                 } else {
@@ -9806,6 +9815,14 @@ mod tests {
         }
         assert_eq!(sim.active_handle_count()?, 0);
         assert_eq!(sim.release_count()?, 1);
+
+        let mut shutdown_keep_alive = KeepAliveController::new(sim.clone());
+        assert_eq!(enable_startup_keep_alive(&mut shutdown_keep_alive), None);
+        assert_eq!(sim.active_handle_count()?, 1);
+        assert!(!shutdown_keep_alive.disable()?.enabled);
+        assert!(!shutdown_keep_alive.disable()?.enabled);
+        assert_eq!(sim.active_handle_count()?, 0);
+        assert_eq!(sim.release_count()?, 2);
 
         let failing_sim =
             code_buddy_core::SimPowerAssertion::new(code_buddy_core::PowerEnvironment::default());

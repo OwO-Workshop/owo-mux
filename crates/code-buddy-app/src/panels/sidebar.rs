@@ -743,15 +743,13 @@ fn render_condensed_sidebar_panel(
                 .items_center()
                 .justify_center()
                 .gap_1()
-                .child(div().flex().items_center().justify_center().gap_1().child(
-                    render_sidebar_mode_toggle_button(
-                        "sidebar-expand-button",
-                        "›",
-                        "Expand Sidebar (⌘\\)",
-                        true,
-                        colors,
-                        cx,
-                    ),
+                .child(render_sidebar_mode_toggle_button(
+                    "sidebar-expand-button",
+                    "›",
+                    "Expand Sidebar (⌘\\)",
+                    true,
+                    colors,
+                    cx,
                 ))
                 .child(
                     div()

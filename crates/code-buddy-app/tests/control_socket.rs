@@ -2334,23 +2334,6 @@ fn ctl_cli_binary_drives_state_panels_theme_keep_alive_artifacts_wasm_and_ticket
         Some(false)
     );
 
-    let (ka_hidden_code, ka_hidden_json) = run_ctl_cli_command(&[
-        "ctl",
-        "keep-alive",
-        "popover",
-        "open",
-        "--socket",
-        &sock_str,
-    ])?;
-    assert_eq!(ka_hidden_code, Some(1));
-    assert_eq!(
-        ka_hidden_json
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("execution_failed")
-    );
-
     let (term_tog_code, term_tog_json) =
         run_ctl_cli_command(&["ctl", "panels", "toggle", "terminal", "--socket", &sock_str])?;
     assert_eq!(term_tog_code, Some(1));

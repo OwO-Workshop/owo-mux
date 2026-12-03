@@ -4548,12 +4548,12 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "set_keep_alive_popover",
-            "Open, close, or toggle the Keep Alive clamshell status popover.",
+            "Close the removed Keep Alive clamshell popover (idempotent no-op returning popover_open: false; open and toggle return an error because lid-safe Keep Alive is always on by default).",
             json_object_schema(
                 &[(
                     "action",
                     SchemaType::Scalar("string"),
-                    "Popover action: open, close, or toggle",
+                    "Popover action: close (open and toggle are rejected because the popover UI was removed)",
                 )],
                 &["action"],
             ),
