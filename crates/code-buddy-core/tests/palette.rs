@@ -617,3 +617,491 @@ fn palette_input_state_supports_custom_cmd_s_dismiss_key_for_session_tracker() {
         PaletteKeyAction::Dismiss
     );
 }
+
+fn ref_fold_char_lower(ch: char) -> char {
+    ch.to_lowercase().next().unwrap_or(ch)
+}
+
+fn ref_basename_start(chars: &[char]) -> usize {
+    chars
+        .iter()
+        .rposition(|&ch| ch == '/' || ch == '\\')
+        .map_or(0, |sep| sep + 1)
+}
+
+fn ref_position_bonus(chars: &[char], j: usize, basename_start: usize) -> i64 {
+    let mut bonus = 16i64;
+    if j == 0 {
+        bonus += 28;
+    } else {
+        let prev = chars[j - 1];
+        let curr = chars[j];
+        if prev == '/' || prev == '\\' {
+            bonus += 32;
+        } else if matches!(prev, '_' | '-' | '.' | ':' | ' ' | '\t') {
+            bonus += 28;
+        } else if prev.is_lowercase() && curr.is_uppercase() {
+            bonus += 20;
+        }
+    }
+    if basename_start > 0 {
+        if j == basename_start {
+            bonus += 36;
+        } else if j > basename_start {
+            bonus += 12;
+        }
+    }
+    bonus
+}
+
+fn ref_finalize_score(
+    raw_score: i64,
+    indices: &[usize],
+    token_len: usize,
+    cand_len: usize,
+    basename_start: usize,
+) -> i64 {
+    let mut score = raw_score;
+    let is_contiguous = indices.windows(2).all(|p| p[1] == p[0] + 1);
+    let first = indices.first().copied();
+    if is_contiguous {
+        if first == Some(0) {
+            score += 48;
+            if token_len == cand_len {
+                score += 96;
+            }
+        } else if basename_start > 0 && first == Some(basename_start) {
+            score += 48;
+            if token_len == cand_len - basename_start {
+                score += 96;
+            }
+        }
+    }
+    let len_penalty = ((cand_len as i64) / 4).min(12);
+    (score - len_penalty).max(1)
+}
+
+fn ref_fuzzy_match_token(
+    token: &[char],
+    cand_chars: &[char],
+    cand_lower: &[char],
+    basename_start: usize,
+) -> Option<(i64, Vec<usize>)> {
+    if token.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let m = token.len();
+    let n = cand_lower.len();
+    if m > n {
+        return None;
+    }
+    let mut ti = 0usize;
+    for &c in cand_lower {
+        if c == token[ti] {
+            ti += 1;
+            if ti == m {
+                break;
+            }
+        }
+    }
+    if ti != m {
+        return None;
+    }
+    if m > 64 || n > 512 {
+        let mut indices = Vec::with_capacity(m);
+        let mut score = 0i64;
+        let mut prev_pos: Option<usize> = None;
+        let mut from = 0usize;
+        for &needle in token {
+            let rel = cand_lower[from..].iter().position(|&c| c == needle)?;
+            let pos = from + rel;
+            score += ref_position_bonus(cand_chars, pos, basename_start);
+            if let Some(prev) = prev_pos {
+                if pos == prev + 1 {
+                    score += 32;
+                } else {
+                    let gap = (pos - prev - 1) as i64;
+                    score -= 8 + (gap - 1);
+                }
+            } else {
+                let lead = if basename_start > 0 && pos >= basename_start {
+                    pos - basename_start
+                } else {
+                    pos
+                };
+                score -= (lead as i64).min(18);
+            }
+            indices.push(pos);
+            prev_pos = Some(pos);
+            from = pos + 1;
+        }
+        return Some((
+            ref_finalize_score(score, &indices, m, n, basename_start),
+            indices,
+        ));
+    }
+
+    let neg_inf = i64::MIN / 4;
+    let bonuses: Vec<i64> = (0..n)
+        .map(|j| ref_position_bonus(cand_chars, j, basename_start))
+        .collect();
+    let mut match_score = vec![neg_inf; m * n];
+    let mut open_gap_score = vec![neg_inf; m * n];
+    let mut open_gap_pos = vec![0usize; m * n];
+    let mut prev_match = vec![0usize; m * n];
+
+    for j in 0..n {
+        if cand_lower[j] == token[0] {
+            let lead = if basename_start > 0 && j >= basename_start {
+                j - basename_start
+            } else {
+                j
+            };
+            match_score[j] = bonuses[j] - (lead as i64).min(18);
+        }
+        if j > 0 {
+            let mut gap_best = neg_inf;
+            let mut gap_pos = 0usize;
+            if open_gap_score[j - 1] > neg_inf / 2 {
+                gap_best = open_gap_score[j - 1] - 1;
+                gap_pos = open_gap_pos[j - 1];
+            }
+            if match_score[j - 1] > neg_inf / 2 {
+                let start = match_score[j - 1] - 8;
+                if start >= gap_best {
+                    gap_best = start;
+                    gap_pos = j - 1;
+                }
+            }
+            open_gap_score[j] = gap_best;
+            open_gap_pos[j] = gap_pos;
+        }
+    }
+
+    for (i, &needle) in token.iter().enumerate().skip(1) {
+        for j in i..n {
+            let idx = i * n + j;
+            if cand_lower[j] == needle {
+                let mut best = neg_inf;
+                let mut prev = 0usize;
+                let consec = match_score[(i - 1) * n + (j - 1)];
+                if consec > neg_inf / 2 {
+                    best = consec + bonuses[j] + 32;
+                    prev = j - 1;
+                }
+                let gap = open_gap_score[(i - 1) * n + (j - 1)];
+                if gap > neg_inf / 2 {
+                    let cand = gap + bonuses[j];
+                    if cand > best {
+                        best = cand;
+                        prev = open_gap_pos[(i - 1) * n + (j - 1)];
+                    }
+                }
+                if best > neg_inf / 2 {
+                    match_score[idx] = best;
+                    prev_match[idx] = prev;
+                }
+            }
+            if j > i {
+                let mut gap_best = neg_inf;
+                let mut gap_pos = 0usize;
+                if open_gap_score[idx - 1] > neg_inf / 2 {
+                    gap_best = open_gap_score[idx - 1] - 1;
+                    gap_pos = open_gap_pos[idx - 1];
+                }
+                if match_score[idx - 1] > neg_inf / 2 {
+                    let start = match_score[idx - 1] - 8;
+                    if start >= gap_best {
+                        gap_best = start;
+                        gap_pos = j - 1;
+                    }
+                }
+                open_gap_score[idx] = gap_best;
+                open_gap_pos[idx] = gap_pos;
+            }
+        }
+    }
+
+    let mut best_score = neg_inf;
+    let mut best_pos = 0usize;
+    for j in (m - 1)..n {
+        let cell = match_score[(m - 1) * n + j];
+        if cell > best_score {
+            best_score = cell;
+            best_pos = j;
+        }
+    }
+    if best_score <= neg_inf / 2 {
+        return None;
+    }
+    let mut indices = Vec::with_capacity(m);
+    let mut cur = best_pos;
+    for i in (0..m).rev() {
+        indices.push(cur);
+        if i > 0 {
+            cur = prev_match[i * n + cur];
+        }
+    }
+    indices.reverse();
+    Some((
+        ref_finalize_score(best_score, &indices, m, n, basename_start),
+        indices,
+    ))
+}
+
+fn ref_fuzzy_match(query: &str, candidate: &str) -> Option<(i64, Vec<usize>)> {
+    let tokens: Vec<Vec<char>> = query
+        .split_whitespace()
+        .map(|t| t.chars().map(ref_fold_char_lower).collect())
+        .collect();
+    if tokens.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    if candidate.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = candidate.chars().collect();
+    let lower: Vec<char> = chars.iter().copied().map(ref_fold_char_lower).collect();
+    let basename = ref_basename_start(&chars);
+    let mut total = 0i64;
+    let mut indices = Vec::new();
+    for token in &tokens {
+        let (score, idxs) = ref_fuzzy_match_token(token, &chars, &lower, basename)?;
+        total = total.saturating_add(score);
+        indices.extend(idxs);
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    Some((total, indices))
+}
+
+#[test]
+fn unicode_non_ascii_chars_folding_to_ascii_are_only_u0130_and_u212a() {
+    let mut folded_to_ascii = Vec::new();
+    for ch in '\u{80}'..=char::MAX {
+        if let Some(first) = ch.to_lowercase().next()
+            && first.is_ascii()
+        {
+            folded_to_ascii.push((ch, first));
+        }
+    }
+    assert_eq!(folded_to_ascii, vec![('\u{0130}', 'i'), ('\u{212A}', 'k')]);
+}
+
+#[test]
+fn fuzzy_match_and_ranking_keep_exact_score_and_index_parity_across_ascii_and_unicode() {
+    let long_ascii_512 = format!("{}target.rs", "dir/".repeat(125));
+    let long_ascii_520 = format!("{}target.rs", "dir/".repeat(130));
+    let candidates: [&str; 14] = [
+        "",
+        "sidebar.rs",
+        "crates/code-buddy-core/src/palette.rs",
+        "crates/code-buddy-app/src/panels/sidebar.rs",
+        "src/my_side.rs",
+        "CockpitShell",
+        "a_01234567890123456789_a_b",
+        "local · repo",
+        "Breathing Moiré",
+        "docs/i18n/İndex_notes.md",
+        "physics/Kelvin_scale.rs",
+        "日本語/パス/palette_設定.rs",
+        &long_ascii_512,
+        &long_ascii_520,
+    ];
+    let queries = [
+        "",
+        "   ",
+        "p",
+        "s",
+        "side",
+        "pal",
+        "PALETTE.RS",
+        "core pal rs",
+        "cps",
+        "ab",
+        "repo",
+        "moiré",
+        "MOIRÉ",
+        "index",
+        "kelvin",
+        "設定",
+        "target",
+        "zzzznomatch",
+    ];
+
+    for query in queries {
+        for candidate in candidates {
+            let actual = fuzzy_match(query, candidate).map(|m| (m.score, m.matched_indices));
+            let expected = ref_fuzzy_match(query, candidate);
+            assert_eq!(
+                actual, expected,
+                "parity mismatch for query={query:?} candidate={candidate:?}"
+            );
+        }
+    }
+
+    let host_id = HostId::new("local");
+    let mut items = Vec::new();
+    for idx in 0..200 {
+        let title = match idx {
+            0 => "docs/i18n/İndex_notes.md".to_string(),
+            1 => "physics/Kelvin_scale.rs".to_string(),
+            2 => "docs/design/Breathing Moiré.md".to_string(),
+            3 | 4 => "crates/core/src/tie_file.rs".to_string(),
+            _ => format!(
+                "crates/mod_{:02}/src/component_{:03}/palette_handler_{idx:03}.rs",
+                idx % 12,
+                idx % 25
+            ),
+        };
+        items.push(PaletteItem {
+            id: format!("file:local:{idx}"),
+            category: PaletteCategory::File,
+            title: title.clone(),
+            subtitle: "local · repo".into(),
+            keywords: "file local".into(),
+            shortcut: None,
+            default_priority: if idx == 3 || idx == 4 { 7 } else { idx as u32 },
+            kind: PaletteItemKind::File {
+                host_id: host_id.clone(),
+                root_dir: "/workspace/repo".into(),
+                relative_path: title,
+                is_remote: false,
+            },
+        });
+    }
+
+    for query in [
+        "p", "pal", "rs", "index", "kelvin", "moiré", "repo tie", "tie_file",
+    ] {
+        let ranked = rank_palette_items(query, &items, 25);
+        let expected = ref_rank_palette_items(query, &items, 25);
+        assert!(!ranked.is_empty(), "expected matches for {query:?}");
+        let actual_summary: Vec<(&str, i64, &[usize], &[usize])> = ranked
+            .iter()
+            .map(|row| {
+                (
+                    row.item.id.as_str(),
+                    row.score,
+                    row.title_matched_indices.as_slice(),
+                    row.subtitle_matched_indices.as_slice(),
+                )
+            })
+            .collect();
+        let expected_summary: Vec<(&str, i64, &[usize], &[usize])> = expected
+            .iter()
+            .map(|(idx, score, title_idx, sub_idx)| {
+                (
+                    items[*idx].id.as_str(),
+                    *score,
+                    title_idx.as_slice(),
+                    sub_idx.as_slice(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual_summary, expected_summary,
+            "hoisted FuzzyScratch rank_palette_items diverged from reference for query={query:?}"
+        );
+    }
+
+    let ties = rank_palette_items("tie_file", &items, 10);
+    assert_eq!(ties.len(), 2);
+    assert_eq!(ties[0].item.id, "file:local:3");
+    assert_eq!(ties[1].item.id, "file:local:4");
+    assert_eq!(ties[0].score, ties[1].score);
+    assert_eq!(rank_palette_items("p", &items, 0).len(), 0);
+}
+
+fn ref_score_fields(
+    tokens: &[Vec<char>],
+    title: &str,
+    subtitle: &str,
+    keywords: &str,
+) -> Option<(i64, Vec<usize>, Vec<usize>)> {
+    let title_chars: Vec<char> = title.chars().collect();
+    let title_lower: Vec<char> = title_chars
+        .iter()
+        .copied()
+        .map(ref_fold_char_lower)
+        .collect();
+    let title_base = ref_basename_start(&title_chars);
+
+    let sub_chars: Vec<char> = subtitle.chars().collect();
+    let sub_lower: Vec<char> = sub_chars.iter().copied().map(ref_fold_char_lower).collect();
+    let sub_base = ref_basename_start(&sub_chars);
+
+    let kw_chars: Vec<char> = keywords.chars().collect();
+    let kw_lower: Vec<char> = kw_chars.iter().copied().map(ref_fold_char_lower).collect();
+
+    let mut total = 0i64;
+    let mut title_indices = Vec::new();
+    let mut subtitle_indices = Vec::new();
+    for token in tokens {
+        if !title.is_empty()
+            && let Some((score, idxs)) =
+                ref_fuzzy_match_token(token, &title_chars, &title_lower, title_base)
+        {
+            total = total.saturating_add(score).saturating_add(32);
+            title_indices.extend(idxs);
+            continue;
+        }
+        if !subtitle.is_empty()
+            && let Some((score, idxs)) =
+                ref_fuzzy_match_token(token, &sub_chars, &sub_lower, sub_base)
+        {
+            total = total.saturating_add((score / 2).max(1));
+            subtitle_indices.extend(idxs);
+            continue;
+        }
+        if !keywords.is_empty()
+            && let Some((score, _)) = ref_fuzzy_match_token(token, &kw_chars, &kw_lower, 0)
+        {
+            total = total.saturating_add((score / 3).max(1));
+            continue;
+        }
+        return None;
+    }
+    title_indices.sort_unstable();
+    title_indices.dedup();
+    subtitle_indices.sort_unstable();
+    subtitle_indices.dedup();
+    Some((total, title_indices, subtitle_indices))
+}
+
+fn ref_rank_palette_items(
+    raw_query: &str,
+    items: &[PaletteItem],
+    max_results: usize,
+) -> Vec<(usize, i64, Vec<usize>, Vec<usize>)> {
+    let parsed = parse_palette_query(raw_query);
+    let tokens: Vec<Vec<char>> = parsed
+        .terms
+        .split_whitespace()
+        .map(|t| t.chars().map(ref_fold_char_lower).collect())
+        .collect();
+    let mut scored: Vec<(usize, i64, Vec<usize>, Vec<usize>)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| parsed.filter.matches_category(item.category))
+        .filter_map(|(idx, item)| {
+            let (mut score, title_idxs, sub_idxs) =
+                ref_score_fields(&tokens, &item.title, &item.subtitle, &item.keywords)?;
+            if item.category == PaletteCategory::History {
+                score = score.saturating_sub(32).max(1);
+            }
+            Some((idx, score, title_idxs, sub_idxs))
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| {
+                items[a.0]
+                    .default_priority
+                    .cmp(&items[b.0].default_priority)
+            })
+            .then_with(|| items[a.0].title.cmp(&items[b.0].title))
+    });
+    scored.truncate(max_results);
+    scored
+}

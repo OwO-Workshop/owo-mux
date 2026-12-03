@@ -1,6 +1,6 @@
-//! Microbenchmark for `GhosttyTerminalBackend::feed_bytes`, `OscSignalScanner::feed`, and
-//! `TmuxControlParser::feed` + `TmuxPassthroughUnwrapper::feed` across 10 MiB synthetic corpora
-//! at 8 KiB and 64 KiB chunk sizes.
+//! Microbenchmark for `GhosttyTerminalBackend::feed_bytes`, `OscSignalScanner::feed`,
+//! `ArtifactStreamScanner::feed`, and `TmuxControlParser::feed` + `TmuxPassthroughUnwrapper::feed`
+//! across 10 MiB synthetic corpora at 8 KiB and 64 KiB chunk sizes.
 
 mod common;
 
@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use code_buddy_app::GhosttyTerminalBackend;
 use code_buddy_core::{
-    OscSignalScanner, TerminalBackend, TerminalEvent, TerminalSize, TmuxControlEvent,
-    TmuxControlParser, TmuxPassthroughUnwrapper,
+    ArtifactStreamScanner, OscSignalScanner, RawArtifactCandidate, TerminalBackend, TerminalEvent,
+    TerminalSize, TmuxControlEvent, TmuxControlParser, TmuxPassthroughUnwrapper,
 };
 use common::{
     BYTES_PER_KIB, BYTES_PER_KIB_USIZE, BYTES_PER_MIB, DEFAULT_CELL_HEIGHT_PX,
@@ -125,6 +125,37 @@ fn build_tmux_mixed_corpus() -> Vec<u8> {
     build_corpus(&LINES, false)
 }
 
+/// Builds a 10 MiB realistic coding-agent build log with sparse HTML artifact path discoveries (~0.4% of lines).
+fn build_artifact_sparse_corpus() -> Vec<u8> {
+    /// Representative non-artifact build and test log lines repeated between sparse artifact emissions.
+    const NORMAL_LINES: [&[u8]; 4] = [
+        b"\x1b[1;38;2;122;184;255m   Compiling\x1b[0m \x1b[38;5;252mcode-buddy-core\x1b[0m v0.1.0 (/workspace/repo/crates/code-buddy-core)\r\n",
+        b"test palette::fuzzy_match_prefers_basename_matches ... ok\r\n",
+        b"\x1b[38;2;148;163;184mrunning 128 tests\x1b[0m across workspace targets with zero warnings\r\n",
+        b"    Finished `release` profile [optimized] target(s) in 3.84s\r\n",
+    ];
+    /// Synthetic HTML artifact line emitted periodically to exercise exact match extraction.
+    const ARTIFACT_LINE: &[u8] =
+        b"\x1b[32mSaved report:\x1b[0m /workspace/repo/artifacts/perf-report.html\r\n";
+    /// Interval between emitted artifact lines (1 in 256 lines approximates realistic agent output).
+    const NORMAL_LINES_PER_ARTIFACT: usize = 256;
+
+    let mut out = Vec::with_capacity(CORPUS_BYTES);
+    let mut line_idx = 0usize;
+    while out.len() < CORPUS_BYTES {
+        let line = if line_idx.is_multiple_of(NORMAL_LINES_PER_ARTIFACT) && line_idx > 0 {
+            ARTIFACT_LINE
+        } else {
+            NORMAL_LINES[line_idx % NORMAL_LINES.len()]
+        };
+        let remaining = CORPUS_BYTES - out.len();
+        let take = remaining.min(line.len());
+        out.extend_from_slice(&line[..take]);
+        line_idx += 1;
+    }
+    out
+}
+
 /// Computes `PipelineMetrics` from recorded pass durations and corpus byte length.
 fn summarize_pipeline(
     durations: &[f64],
@@ -185,6 +216,35 @@ fn bench_osc_scanner(corpus: &[u8], chunk_size: usize) -> PipelineMetrics {
             scanner.feed(black_box(chunk), &mut events);
             total_events += events.len();
         }
+        let elapsed = start.elapsed().as_secs_f64();
+        black_box(total_events);
+        last_events = total_events;
+        if iter >= WARMUP_ITERS {
+            durations.push(elapsed);
+        }
+    }
+
+    summarize_pipeline(&durations, corpus.len(), last_events)
+}
+
+/// Benchmarks standalone `ArtifactStreamScanner::feed` over `corpus` sliced into `chunk_size` writes.
+fn bench_artifact_scanner(corpus: &[u8], chunk_size: usize) -> PipelineMetrics {
+    let mut durations = Vec::with_capacity(MEASURE_ITERS);
+    let mut last_events = 0usize;
+
+    for iter in 0..(WARMUP_ITERS + MEASURE_ITERS) {
+        let mut scanner = ArtifactStreamScanner::new();
+        let mut candidates: Vec<RawArtifactCandidate> = Vec::with_capacity(EVENT_VEC_CAPACITY);
+        let mut total_events = 0usize;
+        let start = Instant::now();
+        for chunk in corpus.chunks(chunk_size) {
+            candidates.clear();
+            scanner.feed(black_box(chunk), &mut candidates);
+            total_events += candidates.len();
+        }
+        candidates.clear();
+        scanner.flush_pending(&mut candidates);
+        total_events += candidates.len();
         let elapsed = start.elapsed().as_secs_f64();
         black_box(total_events);
         last_events = total_events;
@@ -281,7 +341,35 @@ fn run() -> Result<(), Box<dyn Error>> {
                 scanner.ns_per_kib,
                 scanner.events_emitted,
             );
+
+            let artifact = bench_artifact_scanner(corpus, chunk_size);
+            println!(
+                "{:<18} {:<14} {:>8} {:>10.2} {:>10.2} {:>10.1} {:>10}",
+                "artifact_scanner",
+                corpus_name,
+                chunk_label,
+                artifact.median_secs * MS_PER_SEC,
+                artifact.mib_per_sec,
+                artifact.ns_per_kib,
+                artifact.events_emitted,
+            );
         }
+    }
+
+    let artifact_sparse = build_artifact_sparse_corpus();
+    for &chunk_size in &CHUNK_SIZES {
+        let chunk_label = format!("{}KiB", chunk_size / BYTES_PER_KIB_USIZE);
+        let artifact = bench_artifact_scanner(&artifact_sparse, chunk_size);
+        println!(
+            "{:<18} {:<14} {:>8} {:>10.2} {:>10.2} {:>10.1} {:>10}",
+            "artifact_scanner",
+            "artifact_mix",
+            chunk_label,
+            artifact.median_secs * MS_PER_SEC,
+            artifact.mib_per_sec,
+            artifact.ns_per_kib,
+            artifact.events_emitted,
+        );
     }
 
     for (corpus_name, corpus) in &tmux_corpora {
