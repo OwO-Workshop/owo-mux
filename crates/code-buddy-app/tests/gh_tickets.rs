@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::process::Command;
 use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use code_buddy_app::{
     CommandOutput, GhCommandRunner, GhTicketSource, SystemGhRunner, build_dispatch_spawn_command,
@@ -677,24 +677,69 @@ fn gh_ticket_source_surfaces_clear_auth_error_and_preserves_real_404_and_500()
     ));
 
     let local_404_remote_auth_fail = GhTicketSource::with_runner_and_fallbacks(
-        FixtureGhRunner::with_outputs(vec![Ok(CommandOutput {
-            exit_code: Some(1),
-            stdout: String::new(),
-            stderr: "gh: Not Found (HTTP 404)".to_string(),
-        })]),
-        vec![(
-            "mini".to_string(),
-            FixtureGhRunner::with_outputs(vec![Ok(CommandOutput {
+        FixtureGhRunner::with_outputs(vec![
+            Ok(CommandOutput {
                 exit_code: Some(1),
                 stdout: String::new(),
-                stderr: "authentication required".to_string(),
-            })]),
+                stderr: "gh: Not Found (HTTP 404)".to_string(),
+            }),
+            Ok(CommandOutput {
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: "gh: Not Found (HTTP 404)".to_string(),
+            }),
+        ]),
+        vec![(
+            "mini".to_string(),
+            FixtureGhRunner::with_outputs(vec![
+                Ok(CommandOutput {
+                    exit_code: Some(1),
+                    stdout: String::new(),
+                    stderr: "authentication required".to_string(),
+                }),
+                Ok(CommandOutput {
+                    exit_code: Some(1),
+                    stdout: String::new(),
+                    stderr: "authentication required".to_string(),
+                }),
+            ]),
         )],
     );
     assert!(matches!(
         block_on_ready(local_404_remote_auth_fail.list_open(&repo)),
-        Err(CoreError::BackendFailure { message, .. }) if message.contains(expected_auth_hint)
+        Err(CoreError::BackendFailure { message, .. })
+            if message.contains("HTTP 404") && !message.contains("gh auth login")
     ));
+    assert_eq!(
+        block_on_ready(local_404_remote_auth_fail.get(&repo, 999))?,
+        None
+    );
+
+    let partial_json_stdout_with_500 = GhTicketSource::with_runner_and_fallbacks(
+        FixtureGhRunner::with_outputs(vec![Ok(CommandOutput {
+            exit_code: Some(1),
+            stdout: r#"[{"number":160,"title":"Fix HTTP 401 and HTTP 404 authentication"}]"#
+                .to_string(),
+            stderr: "gh: Internal Server Error (HTTP 500) on owner/authentication-service"
+                .to_string(),
+        })]),
+        vec![(
+            "mini".to_string(),
+            FixtureGhRunner::with_outputs(Vec::new()),
+        )],
+    );
+    assert!(matches!(
+        block_on_ready(partial_json_stdout_with_500.list_open(&repo)),
+        Err(CoreError::BackendFailure { message, .. })
+            if message.contains("HTTP 500") && !message.contains("gh auth login")
+    ));
+    assert_eq!(
+        partial_json_stdout_with_500.remote_runners()[0]
+            .1
+            .recorded_calls()?
+            .len(),
+        0
+    );
 
     let local_auth_remote_unreachable = GhTicketSource::with_runner_and_fallbacks(
         FixtureGhRunner::with_outputs(vec![Ok(CommandOutput {
@@ -823,6 +868,49 @@ fn gh_ticket_source_evicts_failed_cached_remote_and_recovers_or_fails_over() -> 
 
     assert_eq!(source.remote_runners()[0].1.recorded_calls()?.len(), 2);
     assert_eq!(source.remote_runners()[1].1.recorded_calls()?.len(), 2);
+
+    let local_recovery = GhTicketSource::with_runner_and_fallbacks(
+        FixtureGhRunner::with_outputs(vec![
+            Ok(CommandOutput {
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: "gh: Bad credentials (HTTP 401)".to_string(),
+            }),
+            Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: GH_SLURPED_ISSUES_FIXTURE.to_string(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: GH_SLURPED_ISSUES_FIXTURE.to_string(),
+                stderr: String::new(),
+            }),
+        ]),
+        vec![(
+            "mini".to_string(),
+            FixtureGhRunner::with_outputs(vec![
+                Ok(CommandOutput {
+                    exit_code: Some(0),
+                    stdout: GH_SLURPED_ISSUES_FIXTURE.to_string(),
+                    stderr: String::new(),
+                }),
+                Ok(CommandOutput {
+                    exit_code: Some(1),
+                    stdout: String::new(),
+                    stderr: "gh: Bad credentials (HTTP 401)".to_string(),
+                }),
+            ]),
+        )],
+    );
+    assert_eq!(block_on_ready(local_recovery.list_open(&repo))?.len(), 2);
+    assert_eq!(block_on_ready(local_recovery.list_open(&repo))?.len(), 2);
+    assert_eq!(block_on_ready(local_recovery.list_open(&repo))?.len(), 2);
+    assert_eq!(local_recovery.runner().recorded_calls()?.len(), 3);
+    assert_eq!(
+        local_recovery.remote_runners()[0].1.recorded_calls()?.len(),
+        2
+    );
     Ok(())
 }
 
@@ -916,6 +1004,39 @@ fn system_gh_runner_builds_safe_remote_ssh_args_and_rejects_invalid_inputs() -> 
         .map(|(alias, _)| alias.as_str())
         .collect();
     assert_eq!(ordered_aliases, vec!["mini", "studio"]);
+
+    for ok_code in [0, 1] {
+        let output = CommandOutput {
+            exit_code: Some(ok_code),
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert_eq!(
+            SystemGhRunner::classify_remote_exit("mini", output.clone())?,
+            output
+        );
+    }
+    for (exit_code, stderr) in [
+        (Some(126), "gh: permission denied"),
+        (Some(127), "gh: command not found"),
+        (Some(255), "ssh: connect to host mini: Operation timed out"),
+        (None, ""),
+    ] {
+        assert!(
+            matches!(
+                SystemGhRunner::classify_remote_exit(
+                    "mini",
+                    CommandOutput {
+                        exit_code,
+                        stdout: String::new(),
+                        stderr: stderr.to_string(),
+                    },
+                ),
+                Err(CoreError::BackendFailure { context, .. }) if context == "ssh mini gh"
+            ),
+            "expected SSH transport/exec error for exit code {exit_code:?}"
+        );
+    }
     Ok(())
 }
 
@@ -995,5 +1116,70 @@ fn gh_ticket_source_handles_no_remote_auth_and_cached_remote_404_boundaries()
     assert_eq!(block_on_ready(split_account.list_open(&repo))?.len(), 2);
     assert_eq!(block_on_ready(split_account.list_open(&repo))?.len(), 2);
     assert_eq!(split_account.runner().recorded_calls()?.len(), 2);
+
+    let graphql_claim_fallback = GhTicketSource::with_runner_and_fallbacks(
+        FixtureGhRunner::with_outputs(vec![Ok(CommandOutput {
+            exit_code: Some(1),
+            stdout: String::new(),
+            stderr: "GraphQL: Could not resolve to a Repository with the name 'org/private'."
+                .to_string(),
+        })]),
+        vec![(
+            "mini".to_string(),
+            FixtureGhRunner::with_outputs(vec![Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })]),
+        )],
+    );
+    block_on_ready(graphql_claim_fallback.claim(&repo, 15))?;
+    assert_eq!(
+        graphql_claim_fallback.remote_runners()[0]
+            .1
+            .recorded_calls()?
+            .len(),
+        1
+    );
+
+    let expired_ttl_source = GhTicketSource::with_runner_and_fallbacks(
+        FixtureGhRunner::with_outputs(vec![
+            Ok(CommandOutput {
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: "gh: Bad credentials (HTTP 401)".to_string(),
+            }),
+            Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: GH_SLURPED_ISSUES_FIXTURE.to_string(),
+                stderr: String::new(),
+            }),
+        ]),
+        vec![(
+            "mini".to_string(),
+            FixtureGhRunner::with_outputs(vec![Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: GH_SLURPED_ISSUES_FIXTURE.to_string(),
+                stderr: String::new(),
+            })]),
+        )],
+    )
+    .with_fallback_cache_ttl(Duration::ZERO);
+    assert_eq!(
+        block_on_ready(expired_ttl_source.list_open(&repo))?.len(),
+        2
+    );
+    assert_eq!(
+        block_on_ready(expired_ttl_source.list_open(&repo))?.len(),
+        2
+    );
+    assert_eq!(expired_ttl_source.runner().recorded_calls()?.len(), 2);
+    assert_eq!(
+        expired_ttl_source.remote_runners()[0]
+            .1
+            .recorded_calls()?
+            .len(),
+        1
+    );
     Ok(())
 }
