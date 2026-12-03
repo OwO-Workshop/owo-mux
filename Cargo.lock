@@ -769,6 +769,7 @@ name = "code-buddy-app"
 version = "0.1.0"
 dependencies = [
  "code-buddy-core",
+ "core-video",
  "ghostty-vt",
  "gpui",
  "image",

@@ -7,7 +7,8 @@ use code_buddy_core::{
     AMBIENT_TARGET_FPS, AmbientPersistenceError, AmbientPreset, AmbientSliverState,
     DEFAULT_AMBIENT_STATE_RELATIVE_PATH, MAX_AMBIENT_HEIGHT, MAX_AMBIENT_WIDTH,
     default_ambient_state_path, fast_sin, load_ambient_state, parse_ambient_state,
-    render_ambient_frame, render_ambient_pixel, save_ambient_state_atomic, serialize_ambient_state,
+    render_ambient_frame, render_ambient_frame_bgra, render_ambient_nv12_planes,
+    render_ambient_pixel, save_ambient_state_atomic, serialize_ambient_state,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -441,6 +442,333 @@ fn aquarium_and_space_render_deterministic_non_blank_frames_across_event_phases(
         comet_region_during > comet_region_before.saturating_add(180),
         "Space shooting-star streak should sharply brighten its trajectory window (before={comet_region_before}, during={comet_region_during})"
     );
+
+    Ok(())
+}
+
+#[test]
+fn vectorized_rgba_and_bgra_frames_match_scalar_pixel_reference_byte_for_byte() -> TestResult {
+    let test_dims = [
+        (1, 1),
+        (2, 2),
+        (3, 3),
+        (5, 4),
+        (7, 5),
+        (AMBIENT_FRAME_WIDTH, AMBIENT_FRAME_HEIGHT),
+        (MAX_AMBIENT_WIDTH, 4),
+    ];
+    let test_phases = [0u64, 2_600, 4_200, 5_500, 3_599_999];
+
+    for &(width, height) in &test_dims {
+        let byte_count = width * height * 4;
+        let mut rgba = vec![0u8; byte_count];
+        let mut bgra = vec![0u8; byte_count];
+
+        for preset in AmbientPreset::ALL {
+            for &phase_ms in &test_phases {
+                assert_eq!(
+                    render_ambient_frame(preset, width, height, phase_ms, &mut rgba),
+                    Some(byte_count)
+                );
+                assert_eq!(
+                    render_ambient_frame_bgra(preset, width, height, phase_ms, &mut bgra),
+                    Some(byte_count)
+                );
+
+                for y in 0..height {
+                    for x in 0..width {
+                        let expected = render_ambient_pixel(preset, x, y, width, height, phase_ms);
+                        let off = (y * width + x) * 4;
+                        assert_eq!(
+                            &rgba[off..off + 4],
+                            &expected,
+                            "RGBA mismatch for {preset:?} ({width}x{height}) at ({x},{y}) phase={phase_ms}"
+                        );
+                        assert_eq!(
+                            &bgra[off..off + 4],
+                            &[expected[2], expected[1], expected[0], expected[3]],
+                            "BGRA mismatch for {preset:?} ({width}x{height}) at ({x},{y}) phase={phase_ms}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut tiny = vec![0u8; 3];
+    assert_eq!(
+        render_ambient_frame_bgra(AmbientPreset::AuroraDrift, 1, 1, 0, &mut tiny),
+        None
+    );
+    let mut ok = vec![0u8; 4];
+    assert_eq!(
+        render_ambient_frame_bgra(AmbientPreset::AuroraDrift, 0, 1, 0, &mut ok),
+        None
+    );
+    assert_eq!(
+        render_ambient_frame_bgra(AmbientPreset::AuroraDrift, 1, 0, 0, &mut ok),
+        None
+    );
+    assert_eq!(
+        render_ambient_frame_bgra(
+            AmbientPreset::AuroraDrift,
+            MAX_AMBIENT_WIDTH + 1,
+            1,
+            0,
+            &mut vec![0u8; (MAX_AMBIENT_WIDTH + 1) * 4]
+        ),
+        None
+    );
+    assert_eq!(
+        render_ambient_frame_bgra(
+            AmbientPreset::AuroraDrift,
+            1,
+            MAX_AMBIENT_HEIGHT + 1,
+            0,
+            &mut vec![0u8; (MAX_AMBIENT_HEIGHT + 1) * 4]
+        ),
+        None
+    );
+
+    Ok(())
+}
+
+#[test]
+fn nv12_planes_validate_geometry_preserve_padding_and_invert_gpui_shader_matrix() -> TestResult {
+    let mut y_small = vec![0u8; 16];
+    let mut c_small = vec![0u8; 8];
+    assert_eq!(
+        render_ambient_nv12_planes(
+            AmbientPreset::AuroraDrift,
+            0,
+            2,
+            0,
+            &mut y_small,
+            2,
+            &mut c_small,
+            2
+        ),
+        None
+    );
+    assert_eq!(
+        render_ambient_nv12_planes(
+            AmbientPreset::AuroraDrift,
+            2,
+            0,
+            0,
+            &mut y_small,
+            2,
+            &mut c_small,
+            2
+        ),
+        None
+    );
+    assert_eq!(
+        render_ambient_nv12_planes(
+            AmbientPreset::AuroraDrift,
+            3,
+            2,
+            0,
+            &mut y_small,
+            4,
+            &mut c_small,
+            4
+        ),
+        None
+    );
+    assert_eq!(
+        render_ambient_nv12_planes(
+            AmbientPreset::AuroraDrift,
+            2,
+            3,
+            0,
+            &mut y_small,
+            2,
+            &mut c_small,
+            2
+        ),
+        None
+    );
+    assert_eq!(
+        render_ambient_nv12_planes(
+            AmbientPreset::AuroraDrift,
+            4,
+            2,
+            0,
+            &mut y_small,
+            3,
+            &mut c_small,
+            4
+        ),
+        None
+    );
+    assert_eq!(
+        render_ambient_nv12_planes(
+            AmbientPreset::AuroraDrift,
+            4,
+            2,
+            0,
+            &mut y_small,
+            4,
+            &mut c_small,
+            3
+        ),
+        None
+    );
+    assert_eq!(
+        render_ambient_nv12_planes(
+            AmbientPreset::AuroraDrift,
+            4,
+            2,
+            0,
+            &mut y_small[..7],
+            4,
+            &mut c_small,
+            4
+        ),
+        None
+    );
+    assert_eq!(
+        render_ambient_nv12_planes(
+            AmbientPreset::AuroraDrift,
+            4,
+            2,
+            0,
+            &mut y_small,
+            4,
+            &mut c_small[..3],
+            4
+        ),
+        None
+    );
+    assert_eq!(
+        render_ambient_nv12_planes(
+            AmbientPreset::AuroraDrift,
+            MAX_AMBIENT_WIDTH + 2,
+            2,
+            0,
+            &mut vec![0u8; (MAX_AMBIENT_WIDTH + 2) * 2],
+            MAX_AMBIENT_WIDTH + 2,
+            &mut vec![0u8; MAX_AMBIENT_WIDTH + 2],
+            MAX_AMBIENT_WIDTH + 2
+        ),
+        None
+    );
+    assert_eq!(
+        render_ambient_nv12_planes(
+            AmbientPreset::AuroraDrift,
+            2,
+            MAX_AMBIENT_HEIGHT + 2,
+            0,
+            &mut [0u8; (MAX_AMBIENT_HEIGHT + 2) * 2],
+            2,
+            &mut [0u8; MAX_AMBIENT_HEIGHT + 2],
+            2
+        ),
+        None
+    );
+
+    let sentinel = 0xA5u8;
+    for &(width, height) in &[
+        (2, 2),
+        (6, 4),
+        (10, 6),
+        (AMBIENT_FRAME_WIDTH, AMBIENT_FRAME_HEIGHT),
+    ] {
+        let y_stride = width + 16;
+        let cbcr_stride = width + 24;
+        let mut y_plane = vec![sentinel; y_stride * height];
+        let mut cbcr_plane = vec![sentinel; cbcr_stride * (height / 2)];
+        let mut rgba = vec![0u8; width * height * 4];
+
+        for preset in AmbientPreset::ALL {
+            y_plane.fill(sentinel);
+            cbcr_plane.fill(sentinel);
+            assert_eq!(
+                render_ambient_nv12_planes(
+                    preset,
+                    width,
+                    height,
+                    4_200,
+                    &mut y_plane,
+                    y_stride,
+                    &mut cbcr_plane,
+                    cbcr_stride,
+                ),
+                Some(())
+            );
+            assert_eq!(
+                render_ambient_frame(preset, width, height, 4_200, &mut rgba),
+                Some(width * height * 4)
+            );
+
+            for row in 0..height {
+                for pad in width..y_stride {
+                    assert_eq!(
+                        y_plane[row * y_stride + pad],
+                        sentinel,
+                        "Y stride padding corrupted at row={row}, pad={pad}"
+                    );
+                }
+            }
+            for crow in 0..(height / 2) {
+                for pad in width..cbcr_stride {
+                    assert_eq!(
+                        cbcr_plane[crow * cbcr_stride + pad],
+                        sentinel,
+                        "CbCr stride padding corrupted at crow={crow}, pad={pad}"
+                    );
+                }
+            }
+
+            let mut total_abs_err = 0.0f64;
+            let mut sample_count = 0usize;
+            for cy in 0..(height / 2) {
+                for cx in 0..(width / 2) {
+                    let cb = f32::from(cbcr_plane[cy * cbcr_stride + cx * 2]) / 255.0;
+                    let cr = f32::from(cbcr_plane[cy * cbcr_stride + cx * 2 + 1]) / 255.0;
+                    let mut avg_y = 0.0f32;
+                    let mut avg_r = 0.0f32;
+                    let mut avg_g = 0.0f32;
+                    let mut avg_b = 0.0f32;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let x = cx * 2 + dx;
+                            let y = cy * 2 + dy;
+                            avg_y += f32::from(y_plane[y * y_stride + x]) / 255.0;
+                            let off = (y * width + x) * 4;
+                            avg_r += f32::from(rgba[off]) / 255.0;
+                            avg_g += f32::from(rgba[off + 1]) / 255.0;
+                            avg_b += f32::from(rgba[off + 2]) / 255.0;
+                        }
+                    }
+                    avg_y *= 0.25;
+                    avg_r *= 0.25;
+                    avg_g *= 0.25;
+                    avg_b *= 0.25;
+
+                    let decoded_r = (avg_y + 1.4020 * cr - 0.7010).clamp(0.0, 1.0);
+                    let decoded_g = (avg_y - 0.3441 * cb - 0.7141 * cr + 0.5291).clamp(0.0, 1.0);
+                    let decoded_b = (avg_y + 1.7720 * cb - 0.8860).clamp(0.0, 1.0);
+
+                    let err_r = (decoded_r - avg_r).abs() * 255.0;
+                    let err_g = (decoded_g - avg_g).abs() * 255.0;
+                    let err_b = (decoded_b - avg_b).abs() * 255.0;
+                    assert!(
+                        err_r < 3.0 && err_g < 3.0 && err_b < 3.0,
+                        "NV12 GPUI shader round-trip error too large for {preset:?} ({width}x{height}) block ({cx},{cy}): r={err_r:.2} g={err_g:.2} b={err_b:.2}"
+                    );
+                    total_abs_err += f64::from(err_r + err_g + err_b);
+                    sample_count += 3;
+                }
+            }
+            let mean_err = total_abs_err / (sample_count as f64);
+            assert!(
+                mean_err < 1.0,
+                "NV12 mean RGB round-trip error exceeded 1.0/255 for {preset:?}: {mean_err:.3}"
+            );
+        }
+    }
 
     Ok(())
 }

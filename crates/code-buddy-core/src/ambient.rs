@@ -534,7 +534,51 @@ pub fn render_ambient_pixel(
     prepared.pixel_rgba(x, y, width, height)
 }
 
-/// Renders a complete RGBA frame into `out_rgba`, returning the byte count written or `None` if invalid.
+/// Luma (`Y`) red coefficient inverting GPUI's `shaders.metal` `ycbcrToRGBTransform` (`420f` full-range BT.601).
+const NV12_Y_R: f32 = 0.298_992_94;
+/// Luma (`Y`) green coefficient inverting GPUI's `shaders.metal` `ycbcrToRGBTransform`.
+const NV12_Y_G: f32 = 0.587_016;
+/// Luma (`Y`) blue coefficient inverting GPUI's `shaders.metal` `ycbcrToRGBTransform`.
+const NV12_Y_B: f32 = 0.113_991_08;
+/// Chroma-blue (`Cb`) red coefficient inverting GPUI's `shaders.metal` `ycbcrToRGBTransform`.
+const NV12_CB_R: f32 = -0.168_731_91;
+/// Chroma-blue (`Cb`) green coefficient inverting GPUI's `shaders.metal` `ycbcrToRGBTransform`.
+const NV12_CB_G: f32 = -0.331_273_1;
+/// Chroma-blue (`Cb`) blue coefficient inverting GPUI's `shaders.metal` `ycbcrToRGBTransform`.
+const NV12_CB_B: f32 = 0.500_005;
+/// Chroma-red (`Cr`) red coefficient inverting GPUI's `shaders.metal` `ycbcrToRGBTransform`.
+const NV12_CR_R: f32 = 0.500_005;
+/// Chroma-red (`Cr`) green coefficient inverting GPUI's `shaders.metal` `ycbcrToRGBTransform`.
+const NV12_CR_G: f32 = -0.418_698_98;
+/// Chroma-red (`Cr`) blue coefficient inverting GPUI's `shaders.metal` `ycbcrToRGBTransform`.
+const NV12_CR_B: f32 = -0.081_306_05;
+/// Mid-scale chroma offset mapping centered `[-0.5, +0.5]` `Cb`/`Cr` into unsigned `[0.0, 1.0]`.
+const NV12_CHROMA_BIAS: f32 = 0.5;
+/// Rounding half-step applied before `as u8` truncation for identical scalar and NEON NV12 quantization.
+const NV12_ROUND_HALF: f32 = 0.5;
+/// Box-filter reciprocal `1 / 4` averaging a `2x2` RGB pixel block for `4:2:0` chroma subsampling.
+const NV12_QUAD_AVERAGE: f32 = 0.25;
+/// Minimum vertical coordinate where Aquarium's rippled seabed sand line (`0.88 + 0.03 * fast_sin(..)`) can appear.
+const AQUARIUM_SAND_MIN_V: f32 = 0.848;
+/// Horizontal half-span covering an Aquarium minnow body (`0.105 * sqrt(1.35)`) and tail (`0.175`).
+const AQUARIUM_MINNOW_HALF_X: f32 = 0.18;
+/// Maximum vertical offset where an Aquarium minnow body or tail can contribute pixels.
+const AQUARIUM_MINNOW_HALF_Y: f32 = 0.075;
+/// Space moon visual radius in aspect-scaled coordinates.
+const SPACE_MOON_RADIUS: f32 = 0.145;
+/// Space ringed planet horizontal bounding half-width in aspect-scaled coordinates.
+const SPACE_PLANET_BOUND_X: f32 = 0.65;
+/// Space ringed planet vertical bounding half-height in normalized vertical coordinates.
+const SPACE_PLANET_BOUND_Y: f32 = 0.40;
+/// Space comet head glow cutoff radius in aspect-scaled coordinates.
+const SPACE_COMET_HEAD_CUTOFF: f32 = 0.14;
+/// Space comet maximum tail half-width margin (`(0.018 + 0.055) * 2.2`).
+const SPACE_COMET_TAIL_MARGIN: f32 = 0.165;
+
+/// Renders a complete RGBA8 frame into `out_rgba`, returning the byte count written or `None` if invalid.
+///
+/// Uses hoisted stack-only column tables (`0` heap allocations) and ARM64 NEON `float32x4_t` vectorization
+/// with 0-ULP byte-exact parity against `render_ambient_pixel` and the embedded WebAssembly shader.
 pub fn render_ambient_frame(
     preset: AmbientPreset,
     width: usize,
@@ -542,24 +586,201 @@ pub fn render_ambient_frame(
     phase_ms: u64,
     out_rgba: &mut [u8],
 ) -> Option<usize> {
+    render_ambient_frame_packed(preset, width, height, phase_ms, out_rgba, false)
+}
+
+/// Renders a complete BGRA8 frame directly into `out_bgra`, returning the byte count written or `None` if invalid.
+///
+/// Emits BGRA8 in a single pass (`vst4_u8` on ARM64 NEON) with zero post-pass channel swizzle and zero heap allocations.
+pub fn render_ambient_frame_bgra(
+    preset: AmbientPreset,
+    width: usize,
+    height: usize,
+    phase_ms: u64,
+    out_bgra: &mut [u8],
+) -> Option<usize> {
+    render_ambient_frame_packed(preset, width, height, phase_ms, out_bgra, true)
+}
+
+/// Renders a full-range `4:2:0` bi-planar NV12 (`420f`) ambient frame directly into strided `y_plane` and `cbcr_plane`.
+///
+/// Uses the exact inverse of GPUI's `shaders.metal` `ycbcrToRGBTransform` matrix with `2x2` box-averaged chroma
+/// and zero heap allocations. Returns `None` when dimensions are zero, odd, out of range, or plane buffers/strides are too small.
+#[allow(clippy::too_many_arguments)]
+pub fn render_ambient_nv12_planes(
+    preset: AmbientPreset,
+    width: usize,
+    height: usize,
+    phase_ms: u64,
+    y_plane: &mut [u8],
+    y_stride: usize,
+    cbcr_plane: &mut [u8],
+    cbcr_stride: usize,
+) -> Option<()> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    {
+        render_ambient_nv12_planes_impl(
+            preset,
+            width,
+            height,
+            phase_ms,
+            y_plane,
+            y_stride,
+            cbcr_plane,
+            cbcr_stride,
+            true,
+        )
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    {
+        render_ambient_nv12_planes_impl(
+            preset,
+            width,
+            height,
+            phase_ms,
+            y_plane,
+            y_stride,
+            cbcr_plane,
+            cbcr_stride,
+            false,
+        )
+    }
+}
+
+/// Shared entrypoint dispatching packed RGBA8/BGRA8 rendering to ARM64 NEON or portable scalar synthesis (`RULE-027`).
+fn render_ambient_frame_packed(
+    preset: AmbientPreset,
+    width: usize,
+    height: usize,
+    phase_ms: u64,
+    out_pixels: &mut [u8],
+    bgra: bool,
+) -> Option<usize> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    {
+        render_ambient_frame_packed_impl(preset, width, height, phase_ms, out_pixels, bgra, true)
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    {
+        render_ambient_frame_packed_impl(preset, width, height, phase_ms, out_pixels, bgra, false)
+    }
+}
+
+/// Validates packed RGBA8/BGRA8 frame geometry and runs hoisted stack-table synthesis with `use_neon` selection.
+fn render_ambient_frame_packed_impl(
+    preset: AmbientPreset,
+    width: usize,
+    height: usize,
+    phase_ms: u64,
+    out_pixels: &mut [u8],
+    bgra: bool,
+    use_neon: bool,
+) -> Option<usize> {
     if width == 0 || height == 0 || width > MAX_AMBIENT_WIDTH || height > MAX_AMBIENT_HEIGHT {
         return None;
     }
     let pixel_count = width.checked_mul(height)?;
     let byte_count = pixel_count.checked_mul(BYTES_PER_PIXEL)?;
-    if out_rgba.len() < byte_count {
+    if out_pixels.len() < byte_count {
         return None;
     }
 
-    let prepared = PreparedPresetFrame::new(preset, width, height, phase_ms);
+    let tables = PreparedFrameTables::new(preset, width, height, phase_ms, use_neon);
+    let mut row_r = [0.0f32; MAX_AMBIENT_WIDTH];
+    let mut row_g = [0.0f32; MAX_AMBIENT_WIDTH];
+    let mut row_b = [0.0f32; MAX_AMBIENT_WIDTH];
+    let row_bytes = width * BYTES_PER_PIXEL;
+    let height_f32 = height as f32;
+
     for y in 0..height {
-        for x in 0..width {
-            let rgba = prepared.pixel_rgba(x, y, width, height);
-            let offset = (y * width + x) * BYTES_PER_PIXEL;
-            out_rgba[offset..offset + BYTES_PER_PIXEL].copy_from_slice(&rgba);
-        }
+        let v = (y as f32 + 0.5) / height_f32;
+        tables.synthesize_row(v, width, &mut row_r, &mut row_g, &mut row_b, use_neon);
+        let row_out = &mut out_pixels[y * row_bytes..(y + 1) * row_bytes];
+        pack_rgb_row_u8(&row_r, &row_g, &row_b, width, row_out, bgra, use_neon);
     }
+
     Some(byte_count)
+}
+
+/// Validates NV12 `420f` plane geometry and synthesizes paired rows directly into strided Y and CbCr planes.
+#[allow(clippy::too_many_arguments)]
+fn render_ambient_nv12_planes_impl(
+    preset: AmbientPreset,
+    width: usize,
+    height: usize,
+    phase_ms: u64,
+    y_plane: &mut [u8],
+    y_stride: usize,
+    cbcr_plane: &mut [u8],
+    cbcr_stride: usize,
+    use_neon: bool,
+) -> Option<()> {
+    if width == 0
+        || height == 0
+        || width > MAX_AMBIENT_WIDTH
+        || height > MAX_AMBIENT_HEIGHT
+        || !width.is_multiple_of(2)
+        || !height.is_multiple_of(2)
+    {
+        return None;
+    }
+    if y_stride < width || cbcr_stride < width {
+        return None;
+    }
+    let chroma_height = height / 2;
+    let required_y_bytes = y_stride.checked_mul(height)?;
+    let required_cbcr_bytes = cbcr_stride.checked_mul(chroma_height)?;
+    if y_plane.len() < required_y_bytes || cbcr_plane.len() < required_cbcr_bytes {
+        return None;
+    }
+
+    let tables = PreparedFrameTables::new(preset, width, height, phase_ms, use_neon);
+    let mut row0_r = [0.0f32; MAX_AMBIENT_WIDTH];
+    let mut row0_g = [0.0f32; MAX_AMBIENT_WIDTH];
+    let mut row0_b = [0.0f32; MAX_AMBIENT_WIDTH];
+    let mut row1_r = [0.0f32; MAX_AMBIENT_WIDTH];
+    let mut row1_g = [0.0f32; MAX_AMBIENT_WIDTH];
+    let mut row1_b = [0.0f32; MAX_AMBIENT_WIDTH];
+    let height_f32 = height as f32;
+
+    for cy in 0..chroma_height {
+        let y0 = cy * 2;
+        let y1 = y0 + 1;
+        let v0 = (y0 as f32 + 0.5) / height_f32;
+        let v1 = (y1 as f32 + 0.5) / height_f32;
+        tables.synthesize_row(v0, width, &mut row0_r, &mut row0_g, &mut row0_b, use_neon);
+        tables.synthesize_row(v1, width, &mut row1_r, &mut row1_g, &mut row1_b, use_neon);
+
+        let y0_start = y0 * y_stride;
+        let y1_start = y1 * y_stride;
+        let (head_y, tail_y) = y_plane.split_at_mut(y1_start);
+        let y0_row = &mut head_y[y0_start..y0_start + width];
+        let y1_row = &mut tail_y[..width];
+        let cbcr_row = &mut cbcr_plane[cy * cbcr_stride..cy * cbcr_stride + width];
+
+        pack_nv12_row_pair(
+            &row0_r, &row0_g, &row0_b, &row1_r, &row1_g, &row1_b, width, y0_row, y1_row, cbcr_row,
+            use_neon,
+        );
+    }
+
+    Some(())
 }
 
 /// Aurora Drift: slow layered iridescent wave ribbons across a deep indigo canvas.
@@ -1816,4 +2037,2259 @@ fn render_space_pixel(sx: f32, v: f32, frame: &SpaceFrame) -> (f32, f32, f32) {
     }
 
     rgb
+}
+
+/// Stack-allocated column tables for Aurora Drift hoisting all `(u, t)` waves out of the row loop.
+struct AuroraTables {
+    /// Primary ribbon centerline per column.
+    w1: [f32; MAX_AMBIENT_WIDTH],
+    /// Secondary ribbon centerline per column.
+    w2: [f32; MAX_AMBIENT_WIDTH],
+    /// Tertiary ribbon centerline per column.
+    w3: [f32; MAX_AMBIENT_WIDTH],
+    /// Horizontal shimmer weight per column.
+    shimmer: [f32; MAX_AMBIENT_WIDTH],
+}
+
+/// Stack-allocated frame constants and column tables for Liquid Plasma.
+struct PlasmaTables {
+    /// Precomputed `t * 0.52` phase offset.
+    t_052: f32,
+    /// Precomputed `t * 0.42` phase offset.
+    t_042: f32,
+    /// Precomputed `t * 0.60` phase offset.
+    t_060: f32,
+    /// Column-invariant primary wave `fast_sin(ax * 1.15 + t * 0.65)`.
+    p1: [f32; MAX_AMBIENT_WIDTH],
+    /// Column-invariant secondary wave term `0.7 * fast_sin(ax * 0.60 + t * 0.30)`.
+    p2_x: [f32; MAX_AMBIENT_WIDTH],
+    /// Column-invariant diagonal coordinate `ax * 0.80`.
+    ax_080: [f32; MAX_AMBIENT_WIDTH],
+    /// Column-invariant squared radial delta `(ax - 2.25)^2`.
+    dx_sq: [f32; MAX_AMBIENT_WIDTH],
+}
+
+/// Stack-allocated frame constants and column tables for Breathing Moiré.
+struct MoireTables {
+    /// Frame-invariant breathing frequency multiplier.
+    breath: f32,
+    /// First focal center Y coordinate.
+    cy1: f32,
+    /// Second focal center Y coordinate.
+    cy2: f32,
+    /// Precomputed `t * 0.85` phase offset.
+    t_085: f32,
+    /// Precomputed `t * 0.75` phase offset.
+    t_075: f32,
+    /// Precomputed `t * 0.40` phase offset.
+    t_040: f32,
+    /// Precomputed `t * 0.35` phase offset.
+    t_035: f32,
+    /// Column-invariant `(ax - cx1)^2`.
+    dx1_sq: [f32; MAX_AMBIENT_WIDTH],
+    /// Column-invariant `(ax - cx2)^2`.
+    dx2_sq: [f32; MAX_AMBIENT_WIDTH],
+    /// Column-invariant `ax * 3.5`.
+    ax_35: [f32; MAX_AMBIENT_WIDTH],
+}
+
+/// Stack-allocated frame constants and column tables for Lava Flow.
+struct LavaTables {
+    /// Metaball 0 vertical center.
+    b0y: f32,
+    /// Metaball 1 vertical center.
+    b1y: f32,
+    /// Metaball 2 vertical center.
+    b2y: f32,
+    /// Metaball 3 vertical center.
+    b3y: f32,
+    /// Column-invariant `(ax - b0x)^2`.
+    dx0_sq: [f32; MAX_AMBIENT_WIDTH],
+    /// Column-invariant `(ax - b1x)^2`.
+    dx1_sq: [f32; MAX_AMBIENT_WIDTH],
+    /// Column-invariant `(ax - b2x)^2`.
+    dx2_sq: [f32; MAX_AMBIENT_WIDTH],
+    /// Column-invariant `(ax - b3x)^2`.
+    dx3_sq: [f32; MAX_AMBIENT_WIDTH],
+}
+
+/// Stack-allocated frame state and column tables for Aquarium.
+struct AquariumTables {
+    /// Precomputed Aquarium entities and periodic events for this frame.
+    frame: AquariumFrame,
+    /// Aspect-scaled horizontal pixel centers `u * aspect`.
+    sx: [f32; MAX_AMBIENT_WIDTH],
+    /// Precomputed `sx * 1.45 + secs * 0.62` caustic term per column.
+    caustic_a_base: [f32; MAX_AMBIENT_WIDTH],
+    /// Precomputed `sx * 2.25 - secs * 0.47` caustic term per column.
+    caustic_b_base: [f32; MAX_AMBIENT_WIDTH],
+    /// Precomputed seabed contour `0.88 + 0.03 * fast_sin(sx * 1.2 + 0.7)` per column.
+    sand_line: [f32; MAX_AMBIENT_WIDTH],
+}
+
+/// Stack-allocated frame state and column tables for Space.
+struct SpaceTables {
+    /// Precomputed Space starfield, celestial bodies, and comet state for this frame.
+    frame: SpaceFrame,
+    /// Aspect-scaled horizontal pixel centers `u * aspect`.
+    sx: [f32; MAX_AMBIENT_WIDTH],
+    /// Precomputed `sx * 0.45 + secs * 0.14` nebula warp base per column.
+    warp_base: [f32; MAX_AMBIENT_WIDTH],
+    /// Precomputed `sx * 0.62 - secs * 0.11` nebula A base per column.
+    neb_a_base: [f32; MAX_AMBIENT_WIDTH],
+    /// Precomputed `sx * 0.48 + secs * 0.08` nebula B base per column.
+    neb_b_base: [f32; MAX_AMBIENT_WIDTH],
+    /// Precomputed `fast_sin(sx * 0.85 - secs * 0.13 + 1.3)` nebula B factor per column.
+    neb_b_sin: [f32; MAX_AMBIENT_WIDTH],
+}
+
+/// Stack-only hoisted frame and column tables covering all 6 built-in presets with zero heap allocations.
+///
+/// Kept unboxed intentionally so every ambient frame executes with strictly zero heap allocations.
+#[allow(clippy::large_enum_variant)]
+enum PreparedFrameTables {
+    /// Hoisted tables for `AmbientPreset::AuroraDrift`.
+    Aurora(AuroraTables),
+    /// Hoisted tables for `AmbientPreset::LiquidPlasma`.
+    Plasma(PlasmaTables),
+    /// Hoisted tables for `AmbientPreset::BreathingMoire`.
+    Moire(MoireTables),
+    /// Hoisted tables for `AmbientPreset::LavaFlow`.
+    Lava(LavaTables),
+    /// Hoisted tables for `AmbientPreset::Aquarium`.
+    Aquarium(AquariumTables),
+    /// Hoisted tables for `AmbientPreset::Space`.
+    Space(SpaceTables),
+}
+
+impl PreparedFrameTables {
+    /// Builds stack-only frame constants and column tables once per frame for `preset` and `phase_ms`.
+    fn new(
+        preset: AmbientPreset,
+        width: usize,
+        height: usize,
+        phase_ms: u64,
+        use_neon: bool,
+    ) -> Self {
+        let wrapped_ms = phase_ms % PHASE_WRAP_MS;
+        let t = (wrapped_ms as f32) * AMBIENT_PHASE_SPEED;
+        let width_f32 = width as f32;
+        let aspect = width_f32 / (height as f32);
+
+        match preset {
+            AmbientPreset::AuroraDrift => {
+                let mut tables = AuroraTables {
+                    w1: [0.0; MAX_AMBIENT_WIDTH],
+                    w2: [0.0; MAX_AMBIENT_WIDTH],
+                    w3: [0.0; MAX_AMBIENT_WIDTH],
+                    shimmer: [0.0; MAX_AMBIENT_WIDTH],
+                };
+                populate_aurora_tables(&mut tables, width, t, use_neon);
+                Self::Aurora(tables)
+            }
+            AmbientPreset::LiquidPlasma => {
+                let mut tables = PlasmaTables {
+                    t_052: t * 0.52,
+                    t_042: t * 0.42,
+                    t_060: t * 0.60,
+                    p1: [0.0; MAX_AMBIENT_WIDTH],
+                    p2_x: [0.0; MAX_AMBIENT_WIDTH],
+                    ax_080: [0.0; MAX_AMBIENT_WIDTH],
+                    dx_sq: [0.0; MAX_AMBIENT_WIDTH],
+                };
+                populate_plasma_tables(&mut tables, width, t, use_neon);
+                Self::Plasma(tables)
+            }
+            AmbientPreset::BreathingMoire => {
+                let breath = 1.0 + 0.22 * fast_sin(t * 0.55);
+                let cx1 = 1.45 + 0.55 * fast_sin(t * 0.31);
+                let cy1 = 0.50 + 0.18 * fast_cos(t * 0.27);
+                let cx2 = 3.05 + 0.55 * fast_cos(t * 0.29);
+                let cy2 = 0.50 + 0.18 * fast_sin(t * 0.23);
+                let mut tables = MoireTables {
+                    breath,
+                    cy1,
+                    cy2,
+                    t_085: t * 0.85,
+                    t_075: t * 0.75,
+                    t_040: t * 0.40,
+                    t_035: t * 0.35,
+                    dx1_sq: [0.0; MAX_AMBIENT_WIDTH],
+                    dx2_sq: [0.0; MAX_AMBIENT_WIDTH],
+                    ax_35: [0.0; MAX_AMBIENT_WIDTH],
+                };
+                for x in 0..width {
+                    let ax = ((x as f32 + 0.5) / width_f32) * WIDE_BAR_ASPECT;
+                    let dx1 = ax - cx1;
+                    let dx2 = ax - cx2;
+                    tables.dx1_sq[x] = dx1 * dx1;
+                    tables.dx2_sq[x] = dx2 * dx2;
+                    tables.ax_35[x] = ax * 3.5;
+                }
+                Self::Moire(tables)
+            }
+            AmbientPreset::LavaFlow => {
+                let b0x = 0.90 + 0.75 * fast_sin(t * 0.37);
+                let b0y = 0.50 + 0.26 * fast_cos(t * 0.43);
+                let b1x = 1.90 + 0.85 * fast_cos(t * 0.31 + 1.1);
+                let b1y = 0.50 + 0.28 * fast_sin(t * 0.39 + 0.5);
+                let b2x = 2.90 + 0.80 * fast_sin(t * 0.29 + 2.4);
+                let b2y = 0.50 + 0.25 * fast_cos(t * 0.35 + 1.8);
+                let b3x = 3.70 + 0.65 * fast_cos(t * 0.41 + 3.8);
+                let b3y = 0.50 + 0.24 * fast_sin(t * 0.33 + 2.9);
+                let mut tables = LavaTables {
+                    b0y,
+                    b1y,
+                    b2y,
+                    b3y,
+                    dx0_sq: [0.0; MAX_AMBIENT_WIDTH],
+                    dx1_sq: [0.0; MAX_AMBIENT_WIDTH],
+                    dx2_sq: [0.0; MAX_AMBIENT_WIDTH],
+                    dx3_sq: [0.0; MAX_AMBIENT_WIDTH],
+                };
+                for x in 0..width {
+                    let ax = ((x as f32 + 0.5) / width_f32) * WIDE_BAR_ASPECT;
+                    let d0 = ax - b0x;
+                    let d1 = ax - b1x;
+                    let d2 = ax - b2x;
+                    let d3 = ax - b3x;
+                    tables.dx0_sq[x] = d0 * d0;
+                    tables.dx1_sq[x] = d1 * d1;
+                    tables.dx2_sq[x] = d2 * d2;
+                    tables.dx3_sq[x] = d3 * d3;
+                }
+                Self::Lava(tables)
+            }
+            AmbientPreset::Aquarium => {
+                let frame = AquariumFrame::new(phase_ms, aspect);
+                let mut tables = AquariumTables {
+                    frame,
+                    sx: [0.0; MAX_AMBIENT_WIDTH],
+                    caustic_a_base: [0.0; MAX_AMBIENT_WIDTH],
+                    caustic_b_base: [0.0; MAX_AMBIENT_WIDTH],
+                    sand_line: [0.0; MAX_AMBIENT_WIDTH],
+                };
+                let secs_062 = frame.secs * 0.62;
+                let secs_047 = frame.secs * 0.47;
+                for x in 0..width {
+                    let sx = ((x as f32 + 0.5) / width_f32) * frame.aspect;
+                    tables.sx[x] = sx;
+                    tables.caustic_a_base[x] = sx * 1.45 + secs_062;
+                    tables.caustic_b_base[x] = sx * 2.25 - secs_047;
+                    tables.sand_line[x] = 0.88 + 0.03 * fast_sin(sx * 1.2 + 0.7);
+                }
+                Self::Aquarium(tables)
+            }
+            AmbientPreset::Space => {
+                let frame = SpaceFrame::new(phase_ms, aspect);
+                let mut tables = SpaceTables {
+                    frame,
+                    sx: [0.0; MAX_AMBIENT_WIDTH],
+                    warp_base: [0.0; MAX_AMBIENT_WIDTH],
+                    neb_a_base: [0.0; MAX_AMBIENT_WIDTH],
+                    neb_b_base: [0.0; MAX_AMBIENT_WIDTH],
+                    neb_b_sin: [0.0; MAX_AMBIENT_WIDTH],
+                };
+                let secs_014 = frame.secs * 0.14;
+                let secs_011 = frame.secs * 0.11;
+                let secs_008 = frame.secs * 0.08;
+                let secs_013 = frame.secs * 0.13;
+                for x in 0..width {
+                    let sx = ((x as f32 + 0.5) / width_f32) * frame.aspect;
+                    tables.sx[x] = sx;
+                    tables.warp_base[x] = sx * 0.45 + secs_014;
+                    tables.neb_a_base[x] = sx * 0.62 - secs_011;
+                    tables.neb_b_base[x] = sx * 0.48 + secs_008;
+                    tables.neb_b_sin[x] = fast_sin(sx * 0.85 - secs_013 + 1.3);
+                }
+                Self::Space(tables)
+            }
+        }
+    }
+
+    /// Synthesizes one horizontal row of unclamped RGB floats at vertical coordinate `v` into `row_r`, `row_g`, `row_b`.
+    fn synthesize_row(
+        &self,
+        v: f32,
+        width: usize,
+        row_r: &mut [f32; MAX_AMBIENT_WIDTH],
+        row_g: &mut [f32; MAX_AMBIENT_WIDTH],
+        row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+        use_neon: bool,
+    ) {
+        match self {
+            Self::Aurora(tables) => {
+                synthesize_aurora_row(tables, v, width, row_r, row_g, row_b, use_neon);
+            }
+            Self::Plasma(tables) => {
+                synthesize_plasma_row(tables, v, width, row_r, row_g, row_b, use_neon);
+            }
+            Self::Moire(tables) => {
+                synthesize_moire_row(tables, v, width, row_r, row_g, row_b, use_neon);
+            }
+            Self::Lava(tables) => {
+                synthesize_lava_row(tables, v, width, row_r, row_g, row_b, use_neon);
+            }
+            Self::Aquarium(tables) => {
+                synthesize_aquarium_row(tables, v, width, row_r, row_g, row_b, use_neon);
+            }
+            Self::Space(tables) => {
+                synthesize_space_row(tables, v, width, row_r, row_g, row_b, use_neon);
+            }
+        }
+    }
+}
+
+/// Maps an aspect-scaled horizontal interval `[min_sx, max_sx]` to a conservative column range within `0..width`.
+#[inline]
+fn sx_span_to_cols(min_sx: f32, max_sx: f32, width: usize, aspect: f32) -> std::ops::Range<usize> {
+    if width == 0 || aspect <= f32::EPSILON || max_sx < 0.0 || min_sx > aspect {
+        return 0..0;
+    }
+    let scale = (width as f32) / aspect;
+    let raw_start = (min_sx * scale - 0.5).floor();
+    let start = if raw_start <= 1.0 {
+        0
+    } else {
+        (raw_start as usize).saturating_sub(1).min(width)
+    };
+    let raw_end = (max_sx * scale + 0.5).ceil();
+    let end = if raw_end <= 0.0 {
+        0
+    } else {
+        ((raw_end as usize).saturating_add(1)).min(width)
+    };
+    if start >= end { 0..0 } else { start..end }
+}
+
+/// Populates Aurora Drift's hoisted column tables using NEON when enabled or portable scalar math.
+fn populate_aurora_tables(tables: &mut AuroraTables, width: usize, t: f32, use_neon: bool) {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    if use_neon {
+        neon::populate_aurora_tables_neon(tables, width, t);
+        return;
+    }
+    let _ = use_neon;
+    let width_f32 = width as f32;
+    let t_070 = t * 0.70;
+    let t_045 = t * 0.45;
+    let t_055 = t * 0.55;
+    let t_035 = t * 0.35;
+    let t_040 = t * 0.40;
+    let t_030 = t * 0.30;
+    for x in 0..width {
+        let u = (x as f32 + 0.5) / width_f32;
+        tables.w1[x] = 0.50 + 0.24 * fast_sin(u * 4.8 + t_070) + 0.12 * fast_sin(u * 9.2 - t_045);
+        tables.w2[x] =
+            0.52 + 0.22 * fast_sin(u * 3.6 - t_055 + 1.9) + 0.10 * fast_cos(u * 7.5 + t_035);
+        tables.w3[x] = 0.48 + 0.20 * fast_cos(u * 5.4 + t_040 + 3.7);
+        tables.shimmer[x] = 0.5 + 0.5 * fast_sin(u * 3.0 + t_030);
+    }
+}
+
+/// Populates Liquid Plasma's hoisted column tables using NEON when enabled or portable scalar math.
+fn populate_plasma_tables(tables: &mut PlasmaTables, width: usize, t: f32, use_neon: bool) {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    if use_neon {
+        neon::populate_plasma_tables_neon(tables, width, t);
+        return;
+    }
+    let _ = use_neon;
+    let width_f32 = width as f32;
+    let t_065 = t * 0.65;
+    let t_030 = t * 0.30;
+    for x in 0..width {
+        let ax = ((x as f32 + 0.5) / width_f32) * WIDE_BAR_ASPECT;
+        tables.p1[x] = fast_sin(ax * 1.15 + t_065);
+        tables.p2_x[x] = 0.7 * fast_sin(ax * 0.60 + t_030);
+        tables.ax_080[x] = ax * 0.80;
+        let dx = ax - 2.25;
+        tables.dx_sq[x] = dx * dx;
+    }
+}
+
+/// Synthesizes one row of Aurora Drift pixels via NEON or portable scalar math.
+fn synthesize_aurora_row(
+    tables: &AuroraTables,
+    v: f32,
+    width: usize,
+    row_r: &mut [f32; MAX_AMBIENT_WIDTH],
+    row_g: &mut [f32; MAX_AMBIENT_WIDTH],
+    row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    use_neon: bool,
+) {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    if use_neon {
+        neon::synthesize_aurora_row_neon(tables, v, width, row_r, row_g, row_b);
+        return;
+    }
+    let _ = use_neon;
+    for x in 0..width {
+        let d1 = v - tables.w1[x];
+        let d2 = v - tables.w2[x];
+        let d3 = v - tables.w3[x];
+        let g1 = 1.0 / (1.0 + 28.0 * d1 * d1);
+        let g2 = 1.0 / (1.0 + 24.0 * d2 * d2);
+        let g3 = 1.0 / (1.0 + 32.0 * d3 * d3);
+        let shimmer = tables.shimmer[x];
+        row_r[x] = 0.04 + 0.10 * g1 + 0.36 * g2 * shimmer + 0.42 * g3 * (1.0 - 0.4 * shimmer);
+        row_g[x] = 0.06 + 0.58 * g1 + 0.34 * g2 + 0.14 * g3;
+        row_b[x] = 0.11 + 0.42 * g1 + 0.56 * g2 + 0.48 * g3;
+    }
+}
+
+/// Synthesizes one row of Liquid Plasma pixels via NEON or portable scalar math.
+fn synthesize_plasma_row(
+    tables: &PlasmaTables,
+    v: f32,
+    width: usize,
+    row_r: &mut [f32; MAX_AMBIENT_WIDTH],
+    row_g: &mut [f32; MAX_AMBIENT_WIDTH],
+    row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    use_neon: bool,
+) {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    if use_neon {
+        neon::synthesize_plasma_row_neon(tables, v, width, row_r, row_g, row_b);
+        return;
+    }
+    let _ = use_neon;
+    let p2_v = v * 3.2 - tables.t_052;
+    let v_180 = v * 1.80;
+    let dy = v * 2.20 - 1.10;
+    let dy_sq = dy * dy;
+    for x in 0..width {
+        let p1 = tables.p1[x];
+        let p2 = fast_sin(p2_v + tables.p2_x[x]);
+        let p3 = fast_sin((tables.ax_080[x] + v_180) + tables.t_042);
+        let p4 = fast_sin((tables.dx_sq[x] + dy_sq).sqrt() * 2.40 - tables.t_060);
+        let field = (p1 + p2 + p3 + p4) * 0.25;
+        let angle = field * PI;
+        row_r[x] = 0.26 + 0.26 * fast_sin(angle + 0.40);
+        row_g[x] = 0.28 + 0.26 * fast_sin(angle + 2.35);
+        row_b[x] = 0.42 + 0.30 * fast_sin(angle + 4.10);
+    }
+}
+
+/// Synthesizes one row of Breathing Moiré pixels via NEON or portable scalar math.
+fn synthesize_moire_row(
+    tables: &MoireTables,
+    v: f32,
+    width: usize,
+    row_r: &mut [f32; MAX_AMBIENT_WIDTH],
+    row_g: &mut [f32; MAX_AMBIENT_WIDTH],
+    row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    use_neon: bool,
+) {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    if use_neon {
+        neon::synthesize_moire_row_neon(tables, v, width, row_r, row_g, row_b);
+        return;
+    }
+    let _ = use_neon;
+    let dy1 = (v - tables.cy1) * 1.6;
+    let dy1_sq = dy1 * dy1;
+    let dy2 = (v - tables.cy2) * 1.6;
+    let dy2_sq = dy2 * dy2;
+    let v_35 = v * 3.5;
+    let breath = tables.breath;
+    for x in 0..width {
+        let d1 = (tables.dx1_sq[x] + dy1_sq).sqrt();
+        let d2 = (tables.dx2_sq[x] + dy2_sq).sqrt();
+        let r1 = fast_sin(d1 * 11.0 * breath - tables.t_085);
+        let r2 = fast_sin(d2 * 11.0 * breath + tables.t_075);
+        let ax_35 = tables.ax_35[x];
+        let lat = fast_sin((ax_35 + v_35) * breath + tables.t_040)
+            * fast_sin((ax_35 - v_35) * breath - tables.t_035);
+        let moire = 0.5 + 0.5 * (0.45 * r1 * r2 + 0.35 * ((r1 + r2) * 0.5) + 0.20 * lat);
+        let glow = moire * moire;
+        row_r[x] = 0.06 + 0.22 * moire + 0.24 * glow;
+        row_g[x] = 0.10 + 0.40 * moire + 0.28 * glow;
+        row_b[x] = 0.18 + 0.46 * moire + 0.26 * glow;
+    }
+}
+
+/// Synthesizes one row of Lava Flow pixels via NEON or portable scalar math.
+fn synthesize_lava_row(
+    tables: &LavaTables,
+    v: f32,
+    width: usize,
+    row_r: &mut [f32; MAX_AMBIENT_WIDTH],
+    row_g: &mut [f32; MAX_AMBIENT_WIDTH],
+    row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    use_neon: bool,
+) {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    if use_neon {
+        neon::synthesize_lava_row_neon(tables, v, width, row_r, row_g, row_b);
+        return;
+    }
+    let _ = use_neon;
+    let dy0 = v - tables.b0y;
+    let dy1 = v - tables.b1y;
+    let dy2 = v - tables.b2y;
+    let dy3 = v - tables.b3y;
+    let dy0_sq = dy0 * dy0;
+    let dy1_sq = dy1 * dy1;
+    let dy2_sq = dy2 * dy2;
+    let dy3_sq = dy3 * dy3;
+    for x in 0..width {
+        let f0 = 0.13 / ((tables.dx0_sq[x] + dy0_sq) + 0.045);
+        let f1 = 0.15 / ((tables.dx1_sq[x] + dy1_sq) + 0.045);
+        let f2 = 0.14 / ((tables.dx2_sq[x] + dy2_sq) + 0.045);
+        let f3 = 0.12 / ((tables.dx3_sq[x] + dy3_sq) + 0.045);
+        let field = f0 + f1 + f2 + f3;
+        let heat = ((field - 0.55) * 0.58).clamp(0.0, 1.0);
+        let core = ((field - 1.55) * 0.75).clamp(0.0, 1.0);
+        row_r[x] = 0.08 + 0.68 * heat + 0.22 * core;
+        row_g[x] = 0.04 + 0.22 * heat * heat + 0.52 * core;
+        row_b[x] = 0.12 + 0.28 * heat * (1.0 - 0.65 * core) + 0.14 * core;
+    }
+}
+
+/// Synthesizes one row of Aquarium pixels: NEON/scalar water + caustics background followed by span-culled entities.
+fn synthesize_aquarium_row(
+    tables: &AquariumTables,
+    v: f32,
+    width: usize,
+    row_r: &mut [f32; MAX_AMBIENT_WIDTH],
+    row_g: &mut [f32; MAX_AMBIENT_WIDTH],
+    row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    use_neon: bool,
+) {
+    let depth = v.clamp(0.0, 1.0);
+    let base_water = lerp_rgb((0.04, 0.28, 0.42), (0.01, 0.07, 0.16), depth);
+    let surface_fade = (1.0 - depth) * (1.0 - depth);
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    let ran_neon = if use_neon {
+        neon::synthesize_aquarium_water_row_neon(
+            tables,
+            depth,
+            base_water,
+            surface_fade,
+            width,
+            row_r,
+            row_g,
+            row_b,
+        );
+        true
+    } else {
+        false
+    };
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    let ran_neon = {
+        let _ = use_neon;
+        false
+    };
+
+    if !ran_neon {
+        let depth_24 = depth * 2.4;
+        let depth_18 = depth * 1.8;
+        for x in 0..width {
+            let caustic_a = fast_sin(tables.caustic_a_base[x] + depth_24);
+            let caustic_b = fast_sin(tables.caustic_b_base[x] - depth_18);
+            let c = 0.5 + 0.5 * caustic_a * caustic_b;
+            let caustic_ridge = c * c * c;
+            let rgb = add_rgb(
+                base_water,
+                (0.14, 0.42, 0.48),
+                caustic_ridge * surface_fade * 0.85,
+            );
+            row_r[x] = rgb.0;
+            row_g[x] = rgb.1;
+            row_b[x] = rgb.2;
+        }
+    }
+
+    let frame = &tables.frame;
+    if v > AQUARIUM_SAND_MIN_V {
+        let v_10 = v * 10.0;
+        for x in 0..width {
+            let sand_line = tables.sand_line[x];
+            if v > sand_line {
+                let sand_blend = smoothstep(sand_line, sand_line + 0.06, v);
+                let ripple = 0.5 + 0.5 * fast_sin(tables.sx[x] * 3.8 + v_10);
+                let sand_rgb = (0.16 + 0.05 * ripple, 0.18 + 0.04 * ripple, 0.14);
+                let rgb = lerp_rgb((row_r[x], row_g[x], row_b[x]), sand_rgb, sand_blend);
+                row_r[x] = rgb.0;
+                row_g[x] = rgb.1;
+                row_b[x] = rgb.2;
+            }
+        }
+    }
+
+    let height_from_bed = 1.0 - v;
+    if height_from_bed > 0.0 {
+        for (spec, &anchor_x) in AQUARIUM_KELP_SPECS.iter().zip(frame.kelp_x.iter()) {
+            if height_from_bed <= spec.height {
+                let norm_h = height_from_bed / spec.height;
+                let sway = 0.15
+                    * norm_h
+                    * fast_sin(frame.secs * spec.sway_speed + spec.phase + norm_h * 4.2);
+                let center_x = anchor_x + sway;
+                let blade_w = spec.half_width * (1.0 - 0.55 * norm_h);
+                let max_dist = blade_w * 1.35;
+                let frond = (
+                    0.05 * spec.tint,
+                    (0.32 + 0.20 * norm_h) * spec.tint,
+                    (0.20 + 0.08 * norm_h) * spec.tint,
+                );
+                let cols = sx_span_to_cols(
+                    center_x - max_dist,
+                    center_x + max_dist,
+                    width,
+                    frame.aspect,
+                );
+                for x in cols {
+                    let dist = (tables.sx[x] - center_x).abs();
+                    if dist < max_dist {
+                        let coverage = 1.0 - smoothstep(blade_w * 0.45, max_dist, dist);
+                        let rgb = lerp_rgb((row_r[x], row_g[x], row_b[x]), frond, coverage * 0.85);
+                        row_r[x] = rgb.0;
+                        row_g[x] = rgb.1;
+                        row_b[x] = rgb.2;
+                    }
+                }
+            }
+        }
+    }
+
+    if frame.school_active {
+        for minnow in &frame.minnows {
+            let ly = v - minnow.cy;
+            if ly.abs() > AQUARIUM_MINNOW_HALF_Y {
+                continue;
+            }
+            let ly_norm_sq = (ly / 0.048) * (ly / 0.048);
+            let shimmer = if ly < 0.0 {
+                (0.68, 0.94, 1.00)
+            } else {
+                (0.42, 0.78, 0.92)
+            };
+            let cols = sx_span_to_cols(
+                minnow.cx - AQUARIUM_MINNOW_HALF_X,
+                minnow.cx + AQUARIUM_MINNOW_HALF_X,
+                width,
+                frame.aspect,
+            );
+            for x in cols {
+                let lx = (tables.sx[x] - minnow.cx) * minnow.dir;
+                let body_d = (lx / 0.105) * (lx / 0.105) + ly_norm_sq;
+                if body_d < 1.35 {
+                    let mask = (1.0 - smoothstep(0.55, 1.35, body_d)) * minnow.alpha;
+                    let rgb = lerp_rgb((row_r[x], row_g[x], row_b[x]), shimmer, mask * 0.92);
+                    row_r[x] = rgb.0;
+                    row_g[x] = rgb.1;
+                    row_b[x] = rgb.2;
+                } else if (-0.175..-0.075).contains(&lx) {
+                    let tail_half = 0.015 + (-0.075 - lx) * 0.55;
+                    let td = ly.abs();
+                    if td < tail_half {
+                        let tail_mask = (1.0 - td / tail_half) * minnow.alpha * 0.75;
+                        let rgb = lerp_rgb(
+                            (row_r[x], row_g[x], row_b[x]),
+                            (0.50, 0.86, 0.96),
+                            tail_mask,
+                        );
+                        row_r[x] = rgb.0;
+                        row_g[x] = rgb.1;
+                        row_b[x] = rgb.2;
+                    }
+                }
+            }
+        }
+    }
+
+    for fish in &frame.fish {
+        let ly = v - fish.cy;
+        if ly.abs() > fish.ry * 1.8 {
+            continue;
+        }
+        let max_dx = fish.rx * 2.2;
+        let tail_start = -fish.rx * 0.72;
+        let tail_end = -fish.rx * 1.55;
+        let tail_rgb = lerp_rgb(fish.body_rgb, fish.stripe_rgb, 0.45);
+        let ny = ly / fish.ry;
+        let ny_sq = ny * ny;
+        let shading = 0.78 + 0.26 * (1.0 - (ny + 0.4).clamp(0.0, 1.0));
+        let eye_dy = ly + fish.ry * 0.16;
+        let eye_dy_sq = eye_dy * eye_dy;
+        let eye_r2 = (fish.ry * 0.28) * (fish.ry * 0.28);
+        let cols = sx_span_to_cols(fish.cx - max_dx, fish.cx + max_dx, width, frame.aspect);
+
+        for x in cols {
+            let lx = (tables.sx[x] - fish.cx) * fish.dir;
+            if lx.abs() > max_dx {
+                continue;
+            }
+            let mut rgb = (row_r[x], row_g[x], row_b[x]);
+
+            if lx >= tail_end && lx <= tail_start {
+                let tail_t = (tail_start - lx) / (tail_start - tail_end);
+                let tail_half = fish.ry * (0.28 + 0.75 * tail_t);
+                let tail_dy = (ly - fish.tail_wag * tail_t).abs();
+                if tail_dy < tail_half {
+                    let tail_alpha = 1.0 - smoothstep(tail_half * 0.5, tail_half, tail_dy);
+                    rgb = lerp_rgb(rgb, tail_rgb, tail_alpha * 0.85);
+                }
+            }
+
+            let nx = lx / fish.rx;
+            let body_r2 = nx * nx + ny_sq;
+            if body_r2 < 1.25 {
+                let mask = 1.0 - smoothstep(0.65, 1.25, body_r2);
+                let stripe = smoothstep(0.28, 0.0, (nx + 0.05).abs()) * 0.72;
+                let base = lerp_rgb(fish.body_rgb, fish.stripe_rgb, stripe);
+                let mut color = (base.0 * shading, base.1 * shading, base.2 * shading);
+
+                let eye_dx = lx - fish.rx * 0.44;
+                let eye_d2 = eye_dx * eye_dx + eye_dy_sq;
+                if eye_d2 < eye_r2 {
+                    color = (0.04, 0.06, 0.10);
+                }
+                rgb = lerp_rgb(rgb, color, mask);
+            }
+
+            row_r[x] = rgb.0;
+            row_g[x] = rgb.1;
+            row_b[x] = rgb.2;
+        }
+    }
+
+    for bubble in &frame.bubbles {
+        blend_aquarium_bubble_row(tables, v, width, bubble, row_r, row_g, row_b);
+    }
+    if frame.burst_active {
+        for bubble in &frame.burst_bubbles {
+            blend_aquarium_bubble_row(tables, v, width, bubble, row_r, row_g, row_b);
+        }
+    }
+}
+
+/// Blends one rising Aquarium bubble onto the columns intersecting its bounding box on row `v`.
+#[inline]
+fn blend_aquarium_bubble_row(
+    tables: &AquariumTables,
+    v: f32,
+    width: usize,
+    bubble: &AquariumBubble,
+    row_r: &mut [f32; MAX_AMBIENT_WIDTH],
+    row_g: &mut [f32; MAX_AMBIENT_WIDTH],
+    row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+) {
+    if bubble.alpha <= 0.01 {
+        return;
+    }
+    let dy = v - bubble.cy;
+    let outer = bubble.radius * 1.35;
+    if dy * dy >= outer * outer {
+        return;
+    }
+    let cols = sx_span_to_cols(
+        bubble.cx - outer,
+        bubble.cx + outer,
+        width,
+        tables.frame.aspect,
+    );
+    for x in cols {
+        let rgb = blend_aquarium_bubble((row_r[x], row_g[x], row_b[x]), tables.sx[x], v, bubble);
+        row_r[x] = rgb.0;
+        row_g[x] = rgb.1;
+        row_b[x] = rgb.2;
+    }
+}
+
+/// Synthesizes one row of Space pixels: NEON/scalar nebula drift followed by row- and span-culled celestial bodies.
+fn synthesize_space_row(
+    tables: &SpaceTables,
+    v: f32,
+    width: usize,
+    row_r: &mut [f32; MAX_AMBIENT_WIDTH],
+    row_g: &mut [f32; MAX_AMBIENT_WIDTH],
+    row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    use_neon: bool,
+) {
+    let frame = &tables.frame;
+    let neb_a_cos_v = fast_cos(v * 3.1 + frame.secs * 0.09);
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    let ran_neon = if use_neon {
+        neon::synthesize_space_nebula_row_neon(tables, v, neb_a_cos_v, width, row_r, row_g, row_b);
+        true
+    } else {
+        false
+    };
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    let ran_neon = {
+        let _ = use_neon;
+        false
+    };
+
+    if !ran_neon {
+        let v_19 = v * 1.9;
+        let v_22 = v * 2.2;
+        for x in 0..width {
+            let mut rgb = (0.018, 0.022, 0.058);
+            let warp = 0.55 * fast_sin(tables.warp_base[x] + v_19);
+            let neb_a = 0.5 + 0.5 * fast_sin(tables.neb_a_base[x] + warp) * neb_a_cos_v;
+            let neb_b = 0.5 + 0.5 * fast_cos(tables.neb_b_base[x] - v_22) * tables.neb_b_sin[x];
+            let cloud_a = neb_a * neb_a;
+            let cloud_b = neb_b * neb_b;
+            rgb = add_rgb(rgb, (0.26, 0.08, 0.36), cloud_a * 0.62);
+            rgb = add_rgb(rgb, (0.05, 0.22, 0.42), cloud_b * 0.64);
+            rgb = add_rgb(rgb, (0.22, 0.10, 0.20), cloud_a * cloud_b * 0.45);
+            row_r[x] = rgb.0;
+            row_g[x] = rgb.1;
+            row_b[x] = rgb.2;
+        }
+    }
+
+    for star in &frame.stars {
+        let dy = v - star.cy;
+        let cutoff = star.radius * 2.4;
+        let cutoff_sq = cutoff * cutoff;
+        let dy_sq = dy * dy;
+        if dy_sq >= cutoff_sq {
+            continue;
+        }
+        let r_sq = star.radius * star.radius;
+        let cols = sx_span_to_cols(star.cx - cutoff, star.cx + cutoff, width, frame.aspect);
+        for x in cols {
+            let dx = tables.sx[x] - star.cx;
+            let d2 = dx * dx + dy_sq;
+            if d2 < cutoff_sq {
+                let norm_d2 = d2 / r_sq;
+                let glow = 1.0 / (1.0 + 3.8 * norm_d2);
+                let core = 1.0 - smoothstep(0.0, 0.75, norm_d2);
+                let weight = (0.48 * glow + 0.65 * core) * star.brightness;
+                let rgb = add_rgb((row_r[x], row_g[x], row_b[x]), star.rgb, weight);
+                row_r[x] = rgb.0;
+                row_g[x] = rgb.1;
+                row_b[x] = rgb.2;
+            }
+        }
+    }
+
+    let mdy = v - frame.moon_y;
+    let moon_cutoff = SPACE_MOON_RADIUS * 1.35;
+    let moon_cutoff_sq = moon_cutoff * moon_cutoff;
+    let mdy_sq = mdy * mdy;
+    if mdy_sq < moon_cutoff_sq {
+        let ny = mdy / SPACE_MOON_RADIUS;
+        let cols = sx_span_to_cols(
+            frame.moon_x - moon_cutoff,
+            frame.moon_x + moon_cutoff,
+            width,
+            frame.aspect,
+        );
+        for x in cols {
+            let mdx = tables.sx[x] - frame.moon_x;
+            let md2 = mdx * mdx + mdy_sq;
+            if md2 < moon_cutoff_sq {
+                let dist = md2.sqrt();
+                let mask =
+                    1.0 - smoothstep(SPACE_MOON_RADIUS * 0.80, SPACE_MOON_RADIUS * 1.15, dist);
+                let nx = mdx / SPACE_MOON_RADIUS;
+                let lit = smoothstep(-0.25, 0.75, -nx * 0.78 - ny * 0.48);
+                let crater = 0.92 + 0.08 * fast_sin(nx * 5.0 + ny * 4.0);
+                let moon_rgb = (
+                    (0.14 + 0.68 * lit) * crater,
+                    (0.16 + 0.72 * lit) * crater,
+                    (0.24 + 0.70 * lit) * crater,
+                );
+                let rgb = lerp_rgb((row_r[x], row_g[x], row_b[x]), moon_rgb, mask);
+                row_r[x] = rgb.0;
+                row_g[x] = rgb.1;
+                row_b[x] = rgb.2;
+            }
+        }
+    }
+
+    let pdy = v - frame.planet_y;
+    if pdy.abs() < SPACE_PLANET_BOUND_Y {
+        let planet_r = 0.255;
+        let pdy_sq = pdy * pdy;
+        let cols = sx_span_to_cols(
+            frame.planet_x - SPACE_PLANET_BOUND_X,
+            frame.planet_x + SPACE_PLANET_BOUND_X,
+            width,
+            frame.aspect,
+        );
+        for x in cols {
+            let pdx = tables.sx[x] - frame.planet_x;
+            if pdx.abs() >= SPACE_PLANET_BOUND_X {
+                continue;
+            }
+            let mut rgb = (row_r[x], row_g[x], row_b[x]);
+            let tilt_x = pdx * 0.94 + pdy * 0.34;
+            let tilt_y = -pdx * 0.34 + pdy * 0.94;
+            let ring_norm =
+                ((tilt_x / 0.56) * (tilt_x / 0.56) + (tilt_y / 0.145) * (tilt_y / 0.145)).sqrt();
+            let in_ring = ring_norm > 0.62 && ring_norm < 1.05;
+            let ring = if in_ring {
+                let ring_alpha =
+                    smoothstep(0.62, 0.72, ring_norm) * (1.0 - smoothstep(0.92, 1.05, ring_norm));
+                let ring_band = 0.80 + 0.20 * fast_sin(ring_norm * 24.0);
+                Some((
+                    ring_alpha,
+                    (0.86 * ring_band, 0.78 * ring_band, 0.64 * ring_band),
+                ))
+            } else {
+                None
+            };
+
+            if let Some((ring_alpha, ring_rgb)) = ring
+                && tilt_y < 0.0
+            {
+                rgb = lerp_rgb(rgb, ring_rgb, ring_alpha * 0.72);
+            }
+
+            let pd2 = pdx * pdx + pdy_sq;
+            if pd2 < (planet_r * 1.2) * (planet_r * 1.2) {
+                let dist = pd2.sqrt();
+                let mask = 1.0 - smoothstep(planet_r * 0.84, planet_r * 1.12, dist);
+                let nx = pdx / planet_r;
+                let ny = pdy / planet_r;
+                let bands = 0.5 + 0.5 * fast_sin(tilt_y * 22.0 + 0.6 * fast_sin(tilt_x * 6.0));
+                let lit = smoothstep(-0.55, 0.85, -nx * 0.76 - ny * 0.42);
+                let base_planet = lerp_rgb((0.68, 0.38, 0.24), (0.94, 0.76, 0.52), bands);
+                let shade = 0.22 + 0.88 * lit;
+                let shaded = (
+                    base_planet.0 * shade,
+                    base_planet.1 * shade,
+                    base_planet.2 * shade,
+                );
+                rgb = lerp_rgb(rgb, shaded, mask);
+            }
+
+            if let Some((ring_alpha, ring_rgb)) = ring
+                && tilt_y >= 0.0
+            {
+                rgb = lerp_rgb(rgb, ring_rgb, ring_alpha * 0.88);
+            }
+
+            row_r[x] = rgb.0;
+            row_g[x] = rgb.1;
+            row_b[x] = rgb.2;
+        }
+    }
+
+    if frame.comet.active && frame.comet.intensity > 0.01 {
+        let rel_y = v - frame.comet.head_y;
+        let tail_end_x = frame.comet.head_x - frame.comet.dir_x * frame.comet.tail_len;
+        let min_sx = frame.comet.head_x.min(tail_end_x)
+            - SPACE_COMET_TAIL_MARGIN.max(SPACE_COMET_HEAD_CUTOFF);
+        let max_sx = frame.comet.head_x.max(tail_end_x)
+            + SPACE_COMET_TAIL_MARGIN.max(SPACE_COMET_HEAD_CUTOFF);
+        let cols = sx_span_to_cols(min_sx, max_sx, width, frame.aspect);
+        for x in cols {
+            let rel_x = tables.sx[x] - frame.comet.head_x;
+            let along = -(rel_x * frame.comet.dir_x + rel_y * frame.comet.dir_y);
+            let perp = (-rel_x * frame.comet.dir_y + rel_y * frame.comet.dir_x).abs();
+            let mut rgb = (row_r[x], row_g[x], row_b[x]);
+
+            let head_d2 = rel_x * rel_x + rel_y * rel_y;
+            if head_d2 < SPACE_COMET_HEAD_CUTOFF * SPACE_COMET_HEAD_CUTOFF {
+                let head_glow = 1.0 / (1.0 + 260.0 * head_d2);
+                rgb = add_rgb(
+                    rgb,
+                    (1.00, 0.99, 0.96),
+                    head_glow * 1.35 * frame.comet.intensity,
+                );
+            }
+            if along >= 0.0 && along <= frame.comet.tail_len {
+                let tail_t = 1.0 - along / frame.comet.tail_len;
+                let width_at_t = 0.018 + 0.055 * tail_t;
+                if perp < width_at_t * 2.2 {
+                    let radial = 1.0 - smoothstep(0.0, width_at_t * 2.2, perp);
+                    let tail_weight = radial * tail_t * tail_t * 0.95 * frame.comet.intensity;
+                    rgb = add_rgb(rgb, frame.comet.tint, tail_weight);
+                }
+            }
+            row_r[x] = rgb.0;
+            row_g[x] = rgb.1;
+            row_b[x] = rgb.2;
+        }
+    }
+}
+
+/// Packs one float RGB row into RGBA8 (`bgra == false`) or BGRA8 (`bgra == true`) bytes.
+fn pack_rgb_row_u8(
+    row_r: &[f32; MAX_AMBIENT_WIDTH],
+    row_g: &[f32; MAX_AMBIENT_WIDTH],
+    row_b: &[f32; MAX_AMBIENT_WIDTH],
+    width: usize,
+    out_row: &mut [u8],
+    bgra: bool,
+    use_neon: bool,
+) {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    if use_neon {
+        neon::pack_rgb_row_u8_neon(row_r, row_g, row_b, width, out_row, bgra);
+        return;
+    }
+    let _ = use_neon;
+    for x in 0..width {
+        let off = x * BYTES_PER_PIXEL;
+        let r = channel_to_u8(row_r[x]);
+        let g = channel_to_u8(row_g[x]);
+        let b = channel_to_u8(row_b[x]);
+        if bgra {
+            out_row[off] = b;
+            out_row[off + 1] = g;
+            out_row[off + 2] = r;
+            out_row[off + 3] = OPAQUE_ALPHA;
+        } else {
+            out_row[off] = r;
+            out_row[off + 1] = g;
+            out_row[off + 2] = b;
+            out_row[off + 3] = OPAQUE_ALPHA;
+        }
+    }
+}
+
+/// Quantizes a normalized NV12 luma or chroma float in `[0.0, 1.0]` with round-to-nearest `u8`.
+#[inline]
+fn nv12_channel_to_u8(value: f32) -> u8 {
+    let clamped = value.clamp(0.0, 1.0);
+    (clamped * MAX_CHANNEL_F32 + NV12_ROUND_HALF) as u8
+}
+
+/// Converts one `2x2` RGB pixel pair into four Y bytes and one interleaved `[Cb, Cr]` pair using exact GPUI matrix inversion.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn pack_nv12_pair_scalar(
+    row0_r: &[f32; MAX_AMBIENT_WIDTH],
+    row0_g: &[f32; MAX_AMBIENT_WIDTH],
+    row0_b: &[f32; MAX_AMBIENT_WIDTH],
+    row1_r: &[f32; MAX_AMBIENT_WIDTH],
+    row1_g: &[f32; MAX_AMBIENT_WIDTH],
+    row1_b: &[f32; MAX_AMBIENT_WIDTH],
+    x: usize,
+    y0_row: &mut [u8],
+    y1_row: &mut [u8],
+    cbcr_row: &mut [u8],
+) {
+    let r00 = row0_r[x].clamp(0.0, 1.0);
+    let g00 = row0_g[x].clamp(0.0, 1.0);
+    let b00 = row0_b[x].clamp(0.0, 1.0);
+    let r01 = row0_r[x + 1].clamp(0.0, 1.0);
+    let g01 = row0_g[x + 1].clamp(0.0, 1.0);
+    let b01 = row0_b[x + 1].clamp(0.0, 1.0);
+    let r10 = row1_r[x].clamp(0.0, 1.0);
+    let g10 = row1_g[x].clamp(0.0, 1.0);
+    let b10 = row1_b[x].clamp(0.0, 1.0);
+    let r11 = row1_r[x + 1].clamp(0.0, 1.0);
+    let g11 = row1_g[x + 1].clamp(0.0, 1.0);
+    let b11 = row1_b[x + 1].clamp(0.0, 1.0);
+
+    y0_row[x] = nv12_channel_to_u8((NV12_Y_R * r00 + NV12_Y_G * g00) + NV12_Y_B * b00);
+    y0_row[x + 1] = nv12_channel_to_u8((NV12_Y_R * r01 + NV12_Y_G * g01) + NV12_Y_B * b01);
+    y1_row[x] = nv12_channel_to_u8((NV12_Y_R * r10 + NV12_Y_G * g10) + NV12_Y_B * b10);
+    y1_row[x + 1] = nv12_channel_to_u8((NV12_Y_R * r11 + NV12_Y_G * g11) + NV12_Y_B * b11);
+
+    let r_avg = ((r00 + r10) + (r01 + r11)) * NV12_QUAD_AVERAGE;
+    let g_avg = ((g00 + g10) + (g01 + g11)) * NV12_QUAD_AVERAGE;
+    let b_avg = ((b00 + b10) + (b01 + b11)) * NV12_QUAD_AVERAGE;
+
+    let cb = ((NV12_CB_R * r_avg + NV12_CB_G * g_avg) + NV12_CB_B * b_avg) + NV12_CHROMA_BIAS;
+    let cr = ((NV12_CR_R * r_avg + NV12_CR_G * g_avg) + NV12_CR_B * b_avg) + NV12_CHROMA_BIAS;
+    cbcr_row[x] = nv12_channel_to_u8(cb);
+    cbcr_row[x + 1] = nv12_channel_to_u8(cr);
+}
+
+/// Converts a pair of synthesized RGB float rows into full-range `420f` Y and interleaved CbCr rows.
+#[allow(clippy::too_many_arguments)]
+fn pack_nv12_row_pair(
+    row0_r: &[f32; MAX_AMBIENT_WIDTH],
+    row0_g: &[f32; MAX_AMBIENT_WIDTH],
+    row0_b: &[f32; MAX_AMBIENT_WIDTH],
+    row1_r: &[f32; MAX_AMBIENT_WIDTH],
+    row1_g: &[f32; MAX_AMBIENT_WIDTH],
+    row1_b: &[f32; MAX_AMBIENT_WIDTH],
+    width: usize,
+    y0_row: &mut [u8],
+    y1_row: &mut [u8],
+    cbcr_row: &mut [u8],
+    use_neon: bool,
+) {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    if use_neon {
+        neon::pack_nv12_row_pair_neon(
+            row0_r, row0_g, row0_b, row1_r, row1_g, row1_b, width, y0_row, y1_row, cbcr_row,
+        );
+        return;
+    }
+    let _ = use_neon;
+    let mut x = 0usize;
+    while x + 2 <= width {
+        pack_nv12_pair_scalar(
+            row0_r, row0_g, row0_b, row1_r, row1_g, row1_b, x, y0_row, y1_row, cbcr_row,
+        );
+        x += 2;
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+mod neon {
+    use std::arch::aarch64::{
+        float32x4_t, uint8x8_t, uint8x8x4_t, uint32x4_t, vabsq_f32, vaddq_f32, vcombine_u16,
+        vcvtq_u32_f32, vdivq_f32, vdup_n_u8, vdup_n_u16, vdupq_n_f32, vget_lane_u32,
+        vgetq_lane_u32, vld1q_f32, vmaxq_f32, vminq_f32, vmovn_u16, vmovn_u32, vmulq_f32,
+        vpaddq_f32, vreinterpret_u32_u8, vrndmq_f32, vsqrtq_f32, vst1q_f32, vst4_u8, vsubq_f32,
+    };
+
+    use super::{
+        AquariumTables, AuroraTables, BYTES_PER_PIXEL, HALF_PI, INV_TAU, LavaTables,
+        MAX_AMBIENT_WIDTH, MAX_CHANNEL_F32, MoireTables, NV12_CB_B, NV12_CB_G, NV12_CB_R,
+        NV12_CHROMA_BIAS, NV12_CR_B, NV12_CR_G, NV12_CR_R, NV12_QUAD_AVERAGE, NV12_ROUND_HALF,
+        NV12_Y_B, NV12_Y_G, NV12_Y_R, OPAQUE_ALPHA, PI, PlasmaTables, SIN_B, SIN_C, SIN_P,
+        SpaceTables, TAU, WIDE_BAR_ASPECT, channel_to_u8, fast_cos, fast_sin,
+        pack_nv12_pair_scalar,
+    };
+
+    /// Number of `f32` pixels evaluated simultaneously per ARM64 NEON `float32x4_t` vector.
+    const VEC_LANES: usize = 4;
+    /// Number of pixels packed per single `vst4_u8` interleaved 4-channel store.
+    const PACK_LANES: usize = 8;
+    /// Column index offsets `[0.5, 1.5, 2.5, 3.5]` added to base column `x` for pixel-center `u`.
+    const LANE_OFFSETS: [f32; VEC_LANES] = [0.5, 1.5, 2.5, 3.5];
+
+    /// Evaluates `fast_sin` across 4 `f32` lanes using IEEE-754 exact ops (no FMA contraction) for 0-ULP scalar parity.
+    ///
+    /// # Safety
+    /// Requires `aarch64` with NEON (guaranteed by module `cfg`). Operates exclusively on register values.
+    #[inline(always)]
+    unsafe fn fast_sin_v4(x: float32x4_t) -> float32x4_t {
+        unsafe {
+            let wrapped_turns = vmulq_f32(x, vdupq_n_f32(INV_TAU));
+            let centered_turns = vsubq_f32(
+                wrapped_turns,
+                vrndmq_f32(vaddq_f32(wrapped_turns, vdupq_n_f32(0.5))),
+            );
+            let angle = vmulq_f32(centered_turns, vdupq_n_f32(TAU));
+            let term1 = vmulq_f32(vdupq_n_f32(SIN_B), angle);
+            let term2 = vmulq_f32(vmulq_f32(vdupq_n_f32(SIN_C), angle), vabsq_f32(angle));
+            let rough = vaddq_f32(term1, term2);
+            let rough_sq = vmulq_f32(rough, vabsq_f32(rough));
+            let diff = vsubq_f32(rough_sq, rough);
+            vaddq_f32(vmulq_f32(vdupq_n_f32(SIN_P), diff), rough)
+        }
+    }
+
+    /// Evaluates `fast_cos` across 4 `f32` lanes as `fast_sin_v4(x + HALF_PI)` for 0-ULP scalar parity.
+    ///
+    /// # Safety
+    /// Requires `aarch64` with NEON (guaranteed by module `cfg`). Operates exclusively on register values.
+    #[inline(always)]
+    unsafe fn fast_cos_v4(x: float32x4_t) -> float32x4_t {
+        unsafe { fast_sin_v4(vaddq_f32(x, vdupq_n_f32(HALF_PI))) }
+    }
+
+    /// Clamps 4 `f32` values into `[0.0, 1.0]` identically to `f32::clamp(0.0, 1.0)` for finite shader outputs.
+    ///
+    /// # Safety
+    /// Requires `aarch64` with NEON (guaranteed by module `cfg`).
+    #[inline(always)]
+    unsafe fn clamp_unit_v4(val: float32x4_t, zero: float32x4_t, one: float32x4_t) -> float32x4_t {
+        unsafe { vminq_f32(vmaxq_f32(val, zero), one) }
+    }
+
+    /// Quantizes 4 `f32` channels in `[0.0, 1.0]` to `u32` bytes (`0..=255`) with truncation matching `channel_to_u8`.
+    ///
+    /// # Safety
+    /// Requires `aarch64` with NEON (guaranteed by module `cfg`).
+    #[inline(always)]
+    unsafe fn channel_to_u32_v4(
+        val: float32x4_t,
+        zero: float32x4_t,
+        one: float32x4_t,
+        max_ch: float32x4_t,
+    ) -> uint32x4_t {
+        unsafe {
+            let clamped = clamp_unit_v4(val, zero, one);
+            vcvtq_u32_f32(vmulq_f32(clamped, max_ch))
+        }
+    }
+
+    /// Quantizes 4 normalized NV12 channels with `+ 0.5` rounding into 4 packed little-endian `u8` bytes.
+    ///
+    /// # Safety
+    /// Requires `aarch64` with NEON (guaranteed by module `cfg`).
+    #[inline(always)]
+    unsafe fn nv12_to_u32_bytes(
+        val: float32x4_t,
+        zero: float32x4_t,
+        one: float32x4_t,
+        max_ch: float32x4_t,
+        round_half: float32x4_t,
+    ) -> [u8; 4] {
+        unsafe {
+            let clamped = clamp_unit_v4(val, zero, one);
+            let quantized = vcvtq_u32_f32(vaddq_f32(vmulq_f32(clamped, max_ch), round_half));
+            let narrowed16 = vcombine_u16(vmovn_u32(quantized), vdup_n_u16(0));
+            let narrowed8 = vmovn_u16(narrowed16);
+            vget_lane_u32::<0>(vreinterpret_u32_u8(narrowed8)).to_ne_bytes()
+        }
+    }
+
+    /// Populates Aurora Drift's column tables 4 columns at a time using NEON `fast_sin_v4`/`fast_cos_v4`.
+    ///
+    /// # Safety
+    /// Internal `unsafe` pointer ops stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
+    pub(super) fn populate_aurora_tables_neon(tables: &mut AuroraTables, width: usize, t: f32) {
+        let width_f32 = width as f32;
+        let t_070 = t * 0.70;
+        let t_045 = t * 0.45;
+        let t_055 = t * 0.55;
+        let t_035 = t * 0.35;
+        let t_040 = t * 0.40;
+        let t_030 = t * 0.30;
+
+        let mut x = 0usize;
+        unsafe {
+            let offsets = vld1q_f32(LANE_OFFSETS.as_ptr());
+            let w_vec = vdupq_n_f32(width_f32);
+            let c_050 = vdupq_n_f32(0.50);
+            let c_052 = vdupq_n_f32(0.52);
+            let c_048 = vdupq_n_f32(0.48);
+            let c_024 = vdupq_n_f32(0.24);
+            let c_012 = vdupq_n_f32(0.12);
+            let c_022 = vdupq_n_f32(0.22);
+            let c_010 = vdupq_n_f32(0.10);
+            let c_020 = vdupq_n_f32(0.20);
+            let c_48 = vdupq_n_f32(4.8);
+            let c_92 = vdupq_n_f32(9.2);
+            let c_36 = vdupq_n_f32(3.6);
+            let c_75 = vdupq_n_f32(7.5);
+            let c_54 = vdupq_n_f32(5.4);
+            let c_30 = vdupq_n_f32(3.0);
+            let c_19 = vdupq_n_f32(1.9);
+            let c_37 = vdupq_n_f32(3.7);
+            let vt_070 = vdupq_n_f32(t_070);
+            let vt_045 = vdupq_n_f32(t_045);
+            let vt_055 = vdupq_n_f32(t_055);
+            let vt_035 = vdupq_n_f32(t_035);
+            let vt_040 = vdupq_n_f32(t_040);
+            let vt_030 = vdupq_n_f32(t_030);
+
+            while x + VEC_LANES <= width {
+                let u = vdivq_f32(vaddq_f32(vdupq_n_f32(x as f32), offsets), w_vec);
+                let s1a = fast_sin_v4(vaddq_f32(vmulq_f32(u, c_48), vt_070));
+                let s1b = fast_sin_v4(vsubq_f32(vmulq_f32(u, c_92), vt_045));
+                let w1 = vaddq_f32(
+                    vaddq_f32(c_050, vmulq_f32(c_024, s1a)),
+                    vmulq_f32(c_012, s1b),
+                );
+
+                let s2a = fast_sin_v4(vaddq_f32(vsubq_f32(vmulq_f32(u, c_36), vt_055), c_19));
+                let c2b = fast_cos_v4(vaddq_f32(vmulq_f32(u, c_75), vt_035));
+                let w2 = vaddq_f32(
+                    vaddq_f32(c_052, vmulq_f32(c_022, s2a)),
+                    vmulq_f32(c_010, c2b),
+                );
+
+                let c3 = fast_cos_v4(vaddq_f32(vaddq_f32(vmulq_f32(u, c_54), vt_040), c_37));
+                let w3 = vaddq_f32(c_048, vmulq_f32(c_020, c3));
+
+                let sh = vaddq_f32(
+                    c_050,
+                    vmulq_f32(c_050, fast_sin_v4(vaddq_f32(vmulq_f32(u, c_30), vt_030))),
+                );
+
+                vst1q_f32(tables.w1.as_mut_ptr().add(x), w1);
+                vst1q_f32(tables.w2.as_mut_ptr().add(x), w2);
+                vst1q_f32(tables.w3.as_mut_ptr().add(x), w3);
+                vst1q_f32(tables.shimmer.as_mut_ptr().add(x), sh);
+                x += VEC_LANES;
+            }
+        }
+        while x < width {
+            let u = (x as f32 + 0.5) / width_f32;
+            tables.w1[x] =
+                0.50 + 0.24 * fast_sin(u * 4.8 + t_070) + 0.12 * fast_sin(u * 9.2 - t_045);
+            tables.w2[x] =
+                0.52 + 0.22 * fast_sin(u * 3.6 - t_055 + 1.9) + 0.10 * fast_cos(u * 7.5 + t_035);
+            tables.w3[x] = 0.48 + 0.20 * fast_cos(u * 5.4 + t_040 + 3.7);
+            tables.shimmer[x] = 0.5 + 0.5 * fast_sin(u * 3.0 + t_030);
+            x += 1;
+        }
+    }
+
+    /// Populates Liquid Plasma's column tables 4 columns at a time using NEON `fast_sin_v4`.
+    ///
+    /// # Safety
+    /// Internal `unsafe` pointer ops stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
+    pub(super) fn populate_plasma_tables_neon(tables: &mut PlasmaTables, width: usize, t: f32) {
+        let width_f32 = width as f32;
+        let t_065 = t * 0.65;
+        let t_030 = t * 0.30;
+
+        let mut x = 0usize;
+        unsafe {
+            let offsets = vld1q_f32(LANE_OFFSETS.as_ptr());
+            let w_vec = vdupq_n_f32(width_f32);
+            let wide = vdupq_n_f32(WIDE_BAR_ASPECT);
+            let c_115 = vdupq_n_f32(1.15);
+            let c_060 = vdupq_n_f32(0.60);
+            let c_070 = vdupq_n_f32(0.7);
+            let c_080 = vdupq_n_f32(0.80);
+            let c_225 = vdupq_n_f32(2.25);
+            let vt_065 = vdupq_n_f32(t_065);
+            let vt_030 = vdupq_n_f32(t_030);
+
+            while x + VEC_LANES <= width {
+                let u = vdivq_f32(vaddq_f32(vdupq_n_f32(x as f32), offsets), w_vec);
+                let ax = vmulq_f32(u, wide);
+                let p1 = fast_sin_v4(vaddq_f32(vmulq_f32(ax, c_115), vt_065));
+                let p2_x = vmulq_f32(c_070, fast_sin_v4(vaddq_f32(vmulq_f32(ax, c_060), vt_030)));
+                let ax_080 = vmulq_f32(ax, c_080);
+                let dx = vsubq_f32(ax, c_225);
+                let dx_sq = vmulq_f32(dx, dx);
+
+                vst1q_f32(tables.p1.as_mut_ptr().add(x), p1);
+                vst1q_f32(tables.p2_x.as_mut_ptr().add(x), p2_x);
+                vst1q_f32(tables.ax_080.as_mut_ptr().add(x), ax_080);
+                vst1q_f32(tables.dx_sq.as_mut_ptr().add(x), dx_sq);
+                x += VEC_LANES;
+            }
+        }
+        while x < width {
+            let ax = ((x as f32 + 0.5) / width_f32) * WIDE_BAR_ASPECT;
+            tables.p1[x] = fast_sin(ax * 1.15 + t_065);
+            tables.p2_x[x] = 0.7 * fast_sin(ax * 0.60 + t_030);
+            tables.ax_080[x] = ax * 0.80;
+            let dx = ax - 2.25;
+            tables.dx_sq[x] = dx * dx;
+            x += 1;
+        }
+    }
+
+    /// Synthesizes one row of Aurora Drift pixels 4 wide in ARM64 NEON with 0-ULP scalar parity.
+    ///
+    /// # Safety
+    /// Internal `unsafe` loads/stores stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
+    pub(super) fn synthesize_aurora_row_neon(
+        tables: &AuroraTables,
+        v: f32,
+        width: usize,
+        row_r: &mut [f32; MAX_AMBIENT_WIDTH],
+        row_g: &mut [f32; MAX_AMBIENT_WIDTH],
+        row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    ) {
+        let mut x = 0usize;
+        unsafe {
+            let vv = vdupq_n_f32(v);
+            let one = vdupq_n_f32(1.0);
+            let c_28 = vdupq_n_f32(28.0);
+            let c_24 = vdupq_n_f32(24.0);
+            let c_32 = vdupq_n_f32(32.0);
+            let c_004 = vdupq_n_f32(0.04);
+            let c_010 = vdupq_n_f32(0.10);
+            let c_036 = vdupq_n_f32(0.36);
+            let c_042 = vdupq_n_f32(0.42);
+            let c_040 = vdupq_n_f32(0.4);
+            let c_006 = vdupq_n_f32(0.06);
+            let c_058 = vdupq_n_f32(0.58);
+            let c_034 = vdupq_n_f32(0.34);
+            let c_014 = vdupq_n_f32(0.14);
+            let c_011 = vdupq_n_f32(0.11);
+            let c_056 = vdupq_n_f32(0.56);
+            let c_048 = vdupq_n_f32(0.48);
+
+            while x + VEC_LANES <= width {
+                let d1 = vsubq_f32(vv, vld1q_f32(tables.w1.as_ptr().add(x)));
+                let d2 = vsubq_f32(vv, vld1q_f32(tables.w2.as_ptr().add(x)));
+                let d3 = vsubq_f32(vv, vld1q_f32(tables.w3.as_ptr().add(x)));
+                let shimmer = vld1q_f32(tables.shimmer.as_ptr().add(x));
+
+                let g1 = vdivq_f32(one, vaddq_f32(one, vmulq_f32(vmulq_f32(c_28, d1), d1)));
+                let g2 = vdivq_f32(one, vaddq_f32(one, vmulq_f32(vmulq_f32(c_24, d2), d2)));
+                let g3 = vdivq_f32(one, vaddq_f32(one, vmulq_f32(vmulq_f32(c_32, d3), d3)));
+
+                let r = vaddq_f32(
+                    vaddq_f32(
+                        vaddq_f32(c_004, vmulq_f32(c_010, g1)),
+                        vmulq_f32(vmulq_f32(c_036, g2), shimmer),
+                    ),
+                    vmulq_f32(
+                        vmulq_f32(c_042, g3),
+                        vsubq_f32(one, vmulq_f32(c_040, shimmer)),
+                    ),
+                );
+                let g = vaddq_f32(
+                    vaddq_f32(vaddq_f32(c_006, vmulq_f32(c_058, g1)), vmulq_f32(c_034, g2)),
+                    vmulq_f32(c_014, g3),
+                );
+                let b = vaddq_f32(
+                    vaddq_f32(vaddq_f32(c_011, vmulq_f32(c_042, g1)), vmulq_f32(c_056, g2)),
+                    vmulq_f32(c_048, g3),
+                );
+
+                vst1q_f32(row_r.as_mut_ptr().add(x), r);
+                vst1q_f32(row_g.as_mut_ptr().add(x), g);
+                vst1q_f32(row_b.as_mut_ptr().add(x), b);
+                x += VEC_LANES;
+            }
+        }
+        while x < width {
+            let d1 = v - tables.w1[x];
+            let d2 = v - tables.w2[x];
+            let d3 = v - tables.w3[x];
+            let g1 = 1.0 / (1.0 + 28.0 * d1 * d1);
+            let g2 = 1.0 / (1.0 + 24.0 * d2 * d2);
+            let g3 = 1.0 / (1.0 + 32.0 * d3 * d3);
+            let shimmer = tables.shimmer[x];
+            row_r[x] = 0.04 + 0.10 * g1 + 0.36 * g2 * shimmer + 0.42 * g3 * (1.0 - 0.4 * shimmer);
+            row_g[x] = 0.06 + 0.58 * g1 + 0.34 * g2 + 0.14 * g3;
+            row_b[x] = 0.11 + 0.42 * g1 + 0.56 * g2 + 0.48 * g3;
+            x += 1;
+        }
+    }
+
+    /// Synthesizes one row of Liquid Plasma pixels 4 wide in ARM64 NEON with 0-ULP scalar parity.
+    ///
+    /// # Safety
+    /// Internal `unsafe` loads/stores stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
+    pub(super) fn synthesize_plasma_row_neon(
+        tables: &PlasmaTables,
+        v: f32,
+        width: usize,
+        row_r: &mut [f32; MAX_AMBIENT_WIDTH],
+        row_g: &mut [f32; MAX_AMBIENT_WIDTH],
+        row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    ) {
+        let p2_v = v * 3.2 - tables.t_052;
+        let v_180 = v * 1.80;
+        let dy = v * 2.20 - 1.10;
+        let dy_sq = dy * dy;
+
+        let mut x = 0usize;
+        unsafe {
+            let vp2_v = vdupq_n_f32(p2_v);
+            let vv_180 = vdupq_n_f32(v_180);
+            let vt_042 = vdupq_n_f32(tables.t_042);
+            let vdy_sq = vdupq_n_f32(dy_sq);
+            let c_240 = vdupq_n_f32(2.40);
+            let vt_060 = vdupq_n_f32(tables.t_060);
+            let c_025 = vdupq_n_f32(0.25);
+            let vpi = vdupq_n_f32(PI);
+            let c_026 = vdupq_n_f32(0.26);
+            let c_028 = vdupq_n_f32(0.28);
+            let c_042 = vdupq_n_f32(0.42);
+            let c_030 = vdupq_n_f32(0.30);
+            let off_r = vdupq_n_f32(0.40);
+            let off_g = vdupq_n_f32(2.35);
+            let off_b = vdupq_n_f32(4.10);
+
+            while x + VEC_LANES <= width {
+                let p1 = vld1q_f32(tables.p1.as_ptr().add(x));
+                let p2 = fast_sin_v4(vaddq_f32(vp2_v, vld1q_f32(tables.p2_x.as_ptr().add(x))));
+                let p3 = fast_sin_v4(vaddq_f32(
+                    vaddq_f32(vld1q_f32(tables.ax_080.as_ptr().add(x)), vv_180),
+                    vt_042,
+                ));
+                let dist = vsqrtq_f32(vaddq_f32(vld1q_f32(tables.dx_sq.as_ptr().add(x)), vdy_sq));
+                let p4 = fast_sin_v4(vsubq_f32(vmulq_f32(dist, c_240), vt_060));
+                let field = vmulq_f32(vaddq_f32(vaddq_f32(vaddq_f32(p1, p2), p3), p4), c_025);
+                let angle = vmulq_f32(field, vpi);
+
+                let r = vaddq_f32(
+                    c_026,
+                    vmulq_f32(c_026, fast_sin_v4(vaddq_f32(angle, off_r))),
+                );
+                let g = vaddq_f32(
+                    c_028,
+                    vmulq_f32(c_026, fast_sin_v4(vaddq_f32(angle, off_g))),
+                );
+                let b = vaddq_f32(
+                    c_042,
+                    vmulq_f32(c_030, fast_sin_v4(vaddq_f32(angle, off_b))),
+                );
+
+                vst1q_f32(row_r.as_mut_ptr().add(x), r);
+                vst1q_f32(row_g.as_mut_ptr().add(x), g);
+                vst1q_f32(row_b.as_mut_ptr().add(x), b);
+                x += VEC_LANES;
+            }
+        }
+        while x < width {
+            let p1 = tables.p1[x];
+            let p2 = fast_sin(p2_v + tables.p2_x[x]);
+            let p3 = fast_sin((tables.ax_080[x] + v_180) + tables.t_042);
+            let p4 = fast_sin((tables.dx_sq[x] + dy_sq).sqrt() * 2.40 - tables.t_060);
+            let field = (p1 + p2 + p3 + p4) * 0.25;
+            let angle = field * PI;
+            row_r[x] = 0.26 + 0.26 * fast_sin(angle + 0.40);
+            row_g[x] = 0.28 + 0.26 * fast_sin(angle + 2.35);
+            row_b[x] = 0.42 + 0.30 * fast_sin(angle + 4.10);
+            x += 1;
+        }
+    }
+
+    /// Synthesizes one row of Breathing Moiré pixels 4 wide in ARM64 NEON with 0-ULP scalar parity.
+    ///
+    /// # Safety
+    /// Internal `unsafe` loads/stores stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
+    pub(super) fn synthesize_moire_row_neon(
+        tables: &MoireTables,
+        v: f32,
+        width: usize,
+        row_r: &mut [f32; MAX_AMBIENT_WIDTH],
+        row_g: &mut [f32; MAX_AMBIENT_WIDTH],
+        row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    ) {
+        let dy1 = (v - tables.cy1) * 1.6;
+        let dy1_sq = dy1 * dy1;
+        let dy2 = (v - tables.cy2) * 1.6;
+        let dy2_sq = dy2 * dy2;
+        let v_35 = v * 3.5;
+        let breath = tables.breath;
+
+        let mut x = 0usize;
+        unsafe {
+            let vdy1_sq = vdupq_n_f32(dy1_sq);
+            let vdy2_sq = vdupq_n_f32(dy2_sq);
+            let vv_35 = vdupq_n_f32(v_35);
+            let vbreath = vdupq_n_f32(breath);
+            let c_11 = vdupq_n_f32(11.0);
+            let vt_085 = vdupq_n_f32(tables.t_085);
+            let vt_075 = vdupq_n_f32(tables.t_075);
+            let vt_040 = vdupq_n_f32(tables.t_040);
+            let vt_035 = vdupq_n_f32(tables.t_035);
+            let c_05 = vdupq_n_f32(0.5);
+            let c_045 = vdupq_n_f32(0.45);
+            let c_035 = vdupq_n_f32(0.35);
+            let c_020 = vdupq_n_f32(0.20);
+            let c_006 = vdupq_n_f32(0.06);
+            let c_022 = vdupq_n_f32(0.22);
+            let c_024 = vdupq_n_f32(0.24);
+            let c_010 = vdupq_n_f32(0.10);
+            let c_040 = vdupq_n_f32(0.40);
+            let c_028 = vdupq_n_f32(0.28);
+            let c_018 = vdupq_n_f32(0.18);
+            let c_046 = vdupq_n_f32(0.46);
+            let c_026 = vdupq_n_f32(0.26);
+
+            while x + VEC_LANES <= width {
+                let d1 = vsqrtq_f32(vaddq_f32(vld1q_f32(tables.dx1_sq.as_ptr().add(x)), vdy1_sq));
+                let d2 = vsqrtq_f32(vaddq_f32(vld1q_f32(tables.dx2_sq.as_ptr().add(x)), vdy2_sq));
+                let r1 = fast_sin_v4(vsubq_f32(vmulq_f32(vmulq_f32(d1, c_11), vbreath), vt_085));
+                let r2 = fast_sin_v4(vaddq_f32(vmulq_f32(vmulq_f32(d2, c_11), vbreath), vt_075));
+                let ax_35 = vld1q_f32(tables.ax_35.as_ptr().add(x));
+                let lat1 = fast_sin_v4(vaddq_f32(
+                    vmulq_f32(vaddq_f32(ax_35, vv_35), vbreath),
+                    vt_040,
+                ));
+                let lat2 = fast_sin_v4(vsubq_f32(
+                    vmulq_f32(vsubq_f32(ax_35, vv_35), vbreath),
+                    vt_035,
+                ));
+                let lat = vmulq_f32(lat1, lat2);
+
+                let inner = vaddq_f32(
+                    vaddq_f32(
+                        vmulq_f32(vmulq_f32(c_045, r1), r2),
+                        vmulq_f32(c_035, vmulq_f32(vaddq_f32(r1, r2), c_05)),
+                    ),
+                    vmulq_f32(c_020, lat),
+                );
+                let moire = vaddq_f32(c_05, vmulq_f32(c_05, inner));
+                let glow = vmulq_f32(moire, moire);
+
+                let r = vaddq_f32(
+                    vaddq_f32(c_006, vmulq_f32(c_022, moire)),
+                    vmulq_f32(c_024, glow),
+                );
+                let g = vaddq_f32(
+                    vaddq_f32(c_010, vmulq_f32(c_040, moire)),
+                    vmulq_f32(c_028, glow),
+                );
+                let b = vaddq_f32(
+                    vaddq_f32(c_018, vmulq_f32(c_046, moire)),
+                    vmulq_f32(c_026, glow),
+                );
+
+                vst1q_f32(row_r.as_mut_ptr().add(x), r);
+                vst1q_f32(row_g.as_mut_ptr().add(x), g);
+                vst1q_f32(row_b.as_mut_ptr().add(x), b);
+                x += VEC_LANES;
+            }
+        }
+        while x < width {
+            let d1 = (tables.dx1_sq[x] + dy1_sq).sqrt();
+            let d2 = (tables.dx2_sq[x] + dy2_sq).sqrt();
+            let r1 = fast_sin(d1 * 11.0 * breath - tables.t_085);
+            let r2 = fast_sin(d2 * 11.0 * breath + tables.t_075);
+            let ax_35 = tables.ax_35[x];
+            let lat = fast_sin((ax_35 + v_35) * breath + tables.t_040)
+                * fast_sin((ax_35 - v_35) * breath - tables.t_035);
+            let moire = 0.5 + 0.5 * (0.45 * r1 * r2 + 0.35 * ((r1 + r2) * 0.5) + 0.20 * lat);
+            let glow = moire * moire;
+            row_r[x] = 0.06 + 0.22 * moire + 0.24 * glow;
+            row_g[x] = 0.10 + 0.40 * moire + 0.28 * glow;
+            row_b[x] = 0.18 + 0.46 * moire + 0.26 * glow;
+            x += 1;
+        }
+    }
+
+    /// Synthesizes one row of Lava Flow pixels 4 wide in ARM64 NEON with 0-ULP scalar parity.
+    ///
+    /// # Safety
+    /// Internal `unsafe` loads/stores stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
+    pub(super) fn synthesize_lava_row_neon(
+        tables: &LavaTables,
+        v: f32,
+        width: usize,
+        row_r: &mut [f32; MAX_AMBIENT_WIDTH],
+        row_g: &mut [f32; MAX_AMBIENT_WIDTH],
+        row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    ) {
+        let dy0 = v - tables.b0y;
+        let dy1 = v - tables.b1y;
+        let dy2 = v - tables.b2y;
+        let dy3 = v - tables.b3y;
+        let dy0_sq = dy0 * dy0;
+        let dy1_sq = dy1 * dy1;
+        let dy2_sq = dy2 * dy2;
+        let dy3_sq = dy3 * dy3;
+
+        let mut x = 0usize;
+        unsafe {
+            let zero = vdupq_n_f32(0.0);
+            let one = vdupq_n_f32(1.0);
+            let vdy0_sq = vdupq_n_f32(dy0_sq);
+            let vdy1_sq = vdupq_n_f32(dy1_sq);
+            let vdy2_sq = vdupq_n_f32(dy2_sq);
+            let vdy3_sq = vdupq_n_f32(dy3_sq);
+            let c_0045 = vdupq_n_f32(0.045);
+            let c_013 = vdupq_n_f32(0.13);
+            let c_015 = vdupq_n_f32(0.15);
+            let c_014 = vdupq_n_f32(0.14);
+            let c_012 = vdupq_n_f32(0.12);
+            let c_055 = vdupq_n_f32(0.55);
+            let c_058 = vdupq_n_f32(0.58);
+            let c_155 = vdupq_n_f32(1.55);
+            let c_075 = vdupq_n_f32(0.75);
+            let c_008 = vdupq_n_f32(0.08);
+            let c_068 = vdupq_n_f32(0.68);
+            let c_022 = vdupq_n_f32(0.22);
+            let c_004 = vdupq_n_f32(0.04);
+            let c_052 = vdupq_n_f32(0.52);
+            let c_028 = vdupq_n_f32(0.28);
+            let c_065 = vdupq_n_f32(0.65);
+
+            while x + VEC_LANES <= width {
+                let f0 = vdivq_f32(
+                    c_013,
+                    vaddq_f32(
+                        vaddq_f32(vld1q_f32(tables.dx0_sq.as_ptr().add(x)), vdy0_sq),
+                        c_0045,
+                    ),
+                );
+                let f1 = vdivq_f32(
+                    c_015,
+                    vaddq_f32(
+                        vaddq_f32(vld1q_f32(tables.dx1_sq.as_ptr().add(x)), vdy1_sq),
+                        c_0045,
+                    ),
+                );
+                let f2 = vdivq_f32(
+                    c_014,
+                    vaddq_f32(
+                        vaddq_f32(vld1q_f32(tables.dx2_sq.as_ptr().add(x)), vdy2_sq),
+                        c_0045,
+                    ),
+                );
+                let f3 = vdivq_f32(
+                    c_012,
+                    vaddq_f32(
+                        vaddq_f32(vld1q_f32(tables.dx3_sq.as_ptr().add(x)), vdy3_sq),
+                        c_0045,
+                    ),
+                );
+                let field = vaddq_f32(vaddq_f32(vaddq_f32(f0, f1), f2), f3);
+                let heat = clamp_unit_v4(vmulq_f32(vsubq_f32(field, c_055), c_058), zero, one);
+                let core = clamp_unit_v4(vmulq_f32(vsubq_f32(field, c_155), c_075), zero, one);
+
+                let r = vaddq_f32(
+                    vaddq_f32(c_008, vmulq_f32(c_068, heat)),
+                    vmulq_f32(c_022, core),
+                );
+                let g = vaddq_f32(
+                    vaddq_f32(c_004, vmulq_f32(vmulq_f32(c_022, heat), heat)),
+                    vmulq_f32(c_052, core),
+                );
+                let b = vaddq_f32(
+                    vaddq_f32(
+                        c_012,
+                        vmulq_f32(
+                            vmulq_f32(c_028, heat),
+                            vsubq_f32(one, vmulq_f32(c_065, core)),
+                        ),
+                    ),
+                    vmulq_f32(c_014, core),
+                );
+
+                vst1q_f32(row_r.as_mut_ptr().add(x), r);
+                vst1q_f32(row_g.as_mut_ptr().add(x), g);
+                vst1q_f32(row_b.as_mut_ptr().add(x), b);
+                x += VEC_LANES;
+            }
+        }
+        while x < width {
+            let f0 = 0.13 / ((tables.dx0_sq[x] + dy0_sq) + 0.045);
+            let f1 = 0.15 / ((tables.dx1_sq[x] + dy1_sq) + 0.045);
+            let f2 = 0.14 / ((tables.dx2_sq[x] + dy2_sq) + 0.045);
+            let f3 = 0.12 / ((tables.dx3_sq[x] + dy3_sq) + 0.045);
+            let field = f0 + f1 + f2 + f3;
+            let heat = ((field - 0.55) * 0.58).clamp(0.0, 1.0);
+            let core = ((field - 1.55) * 0.75).clamp(0.0, 1.0);
+            row_r[x] = 0.08 + 0.68 * heat + 0.22 * core;
+            row_g[x] = 0.04 + 0.22 * heat * heat + 0.52 * core;
+            row_b[x] = 0.12 + 0.28 * heat * (1.0 - 0.65 * core) + 0.14 * core;
+            x += 1;
+        }
+    }
+
+    /// Synthesizes one row of Aquarium water + caustic ridges 4 wide in ARM64 NEON with 0-ULP scalar parity.
+    ///
+    /// # Safety
+    /// Internal `unsafe` loads/stores stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn synthesize_aquarium_water_row_neon(
+        tables: &AquariumTables,
+        depth: f32,
+        base_water: (f32, f32, f32),
+        surface_fade: f32,
+        width: usize,
+        row_r: &mut [f32; MAX_AMBIENT_WIDTH],
+        row_g: &mut [f32; MAX_AMBIENT_WIDTH],
+        row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    ) {
+        let depth_24 = depth * 2.4;
+        let depth_18 = depth * 1.8;
+
+        let mut x = 0usize;
+        unsafe {
+            let zero = vdupq_n_f32(0.0);
+            let c_05 = vdupq_n_f32(0.5);
+            let vdepth_24 = vdupq_n_f32(depth_24);
+            let vdepth_18 = vdupq_n_f32(depth_18);
+            let vfade = vdupq_n_f32(surface_fade);
+            let c_085 = vdupq_n_f32(0.85);
+            let base_r = vdupq_n_f32(base_water.0);
+            let base_g = vdupq_n_f32(base_water.1);
+            let base_b = vdupq_n_f32(base_water.2);
+            let glow_r = vdupq_n_f32(0.14);
+            let glow_g = vdupq_n_f32(0.42);
+            let glow_b = vdupq_n_f32(0.48);
+
+            while x + VEC_LANES <= width {
+                let ca = fast_sin_v4(vaddq_f32(
+                    vld1q_f32(tables.caustic_a_base.as_ptr().add(x)),
+                    vdepth_24,
+                ));
+                let cb = fast_sin_v4(vsubq_f32(
+                    vld1q_f32(tables.caustic_b_base.as_ptr().add(x)),
+                    vdepth_18,
+                ));
+                let c = vaddq_f32(c_05, vmulq_f32(vmulq_f32(c_05, ca), cb));
+                let ridge = vmulq_f32(vmulq_f32(c, c), c);
+                let weight = vmaxq_f32(vmulq_f32(vmulq_f32(ridge, vfade), c_085), zero);
+
+                vst1q_f32(
+                    row_r.as_mut_ptr().add(x),
+                    vaddq_f32(base_r, vmulq_f32(glow_r, weight)),
+                );
+                vst1q_f32(
+                    row_g.as_mut_ptr().add(x),
+                    vaddq_f32(base_g, vmulq_f32(glow_g, weight)),
+                );
+                vst1q_f32(
+                    row_b.as_mut_ptr().add(x),
+                    vaddq_f32(base_b, vmulq_f32(glow_b, weight)),
+                );
+                x += VEC_LANES;
+            }
+        }
+        while x < width {
+            let ca = fast_sin(tables.caustic_a_base[x] + depth_24);
+            let cb = fast_sin(tables.caustic_b_base[x] - depth_18);
+            let c = 0.5 + 0.5 * ca * cb;
+            let ridge = c * c * c;
+            let weight = (ridge * surface_fade * 0.85).max(0.0);
+            row_r[x] = base_water.0 + 0.14 * weight;
+            row_g[x] = base_water.1 + 0.42 * weight;
+            row_b[x] = base_water.2 + 0.48 * weight;
+            x += 1;
+        }
+    }
+
+    /// Synthesizes one row of Space cosmic nebula background 4 wide in ARM64 NEON with 0-ULP scalar parity.
+    ///
+    /// # Safety
+    /// Internal `unsafe` loads/stores stay strictly within `0..width <= MAX_AMBIENT_WIDTH`.
+    pub(super) fn synthesize_space_nebula_row_neon(
+        tables: &SpaceTables,
+        v: f32,
+        neb_a_cos_v: f32,
+        width: usize,
+        row_r: &mut [f32; MAX_AMBIENT_WIDTH],
+        row_g: &mut [f32; MAX_AMBIENT_WIDTH],
+        row_b: &mut [f32; MAX_AMBIENT_WIDTH],
+    ) {
+        let v_19 = v * 1.9;
+        let v_22 = v * 2.2;
+
+        let mut x = 0usize;
+        unsafe {
+            let zero = vdupq_n_f32(0.0);
+            let c_05 = vdupq_n_f32(0.5);
+            let c_055 = vdupq_n_f32(0.55);
+            let vv_19 = vdupq_n_f32(v_19);
+            let vv_22 = vdupq_n_f32(v_22);
+            let vcos_v = vdupq_n_f32(neb_a_cos_v);
+            let base_r = vdupq_n_f32(0.018);
+            let base_g = vdupq_n_f32(0.022);
+            let base_b = vdupq_n_f32(0.058);
+            let a_r = vdupq_n_f32(0.26);
+            let a_g = vdupq_n_f32(0.08);
+            let a_b = vdupq_n_f32(0.36);
+            let b_r = vdupq_n_f32(0.05);
+            let b_g = vdupq_n_f32(0.22);
+            let b_b = vdupq_n_f32(0.42);
+            let ab_r = vdupq_n_f32(0.22);
+            let ab_g = vdupq_n_f32(0.10);
+            let ab_b = vdupq_n_f32(0.20);
+            let c_062 = vdupq_n_f32(0.62);
+            let c_064 = vdupq_n_f32(0.64);
+            let c_045 = vdupq_n_f32(0.45);
+
+            while x + VEC_LANES <= width {
+                let warp = vmulq_f32(
+                    c_055,
+                    fast_sin_v4(vaddq_f32(
+                        vld1q_f32(tables.warp_base.as_ptr().add(x)),
+                        vv_19,
+                    )),
+                );
+                let sin_a = fast_sin_v4(vaddq_f32(
+                    vld1q_f32(tables.neb_a_base.as_ptr().add(x)),
+                    warp,
+                ));
+                let neb_a = vaddq_f32(c_05, vmulq_f32(vmulq_f32(c_05, sin_a), vcos_v));
+
+                let cos_b = fast_cos_v4(vsubq_f32(
+                    vld1q_f32(tables.neb_b_base.as_ptr().add(x)),
+                    vv_22,
+                ));
+                let neb_b = vaddq_f32(
+                    c_05,
+                    vmulq_f32(
+                        vmulq_f32(c_05, cos_b),
+                        vld1q_f32(tables.neb_b_sin.as_ptr().add(x)),
+                    ),
+                );
+
+                let cloud_a = vmulq_f32(neb_a, neb_a);
+                let cloud_b = vmulq_f32(neb_b, neb_b);
+                let w_a = vmaxq_f32(vmulq_f32(cloud_a, c_062), zero);
+                let w_b = vmaxq_f32(vmulq_f32(cloud_b, c_064), zero);
+                let w_ab = vmaxq_f32(vmulq_f32(vmulq_f32(cloud_a, cloud_b), c_045), zero);
+
+                let r = vaddq_f32(
+                    vaddq_f32(vaddq_f32(base_r, vmulq_f32(a_r, w_a)), vmulq_f32(b_r, w_b)),
+                    vmulq_f32(ab_r, w_ab),
+                );
+                let g = vaddq_f32(
+                    vaddq_f32(vaddq_f32(base_g, vmulq_f32(a_g, w_a)), vmulq_f32(b_g, w_b)),
+                    vmulq_f32(ab_g, w_ab),
+                );
+                let b = vaddq_f32(
+                    vaddq_f32(vaddq_f32(base_b, vmulq_f32(a_b, w_a)), vmulq_f32(b_b, w_b)),
+                    vmulq_f32(ab_b, w_ab),
+                );
+
+                vst1q_f32(row_r.as_mut_ptr().add(x), r);
+                vst1q_f32(row_g.as_mut_ptr().add(x), g);
+                vst1q_f32(row_b.as_mut_ptr().add(x), b);
+                x += VEC_LANES;
+            }
+        }
+        while x < width {
+            let warp = 0.55 * fast_sin(tables.warp_base[x] + v_19);
+            let neb_a = 0.5 + 0.5 * fast_sin(tables.neb_a_base[x] + warp) * neb_a_cos_v;
+            let neb_b = 0.5 + 0.5 * fast_cos(tables.neb_b_base[x] - v_22) * tables.neb_b_sin[x];
+            let cloud_a = neb_a * neb_a;
+            let cloud_b = neb_b * neb_b;
+            let w_a = (cloud_a * 0.62).max(0.0);
+            let w_b = (cloud_b * 0.64).max(0.0);
+            let w_ab = (cloud_a * cloud_b * 0.45).max(0.0);
+            row_r[x] = 0.018 + 0.26 * w_a + 0.05 * w_b + 0.22 * w_ab;
+            row_g[x] = 0.022 + 0.08 * w_a + 0.22 * w_b + 0.10 * w_ab;
+            row_b[x] = 0.058 + 0.36 * w_a + 0.42 * w_b + 0.20 * w_ab;
+            x += 1;
+        }
+    }
+
+    /// Packs one float RGB row directly into RGBA8 or BGRA8 bytes using single-pass `vst4_u8` stores.
+    ///
+    /// # Safety
+    /// Internal `unsafe` loads stay within `0..width <= MAX_AMBIENT_WIDTH`, and `vst4_u8` writes
+    /// `32` bytes per `8` pixels strictly within `out_row.len() >= width * 4`.
+    pub(super) fn pack_rgb_row_u8_neon(
+        row_r: &[f32; MAX_AMBIENT_WIDTH],
+        row_g: &[f32; MAX_AMBIENT_WIDTH],
+        row_b: &[f32; MAX_AMBIENT_WIDTH],
+        width: usize,
+        out_row: &mut [u8],
+        bgra: bool,
+    ) {
+        let mut x = 0usize;
+        unsafe {
+            let zero = vdupq_n_f32(0.0);
+            let one = vdupq_n_f32(1.0);
+            let max_ch = vdupq_n_f32(MAX_CHANNEL_F32);
+            let alpha = vdup_n_u8(OPAQUE_ALPHA);
+
+            let pack8 = |src: &[f32; MAX_AMBIENT_WIDTH], base: usize| -> uint8x8_t {
+                let lo = channel_to_u32_v4(vld1q_f32(src.as_ptr().add(base)), zero, one, max_ch);
+                let hi = channel_to_u32_v4(
+                    vld1q_f32(src.as_ptr().add(base + VEC_LANES)),
+                    zero,
+                    one,
+                    max_ch,
+                );
+                vmovn_u16(vcombine_u16(vmovn_u32(lo), vmovn_u32(hi)))
+            };
+
+            while x + PACK_LANES <= width {
+                let r8 = pack8(row_r, x);
+                let g8 = pack8(row_g, x);
+                let b8 = pack8(row_b, x);
+                let interleaved = if bgra {
+                    uint8x8x4_t(b8, g8, r8, alpha)
+                } else {
+                    uint8x8x4_t(r8, g8, b8, alpha)
+                };
+                vst4_u8(out_row.as_mut_ptr().add(x * BYTES_PER_PIXEL), interleaved);
+                x += PACK_LANES;
+            }
+        }
+        while x < width {
+            let off = x * BYTES_PER_PIXEL;
+            let r = channel_to_u8(row_r[x]);
+            let g = channel_to_u8(row_g[x]);
+            let b = channel_to_u8(row_b[x]);
+            if bgra {
+                out_row[off] = b;
+                out_row[off + 1] = g;
+                out_row[off + 2] = r;
+                out_row[off + 3] = OPAQUE_ALPHA;
+            } else {
+                out_row[off] = r;
+                out_row[off + 1] = g;
+                out_row[off + 2] = b;
+                out_row[off + 3] = OPAQUE_ALPHA;
+            }
+            x += 1;
+        }
+    }
+
+    /// Converts two synthesized RGB rows into full-range `420f` Y and interleaved CbCr bytes 4 columns at a time.
+    ///
+    /// # Safety
+    /// Internal `unsafe` loads stay strictly within `0..width <= MAX_AMBIENT_WIDTH`; output slices have length `width`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pack_nv12_row_pair_neon(
+        row0_r: &[f32; MAX_AMBIENT_WIDTH],
+        row0_g: &[f32; MAX_AMBIENT_WIDTH],
+        row0_b: &[f32; MAX_AMBIENT_WIDTH],
+        row1_r: &[f32; MAX_AMBIENT_WIDTH],
+        row1_g: &[f32; MAX_AMBIENT_WIDTH],
+        row1_b: &[f32; MAX_AMBIENT_WIDTH],
+        width: usize,
+        y0_row: &mut [u8],
+        y1_row: &mut [u8],
+        cbcr_row: &mut [u8],
+    ) {
+        let mut x = 0usize;
+        unsafe {
+            let zero = vdupq_n_f32(0.0);
+            let one = vdupq_n_f32(1.0);
+            let max_ch = vdupq_n_f32(MAX_CHANNEL_F32);
+            let round_half = vdupq_n_f32(NV12_ROUND_HALF);
+            let quad_avg = vdupq_n_f32(NV12_QUAD_AVERAGE);
+            let chroma_bias = vdupq_n_f32(NV12_CHROMA_BIAS);
+            let yr = vdupq_n_f32(NV12_Y_R);
+            let yg = vdupq_n_f32(NV12_Y_G);
+            let yb = vdupq_n_f32(NV12_Y_B);
+            let cbr = vdupq_n_f32(NV12_CB_R);
+            let cbg = vdupq_n_f32(NV12_CB_G);
+            let cbb = vdupq_n_f32(NV12_CB_B);
+            let crr = vdupq_n_f32(NV12_CR_R);
+            let crg = vdupq_n_f32(NV12_CR_G);
+            let crb = vdupq_n_f32(NV12_CR_B);
+
+            while x + VEC_LANES <= width {
+                let r0 = clamp_unit_v4(vld1q_f32(row0_r.as_ptr().add(x)), zero, one);
+                let g0 = clamp_unit_v4(vld1q_f32(row0_g.as_ptr().add(x)), zero, one);
+                let b0 = clamp_unit_v4(vld1q_f32(row0_b.as_ptr().add(x)), zero, one);
+                let r1 = clamp_unit_v4(vld1q_f32(row1_r.as_ptr().add(x)), zero, one);
+                let g1 = clamp_unit_v4(vld1q_f32(row1_g.as_ptr().add(x)), zero, one);
+                let b1 = clamp_unit_v4(vld1q_f32(row1_b.as_ptr().add(x)), zero, one);
+
+                let y0 = vaddq_f32(
+                    vaddq_f32(vmulq_f32(yr, r0), vmulq_f32(yg, g0)),
+                    vmulq_f32(yb, b0),
+                );
+                let y1 = vaddq_f32(
+                    vaddq_f32(vmulq_f32(yr, r1), vmulq_f32(yg, g1)),
+                    vmulq_f32(yb, b1),
+                );
+                y0_row[x..x + VEC_LANES]
+                    .copy_from_slice(&nv12_to_u32_bytes(y0, zero, one, max_ch, round_half));
+                y1_row[x..x + VEC_LANES]
+                    .copy_from_slice(&nv12_to_u32_bytes(y1, zero, one, max_ch, round_half));
+
+                let r_sum = vaddq_f32(r0, r1);
+                let g_sum = vaddq_f32(g0, g1);
+                let b_sum = vaddq_f32(b0, b1);
+                let r_avg = vmulq_f32(vpaddq_f32(r_sum, r_sum), quad_avg);
+                let g_avg = vmulq_f32(vpaddq_f32(g_sum, g_sum), quad_avg);
+                let b_avg = vmulq_f32(vpaddq_f32(b_sum, b_sum), quad_avg);
+
+                let cb = vaddq_f32(
+                    vaddq_f32(
+                        vaddq_f32(vmulq_f32(cbr, r_avg), vmulq_f32(cbg, g_avg)),
+                        vmulq_f32(cbb, b_avg),
+                    ),
+                    chroma_bias,
+                );
+                let cr = vaddq_f32(
+                    vaddq_f32(
+                        vaddq_f32(vmulq_f32(crr, r_avg), vmulq_f32(crg, g_avg)),
+                        vmulq_f32(crb, b_avg),
+                    ),
+                    chroma_bias,
+                );
+                let cb_q = vcvtq_u32_f32(vaddq_f32(
+                    vmulq_f32(clamp_unit_v4(cb, zero, one), max_ch),
+                    round_half,
+                ));
+                let cr_q = vcvtq_u32_f32(vaddq_f32(
+                    vmulq_f32(clamp_unit_v4(cr, zero, one), max_ch),
+                    round_half,
+                ));
+                cbcr_row[x] = vgetq_lane_u32::<0>(cb_q) as u8;
+                cbcr_row[x + 1] = vgetq_lane_u32::<0>(cr_q) as u8;
+                cbcr_row[x + 2] = vgetq_lane_u32::<1>(cb_q) as u8;
+                cbcr_row[x + 3] = vgetq_lane_u32::<1>(cr_q) as u8;
+
+                x += VEC_LANES;
+            }
+        }
+        while x + 2 <= width {
+            pack_nv12_pair_scalar(
+                row0_r, row0_g, row0_b, row1_r, row1_g, row1_b, x, y0_row, y1_row, cbcr_row,
+            );
+            x += 2;
+        }
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::{
+        AMBIENT_FRAME_HEIGHT, AMBIENT_FRAME_WIDTH, AmbientPreset, MAX_AMBIENT_WIDTH,
+        render_ambient_frame_packed_impl, render_ambient_nv12_planes_impl,
+    };
+
+    #[test]
+    fn neon_and_portable_scalar_paths_match_byte_for_byte_across_all_presets_and_widths() {
+        let dims = [
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 4),
+            (5, 3),
+            (7, 5),
+            (8, 6),
+            (10, 4),
+            (15, 7),
+            (AMBIENT_FRAME_WIDTH, AMBIENT_FRAME_HEIGHT),
+            (MAX_AMBIENT_WIDTH, 4),
+        ];
+        let phases = [0u64, 2_600, 4_200, 5_500, 12_200];
+
+        for &(width, height) in &dims {
+            let bytes = width * height * 4;
+            let mut rgba_neon = vec![0u8; bytes];
+            let mut rgba_scalar = vec![0u8; bytes];
+            let mut bgra_neon = vec![0u8; bytes];
+            let mut bgra_scalar = vec![0u8; bytes];
+
+            for preset in AmbientPreset::ALL {
+                for &phase_ms in &phases {
+                    assert_eq!(
+                        render_ambient_frame_packed_impl(
+                            preset,
+                            width,
+                            height,
+                            phase_ms,
+                            &mut rgba_neon,
+                            false,
+                            true
+                        ),
+                        Some(bytes)
+                    );
+                    assert_eq!(
+                        render_ambient_frame_packed_impl(
+                            preset,
+                            width,
+                            height,
+                            phase_ms,
+                            &mut rgba_scalar,
+                            false,
+                            false
+                        ),
+                        Some(bytes)
+                    );
+                    assert_eq!(
+                        rgba_neon, rgba_scalar,
+                        "RGBA NEON vs scalar diverged for {preset:?} ({width}x{height}) phase={phase_ms}"
+                    );
+
+                    assert_eq!(
+                        render_ambient_frame_packed_impl(
+                            preset,
+                            width,
+                            height,
+                            phase_ms,
+                            &mut bgra_neon,
+                            true,
+                            true
+                        ),
+                        Some(bytes)
+                    );
+                    assert_eq!(
+                        render_ambient_frame_packed_impl(
+                            preset,
+                            width,
+                            height,
+                            phase_ms,
+                            &mut bgra_scalar,
+                            true,
+                            false
+                        ),
+                        Some(bytes)
+                    );
+                    assert_eq!(
+                        bgra_neon, bgra_scalar,
+                        "BGRA NEON vs scalar diverged for {preset:?} ({width}x{height}) phase={phase_ms}"
+                    );
+
+                    if width.is_multiple_of(2) && height.is_multiple_of(2) {
+                        let y_stride = width + 8;
+                        let cbcr_stride = width + 12;
+                        let mut y_neon = vec![0u8; y_stride * height];
+                        let mut c_neon = vec![0u8; cbcr_stride * (height / 2)];
+                        let mut y_scalar = vec![0u8; y_stride * height];
+                        let mut c_scalar = vec![0u8; cbcr_stride * (height / 2)];
+
+                        assert_eq!(
+                            render_ambient_nv12_planes_impl(
+                                preset,
+                                width,
+                                height,
+                                phase_ms,
+                                &mut y_neon,
+                                y_stride,
+                                &mut c_neon,
+                                cbcr_stride,
+                                true
+                            ),
+                            Some(())
+                        );
+                        assert_eq!(
+                            render_ambient_nv12_planes_impl(
+                                preset,
+                                width,
+                                height,
+                                phase_ms,
+                                &mut y_scalar,
+                                y_stride,
+                                &mut c_scalar,
+                                cbcr_stride,
+                                false
+                            ),
+                            Some(())
+                        );
+                        assert_eq!(
+                            y_neon, y_scalar,
+                            "NV12 Y NEON vs scalar diverged for {preset:?} ({width}x{height}) phase={phase_ms}"
+                        );
+                        assert_eq!(
+                            c_neon, c_scalar,
+                            "NV12 CbCr NEON vs scalar diverged for {preset:?} ({width}x{height}) phase={phase_ms}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
