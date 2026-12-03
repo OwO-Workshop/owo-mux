@@ -3,10 +3,14 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use code_buddy_core::{
-    CoreError, RepoSlug, TicketFuture, TicketRecord, TicketSource, TicketsConfig,
+    CoreError, HostId, REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig, RepoSlug, TicketFuture,
+    TicketRecord, TicketSource, TicketsConfig, build_ssh_multiplexed_command_args,
     default_config_path, extract_fallback_blockers, extract_fallback_parent, parse_tickets_config,
+    shell_single_quote,
 };
 
 use crate::macos_qos::{ScopedThreadQos, ThreadQosClass};
@@ -19,6 +23,23 @@ const GH_ISSUES_PER_PAGE: usize = 100;
 
 /// Fallback installation paths checked when the macOS desktop app runs without login-shell `$PATH`.
 const FALLBACK_GH_PATHS: [&str; 2] = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"];
+
+/// Duration for which a working remote fallback Host is preferred before re-probing local `gh` (PROG-051).
+///
+/// Matches the 5-minute `TICKET_VISIBLE_AUTO_REFRESH_INTERVAL_MS` cadence so every repo in a sync
+/// cycle reuses the working remote while a later refresh cycle re-probes local `gh` if re-authenticated.
+const FALLBACK_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Exit codes indicating SSH transport failure or missing/unexecutable remote `gh` binary rather than a GitHub API response.
+const SSH_TRANSPORT_EXIT_CODE: i32 = 255;
+/// POSIX shell exit code when the remote command exists but is not executable.
+const SHELL_NOT_EXECUTABLE_EXIT_CODE: i32 = 126;
+/// POSIX shell exit code when the remote `gh` binary is not found on `$PATH`.
+const SHELL_COMMAND_NOT_FOUND_EXIT_CODE: i32 = 127;
+
+/// Actionable diagnostic surfaced when neither local nor remote `gh` has valid GitHub credentials.
+const GH_AUTH_ERROR_MESSAGE: &str =
+    "GitHub CLI not authenticated — run gh auth login -h github.com";
 
 /// Captured exit status and streams from a `gh` CLI invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,10 +62,17 @@ pub trait GhCommandRunner: Send + Sync {
     fn run(&self, args: &[String], stdin: Option<&str>) -> Result<CommandOutput, CoreError>;
 }
 
-/// Real `gh` CLI runner using the locally authenticated GitHub CLI keyring session.
+/// Execution transport backing `SystemGhRunner`: either local `gh` or remote `gh` over batch-mode SSH.
+#[derive(Debug, Clone)]
+enum SystemGhRunnerMode {
+    Local { binary_path: String },
+    RemoteSsh(Box<RemoteHostConfig>),
+}
+
+/// Real `gh` CLI runner using either the local keyring session or a configured remote SSH Host.
 #[derive(Debug, Clone)]
 pub struct SystemGhRunner {
-    binary_path: String,
+    mode: SystemGhRunnerMode,
 }
 
 impl Default for SystemGhRunner {
@@ -54,63 +82,196 @@ impl Default for SystemGhRunner {
 }
 
 impl SystemGhRunner {
-    /// Resolves the `gh` binary across `$PATH`, `~/.local/bin/gh`, and Homebrew locations.
+    /// Resolves the local `gh` binary across `$PATH`, `~/.local/bin/gh`, and Homebrew locations.
     pub fn new() -> Self {
         Self {
-            binary_path: resolve_gh_binary(),
+            mode: SystemGhRunnerMode::Local {
+                binary_path: resolve_gh_binary(),
+            },
         }
+    }
+
+    /// Creates a remote SSH `gh` runner reusing `remote_host_config`'s alias and multiplexed socket.
+    pub fn for_remote_host(remote_host_config: RemoteHostConfig) -> Result<Self, CoreError> {
+        validate_ssh_alias(&remote_host_config.ssh_alias)?;
+        Ok(Self {
+            mode: SystemGhRunnerMode::RemoteSsh(Box::new(remote_host_config)),
+        })
+    }
+
+    /// Builds the POSIX shell command executed on a remote SSH Host to invoke `gh` with single-quoted args.
+    pub fn build_remote_gh_command(args: &[String]) -> Result<String, CoreError> {
+        validate_gh_args(args)?;
+        let quoted_args = args
+            .iter()
+            .map(|arg| shell_single_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        Ok(format!(
+            "export PATH=\"{REMOTE_HOMEBREW_PATH_PREFIX}:$HOME/.local/bin:$PATH\"; GH_PROMPT_DISABLED=1 gh {quoted_args}"
+        ))
+    }
+
+    /// Builds validated batch-mode OpenSSH arguments that run `gh` on `ssh_alias` over a warm `ControlPath`.
+    pub fn build_remote_ssh_args(
+        ssh_alias: &str,
+        remote_host_config: Option<&RemoteHostConfig>,
+        args: &[String],
+    ) -> Result<Vec<String>, CoreError> {
+        validate_ssh_alias(ssh_alias)?;
+        let remote_command = Self::build_remote_gh_command(args)?;
+        Ok(build_ssh_multiplexed_command_args(
+            ssh_alias,
+            remote_host_config,
+            &remote_command,
+        ))
+    }
+
+    /// Distinguishes SSH transport/shell exec failures (`255`, `126`, `127`, signal kills) from `gh` command outputs.
+    pub fn classify_remote_exit(
+        ssh_alias: &str,
+        output: CommandOutput,
+    ) -> Result<CommandOutput, CoreError> {
+        if matches!(
+            output.exit_code,
+            Some(
+                SSH_TRANSPORT_EXIT_CODE
+                    | SHELL_NOT_EXECUTABLE_EXIT_CODE
+                    | SHELL_COMMAND_NOT_FOUND_EXIT_CODE
+            ) | None
+        ) {
+            return Err(CoreError::backend(
+                format!("ssh {ssh_alias} gh"),
+                non_empty_error(&output),
+            ));
+        }
+        Ok(output)
     }
 }
 
 impl GhCommandRunner for SystemGhRunner {
     fn run(&self, args: &[String], stdin: Option<&str>) -> Result<CommandOutput, CoreError> {
-        let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
-        let mut command = Command::new(&self.binary_path);
-        command
-            .args(args)
-            .env("GH_PROMPT_DISABLED", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        if stdin.is_some() {
-            command.stdin(Stdio::piped());
-        } else {
-            command.stdin(Stdio::null());
+        match &self.mode {
+            SystemGhRunnerMode::Local { binary_path } => {
+                let mut command = Command::new(binary_path);
+                command.args(args).env("GH_PROMPT_DISABLED", "1");
+                run_subprocess_with_stdin(
+                    command,
+                    &format!("spawn `{binary_path}`"),
+                    "failed to invoke gh CLI",
+                    stdin,
+                )
+            }
+            SystemGhRunnerMode::RemoteSsh(remote_host_config) => {
+                let ssh_alias = remote_host_config.ssh_alias.as_str();
+                let ssh_args = Self::build_remote_ssh_args(
+                    ssh_alias,
+                    Some(remote_host_config.as_ref()),
+                    args,
+                )?;
+                let mut command = Command::new("ssh");
+                command.args(&ssh_args);
+                let output = run_subprocess_with_stdin(
+                    command,
+                    &format!("ssh {ssh_alias} gh"),
+                    "failed to invoke remote ssh gh CLI",
+                    stdin,
+                )?;
+                Self::classify_remote_exit(ssh_alias, output)
+            }
         }
-
-        let mut child = command.spawn().map_err(|err| {
-            CoreError::backend(
-                format!("spawn `{}`", self.binary_path),
-                format!("failed to invoke gh CLI: {err}"),
-            )
-        })?;
-
-        let mut write_error: Option<std::io::Error> = None;
-        if let Some(body) = stdin
-            && let Some(mut child_stdin) = child.stdin.take()
-            && let Err(err) = child_stdin.write_all(body.as_bytes())
-            && err.kind() != ErrorKind::BrokenPipe
-        {
-            write_error = Some(err);
-        }
-
-        // Always wait on the child process so zombies never leak and real `gh` stderr is preserved.
-        let output = child
-            .wait_with_output()
-            .map_err(|err| CoreError::backend("wait for gh CLI", err.to_string()))?;
-
-        if let Some(err) = write_error
-            && output.status.success()
-        {
-            return Err(CoreError::backend("write gh stdin", err.to_string()));
-        }
-
-        Ok(CommandOutput {
-            exit_code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
     }
+}
+
+/// Spawns `command`, writes optional `stdin`, waits for exit so zombies never leak, and captures streams.
+fn run_subprocess_with_stdin(
+    mut command: Command,
+    spawn_context: &str,
+    spawn_prefix: &str,
+    stdin: Option<&str>,
+) -> Result<CommandOutput, CoreError> {
+    let _qos = ScopedThreadQos::new(ThreadQosClass::Utility);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    if stdin.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+
+    let mut child = command
+        .spawn()
+        .map_err(|err| CoreError::backend(spawn_context, format!("{spawn_prefix}: {err}")))?;
+
+    let mut write_error: Option<std::io::Error> = None;
+    if let Some(body) = stdin
+        && let Some(mut child_stdin) = child.stdin.take()
+        && let Err(err) = child_stdin.write_all(body.as_bytes())
+        && err.kind() != ErrorKind::BrokenPipe
+    {
+        write_error = Some(err);
+    }
+
+    // Always wait on the child process so zombies never leak and real `gh` stderr is preserved.
+    let output = child
+        .wait_with_output()
+        .map_err(|err| CoreError::backend("wait for gh CLI", err.to_string()))?;
+
+    if let Some(err) = write_error
+        && output.status.success()
+    {
+        return Err(CoreError::backend("write gh stdin", err.to_string()));
+    }
+
+    Ok(CommandOutput {
+        exit_code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// Validates an OpenSSH host alias before passing it to `ssh -- <alias>` (PROG-064, RULE-025).
+fn validate_ssh_alias(ssh_alias: &str) -> Result<(), CoreError> {
+    if ssh_alias.is_empty() {
+        return Err(CoreError::InvalidDispatchRequest {
+            field: "ssh_alias".to_string(),
+            message: "SSH host alias cannot be empty".to_string(),
+        });
+    }
+    if ssh_alias.starts_with('-') {
+        return Err(CoreError::InvalidDispatchRequest {
+            field: "ssh_alias".to_string(),
+            message: "SSH host alias cannot start with '-'".to_string(),
+        });
+    }
+    let valid_chars = ssh_alias.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'.' | b'-' | b'_' | b'@' | b':' | b'[' | b']')
+    });
+    if !valid_chars {
+        return Err(CoreError::InvalidDispatchRequest {
+            field: "ssh_alias".to_string(),
+            message: "SSH host alias contains disallowed characters".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates `gh` CLI arguments before shell-quoting them for remote SSH execution.
+fn validate_gh_args(args: &[String]) -> Result<(), CoreError> {
+    if args.is_empty() {
+        return Err(CoreError::InvalidDispatchRequest {
+            field: "gh_args".to_string(),
+            message: "gh command arguments cannot be empty".to_string(),
+        });
+    }
+    if args.iter().any(|arg| arg.contains('\0')) {
+        return Err(CoreError::InvalidDispatchRequest {
+            field: "gh_args".to_string(),
+            message: "gh command arguments cannot contain NUL bytes".to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn resolve_gh_binary() -> String {
@@ -136,11 +297,40 @@ fn resolve_gh_binary() -> String {
     "gh".to_string()
 }
 
-/// `TicketSource` adapter backed by the locally authenticated `gh` CLI (ADR-0003).
+/// Cached fallback preference shared across `GhTicketSource` calls within a sync cycle.
+#[derive(Debug, Default)]
+struct GhFallbackState {
+    /// Index of the remote runner that succeeded after a local failure, with the time fallback started.
+    preferred_remote: Option<(usize, Instant)>,
+    /// Timestamp when local `gh` last failed with an explicit auth or spawn error.
+    local_failed_at: Option<Instant>,
+}
+
+/// Classification of a single `GhCommandRunner::run` attempt driving fallback routing (PROG-069).
+enum GhRunOutcome {
+    Success(CommandOutput),
+    AuthFailure,
+    NotFound(CommandOutput),
+    OtherOutputFailure(CommandOutput),
+    SpawnFailure(CoreError),
+}
+
+/// Retained local failure kind after early returns on `Success` and `OtherOutputFailure`.
+enum LocalGhFailure {
+    AuthFailure,
+    NotFound(CommandOutput),
+    SpawnFailure(CoreError),
+    SkippedAfterRecentFailure,
+}
+
+/// `TicketSource` adapter backed by local `gh` CLI with optional remote-Host SSH fallback (ADR-0003).
 ///
 /// Blocking subprocess execution is intended to be awaited inside a background executor thread pool.
 pub struct GhTicketSource<R: GhCommandRunner = SystemGhRunner> {
     runner: R,
+    remote_runners: Vec<(String, R)>,
+    fallback_cache_ttl: Duration,
+    fallback_state: Mutex<GhFallbackState>,
 }
 
 impl Default for GhTicketSource<SystemGhRunner> {
@@ -150,26 +340,236 @@ impl Default for GhTicketSource<SystemGhRunner> {
 }
 
 impl GhTicketSource<SystemGhRunner> {
-    /// Creates a `GhTicketSource` backed by the system `gh` CLI binary.
+    /// Creates a `GhTicketSource` backed by the local system `gh` CLI binary with no remote fallbacks.
     pub fn new() -> Self {
-        Self {
-            runner: SystemGhRunner::new(),
+        Self::with_runner(SystemGhRunner::new())
+    }
+
+    /// Creates a `GhTicketSource` ordering `preferred_host_id` first among configured remote SSH Hosts.
+    pub fn with_prioritized_remote_hosts(
+        remote_hosts: &[RemoteHostConfig],
+        preferred_host_id: Option<&HostId>,
+    ) -> Self {
+        let prioritized = remote_hosts
+            .iter()
+            .filter(|host| preferred_host_id == Some(&host.id))
+            .chain(
+                remote_hosts
+                    .iter()
+                    .filter(|host| preferred_host_id != Some(&host.id)),
+            );
+
+        let mut seen_aliases = HashSet::new();
+        let mut remote_runners = Vec::new();
+        for host_config in prioritized {
+            if !seen_aliases.insert(host_config.ssh_alias.clone()) {
+                continue;
+            }
+            let alias = host_config.ssh_alias.clone();
+            match SystemGhRunner::for_remote_host(host_config.clone()) {
+                Ok(remote_runner) => remote_runners.push((alias, remote_runner)),
+                Err(err) => {
+                    eprintln!(
+                        "code-buddy gh fallback skipping remote host `{}`: {err}",
+                        host_config.id
+                    );
+                }
+            }
         }
+        Self::with_runner_and_fallbacks(SystemGhRunner::new(), remote_runners)
     }
 }
 
 impl<R: GhCommandRunner> GhTicketSource<R> {
-    /// Creates a `GhTicketSource` with an injected `GhCommandRunner` seam.
+    /// Creates a `GhTicketSource` with an injected `GhCommandRunner` seam and no remote fallbacks.
     pub fn with_runner(runner: R) -> Self {
-        Self { runner }
+        Self::with_runner_and_fallbacks(runner, Vec::new())
     }
 
-    /// Returns a reference to the underlying command runner.
+    /// Creates a `GhTicketSource` with an injected local runner and ordered `(alias, runner)` fallbacks.
+    pub fn with_runner_and_fallbacks(runner: R, remote_runners: Vec<(String, R)>) -> Self {
+        Self {
+            runner,
+            remote_runners,
+            fallback_cache_ttl: FALLBACK_CACHE_TTL,
+            fallback_state: Mutex::new(GhFallbackState::default()),
+        }
+    }
+
+    /// Overrides the bounded fallback cache TTL (used by unit tests verifying expiration boundaries).
+    pub fn with_fallback_cache_ttl(mut self, fallback_cache_ttl: Duration) -> Self {
+        self.fallback_cache_ttl = fallback_cache_ttl;
+        self
+    }
+
+    /// Returns a reference to the underlying local command runner.
     pub fn runner(&self) -> &R {
         &self.runner
     }
 
+    /// Returns the configured remote fallback `(alias, runner)` entries in priority order.
+    pub fn remote_runners(&self) -> &[(String, R)] {
+        &self.remote_runners
+    }
+
+    /// Acquires `fallback_state` while recovering cleanly if a prior thread panicked (RULE-025).
+    fn lock_fallback_state(&self) -> MutexGuard<'_, GhFallbackState> {
+        self.fallback_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Snapshots fresh cached fallback preferences without holding the mutex across subprocess I/O.
+    fn fallback_snapshot(&self) -> (Option<usize>, bool) {
+        let state = self.lock_fallback_state();
+        let preferred_remote = state
+            .preferred_remote
+            .filter(|(index, recorded_at)| {
+                *index < self.remote_runners.len()
+                    && recorded_at.elapsed() < self.fallback_cache_ttl
+            })
+            .map(|(index, _)| index);
+        let local_recently_failed = state
+            .local_failed_at
+            .is_some_and(|failed_at| failed_at.elapsed() < self.fallback_cache_ttl);
+        (preferred_remote, local_recently_failed)
+    }
+
+    /// Executes `gh` locally with automatic remote-Host SSH fallback, caching, and clear auth errors.
+    fn run_with_fallback(
+        &self,
+        context: &str,
+        args: &[String],
+        stdin: Option<&str>,
+    ) -> Result<CommandOutput, CoreError> {
+        let (preferred_remote, local_recently_failed) = self.fallback_snapshot();
+        let mut skip_remote_index: Option<usize> = None;
+        let mut any_remote_auth_failed = false;
+        let mut first_remote_not_found: Option<CommandOutput> = None;
+        let mut first_remote_other_failure: Option<CommandOutput> = None;
+        let mut first_remote_spawn_error: Option<(String, CoreError)> = None;
+
+        if let Some(preferred_index) = preferred_remote {
+            let (preferred_alias, preferred_runner) = &self.remote_runners[preferred_index];
+            skip_remote_index = Some(preferred_index);
+            match classify_run_result(preferred_runner.run(args, stdin)) {
+                GhRunOutcome::Success(output) | GhRunOutcome::OtherOutputFailure(output) => {
+                    return Ok(output);
+                }
+                GhRunOutcome::NotFound(output) => {
+                    first_remote_not_found = Some(output);
+                }
+                GhRunOutcome::AuthFailure => {
+                    let mut state = self.lock_fallback_state();
+                    if matches!(state.preferred_remote, Some((index, _)) if index == preferred_index)
+                    {
+                        state.preferred_remote = None;
+                    }
+                    any_remote_auth_failed = true;
+                }
+                GhRunOutcome::SpawnFailure(err) => {
+                    let mut state = self.lock_fallback_state();
+                    if matches!(state.preferred_remote, Some((index, _)) if index == preferred_index)
+                    {
+                        state.preferred_remote = None;
+                    }
+                    first_remote_spawn_error = Some((preferred_alias.clone(), err));
+                }
+            }
+        }
+
+        let local_failure = if first_remote_not_found.is_some() && local_recently_failed {
+            LocalGhFailure::SkippedAfterRecentFailure
+        } else {
+            match classify_run_result(self.runner.run(args, stdin)) {
+                GhRunOutcome::Success(output) => {
+                    let mut state = self.lock_fallback_state();
+                    state.preferred_remote = None;
+                    state.local_failed_at = None;
+                    return Ok(output);
+                }
+                GhRunOutcome::OtherOutputFailure(output) => {
+                    return Ok(output);
+                }
+                GhRunOutcome::AuthFailure => {
+                    self.lock_fallback_state().local_failed_at = Some(Instant::now());
+                    LocalGhFailure::AuthFailure
+                }
+                GhRunOutcome::SpawnFailure(err) => {
+                    self.lock_fallback_state().local_failed_at = Some(Instant::now());
+                    LocalGhFailure::SpawnFailure(err)
+                }
+                GhRunOutcome::NotFound(output) => LocalGhFailure::NotFound(output),
+            }
+        };
+
+        for (index, (alias, remote_runner)) in self.remote_runners.iter().enumerate() {
+            if Some(index) == skip_remote_index {
+                continue;
+            }
+            match classify_run_result(remote_runner.run(args, stdin)) {
+                GhRunOutcome::Success(output) => {
+                    self.lock_fallback_state().preferred_remote = Some((index, Instant::now()));
+                    return Ok(output);
+                }
+                GhRunOutcome::AuthFailure => {
+                    any_remote_auth_failed = true;
+                }
+                GhRunOutcome::NotFound(output) => {
+                    first_remote_not_found.get_or_insert(output);
+                }
+                GhRunOutcome::OtherOutputFailure(output) => {
+                    first_remote_other_failure.get_or_insert(output);
+                }
+                GhRunOutcome::SpawnFailure(err) => {
+                    first_remote_spawn_error.get_or_insert_with(|| (alias.clone(), err));
+                }
+            }
+        }
+
+        if let Some(output) = first_remote_other_failure {
+            return Ok(output);
+        }
+        if let Some(output) = first_remote_not_found {
+            return Ok(output);
+        }
+
+        match local_failure {
+            LocalGhFailure::NotFound(output) => Ok(output),
+            LocalGhFailure::AuthFailure => {
+                if !any_remote_auth_failed && let Some((alias, err)) = first_remote_spawn_error {
+                    Err(CoreError::backend(
+                        context,
+                        format!(
+                            "{GH_AUTH_ERROR_MESSAGE} (remote fallback via {alias} failed: {err})"
+                        ),
+                    ))
+                } else {
+                    Err(CoreError::backend(context, GH_AUTH_ERROR_MESSAGE))
+                }
+            }
+            LocalGhFailure::SpawnFailure(local_err) => {
+                if any_remote_auth_failed {
+                    Err(CoreError::backend(context, GH_AUTH_ERROR_MESSAGE))
+                } else if let Some((alias, remote_err)) = first_remote_spawn_error {
+                    Err(CoreError::backend(
+                        context,
+                        format!(
+                            "{local_err} (remote fallback via {alias} also failed: {remote_err})"
+                        ),
+                    ))
+                } else {
+                    Err(local_err)
+                }
+            }
+            LocalGhFailure::SkippedAfterRecentFailure => {
+                Err(CoreError::backend(context, GH_AUTH_ERROR_MESSAGE))
+            }
+        }
+    }
+
     fn run_list_open(&self, repo: &RepoSlug) -> Result<Vec<TicketRecord>, CoreError> {
+        let context = format!("gh list_open {repo}");
         let endpoint = format!("repos/{repo}/issues?state=open&per_page={GH_ISSUES_PER_PAGE}");
         let args = vec![
             "api".to_string(),
@@ -177,12 +577,9 @@ impl<R: GhCommandRunner> GhTicketSource<R> {
             "--slurp".to_string(),
             endpoint,
         ];
-        let output = self.runner.run(&args, None)?;
+        let output = self.run_with_fallback(&context, &args, None)?;
         if !output.is_success() {
-            return Err(CoreError::backend(
-                format!("gh list_open {repo}"),
-                non_empty_error(&output),
-            ));
+            return Err(CoreError::backend(context, non_empty_error(&output)));
         }
         parse_gh_issues_json(repo, &output.stdout)
     }
@@ -194,17 +591,15 @@ impl<R: GhCommandRunner> GhTicketSource<R> {
                 message: "issue number must be positive".to_string(),
             });
         }
+        let context = format!("gh get {repo}#{number}");
         let endpoint = format!("repos/{repo}/issues/{number}");
         let args = vec!["api".to_string(), endpoint];
-        let output = self.runner.run(&args, None)?;
+        let output = self.run_with_fallback(&context, &args, None)?;
         if !output.is_success() {
-            if is_not_found_stderr(&output.stderr) {
+            if is_not_found_output(&output) {
                 return Ok(None);
             }
-            return Err(CoreError::backend(
-                format!("gh get {repo}#{number}"),
-                non_empty_error(&output),
-            ));
+            return Err(CoreError::backend(context, non_empty_error(&output)));
         }
         parse_gh_issue_json(repo, &output.stdout)
     }
@@ -216,6 +611,7 @@ impl<R: GhCommandRunner> GhTicketSource<R> {
                 message: "issue number must be positive".to_string(),
             });
         }
+        let context = format!("gh claim {repo}#{number}");
         let args = vec![
             "issue".to_string(),
             "edit".to_string(),
@@ -225,12 +621,9 @@ impl<R: GhCommandRunner> GhTicketSource<R> {
             "--add-assignee".to_string(),
             "@me".to_string(),
         ];
-        let output = self.runner.run(&args, None)?;
+        let output = self.run_with_fallback(&context, &args, None)?;
         if !output.is_success() {
-            return Err(CoreError::backend(
-                format!("gh claim {repo}#{number}"),
-                non_empty_error(&output),
-            ));
+            return Err(CoreError::backend(context, non_empty_error(&output)));
         }
         Ok(())
     }
@@ -248,6 +641,7 @@ impl<R: GhCommandRunner> GhTicketSource<R> {
                 message: "comment body cannot be empty".to_string(),
             });
         }
+        let context = format!("gh comment {repo}#{number}");
         let args = vec![
             "issue".to_string(),
             "comment".to_string(),
@@ -257,12 +651,9 @@ impl<R: GhCommandRunner> GhTicketSource<R> {
             "--body-file".to_string(),
             "-".to_string(),
         ];
-        let output = self.runner.run(&args, Some(body))?;
+        let output = self.run_with_fallback(&context, &args, Some(body))?;
         if !output.is_success() {
-            return Err(CoreError::backend(
-                format!("gh comment {repo}#{number}"),
-                non_empty_error(&output),
-            ));
+            return Err(CoreError::backend(context, non_empty_error(&output)));
         }
         Ok(())
     }
@@ -295,6 +686,50 @@ impl<R: GhCommandRunner> TicketSource for GhTicketSource<R> {
     }
 }
 
+/// Classifies a single `GhCommandRunner::run` result into success, auth failure, 404, other error, or spawn error.
+fn classify_run_result(result: Result<CommandOutput, CoreError>) -> GhRunOutcome {
+    match result {
+        Err(err) => GhRunOutcome::SpawnFailure(err),
+        Ok(output) if output.is_success() => GhRunOutcome::Success(output),
+        Ok(output) if is_auth_failure_output(&output) => GhRunOutcome::AuthFailure,
+        Ok(output) if is_not_found_output(&output) => GhRunOutcome::NotFound(output),
+        Ok(output) => GhRunOutcome::OtherOutputFailure(output),
+    }
+}
+
+/// Returns the diagnostic stream for a failed `gh` command, ignoring partial JSON payloads on `stdout`.
+fn error_diagnostic_text(output: &CommandOutput) -> &str {
+    let stderr = output.stderr.trim();
+    if !stderr.is_empty() {
+        return stderr;
+    }
+    let stdout = output.stdout.trim();
+    if stdout.starts_with('[') {
+        return "";
+    }
+    stdout
+}
+
+/// Returns `true` when failed `gh` output indicates missing, expired, or rejected GitHub credentials.
+fn is_auth_failure_output(output: &CommandOutput) -> bool {
+    is_auth_error_text(error_diagnostic_text(output))
+}
+
+/// Matches GitHub CLI authentication failure diagnostics without inspecting or logging any token values.
+fn is_auth_error_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("http 401")
+        || lower.contains("401 unauthorized")
+        || lower.contains("bad credentials")
+        || lower.contains("not logged into")
+        || lower.contains("gh auth login")
+        || lower.contains("authentication required")
+        || lower.contains("requires authentication")
+        || lower.contains("authentication failed")
+        || lower.contains("failed to authenticate")
+        || (lower.contains("token") && (lower.contains("expired") || lower.contains("invalid")))
+}
+
 fn non_empty_error(output: &CommandOutput) -> String {
     let stderr = output.stderr.trim();
     if !stderr.is_empty() {
@@ -310,9 +745,19 @@ fn non_empty_error(output: &CommandOutput) -> String {
     }
 }
 
-/// Matches explicit GitHub CLI HTTP 404 markers without false-matching issue `#404` URLs in other errors.
+/// Matches explicit GitHub CLI HTTP 404 or GraphQL not-found markers without false-matching issue `#404` URLs.
 fn is_not_found_stderr(stderr: &str) -> bool {
-    stderr.contains("HTTP 404") || stderr.contains("404 Not Found")
+    if stderr.contains("HTTP 404") || stderr.contains("404 Not Found") {
+        return true;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("could not resolve to a repository")
+        || lower.contains("could not resolve to an issue")
+}
+
+/// Matches explicit GitHub CLI not-found markers on the failed command's diagnostic stream.
+fn is_not_found_output(output: &CommandOutput) -> bool {
+    is_not_found_stderr(error_diagnostic_text(output))
 }
 
 /// Loads `~/.config/code-buddy/config.toml`, returning default settings if the file does not exist (PROG-074).
