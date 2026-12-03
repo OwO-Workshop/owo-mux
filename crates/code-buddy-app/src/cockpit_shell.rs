@@ -3136,6 +3136,9 @@ impl CockpitShell {
                 &mut self.unadopted_remote_panes,
             );
             self.live_saved_session_slots.remove(&session_id);
+            if self.toasts.dismiss_for_session(session_id) {
+                self.reschedule_deadline_timer(cx);
+            }
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
             if was_active {
@@ -4429,9 +4432,6 @@ impl CockpitShell {
             ToastClickOutcome::OpenSettings => {
                 self.open_settings_window(cx);
             }
-            ToastClickOutcome::FocusTicket(ticket_id) => {
-                self.focus_ticket_by_id(&ticket_id, window, cx);
-            }
         }
     }
 
@@ -5319,11 +5319,13 @@ impl CockpitShell {
                         Ok(open_tickets) => {
                             if !is_stale {
                                 let now_ms = shell.elapsed_ms();
-                                shell.notify_completed_tickets_for_repo(
+                                if shell.notify_completed_tickets_for_repo(
                                     repo,
                                     &open_tickets,
                                     now_ms,
-                                );
+                                ) {
+                                    shell.reschedule_deadline_timer_if_sooner(cx);
+                                }
                                 shell.tickets.record_repo_synced(repo, now_ms);
                                 merge_repo_ticket_records(
                                     &mut shell.tickets.records,

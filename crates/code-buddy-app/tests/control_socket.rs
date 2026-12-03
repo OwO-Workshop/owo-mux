@@ -3647,6 +3647,22 @@ fn ctl_notification_settings_and_toast_commands_parse_and_execute_end_to_end() -
         }
     );
 
+    for bad_toast_id in ["+5", "0", "9223372036854775808"] {
+        assert!(matches!(
+            parse_cli_args([
+                "code-buddy".into(),
+                "ctl".into(),
+                "toast".into(),
+                "dismiss".into(),
+                bad_toast_id.into(),
+            ]),
+            Err(CliError::InvalidValue {
+                flag: "<toast_id>",
+                ..
+            })
+        ));
+    }
+
     let temp = ShortTempDir::new("ctl-toast")?;
     let sock_path = temp.path().join("control.sock");
     let sock_str = sock_path.to_string_lossy().to_string();

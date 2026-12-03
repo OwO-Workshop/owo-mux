@@ -371,3 +371,76 @@ fn toast_center_session_attention_tracker_dedupes_and_clears_on_focus() {
     assert!(center.sync_session_attention_transitions(&beta_focused, &settings, 4_500, &mut bell));
     assert!(center.toasts().is_empty());
 }
+
+#[test]
+fn toast_center_dedupe_moves_refreshed_toast_to_newest_honors_toast_disabled_and_prunes_on_settings_shrink()
+-> TestResult {
+    let settings = NotificationSettings::default();
+    let mut bell = SimBellPlayer::new();
+    let mut center = ToastCenter::new();
+
+    let first = center.push(
+        ToastRequest::new(ToastKind::Info, "Keyed 1").with_dedupe_key("k1"),
+        &settings,
+        1_000,
+        &mut bell,
+    );
+    let first_id = first.toast_id.ok_or("expected first toast id")?;
+    for idx in 2..=4 {
+        let _ = center.push(
+            ToastRequest::new(ToastKind::Info, format!("Item {idx}")),
+            &settings,
+            1_000 + idx * 100,
+            &mut bell,
+        );
+    }
+
+    let refreshed = center.push(
+        ToastRequest::new(ToastKind::Info, "Keyed 1 refreshed").with_dedupe_key("k1"),
+        &settings,
+        2_000,
+        &mut bell,
+    );
+    assert_eq!(refreshed.toast_id, Some(first_id));
+    assert_eq!(
+        center.toasts().last().map(|t| t.id),
+        Some(first_id),
+        "refreshed dedupe toast must move to newest position"
+    );
+
+    let _ = center.push(
+        ToastRequest::new(ToastKind::Info, "Item 5"),
+        &settings,
+        2_100,
+        &mut bell,
+    );
+    let titles: Vec<&str> = center.toasts().iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        vec!["Item 3", "Item 4", "Keyed 1 refreshed", "Item 5"]
+    );
+
+    let audio_only = NotificationSettings {
+        toast_enabled: false,
+        bell_enabled: true,
+        ..settings
+    };
+    let suppressed = center.push(
+        ToastRequest::new(ToastKind::Success, "Keyed 1 audio").with_dedupe_key("k1"),
+        &audio_only,
+        2_200,
+        &mut bell,
+    );
+    assert!(!suppressed.shown);
+    assert!(suppressed.suppressed_toast);
+    assert!(suppressed.bell_played);
+
+    let shorter = NotificationSettings {
+        auto_dismiss_secs: 2,
+        ..settings
+    };
+    assert!(center.on_settings_updated(&shorter, 4_050));
+    let remaining_titles: Vec<&str> = center.toasts().iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(remaining_titles, vec!["Item 5"]);
+    Ok(())
+}

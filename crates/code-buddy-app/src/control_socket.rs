@@ -2093,17 +2093,16 @@ fn parse_ctl_toast_dismiss(
                 argument: arg,
             });
         }
-        let parsed = arg
-            .trim()
-            .strip_prefix("toast-")
-            .unwrap_or(arg.trim())
-            .parse::<u64>()
-            .ok()
-            .filter(|&id| id > 0)
-            .ok_or_else(|| CliError::InvalidValue {
-                flag: "<toast_id>",
-                message: format!("expected positive integer toast id, got `{arg}`"),
-            })?;
+        let raw_digits = arg.trim().strip_prefix("toast-").unwrap_or(arg.trim());
+        let parsed = (!raw_digits.is_empty()
+            && raw_digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| raw_digits.parse::<u64>().ok())
+        .flatten()
+        .filter(|&id| id > 0 && id <= i64::MAX as u64)
+        .ok_or_else(|| CliError::InvalidValue {
+            flag: "<toast_id>",
+            message: format!("expected positive integer toast id (1..={}), got `{arg}`", i64::MAX),
+        })?;
         toast_id = Some(ToastId::new(parsed));
     }
 

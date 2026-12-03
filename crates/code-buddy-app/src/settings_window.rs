@@ -1778,7 +1778,7 @@ impl SettingsWindow {
     ) -> impl IntoElement {
         let colors = snapshot.theme_colors;
         let notif = snapshot.notifications;
-        let base_theme = ThemeColors::resolve(snapshot.theme_preset, snapshot.attention_color);
+        let base_theme = snapshot.theme_colors;
 
         let dismiss_mode_buttons = div()
             .flex()
@@ -2733,6 +2733,7 @@ impl SettingsWindow {
                                     if view.add_host_form.is_some() {
                                         view.add_host_form = None;
                                     } else {
+                                        view.toast_color_editor = None;
                                         view.add_host_form = Some(AddRemoteHostFormState::new());
                                         view.focus_handle.focus(window);
                                     }
@@ -2809,6 +2810,7 @@ impl SettingsWindow {
                                     MouseButton::Left,
                                     cx.listener(move |view, _, window, cx| {
                                         cx.stop_propagation();
+                                        view.toast_color_editor = None;
                                         if let Some(active_form) = view.add_host_form.as_mut() {
                                             active_form.set_active_field(field);
                                         }

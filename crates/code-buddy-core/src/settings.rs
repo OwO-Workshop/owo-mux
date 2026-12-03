@@ -336,15 +336,17 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
     );
     root.insert(
         "notifications".into(),
-        serialize_notification_settings(&settings.notifications),
+        JsonValue::Object(notification_settings_to_json_map(&settings.notifications)),
     );
     let mut serialized = JsonValue::Object(root).to_json_string();
     serialized.push('\n');
     serialized
 }
 
-/// Serializes `NotificationSettings` into a JSON object for `settings.json` (`RULE-027`).
-fn serialize_notification_settings(notifications: &NotificationSettings) -> JsonValue {
+/// Serializes `NotificationSettings` into a JSON field map shared by `settings.json` and MCP/CLI snapshots (`RULE-027`).
+pub(crate) fn notification_settings_to_json_map(
+    notifications: &NotificationSettings,
+) -> BTreeMap<String, JsonValue> {
     let mut obj = BTreeMap::new();
     obj.insert(
         "toast_enabled".into(),
@@ -390,7 +392,7 @@ fn serialize_notification_settings(notifications: &NotificationSettings) -> Json
         "toast_success_color".into(),
         optional_hex_color_json(notifications.toast_success_color),
     );
-    JsonValue::Object(obj)
+    obj
 }
 
 /// Encodes an optional 24-bit RGB override as `#RRGGBB` or JSON `null` (`RULE-027`).

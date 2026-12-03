@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::control::ControlError;
-use crate::domain::{Session, SessionId, SessionStatus, TicketId};
+use crate::control::{ControlError, session_id_to_json};
+use crate::domain::{Session, SessionId, SessionStatus};
 use crate::json::JsonValue;
 use crate::settings::{NotificationSettings, clamp_toast_auto_dismiss_secs};
 use crate::theme::ThemeColors;
@@ -143,8 +143,6 @@ pub enum ToastAction {
     FocusSession(SessionId),
     /// Open the native Settings window (for example `"Configure"` on Host errors).
     OpenSettings,
-    /// Focus the referenced Ticket.
-    FocusTicket(TicketId),
 }
 
 impl ToastAction {
@@ -153,7 +151,6 @@ impl ToastAction {
         match self {
             Self::FocusSession(_) => "focus_session",
             Self::OpenSettings => "open_settings",
-            Self::FocusTicket(_) => "focus_ticket",
         }
     }
 }
@@ -313,8 +310,6 @@ pub enum ToastClickOutcome {
     FocusSession(SessionId),
     /// Open the native Settings window.
     OpenSettings,
-    /// Focus the referenced Ticket.
-    FocusTicket(TicketId),
 }
 
 /// Testable seam for playing a non-blocking system alert chime (`PROG-038`).
@@ -400,6 +395,21 @@ impl ToastCenter {
             };
         }
 
+        if !settings.toast_enabled {
+            let bell_played = if settings.bell_enabled && request.kind.triggers_bell() {
+                bell.play_bell(request.kind);
+                true
+            } else {
+                false
+            };
+            return ToastPushOutcome {
+                toast_id: None,
+                shown: false,
+                suppressed_toast: true,
+                bell_played,
+            };
+        }
+
         let title = sanitize_toast_title(&request.title, request.kind);
         let body = request
             .body
@@ -409,11 +419,12 @@ impl ToastCenter {
         let expires_at_ms = compute_toast_expiry_ms(settings, now_ms);
 
         if let Some(key) = request.dedupe_key.as_deref()
-            && let Some(existing) = self
+            && let Some(existing_index) = self
                 .toasts
-                .iter_mut()
-                .find(|toast| toast.dedupe_key.as_deref() == Some(key))
+                .iter()
+                .position(|toast| toast.dedupe_key.as_deref() == Some(key))
         {
+            let mut existing = self.toasts.remove(existing_index);
             existing.kind = request.kind;
             existing.title = title;
             existing.body = body;
@@ -421,8 +432,10 @@ impl ToastCenter {
             existing.action = request.action;
             existing.created_at_ms = now_ms;
             existing.expires_at_ms = expires_at_ms;
+            let existing_id = existing.id;
+            self.toasts.push(existing);
             return ToastPushOutcome {
-                toast_id: Some(existing.id),
+                toast_id: Some(existing_id),
                 shown: true,
                 suppressed_toast: false,
                 bell_played: false,
@@ -435,15 +448,6 @@ impl ToastCenter {
         } else {
             false
         };
-
-        if !settings.toast_enabled {
-            return ToastPushOutcome {
-                toast_id: None,
-                shown: false,
-                suppressed_toast: true,
-                bell_played,
-            };
-        }
 
         let id = ToastId::new(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
@@ -513,6 +517,9 @@ impl ToastCenter {
                 changed = true;
             }
         }
+        if self.prune_expired(now_ms) {
+            changed = true;
+        }
         changed
     }
 
@@ -535,7 +542,6 @@ impl ToastCenter {
         Some(match action {
             ToastAction::FocusSession(session_id) => ToastClickOutcome::FocusSession(session_id),
             ToastAction::OpenSettings => ToastClickOutcome::OpenSettings,
-            ToastAction::FocusTicket(ticket_id) => ToastClickOutcome::FocusTicket(ticket_id),
         })
     }
 
@@ -619,7 +625,10 @@ impl ToastCenter {
 /// Serializes a live `Toast` into a stable JSON object for MCP and CLI control responses (`RULE-027`).
 pub fn serialize_toast_payload(toast: &Toast) -> JsonValue {
     let mut out = BTreeMap::new();
-    out.insert("id".into(), JsonValue::Integer(toast.id.as_u64() as i64));
+    out.insert(
+        "id".into(),
+        JsonValue::Integer(toast.id.as_u64().min(i64::MAX as u64) as i64),
+    );
     out.insert(
         "kind".into(),
         JsonValue::String(toast.kind.as_str().to_string()),
@@ -635,7 +644,7 @@ pub fn serialize_toast_payload(toast: &Toast) -> JsonValue {
     out.insert(
         "session_id".into(),
         match toast.session_id {
-            Some(id) => JsonValue::Integer(id.raw() as i64),
+            Some(id) => session_id_to_json(id),
             None => JsonValue::Null,
         },
     );

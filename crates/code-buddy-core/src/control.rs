@@ -45,6 +45,7 @@ use crate::settings::{
     AppSettings, DefaultSidebarMode, MAX_TERMINAL_FONT_SIZE_PX, MAX_TOAST_AUTO_DISMISS_SECS,
     MIN_TERMINAL_FONT_SIZE_PX, MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings,
     clamp_terminal_font_size_px, clamp_toast_auto_dismiss_secs,
+    notification_settings_to_json_map,
 };
 use crate::terminal::TerminalBackend;
 #[cfg(any(test, feature = "sim"))]
@@ -2864,7 +2865,10 @@ impl ControlCommand {
             }
             Self::DismissToasts { toast_id } => {
                 if let Some(id) = toast_id {
-                    map.insert("toast_id".into(), JsonValue::Integer(id.as_u64() as i64));
+                    map.insert(
+                        "toast_id".into(),
+                        JsonValue::Integer(id.as_u64().min(i64::MAX as u64) as i64),
+                    );
                 }
             }
             Self::NavigateUi { target } => {
@@ -3880,51 +3884,7 @@ fn serialize_notification_settings_snapshot(
     notifications: &NotificationSettings,
     colors: ThemeColors,
 ) -> JsonValue {
-    let mut out = BTreeMap::new();
-    out.insert(
-        "toast_enabled".into(),
-        JsonValue::Bool(notifications.toast_enabled),
-    );
-    out.insert(
-        "bell_enabled".into(),
-        JsonValue::Bool(notifications.bell_enabled),
-    );
-    out.insert(
-        "auto_dismiss".into(),
-        JsonValue::Bool(notifications.auto_dismiss),
-    );
-    out.insert(
-        "auto_dismiss_secs".into(),
-        JsonValue::Integer(clamp_toast_auto_dismiss_secs(notifications.auto_dismiss_secs) as i64),
-    );
-    out.insert(
-        "notify_on_attention".into(),
-        JsonValue::Bool(notifications.notify_on_attention),
-    );
-    out.insert(
-        "notify_on_error".into(),
-        JsonValue::Bool(notifications.notify_on_error),
-    );
-    out.insert(
-        "notify_on_info".into(),
-        JsonValue::Bool(notifications.notify_on_info),
-    );
-    out.insert(
-        "toast_info_color".into(),
-        optional_hex_to_json(notifications.toast_info_color),
-    );
-    out.insert(
-        "toast_attention_color".into(),
-        optional_hex_to_json(notifications.toast_attention_color),
-    );
-    out.insert(
-        "toast_error_color".into(),
-        optional_hex_to_json(notifications.toast_error_color),
-    );
-    out.insert(
-        "toast_success_color".into(),
-        optional_hex_to_json(notifications.toast_success_color),
-    );
+    let mut out = notification_settings_to_json_map(notifications);
     let mut effective = BTreeMap::new();
     for kind in ToastKind::ALL {
         effective.insert(
@@ -3938,14 +3898,6 @@ fn serialize_notification_settings_snapshot(
     }
     out.insert("effective_colors".into(), JsonValue::Object(effective));
     JsonValue::Object(out)
-}
-
-/// Encodes an optional 24-bit RGB override as `#RRGGBB` or `null` (`RULE-027`).
-fn optional_hex_to_json(color: Option<u32>) -> JsonValue {
-    match color {
-        Some(rgb) => JsonValue::String(format_hex_rgb_color(rgb)),
-        None => JsonValue::Null,
-    }
 }
 
 /// Shared serializer for `send_toast` MCP and CLI responses (`RULE-027`).
@@ -5915,7 +5867,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "get_settings",
-            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, ambient_visible, ambient_preset, dangerously_skip_permissions, confirm_close_session, and session_override_count).",
+            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, ambient_visible, ambient_preset, dangerously_skip_permissions, confirm_close_session, keep_alive_enabled, notifications, and session_override_count).",
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(

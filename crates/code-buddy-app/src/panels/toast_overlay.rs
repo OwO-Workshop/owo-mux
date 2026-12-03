@@ -38,6 +38,9 @@ unsafe extern "C" {
 }
 
 impl BellPlayer for MacOsBellPlayer {
+    /// Plays the macOS user alert sound asynchronously via AppKit `NSBeep()`.
+    ///
+    /// Safety: `NSBeep` takes no arguments, returns `void`, and is part of the public AppKit C ABI already linked by GPUI on macOS.
     fn play_bell(&mut self, _kind: ToastKind) {
         #[cfg(target_os = "macos")]
         unsafe {
@@ -54,7 +57,7 @@ pub(crate) fn detect_completed_tickets(
 ) -> Vec<(TicketId, u64, String)> {
     let mut completed = Vec::new();
     for old in previous_records {
-        if &old.repository != repo {
+        if !old.is_open || &old.repository != repo {
             continue;
         }
         let still_open = fresh_open_tickets
