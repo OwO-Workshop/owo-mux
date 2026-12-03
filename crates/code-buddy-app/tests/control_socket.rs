@@ -490,7 +490,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(28)
+            Some(30)
         );
         assert_eq!(
             responses[3]
@@ -594,7 +594,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(40)
+            Some(42)
         );
         assert_eq!(
             responses[1]
@@ -634,7 +634,7 @@ fn code_buddy_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> 
                 .and_then(|r| r.get("tools"))
                 .and_then(JsonValue::as_array)
                 .map(<[_]>::len),
-            Some(40)
+            Some(42)
         );
         assert_eq!(
             responses[1]
@@ -2769,6 +2769,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 dangerously_skip_permissions: Some(true),
                 confirm_close_session: Some(false),
                 keep_alive_enabled: None,
+                notifications: code_buddy_core::NotificationSettingsUpdate::default(),
             },
             socket_path: None,
         }
@@ -2797,6 +2798,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 dangerously_skip_permissions: Some(false),
                 confirm_close_session: None,
                 keep_alive_enabled: None,
+                notifications: code_buddy_core::NotificationSettingsUpdate::default(),
             },
             socket_path: None,
         }
@@ -2825,6 +2827,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 dangerously_skip_permissions: None,
                 confirm_close_session: Some(true),
                 keep_alive_enabled: None,
+                notifications: code_buddy_core::NotificationSettingsUpdate::default(),
             },
             socket_path: None,
         }
@@ -2855,6 +2858,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
+                notifications: code_buddy_core::NotificationSettingsUpdate::default(),
             },
             socket_path: None,
         }
@@ -2885,6 +2889,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: None,
+                notifications: code_buddy_core::NotificationSettingsUpdate::default(),
             },
             socket_path: None,
         }
@@ -2913,6 +2918,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
                 keep_alive_enabled: Some(false),
+                notifications: code_buddy_core::NotificationSettingsUpdate::default(),
             },
             socket_path: None,
         }
@@ -3512,6 +3518,220 @@ fn ctl_settings_ui_and_screenshot_end_to_end_with_mock_screencapture() -> TestRe
         Some(false)
     );
     assert!(mcp_ok_png.exists());
+
+    Ok(())
+}
+
+#[test]
+fn ctl_notification_settings_and_toast_commands_parse_and_execute_end_to_end() -> TestResult {
+    let parsed_settings = parse_cli_args([
+        "code-buddy".into(),
+        "ctl".into(),
+        "settings".into(),
+        "set".into(),
+        "--toast-enabled".into(),
+        "true".into(),
+        "--bell-enabled".into(),
+        "false".into(),
+        "--auto-dismiss".into(),
+        "false".into(),
+        "--auto-dismiss-secs".into(),
+        "15".into(),
+        "--notify-on-attention".into(),
+        "true".into(),
+        "--notify-on-error".into(),
+        "true".into(),
+        "--notify-on-info".into(),
+        "false".into(),
+        "--toast-info-color".into(),
+        "#38BDF8".into(),
+        "--toast-attention-color".into(),
+        "amber".into(),
+        "--toast-error-color".into(),
+        "#EF4444".into(),
+        "--toast-success-color".into(),
+        "default".into(),
+    ])?;
+    assert_eq!(
+        parsed_settings,
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                theme_preset: None,
+                attention_color: None,
+                icon_pack: None,
+                apply_to_all: false,
+                show_inline_buddies: None,
+                default_sidebar_mode: None,
+                terminal_font_size_px: None,
+                ambient_visible: None,
+                ambient_preset: None,
+                dangerously_skip_permissions: None,
+                confirm_close_session: None,
+                keep_alive_enabled: None,
+                notifications: code_buddy_core::NotificationSettingsUpdate {
+                    toast_enabled: Some(true),
+                    bell_enabled: Some(false),
+                    auto_dismiss: Some(false),
+                    auto_dismiss_secs: Some(15),
+                    notify_on_attention: Some(true),
+                    notify_on_error: Some(true),
+                    notify_on_info: Some(false),
+                    toast_info_color: Some(AttentionColorUpdate::Color(0x38BDF8)),
+                    toast_attention_color: Some(AttentionColorUpdate::Color(0xFBBF24)),
+                    toast_error_color: Some(AttentionColorUpdate::Color(0xEF4444)),
+                    toast_success_color: Some(AttentionColorUpdate::Default),
+                },
+            },
+            socket_path: None,
+        }
+    );
+
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "settings".into(),
+            "set".into(),
+            "--auto-dismiss-secs".into(),
+            "1".into(),
+        ]),
+        Err(CliError::InvalidValue {
+            flag: "--auto-dismiss-secs",
+            ..
+        })
+    ));
+
+    let parsed_send = parse_cli_args([
+        "code-buddy".into(),
+        "ctl".into(),
+        "toast".into(),
+        "send".into(),
+        "--kind".into(),
+        "error".into(),
+        "--title".into(),
+        "Host devbox offline".into(),
+        "--body".into(),
+        "SSH timed out".into(),
+        "--action".into(),
+        "configure".into(),
+    ])?;
+    assert_eq!(
+        parsed_send,
+        CliCommand::Ctl {
+            command: ControlCommand::SendToast {
+                kind: code_buddy_core::ToastKind::Error,
+                title: "Host devbox offline".into(),
+                body: Some("SSH timed out".into()),
+                session_id: None,
+                action: Some(code_buddy_core::ToastActionRequest::OpenSettings),
+                action_label: None,
+            },
+            socket_path: None,
+        }
+    );
+
+    let parsed_dismiss = parse_cli_args([
+        "code-buddy".into(),
+        "ctl".into(),
+        "toast".into(),
+        "dismiss".into(),
+        "toast-4".into(),
+    ])?;
+    assert_eq!(
+        parsed_dismiss,
+        CliCommand::Ctl {
+            command: ControlCommand::DismissToasts {
+                toast_id: Some(code_buddy_core::ToastId::new(4)),
+            },
+            socket_path: None,
+        }
+    );
+
+    for bad_toast_id in ["+5", "0", "9223372036854775808"] {
+        assert!(matches!(
+            parse_cli_args([
+                "code-buddy".into(),
+                "ctl".into(),
+                "toast".into(),
+                "dismiss".into(),
+                bad_toast_id.into(),
+            ]),
+            Err(CliError::InvalidValue {
+                flag: "<toast_id>",
+                ..
+            })
+        ));
+    }
+
+    let temp = ShortTempDir::new("ctl-toast")?;
+    let sock_path = temp.path().join("control.sock");
+    let sock_str = sock_path.to_string_lossy().to_string();
+    let sim = Arc::new(Mutex::new(SimControlServer::new_with_local_session()?));
+    let _listener = spawn_sim_listener(sock_path, McpPolicy::default(), Arc::clone(&sim))?;
+
+    let (set_code, set_json) = run_ctl_cli_command(&[
+        "ctl",
+        "settings",
+        "set",
+        "--auto-dismiss",
+        "false",
+        "--auto-dismiss-secs",
+        "20",
+        "--toast-error-color",
+        "#EF4444",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(set_code, Some(0));
+    assert_eq!(
+        set_json
+            .get("notifications")
+            .and_then(|n| n.get("auto_dismiss"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        set_json
+            .get("notifications")
+            .and_then(|n| n.get("auto_dismiss_secs"))
+            .and_then(JsonValue::as_u64),
+        Some(20)
+    );
+
+    let (send_code, send_json) = run_ctl_cli_command(&[
+        "ctl",
+        "toast",
+        "send",
+        "--kind",
+        "error",
+        "--title",
+        "Host devbox offline",
+        "--action",
+        "configure",
+        "--socket",
+        &sock_str,
+    ])?;
+    assert_eq!(send_code, Some(0));
+    assert_eq!(
+        send_json.get("shown").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        send_json.get("active_count").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+
+    let (dismiss_code, dismiss_json) =
+        run_ctl_cli_command(&["ctl", "toast", "dismiss", "--socket", &sock_str])?;
+    assert_eq!(dismiss_code, Some(0));
+    assert_eq!(
+        dismiss_json.get("dismissed").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        dismiss_json.get("remaining").and_then(JsonValue::as_u64),
+        Some(0)
+    );
 
     Ok(())
 }

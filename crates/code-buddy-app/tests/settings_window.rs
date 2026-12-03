@@ -1,15 +1,15 @@
 use code_buddy_app::settings_window::{
     ATTENTION_COLOR_SWATCHES, AddRemoteHostField, AddRemoteHostFormState,
     SETTINGS_PREVIEW_MAX_ICONS, SETTINGS_WINDOW_HEIGHT_PX, SETTINGS_WINDOW_WIDTH_PX,
-    SettingsSnapshot, SettingsWindowKeyAction, apply_startup_app_settings, pack_preview_strip,
-    resolve_settings_window_key, settings_ambient_preset_button_id,
+    SettingsSnapshot, SettingsWindowKeyAction, ToastColorHexEditor, apply_startup_app_settings,
+    pack_preview_strip, resolve_settings_window_key, settings_ambient_preset_button_id,
 };
 use code_buddy_app::{APP_DISPLAY_NAME, SETTINGS_WINDOW_TITLE, build_app_menus};
 use code_buddy_core::{
     AmbientPreset, AppSettings, BuddyIconId, BuddyStateController, CockpitRuntime,
     DEFAULT_TMUX_SESSION_NAME, DefaultSidebarMode, Host, HostId, IconPackId, KeyModifiers,
-    PanelSlot, SimSessionBackend, SimTerminalBackend, StandardBuddy, TerminalSize, ThemeColors,
-    ThemePreset,
+    NotificationSettings, PanelSlot, SimSessionBackend, SimTerminalBackend, StandardBuddy,
+    TerminalSize, ThemeColors, ThemePreset, ToastKind,
 };
 use gpui::{MenuItem, SystemMenuType};
 
@@ -188,6 +188,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         dangerously_skip_permissions: false,
         confirm_close_session: false,
         keep_alive_enabled: true,
+        notifications: NotificationSettings::default(),
     };
     let (preset, colors) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &custom_settings)?;
@@ -220,6 +221,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         dangerously_skip_permissions: true,
         confirm_close_session: true,
         keep_alive_enabled: false,
+        notifications: NotificationSettings::default(),
     };
     let (preset2, colors2) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &expanded_settings)?;
@@ -364,6 +366,7 @@ fn settings_ambient_bar_snapshot_and_preset_ids_cover_all_presets_including_aqua
         confirm_close_session: true,
         keep_alive_enabled: true,
         keep_alive_headline: "Active — Clamshell Mode supported (AC + external display)",
+        notifications: NotificationSettings::default(),
         session_override_count: 0,
         hosts: Vec::new(),
     };
@@ -378,4 +381,34 @@ fn settings_ambient_bar_snapshot_and_preset_ids_cover_all_presets_including_aqua
 
     assert_ne!(hidden_aquarium, visible_aquarium);
     assert_ne!(visible_aquarium, visible_space);
+}
+
+#[test]
+fn toast_color_hex_editor_filters_input_validates_hex_and_clears_to_theme_default() {
+    let mut editor = ToastColorHexEditor::new(ToastKind::Info, Some(0x38BDF8));
+    assert_eq!(editor.target, ToastKind::Info);
+    assert_eq!(editor.buffer, "#38BDF8");
+    assert_eq!(editor.parse_override(), Ok(Some(0x38BDF8)));
+
+    editor.backspace();
+    assert_eq!(editor.buffer, "#38BDF");
+    assert!(editor.parse_override().is_err());
+
+    assert!(!editor.insert_text("xyz!"));
+    assert!(editor.insert_text("a"));
+    assert_eq!(editor.buffer, "#38BDFA");
+    assert_eq!(editor.parse_override(), Ok(Some(0x38BDFA)));
+
+    assert!(!editor.insert_text("9"));
+    assert_eq!(editor.buffer, "#38BDFA");
+
+    editor.clear();
+    assert_eq!(editor.buffer, "");
+    assert_eq!(editor.parse_override(), Ok(None));
+
+    let mut fresh = ToastColorHexEditor::new(ToastKind::Error, None);
+    assert_eq!(fresh.buffer, "");
+    assert!(fresh.insert_text("ef4444"));
+    assert_eq!(fresh.buffer, "EF4444");
+    assert_eq!(fresh.parse_override(), Ok(Some(0xEF4444)));
 }

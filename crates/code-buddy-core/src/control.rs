@@ -26,6 +26,13 @@ use crate::host_config::{CodeBuddyConfig, parse_toml_string, strip_toml_comment}
 use crate::icon_packs::{BuddyIconId, IconPackId};
 use crate::input::{KeyModifiers, TerminalKeyInput, encode_key_input, encode_paste_bytes};
 use crate::json::{JsonValue, decode_base64, parse_json};
+#[cfg(any(test, feature = "sim"))]
+use crate::notifications::SimBellPlayer;
+use crate::notifications::{
+    MAX_TOAST_ACTION_LABEL_CHARS, MAX_TOAST_BODY_CHARS, MAX_TOAST_TITLE_CHARS, Toast, ToastAction,
+    ToastActionButton, ToastCenter, ToastId, ToastKind, ToastPushOutcome, ToastRequest,
+    resolve_toast_accent_color, serialize_toast_payload,
+};
 use crate::power::KeepAliveSummary;
 #[cfg(any(test, feature = "sim"))]
 use crate::power::{KeepAliveController, PowerEnvironment, SimPowerAssertion};
@@ -35,8 +42,10 @@ use crate::session_backend::SessionBackend;
 use crate::session_backend::SimSessionBackend;
 use crate::session_persistence::SidebarMode;
 use crate::settings::{
-    AppSettings, DefaultSidebarMode, MAX_TERMINAL_FONT_SIZE_PX, MIN_TERMINAL_FONT_SIZE_PX,
-    clamp_terminal_font_size_px,
+    AppSettings, DefaultSidebarMode, MAX_TERMINAL_FONT_SIZE_PX, MAX_TOAST_AUTO_DISMISS_SECS,
+    MIN_TERMINAL_FONT_SIZE_PX, MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings,
+    clamp_terminal_font_size_px, clamp_toast_auto_dismiss_secs,
+    notification_settings_to_json_map,
 };
 use crate::terminal::TerminalBackend;
 #[cfg(any(test, feature = "sim"))]
@@ -294,6 +303,8 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "list_tickets"
         | "focus_ticket" => Some(CapabilityTier::Read),
         "update_settings"
+        | "send_toast"
+        | "dismiss_toasts"
         | "navigate_ui"
         | "toggle_panel"
         | "reset_layout"
@@ -1037,6 +1048,139 @@ impl AttentionColorUpdate {
     }
 }
 
+/// Partial notification settings patch accepted by `update_settings` and `code-buddy ctl settings set`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NotificationSettingsUpdate {
+    /// Optional master toggle for bottom-right toast overlays.
+    pub toast_enabled: Option<bool>,
+    /// Optional master toggle for non-blocking macOS Bell chimes.
+    pub bell_enabled: Option<bool>,
+    /// Optional toggle between auto-dismiss (`true`) and click-to-dismiss (`false`).
+    pub auto_dismiss: Option<bool>,
+    /// Optional auto-dismiss lifetime in seconds (`2..=60`).
+    pub auto_dismiss_secs: Option<u64>,
+    /// Optional toggle for `NeedsAttention` notifications.
+    pub notify_on_attention: Option<bool>,
+    /// Optional toggle for `Error` notifications.
+    pub notify_on_error: Option<bool>,
+    /// Optional toggle for `Info` and Ticket-Done completion notifications.
+    pub notify_on_info: Option<bool>,
+    /// Optional custom `#RRGGBB` override (or `Default` reset) for `Info` toasts.
+    pub toast_info_color: Option<AttentionColorUpdate>,
+    /// Optional custom `#RRGGBB` override (or `Default` reset) for `NeedsAttention` toasts.
+    pub toast_attention_color: Option<AttentionColorUpdate>,
+    /// Optional custom `#RRGGBB` override (or `Default` reset) for `Error` toasts.
+    pub toast_error_color: Option<AttentionColorUpdate>,
+    /// Optional custom `#RRGGBB` override (or `Default` reset) for `Success` toasts.
+    pub toast_success_color: Option<AttentionColorUpdate>,
+}
+
+impl NotificationSettingsUpdate {
+    /// Returns `true` when no notification fields were specified in the patch.
+    pub const fn is_empty(&self) -> bool {
+        self.toast_enabled.is_none()
+            && self.bell_enabled.is_none()
+            && self.auto_dismiss.is_none()
+            && self.auto_dismiss_secs.is_none()
+            && self.notify_on_attention.is_none()
+            && self.notify_on_error.is_none()
+            && self.notify_on_info.is_none()
+            && self.toast_info_color.is_none()
+            && self.toast_attention_color.is_none()
+            && self.toast_error_color.is_none()
+            && self.toast_success_color.is_none()
+    }
+
+    /// Applies every specified field in `self` onto `target` in place (`RULE-027`).
+    pub fn apply_to(&self, target: &mut NotificationSettings) {
+        if let Some(enabled) = self.toast_enabled {
+            target.toast_enabled = enabled;
+        }
+        if let Some(enabled) = self.bell_enabled {
+            target.bell_enabled = enabled;
+        }
+        if let Some(enabled) = self.auto_dismiss {
+            target.auto_dismiss = enabled;
+        }
+        if let Some(secs) = self.auto_dismiss_secs {
+            target.auto_dismiss_secs = clamp_toast_auto_dismiss_secs(secs);
+        }
+        if let Some(enabled) = self.notify_on_attention {
+            target.notify_on_attention = enabled;
+        }
+        if let Some(enabled) = self.notify_on_error {
+            target.notify_on_error = enabled;
+        }
+        if let Some(enabled) = self.notify_on_info {
+            target.notify_on_info = enabled;
+        }
+        if let Some(color) = self.toast_info_color {
+            target.toast_info_color = color.to_option();
+        }
+        if let Some(color) = self.toast_attention_color {
+            target.toast_attention_color = color.to_option();
+        }
+        if let Some(color) = self.toast_error_color {
+            target.toast_error_color = color.to_option();
+        }
+        if let Some(color) = self.toast_success_color {
+            target.toast_success_color = color.to_option();
+        }
+    }
+}
+
+/// Action button target supported by MCP/CLI `send_toast`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastActionRequest {
+    /// Opens the native Settings window (defaults to label `"Configure"`).
+    OpenSettings,
+}
+
+impl ToastActionRequest {
+    /// Lowercase wire name for `send_toast` serialization.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenSettings => "open_settings",
+        }
+    }
+
+    /// Builds the corresponding `ToastActionButton` using `custom_label` or the default label.
+    pub fn into_button(self, custom_label: Option<&str>) -> ToastActionButton {
+        match self {
+            Self::OpenSettings => match custom_label.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(label) => ToastActionButton::new(label, ToastAction::OpenSettings),
+                None => ToastActionButton::configure_settings(),
+            },
+        }
+    }
+}
+
+/// Parses an optional `send_toast` `action` wire value (`open_settings` or `configure`) (`RULE-027`).
+pub fn parse_toast_action_arg(tool: &str, raw: &str) -> Result<ToastActionRequest, ControlError> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "open_settings" | "configure" | "settings" => Ok(ToastActionRequest::OpenSettings),
+        _ => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("unknown toast action `{raw}` (expected open_settings or configure)"),
+        }),
+    }
+}
+
+/// Validates a numeric `auto_dismiss_secs` in `2.0..=60.0` seconds (`RULE-027`, `PROG-064`).
+pub fn parse_toast_auto_dismiss_secs_f64(tool: &str, value: f64) -> Result<u64, ControlError> {
+    let min = MIN_TOAST_AUTO_DISMISS_SECS as f64;
+    let max = MAX_TOAST_AUTO_DISMISS_SECS as f64;
+    if !value.is_finite() || value < min || value > max {
+        return Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!(
+                "auto_dismiss_secs must be within {MIN_TOAST_AUTO_DISMISS_SECS}..={MAX_TOAST_AUTO_DISMISS_SECS}, got `{value}`"
+            ),
+        });
+    }
+    Ok(clamp_toast_auto_dismiss_secs(value.round() as u64))
+}
+
 /// Parses a Needs-Attention color specification (`#RRGGBB`, named swatch, or `"default"`) (`RULE-027`).
 pub fn parse_attention_color_spec(
     tool: &str,
@@ -1278,6 +1422,28 @@ pub enum ControlCommand {
         confirm_close_session: Option<bool>,
         /// Optional flag enabling or disabling OwO Mux's macOS Keep Alive ("caffeine") assertion.
         keep_alive_enabled: Option<bool>,
+        /// Optional toast notification and macOS Bell preference updates.
+        notifications: NotificationSettingsUpdate,
+    },
+    /// Enqueues a bottom-right toast notification and optional Bell alert honoring `NotificationSettings`.
+    SendToast {
+        /// Visual and Bell notification category (`Info`, `NeedsAttention`, `Error`, `Success`).
+        kind: ToastKind,
+        /// Non-empty toast heading.
+        title: String,
+        /// Optional detail body line.
+        body: Option<String>,
+        /// Optional target Session ID focused when clicking the toast body.
+        session_id: Option<SessionId>,
+        /// Optional action button target (for example `OpenSettings`).
+        action: Option<ToastActionRequest>,
+        /// Optional custom action button label (defaults to `"Configure"` for `OpenSettings`).
+        action_label: Option<String>,
+    },
+    /// Dismisses one toast by `toast_id` or clears all active toasts when omitted.
+    DismissToasts {
+        /// Optional target toast ID; when `None`, clears all active toasts.
+        toast_id: Option<ToastId>,
     },
     /// Navigates cockpit UI overlays, modals, popovers, Sidebar mode, right-drawer tab, or Settings window.
     NavigateUi {
@@ -1516,6 +1682,8 @@ impl ControlCommand {
                 dangerously_skip_permissions: None,
                 ..
             }
+            | Self::SendToast { .. }
+            | Self::DismissToasts { .. }
             | Self::NavigateUi { .. }
             | Self::TogglePanel { .. }
             | Self::ResetLayout
@@ -1551,6 +1719,8 @@ impl ControlCommand {
             Self::GetState => "get_state",
             Self::GetSettings => "get_settings",
             Self::UpdateSettings { .. } => "update_settings",
+            Self::SendToast { .. } => "send_toast",
+            Self::DismissToasts { .. } => "dismiss_toasts",
             Self::NavigateUi { .. } => "navigate_ui",
             Self::CaptureScreenshot { .. } => "capture_screenshot",
             Self::ListPanels => "list_panels",
@@ -1630,6 +1800,17 @@ impl ControlCommand {
                         "dangerously_skip_permissions",
                         "confirm_close_session",
                         "keep_alive_enabled",
+                        "toast_enabled",
+                        "bell_enabled",
+                        "auto_dismiss",
+                        "auto_dismiss_secs",
+                        "notify_on_attention",
+                        "notify_on_error",
+                        "notify_on_info",
+                        "toast_info_color",
+                        "toast_attention_color",
+                        "toast_error_color",
+                        "toast_success_color",
                     ],
                 )?;
                 let theme_preset = optional_non_empty_string(name, args, "theme_preset")?
@@ -1688,6 +1869,45 @@ impl ControlCommand {
                     optional_bool(name, args, "dangerously_skip_permissions")?;
                 let confirm_close_session = optional_bool(name, args, "confirm_close_session")?;
                 let keep_alive_enabled = optional_bool(name, args, "keep_alive_enabled")?;
+                let toast_enabled = optional_bool(name, args, "toast_enabled")?;
+                let bell_enabled = optional_bool(name, args, "bell_enabled")?;
+                let auto_dismiss = optional_bool(name, args, "auto_dismiss")?;
+                let auto_dismiss_secs = match args.get("auto_dismiss_secs") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Integer(num)) => {
+                        Some(parse_toast_auto_dismiss_secs_f64(name, *num as f64)?)
+                    }
+                    Some(JsonValue::Float(num)) => {
+                        Some(parse_toast_auto_dismiss_secs_f64(name, *num)?)
+                    }
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`auto_dismiss_secs` must be a number in 2..=60".into(),
+                        });
+                    }
+                };
+                let notify_on_attention = optional_bool(name, args, "notify_on_attention")?;
+                let notify_on_error = optional_bool(name, args, "notify_on_error")?;
+                let notify_on_info = optional_bool(name, args, "notify_on_info")?;
+                let toast_info_color = optional_color_update(name, args, "toast_info_color")?;
+                let toast_attention_color =
+                    optional_color_update(name, args, "toast_attention_color")?;
+                let toast_error_color = optional_color_update(name, args, "toast_error_color")?;
+                let toast_success_color = optional_color_update(name, args, "toast_success_color")?;
+                let notifications = NotificationSettingsUpdate {
+                    toast_enabled,
+                    bell_enabled,
+                    auto_dismiss,
+                    auto_dismiss_secs,
+                    notify_on_attention,
+                    notify_on_error,
+                    notify_on_info,
+                    toast_info_color,
+                    toast_attention_color,
+                    toast_error_color,
+                    toast_success_color,
+                };
 
                 if theme_preset.is_none()
                     && attention_color.is_none()
@@ -1701,6 +1921,7 @@ impl ControlCommand {
                     && dangerously_skip_permissions.is_none()
                     && confirm_close_session.is_none()
                     && keep_alive_enabled.is_none()
+                    && notifications.is_empty()
                 {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
@@ -1721,7 +1942,89 @@ impl ControlCommand {
                     dangerously_skip_permissions,
                     confirm_close_session,
                     keep_alive_enabled,
+                    notifications,
                 })
+            }
+            "send_toast" => {
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &[
+                        "kind",
+                        "title",
+                        "body",
+                        "session_id",
+                        "action",
+                        "action_label",
+                    ],
+                )?;
+                let kind = optional_non_empty_string(name, args, "kind")?
+                    .map(|raw| ToastKind::parse(name, &raw))
+                    .transpose()?
+                    .unwrap_or(ToastKind::Info);
+                let title = require_non_empty_string(name, args, "title")?;
+                if title.chars().count() > MAX_TOAST_TITLE_CHARS {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: format!(
+                            "`title` exceeds maximum length of {MAX_TOAST_TITLE_CHARS} characters"
+                        ),
+                    });
+                }
+                let body = optional_non_empty_string(name, args, "body")?;
+                if let Some(text) = &body
+                    && text.chars().count() > MAX_TOAST_BODY_CHARS
+                {
+                    return Err(ControlError::InvalidParams {
+                        tool: name.into(),
+                        message: format!(
+                            "`body` exceeds maximum length of {MAX_TOAST_BODY_CHARS} characters"
+                        ),
+                    });
+                }
+                let session_id = optional_session_id(name, args)?;
+                let action = optional_non_empty_string(name, args, "action")?
+                    .map(|raw| parse_toast_action_arg(name, &raw))
+                    .transpose()?;
+                let action_label = optional_non_empty_string(name, args, "action_label")?;
+                if let Some(label) = &action_label {
+                    if action.is_none() {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`action_label` requires `action` to be specified".into(),
+                        });
+                    }
+                    if label.chars().count() > MAX_TOAST_ACTION_LABEL_CHARS {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: format!(
+                                "`action_label` exceeds maximum length of {MAX_TOAST_ACTION_LABEL_CHARS} characters"
+                            ),
+                        });
+                    }
+                }
+                Ok(Self::SendToast {
+                    kind,
+                    title,
+                    body,
+                    session_id,
+                    action,
+                    action_label,
+                })
+            }
+            "dismiss_toasts" => {
+                reject_unknown_keys(name, args, &["toast_id"])?;
+                let toast_id = match args.get("toast_id") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Integer(num)) if *num > 0 => Some(ToastId::new(*num as u64)),
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`toast_id` must be a positive integer or null".into(),
+                        });
+                    }
+                };
+                Ok(Self::DismissToasts { toast_id })
             }
             "navigate_ui" => {
                 reject_unknown_keys(
@@ -2429,6 +2732,7 @@ impl ControlCommand {
                 dangerously_skip_permissions,
                 confirm_close_session,
                 keep_alive_enabled,
+                notifications,
             } => {
                 if let Some(preset) = theme_preset {
                     map.insert(
@@ -2486,6 +2790,85 @@ impl ControlCommand {
                 }
                 if let Some(keep_alive) = keep_alive_enabled {
                     map.insert("keep_alive_enabled".into(), JsonValue::Bool(*keep_alive));
+                }
+                if let Some(enabled) = notifications.toast_enabled {
+                    map.insert("toast_enabled".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(enabled) = notifications.bell_enabled {
+                    map.insert("bell_enabled".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(enabled) = notifications.auto_dismiss {
+                    map.insert("auto_dismiss".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(secs) = notifications.auto_dismiss_secs {
+                    map.insert(
+                        "auto_dismiss_secs".into(),
+                        JsonValue::Integer(clamp_toast_auto_dismiss_secs(secs) as i64),
+                    );
+                }
+                if let Some(enabled) = notifications.notify_on_attention {
+                    map.insert("notify_on_attention".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(enabled) = notifications.notify_on_error {
+                    map.insert("notify_on_error".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(enabled) = notifications.notify_on_info {
+                    map.insert("notify_on_info".into(), JsonValue::Bool(enabled));
+                }
+                if let Some(color) = notifications.toast_info_color {
+                    map.insert(
+                        "toast_info_color".into(),
+                        JsonValue::String(color.to_wire_string()),
+                    );
+                }
+                if let Some(color) = notifications.toast_attention_color {
+                    map.insert(
+                        "toast_attention_color".into(),
+                        JsonValue::String(color.to_wire_string()),
+                    );
+                }
+                if let Some(color) = notifications.toast_error_color {
+                    map.insert(
+                        "toast_error_color".into(),
+                        JsonValue::String(color.to_wire_string()),
+                    );
+                }
+                if let Some(color) = notifications.toast_success_color {
+                    map.insert(
+                        "toast_success_color".into(),
+                        JsonValue::String(color.to_wire_string()),
+                    );
+                }
+            }
+            Self::SendToast {
+                kind,
+                title,
+                body,
+                session_id,
+                action,
+                action_label,
+            } => {
+                map.insert("kind".into(), JsonValue::String(kind.as_str().into()));
+                map.insert("title".into(), JsonValue::String(title.clone()));
+                if let Some(body_text) = body {
+                    map.insert("body".into(), JsonValue::String(body_text.clone()));
+                }
+                if let Some(sid) = session_id {
+                    map.insert("session_id".into(), session_id_to_json(*sid));
+                }
+                if let Some(act) = action {
+                    map.insert("action".into(), JsonValue::String(act.as_str().into()));
+                }
+                if let Some(label) = action_label {
+                    map.insert("action_label".into(), JsonValue::String(label.clone()));
+                }
+            }
+            Self::DismissToasts { toast_id } => {
+                if let Some(id) = toast_id {
+                    map.insert(
+                        "toast_id".into(),
+                        JsonValue::Integer(id.as_u64().min(i64::MAX as u64) as i64),
+                    );
                 }
             }
             Self::NavigateUi { target } => {
@@ -2893,6 +3276,23 @@ fn optional_bool(
         Some(_) => Err(ControlError::InvalidParams {
             tool: tool.into(),
             message: format!("field `{key}` must be a boolean"),
+        }),
+    }
+}
+
+/// Extracts an optional `#RRGGBB`/swatch/`"default"`/`null` color override field `key` (`RULE-027`).
+fn optional_color_update(
+    tool: &str,
+    args: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Option<AttentionColorUpdate>, ControlError> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(JsonValue::Null) => Ok(Some(AttentionColorUpdate::Default)),
+        Some(JsonValue::String(raw)) => Ok(Some(parse_attention_color_spec(tool, raw)?)),
+        Some(_) => Err(ControlError::InvalidParams {
+            tool: tool.into(),
+            message: format!("`{key}` must be a #RRGGBB/swatch/default string or null"),
         }),
     }
 }
@@ -3350,6 +3750,8 @@ pub struct SettingsStateSnapshot {
     pub confirm_close_session: bool,
     /// Whether OwO Mux's macOS Keep Alive ("caffeine") assertion is enabled (on by default).
     pub keep_alive_enabled: bool,
+    /// Toast overlay and macOS Bell notification preferences.
+    pub notifications: NotificationSettings,
     /// Count of live Sessions carrying a per-Session Buddy sprite override.
     pub session_override_count: usize,
 }
@@ -3371,6 +3773,7 @@ impl Default for SettingsStateSnapshot {
             dangerously_skip_permissions: defaults.dangerously_skip_permissions,
             confirm_close_session: defaults.confirm_close_session,
             keep_alive_enabled: defaults.keep_alive_enabled,
+            notifications: defaults.notifications,
             session_override_count: 0,
         }
     }
@@ -3460,6 +3863,11 @@ pub fn serialize_settings_state_payload(settings: &SettingsStateSnapshot) -> Jso
         "confirm_close_session".into(),
         JsonValue::Bool(settings.confirm_close_session),
     );
+    let base_colors = ThemeColors::resolve(settings.theme_preset, settings.attention_color);
+    out.insert(
+        "notifications".into(),
+        serialize_notification_settings_snapshot(&settings.notifications, base_colors),
+    );
     out.insert(
         "keep_alive_enabled".into(),
         JsonValue::Bool(settings.keep_alive_enabled),
@@ -3468,6 +3876,59 @@ pub fn serialize_settings_state_payload(settings: &SettingsStateSnapshot) -> Jso
         "session_override_count".into(),
         usize_to_json(settings.session_override_count),
     );
+    JsonValue::Object(out)
+}
+
+/// Serializes `NotificationSettings` alongside resolved effective `#RRGGBB` toast colors (`RULE-027`).
+fn serialize_notification_settings_snapshot(
+    notifications: &NotificationSettings,
+    colors: ThemeColors,
+) -> JsonValue {
+    let mut out = notification_settings_to_json_map(notifications);
+    let mut effective = BTreeMap::new();
+    for kind in ToastKind::ALL {
+        effective.insert(
+            kind.as_str().to_string(),
+            JsonValue::String(format_hex_rgb_color(resolve_toast_accent_color(
+                notifications,
+                kind,
+                colors,
+            ))),
+        );
+    }
+    out.insert("effective_colors".into(), JsonValue::Object(effective));
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `send_toast` MCP and CLI responses (`RULE-027`).
+pub fn serialize_send_toast_payload(
+    outcome: ToastPushOutcome,
+    toast: Option<&Toast>,
+    active_count: usize,
+) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("shown".into(), JsonValue::Bool(outcome.shown));
+    out.insert(
+        "suppressed".into(),
+        JsonValue::Bool(outcome.suppressed_toast),
+    );
+    out.insert("bell_played".into(), JsonValue::Bool(outcome.bell_played));
+    out.insert(
+        "toast".into(),
+        match toast {
+            Some(item) => serialize_toast_payload(item),
+            None => JsonValue::Null,
+        },
+    );
+    out.insert("active_count".into(), usize_to_json(active_count));
+    JsonValue::Object(out)
+}
+
+/// Shared serializer for `dismiss_toasts` MCP and CLI responses (`RULE-027`).
+pub fn serialize_dismiss_toasts_payload(dismissed: usize, remaining: usize) -> JsonValue {
+    let mut out = BTreeMap::new();
+    out.insert("dismissed".into(), usize_to_json(dismissed));
+    out.insert("remaining".into(), usize_to_json(remaining));
     JsonValue::Object(out)
 }
 
@@ -4627,6 +5088,8 @@ fn is_ctl_tool_name(tool_name: &str) -> bool {
         "get_state"
             | "get_settings"
             | "update_settings"
+            | "send_toast"
+            | "dismiss_toasts"
             | "navigate_ui"
             | "activate"
             | "quit"
@@ -5404,7 +5867,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "get_settings",
-            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, ambient_visible, ambient_preset, dangerously_skip_permissions, confirm_close_session, and session_override_count).",
+            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, ambient_visible, ambient_preset, dangerously_skip_permissions, confirm_close_session, keep_alive_enabled, notifications, and session_override_count).",
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(
@@ -5472,7 +5935,113 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         SchemaType::Scalar("boolean"),
                         "Keep macOS awake via an unprivileged Keep Alive idle-sleep assertion while OwO Mux runs (on by default)",
                     ),
+                    (
+                        "toast_enabled",
+                        SchemaType::Scalar("boolean"),
+                        "Enable or disable bottom-right toast notifications",
+                    ),
+                    (
+                        "bell_enabled",
+                        SchemaType::Scalar("boolean"),
+                        "Enable or disable the non-blocking macOS Bell chime on NeedsAttention and Ticket completion",
+                    ),
+                    (
+                        "auto_dismiss",
+                        SchemaType::Scalar("boolean"),
+                        "When true, toasts auto-dismiss after auto_dismiss_secs; when false, toasts remain until clicked or dismissed",
+                    ),
+                    (
+                        "auto_dismiss_secs",
+                        SchemaType::Scalar("number"),
+                        "Auto-dismiss timeout in seconds (2..=60, default 6)",
+                    ),
+                    (
+                        "notify_on_attention",
+                        SchemaType::Scalar("boolean"),
+                        "Notify when an unfocused Session enters NeedsAttention",
+                    ),
+                    (
+                        "notify_on_error",
+                        SchemaType::Scalar("boolean"),
+                        "Notify when runtime or Host errors occur",
+                    ),
+                    (
+                        "notify_on_info",
+                        SchemaType::Scalar("boolean"),
+                        "Notify on informational and Ticket-Done completion events",
+                    ),
+                    (
+                        "toast_info_color",
+                        SchemaType::NullableString,
+                        "Custom accent color for Info toasts (#RRGGBB, named swatch, or 'default'/null to inherit theme)",
+                    ),
+                    (
+                        "toast_attention_color",
+                        SchemaType::NullableString,
+                        "Custom accent color for NeedsAttention toasts (#RRGGBB, named swatch, or 'default'/null to inherit theme)",
+                    ),
+                    (
+                        "toast_error_color",
+                        SchemaType::NullableString,
+                        "Custom accent color for Error toasts (#RRGGBB, named swatch, or 'default'/null to inherit theme)",
+                    ),
+                    (
+                        "toast_success_color",
+                        SchemaType::NullableString,
+                        "Custom accent color for Success / Ticket-Done toasts (#RRGGBB, named swatch, or 'default'/null to inherit theme)",
+                    ),
                 ],
+                &[],
+            ),
+        ),
+        tool_descriptor(
+            "send_toast",
+            "Enqueue a bottom-right toast notification (and optional Bell chime) honoring persisted NotificationSettings.",
+            json_object_schema(
+                &[
+                    (
+                        "kind",
+                        SchemaType::Scalar("string"),
+                        "Notification kind: info (default), attention (or needs_attention), error, or success",
+                    ),
+                    (
+                        "title",
+                        SchemaType::Scalar("string"),
+                        "Required non-empty toast heading (max 120 chars)",
+                    ),
+                    (
+                        "body",
+                        SchemaType::Scalar("string"),
+                        "Optional detail body line (max 400 chars)",
+                    ),
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Optional Session ID focused immediately when clicking the toast body",
+                    ),
+                    (
+                        "action",
+                        SchemaType::Scalar("string"),
+                        "Optional action button target: open_settings (or configure)",
+                    ),
+                    (
+                        "action_label",
+                        SchemaType::Scalar("string"),
+                        "Optional custom label for the action button (requires action; defaults to 'Configure')",
+                    ),
+                ],
+                &["title"],
+            ),
+        ),
+        tool_descriptor(
+            "dismiss_toasts",
+            "Dismiss one active bottom-right toast by toast_id or clear all active toasts when omitted.",
+            json_object_schema(
+                &[(
+                    "toast_id",
+                    SchemaType::Scalar("integer"),
+                    "Optional toast ID to dismiss; omit to dismiss all active toasts",
+                )],
                 &[],
             ),
         ),
@@ -6343,6 +6912,12 @@ pub struct SimControlServer {
     dispatch_launcher: Option<SimDispatchLauncher>,
     /// Latest simulated top-level cockpit error banner, if any.
     last_error: Option<String>,
+    /// Simulated bottom-right toast queue backing `send_toast` and `dismiss_toasts`.
+    toasts: ToastCenter,
+    /// In-memory Bell player double so simulated tests never emit audio (`PROG-039`).
+    bell: SimBellPlayer,
+    /// Monotonic simulated clock used when enqueuing toasts in `SimControlServer`.
+    sim_toast_clock_ms: u64,
     /// Counter recording how many commands requested foreground macOS window activation.
     window_activations: u64,
     /// Flag set to `true` when `ControlCommand::Quit` is executed in tests.
@@ -6409,6 +6984,9 @@ impl SimControlServer {
             tickets_last_synced_at_ms: None,
             dispatch_launcher: None,
             last_error: None,
+            toasts: ToastCenter::new(),
+            bell: SimBellPlayer::new(),
+            sim_toast_clock_ms: 1_000,
             window_activations: 0,
             quit_requested: false,
         })
@@ -6518,6 +7096,7 @@ impl SimControlServer {
             dangerously_skip_permissions: self.app_settings.dangerously_skip_permissions,
             confirm_close_session: self.app_settings.confirm_close_session,
             keep_alive_enabled: self.app_settings.keep_alive_enabled,
+            notifications: self.app_settings.notifications,
             session_override_count,
         }
     }
@@ -6846,6 +7425,7 @@ impl ControlServer for SimControlServer {
                 dangerously_skip_permissions,
                 confirm_close_session,
                 keep_alive_enabled,
+                notifications,
             } => {
                 if let Some(keep_alive) = keep_alive_enabled {
                     if keep_alive {
@@ -6909,8 +7489,64 @@ impl ControlServer for SimControlServer {
                 if let Some(confirm_close) = confirm_close_session {
                     self.app_settings.confirm_close_session = confirm_close;
                 }
+                if !notifications.is_empty() {
+                    notifications.apply_to(&mut self.app_settings.notifications);
+                    self.toasts.on_settings_updated(
+                        &self.app_settings.notifications,
+                        self.sim_toast_clock_ms,
+                    );
+                }
                 Ok(serialize_settings_state_payload(
                     &self.settings_state_snapshot(),
+                ))
+            }
+            ControlCommand::SendToast {
+                kind,
+                title,
+                body,
+                session_id,
+                action,
+                action_label,
+            } => {
+                if let Some(sid) = session_id
+                    && self.runtime.controller().session(sid).is_none()
+                {
+                    return Err(ControlError::ExecutionFailed(format!(
+                        "session {sid} does not exist"
+                    )));
+                }
+                let mut request = ToastRequest::new(kind, title);
+                if let Some(body_text) = body {
+                    request = request.with_body(body_text);
+                }
+                if let Some(sid) = session_id {
+                    request = request.with_session_id(sid);
+                }
+                if let Some(act) = action {
+                    request = request.with_action(act.into_button(action_label.as_deref()));
+                }
+                self.sim_toast_clock_ms = self.sim_toast_clock_ms.saturating_add(100);
+                let outcome = self.toasts.push(
+                    request,
+                    &self.app_settings.notifications,
+                    self.sim_toast_clock_ms,
+                    &mut self.bell,
+                );
+                let created = outcome.toast_id.and_then(|id| self.toasts.get(id));
+                Ok(serialize_send_toast_payload(
+                    outcome,
+                    created,
+                    self.toasts.toasts().len(),
+                ))
+            }
+            ControlCommand::DismissToasts { toast_id } => {
+                let dismissed = match toast_id {
+                    Some(id) => usize::from(self.toasts.dismiss(id)),
+                    None => self.toasts.dismiss_all(),
+                };
+                Ok(serialize_dismiss_toasts_payload(
+                    dismissed,
+                    self.toasts.toasts().len(),
                 ))
             }
             ControlCommand::NavigateUi { target } => {

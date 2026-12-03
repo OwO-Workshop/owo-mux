@@ -4,11 +4,13 @@ use std::time::{Duration, Instant};
 
 use code_buddy_core::{
     AmbientPreset, AppSettings, BuddyIconId, BuddyPose, BuddyStateController, CockpitRuntime,
-    CoreError, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TMUX_SESSION_NAME, DefaultSidebarMode,
-    HostConfigError, HostConnectionStatus, HostId, IconPackId, KeyModifiers,
-    MAX_TERMINAL_FONT_SIZE_PX, MIN_TERMINAL_FONT_SIZE_PX, PanelSlot, RemoteHostConfig,
-    SessionBackend, TYPING_FRAME_DURATION_MS, TerminalBackend, ThemeColors, ThemePreset,
-    frame_index_for_icon_at,
+    CoreError, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TMUX_SESSION_NAME,
+    DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode, HostConfigError, HostConnectionStatus,
+    HostId, IconPackId, KeyModifiers, MAX_TERMINAL_FONT_SIZE_PX, MAX_TOAST_AUTO_DISMISS_SECS,
+    MIN_TERMINAL_FONT_SIZE_PX, MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings, PanelSlot,
+    RemoteHostConfig, SessionBackend, TYPING_FRAME_DURATION_MS, TerminalBackend, ThemeColors,
+    ThemePreset, ToastKind, format_hex_rgb_color, frame_index_for_icon_at, parse_hex_rgb_color,
+    resolve_toast_accent_color,
 };
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Render,
@@ -108,6 +110,80 @@ const SETTINGS_STEPPER_BUTTON_SIZE_PX: f32 = 22.0;
 const SETTINGS_ANIMATION_INTERVAL: Duration = Duration::from_millis(TYPING_FRAME_DURATION_MS);
 /// Maximum character count accepted per inline Add Remote Host text input field so form fields stay bounded.
 const MAX_HOST_FORM_FIELD_CHARS: usize = 256;
+/// Maximum character count accepted in an inline `#RRGGBB` toast color hex input (`#` + 6 hex digits = 7 chars).
+const MAX_TOAST_HEX_INPUT_CHARS: usize = 7;
+/// Diameter in logical pixels of each circular toast accent color swatch in Settings.
+const SETTINGS_TOAST_SWATCH_PX: f32 = 16.0;
+/// Logical width in pixels of the inline `#RRGGBB` hex input pill per toast category.
+const SETTINGS_TOAST_HEX_INPUT_WIDTH_PX: f32 = 84.0;
+
+/// Pure-Rust inline `#RRGGBB` hex color input state for one toast category inside `SettingsWindow`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastColorHexEditor {
+    /// Toast category currently being edited.
+    pub target: ToastKind,
+    /// Current draft hex text (for example `"#38BDF8"`).
+    pub buffer: String,
+    /// Validation error shown beneath the input if submission failed.
+    pub error: Option<String>,
+}
+
+impl ToastColorHexEditor {
+    /// Starts editing `target` seeded with its current `#RRGGBB` override or empty string for theme default.
+    pub fn new(target: ToastKind, initial_color: Option<u32>) -> Self {
+        Self {
+            target,
+            buffer: initial_color.map(format_hex_rgb_color).unwrap_or_default(),
+            error: None,
+        }
+    }
+
+    /// Appends hex-safe ASCII characters (`#` and `0-9`, `A-F`, `a-f`) up to `MAX_TOAST_HEX_INPUT_CHARS`.
+    pub fn insert_text(&mut self, raw: &str) -> bool {
+        let existing = self.buffer.chars().count();
+        if existing >= MAX_TOAST_HEX_INPUT_CHARS {
+            return false;
+        }
+        let budget = MAX_TOAST_HEX_INPUT_CHARS - existing;
+        let before_len = self.buffer.len();
+        for ch in raw
+            .chars()
+            .filter(|ch| *ch == '#' || ch.is_ascii_hexdigit())
+            .take(budget)
+        {
+            self.buffer.push(ch.to_ascii_uppercase());
+        }
+        if self.buffer.len() > before_len {
+            self.error = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes the last character from the hex input buffer.
+    pub fn backspace(&mut self) {
+        self.buffer.pop();
+        self.error = None;
+    }
+
+    /// Clears the hex input buffer completely.
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+        self.error = None;
+    }
+
+    /// Validates the draft buffer: empty clears to theme default (`Ok(None)`), valid `#RRGGBB` returns `Ok(Some(rgb))`.
+    pub fn parse_override(&self) -> Result<Option<u32>, String> {
+        let trimmed = self.buffer.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        parse_hex_rgb_color(trimmed)
+            .map(Some)
+            .ok_or_else(|| format!("Invalid hex `{trimmed}` (expected #RRGGBB)"))
+    }
+}
 
 /// Live Host summary row projected from `CockpitShell` into `SettingsWindow`'s `HOSTS` section.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -430,6 +506,8 @@ pub struct SettingsSnapshot {
     pub keep_alive_enabled: bool,
     /// Honest macOS Keep Alive / Clamshell status headline displayed in the `KEEP ALIVE` section.
     pub keep_alive_headline: &'static str,
+    /// Persisted bottom-right toast and macOS Bell notification preferences.
+    pub notifications: NotificationSettings,
     /// Count of live Sessions currently carrying an explicit Buddy sprite override.
     pub session_override_count: usize,
     /// Ordered list of the local Host and configured remote SSH Hosts for the `HOSTS` section.
@@ -573,6 +651,8 @@ pub struct SettingsWindow {
     add_host_form: Option<AddRemoteHostFormState>,
     /// Inline validation or persistence error shown beneath the Hosts list/form.
     host_action_error: Option<String>,
+    /// Active inline `#RRGGBB` hex color editor for one toast category, if focused.
+    toast_color_editor: Option<ToastColorHexEditor>,
 }
 
 impl Drop for SettingsWindow {
@@ -628,6 +708,7 @@ impl SettingsWindow {
             animation_task: None,
             add_host_form: None,
             host_action_error: None,
+            toast_color_editor: None,
         };
         view.sync_animation_task(cx);
         view
@@ -679,6 +760,70 @@ impl SettingsWindow {
         if is_cmd_w_shortcut(key, modifiers) {
             cx.stop_propagation();
             window.remove_window();
+            return;
+        }
+
+        if let Some(editor) = self.toast_color_editor.as_mut() {
+            if key == "escape" {
+                if !modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift {
+                    cx.stop_propagation();
+                    self.toast_color_editor = None;
+                    cx.notify();
+                }
+                return;
+            }
+            if key == "enter" {
+                if !modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift {
+                    cx.stop_propagation();
+                    self.submit_toast_color_editor(cx);
+                }
+                return;
+            }
+            if key == "backspace" {
+                cx.stop_propagation();
+                if modifiers.platform {
+                    editor.clear();
+                } else {
+                    editor.backspace();
+                }
+                cx.notify();
+                return;
+            }
+            if modifiers.platform
+                && !modifiers.control
+                && !modifiers.alt
+                && !modifiers.shift
+                && key.eq_ignore_ascii_case("v")
+            {
+                cx.stop_propagation();
+                if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && editor.insert_text(&pasted)
+                {
+                    cx.notify();
+                }
+                return;
+            }
+            if !modifiers.platform && !modifiers.control {
+                let inserted = event
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                    .or_else(|| {
+                        if modifiers.alt || key.chars().count() != 1 {
+                            None
+                        } else {
+                            Some(key)
+                        }
+                    });
+                if let Some(text) = inserted {
+                    cx.stop_propagation();
+                    if editor.insert_text(text) {
+                        cx.notify();
+                    }
+                    return;
+                }
+            }
             return;
         }
 
@@ -770,6 +915,28 @@ impl SettingsWindow {
             cx.stop_propagation();
             window.remove_window();
         }
+    }
+
+    /// Validates and commits the active inline toast hex color editor onto `CockpitShell`.
+    fn submit_toast_color_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.toast_color_editor.as_mut() else {
+            return;
+        };
+        let target = editor.target;
+        match editor.parse_override() {
+            Ok(parsed_color) => {
+                if let Some(cockpit) = self.cockpit.upgrade() {
+                    cockpit.update(cx, |shell, cx| {
+                        shell.set_toast_kind_color(target, parsed_color, cx);
+                    });
+                }
+                self.toast_color_editor = None;
+            }
+            Err(message) => {
+                editor.error = Some(message);
+            }
+        }
+        cx.notify();
     }
 
     /// Validates the inline Add Remote Host form and asks `CockpitShell` to persist and hot-register the Host.
@@ -1603,6 +1770,603 @@ impl SettingsWindow {
             )
     }
 
+    /// Renders the Notifications section exposing toast/bell toggles, auto-dismiss vs click-to-dismiss mode, duration stepper, category filters, and per-kind color pickers + hex inputs.
+    fn render_notifications_section(
+        &self,
+        snapshot: &SettingsSnapshot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = snapshot.theme_colors;
+        let notif = snapshot.notifications;
+        let base_theme = snapshot.theme_colors;
+
+        let dismiss_mode_buttons = div()
+            .flex()
+            .items_center()
+            .p_0p5()
+            .gap_0p5()
+            .rounded_md()
+            .bg(rgb(colors.bg_window))
+            .border_1()
+            .border_color(rgb(colors.border_subtle))
+            .child(render_dismiss_mode_pill(
+                "settings-toast-mode-auto",
+                "Auto-dismiss",
+                notif.auto_dismiss,
+                true,
+                colors,
+                cx,
+            ))
+            .child(render_dismiss_mode_pill(
+                "settings-toast-mode-click",
+                "Click to dismiss",
+                !notif.auto_dismiss,
+                false,
+                colors,
+                cx,
+            ));
+
+        let can_dec_secs =
+            notif.auto_dismiss && notif.auto_dismiss_secs > MIN_TOAST_AUTO_DISMISS_SECS;
+        let can_inc_secs =
+            notif.auto_dismiss && notif.auto_dismiss_secs < MAX_TOAST_AUTO_DISMISS_SECS;
+        let can_reset_secs =
+            notif.auto_dismiss && notif.auto_dismiss_secs != DEFAULT_TOAST_AUTO_DISMISS_SECS;
+
+        let duration_stepper = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .p_0p5()
+                    .gap_0p5()
+                    .rounded_md()
+                    .bg(rgb(colors.bg_window))
+                    .border_1()
+                    .border_color(rgb(colors.border_subtle))
+                    .child(
+                        div()
+                            .id("settings-toast-duration-decrease")
+                            .size(px(SETTINGS_STEPPER_BUTTON_SIZE_PX))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if can_dec_secs {
+                                rgb(colors.text_primary)
+                            } else {
+                                rgb(colors.text_muted)
+                            })
+                            .when(can_dec_secs, |el| {
+                                el.cursor_pointer()
+                                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|view, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                                cockpit.update(cx, |shell, cx| {
+                                                    shell.step_toast_auto_dismiss_secs(-1, cx);
+                                                });
+                                            }
+                                        }),
+                                    )
+                            })
+                            .child("−"),
+                    )
+                    .child(
+                        div()
+                            .w(px(SETTINGS_FONT_SIZE_READOUT_WIDTH_PX))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if notif.auto_dismiss {
+                                rgb(colors.text_primary)
+                            } else {
+                                rgb(colors.text_muted)
+                            })
+                            .child(format!("{} s", notif.auto_dismiss_secs)),
+                    )
+                    .child(
+                        div()
+                            .id("settings-toast-duration-increase")
+                            .size(px(SETTINGS_STEPPER_BUTTON_SIZE_PX))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if can_inc_secs {
+                                rgb(colors.text_primary)
+                            } else {
+                                rgb(colors.text_muted)
+                            })
+                            .when(can_inc_secs, |el| {
+                                el.cursor_pointer()
+                                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|view, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                                cockpit.update(cx, |shell, cx| {
+                                                    shell.step_toast_auto_dismiss_secs(1, cx);
+                                                });
+                                            }
+                                        }),
+                                    )
+                            })
+                            .child("+"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-toast-duration-reset")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if can_reset_secs {
+                        rgb(colors.border_accent)
+                    } else {
+                        rgb(colors.border_subtle)
+                    })
+                    .bg(rgb(colors.bg_window))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if can_reset_secs {
+                        rgb(colors.text_primary)
+                    } else {
+                        rgb(colors.text_muted)
+                    })
+                    .when(can_reset_secs, |el| {
+                        el.cursor_pointer()
+                            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(cockpit) = view.cockpit.upgrade() {
+                                        cockpit.update(cx, |shell, cx| {
+                                            shell.reset_toast_auto_dismiss_secs(cx);
+                                        });
+                                    }
+                                }),
+                            )
+                    })
+                    .child("Reset"),
+            );
+
+        let mut color_rows = div()
+            .rounded_lg()
+            .bg(rgb(colors.bg_surface))
+            .border_1()
+            .border_color(rgb(colors.border_subtle))
+            .flex()
+            .flex_col();
+
+        for (index, kind) in ToastKind::ALL.into_iter().enumerate() {
+            if index > 0 {
+                color_rows = color_rows.child(div().h_px().w_full().bg(rgb(colors.border_subtle)));
+            }
+            let current_override = match kind {
+                ToastKind::Info => notif.toast_info_color,
+                ToastKind::NeedsAttention => notif.toast_attention_color,
+                ToastKind::Error => notif.toast_error_color,
+                ToastKind::Success => notif.toast_success_color,
+            };
+            let theme_default =
+                resolve_toast_accent_color(&NotificationSettings::default(), kind, base_theme);
+            let effective_color = resolve_toast_accent_color(&notif, kind, base_theme);
+            let active_editor = self
+                .toast_color_editor
+                .as_ref()
+                .filter(|editor| editor.target == kind);
+            let is_editing = active_editor.is_some();
+            let hex_display = if let Some(editor) = active_editor {
+                if editor.buffer.is_empty() {
+                    "#RRGGBB".to_string()
+                } else {
+                    editor.buffer.clone()
+                }
+            } else {
+                current_override
+                    .map(format_hex_rgb_color)
+                    .unwrap_or_else(|| "Theme".to_string())
+            };
+
+            let mut swatch_strip = div().flex().items_center().gap_1();
+            for swatch in ATTENTION_COLOR_SWATCHES {
+                let is_selected = current_override == swatch.color;
+                let fill_color = swatch.color.unwrap_or(theme_default);
+                let tooltip_label = match swatch.color {
+                    Some(_) => format!("{} ({})", swatch.label, kind.label()),
+                    None => format!("Theme Default ({})", kind.label()),
+                };
+                swatch_strip = swatch_strip.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "settings-toast-color-{}-{}",
+                            kind.as_str(),
+                            swatch.slug
+                        )))
+                        .p_0p5()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .border_2()
+                        .border_color(if is_selected {
+                            rgb(colors.border_accent)
+                        } else {
+                            rgb(colors.bg_surface)
+                        })
+                        .hover(|style| style.border_color(rgb(colors.text_secondary)))
+                        .tooltip(simple_tooltip_builder(tooltip_label, colors))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |view, _, _window, cx| {
+                                cx.stop_propagation();
+                                view.toast_color_editor = None;
+                                if let Some(cockpit) = view.cockpit.upgrade() {
+                                    cockpit.update(cx, |shell, cx| {
+                                        shell.set_toast_kind_color(kind, swatch.color, cx);
+                                    });
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .size(px(SETTINGS_TOAST_SWATCH_PX))
+                                .rounded_full()
+                                .bg(rgb(fill_color))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle)),
+                        ),
+                );
+            }
+
+            let editor_error = active_editor.and_then(|editor| editor.error.clone());
+            color_rows = color_rows.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(swatch_dot(effective_color))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text_primary))
+                                            .child(kind.label()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "settings-toast-hex-input-{}",
+                                                kind.as_str()
+                                            )))
+                                            .w(px(SETTINGS_TOAST_HEX_INPUT_WIDTH_PX))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .cursor_text()
+                                            .bg(rgb(colors.bg_window))
+                                            .border_1()
+                                            .border_color(if is_editing {
+                                                rgb(colors.border_accent)
+                                            } else {
+                                                rgb(colors.border_subtle)
+                                            })
+                                            .hover(|style| {
+                                                style.border_color(rgb(colors.border_accent))
+                                            })
+                                            .tooltip(simple_tooltip_builder(
+                                                "Click to enter custom #RRGGBB hex (Enter to apply, empty for theme default)",
+                                                colors,
+                                            ))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |view, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    view.add_host_form = None;
+                                                    view.toast_color_editor = Some(
+                                                        ToastColorHexEditor::new(
+                                                            kind,
+                                                            current_override,
+                                                        ),
+                                                    );
+                                                    view.focus_handle.focus(window);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(
+                                                        if is_editing || current_override.is_some()
+                                                        {
+                                                            rgb(colors.text_primary)
+                                                        } else {
+                                                            rgb(colors.text_muted)
+                                                        },
+                                                    )
+                                                    .child(hex_display),
+                                            ),
+                                    )
+                                    .when(is_editing, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "settings-toast-hex-apply-{}",
+                                                    kind.as_str()
+                                                )))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .bg(rgb(colors.accent_primary))
+                                                .border_1()
+                                                .border_color(rgb(colors.border_accent))
+                                                .hover(|style| {
+                                                    style.bg(rgb(colors.accent_primary_hover))
+                                                })
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(colors.text_primary))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|view, _, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        view.submit_toast_color_editor(cx);
+                                                    }),
+                                                )
+                                                .child("Apply"),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(swatch_strip)
+                    .when_some(editor_error, |el, err_msg| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(colors.status_error))
+                                .child(err_msg),
+                        )
+                    }),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(section_heading("NOTIFICATIONS", colors))
+                    .child(
+                        div()
+                            .id("settings-send-test-toast")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(rgb(colors.border_accent))
+                            .bg(rgb(colors.bg_surface))
+                            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(colors.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(cockpit) = view.cockpit.upgrade() {
+                                        cockpit.update(cx, |shell, cx| {
+                                            shell.send_test_notification_toast(cx);
+                                        });
+                                    }
+                                }),
+                            )
+                            .child("Test Toast"),
+                    ),
+            )
+            .child(
+                div()
+                    .rounded_lg()
+                    .bg(rgb(colors.bg_surface))
+                    .border_1()
+                    .border_color(rgb(colors.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .child(render_notification_toggle_row(
+                        "settings-toggle-toast-enabled",
+                        "Toast Notifications",
+                        "Show bottom-right alert cards for cockpit events",
+                        notif.toast_enabled,
+                        colors,
+                        cx.listener(|view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.toggle_toast_enabled(cx);
+                                });
+                            }
+                        }),
+                    ))
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(render_notification_toggle_row(
+                        "settings-toggle-bell-enabled",
+                        "Bell Chime",
+                        "Play macOS alert sound on Needs Attention and Ticket completion",
+                        notif.bell_enabled,
+                        colors,
+                        cx.listener(|view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.toggle_bell_enabled(cx);
+                                });
+                            }
+                        }),
+                    ))
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2p5()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text_primary))
+                                            .child("Dismiss Mode"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(colors.text_muted))
+                                            .child("Auto-expire toasts or keep until clicked"),
+                                    ),
+                            )
+                            .child(dismiss_mode_buttons),
+                    )
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2p5()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if notif.auto_dismiss {
+                                                rgb(colors.text_primary)
+                                            } else {
+                                                rgb(colors.text_muted)
+                                            })
+                                            .child("Auto-dismiss Duration"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(colors.text_muted))
+                                            .child("Seconds before toasts expire (2–60 s)"),
+                                    ),
+                            )
+                            .child(duration_stepper),
+                    ),
+            )
+            .child(
+                div()
+                    .rounded_lg()
+                    .bg(rgb(colors.bg_surface))
+                    .border_1()
+                    .border_color(rgb(colors.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .child(render_notification_toggle_row(
+                        "settings-toggle-notify-attention",
+                        "Notify on Needs Attention",
+                        "Alert when an unfocused Session waits for input",
+                        notif.notify_on_attention,
+                        colors,
+                        cx.listener(|view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.toggle_notify_on_attention(cx);
+                                });
+                            }
+                        }),
+                    ))
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(render_notification_toggle_row(
+                        "settings-toggle-notify-error",
+                        "Notify on Errors",
+                        "Surface runtime and SSH Host errors as toasts",
+                        notif.notify_on_error,
+                        colors,
+                        cx.listener(|view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.toggle_notify_on_error(cx);
+                                });
+                            }
+                        }),
+                    ))
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(render_notification_toggle_row(
+                        "settings-toggle-notify-info",
+                        "Notify on Info & Ticket Done",
+                        "Surface info messages and completed Ticket alerts",
+                        notif.notify_on_info,
+                        colors,
+                        cx.listener(|view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.toggle_notify_on_info(cx);
+                                });
+                            }
+                        }),
+                    )),
+            )
+            .child(color_rows)
+    }
+
     /// Renders the Coding Agents launch section with the global opt-in `Dangerously Skip Permissions` toggle and warning subtitle.
     fn render_agents_section(
         &self,
@@ -1969,6 +2733,7 @@ impl SettingsWindow {
                                     if view.add_host_form.is_some() {
                                         view.add_host_form = None;
                                     } else {
+                                        view.toast_color_editor = None;
                                         view.add_host_form = Some(AddRemoteHostFormState::new());
                                         view.focus_handle.focus(window);
                                     }
@@ -2045,6 +2810,7 @@ impl SettingsWindow {
                                     MouseButton::Left,
                                     cx.listener(move |view, _, window, cx| {
                                         cx.stop_propagation();
+                                        view.toast_color_editor = None;
                                         if let Some(active_form) = view.add_host_form.as_mut() {
                                             active_form.set_active_field(field);
                                         }
@@ -2368,6 +3134,7 @@ impl Render for SettingsWindow {
                     .child(self.render_icon_pack_section(&snapshot, now_ms, cx))
                     .child(self.render_theme_section(&snapshot, cx))
                     .child(self.render_interface_section(&snapshot, cx))
+                    .child(self.render_notifications_section(&snapshot, cx))
                     .child(self.render_ambient_bar_section(&snapshot, cx))
                     .child(self.render_agents_section(&snapshot, cx))
                     .child(self.render_keep_alive_section(&snapshot, cx))
@@ -2391,6 +3158,98 @@ impl Render for SettingsWindow {
             )
             .into_any_element()
     }
+}
+
+/// Renders a consistent notification toggle row inside the `NOTIFICATIONS` section (`RULE-027`).
+fn render_notification_toggle_row(
+    id: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    enabled: bool,
+    colors: ThemeColors,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .px_3()
+        .py_2p5()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text_primary))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(colors.text_muted))
+                        .child(subtitle),
+                ),
+        )
+        .child(render_toggle_switch(
+            id,
+            enabled,
+            colors.border_accent,
+            colors.accent_primary,
+            colors,
+            on_click,
+        ))
+}
+
+/// Renders one segment pill for the `Auto-dismiss | Click to dismiss` toggle (`RULE-027`).
+fn render_dismiss_mode_pill(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    auto_dismiss_value: bool,
+    colors: ThemeColors,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2p5()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .bg(if selected {
+            rgb(colors.bg_surface_active)
+        } else {
+            rgb(colors.bg_window)
+        })
+        .when(!selected, |el| {
+            el.hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+        })
+        .text_xs()
+        .font_weight(if selected {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if selected {
+            rgb(colors.text_primary)
+        } else {
+            rgb(colors.text_secondary)
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, _, _window, cx| {
+                cx.stop_propagation();
+                if let Some(cockpit) = view.cockpit.upgrade() {
+                    cockpit.update(cx, |shell, cx| {
+                        shell.set_toast_auto_dismiss(auto_dismiss_value, cx);
+                    });
+                }
+            }),
+        )
+        .child(label)
 }
 
 /// Renders a shared 38×20 pill toggle switch control inside Settings rows (`RULE-027`).

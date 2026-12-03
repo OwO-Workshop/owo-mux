@@ -13,6 +13,7 @@ mod host_config;
 mod icon_packs;
 mod input;
 mod json;
+mod notifications;
 mod palette;
 mod power;
 mod prompt_edit;
@@ -78,24 +79,26 @@ pub use control::{
     JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
     LayoutPreset, MAX_CONTROL_MESSAGE_BYTES, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS,
     MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES, MAX_UNIX_SOCKET_PATH_BYTES, MAX_WASM_PANEL_ID_LEN,
-    MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer, PopoverAction,
-    RegisteredWasmPanel, ScreenshotWindow, SettingsStateSnapshot, TicketsStateSnapshot,
-    UiHeartbeat, UiNavigationTarget, UiStateSnapshot, WindowsStateSnapshot,
-    apply_buddy_note_command, apply_buddy_sprite_command, apply_layout_to_runtime,
-    artifact_kind_wire_name, current_epoch_ms, decode_control_health_response,
-    decode_control_socket_response, default_app_control_socket_path, detect_layout_preset,
-    encode_control_ctl_request, encode_control_health_request, encode_control_socket_request,
-    evaluate_ui_heartbeat, execute_get_session_status, execute_list_sessions,
-    execute_read_terminal, execute_send_keys, execute_set_theme, handle_control_socket_line,
-    handle_control_socket_line_with_health, handle_removed_keep_alive_popover, jsonrpc_error_line,
-    parse_ambient_preset_arg, parse_attention_color_spec, parse_default_sidebar_mode_arg,
-    parse_mcp_config, parse_one_based_index_str, parse_panel_slot, parse_right_drawer_tab_arg,
-    parse_session_id_str, parse_session_status, parse_sidebar_mode_arg,
-    parse_terminal_font_size_f64, parse_terminal_key_name, parse_ticket_filter, parse_ticket_state,
-    resolve_target_session_id, serialize_artifact_state_payload, serialize_attention_result,
-    serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
-    serialize_dispatch_launcher_payload, serialize_dispatch_result, serialize_keep_alive_payload,
-    serialize_layout_payload, serialize_navigate_ui_payload, serialize_panels_payload,
+    MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, McpConfig, McpPolicy, McpServer,
+    NotificationSettingsUpdate, PopoverAction, RegisteredWasmPanel, ScreenshotWindow,
+    SettingsStateSnapshot, TicketsStateSnapshot, ToastActionRequest, UiHeartbeat,
+    UiNavigationTarget, UiStateSnapshot, WindowsStateSnapshot, apply_buddy_note_command,
+    apply_buddy_sprite_command, apply_layout_to_runtime, artifact_kind_wire_name, current_epoch_ms,
+    decode_control_health_response, decode_control_socket_response,
+    default_app_control_socket_path, detect_layout_preset, encode_control_ctl_request,
+    encode_control_health_request, encode_control_socket_request, evaluate_ui_heartbeat,
+    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
+    execute_set_theme, handle_control_socket_line, handle_control_socket_line_with_health,
+    handle_removed_keep_alive_popover, jsonrpc_error_line, parse_ambient_preset_arg,
+    parse_attention_color_spec, parse_default_sidebar_mode_arg, parse_mcp_config,
+    parse_one_based_index_str, parse_panel_slot, parse_right_drawer_tab_arg, parse_session_id_str,
+    parse_session_status, parse_sidebar_mode_arg, parse_terminal_font_size_f64,
+    parse_terminal_key_name, parse_ticket_filter, parse_ticket_state, parse_toast_action_arg,
+    parse_toast_auto_dismiss_secs_f64, resolve_target_session_id, serialize_artifact_state_payload,
+    serialize_attention_result, serialize_close_result, serialize_cockpit_state,
+    serialize_cycle_result, serialize_dismiss_toasts_payload, serialize_dispatch_launcher_payload,
+    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
+    serialize_navigate_ui_payload, serialize_panels_payload, serialize_send_toast_payload,
     serialize_session_payload, serialize_settings_state_payload, serialize_tickets_payload,
     serialize_tickets_state_payload, serialize_ui_state_payload, serialize_windows_state_payload,
     session_id_to_json, tool_tier_by_name, validate_unix_socket_path, validate_wasm_panel_id,
@@ -132,6 +135,14 @@ pub use input::{
 };
 pub use json::{
     JsonValue, MAX_CUSTOM_SPRITE_RGBA_BYTES, MAX_JSON_DEPTH, decode_base64, parse_json,
+};
+#[cfg(any(test, feature = "sim"))]
+pub use notifications::SimBellPlayer;
+pub use notifications::{
+    BellPlayer, MAX_TOAST_ACTION_LABEL_CHARS, MAX_TOAST_BODY_CHARS, MAX_TOAST_TITLE_CHARS,
+    MAX_VISIBLE_TOASTS, TOAST_MS_PER_SECOND, Toast, ToastAction, ToastActionButton, ToastCenter,
+    ToastClickOutcome, ToastId, ToastKind, ToastPushOutcome, ToastRequest,
+    notification_category_enabled, resolve_toast_accent_color, serialize_toast_payload,
 };
 pub use palette::{
     DEFAULT_MAX_PALETTE_RESULTS, FuzzyMatch, MAX_PALETTE_QUERY_CHARS, PaletteActionKind,
@@ -192,11 +203,14 @@ pub use session_persistence::{
 };
 pub use settings::{
     AppSettings, DEFAULT_SETTINGS_RELATIVE_PATH, DEFAULT_TERMINAL_FONT_SIZE_PX,
-    DEFAULT_TERMINAL_LINE_HEIGHT_PX, DefaultSidebarMode, MAX_TERMINAL_FONT_SIZE_PX,
-    MIN_TERMINAL_FONT_SIZE_PX, SETTINGS_SCHEMA_VERSION, SettingsPersistenceError,
-    TERMINAL_FONT_SIZE_STEP_PX, clamp_terminal_font_size_px, default_settings_path,
-    load_app_settings, load_app_settings_or_default, parse_app_settings, save_app_settings_atomic,
-    serialize_app_settings, step_terminal_font_size_px, terminal_line_height_for_font_size,
+    DEFAULT_TERMINAL_LINE_HEIGHT_PX, DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode,
+    MAX_TERMINAL_FONT_SIZE_PX, MAX_TOAST_AUTO_DISMISS_SECS, MIN_TERMINAL_FONT_SIZE_PX,
+    MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings, SETTINGS_SCHEMA_VERSION,
+    SettingsPersistenceError, TERMINAL_FONT_SIZE_STEP_PX, clamp_terminal_font_size_px,
+    clamp_toast_auto_dismiss_secs, default_settings_path, load_app_settings,
+    load_app_settings_or_default, parse_app_settings, save_app_settings_atomic,
+    serialize_app_settings, step_terminal_font_size_px, step_toast_auto_dismiss_secs,
+    terminal_line_height_for_font_size,
 };
 pub use state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, MAX_OSC8_HYPERLINK_BYTES, OSC_7501_CAPABILITY_RESPONSE,

@@ -285,11 +285,13 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
 
-    assert_eq!(tool_names.len(), 28);
+    assert_eq!(tool_names.len(), 30);
     for expected in [
         "get_state",
         "get_settings",
         "update_settings",
+        "send_toast",
+        "dismiss_toasts",
         "navigate_ui",
         "list_panels",
         "toggle_panel",
@@ -355,7 +357,7 @@ fn mcp_handshake_ping_notifications_and_capability_gated_tools_list() -> TestRes
         .iter()
         .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))
         .collect();
-    assert_eq!(opt_in_names.len(), 40);
+    assert_eq!(opt_in_names.len(), 42);
     for orchestrate_tool in [
         "create_session",
         "dispatch_ticket",
@@ -4191,6 +4193,293 @@ fn capture_screenshot_enforces_orchestrate_policy_and_window_validation() -> Tes
     )?;
     assert_eq!(
         bad_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn notification_settings_and_toast_tools_enforce_customize_tier_and_round_trip() -> TestResult {
+    assert_eq!(
+        tool_tier_by_name("send_toast"),
+        Some(CapabilityTier::Customize)
+    );
+    assert_eq!(
+        tool_tier_by_name("dismiss_toasts"),
+        Some(CapabilityTier::Customize)
+    );
+
+    let sim = SimControlServer::new_with_local_session()?;
+    let mut server = McpServer::new(McpPolicy::default(), sim);
+
+    let initial = extract_tool_payload(&call_tool(
+        &mut server,
+        101,
+        "get_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    let notif = initial
+        .get("notifications")
+        .and_then(JsonValue::as_object)
+        .ok_or("missing notifications object in get_settings")?;
+    assert_eq!(
+        notif.get("toast_enabled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        notif.get("bell_enabled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        notif.get("auto_dismiss").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        notif.get("auto_dismiss_secs").and_then(JsonValue::as_u64),
+        Some(6)
+    );
+    assert_eq!(
+        notif
+            .get("notify_on_attention")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        notif.get("notify_on_error").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        notif.get("notify_on_info").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(matches!(
+        notif.get("toast_info_color"),
+        Some(JsonValue::Null)
+    ));
+
+    let mut update_args = BTreeMap::new();
+    update_args.insert("bell_enabled".into(), JsonValue::Bool(false));
+    update_args.insert("auto_dismiss".into(), JsonValue::Bool(false));
+    update_args.insert("auto_dismiss_secs".into(), JsonValue::Integer(12));
+    update_args.insert("notify_on_error".into(), JsonValue::Bool(true));
+    update_args.insert(
+        "toast_info_color".into(),
+        JsonValue::String("#38BDF8".into()),
+    );
+    update_args.insert(
+        "toast_attention_color".into(),
+        JsonValue::String("amber".into()),
+    );
+    update_args.insert(
+        "toast_error_color".into(),
+        JsonValue::String("#EF4444".into()),
+    );
+    update_args.insert(
+        "toast_success_color".into(),
+        JsonValue::String("#10B981".into()),
+    );
+    let updated = extract_tool_payload(&call_tool(
+        &mut server,
+        102,
+        "update_settings",
+        JsonValue::Object(update_args),
+    )?)?;
+    let updated_notif = updated
+        .get("notifications")
+        .and_then(JsonValue::as_object)
+        .ok_or("missing notifications object after update_settings")?;
+    assert_eq!(
+        updated_notif
+            .get("bell_enabled")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        updated_notif
+            .get("auto_dismiss")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        updated_notif
+            .get("auto_dismiss_secs")
+            .and_then(JsonValue::as_u64),
+        Some(12)
+    );
+    assert_eq!(
+        updated_notif
+            .get("toast_info_color")
+            .and_then(JsonValue::as_str),
+        Some("#38BDF8")
+    );
+    assert_eq!(
+        updated_notif
+            .get("toast_attention_color")
+            .and_then(JsonValue::as_str),
+        Some("#FBBF24")
+    );
+
+    let mut bad_secs = BTreeMap::new();
+    bad_secs.insert("auto_dismiss_secs".into(), JsonValue::Integer(1));
+    let bad_secs_resp = call_tool(
+        &mut server,
+        103,
+        "update_settings",
+        JsonValue::Object(bad_secs),
+    )?;
+    assert_eq!(
+        bad_secs_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let mut bad_hex = BTreeMap::new();
+    bad_hex.insert(
+        "toast_error_color".into(),
+        JsonValue::String("not-a-color".into()),
+    );
+    let bad_hex_resp = call_tool(
+        &mut server,
+        104,
+        "update_settings",
+        JsonValue::Object(bad_hex),
+    )?;
+    assert_eq!(
+        bad_hex_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+
+    let mut reset_color = BTreeMap::new();
+    reset_color.insert(
+        "toast_info_color".into(),
+        JsonValue::String("default".into()),
+    );
+    reset_color.insert("bell_enabled".into(), JsonValue::Bool(true));
+    let reset_resp = extract_tool_payload(&call_tool(
+        &mut server,
+        105,
+        "update_settings",
+        JsonValue::Object(reset_color),
+    )?)?;
+    assert!(matches!(
+        reset_resp
+            .get("notifications")
+            .and_then(|n| n.get("toast_info_color")),
+        Some(JsonValue::Null)
+    ));
+
+    let mut send_err_args = BTreeMap::new();
+    send_err_args.insert("kind".into(), JsonValue::String("error".into()));
+    send_err_args.insert(
+        "title".into(),
+        JsonValue::String("Host devbox unreachable".into()),
+    );
+    send_err_args.insert(
+        "body".into(),
+        JsonValue::String("SSH connection refused".into()),
+    );
+    send_err_args.insert("action".into(), JsonValue::String("open_settings".into()));
+    let err_toast = extract_tool_payload(&call_tool(
+        &mut server,
+        106,
+        "send_toast",
+        JsonValue::Object(send_err_args),
+    )?)?;
+    assert_eq!(
+        err_toast.get("shown").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        err_toast.get("bell_played").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        err_toast.get("active_count").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    let err_toast_id = err_toast
+        .get("toast")
+        .and_then(|t| t.get("id"))
+        .and_then(JsonValue::as_u64)
+        .ok_or("missing toast.id in send_toast response")?;
+
+    let mut send_attn_args = BTreeMap::new();
+    send_attn_args.insert("kind".into(), JsonValue::String("attention".into()));
+    send_attn_args.insert(
+        "title".into(),
+        JsonValue::String("alpha needs input".into()),
+    );
+    send_attn_args.insert("session_id".into(), JsonValue::Integer(1));
+    let attn_toast = extract_tool_payload(&call_tool(
+        &mut server,
+        107,
+        "send_toast",
+        JsonValue::Object(send_attn_args),
+    )?)?;
+    assert_eq!(
+        attn_toast.get("shown").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        attn_toast.get("bell_played").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        attn_toast.get("active_count").and_then(JsonValue::as_u64),
+        Some(2)
+    );
+
+    let mut dismiss_one_args = BTreeMap::new();
+    dismiss_one_args.insert("toast_id".into(), JsonValue::Integer(err_toast_id as i64));
+    let dismissed_one = extract_tool_payload(&call_tool(
+        &mut server,
+        108,
+        "dismiss_toasts",
+        JsonValue::Object(dismiss_one_args),
+    )?)?;
+    assert_eq!(
+        dismissed_one.get("dismissed").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        dismissed_one.get("remaining").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+
+    let dismissed_all = extract_tool_payload(&call_tool(
+        &mut server,
+        109,
+        "dismiss_toasts",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        dismissed_all.get("dismissed").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        dismissed_all.get("remaining").and_then(JsonValue::as_u64),
+        Some(0)
+    );
+
+    let mut blank_title = BTreeMap::new();
+    blank_title.insert("title".into(), JsonValue::String("   ".into()));
+    let blank_resp = call_tool(
+        &mut server,
+        110,
+        "send_toast",
+        JsonValue::Object(blank_title),
+    )?;
+    assert_eq!(
+        blank_resp
             .get("error")
             .and_then(|e| e.get("code"))
             .and_then(JsonValue::as_i64),
