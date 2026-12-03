@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::buddies::{BuddyStateController, parse_species_name};
 use crate::controller::CockpitController;
-use crate::domain::{BuddySpecies, HostId, SessionId, TicketId};
+use crate::domain::{BuddySpecies, HostId, Session, SessionId, TicketId};
 use crate::error::CoreError;
 use crate::icon_packs::BuddyIconId;
 use crate::json::{JsonValue, parse_json};
@@ -355,17 +355,66 @@ pub fn capture_persisted_sessions<F>(
 where
     F: Fn(SessionId) -> Option<String>,
 {
+    let empty_slots = HashMap::new();
+    capture_persisted_sessions_inner(
+        controller,
+        buddies,
+        pending_remote.iter().enumerate(),
+        pending_remote.len(),
+        &empty_slots,
+        tmux_pane_lookup,
+    )
+}
+
+/// Snapshots all live Sessions plus still-unadopted remote metadata entries, interleaving
+/// live and pending entries by their saved `sessions.json` slot indices when `live_saved_slots`
+/// is non-empty so mid-startup saves never scramble the user's persisted Sidebar order.
+pub fn capture_persisted_sessions_preserving_order<F>(
+    controller: &CockpitController,
+    buddies: &BuddyStateController,
+    pending_remote: &[(usize, PersistedSession)],
+    live_saved_slots: &HashMap<SessionId, usize>,
+    tmux_pane_lookup: F,
+) -> PersistedSessionsState
+where
+    F: Fn(SessionId) -> Option<String>,
+{
+    capture_persisted_sessions_inner(
+        controller,
+        buddies,
+        pending_remote.iter().map(|(slot, entry)| (*slot, entry)),
+        pending_remote.len(),
+        live_saved_slots,
+        tmux_pane_lookup,
+    )
+}
+
+/// Shared implementation projecting live and pending Sessions with optional saved-slot interleaving (`RULE-027`).
+fn capture_persisted_sessions_inner<'a, I, F>(
+    controller: &CockpitController,
+    buddies: &BuddyStateController,
+    pending_remote: I,
+    pending_len_hint: usize,
+    live_saved_slots: &HashMap<SessionId, usize>,
+    tmux_pane_lookup: F,
+) -> PersistedSessionsState
+where
+    I: IntoIterator<Item = (usize, &'a PersistedSession)>,
+    F: Fn(SessionId) -> Option<String>,
+{
     let active_id = controller.active_session_id();
     let initial_capacity = controller
         .sessions()
         .len()
-        .checked_add(pending_remote.len())
+        .checked_add(pending_len_hint)
         .unwrap_or(controller.sessions().len());
-    let mut sessions = Vec::with_capacity(initial_capacity);
+    let mut ordered_entries: Vec<((usize, u8, usize), PersistedSession)> =
+        Vec::with_capacity(initial_capacity);
     let mut live_remote_panes: HashSet<(HostId, String)> = HashSet::new();
     let mut has_live_active = false;
+    let preserve_saved_slots = !live_saved_slots.is_empty();
 
-    for session in controller.sessions() {
+    for (live_index, session) in controller.sessions().iter().enumerate() {
         let is_active = active_id == Some(session.id);
         has_live_active |= is_active;
         let tmux_pane_id = tmux_pane_lookup(session.id);
@@ -380,21 +429,34 @@ where
             .map(ToString::to_string)
             .or_else(|| buddy.and_then(|entry| entry.note.clone()));
 
-        sessions.push(PersistedSession {
-            host_id: session.host_id.clone(),
-            title: session.title.clone(),
-            working_directory: session.working_directory.clone(),
-            linked_ticket_id: session.linked_ticket_id.clone(),
-            buddy_species,
-            buddy_icon,
-            buddy_note,
-            active: is_active,
-            tmux_pane_id,
-        });
+        let sort_key = if preserve_saved_slots {
+            let slot = live_saved_slots
+                .get(&session.id)
+                .copied()
+                .unwrap_or(usize::MAX);
+            (slot, 0u8, live_index)
+        } else {
+            (0usize, 0u8, live_index)
+        };
+
+        ordered_entries.push((
+            sort_key,
+            PersistedSession {
+                host_id: session.host_id.clone(),
+                title: session.title.clone(),
+                working_directory: session.working_directory.clone(),
+                linked_ticket_id: session.linked_ticket_id.clone(),
+                buddy_species,
+                buddy_icon,
+                buddy_note,
+                active: is_active,
+                tmux_pane_id,
+            },
+        ));
     }
 
     let mut seen_pending_active = has_live_active;
-    for remote in pending_remote {
+    for (pending_index, (saved_slot, remote)) in pending_remote.into_iter().enumerate() {
         let Some(pane_id) = remote.tmux_pane_id.as_ref() else {
             continue;
         };
@@ -409,13 +471,53 @@ where
                 seen_pending_active = true;
             }
         }
-        sessions.push(preserved);
+        let sort_key = if preserve_saved_slots {
+            (saved_slot, 1u8, pending_index)
+        } else {
+            (1usize, 1u8, pending_index)
+        };
+        ordered_entries.push((sort_key, preserved));
     }
+
+    if preserve_saved_slots {
+        ordered_entries.sort_by_key(|(key, _)| *key);
+    }
+
+    let sessions = ordered_entries
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect();
 
     PersistedSessionsState {
         sessions,
         sidebar_mode: SidebarMode::Expanded,
     }
+}
+
+/// Computes the target display index for a newly adopted `tmux` Session carrying `saved_slot`
+/// from `sessions.json` so multi-host async adoption reconstructs the exact saved Sidebar order
+/// with brand-new unsaved Sessions appended after saved ones.
+///
+/// Returns `Some(target_index)` when `adopted_session_id` should move earlier in `sessions`,
+/// or `None` when it is already positioned in order or unknown.
+pub fn persisted_adoption_target_index(
+    sessions: &[Session],
+    adopted_session_id: SessionId,
+    saved_slot: usize,
+    live_saved_slots: &HashMap<SessionId, usize>,
+) -> Option<usize> {
+    let current_index = sessions
+        .iter()
+        .position(|session| session.id == adopted_session_id)?;
+    sessions
+        .iter()
+        .enumerate()
+        .take(current_index)
+        .find(|(_, other)| match live_saved_slots.get(&other.id) {
+            Some(&other_slot) => other_slot > saved_slot,
+            None => true,
+        })
+        .map(|(index, _)| index)
 }
 
 /// Removes and returns the persisted remote metadata matching `(host_id, tmux_pane_id)`, if present.

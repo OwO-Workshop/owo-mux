@@ -1,7 +1,7 @@
 use code_buddy_core::{
     Artifact, ArtifactId, ArtifactTarget, BuddySpecies, CockpitController, CoreError, Host, HostId,
-    HostKind, KeepAliveState, PanelSlot, RightDrawerTab, SessionStatus, Ticket, TicketId,
-    TicketState,
+    HostKind, KeepAliveState, PanelSlot, RightDrawerTab, SessionId, SessionStatus, Ticket,
+    TicketId, TicketState,
 };
 
 /// Builds a local MacBook Pro `Host` fixture for controller unit tests.
@@ -274,5 +274,96 @@ fn sidebar_and_terminal_panels_cannot_be_hidden() -> Result<(), CoreError> {
         ))
     );
     assert!(controller.is_panel_visible(PanelSlot::Terminal));
+    Ok(())
+}
+
+#[test]
+fn reorder_session_moves_items_clamps_bounds_preserves_focus_and_follows_navigation()
+-> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    let missing = SessionId::new(999);
+    assert_eq!(
+        controller.reorder_session(missing, 0),
+        Err(CoreError::UnknownSession(missing))
+    );
+
+    let s1 = controller.create_session(&HostId::new("mbp"), "one".into(), None)?;
+    assert!(!controller.reorder_session(s1, 0)?);
+    assert!(!controller.reorder_session(s1, 99)?);
+
+    let s2 = controller.create_session(&HostId::new("mbp"), "two".into(), None)?;
+    let s3 = controller.create_session(&HostId::new("mbp"), "three".into(), None)?;
+    let s4 = controller.create_session(&HostId::new("mbp"), "four".into(), None)?;
+    controller.focus_session(s2)?;
+
+    assert_eq!(
+        controller.reorder_session(missing, 2),
+        Err(CoreError::UnknownSession(missing))
+    );
+    assert_eq!(
+        controller
+            .sessions()
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>(),
+        vec![s1, s2, s3, s4]
+    );
+
+    assert!(controller.reorder_session(s3, 0)?);
+    assert_eq!(
+        controller
+            .sessions()
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>(),
+        vec![s3, s1, s2, s4]
+    );
+    assert_eq!(
+        controller
+            .buddies()
+            .iter()
+            .map(|b| b.session_id)
+            .collect::<Vec<_>>(),
+        vec![s3, s1, s2, s4]
+    );
+    assert_eq!(controller.active_session_id(), Some(s2));
+
+    assert!(!controller.reorder_session(s3, 0)?);
+
+    assert!(controller.reorder_session(s3, usize::MAX)?);
+    assert_eq!(
+        controller
+            .sessions()
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>(),
+        vec![s1, s2, s4, s3]
+    );
+    assert_eq!(
+        controller
+            .buddies()
+            .iter()
+            .map(|b| b.session_id)
+            .collect::<Vec<_>>(),
+        vec![s1, s2, s4, s3]
+    );
+
+    assert!(controller.reorder_session(s2, 3)?);
+    assert_eq!(
+        controller
+            .sessions()
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>(),
+        vec![s1, s4, s3, s2]
+    );
+    assert_eq!(controller.active_session_id(), Some(s2));
+
+    assert_eq!(controller.focus_next_session(), Some(s1));
+    assert_eq!(controller.focus_next_session(), Some(s4));
+    assert_eq!(controller.focus_previous_session(), Some(s1));
+    assert_eq!(controller.focus_previous_session(), Some(s2));
+    assert_eq!(controller.focus_session_by_number(2)?, s4);
+    assert_eq!(controller.active_session_id(), Some(s4));
     Ok(())
 }

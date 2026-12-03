@@ -26,7 +26,7 @@ pub(crate) use buddies_sliver::{
     resolve_icon_sprite_source, select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 pub(crate) use command_palette::{CommandPaletteState, render_command_palette};
-pub(crate) use sidebar::render_sidebar_panel;
+pub(crate) use sidebar::{SessionDragReorderState, SidebarItemSpan, render_sidebar_panel};
 pub(crate) use tickets::{
     TicketDetailModalState, TicketsPanelState, ZoomModalState, ZoomModalViewport,
     render_ticket_detail_modal, render_tickets_kanban_modal, render_tickets_tab_content,
