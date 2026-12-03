@@ -2,6 +2,8 @@
 
 # Code Buddy
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
 Native macOS Rust desktop cockpit for organizing parallel AI coding agents (`agy`, `claude`, `codex`, etc.) across local and remote (`ssh mini`) Hosts — built as a zero-bloat, zero-prompt-injection, zero-telemetry alternative to Herdr.
 
 ## Workspace Layout
@@ -187,3 +189,11 @@ or pass `--allow-orchestrate` to both the desktop app (`code-buddy --allow-orche
 ## Planning & Architecture
 
 Architecture and product decisions are tracked as a **Wayfinder** map in [GitHub Issues](https://github.com/constdecimalserrno/code-buddy/issues) and documented in `GLOSSARY.md` and `docs/adr/`.
+
+## License & Governance
+
+Licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`).
+
+- **Contributing (No CLA):** See [CONTRIBUTING.md](CONTRIBUTING.md) - contributions follow **Inbound = Outbound** under `Apache-2.0` (no CLA required; optional DCO `Signed-off-by`).
+- **Security:** Report vulnerabilities privately via GitHub Security Advisories as described in [SECURITY.md](SECURITY.md).
+- **Trademarks & Non-Affiliation:** See [TRADEMARK.md](TRADEMARK.md). This project (part of **The OwO Line** by `constdecimalserrno`) is **not affiliated with, endorsed by, or sponsored by OWO / OWO Haptics (Boreal Technology S.L.)**.
