@@ -266,10 +266,7 @@ impl RemoteHostConfig {
         }
 
         if let Some(dir) = &self.default_working_directory
-            && (dir.trim().is_empty()
-                || dir
-                    .bytes()
-                    .any(|byte| byte == 0 || byte == b'\n' || byte == b'\r'))
+            && (dir.trim().is_empty() || dir.bytes().any(|byte| byte.is_ascii_control()))
         {
             return Err(HostConfigError::InvalidField {
                 host_id: host_id.to_string(),
@@ -1023,11 +1020,7 @@ pub(crate) fn strip_toml_comment(line: &str) -> &str {
 fn unquote_or_bare_key(raw: &str, line: usize) -> Result<String, HostConfigError> {
     if raw.starts_with('"') || raw.starts_with('\'') {
         parse_toml_string(raw, line)
-    } else if !raw.is_empty()
-        && raw
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-    {
+    } else if is_bare_toml_key(raw) {
         Ok(raw.to_string())
     } else {
         Err(HostConfigError::Parse {
@@ -1384,6 +1377,17 @@ pub fn remove_remote_host_from_toml(
         };
         if is_target {
             removed = true;
+            let preserved_header = trailing_section_header_comments(&lines);
+            if !preserved_header.is_empty() {
+                if !kept_lines.is_empty()
+                    && kept_lines
+                        .last()
+                        .is_some_and(|line| !line.trim().is_empty())
+                {
+                    kept_lines.push("");
+                }
+                kept_lines.extend_from_slice(preserved_header);
+            }
             continue;
         }
         kept_lines.extend(lines);
@@ -1408,6 +1412,20 @@ pub fn remove_remote_host_from_toml(
     };
     CodeBuddyConfig::parse_toml(&updated)?;
     Ok((updated, removed))
+}
+
+/// Extracts a trailing contiguous `#` comment block separated by a blank line from a dropped table's keys
+/// so comments placed immediately above the following TOML section survive removal.
+fn trailing_section_header_comments<'a, 'b>(lines: &'b [&'a str]) -> &'b [&'a str] {
+    let mut start = lines.len();
+    while start > 0 && lines[start - 1].trim().starts_with('#') {
+        start -= 1;
+    }
+    if start < lines.len() && start > 0 && lines[start - 1].trim().is_empty() {
+        &lines[start..]
+    } else {
+        &[]
+    }
 }
 
 /// Reads `path` (creating it if absent), appends a validated `[hosts.<id>]` entry, and writes atomically (`0o600`, `sync_all`, `rename`).

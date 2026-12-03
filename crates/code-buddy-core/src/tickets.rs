@@ -1826,14 +1826,18 @@ pub fn slugify_issue_title(title: &str) -> String {
     }
 }
 
-/// Returns the opt-in skip-permissions CLI flag for a supported coding agent binary (`agy`, `claude`, or `codex`).
-pub fn agent_skip_permissions_flag(agent_command: &str) -> Option<&'static str> {
-    let binary_name = Path::new(agent_command.trim())
+/// Extracts the trailing executable file name from `agent_command` (`RULE-027`).
+fn agent_binary_name(agent_command: &str) -> &str {
+    let trimmed = agent_command.trim();
+    Path::new(trimmed)
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or(agent_command.trim());
+        .unwrap_or(trimmed)
+}
 
-    match binary_name {
+/// Returns the opt-in skip-permissions CLI flag for a supported coding agent binary (`agy`, `claude`, or `codex`).
+pub fn agent_skip_permissions_flag(agent_command: &str) -> Option<&'static str> {
+    match agent_binary_name(agent_command) {
         "agy" | "claude" => Some("--dangerously-skip-permissions"),
         "codex" => Some("--dangerously-bypass-approvals-and-sandbox"),
         _ => None,
@@ -1871,12 +1875,7 @@ pub fn build_agent_invocation_with_options(
     initial_prompt: &str,
     dangerously_skip_permissions: bool,
 ) -> Vec<String> {
-    let binary_name = Path::new(agent_command.trim())
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(agent_command.trim());
-
-    let base_args = match binary_name {
+    let base_args = match agent_binary_name(agent_command) {
         "agy" => vec!["-i".to_string(), initial_prompt.to_string()],
         "zsh" | "bash" | "sh" | "fish" => Vec::new(),
         _ => vec![initial_prompt.to_string()],

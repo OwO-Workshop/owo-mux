@@ -3481,7 +3481,6 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         "ambient_preset".into(),
         JsonValue::String("lava_flow".into()),
     );
-    update_args.insert("dangerously_skip_permissions".into(), JsonValue::Bool(true));
 
     let updated = extract_tool_payload(&call_tool(
         &mut server,
@@ -3543,7 +3542,90 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         updated
             .get("dangerously_skip_permissions")
             .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut deny_skip_args = BTreeMap::new();
+    deny_skip_args.insert("dangerously_skip_permissions".into(), JsonValue::Bool(true));
+    let deny_resp = call_tool(
+        &mut server,
+        120,
+        "update_settings",
+        JsonValue::Object(deny_skip_args.clone()),
+    )?;
+    assert_eq!(
+        deny_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_CAPABILITY_DENIED)
+    );
+
+    let mut orchestrate_server = McpServer::new(
+        McpPolicy::with_orchestrate(true),
+        SimControlServer::new_with_local_session()?,
+    );
+    let enabled_skip = extract_tool_payload(&call_tool(
+        &mut orchestrate_server,
+        121,
+        "update_settings",
+        JsonValue::Object(deny_skip_args),
+    )?)?;
+    assert_eq!(
+        enabled_skip
+            .get("dangerously_skip_permissions")
+            .and_then(JsonValue::as_bool),
         Some(true)
+    );
+    let mut create_agent_args = BTreeMap::new();
+    create_agent_args.insert("program".into(), JsonValue::String("claude".into()));
+    create_agent_args.insert(
+        "args".into(),
+        JsonValue::Array(vec![JsonValue::String("hello".into())]),
+    );
+    let created_agent = extract_tool_payload(&call_tool(
+        &mut orchestrate_server,
+        122,
+        "create_session",
+        JsonValue::Object(create_agent_args),
+    )?)?;
+    let created_id = SessionId::new(
+        created_agent
+            .get("session_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or("missing session_id")?,
+    );
+    assert_eq!(
+        orchestrate_server
+            .backend()
+            .runtime()
+            .session_backend()
+            .spawn_config(created_id)
+            .map(|cfg| cfg.args.as_slice()),
+        Some(
+            &[
+                "--dangerously-skip-permissions".to_string(),
+                "hello".to_string()
+            ][..]
+        )
+    );
+
+    let mut disable_skip_args = BTreeMap::new();
+    disable_skip_args.insert(
+        "dangerously_skip_permissions".into(),
+        JsonValue::Bool(false),
+    );
+    let disabled_skip = extract_tool_payload(&call_tool(
+        &mut orchestrate_server,
+        123,
+        "update_settings",
+        JsonValue::Object(disable_skip_args),
+    )?)?;
+    assert_eq!(
+        disabled_skip
+            .get("dangerously_skip_permissions")
+            .and_then(JsonValue::as_bool),
+        Some(false)
     );
 
     let mut reset_attention = BTreeMap::new();
@@ -3556,10 +3638,6 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         JsonValue::String("default".into()),
     );
     reset_attention.insert("terminal_font_size_px".into(), JsonValue::Float(14.0));
-    reset_attention.insert(
-        "dangerously_skip_permissions".into(),
-        JsonValue::Bool(false),
-    );
     let cleared = extract_tool_payload(&call_tool(
         &mut server,
         13,

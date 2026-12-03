@@ -125,8 +125,6 @@ pub struct SettingsHostRow {
     pub default_working_directory: Option<String>,
     /// Live connection status projected from `MultiHostSessionBackend`.
     pub connection_status: HostConnectionStatus,
-    /// Number of currently tracked Sessions on this Host.
-    pub session_count: usize,
 }
 
 /// Ordered text input fields inside the Settings window's inline Add Remote Host form.
@@ -289,16 +287,20 @@ impl AddRemoteHostFormState {
     }
 
     /// Appends single-line non-control characters from `raw` into the active field, bounded to `MAX_HOST_FORM_FIELD_CHARS`.
-    pub fn insert_text(&mut self, raw: &str) {
+    ///
+    /// Returns `true` when at least one character was inserted.
+    pub fn insert_text(&mut self, raw: &str) -> bool {
         let buffer = self.active_buffer_mut();
         let existing_chars = buffer.chars().count();
         if existing_chars >= MAX_HOST_FORM_FIELD_CHARS {
-            return;
+            return false;
         }
         let budget = MAX_HOST_FORM_FIELD_CHARS - existing_chars;
+        let before_len = buffer.len();
         for ch in raw.chars().filter(|ch| !ch.is_control()).take(budget) {
             buffer.push(ch);
         }
+        buffer.len() > before_len
     }
 
     /// Removes the last Unicode scalar from the active field, if non-empty.
@@ -344,6 +346,15 @@ pub enum SettingsWindowKeyAction {
     Ignore,
 }
 
+/// Returns `true` for the standard macOS `Cmd+W` close-window shortcut (`RULE-027`).
+fn is_cmd_w_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
+    modifiers.platform
+        && !modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && key.eq_ignore_ascii_case("w")
+}
+
 /// Resolves whether a keystroke in the focused Settings window should close it (`Esc` or `Cmd+W`).
 pub fn resolve_settings_window_key(key: &str, modifiers: KeyModifiers) -> SettingsWindowKeyAction {
     let is_plain_escape = !modifiers.platform
@@ -351,12 +362,7 @@ pub fn resolve_settings_window_key(key: &str, modifiers: KeyModifiers) -> Settin
         && !modifiers.alt
         && !modifiers.shift
         && key == "escape";
-    let is_cmd_w = modifiers.platform
-        && !modifiers.control
-        && !modifiers.alt
-        && !modifiers.shift
-        && key.eq_ignore_ascii_case("w");
-    if is_plain_escape || is_cmd_w {
+    if is_plain_escape || is_cmd_w_shortcut(key, modifiers) {
         SettingsWindowKeyAction::Close
     } else {
         SettingsWindowKeyAction::Ignore
@@ -647,43 +653,39 @@ impl SettingsWindow {
     ) {
         let modifiers = to_key_modifiers(event.keystroke.modifiers);
         let key = event.keystroke.key.as_str();
-        let is_cmd_w = modifiers.platform
-            && !modifiers.control
-            && !modifiers.alt
-            && !modifiers.shift
-            && key.eq_ignore_ascii_case("w");
-        if is_cmd_w {
+        if is_cmd_w_shortcut(key, modifiers) {
             cx.stop_propagation();
             window.remove_window();
             return;
         }
 
         if let Some(form) = self.add_host_form.as_mut() {
-            if !modifiers.platform && !modifiers.control && !modifiers.alt && key == "escape" {
-                cx.stop_propagation();
-                self.add_host_form = None;
-                self.host_action_error = None;
-                cx.notify();
-                return;
-            }
-            if !modifiers.platform && !modifiers.control && !modifiers.alt && key == "tab" {
-                cx.stop_propagation();
-                if modifiers.shift {
-                    form.focus_previous_field();
-                } else {
-                    form.focus_next_field();
+            if key == "escape" {
+                if !modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift {
+                    cx.stop_propagation();
+                    self.add_host_form = None;
+                    self.host_action_error = None;
+                    cx.notify();
                 }
-                cx.notify();
                 return;
             }
-            if !modifiers.platform
-                && !modifiers.control
-                && !modifiers.alt
-                && !modifiers.shift
-                && key == "enter"
-            {
-                cx.stop_propagation();
-                self.submit_add_remote_host(cx);
+            if key == "tab" {
+                if !modifiers.platform && !modifiers.control && !modifiers.alt {
+                    cx.stop_propagation();
+                    if modifiers.shift {
+                        form.focus_previous_field();
+                    } else {
+                        form.focus_next_field();
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+            if key == "enter" {
+                if !modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift {
+                    cx.stop_propagation();
+                    self.submit_add_remote_host(cx);
+                }
                 return;
             }
             if key == "backspace" {
@@ -704,8 +706,9 @@ impl SettingsWindow {
                 && key.eq_ignore_ascii_case("v")
             {
                 cx.stop_propagation();
-                if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    form.insert_text(&pasted);
+                if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && form.insert_text(&pasted)
+                {
                     self.host_action_error = None;
                     cx.notify();
                 }
@@ -718,7 +721,9 @@ impl SettingsWindow {
                     .as_deref()
                     .filter(|text| !text.is_empty())
                     .or_else(|| {
-                        if key == "space" {
+                        if modifiers.alt {
+                            None
+                        } else if key == "space" {
                             Some(" ")
                         } else if key.chars().count() == 1 {
                             Some(key)
@@ -728,9 +733,10 @@ impl SettingsWindow {
                     });
                 if let Some(text) = inserted {
                     cx.stop_propagation();
-                    form.insert_text(text);
-                    self.host_action_error = None;
-                    cx.notify();
+                    if form.insert_text(text) {
+                        self.host_action_error = None;
+                        cx.notify();
+                    }
                     return;
                 }
             }
@@ -1328,47 +1334,21 @@ impl SettingsWindow {
                                             .child("Show animated characters beside Sessions"),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .id("settings-toggle-inline-buddies")
-                                    .w(px(SETTINGS_TOGGLE_TRACK_WIDTH_PX))
-                                    .h(px(SETTINGS_TOGGLE_TRACK_HEIGHT_PX))
-                                    .px_0p5()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(if inline_enabled {
-                                        rgb(colors.border_accent)
-                                    } else {
-                                        rgb(colors.border_subtle)
-                                    })
-                                    .bg(if inline_enabled {
-                                        rgb(colors.accent_primary)
-                                    } else {
-                                        rgb(colors.bg_window)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .when(inline_enabled, |el| el.justify_end())
-                                    .when(!inline_enabled, |el| el.justify_start())
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|view, _, _window, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(cockpit) = view.cockpit.upgrade() {
-                                                cockpit.update(cx, |shell, cx| {
-                                                    shell.toggle_show_inline_buddies(cx);
-                                                });
-                                            }
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .size(px(SETTINGS_TOGGLE_KNOB_PX))
-                                            .rounded_full()
-                                            .bg(rgb(colors.text_primary)),
-                                    ),
-                            ),
+                            .child(render_toggle_switch(
+                                "settings-toggle-inline-buddies",
+                                inline_enabled,
+                                colors.border_accent,
+                                colors.accent_primary,
+                                colors,
+                                cx.listener(|view, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(cockpit) = view.cockpit.upgrade() {
+                                        cockpit.update(cx, |shell, cx| {
+                                            shell.toggle_show_inline_buddies(cx);
+                                        });
+                                    }
+                                }),
+                            )),
                     )
                     .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
                     .child(
@@ -1486,48 +1466,21 @@ impl SettingsWindow {
                                     ),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("settings-toggle-dangerously-skip-permissions")
-                            .flex_shrink_0()
-                            .w(px(SETTINGS_TOGGLE_TRACK_WIDTH_PX))
-                            .h(px(SETTINGS_TOGGLE_TRACK_HEIGHT_PX))
-                            .px_0p5()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(if enabled {
-                                rgb(colors.status_attention)
-                            } else {
-                                rgb(colors.border_subtle)
-                            })
-                            .bg(if enabled {
-                                rgb(colors.status_attention)
-                            } else {
-                                rgb(colors.bg_window)
-                            })
-                            .flex()
-                            .items_center()
-                            .when(enabled, |el| el.justify_end())
-                            .when(!enabled, |el| el.justify_start())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|view, _, _window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(cockpit) = view.cockpit.upgrade() {
-                                        cockpit.update(cx, |shell, cx| {
-                                            shell.toggle_dangerously_skip_permissions(cx);
-                                        });
-                                    }
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .size(px(SETTINGS_TOGGLE_KNOB_PX))
-                                    .rounded_full()
-                                    .bg(rgb(colors.text_primary)),
-                            ),
-                    ),
+                    .child(render_toggle_switch(
+                        "settings-toggle-dangerously-skip-permissions",
+                        enabled,
+                        colors.status_attention,
+                        colors.status_attention,
+                        colors,
+                        cx.listener(|view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.toggle_dangerously_skip_permissions(cx);
+                                });
+                            }
+                        }),
+                    )),
             )
     }
 
@@ -2120,6 +2073,47 @@ impl Render for SettingsWindow {
             )
             .into_any_element()
     }
+}
+
+/// Renders a shared 38×20 pill toggle switch control inside Settings rows (`RULE-027`).
+fn render_toggle_switch(
+    id: &'static str,
+    enabled: bool,
+    active_border: u32,
+    active_bg: u32,
+    colors: ThemeColors,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .w(px(SETTINGS_TOGGLE_TRACK_WIDTH_PX))
+        .h(px(SETTINGS_TOGGLE_TRACK_HEIGHT_PX))
+        .px_0p5()
+        .rounded_full()
+        .cursor_pointer()
+        .border_1()
+        .border_color(if enabled {
+            rgb(active_border)
+        } else {
+            rgb(colors.border_subtle)
+        })
+        .bg(if enabled {
+            rgb(active_bg)
+        } else {
+            rgb(colors.bg_window)
+        })
+        .flex()
+        .items_center()
+        .when(enabled, |el| el.justify_end())
+        .when(!enabled, |el| el.justify_start())
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(
+            div()
+                .size(px(SETTINGS_TOGGLE_KNOB_PX))
+                .rounded_full()
+                .bg(rgb(colors.text_primary)),
+        )
 }
 
 /// Renders a consistent uppercase muted section heading inside the Settings window (`RULE-027`).

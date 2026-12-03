@@ -680,6 +680,30 @@ ssh_alias = "beta-box"
     assert_eq!(parsed_array.hosts.len(), 1);
     assert_eq!(parsed_array.hosts[0].id, HostId::new("beta"));
 
+    let with_following_header_comment = r#"[hosts.mini]
+label = "Mac Mini"
+ssh_alias = "mini"
+
+# Tickets configuration header
+[tickets]
+watched_repos = ["OwO-Workshop/owo-mux"]
+"#;
+    let (after_comment_preserve, preserved_removed) =
+        remove_remote_host_from_toml(with_following_header_comment, &HostId::new("mini"))?;
+    assert!(preserved_removed);
+    assert!(after_comment_preserve.contains("# Tickets configuration header"));
+    assert!(after_comment_preserve.contains("[tickets]"));
+
+    let mut bad_cwd_host = RemoteHostConfig::new(HostId::new("badcwd"), "Bad CWD", "badcwd")?;
+    bad_cwd_host.default_working_directory = Some("/tmp/bad\x1bpath".into());
+    assert!(matches!(
+        bad_cwd_host.validate(),
+        Err(HostConfigError::InvalidField {
+            field: "default_working_directory",
+            ..
+        })
+    ));
+
     assert!(matches!(
         add_remote_host_to_toml("not valid toml = 1\n", &studio),
         Err(HostConfigError::Parse { .. })

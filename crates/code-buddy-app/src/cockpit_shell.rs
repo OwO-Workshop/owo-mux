@@ -39,16 +39,16 @@ use code_buddy_core::{
     is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command, load_ambient_state,
     load_app_settings_or_default, load_sessions_state, match_configured_repo_for_dir,
     merge_repo_ticket_records, normalize_html_artifact_path, persisted_adoption_target_index,
-    plan_worktree_dispatch_with_skip_permissions, remove_remote_host_from_config_path,
-    resolve_active_session_repo, resolve_relative_artifact_path,
-    resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
-    save_ambient_state_atomic, save_app_settings_atomic, save_sessions_state_atomic,
-    serialize_attention_result, serialize_close_result, serialize_cockpit_state,
-    serialize_cycle_result, serialize_dispatch_launcher_payload, serialize_dispatch_result,
-    serialize_keep_alive_payload, serialize_layout_payload, serialize_navigate_ui_payload,
-    serialize_panels_payload, serialize_settings_state_payload, serialize_tickets_payload,
-    serialize_tickets_state_payload, session_id_to_json, should_auto_refresh_visible_tickets,
-    terminal_line_height_for_font_size, tickets_next_deadline_ms,
+    plan_worktree_dispatch, remove_remote_host_from_config_path, resolve_active_session_repo,
+    resolve_relative_artifact_path, resolve_restored_working_directory, resolve_smart_copy_target,
+    resolve_target_session_id, save_ambient_state_atomic, save_app_settings_atomic,
+    save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
+    serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
+    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
+    serialize_navigate_ui_payload, serialize_panels_payload, serialize_settings_state_payload,
+    serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
+    should_auto_refresh_visible_tickets, terminal_line_height_for_font_size,
+    tickets_next_deadline_ms,
 };
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
@@ -2773,15 +2773,12 @@ impl CockpitShell {
             return;
         };
         let agent_command = agent.unwrap_or_else(|| self.tickets.config.default_agent.clone());
-        let plan = match plan_worktree_dispatch_with_skip_permissions(
-            &DispatchRequest {
-                ticket: record,
-                host_id: host.id.clone(),
-                repo_root,
-                agent_command,
-            },
-            self.app_settings.dangerously_skip_permissions,
-        ) {
+        let plan = match plan_worktree_dispatch(&DispatchRequest {
+            ticket: record,
+            host_id: host.id.clone(),
+            repo_root,
+            agent_command,
+        }) {
             Ok(plan) => plan,
             Err(err) => {
                 let _ = reply.send(Err(ControlError::Core(err)));
@@ -3503,11 +3500,6 @@ impl CockpitShell {
                     HostKind::Local => None,
                     HostKind::RemoteSsh { alias } => Some(alias.clone()),
                 };
-                let session_count = controller
-                    .sessions()
-                    .iter()
-                    .filter(|session| session.host_id == host.id)
-                    .count();
                 let connection_status = connection_statuses.get(&host.id).cloned().unwrap_or(
                     if matches!(host.kind, HostKind::Local) {
                         HostConnectionStatus::Local
@@ -3524,7 +3516,6 @@ impl CockpitShell {
                     default_working_directory: remote_cfg
                         .and_then(|cfg| cfg.default_working_directory.clone()),
                     connection_status,
-                    session_count,
                 }
             })
             .collect();
@@ -3810,7 +3801,14 @@ impl CockpitShell {
         ) {
             Ok(backend) => backend,
             Err(err) => {
-                let _ = remove_remote_host_from_config_path(&config_path, &config.id);
+                if let Err(rollback_err) =
+                    remove_remote_host_from_config_path(&config_path, &config.id)
+                {
+                    eprintln!(
+                        "code-buddy failed to roll back config.toml for host `{}`: {rollback_err}",
+                        config.id
+                    );
+                }
                 return Err(err.to_string());
             }
         };
@@ -3824,7 +3822,11 @@ impl CockpitShell {
                     backend.finish_shutdown();
                 })
                 .detach();
-            let _ = remove_remote_host_from_config_path(&config_path, &host_id);
+            if let Err(rollback_err) = remove_remote_host_from_config_path(&config_path, &host_id) {
+                eprintln!(
+                    "code-buddy failed to roll back config.toml for host `{host_id}`: {rollback_err}"
+                );
+            }
             return Err(err.to_string());
         }
 
@@ -3849,6 +3851,15 @@ impl CockpitShell {
         if host_id == self.runtime.local_host_id() {
             return Err(format!("Cannot remove the local Host `{host_id}`."));
         }
+        let is_registered_remote = self
+            .runtime
+            .controller()
+            .hosts()
+            .iter()
+            .any(|host| &host.id == host_id && matches!(host.kind, HostKind::RemoteSsh { .. }));
+        if !is_registered_remote {
+            return Err(format!("Remote Host `{host_id}` is not registered."));
+        }
         let Some(config_path) = self.host_config_path.clone() else {
             return Err("Unable to resolve ~/.config/code-buddy/config.toml ($HOME unset).".into());
         };
@@ -3865,6 +3876,11 @@ impl CockpitShell {
         self.pruned_remote_hosts.remove(host_id);
         self.pending_remote_sessions
             .retain(|(_, persisted)| &persisted.host_id != host_id);
+        self.tickets
+            .dir_repo_cache
+            .retain(|(cached_host, _), _| cached_host != host_id);
+        self.file_index_cache.bump_generation();
+        self.remote_artifact_fetch.invalidate();
 
         if let Some(mut remote) = self
             .runtime
@@ -3891,19 +3907,23 @@ impl CockpitShell {
             self.scroll_pixel_remainder = 0.0;
         }
 
-        let fallback_repo = self
+        let fallback_target = self
             .tickets
             .dispatch_launcher
             .as_ref()
             .filter(|launcher| &launcher.selected_host_id == host_id)
-            .map(|launcher| launcher.ticket.repository.clone());
-        if let Some(repo_slug) = fallback_repo
+            .map(|launcher| (launcher.ticket.repository.clone(), launcher.launching));
+        if let Some((repo_slug, was_launching)) = fallback_target
             && let Some(fallback_host) = self.runtime.controller().hosts().first().cloned()
         {
+            if was_launching {
+                self.tickets.dispatch_generation = self.tickets.dispatch_generation.wrapping_add(1);
+            }
             let resolved_root = self
                 .tickets
                 .resolve_repo_root_for_host(&repo_slug, Some(&fallback_host.kind));
             if let Some(launcher) = self.tickets.dispatch_launcher.as_mut() {
+                launcher.launching = false;
                 launcher.selected_host_id = fallback_host.id;
                 launcher.repo_root = resolved_root;
                 launcher.error = None;

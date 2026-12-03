@@ -362,6 +362,19 @@ impl McpPolicy {
             reason: "orchestrate tier is disabled by default; opt in via `--allow-orchestrate` or `[mcp] allow_orchestrate = true` in `~/.config/code-buddy/config.toml`".into(),
         })
     }
+
+    /// Authorizes a parsed `ControlCommand` against `self`, enforcing parameter-dependent tier escalations (`PROG-064`).
+    pub fn authorize_command(&self, command: &ControlCommand) -> Result<(), ControlError> {
+        let tier = command.tier();
+        if self.allows(tier) {
+            return Ok(());
+        }
+        Err(ControlError::CapabilityDenied {
+            tool: command.tool_name().to_string(),
+            tier,
+            reason: "orchestrate tier is disabled by default; opt in via `--allow-orchestrate` or `[mcp] allow_orchestrate = true` in `~/.config/code-buddy/config.toml`".into(),
+        })
+    }
 }
 
 /// Parsed `[mcp]` configuration loaded from `~/.config/code-buddy/config.toml`.
@@ -1484,7 +1497,14 @@ impl ControlCommand {
             | Self::Activate
             | Self::ListTickets { .. }
             | Self::FocusTicket { .. } => CapabilityTier::Read,
-            Self::UpdateSettings { .. }
+            Self::UpdateSettings {
+                dangerously_skip_permissions: Some(_),
+                ..
+            } => CapabilityTier::Orchestrate,
+            Self::UpdateSettings {
+                dangerously_skip_permissions: None,
+                ..
+            }
             | Self::NavigateUi { .. }
             | Self::TogglePanel { .. }
             | Self::ResetLayout
@@ -4526,7 +4546,7 @@ fn parse_jsonrpc_envelope(line: &str) -> Result<JsonRpcEnvelope, (JsonValue, Con
     })
 }
 
-/// Authorizes a `tools/call` tool name against `policy` before parsing its `arguments` into a `ControlCommand`.
+/// Authorizes a `tools/call` tool name and parsed `ControlCommand` against `policy` fail-closed (`PROG-064`).
 fn parse_and_authorize_tool_call(
     params: &JsonValue,
     policy: McpPolicy,
@@ -4534,7 +4554,9 @@ fn parse_and_authorize_tool_call(
     let (tool_name, arguments) = extract_call_params("tools/call", params)?;
     // Enforce fail-closed capability gate BEFORE validating arguments (`PROG-064`).
     policy.authorize_tool_name(tool_name)?;
-    ControlCommand::from_tool_call(tool_name, &arguments)
+    let command = ControlCommand::from_tool_call(tool_name, &arguments)?;
+    policy.authorize_command(&command)?;
+    Ok(command)
 }
 
 /// Returns `true` for the cockpit CLI commands exposed on the native `code-buddy ctl` (`ctl/call`) channel.
@@ -5377,7 +5399,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "dangerously_skip_permissions",
                         SchemaType::Scalar("boolean"),
-                        "Pass skip-permissions flags when launching coding agents (agy, claude, codex); off by default",
+                        "Pass skip-permissions flags when launching coding agents (agy, claude, codex); off by default (requires orchestrate tier in MCP)",
                     ),
                 ],
                 &[],
@@ -6622,13 +6644,18 @@ impl SimControlServer {
         }
     }
 
-    /// Spawns and links a simulated Session for a prepared `DispatchPlan`, rolling back on failure.
+    /// Spawns and links a simulated Session for a prepared `DispatchPlan`, applying `dangerously_skip_permissions` and rolling back on failure.
     fn finish_sim_dispatch(&mut self, plan: DispatchPlan) -> Result<JsonValue, ControlError> {
+        let effective_args = crate::tickets::apply_skip_permissions_flag(
+            &plan.agent_command,
+            plan.agent_args.clone(),
+            self.app_settings.dangerously_skip_permissions,
+        );
         let session_id = self.runtime.spawn_session(
             &plan.host_id,
             plan.session_title.clone(),
             Some(plan.agent_command.clone()),
-            Vec::new(),
+            effective_args,
             Some(plan.worktree_path.clone()),
         )?;
         if let Err(err) = self.runtime.link_session_to_ticket(
@@ -7373,11 +7400,19 @@ impl ControlServer for SimControlServer {
             } => {
                 let target_host = host_id.unwrap_or_else(|| HostId::new("mbp"));
                 let session_title = title.unwrap_or_else(|| format!("{target_host} session"));
+                let effective_args = match program.as_deref() {
+                    Some(cmd) => crate::tickets::apply_skip_permissions_flag(
+                        cmd,
+                        args,
+                        self.app_settings.dangerously_skip_permissions,
+                    ),
+                    None => args,
+                };
                 let session_id = self.runtime.spawn_session(
                     &target_host,
                     session_title.clone(),
                     program,
-                    args,
+                    effective_args,
                     working_directory.clone(),
                 )?;
                 if activate {

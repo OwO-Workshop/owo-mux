@@ -203,12 +203,6 @@ where
         &mut self,
         host_id: &HostId,
     ) -> Result<Vec<SessionId>, CoreError> {
-        if host_id == &self.local_host_id {
-            return Err(CoreError::backend(
-                "unregister host",
-                format!("cannot remove local host: {host_id}"),
-            ));
-        }
         let target_host = self
             .controller
             .hosts()
