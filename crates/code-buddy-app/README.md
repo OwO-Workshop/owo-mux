@@ -28,6 +28,8 @@ Native macOS Apple Silicon GPUI desktop shell (full-height Terminal, Left Sideba
 - `Cmd+B` / `Cmd+Shift+T` — toggle collapsible Right Tickets Panel
 - `Cmd+Shift+V` — toggle optional top-middle `56 px` native GPUI ambient visualization bar
 - `Cmd+Shift+0` — reset Panel layout back to defaults
+- `Cmd+` (`Cmd=`) / `Cmd-` / `Cmd+0` — zoom terminal font size in / out (`9..=28 px`, persisted in `settings.json`) or reset to `13 px`
+- `Cmd+R` / `Cmd+Shift+R` — full refresh (active terminal hard redraw via `SIGWINCH`/tmux resize bounce + Tickets sync + tmux/PTY metadata refresh)
 - `Cmd+A` — select all visible terminal rows
 - `Cmd+C` / `Cmd+Shift+C` / `Cmd+X` / `Cmd+V` — copy active terminal selection / copy selection or full visible screen / cut editable prompt selection (no-op on read-only output) / paste (with bracketed paste)
 - `Backspace` / `Delete` (unmodified, with editable prompt selection) — delete highlighted prompt text (atomic on single/soft-wrapped lines; 3-phase anchor-verified on multi-line prompt boxes)

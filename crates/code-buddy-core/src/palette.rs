@@ -596,8 +596,14 @@ pub enum PaletteActionKind {
     NextAmbientPreset,
     /// Applies one of the built-in `ThemePreset` palettes.
     SetTheme(ThemePreset),
-    /// Triggers a background Tickets refresh (`Cmd+R`).
+    /// Triggers a full refresh (Tickets, tmux metadata, and active terminal hard redraw) (`Cmd+R`).
     RefreshTickets,
+    /// Increases terminal font size by one step (`Cmd+` / `Cmd=`).
+    ZoomInTerminal,
+    /// Decreases terminal font size by one step (`Cmd-`).
+    ZoomOutTerminal,
+    /// Resets terminal font size to the default `13 px` (`Cmd+0`).
+    ResetTerminalZoom,
     /// Jumps focus to the next Session with unread `NeedsAttention` status.
     JumpNextAttention,
     /// Restores default Panel visibility and right-drawer widths (`Cmd+Shift+0`).

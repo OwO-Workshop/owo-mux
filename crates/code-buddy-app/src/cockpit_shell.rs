@@ -14,36 +14,39 @@ use code_buddy_core::{
     ActiveRepoResolution, AmbientPreset, AmbientSliverState, AppSettings, ArtifactResolver,
     ArtifactStateSnapshot, ArtifactTarget, BuddyIconId, BuddySpriteCommand, ClickCursorTrigger,
     CockpitController, CockpitRuntime, CockpitStateSnapshot, CodeBuddyConfig, ControlCommand,
-    ControlError, CoreError, CycleDirection, DefaultSidebarMode, DiscoveredArtifact,
-    DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget,
-    Host, HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
-    KeyModifiers, LayoutPreset, MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy,
-    PaletteActionKind, PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind,
-    PaletteKeyAction, PalettePrefixFilter, PanelSlot, PersistedSession, PowerAssertion,
-    PumpOutcome, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend,
-    SessionId, SessionStatus, SidebarMode, SmartCopyTarget, TICKET_SYNC_STALE_THRESHOLD_MS,
-    TerminalBackend, TerminalKeyInput, TerminalMouseAction, TerminalMouseButton,
-    TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot, ThemeColors,
-    ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord, TicketSyncPhase,
-    TicketsConfig, TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command,
+    ControlError, CoreError, CycleDirection, DEFAULT_TERMINAL_FONT_SIZE_PX, DefaultSidebarMode,
+    DiscoveredArtifact, DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan,
+    DispatchRequest, FocusTarget, Host, HostConnectionStatus, HostId, HostKind, IconPackId,
+    JsonValue, KeepAliveController, KeyModifiers, LayoutPreset,
+    MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy, PaletteActionKind,
+    PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
+    PalettePrefixFilter, PanelSlot, PersistedSession, PowerAssertion, PumpOutcome,
+    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend, SessionId,
+    SessionStatus, SidebarMode, SmartCopyTarget, TERMINAL_FONT_SIZE_STEP_PX,
+    TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalKeyInput, TerminalMouseAction,
+    TerminalMouseButton, TerminalMouseEvent, TerminalScroll, TerminalSize, TerminalSnapshot,
+    ThemeColors, ThemeOverrides, ThemePreset, TicketFilter, TicketId, TicketRecord,
+    TicketSyncPhase, TicketsConfig, TicketsStateSnapshot, UiHeartbeat, apply_buddy_note_command,
     apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
     artifact_kind_wire_name, build_ticket_dispatch_prompt,
-    capture_persisted_sessions_preserving_order, decode_working_directory_path,
-    default_ambient_state_path, default_sessions_state_path, default_settings_path,
-    encode_primary_screen_cmd_shortcut, execute_get_session_status, execute_list_sessions,
-    execute_read_terminal, execute_send_keys, expand_tilde_path, extract_logical_line_at,
-    extract_word_at, file_url_to_html_path, format_dropped_paths, format_shell_path, group_tickets,
-    handle_removed_keep_alive_popover, is_safe_openable_url, is_ticket_sync_stale,
-    is_valid_agent_command, load_ambient_state, load_app_settings_or_default, load_sessions_state,
-    match_configured_repo_for_dir, merge_repo_ticket_records, normalize_html_artifact_path,
-    persisted_adoption_target_index, plan_worktree_dispatch, resolve_active_session_repo,
-    resolve_relative_artifact_path, resolve_restored_working_directory, resolve_smart_copy_target,
-    resolve_target_session_id, save_ambient_state_atomic, save_app_settings_atomic,
-    save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
-    serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
-    serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
-    serialize_panels_payload, serialize_tickets_payload, serialize_tickets_state_payload,
-    session_id_to_json, should_auto_refresh_visible_tickets, tickets_next_deadline_ms,
+    capture_persisted_sessions_preserving_order, clamp_terminal_font_size_px,
+    decode_working_directory_path, default_ambient_state_path, default_sessions_state_path,
+    default_settings_path, encode_primary_screen_cmd_shortcut, execute_get_session_status,
+    execute_list_sessions, execute_read_terminal, execute_send_keys, expand_tilde_path,
+    extract_logical_line_at, extract_word_at, file_url_to_html_path, format_dropped_paths,
+    format_shell_path, group_tickets, handle_removed_keep_alive_popover, is_safe_openable_url,
+    is_ticket_sync_stale, is_valid_agent_command, load_ambient_state, load_app_settings_or_default,
+    load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
+    normalize_html_artifact_path, persisted_adoption_target_index, plan_worktree_dispatch,
+    resolve_active_session_repo, resolve_relative_artifact_path,
+    resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
+    save_ambient_state_atomic, save_app_settings_atomic, save_sessions_state_atomic,
+    serialize_attention_result, serialize_close_result, serialize_cockpit_state,
+    serialize_cycle_result, serialize_dispatch_launcher_payload, serialize_dispatch_result,
+    serialize_keep_alive_payload, serialize_layout_payload, serialize_panels_payload,
+    serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
+    should_auto_refresh_visible_tickets, terminal_line_height_for_font_size,
+    tickets_next_deadline_ms,
 };
 use gpui::{
     AnyElement, AnyWindowHandle, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
@@ -84,11 +87,10 @@ use crate::remote_tmux::{
 use crate::settings_window::{SettingsSnapshot, apply_startup_app_settings};
 use crate::sidebar_rename::{InlineRenameOutcome, InlineSessionRename};
 use crate::terminal_canvas::{
-    ShapedRowCache, TERMINAL_FONT_SIZE_PX, TERMINAL_LINE_HEIGHT_PX, TERMINAL_PADDING_PX,
-    TerminalContextMenuState, TerminalSelectionState, clamp_menu_origin,
-    compute_terminal_size_from_pixels, estimate_terminal_context_menu_height, measure_cell_width,
-    paint_terminal_snapshot, resolve_cmd_click_open_url, resolve_cmd_shift_c_copy_text,
-    resolve_selected_copy_text,
+    ShapedRowCache, TERMINAL_PADDING_PX, TerminalCanvasMetrics, TerminalContextMenuState,
+    TerminalSelectionState, clamp_menu_origin, compute_terminal_size_from_pixels,
+    estimate_terminal_context_menu_height, measure_cell_width, paint_terminal_snapshot,
+    resolve_cmd_click_open_url, resolve_cmd_shift_c_copy_text, resolve_selected_copy_text,
 };
 use crate::theme::{
     ResizeDividerMouseDownOutcome, RightPanelResizeState, SIDEBAR_CONTEXT_MENU_HEIGHT_PX,
@@ -2987,8 +2989,107 @@ impl CockpitShell {
             theme_colors: self.theme_colors,
             show_inline_buddies: controller.is_panel_visible(PanelSlot::BuddiesSliver),
             default_sidebar_mode: self.app_settings.default_sidebar_mode,
+            terminal_font_size_px: clamp_terminal_font_size_px(
+                self.app_settings.terminal_font_size_px,
+            ),
             session_override_count,
         }
+    }
+
+    /// Returns the active clamped terminal monospace font size in logical pixels.
+    fn active_terminal_font_size_px(&self) -> f32 {
+        f32::from(clamp_terminal_font_size_px(
+            self.app_settings.terminal_font_size_px,
+        ))
+    }
+
+    /// Returns the active proportional terminal row line height in logical pixels.
+    fn active_terminal_line_height_px(&self) -> f32 {
+        terminal_line_height_for_font_size(self.active_terminal_font_size_px())
+    }
+
+    /// Sets the terminal monospace font size (clamped `9..=28 px`), clears shaped-row caches,
+    /// immediately resizes PTY/tmux viewports when window geometry is available, persists `settings.json`,
+    /// and notifies observers including `SettingsWindow`.
+    pub(crate) fn set_terminal_font_size_px(
+        &mut self,
+        next_px: u8,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = clamp_terminal_font_size_px(next_px);
+        let current = clamp_terminal_font_size_px(self.app_settings.terminal_font_size_px);
+        if clamped == current && self.app_settings.terminal_font_size_px == clamped {
+            return;
+        }
+        self.app_settings.terminal_font_size_px = clamped;
+        self.cached_cell_width = None;
+        *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+        self.terminal_selection.clear();
+        self.terminal_selection.dismiss_context_menu();
+        self.scroll_pixel_remainder = 0.0;
+        self.cached_snapshot = None;
+        self.snapshot_dirty = true;
+
+        if let Some(window) = window
+            && let Some(bounds) = self.terminal_selection.canvas_bounds()
+        {
+            let cell_width = self.cached_or_measure_cell_width(window);
+            let _ = self.resize_and_snapshot(bounds, f32::from(cell_width), cx);
+        }
+
+        self.persist_settings_now();
+        cx.notify();
+    }
+
+    /// Increases terminal font size by one step (`Cmd+` / `Cmd=`), clamped to `28 px`.
+    pub(crate) fn zoom_in_terminal_font(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = clamp_terminal_font_size_px(
+            clamp_terminal_font_size_px(self.app_settings.terminal_font_size_px)
+                .saturating_add(TERMINAL_FONT_SIZE_STEP_PX),
+        );
+        self.set_terminal_font_size_px(next, window, cx);
+    }
+
+    /// Decreases terminal font size by one step (`Cmd-`), clamped to `9 px`.
+    pub(crate) fn zoom_out_terminal_font(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = clamp_terminal_font_size_px(
+            clamp_terminal_font_size_px(self.app_settings.terminal_font_size_px)
+                .saturating_sub(TERMINAL_FONT_SIZE_STEP_PX),
+        );
+        self.set_terminal_font_size_px(next, window, cx);
+    }
+
+    /// Resets terminal font size to `DEFAULT_TERMINAL_FONT_SIZE_PX` (`13 px`, `Cmd+0`).
+    pub(crate) fn reset_terminal_font_size(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_terminal_font_size_px(DEFAULT_TERMINAL_FONT_SIZE_PX, window, cx);
+    }
+
+    /// Performs a global `Cmd+R` refresh: clears terminal caches/selection, forces a clean active-terminal
+    /// hard redraw (`SIGWINCH` bounce + tmux resync), refreshes tmux/PTY metadata & agent detection, and syncs Tickets.
+    pub(crate) fn refresh_all_and_redraw_terminal(&mut self, cx: &mut Context<Self>) {
+        *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+        self.terminal_selection.clear();
+        self.terminal_selection.dismiss_context_menu();
+        self.cached_snapshot = None;
+        self.snapshot_dirty = true;
+        if let Err(err) = self.runtime.hard_redraw_active_session() {
+            self.last_error = Some(err.to_string());
+        }
+        self.pty_wakeup_signal.signal();
+        self.refresh_tickets(cx);
     }
 
     /// Clears every per-Session Buddy sprite override across all live Sessions while preserving custom notes.
@@ -4708,14 +4809,15 @@ impl CockpitShell {
     /// Returns the cached monospace cell advance width, re-measuring via CoreText only on scale-factor or font-size changes.
     fn cached_or_measure_cell_width(&mut self, window: &mut Window) -> Pixels {
         let scale_bits = window.scale_factor().to_bits();
-        let font_bits = TERMINAL_FONT_SIZE_PX.to_bits();
+        let font_size_px = self.active_terminal_font_size_px();
+        let font_bits = font_size_px.to_bits();
         if let Some((cached_scale, cached_font, width)) = self.cached_cell_width
             && cached_scale == scale_bits
             && cached_font == font_bits
         {
             return width;
         }
-        let measured = measure_cell_width(window);
+        let measured = measure_cell_width(window, font_size_px);
         self.cached_cell_width = Some((scale_bits, font_bits, measured));
         measured
     }
@@ -4732,8 +4834,9 @@ impl CockpitShell {
         Option<code_buddy_core::TerminalSelection>,
     ) {
         let previous_error = self.last_error.clone();
+        let line_height_px = self.active_terminal_line_height_px();
         self.terminal_selection
-            .update_geometry(bounds, cell_width_px);
+            .update_geometry(bounds, cell_width_px, line_height_px);
         let width_px = f32::from(bounds.size.width);
         let height_px = f32::from(bounds.size.height);
         let mut needs_notify = false;
@@ -4745,7 +4848,7 @@ impl CockpitShell {
                 width_px,
                 height_px,
                 cell_width_px,
-                TERMINAL_LINE_HEIGHT_PX,
+                line_height_px,
             );
             if self.runtime.controller().sessions().is_empty() {
                 self.cached_snapshot = None;
@@ -5736,7 +5839,7 @@ impl CockpitShell {
                 self.sidebar_rename = None;
             } else {
                 if modifiers.platform {
-                    if is_refresh_tickets_shortcut(
+                    if is_refresh_all_shortcut(
                         keystroke.key.as_str(),
                         KeyModifiers {
                             control: modifiers.control,
@@ -5744,10 +5847,8 @@ impl CockpitShell {
                             shift: modifiers.shift,
                             platform: modifiers.platform,
                         },
-                        false,
-                        true,
                     ) {
-                        self.refresh_tickets(cx);
+                        self.refresh_all_and_redraw_terminal(cx);
                         cx.stop_propagation();
                         return;
                     }
@@ -6052,7 +6153,7 @@ impl CockpitShell {
             return true;
         }
 
-        if is_refresh_tickets_shortcut(
+        if is_refresh_all_shortcut(
             key,
             KeyModifiers {
                 control,
@@ -6060,10 +6161,25 @@ impl CockpitShell {
                 shift,
                 platform: true,
             },
-            self.is_tickets_visible(),
-            self.tickets.has_open_dispatch_launcher(),
         ) {
-            self.refresh_tickets(cx);
+            self.refresh_all_and_redraw_terminal(cx);
+            return true;
+        }
+
+        if let Some(zoom) = resolve_terminal_zoom_shortcut(
+            key,
+            KeyModifiers {
+                control,
+                alt,
+                shift,
+                platform: true,
+            },
+        ) {
+            match zoom {
+                TerminalZoomShortcut::ZoomIn => self.zoom_in_terminal_font(Some(window), cx),
+                TerminalZoomShortcut::ZoomOut => self.zoom_out_terminal_font(Some(window), cx),
+                TerminalZoomShortcut::Reset => self.reset_terminal_font_size(Some(window), cx),
+            }
             return true;
         }
 
@@ -6137,9 +6253,10 @@ impl CockpitShell {
                 {
                     self.scroll_pixel_remainder = 0.0;
                 }
+                let line_height_px = self.active_terminal_line_height_px();
                 let accumulated = self.scroll_pixel_remainder + delta_y;
-                let whole_lines = (accumulated / TERMINAL_LINE_HEIGHT_PX).trunc();
-                self.scroll_pixel_remainder = accumulated - (whole_lines * TERMINAL_LINE_HEIGHT_PX);
+                let whole_lines = (accumulated / line_height_px).trunc();
+                self.scroll_pixel_remainder = accumulated - (whole_lines * line_height_px);
                 whole_lines.clamp(
                     -(MAX_SCROLL_LINES_PER_EVENT as f32),
                     MAX_SCROLL_LINES_PER_EVENT as f32,
@@ -6252,13 +6369,20 @@ impl CockpitShell {
         let terminal_surface = canvas(
             move |bounds, window, cx| {
                 shell_entity.update(cx, |shell, cx| {
+                    let font_size_px = shell.active_terminal_font_size_px();
+                    let line_height_px = shell.active_terminal_line_height_px();
                     let cell_width = shell.cached_or_measure_cell_width(window);
                     let (session_id, snapshot, selection) =
                         shell.resize_and_snapshot(bounds, f32::from(cell_width), cx);
-                    (cell_width, session_id, snapshot, selection)
+                    let canvas_metrics = TerminalCanvasMetrics {
+                        font_size_px,
+                        line_height_px,
+                        cell_width,
+                    };
+                    (canvas_metrics, session_id, snapshot, selection)
                 })
             },
-            move |bounds, (cell_width, session_id, snapshot, selection), window, cx| {
+            move |bounds, (canvas_metrics, session_id, snapshot, selection), window, cx| {
                 if let Some(snapshot) = snapshot {
                     let mut fallback_cache = ShapedRowCache::new();
                     let mut borrowed_cache = shaped_row_cache.try_borrow_mut().ok();
@@ -6268,7 +6392,7 @@ impl CockpitShell {
                         session_id,
                         &snapshot,
                         colors,
-                        cell_width,
+                        canvas_metrics,
                         is_focused,
                         selection.map(|active| (active, selection_colors)),
                         active_cache,
@@ -6934,13 +7058,8 @@ impl CockpitShell {
                 cx.stop_propagation();
                 return;
             }
-            if is_refresh_tickets_shortcut(
-                keystroke.key.as_str(),
-                modifiers,
-                true,
-                self.tickets.has_open_dispatch_launcher(),
-            ) {
-                self.refresh_tickets(cx);
+            if is_refresh_all_shortcut(keystroke.key.as_str(), modifiers) {
+                self.refresh_all_and_redraw_terminal(cx);
                 cx.stop_propagation();
                 return;
             }
@@ -7483,11 +7602,42 @@ impl CockpitShell {
             },
             QuickActionSpec {
                 id: "action:refresh-tickets",
-                title: "Refresh Tickets",
-                subtitle: "Sync open GitHub Issues across watched repositories".into(),
-                keywords: "tickets refresh sync github reload",
+                title: "Refresh All & Redraw Terminal",
+                subtitle: "Hard-redraw active terminal, refresh tmux metadata, and sync Tickets"
+                    .into(),
+                keywords: "refresh reload redraw terminal tmux tickets sync github ghost double text",
                 shortcut: Some("⌘R"),
                 kind: PaletteActionKind::RefreshTickets,
+            },
+            QuickActionSpec {
+                id: "action:zoom-in-terminal",
+                title: "Zoom In Terminal",
+                subtitle: format!(
+                    "Increase terminal font size (current: {} px)",
+                    clamp_terminal_font_size_px(self.app_settings.terminal_font_size_px)
+                ),
+                keywords: "zoom in font size larger bigger terminal text",
+                shortcut: Some("⌘+"),
+                kind: PaletteActionKind::ZoomInTerminal,
+            },
+            QuickActionSpec {
+                id: "action:zoom-out-terminal",
+                title: "Zoom Out Terminal",
+                subtitle: format!(
+                    "Decrease terminal font size (current: {} px)",
+                    clamp_terminal_font_size_px(self.app_settings.terminal_font_size_px)
+                ),
+                keywords: "zoom out font size smaller terminal text",
+                shortcut: Some("⌘−"),
+                kind: PaletteActionKind::ZoomOutTerminal,
+            },
+            QuickActionSpec {
+                id: "action:reset-terminal-zoom",
+                title: "Reset Terminal Zoom",
+                subtitle: format!("Reset terminal font size to {DEFAULT_TERMINAL_FONT_SIZE_PX} px"),
+                keywords: "zoom reset font size default 13 terminal text",
+                shortcut: Some("⌘0"),
+                kind: PaletteActionKind::ResetTerminalZoom,
             },
             QuickActionSpec {
                 id: "action:reset-layout",
@@ -7732,7 +7882,12 @@ impl CockpitShell {
                 PaletteActionKind::ToggleAmbientSliver => self.toggle_ambient_sliver(window, cx),
                 PaletteActionKind::NextAmbientPreset => self.next_ambient_preset(window, cx),
                 PaletteActionKind::SetTheme(preset) => self.set_theme_preset(preset, cx),
-                PaletteActionKind::RefreshTickets => self.refresh_tickets(cx),
+                PaletteActionKind::RefreshTickets => self.refresh_all_and_redraw_terminal(cx),
+                PaletteActionKind::ZoomInTerminal => self.zoom_in_terminal_font(Some(window), cx),
+                PaletteActionKind::ZoomOutTerminal => self.zoom_out_terminal_font(Some(window), cx),
+                PaletteActionKind::ResetTerminalZoom => {
+                    self.reset_terminal_font_size(Some(window), cx);
+                }
                 PaletteActionKind::JumpNextAttention => {
                     self.jump_next_attention_session(window, cx);
                 }
@@ -8754,21 +8909,39 @@ const fn resolve_tickets_modal_escape_action(
     }
 }
 
-/// Returns `true` when `key` + `modifiers` should trigger `refresh_tickets`: `Cmd+Shift+R` anywhere,
-/// or `Cmd+R` when Tickets is visible and no inline rename, Artifact URL input, or Dispatch launcher is active.
-fn is_refresh_tickets_shortcut(
+/// Terminal font-size zoom actions matched from macOS `Cmd` keyboard shortcuts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalZoomShortcut {
+    /// Increase terminal font size (`Cmd+=`, `Cmd++`, `Cmd+Shift+=`, `Cmd+NumpadAdd`).
+    ZoomIn,
+    /// Decrease terminal font size (`Cmd-`, `Cmd+NumpadSubtract`).
+    ZoomOut,
+    /// Reset terminal font size to default `13 px` (`Cmd+0`, without `Shift`).
+    Reset,
+}
+
+/// Resolves macOS terminal font-size zoom shortcuts (`Cmd+`/`Cmd=`, `Cmd-`, `Cmd+0`), leaving `Cmd+Shift+0`
+/// free for `ResetLayout` and rejecting `Ctrl`/`Alt` combinations.
+fn resolve_terminal_zoom_shortcut(
     key: &str,
     modifiers: KeyModifiers,
-    tickets_visible: bool,
-    text_or_launcher_active: bool,
-) -> bool {
-    if !modifiers.platform || modifiers.control || modifiers.alt || !key.eq_ignore_ascii_case("r") {
-        return false;
+) -> Option<TerminalZoomShortcut> {
+    if !modifiers.platform || modifiers.control || modifiers.alt {
+        return None;
     }
-    if modifiers.shift {
-        return true;
+    match key.trim().to_ascii_lowercase().as_str() {
+        "+" | "=" | "equal" | "plus" | "numpadadd" | "kp_add" => Some(TerminalZoomShortcut::ZoomIn),
+        "-" | "minus" | "numpadsubtract" | "kp_subtract" if !modifiers.shift => {
+            Some(TerminalZoomShortcut::ZoomOut)
+        }
+        "0" | "numpad0" | "kp_0" if !modifiers.shift => Some(TerminalZoomShortcut::Reset),
+        _ => None,
     }
-    tickets_visible && !text_or_launcher_active
+}
+
+/// Returns `true` when `key` + `modifiers` matches `Cmd+R` or `Cmd+Shift+R` anywhere without `Ctrl` or `Alt`.
+fn is_refresh_all_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
+    modifiers.platform && !modifiers.control && !modifiers.alt && key.eq_ignore_ascii_case("r")
 }
 
 /// Computes the exact earliest next wakeup deadline across Buddy animation frames, ambient bar frames, runtime silence/telemetry timers,
@@ -9957,35 +10130,85 @@ mod tests {
     }
 
     #[test]
-    fn refresh_tickets_shortcut_binds_cmd_r_when_visible_and_cmd_shift_r_anywhere() {
+    fn refresh_all_shortcut_binds_cmd_r_and_cmd_shift_r_anywhere_without_ctrl_or_alt() {
         let cmd_only = key_modifiers(true, false, false, false);
         let cmd_shift = key_modifiers(true, false, false, true);
         let ctrl_only = key_modifiers(false, true, false, false);
         let cmd_ctrl = key_modifiers(true, true, false, false);
         let cmd_alt = key_modifiers(true, false, true, false);
         let cmd_alt_shift = key_modifiers(true, false, true, true);
+        let plain = key_modifiers(false, false, false, false);
 
-        assert!(is_refresh_tickets_shortcut("r", cmd_only, true, false));
-        assert!(is_refresh_tickets_shortcut("R", cmd_only, true, false));
-        assert!(!is_refresh_tickets_shortcut("r", cmd_only, false, false));
-        assert!(!is_refresh_tickets_shortcut("r", cmd_only, true, true));
+        assert!(is_refresh_all_shortcut("r", cmd_only));
+        assert!(is_refresh_all_shortcut("R", cmd_only));
+        assert!(is_refresh_all_shortcut("r", cmd_shift));
+        assert!(is_refresh_all_shortcut("R", cmd_shift));
 
-        assert!(is_refresh_tickets_shortcut("r", cmd_shift, true, false));
-        assert!(is_refresh_tickets_shortcut("R", cmd_shift, false, false));
-        assert!(is_refresh_tickets_shortcut("r", cmd_shift, true, true));
-        assert!(is_refresh_tickets_shortcut("r", cmd_shift, false, true));
+        assert!(!is_refresh_all_shortcut("r", plain));
+        assert!(!is_refresh_all_shortcut("r", ctrl_only));
+        assert!(!is_refresh_all_shortcut("r", cmd_ctrl));
+        assert!(!is_refresh_all_shortcut("r", cmd_alt));
+        assert!(!is_refresh_all_shortcut("r", cmd_alt_shift));
+        assert!(!is_refresh_all_shortcut("t", cmd_only));
+        assert!(!is_refresh_all_shortcut("t", cmd_shift));
+    }
 
-        assert!(!is_refresh_tickets_shortcut("r", ctrl_only, true, false));
-        assert!(!is_refresh_tickets_shortcut("r", cmd_ctrl, true, false));
-        assert!(!is_refresh_tickets_shortcut("r", cmd_alt, true, false));
-        assert!(!is_refresh_tickets_shortcut(
-            "r",
-            cmd_alt_shift,
-            true,
-            false
-        ));
-        assert!(!is_refresh_tickets_shortcut("t", cmd_only, true, false));
-        assert!(!is_refresh_tickets_shortcut("t", cmd_shift, true, false));
+    #[test]
+    fn terminal_zoom_shortcuts_match_cmd_plus_minus_zero_and_preserve_cmd_shift_zero() {
+        let cmd_only = key_modifiers(true, false, false, false);
+        let cmd_shift = key_modifiers(true, false, false, true);
+        let cmd_ctrl = key_modifiers(true, true, false, false);
+        let cmd_alt = key_modifiers(true, false, true, false);
+        let ctrl_only = key_modifiers(false, true, false, false);
+        let plain = key_modifiers(false, false, false, false);
+
+        assert_eq!(
+            resolve_terminal_zoom_shortcut("=", cmd_only),
+            Some(TerminalZoomShortcut::ZoomIn)
+        );
+        assert_eq!(
+            resolve_terminal_zoom_shortcut("+", cmd_only),
+            Some(TerminalZoomShortcut::ZoomIn)
+        );
+        assert_eq!(
+            resolve_terminal_zoom_shortcut("=", cmd_shift),
+            Some(TerminalZoomShortcut::ZoomIn)
+        );
+        assert_eq!(
+            resolve_terminal_zoom_shortcut("+", cmd_shift),
+            Some(TerminalZoomShortcut::ZoomIn)
+        );
+        assert_eq!(
+            resolve_terminal_zoom_shortcut("NumpadAdd", cmd_only),
+            Some(TerminalZoomShortcut::ZoomIn)
+        );
+
+        assert_eq!(
+            resolve_terminal_zoom_shortcut("-", cmd_only),
+            Some(TerminalZoomShortcut::ZoomOut)
+        );
+        assert_eq!(
+            resolve_terminal_zoom_shortcut("NumpadSubtract", cmd_only),
+            Some(TerminalZoomShortcut::ZoomOut)
+        );
+        assert_eq!(resolve_terminal_zoom_shortcut("-", cmd_shift), None);
+
+        assert_eq!(
+            resolve_terminal_zoom_shortcut("0", cmd_only),
+            Some(TerminalZoomShortcut::Reset)
+        );
+        assert_eq!(
+            resolve_terminal_zoom_shortcut("Numpad0", cmd_only),
+            Some(TerminalZoomShortcut::Reset)
+        );
+        assert_eq!(resolve_terminal_zoom_shortcut("0", cmd_shift), None);
+
+        assert_eq!(resolve_terminal_zoom_shortcut("=", plain), None);
+        assert_eq!(resolve_terminal_zoom_shortcut("=", ctrl_only), None);
+        assert_eq!(resolve_terminal_zoom_shortcut("=", cmd_ctrl), None);
+        assert_eq!(resolve_terminal_zoom_shortcut("=", cmd_alt), None);
+        assert_eq!(resolve_terminal_zoom_shortcut("-", cmd_alt), None);
+        assert_eq!(resolve_terminal_zoom_shortcut("0", cmd_ctrl), None);
     }
 
     #[test]

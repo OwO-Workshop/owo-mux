@@ -161,6 +161,7 @@ pub use selection::{
 pub use session_backend::SimSessionBackend;
 pub use session_backend::{
     SessionBackend, SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig,
+    compute_redraw_bounce_size,
 };
 pub use session_persistence::{
     DEFAULT_SESSIONS_STATE_RELATIVE_PATH, PersistedSession, PersistedSessionsState,
@@ -171,10 +172,12 @@ pub use session_persistence::{
     save_sessions_state_atomic, serialize_sessions_state, take_matching_persisted_remote,
 };
 pub use settings::{
-    AppSettings, DEFAULT_SETTINGS_RELATIVE_PATH, DefaultSidebarMode, SETTINGS_SCHEMA_VERSION,
-    SettingsPersistenceError, default_settings_path, load_app_settings,
-    load_app_settings_or_default, parse_app_settings, save_app_settings_atomic,
-    serialize_app_settings,
+    AppSettings, DEFAULT_SETTINGS_RELATIVE_PATH, DEFAULT_TERMINAL_FONT_SIZE_PX,
+    DEFAULT_TERMINAL_LINE_HEIGHT_PX, DefaultSidebarMode, MAX_TERMINAL_FONT_SIZE_PX,
+    MIN_TERMINAL_FONT_SIZE_PX, SETTINGS_SCHEMA_VERSION, SettingsPersistenceError,
+    TERMINAL_FONT_SIZE_STEP_PX, clamp_terminal_font_size_px, default_settings_path,
+    load_app_settings, load_app_settings_or_default, parse_app_settings, save_app_settings_atomic,
+    serialize_app_settings, step_terminal_font_size_px, terminal_line_height_for_font_size,
 };
 pub use state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, MAX_OSC8_HYPERLINK_BYTES, OSC_7501_CAPABILITY_RESPONSE,
