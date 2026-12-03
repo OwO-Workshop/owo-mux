@@ -3615,6 +3615,25 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
     assert!(bad_ambient_msg.contains("aquarium"));
     assert!(bad_ambient_msg.contains("space"));
 
+    let unchanged_ambient = extract_tool_payload(&call_tool(
+        &mut server,
+        1140,
+        "get_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        unchanged_ambient
+            .get("ambient_visible")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        unchanged_ambient
+            .get("ambient_preset")
+            .and_then(JsonValue::as_str),
+        Some("space")
+    );
+
     let mut restore_lava_args = BTreeMap::new();
     restore_lava_args.insert(
         "ambient_preset".into(),

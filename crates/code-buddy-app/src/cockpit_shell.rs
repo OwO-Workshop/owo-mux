@@ -5711,8 +5711,8 @@ impl CockpitShell {
         self.ambient_sliver.set_preset(preset);
         if changed {
             self.persist_ambient_state_now();
+            cx.notify();
         }
-        cx.notify();
     }
 
     /// Toggles the optional top-middle native ambient visualization bar (`Cmd+Shift+V`),
@@ -5726,9 +5726,9 @@ impl CockpitShell {
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
+                cx.notify();
             }
         }
-        cx.notify();
     }
 
     /// Toggles the floating ambient style picker and hide popover anchored beneath `#ambient-wasm-sliver`.
@@ -5755,13 +5755,12 @@ impl CockpitShell {
 
     /// Cycles forward through the built-in ambient visualization presets and persists the selection.
     pub(crate) fn next_ambient_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let _preset = self.ambient_sliver.next_preset();
-        self.persist_ambient_state_now();
+        let next = self.ambient_sliver.preset().next();
+        self.set_ambient_preset(next, cx);
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
         self.focus_handle.focus(window);
-        cx.notify();
     }
 
     /// Atomically persists the ambient sliver's visibility and chosen preset to `ambient.json`.
@@ -13354,7 +13353,7 @@ mod tests {
         let mut ambient = AmbientSliverHost::new(AmbientSliverState::default(), true);
         let mut artifact = ArtifactPanelHost::new();
         artifact.set_visible(true);
-        assert!(ambient.toggle_visible()?);
+        ambient.set_visible(true)?;
         assert!(ambient.should_animate_now());
 
         ambient.set_occluded(true);

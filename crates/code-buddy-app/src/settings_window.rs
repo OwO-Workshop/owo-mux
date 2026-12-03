@@ -2280,7 +2280,7 @@ impl Render for SettingsWindow {
                     .justify_between()
                     .text_xs()
                     .text_color(rgb(colors.text_muted))
-                    .child("Saved to settings.json automatically")
+                    .child("Saved automatically")
                     .child("Esc or ⌘W to close"),
             )
             .into_any_element()

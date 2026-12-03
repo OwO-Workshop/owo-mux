@@ -339,15 +339,28 @@ fn aquarium_and_space_render_deterministic_non_blank_frames_across_event_phases(
         );
     }
 
+    let region_max_luma =
+        |buf: &[u8], x_range: std::ops::Range<usize>, y_range: std::ops::Range<usize>| -> u16 {
+            let mut best = 0u16;
+            for y in y_range {
+                for x in x_range.clone() {
+                    let off = (y * width + x) * 4;
+                    let luma =
+                        u16::from(buf[off]) + u16::from(buf[off + 1]) + u16::from(buf[off + 2]);
+                    best = best.max(luma);
+                }
+            }
+            best
+        };
+
     let mut aquarium_school = vec![0u8; expected_bytes];
-    let mut aquarium_burst = vec![0u8; expected_bytes];
-    let mut aquarium_calm = vec![0u8; expected_bytes];
+    let mut aquarium_post_school = vec![0u8; expected_bytes];
     assert_eq!(
         render_ambient_frame(
             AmbientPreset::Aquarium,
             width,
             height,
-            2_400,
+            2_600,
             &mut aquarium_school
         ),
         Some(expected_bytes)
@@ -357,8 +370,28 @@ fn aquarium_and_space_render_deterministic_non_blank_frames_across_event_phases(
             AmbientPreset::Aquarium,
             width,
             height,
-            5_500,
-            &mut aquarium_burst
+            5_400,
+            &mut aquarium_post_school
+        ),
+        Some(expected_bytes)
+    );
+    assert_ne!(aquarium_school, aquarium_post_school);
+    let school_corridor_active = region_max_luma(&aquarium_school, 64..92, 2..7);
+    let school_corridor_after = region_max_luma(&aquarium_post_school, 64..92, 2..7);
+    assert!(
+        school_corridor_active > school_corridor_after.saturating_add(120),
+        "Aquarium minnow school should brighten the center corridor during active crossing (active={school_corridor_active}, after={school_corridor_after})"
+    );
+
+    let mut aquarium_pre_burst = vec![0u8; expected_bytes];
+    let mut aquarium_mid_burst = vec![0u8; expected_bytes];
+    assert_eq!(
+        render_ambient_frame(
+            AmbientPreset::Aquarium,
+            width,
+            height,
+            3_400,
+            &mut aquarium_pre_burst
         ),
         Some(expected_bytes)
     );
@@ -367,56 +400,46 @@ fn aquarium_and_space_render_deterministic_non_blank_frames_across_event_phases(
             AmbientPreset::Aquarium,
             width,
             height,
-            9_500,
-            &mut aquarium_calm
+            5_500,
+            &mut aquarium_mid_burst
         ),
         Some(expected_bytes)
     );
-    assert_ne!(aquarium_school, aquarium_calm);
-    assert_ne!(aquarium_burst, aquarium_calm);
-
-    let aquarium_has_bright_bubbles = aquarium_burst
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .any(|p| p[1] >= 160 && p[2] >= 180);
+    let vent_col_before = region_max_luma(&aquarium_pre_burst, 30..44, 5..14);
+    let vent_col_during = region_max_luma(&aquarium_mid_burst, 30..44, 5..14);
     assert!(
-        aquarium_has_bright_bubbles,
-        "Aquarium bubble burst phase should contain bright cyan-white highlights"
+        vent_col_during > vent_col_before.saturating_add(140),
+        "Aquarium seabed bubble burst should brighten the vent column during burst window (before={vent_col_before}, during={vent_col_during})"
     );
 
-    let aquarium_has_warm_fish = aquarium_school
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .any(|p| p[0] >= 150 && p[0] > p[2].saturating_add(40));
-    assert!(
-        aquarium_has_warm_fish,
-        "Aquarium should contain colorful warm-toned swimming fish"
-    );
-
-    let mut space_comet = vec![0u8; expected_bytes];
-    let mut space_calm = vec![0u8; expected_bytes];
+    let mut space_pre_comet = vec![0u8; expected_bytes];
+    let mut space_mid_comet = vec![0u8; expected_bytes];
     assert_eq!(
-        render_ambient_frame(AmbientPreset::Space, width, height, 2_700, &mut space_comet),
+        render_ambient_frame(
+            AmbientPreset::Space,
+            width,
+            height,
+            1_750,
+            &mut space_pre_comet
+        ),
         Some(expected_bytes)
     );
     assert_eq!(
-        render_ambient_frame(AmbientPreset::Space, width, height, 6_500, &mut space_calm),
+        render_ambient_frame(
+            AmbientPreset::Space,
+            width,
+            height,
+            2_700,
+            &mut space_mid_comet
+        ),
         Some(expected_bytes)
     );
-    assert_ne!(space_comet, space_calm);
-
-    let comet_max_luma = space_comet
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p| u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2]))
-        .max()
-        .unwrap_or(0);
+    assert_ne!(space_pre_comet, space_mid_comet);
+    let comet_region_before = region_max_luma(&space_pre_comet, 48..66, 5..10);
+    let comet_region_during = region_max_luma(&space_mid_comet, 48..66, 5..10);
     assert!(
-        comet_max_luma >= 450,
-        "Space shooting-star phase should render a bright luminous head (got max luma {comet_max_luma})"
+        comet_region_during > comet_region_before.saturating_add(180),
+        "Space shooting-star streak should sharply brighten its trajectory window (before={comet_region_before}, during={comet_region_during})"
     );
 
     Ok(())

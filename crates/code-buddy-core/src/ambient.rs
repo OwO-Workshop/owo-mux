@@ -381,36 +381,42 @@ fn channel_to_u8(value: f32) -> u8 {
     (clamped * MAX_CHANNEL_F32) as u8
 }
 
-/// Converts milliseconds into wrapped seconds in single precision for scenic preset animation.
+/// Converts milliseconds into wrapped seconds in single precision (`1 / 1000` scales integer `phase_ms` to SI seconds).
 const MS_TO_SECS: f32 = 0.001;
-/// Number of swaying kelp stalks rooted along the Aquarium seabed.
+/// Number of swaying kelp stalks rooted along the Aquarium seabed (7 balances foliage rhythm across the 8.9:1 wide bar without crowding fish).
 const AQUARIUM_KELP_COUNT: usize = 7;
-/// Number of persistent colorful fish swimming at varied depths in Aquarium.
+/// Number of persistent colorful fish swimming at varied depths in Aquarium (5 distinct palettes stay legible at 160x18 without clutter).
 const AQUARIUM_FISH_COUNT: usize = 5;
-/// Number of steady ambient rising bubbles in Aquarium.
+/// Number of steady ambient rising bubbles in Aquarium (6 evenly distributed columns keep continuous gentle motion).
 const AQUARIUM_BUBBLE_COUNT: usize = 6;
-/// Number of silvery minnows in each periodic Aquarium darting school event.
+/// Number of silvery minnows in each periodic Aquarium darting school event (5 forms a crisp staggered V-formation).
 const AQUARIUM_MINNOW_COUNT: usize = 5;
-/// Number of bright bubbles in each periodic Aquarium seabed bubble burst event.
+/// Number of bright bubbles in each periodic Aquarium seabed bubble burst event (5 creates a recognizable rising cluster without blinding the bar).
 const AQUARIUM_BURST_BUBBLE_COUNT: usize = 5;
-/// Repeat period in milliseconds for the periodic Aquarium darting minnow school event.
+/// Repeat period in milliseconds for the periodic Aquarium darting minnow school event (14 s makes crossings feel occasional and unhurried).
 const AQUARIUM_SCHOOL_PERIOD_MS: u64 = 14_000;
-/// Active duration in milliseconds of each Aquarium minnow school crossing.
+/// Active duration in milliseconds of each Aquarium minnow school crossing (5.2 s gives a brisk yet calm glide across the full bar width).
 const AQUARIUM_SCHOOL_DURATION_MS: u64 = 5_200;
-/// Repeat period in milliseconds for the periodic Aquarium bubble burst event.
+/// Repeat period in milliseconds for the periodic Aquarium bubble burst event (11 s is coprime to 14 s so school and burst events weave naturally).
 const AQUARIUM_BURST_PERIOD_MS: u64 = 11_000;
-/// Cycle offset in milliseconds when each Aquarium bubble burst begins.
+/// Cycle offset in milliseconds when each Aquarium bubble burst begins (3.5 s staggers the first burst clear of the initial school entry).
 const AQUARIUM_BURST_START_MS: u64 = 3_500;
-/// Active duration in milliseconds of each Aquarium bubble burst rise.
+/// Active duration in milliseconds of each Aquarium bubble burst rise (4 s lets staggered seabed bubbles rise and fade smoothly).
 const AQUARIUM_BURST_DURATION_MS: u64 = 4_000;
-/// Number of multi-layer parallax twinkling stars in Space.
+/// Number of multi-layer parallax twinkling stars in Space (22 populates all 3 depth layers across the 8.9:1 bar while keeping per-pixel cost tiny).
 const SPACE_STAR_COUNT: usize = 22;
-/// Repeat period in milliseconds for the periodic Space shooting-star / comet streak event.
+/// Repeat period in milliseconds for the periodic Space shooting-star / comet streak event (9 s keeps comets surprising yet regular).
 const SPACE_COMET_PERIOD_MS: u64 = 9_000;
-/// Cycle offset in milliseconds when each Space comet streak starts.
+/// Cycle offset in milliseconds when each Space comet streak starts (1.8 s lets the quiet starfield settle before the first streak).
 const SPACE_COMET_START_MS: u64 = 1_800;
-/// Active duration in milliseconds of each Space comet streak crossing.
+/// Active duration in milliseconds of each Space comet streak crossing (2 s draws a graceful visible arc with smooth fade-in and fade-out).
 const SPACE_COMET_DURATION_MS: u64 = 2_000;
+/// Horizontal off-screen margin on each side of the Space starfield wrap span (0.25 exceeds the max star halo radius 0.206 so stars glide off smoothly).
+const SPACE_STAR_WRAP_MARGIN: f32 = 0.25;
+/// Horizontal seabed vent anchors cycled by periodic Aquarium bubble bursts (4 spread anchors avoid repeating the same spot back-to-back).
+const AQUARIUM_BURST_VENT_ANCHORS: [f32; 4] = [0.22, 0.54, 0.79, 0.36];
+/// Normalized horizontal entry anchors cycled by periodic Space comet streaks (4 spread anchors vary trajectories across the bar).
+const SPACE_COMET_START_ANCHORS: [f32; 4] = [0.16, 0.42, 0.08, 0.56];
 
 /// Linearly blends `top` over `base` by `alpha` clamped to `[0.0, 1.0]`.
 #[inline]
@@ -457,14 +463,14 @@ fn wrap_positive(value: f32, span: f32) -> f32 {
 /// Stack-only precomputed frame state for one preset, avoiding heap allocations across pixel loops.
 #[derive(Clone, Copy)]
 enum PreparedPresetFrame {
-    /// Aurora Drift shader phase.
-    AuroraDrift { t: f32 },
-    /// Liquid Plasma shader phase.
-    LiquidPlasma { t: f32 },
-    /// Breathing Moiré shader phase.
-    BreathingMoire { t: f32 },
-    /// Lava Flow shader phase.
-    LavaFlow { t: f32 },
+    /// Aurora Drift shader phase in radians.
+    AuroraDrift(f32),
+    /// Liquid Plasma shader phase in radians.
+    LiquidPlasma(f32),
+    /// Breathing Moiré shader phase in radians.
+    BreathingMoire(f32),
+    /// Lava Flow shader phase in radians.
+    LavaFlow(f32),
     /// Precomputed Aquarium entities and periodic events for this frame.
     Aquarium(AquariumFrame),
     /// Precomputed Space entities and periodic comet streak for this frame.
@@ -478,10 +484,10 @@ impl PreparedPresetFrame {
         let t = (wrapped_ms as f32) * AMBIENT_PHASE_SPEED;
         let aspect = (width as f32) / (height as f32);
         match preset {
-            AmbientPreset::AuroraDrift => Self::AuroraDrift { t },
-            AmbientPreset::LiquidPlasma => Self::LiquidPlasma { t },
-            AmbientPreset::BreathingMoire => Self::BreathingMoire { t },
-            AmbientPreset::LavaFlow => Self::LavaFlow { t },
+            AmbientPreset::AuroraDrift => Self::AuroraDrift(t),
+            AmbientPreset::LiquidPlasma => Self::LiquidPlasma(t),
+            AmbientPreset::BreathingMoire => Self::BreathingMoire(t),
+            AmbientPreset::LavaFlow => Self::LavaFlow(t),
             AmbientPreset::Aquarium => Self::Aquarium(AquariumFrame::new(phase_ms, aspect)),
             AmbientPreset::Space => Self::Space(SpaceFrame::new(phase_ms, aspect)),
         }
@@ -493,10 +499,10 @@ impl PreparedPresetFrame {
         let u = (x as f32 + 0.5) / (width as f32);
         let v = (y as f32 + 0.5) / (height as f32);
         let (r, g, b) = match *self {
-            Self::AuroraDrift { t } => render_aurora_drift(u, v, t),
-            Self::LiquidPlasma { t } => render_liquid_plasma(u * WIDE_BAR_ASPECT, v, t),
-            Self::BreathingMoire { t } => render_breathing_moire(u * WIDE_BAR_ASPECT, v, t),
-            Self::LavaFlow { t } => render_lava_flow(u * WIDE_BAR_ASPECT, v, t),
+            Self::AuroraDrift(t) => render_aurora_drift(u, v, t),
+            Self::LiquidPlasma(t) => render_liquid_plasma(u * WIDE_BAR_ASPECT, v, t),
+            Self::BreathingMoire(t) => render_breathing_moire(u * WIDE_BAR_ASPECT, v, t),
+            Self::LavaFlow(t) => render_lava_flow(u * WIDE_BAR_ASPECT, v, t),
             Self::Aquarium(ref frame) => render_aquarium_pixel(u * frame.aspect, v, frame),
             Self::Space(ref frame) => render_space_pixel(u * frame.aspect, v, frame),
         };
@@ -879,6 +885,136 @@ const AQUARIUM_FISH_SPECS: [FishSpec; AQUARIUM_FISH_COUNT] = [
     },
 ];
 
+/// Static specification for one steady ambient rising bubble column in Aquarium.
+#[derive(Clone, Copy)]
+struct BubbleSpec {
+    /// Normalized horizontal base column in `[0.0, 1.0]`.
+    base_u: f32,
+    /// Vertical rise speed in bar heights per second.
+    rise_speed: f32,
+    /// Outer bubble radius in aspect-scaled units.
+    radius: f32,
+    /// Wobble and vertical cycle phase offset in radians.
+    phase: f32,
+}
+
+/// Steady ambient rising bubble columns distributed across the Aquarium bar.
+const AQUARIUM_BUBBLE_SPECS: [BubbleSpec; AQUARIUM_BUBBLE_COUNT] = [
+    BubbleSpec {
+        base_u: 0.11,
+        rise_speed: 0.14,
+        radius: 0.052,
+        phase: 0.3,
+    },
+    BubbleSpec {
+        base_u: 0.27,
+        rise_speed: 0.11,
+        radius: 0.044,
+        phase: 1.5,
+    },
+    BubbleSpec {
+        base_u: 0.45,
+        rise_speed: 0.16,
+        radius: 0.056,
+        phase: 2.8,
+    },
+    BubbleSpec {
+        base_u: 0.61,
+        rise_speed: 0.12,
+        radius: 0.046,
+        phase: 4.1,
+    },
+    BubbleSpec {
+        base_u: 0.77,
+        rise_speed: 0.15,
+        radius: 0.050,
+        phase: 5.2,
+    },
+    BubbleSpec {
+        base_u: 0.90,
+        rise_speed: 0.13,
+        radius: 0.042,
+        phase: 0.9,
+    },
+];
+
+/// Relative formation offset for one minnow inside the periodic Aquarium darting school.
+#[derive(Clone, Copy)]
+struct MinnowOffsetSpec {
+    /// Horizontal offset behind the lead minnow in aspect-scaled units.
+    dx: f32,
+    /// Vertical offset relative to the school baseline in `[0.0, 1.0]`.
+    dy: f32,
+}
+
+/// Staggered V-formation offsets for the periodic Aquarium minnow school.
+const AQUARIUM_MINNOW_FORMATION: [MinnowOffsetSpec; AQUARIUM_MINNOW_COUNT] = [
+    MinnowOffsetSpec { dx: 0.00, dy: 0.00 },
+    MinnowOffsetSpec {
+        dx: -0.22,
+        dy: -0.07,
+    },
+    MinnowOffsetSpec {
+        dx: -0.24,
+        dy: 0.07,
+    },
+    MinnowOffsetSpec {
+        dx: -0.46,
+        dy: -0.12,
+    },
+    MinnowOffsetSpec {
+        dx: -0.48,
+        dy: 0.11,
+    },
+];
+
+/// Static specification for one bubble emitted during an Aquarium seabed bubble burst.
+#[derive(Clone, Copy)]
+struct BurstBubbleSpec {
+    /// Horizontal drift offset from the seabed vent in aspect-scaled units.
+    spread: f32,
+    /// Normalized release delay inside the burst window in `[0.0, 1.0)`.
+    delay: f32,
+    /// Outer bubble radius in aspect-scaled units.
+    radius: f32,
+    /// Relative rise-speed multiplier inside the burst window.
+    speed_mul: f32,
+}
+
+/// Staggered bubbles emitted during each periodic Aquarium seabed vent burst.
+const AQUARIUM_BURST_SPECS: [BurstBubbleSpec; AQUARIUM_BURST_BUBBLE_COUNT] = [
+    BurstBubbleSpec {
+        spread: -0.14,
+        delay: 0.00,
+        radius: 0.068,
+        speed_mul: 1.00,
+    },
+    BurstBubbleSpec {
+        spread: 0.04,
+        delay: 0.08,
+        radius: 0.078,
+        speed_mul: 1.08,
+    },
+    BurstBubbleSpec {
+        spread: -0.04,
+        delay: 0.16,
+        radius: 0.062,
+        speed_mul: 0.94,
+    },
+    BurstBubbleSpec {
+        spread: 0.15,
+        delay: 0.22,
+        radius: 0.072,
+        speed_mul: 1.02,
+    },
+    BurstBubbleSpec {
+        spread: 0.08,
+        delay: 0.30,
+        radius: 0.058,
+        speed_mul: 0.90,
+    },
+];
+
 impl AquariumFrame {
     /// Precomputes all Aquarium fish, kelp, bubbles, and periodic ambient events for `phase_ms`.
     fn new(phase_ms: u64, aspect: f32) -> Self {
@@ -918,15 +1054,6 @@ impl AquariumFrame {
             };
         }
 
-        let bubble_specs: [(f32, f32, f32, f32); AQUARIUM_BUBBLE_COUNT] = [
-            (0.11, 0.14, 0.052, 0.3),
-            (0.27, 0.11, 0.044, 1.5),
-            (0.45, 0.16, 0.056, 2.8),
-            (0.61, 0.12, 0.046, 4.1),
-            (0.77, 0.15, 0.050, 5.2),
-            (0.90, 0.13, 0.042, 0.9),
-        ];
-
         let mut bubbles = [AquariumBubble {
             cx: 0.0,
             cy: 0.5,
@@ -934,18 +1061,16 @@ impl AquariumFrame {
             alpha: 0.5,
         }; AQUARIUM_BUBBLE_COUNT];
 
-        for (slot, &(base_u, rise_speed, radius, phase)) in
-            bubbles.iter_mut().zip(bubble_specs.iter())
-        {
-            let progress = wrap_positive(secs * rise_speed + phase * 0.19, 1.0);
+        for (slot, spec) in bubbles.iter_mut().zip(AQUARIUM_BUBBLE_SPECS.iter()) {
+            let progress = wrap_positive(secs * spec.rise_speed + spec.phase * 0.19, 1.0);
             let cy = 0.94 - progress * 0.92;
-            let cx = base_u * aspect + 0.06 * fast_sin(secs * 2.2 + phase);
+            let cx = spec.base_u * aspect + 0.06 * fast_sin(secs * 2.2 + spec.phase);
             let edge_fade =
                 smoothstep(0.0, 0.12, progress) * (1.0 - smoothstep(0.84, 1.0, progress));
             *slot = AquariumBubble {
                 cx,
                 cy,
-                radius,
+                radius: spec.radius,
                 alpha: 0.55 * edge_fade,
             };
         }
@@ -974,18 +1099,11 @@ impl AquariumFrame {
             };
             let base_y = 0.24 + ((school_cycle % 3) as f32) * 0.14;
             let envelope = fast_sin(progress * PI).clamp(0.0, 1.0);
-            let formation: [(f32, f32); AQUARIUM_MINNOW_COUNT] = [
-                (0.00, 0.00),
-                (-0.22, -0.07),
-                (-0.24, 0.07),
-                (-0.46, -0.12),
-                (-0.48, 0.11),
-            ];
-            for (slot, &(dx, dy)) in minnows.iter_mut().zip(formation.iter()) {
-                let wobble = 0.03 * fast_sin(progress * 9.0 + dx * 4.0);
+            for (slot, offset) in minnows.iter_mut().zip(AQUARIUM_MINNOW_FORMATION.iter()) {
+                let wobble = 0.03 * fast_sin(progress * 9.0 + offset.dx * 4.0);
                 *slot = AquariumMinnow {
-                    cx: lead_x + dx * dir,
-                    cy: (base_y + dy + wobble).clamp(0.10, 0.80),
+                    cx: lead_x + offset.dx * dir,
+                    cy: (base_y + offset.dy + wobble).clamp(0.10, 0.80),
                     dir,
                     alpha: envelope,
                 };
@@ -1007,26 +1125,22 @@ impl AquariumFrame {
         if burst_active {
             let local_ms = burst_offset_ms - AQUARIUM_BURST_START_MS;
             let progress = (local_ms as f32) / (AQUARIUM_BURST_DURATION_MS as f32);
-            let vent_anchors = [0.22f32, 0.54, 0.79, 0.36];
-            let vent_x = vent_anchors[(burst_cycle as usize) % vent_anchors.len()] * aspect;
-            let burst_offsets: [(f32, f32, f32, f32); AQUARIUM_BURST_BUBBLE_COUNT] = [
-                (-0.14, 0.00, 0.068, 1.00),
-                (0.04, 0.08, 0.078, 1.08),
-                (-0.04, 0.16, 0.062, 0.94),
-                (0.15, 0.22, 0.072, 1.02),
-                (0.08, 0.30, 0.058, 0.90),
-            ];
-            for (slot, &(spread, delay, radius, speed_mul)) in
-                burst_bubbles.iter_mut().zip(burst_offsets.iter())
-            {
-                let p = ((progress - delay) * speed_mul / (1.0 - delay)).clamp(0.0, 1.0);
-                let fade = smoothstep(0.0, 0.15, p) * (1.0 - smoothstep(0.75, 1.0, p));
-                let cx = vent_x + spread * (0.4 + p) + 0.04 * fast_sin(p * 8.0 + spread * 10.0);
+            let tail_fade = 1.0 - smoothstep(0.88, 1.0, progress);
+            let vent_x = AQUARIUM_BURST_VENT_ANCHORS
+                [(burst_cycle as usize) % AQUARIUM_BURST_VENT_ANCHORS.len()]
+                * aspect;
+            for (slot, spec) in burst_bubbles.iter_mut().zip(AQUARIUM_BURST_SPECS.iter()) {
+                let p =
+                    ((progress - spec.delay) * spec.speed_mul / (1.0 - spec.delay)).clamp(0.0, 1.0);
+                let fade = smoothstep(0.0, 0.15, p) * (1.0 - smoothstep(0.75, 1.0, p)) * tail_fade;
+                let cx = vent_x
+                    + spec.spread * (0.4 + p)
+                    + 0.04 * fast_sin(p * 8.0 + spec.spread * 10.0);
                 let cy = 0.94 - p * 0.88;
                 *slot = AquariumBubble {
                     cx,
                     cy,
-                    radius,
+                    radius: spec.radius,
                     alpha: 0.92 * fade,
                 };
             }
@@ -1487,8 +1601,10 @@ impl SpaceFrame {
             rgb: (1.0, 1.0, 1.0),
         }; SPACE_STAR_COUNT];
 
+        let star_span = aspect + SPACE_STAR_WRAP_MARGIN * 2.0;
         for (slot, spec) in stars.iter_mut().zip(SPACE_STAR_SPECS.iter()) {
-            let cx = wrap_positive(spec.u * aspect - secs * spec.drift_speed, aspect);
+            let cx = wrap_positive(spec.u * star_span - secs * spec.drift_speed, star_span)
+                - SPACE_STAR_WRAP_MARGIN;
             let brightness = 0.50 + 0.50 * fast_sin(secs * spec.twinkle_speed + spec.phase);
             *slot = SpaceStar {
                 cx,
@@ -1512,8 +1628,9 @@ impl SpaceFrame {
         let comet = if comet_active {
             let local_ms = comet_offset_ms - SPACE_COMET_START_MS;
             let progress = (local_ms as f32) / (SPACE_COMET_DURATION_MS as f32);
-            let start_anchors = [0.16f32, 0.42, 0.08, 0.56];
-            let start_x = start_anchors[(comet_cycle as usize) % start_anchors.len()] * aspect;
+            let start_x = SPACE_COMET_START_ANCHORS
+                [(comet_cycle as usize) % SPACE_COMET_START_ANCHORS.len()]
+                * aspect;
             let travel_x = aspect * 0.42;
             let start_y = if comet_cycle.is_multiple_of(2) {
                 0.14
@@ -1622,44 +1739,54 @@ fn render_space_pixel(sx: f32, v: f32, frame: &SpaceFrame) -> (f32, f32, f32) {
 
     let pdx = sx - frame.planet_x;
     let pdy = v - frame.planet_y;
-    let planet_r = 0.255;
-    let tilt_x = pdx * 0.94 + pdy * 0.34;
-    let tilt_y = -pdx * 0.34 + pdy * 0.94;
-    let ring_norm =
-        ((tilt_x / 0.56) * (tilt_x / 0.56) + (tilt_y / 0.145) * (tilt_y / 0.145)).sqrt();
-    let in_ring = ring_norm > 0.62 && ring_norm < 1.05;
-    let ring_alpha = if in_ring {
-        smoothstep(0.62, 0.72, ring_norm) * (1.0 - smoothstep(0.92, 1.05, ring_norm))
-    } else {
-        0.0
-    };
-    let ring_band = 0.80 + 0.20 * fast_sin(ring_norm * 24.0);
-    let ring_rgb = (0.86 * ring_band, 0.78 * ring_band, 0.64 * ring_band);
+    if pdx.abs() < 0.65 && pdy.abs() < 0.40 {
+        let planet_r = 0.255;
+        let tilt_x = pdx * 0.94 + pdy * 0.34;
+        let tilt_y = -pdx * 0.34 + pdy * 0.94;
+        let ring_norm =
+            ((tilt_x / 0.56) * (tilt_x / 0.56) + (tilt_y / 0.145) * (tilt_y / 0.145)).sqrt();
+        let in_ring = ring_norm > 0.62 && ring_norm < 1.05;
+        let ring = if in_ring {
+            let ring_alpha =
+                smoothstep(0.62, 0.72, ring_norm) * (1.0 - smoothstep(0.92, 1.05, ring_norm));
+            let ring_band = 0.80 + 0.20 * fast_sin(ring_norm * 24.0);
+            Some((
+                ring_alpha,
+                (0.86 * ring_band, 0.78 * ring_band, 0.64 * ring_band),
+            ))
+        } else {
+            None
+        };
 
-    if ring_alpha > 0.0 && tilt_y < 0.0 {
-        rgb = lerp_rgb(rgb, ring_rgb, ring_alpha * 0.72);
-    }
+        if let Some((ring_alpha, ring_rgb)) = ring
+            && tilt_y < 0.0
+        {
+            rgb = lerp_rgb(rgb, ring_rgb, ring_alpha * 0.72);
+        }
 
-    let pd2 = pdx * pdx + pdy * pdy;
-    if pd2 < (planet_r * 1.2) * (planet_r * 1.2) {
-        let dist = pd2.sqrt();
-        let mask = 1.0 - smoothstep(planet_r * 0.84, planet_r * 1.12, dist);
-        let nx = pdx / planet_r;
-        let ny = pdy / planet_r;
-        let bands = 0.5 + 0.5 * fast_sin(tilt_y * 22.0 + 0.6 * fast_sin(tilt_x * 6.0));
-        let lit = smoothstep(-0.55, 0.85, -nx * 0.76 - ny * 0.42);
-        let base_planet = lerp_rgb((0.68, 0.38, 0.24), (0.94, 0.76, 0.52), bands);
-        let shade = 0.22 + 0.88 * lit;
-        let shaded = (
-            base_planet.0 * shade,
-            base_planet.1 * shade,
-            base_planet.2 * shade,
-        );
-        rgb = lerp_rgb(rgb, shaded, mask);
-    }
+        let pd2 = pdx * pdx + pdy * pdy;
+        if pd2 < (planet_r * 1.2) * (planet_r * 1.2) {
+            let dist = pd2.sqrt();
+            let mask = 1.0 - smoothstep(planet_r * 0.84, planet_r * 1.12, dist);
+            let nx = pdx / planet_r;
+            let ny = pdy / planet_r;
+            let bands = 0.5 + 0.5 * fast_sin(tilt_y * 22.0 + 0.6 * fast_sin(tilt_x * 6.0));
+            let lit = smoothstep(-0.55, 0.85, -nx * 0.76 - ny * 0.42);
+            let base_planet = lerp_rgb((0.68, 0.38, 0.24), (0.94, 0.76, 0.52), bands);
+            let shade = 0.22 + 0.88 * lit;
+            let shaded = (
+                base_planet.0 * shade,
+                base_planet.1 * shade,
+                base_planet.2 * shade,
+            );
+            rgb = lerp_rgb(rgb, shaded, mask);
+        }
 
-    if ring_alpha > 0.0 && tilt_y >= 0.0 {
-        rgb = lerp_rgb(rgb, ring_rgb, ring_alpha * 0.88);
+        if let Some((ring_alpha, ring_rgb)) = ring
+            && tilt_y >= 0.0
+        {
+            rgb = lerp_rgb(rgb, ring_rgb, ring_alpha * 0.88);
+        }
     }
 
     if frame.comet.active && frame.comet.intensity > 0.01 {
