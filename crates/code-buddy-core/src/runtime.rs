@@ -70,7 +70,7 @@ pub type TerminalFactory<T> = fn(TerminalSize) -> Result<T, CoreError>;
 pub struct PumpOutcome {
     /// `true` when the active Session's terminal viewport received output bytes or exited/errored.
     pub active_terminal_dirty: bool,
-    /// `true` when any Session's sidebar/chrome state (status, CWD, telemetry, attention, exit) changed.
+    /// `true` when any Session's sidebar/chrome state (status, title, CWD, telemetry, attention, exit) changed.
     pub chrome_dirty: bool,
     /// `true` when any non-active background Session received output bytes during this pump.
     pub background_output: bool,
@@ -108,6 +108,7 @@ where
     shell_integration_sessions: HashSet<SessionId>,
     last_backend_working_directories: HashMap<SessionId, String>,
     last_backend_pane_titles: HashMap<SessionId, String>,
+    last_synced_pane_titles: HashMap<SessionId, String>,
     last_terminal_normalized_title: HashMap<SessionId, String>,
     agent_enter_grace_until_ms: HashMap<SessionId, u64>,
     osc_telemetry: HashMap<SessionId, SessionTelemetry>,
@@ -157,6 +158,7 @@ where
             shell_integration_sessions: HashSet::new(),
             last_backend_working_directories: HashMap::new(),
             last_backend_pane_titles: HashMap::new(),
+            last_synced_pane_titles: HashMap::new(),
             last_terminal_normalized_title: HashMap::new(),
             agent_enter_grace_until_ms: HashMap::new(),
             osc_telemetry: HashMap::new(),
@@ -356,6 +358,7 @@ where
         self.shell_integration_sessions.remove(&session_id);
         self.last_backend_working_directories.remove(&session_id);
         self.last_backend_pane_titles.remove(&session_id);
+        self.last_synced_pane_titles.remove(&session_id);
         self.last_terminal_normalized_title.remove(&session_id);
         self.agent_enter_grace_until_ms.remove(&session_id);
         self.osc_telemetry.remove(&session_id);
@@ -405,10 +408,29 @@ where
         title: String,
     ) -> Result<(), CoreError> {
         self.controller.set_session_title(session_id, title)?;
-        if let Some(pane_title) = self.session_backend.session_pane_title(session_id) {
-            self.last_backend_pane_titles.insert(session_id, pane_title);
+        if let Some(pane_title) = self.session_backend.session_pane_title(session_id)
+            && self
+                .last_synced_pane_titles
+                .get(&session_id)
+                .map(String::as_str)
+                != Some(pane_title.as_str())
+        {
+            self.seed_terminal_title_baseline(session_id, &pane_title);
         }
         Ok(())
+    }
+
+    /// Seeds the last normalized terminal title baseline for `session_id` without changing its current Sidebar title.
+    ///
+    /// Keeps persisted or manually renamed titles intact across unchanged `tmux #{pane_title}` polls
+    /// and spinner ticks while still allowing Signal 2 agent detection and subsequent live `/rename` updates.
+    pub fn seed_terminal_title_baseline(&mut self, session_id: SessionId, raw_title: &str) {
+        if self.controller.session(session_id).is_some()
+            && let Some(normalized) = normalize_terminal_session_title(raw_title)
+        {
+            self.last_terminal_normalized_title
+                .insert(session_id, normalized);
+        }
     }
 
     /// Focuses a Session by 1-based shortcut number (`Cmd+1..9`).
@@ -1729,29 +1751,29 @@ where
             }
             if should_poll_liveness {
                 let pane_title = self.session_backend.session_pane_title(session_id);
-                let had_previous_pane_title =
-                    self.last_backend_pane_titles.contains_key(&session_id);
-                let title_changed = match pane_title.as_deref() {
+                let had_previous_synced_pane_title =
+                    self.last_synced_pane_titles.contains_key(&session_id);
+                let synced_title_changed = match pane_title.as_deref() {
                     Some(title) => {
                         let is_new = self
-                            .last_backend_pane_titles
+                            .last_synced_pane_titles
                             .get(&session_id)
                             .map(String::as_str)
                             != Some(title);
                         if is_new {
-                            self.last_backend_pane_titles
+                            self.last_synced_pane_titles
                                 .insert(session_id, title.to_string());
                         }
                         is_new
                     }
                     None => {
-                        self.last_backend_pane_titles.remove(&session_id);
+                        self.last_synced_pane_titles.remove(&session_id);
                         false
                     }
                 };
-                let is_initial_idle_pane_title =
-                    !had_previous_pane_title && self.idle_shell_sessions.contains(&session_id);
-                if title_changed
+                let is_initial_idle_pane_title = !had_previous_synced_pane_title
+                    && self.idle_shell_sessions.contains(&session_id);
+                if synced_title_changed
                     && !is_initial_idle_pane_title
                     && let Some(title) = pane_title.as_deref()
                 {
@@ -1772,6 +1794,24 @@ where
                     }
                 } else if !self.idle_shell_sessions.contains(&session_id) {
                     let fg_command = self.session_backend.session_foreground_command(session_id);
+                    let agent_title_changed = match pane_title.as_deref() {
+                        Some(title) => {
+                            let is_new = self
+                                .last_backend_pane_titles
+                                .get(&session_id)
+                                .map(String::as_str)
+                                != Some(title);
+                            if is_new {
+                                self.last_backend_pane_titles
+                                    .insert(session_id, title.to_string());
+                            }
+                            is_new
+                        }
+                        None => {
+                            self.last_backend_pane_titles.remove(&session_id);
+                            false
+                        }
+                    };
                     let detected_agent = {
                         let detector = self.agent_detectors.entry(session_id).or_default();
                         if liveness.is_some_and(|live| live.foreground_job_active) {
@@ -1780,7 +1820,7 @@ where
                         if !liveness_is_stale_pre_enter_false {
                             let _ = detector.on_foreground_command(fg_command.as_deref());
                         }
-                        if title_changed && let Some(title) = pane_title.as_deref() {
+                        if agent_title_changed && let Some(title) = pane_title.as_deref() {
                             let _ = detector.on_title(title);
                         }
                         detector.resolve()
@@ -2390,11 +2430,26 @@ fn ignore_unknown_session(result: Result<(), CoreError>) -> Result<(), CoreError
 
 /// Normalizes a live terminal title (`OSC 0/2` or `tmux #{pane_title}`) for display as a Session title.
 ///
-/// Strips control characters, trims surrounding whitespace, strips leading transient braille
-/// spinner frames (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`) plus following whitespace, truncates safely on a Unicode scalar
-/// boundary to `MAX_SESSION_TITLE_CHARS`, and returns `None` when nothing non-blank remains.
+/// Maps line breaks and tabs to spaces, strips other control characters, trims surrounding
+/// whitespace, strips leading transient braille spinner frames (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`) plus following
+/// whitespace, truncates safely on a Unicode scalar boundary to `MAX_SESSION_TITLE_CHARS`, and
+/// returns `None` when nothing non-blank remains.
 pub fn normalize_terminal_session_title(raw: &str) -> Option<String> {
-    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                cleaned.push(' ');
+            }
+            '\n' | '\t' => cleaned.push(' '),
+            c if c.is_control() => {}
+            c => cleaned.push(c),
+        }
+    }
     let stripped = cleaned.trim().trim_start_matches(|ch: char| {
         TRANSIENT_TITLE_BRAILLE_SPINNERS.contains(&ch) || ch.is_whitespace()
     });
@@ -2430,8 +2485,27 @@ fn is_bare_hostname_pane_title(normalized: &str, host: Option<&Host>) -> bool {
     };
     let first_label = lower.split('.').next().unwrap_or(&lower);
     let matches_host_token = |token: &str| {
-        !token.is_empty()
-            && (lower.eq_ignore_ascii_case(token) || first_label.eq_ignore_ascii_case(token))
+        let host_part = token.rsplit_once('@').map_or(token, |(_, host)| host);
+        if host_part.is_empty() {
+            return false;
+        }
+        if lower.eq_ignore_ascii_case(host_part) || first_label.eq_ignore_ascii_case(host_part) {
+            return true;
+        }
+        let is_ipv4_literal = host_part
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.');
+        if is_ipv4_literal {
+            return false;
+        }
+        host_part
+            .split('.')
+            .next()
+            .filter(|label| !label.is_empty())
+            .is_some_and(|token_label| {
+                lower.eq_ignore_ascii_case(token_label)
+                    || first_label.eq_ignore_ascii_case(token_label)
+            })
     };
     match &host.kind {
         crate::domain::HostKind::RemoteSsh { alias } => {

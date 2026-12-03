@@ -1,9 +1,10 @@
 #![cfg(feature = "sim")]
 
 use code_buddy_core::{
-    CockpitRuntime, CoreError, Host, HostId, KeyModifiers, MAX_SESSION_TITLE_CHARS, SessionBackend,
-    SessionId, SessionProcessLiveness, SessionStatus, SimSessionBackend, SimTerminalBackend,
-    TerminalKeyInput, TerminalSize, WORKING_DIRECTORY_POLL_INTERVAL_MS, compute_redraw_bounce_size,
+    CockpitRuntime, CoreError, DetectedAgentKind, Host, HostId, KeyModifiers,
+    MAX_SESSION_TITLE_CHARS, SessionBackend, SessionId, SessionProcessLiveness, SessionStatus,
+    SimSessionBackend, SimTerminalBackend, TerminalKeyInput, TerminalSize,
+    WORKING_DIRECTORY_POLL_INTERVAL_MS, compute_redraw_bounce_size,
     normalize_terminal_session_title,
 };
 
@@ -1281,6 +1282,14 @@ fn normalize_terminal_session_title_cleans_controls_spinners_truncates_and_rejec
         normalize_terminal_session_title("\x00\x07\x1bAuth\x7f Refactor\r\n").as_deref(),
         Some("Auth Refactor")
     );
+    assert_eq!(
+        normalize_terminal_session_title("Claude\tCode").as_deref(),
+        Some("Claude Code")
+    );
+    assert_eq!(
+        normalize_terminal_session_title("Auth\r\nRefactor").as_deref(),
+        Some("Auth Refactor")
+    );
     for spinner in ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] {
         let framed = format!("  {spinner}  Auth Refactor  ");
         assert_eq!(
@@ -1627,6 +1636,233 @@ fn runtime_manual_sidebar_rename_survives_spinner_and_unchanged_pane_title_until
             .session(session_id)
             .map(|s| s.title.as_str()),
         Some("Release Prep")
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_manual_rename_before_first_poll_preserves_signal2_agent_and_blocks_spinner_clobber()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let session_id = runtime.spawn_local_session("zsh".into(), None)?;
+
+    runtime.session_backend_mut().set_liveness(
+        session_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+    runtime
+        .session_backend_mut()
+        .set_foreground_command(session_id, Some("node".into()))?;
+    runtime
+        .session_backend_mut()
+        .set_pane_title(session_id, Some("⠋ Claude Code".into()))?;
+
+    runtime.rename_session(session_id, "Custom Claude Tab".into())?;
+
+    let first_poll = runtime.pump_events_detailed_at(500)?;
+    assert!(first_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.detected_agent),
+        Some(DetectedAgentKind::ClaudeCode)
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("Custom Claude Tab")
+    );
+
+    runtime
+        .session_backend_mut()
+        .set_pane_title(session_id, Some("⠙ Claude Code".into()))?;
+    let spinner_poll = runtime.pump_events_detailed_at(1_000)?;
+    assert!(!spinner_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("Custom Claude Tab")
+    );
+
+    runtime
+        .session_backend_mut()
+        .set_pane_title(session_id, Some("Auth Refactor".into()))?;
+    let rename_poll = runtime.pump_events_detailed_at(1_500)?;
+    assert!(rename_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("Auth Refactor")
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_idle_to_active_transition_preserves_signal2_agent_detection_for_unchanged_pane_title()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let session_id = runtime.spawn_local_session("zsh".into(), None)?;
+
+    runtime.session_backend_mut().set_liveness(
+        session_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: false,
+        }),
+    )?;
+    runtime
+        .session_backend_mut()
+        .set_pane_title(session_id, Some("✳ Claude Code".into()))?;
+    runtime.pump_events_detailed_at(500)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.detected_agent),
+        Some(DetectedAgentKind::Shell)
+    );
+
+    runtime.session_backend_mut().set_liveness(
+        session_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+    runtime
+        .session_backend_mut()
+        .set_foreground_command(session_id, Some("node".into()))?;
+    let active_poll = runtime.pump_events_detailed_at(1_000)?;
+    assert!(active_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.detected_agent),
+        Some(DetectedAgentKind::ClaudeCode)
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_seeded_persisted_session_preserves_title_on_restart_and_honors_later_rename()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let devbox_id = HostId::new("devbox");
+    runtime.register_host(Host::remote_ssh(
+        devbox_id.clone(),
+        "Dev Box",
+        "christian@devbox.example.com",
+    ))?;
+    let ip_host_id = HostId::new("tailscale-ip");
+    runtime.register_host(Host::remote_ssh(
+        ip_host_id.clone(),
+        "Tailscale IP",
+        "100.77.135.18",
+    ))?;
+
+    let adopted_id = runtime.adopt_session(&devbox_id, "Frontend Tab".into(), None)?;
+    runtime
+        .session_backend_mut()
+        .spawn_session(code_buddy_core::SessionSpawnConfig {
+            session_id: adopted_id,
+            host_id: devbox_id.clone(),
+            title: Some("Frontend Tab".into()),
+            program: None,
+            args: Vec::new(),
+            working_directory: None,
+            initial_size: TerminalSize::new(40, 10, 8, 16)?,
+        })?;
+    runtime.session_backend_mut().set_liveness(
+        adopted_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+    runtime
+        .session_backend_mut()
+        .set_foreground_command(adopted_id, Some("node".into()))?;
+    runtime
+        .session_backend_mut()
+        .set_pane_title(adopted_id, Some("✳ Claude Code".into()))?;
+    runtime.seed_terminal_title_baseline(adopted_id, "✳ Claude Code");
+
+    let first_poll = runtime.pump_events_detailed_at(500)?;
+    assert!(first_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_id)
+            .map(|s| s.detected_agent),
+        Some(DetectedAgentKind::ClaudeCode)
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_id)
+            .map(|s| s.title.as_str()),
+        Some("Frontend Tab")
+    );
+
+    runtime
+        .session_backend_mut()
+        .set_pane_title(adopted_id, Some("⠋ ✳ Claude Code".into()))?;
+    let spinner_poll = runtime.pump_events_detailed_at(1_000)?;
+    assert!(!spinner_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_id)
+            .map(|s| s.title.as_str()),
+        Some("Frontend Tab")
+    );
+
+    runtime
+        .session_backend_mut()
+        .set_pane_title(adopted_id, Some("devbox".into()))?;
+    let fqdn_alias_poll = runtime.pump_events_detailed_at(1_500)?;
+    assert!(!fqdn_alias_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_id)
+            .map(|s| s.title.as_str()),
+        Some("Frontend Tab")
+    );
+
+    runtime
+        .session_backend_mut()
+        .set_pane_title(adopted_id, Some("Checkout Flow".into()))?;
+    let live_rename_poll = runtime.pump_events_detailed_at(2_000)?;
+    assert!(live_rename_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(adopted_id)
+            .map(|s| s.title.as_str()),
+        Some("Checkout Flow")
+    );
+
+    let ip_session =
+        runtime.spawn_session(&ip_host_id, "ip:shell".into(), None, Vec::new(), None)?;
+    runtime
+        .session_backend_mut()
+        .set_pane_title(ip_session, Some("100".into()))?;
+    let ip_label_poll = runtime.pump_events_detailed_at(2_500)?;
+    assert!(ip_label_poll.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(ip_session)
+            .map(|s| s.title.as_str()),
+        Some("100")
     );
     Ok(())
 }

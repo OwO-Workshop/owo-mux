@@ -1,7 +1,6 @@
 use code_buddy_core::SessionId;
 
-/// Maximum character count accepted for a manually entered Session title so Sidebar rows stay bounded.
-pub const MAX_SESSION_TITLE_CHARS: usize = 128;
+pub use code_buddy_core::MAX_SESSION_TITLE_CHARS;
 
 /// Outcome produced by handling a key event or commit request on an active `InlineSessionRename`.
 #[derive(Debug, Clone, PartialEq, Eq)]

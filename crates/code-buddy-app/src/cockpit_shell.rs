@@ -265,9 +265,9 @@ pub struct CockpitShell {
     user_switched_session: bool,
     /// Tracks whether `persist_sessions_on_quit` already flushed state during app shutdown so `Drop` avoids duplicate I/O.
     persisted_on_shutdown: bool,
-    /// Fingerprint of all live Session working directories for debounced `sessions.json` saves.
+    /// Fingerprint of all live Session titles and working directories for debounced `sessions.json` saves.
     last_sessions_cwd_hash: u64,
-    /// Monotonic timestamp when a working-directory change first dirtied persisted session state.
+    /// Monotonic timestamp when a title or working-directory change first dirtied persisted session state.
     sessions_cwd_dirty_since_ms: Option<u64>,
     /// Sub-line vertical scroll remainder carried across high-resolution macOS trackpad wheel events.
     scroll_pixel_remainder: f32,
@@ -11286,6 +11286,9 @@ fn reconcile_discovered_panes_into_runtime(
                         );
                     }
                     if let Some((saved_slot, saved)) = matched_persisted {
+                        if let Some(pane_title) = pane.pane.pane_title.as_deref() {
+                            runtime.seed_terminal_title_baseline(session_id, pane_title);
+                        }
                         if !user_reordered_sessions {
                             if let Some(target_index) = persisted_adoption_target_index(
                                 runtime.controller().sessions(),
