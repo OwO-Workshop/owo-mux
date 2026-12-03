@@ -11,10 +11,11 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
-    ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, Subscription,
-    Task, Window, WindowHandle, canvas, div, prelude::*, px, rgb, rgba,
+    AnyElement, AnyView, AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle,
+    DispatchPhase, Entity, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent,
+    Size, StyleRefinement, Subscription, Task, WeakEntity, Window, WindowHandle, canvas, div,
+    prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
     ActiveAssetSelections, ActiveRepoResolution, AmbientPreset, AmbientSliverState, AppSettings,
@@ -81,7 +82,9 @@ use crate::file_index::{
 use crate::gh_tickets::{GhTicketSource, load_tickets_config};
 use crate::ghostty_backend::GhosttyTerminalBackend;
 use crate::local_pty::LocalPtySessionBackend;
-use crate::macos_power::{MacOsPowerAssertion, probe_macos_power_environment};
+use crate::macos_power::{
+    MacOsPowerAssertion, MacOsPowerEnvironmentObserver, probe_macos_power_environment,
+};
 use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_queue};
 use crate::macos_window;
 use crate::panels::{
@@ -136,8 +139,8 @@ use crate::{
 
 /// Maximum idle sleep between `UiHeartbeat` refreshes (0.5 Hz, well inside `health`'s 5 s stall threshold).
 const UI_HEARTBEAT_IDLE_INTERVAL_MS: u64 = 2_000;
-/// Interval in milliseconds between background IOKit AC/battery and display probes while Keep Alive is active.
-const POWER_ENV_PROBE_INTERVAL_MS: u64 = 2_000;
+/// Fallback poll interval in milliseconds used only if macOS event-driven power/display notification registration fails (`PROG-051`).
+const POWER_ENV_FALLBACK_POLL_INTERVAL_MS: u64 = 5_000;
 /// Minimum non-zero sleep duration in milliseconds when scheduling the deadline timer task.
 const MIN_DEADLINE_SLEEP_MS: u64 = 1;
 /// Coalescing yield interval (~30 Hz) between occluded/background PTY burst drains so AppKit and `control.sock` stay responsive.
@@ -328,6 +331,210 @@ impl CachedHostUsage {
     }
 }
 
+/// Bitmask targeting independent `AnyView::cached` panel entities for isolated GPUI repaints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PanelDirtyMask(u8);
+
+impl PanelDirtyMask {
+    /// No panel or shell chrome repaint required.
+    const NONE: Self = Self(0);
+    /// Invalidates the cached Left Sidebar Panel (`SidebarPanelView`).
+    const SIDEBAR: Self = Self(1 << 0);
+    /// Invalidates the cached Center Terminal Panel (`TerminalPanelView`).
+    const TERMINAL: Self = Self(1 << 1);
+    /// Invalidates the cached top Ambient Sliver (`AmbientPanelView`).
+    const AMBIENT: Self = Self(1 << 2);
+    /// Invalidates the cached Unified Right Drawer (`RightDrawerPanelView`).
+    const RIGHT_DRAWER: Self = Self(1 << 3);
+    /// Invalidates the cached Bottom Status Bar (`StatusBarPanelView`).
+    const STATUS_BAR: Self = Self(1 << 4);
+    /// Invalidates top-level `CockpitShell` overlays (toasts, modals, popovers) without fanning out to clean sibling panels.
+    const SHELL_CHROME: Self = Self(1 << 5);
+
+    /// Returns `true` when no bits are set.
+    const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` when every bit in `other` is set in `self`.
+    const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns the bitwise union of `self` and `other`.
+    const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// Pure dirty-routing inputs describing what changed during a hot-path tick or wakeup (`RULE-024`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct FrameDirtyInputs {
+    /// Active Session terminal viewport received output, exited, errored, or switched.
+    active_terminal_dirty: bool,
+    /// Any Session's sidebar/drawer/status chrome (status, title, CWD, telemetry, attention) changed.
+    chrome_dirty: bool,
+    /// Active Session repository discovery updated the Tickets panel.
+    repo_sync_changed: bool,
+    /// Bottom-right toast queue changed (added, pruned, or attention transition).
+    toast_changed: bool,
+    /// Top-level error banner or runtime error changed.
+    error_changed: bool,
+    /// 8 Hz Buddy animation frame advanced.
+    buddy_tick_changed: bool,
+    /// Buddy picker popover or Tickets modal displaying animated Buddies is currently visible.
+    buddy_overlay_visible: bool,
+    /// 24 Hz Ambient visualization sliver frame advanced.
+    ambient_tick_changed: bool,
+    /// Tickets status bar relative age or spinner advanced.
+    tickets_status_tick_changed: bool,
+    /// Kanban or Ticket Detail modal overlay is currently visible.
+    tickets_modal_visible: bool,
+    /// Bottom Status Bar usage cache or Keep Alive environment changed.
+    status_bar_changed: bool,
+    /// Cmd+Shift+M System Monitor modal overlay is currently visible.
+    system_monitor_visible: bool,
+    /// Local Artifact hot-reload revision or error updated.
+    artifact_reload_changed: bool,
+}
+
+/// Pure dirty-routing matrix mapping hot-path change flags to the minimal `PanelDirtyMask` (`RULE-024`, `RULE-027`).
+///
+/// Guarantees that active-terminal-only frames never invalidate Sidebar/RightDrawer/Ambient/StatusBar
+/// and 24 Hz ambient / 8 Hz Buddy ticks never repaint the Terminal canvas.
+const fn route_panel_dirty_mask(inputs: FrameDirtyInputs) -> PanelDirtyMask {
+    let mut mask = PanelDirtyMask::NONE;
+    if inputs.active_terminal_dirty {
+        mask = mask.union(PanelDirtyMask::TERMINAL);
+    }
+    if inputs.chrome_dirty {
+        mask = mask
+            .union(PanelDirtyMask::SIDEBAR)
+            .union(PanelDirtyMask::RIGHT_DRAWER)
+            .union(PanelDirtyMask::STATUS_BAR);
+    }
+    if inputs.repo_sync_changed {
+        mask = mask.union(PanelDirtyMask::RIGHT_DRAWER);
+        if inputs.tickets_modal_visible {
+            mask = mask.union(PanelDirtyMask::SHELL_CHROME);
+        }
+    }
+    if inputs.toast_changed {
+        mask = mask.union(PanelDirtyMask::SHELL_CHROME);
+    }
+    if inputs.error_changed {
+        mask = mask
+            .union(PanelDirtyMask::TERMINAL)
+            .union(PanelDirtyMask::SHELL_CHROME);
+    }
+    if inputs.buddy_tick_changed {
+        mask = mask.union(PanelDirtyMask::SIDEBAR);
+        if inputs.buddy_overlay_visible {
+            mask = mask.union(PanelDirtyMask::SHELL_CHROME);
+        }
+    }
+    if inputs.ambient_tick_changed {
+        mask = mask.union(PanelDirtyMask::AMBIENT);
+    }
+    if inputs.tickets_status_tick_changed {
+        mask = mask.union(PanelDirtyMask::RIGHT_DRAWER);
+        if inputs.tickets_modal_visible {
+            mask = mask.union(PanelDirtyMask::SHELL_CHROME);
+        }
+    }
+    if inputs.status_bar_changed {
+        mask = mask.union(PanelDirtyMask::STATUS_BAR);
+        if inputs.system_monitor_visible {
+            mask = mask.union(PanelDirtyMask::SHELL_CHROME);
+        }
+    }
+    if inputs.artifact_reload_changed {
+        mask = mask.union(PanelDirtyMask::RIGHT_DRAWER);
+    }
+    mask
+}
+
+/// Isolated cached GPUI view wrapper for the Left Sessions Sidebar (`AnyView::cached`).
+struct SidebarPanelView {
+    shell: WeakEntity<CockpitShell>,
+}
+
+impl Render for SidebarPanelView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell) = self.shell.upgrade() else {
+            return div().into_any_element();
+        };
+        shell.update(cx, |shell, shell_cx| {
+            shell.render_sidebar_panel_view(window, shell_cx)
+        })
+    }
+}
+
+/// Isolated cached GPUI view wrapper for the Center Terminal canvas (`AnyView::cached`).
+struct TerminalPanelView {
+    shell: WeakEntity<CockpitShell>,
+}
+
+impl Render for TerminalPanelView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell) = self.shell.upgrade() else {
+            return div().into_any_element();
+        };
+        shell.update(cx, |shell, shell_cx| {
+            let is_focused = shell.focus_handle.is_focused(window);
+            shell.render_terminal_panel(is_focused, shell_cx).into_any_element()
+        })
+    }
+}
+
+/// Isolated cached GPUI view wrapper for the top Ambient visualization bar (`AnyView::cached`).
+struct AmbientPanelView {
+    shell: WeakEntity<CockpitShell>,
+}
+
+impl Render for AmbientPanelView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell) = self.shell.upgrade() else {
+            return div().into_any_element();
+        };
+        shell.update(cx, |shell, shell_cx| {
+            shell.render_ambient_panel_view(window, shell_cx)
+        })
+    }
+}
+
+/// Isolated cached GPUI view wrapper for the collapsible Unified Right Drawer (`AnyView::cached`).
+struct RightDrawerPanelView {
+    shell: WeakEntity<CockpitShell>,
+}
+
+impl Render for RightDrawerPanelView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell) = self.shell.upgrade() else {
+            return div().into_any_element();
+        };
+        shell.update(cx, |shell, shell_cx| {
+            shell.render_right_drawer_panel_view(window, shell_cx)
+        })
+    }
+}
+
+/// Isolated cached GPUI view wrapper for the Bottom Status Bar (`AnyView::cached`).
+struct StatusBarPanelView {
+    shell: WeakEntity<CockpitShell>,
+}
+
+impl Render for StatusBarPanelView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell) = self.shell.upgrade() else {
+            return div().into_any_element();
+        };
+        shell.update(cx, |shell, shell_cx| {
+            shell.render_status_bar_panel_view(shell_cx)
+        })
+    }
+}
+
 /// Top-level GPUI desktop shell for OwO Mux.
 ///
 /// Hosts the canonical Panel layout:
@@ -347,10 +554,36 @@ pub struct CockpitShell {
     keep_alive_enabled_since: Option<Instant>,
     /// Latest IOKit power/display assertion or probe error surfaced through `get_keep_alive_status`.
     keep_alive_error: Option<String>,
-    /// Next monotonic millisecond deadline for a background Keep Alive power/display probe, or `None` when inactive.
-    next_power_probe_ms: Option<u64>,
+    /// Event-driven macOS power-source and display-reconfiguration observer active while Keep Alive is enabled.
+    power_env_observer: Option<MacOsPowerEnvironmentObserver>,
+    /// Coalescing wakeup signal notified by `MacOsPowerEnvironmentObserver` callbacks on real power/display changes.
+    power_env_wakeup_signal: WakeupSignal,
+    /// Event-driven task waking strictly on macOS power/display notifications to re-probe off the UI thread.
+    _power_env_wakeup_task: Task<()>,
+    /// Fallback poll deadline used only when OS notification registration failed (`None` during normal event-driven operation).
+    power_probe_fallback_next_ms: Option<u64>,
     /// Guards against overlapping background IOKit/CoreGraphics power probes.
     power_probe_in_flight: bool,
+    /// Latches a follow-up power probe when a notification arrives while a previous probe is still in flight.
+    power_probe_requeue: bool,
+    /// Cached Left Sidebar child view entity (`AnyView::cached`).
+    sidebar_view: Entity<SidebarPanelView>,
+    /// Cached Center Terminal child view entity (`AnyView::cached`).
+    terminal_view: Entity<TerminalPanelView>,
+    /// Cached top Ambient Sliver child view entity (`AnyView::cached`).
+    ambient_view: Entity<AmbientPanelView>,
+    /// Cached Unified Right Drawer child view entity (`AnyView::cached`).
+    right_drawer_view: Entity<RightDrawerPanelView>,
+    /// Cached Bottom Status Bar child view entity (`AnyView::cached`).
+    status_bar_view: Entity<StatusBarPanelView>,
+    /// Suppresses blanket child-panel fan-out in `_self_notify_subscription` when `notify_panels` intentionally targets `SHELL_CHROME` alone.
+    pending_scoped_shell_notify: bool,
+    /// Fans out cold-path `CockpitShell::cx.notify()` calls to all cached child panels so focus/theme/settings/modal updates never go stale.
+    _self_notify_subscription: Subscription,
+    /// Invalidates `terminal_view` immediately when `focus_handle` gains keyboard focus.
+    _terminal_focus_subscription: Subscription,
+    /// Invalidates `terminal_view` immediately when `focus_handle` loses keyboard focus.
+    _terminal_blur_subscription: Subscription,
     /// GPUI focus handle kept on the shell root so terminal keystrokes and shortcuts route reliably.
     focus_handle: FocusHandle,
     /// Cached shared `Arc<TerminalSnapshot>` for the active Session, refreshed only when `snapshot_dirty` or resized.
@@ -931,6 +1164,49 @@ impl CockpitShell {
             ambient_sliver.set_custom_ambient(spec);
         }
 
+        let (power_env_wakeup_signal, power_env_wakeup_rx) = wakeup_channel();
+        let power_env_wakeup_task = cx.spawn(async move |this, cx| {
+            loop {
+                power_env_wakeup_rx.wait().await;
+                let keep_running = this.update(cx, |shell, cx| {
+                    if shell.keep_alive.is_enabled() {
+                        shell.trigger_keep_alive_environment_probe(cx);
+                    }
+                });
+                if keep_running.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let weak_shell = cx.entity().downgrade();
+        let sidebar_view = cx.new(|_| SidebarPanelView {
+            shell: weak_shell.clone(),
+        });
+        let terminal_view = cx.new(|_| TerminalPanelView {
+            shell: weak_shell.clone(),
+        });
+        let ambient_view = cx.new(|_| AmbientPanelView {
+            shell: weak_shell.clone(),
+        });
+        let right_drawer_view = cx.new(|_| RightDrawerPanelView {
+            shell: weak_shell.clone(),
+        });
+        let status_bar_view = cx.new(|_| StatusBarPanelView { shell: weak_shell });
+        let self_notify_subscription = cx.observe_self(|shell, cx| {
+            if shell.pending_scoped_shell_notify {
+                shell.pending_scoped_shell_notify = false;
+                return;
+            }
+            shell.notify_all_cached_panels(cx);
+        });
+        let terminal_focus_subscription = cx.on_focus(&focus_handle, window, |shell, _, cx| {
+            shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
+        });
+        let terminal_blur_subscription = cx.on_blur(&focus_handle, window, |shell, _, cx| {
+            shell.notify_panels(PanelDirtyMask::TERMINAL, cx);
+        });
+
         let mut shell = Self {
             runtime,
             buddies,
@@ -938,8 +1214,21 @@ impl CockpitShell {
             keep_alive,
             keep_alive_enabled_since,
             keep_alive_error,
-            next_power_probe_ms: None,
+            power_env_observer: None,
+            power_env_wakeup_signal,
+            _power_env_wakeup_task: power_env_wakeup_task,
+            power_probe_fallback_next_ms: None,
             power_probe_in_flight: false,
+            power_probe_requeue: false,
+            sidebar_view,
+            terminal_view,
+            ambient_view,
+            right_drawer_view,
+            status_bar_view,
+            pending_scoped_shell_notify: false,
+            _self_notify_subscription: self_notify_subscription,
+            _terminal_focus_subscription: terminal_focus_subscription,
+            _terminal_blur_subscription: terminal_blur_subscription,
             focus_handle,
             cached_snapshot: None,
             snapshot_dirty: true,
@@ -1035,6 +1324,7 @@ impl CockpitShell {
             file_index_task: None,
         };
         if shell.keep_alive.is_enabled() {
+            shell.sync_keep_alive_power_observer();
             shell.trigger_keep_alive_environment_probe(cx);
         }
         let startup_ms = shell.elapsed_ms();
@@ -1046,9 +1336,82 @@ impl CockpitShell {
         shell
     }
 
-    /// Pumps runtime/remote events, debounced session saves, OSC 52 clipboard writes, and active repo sync (`RULE-027`).
-    fn pump_runtime_and_side_effects(&mut self, now_ms: u64, cx: &mut Context<Self>) -> bool {
-        let mut should_notify = false;
+    /// Notifies all 5 cached child panel entities without re-notifying `CockpitShell`.
+    fn notify_all_cached_panels(&self, cx: &mut Context<Self>) {
+        self.sidebar_view.update(cx, |_, cx| cx.notify());
+        self.terminal_view.update(cx, |_, cx| cx.notify());
+        self.ambient_view.update(cx, |_, cx| cx.notify());
+        self.right_drawer_view.update(cx, |_, cx| cx.notify());
+        self.status_bar_view.update(cx, |_, cx| cx.notify());
+    }
+
+    /// Notifies strictly the cached child panel entities (and optionally `CockpitShell` overlays) named in `mask`.
+    fn notify_panels(&mut self, mask: PanelDirtyMask, cx: &mut Context<Self>) {
+        if mask.is_empty() {
+            return;
+        }
+        if mask.contains(PanelDirtyMask::SIDEBAR) {
+            self.sidebar_view.update(cx, |_, cx| cx.notify());
+        }
+        if mask.contains(PanelDirtyMask::TERMINAL) {
+            self.terminal_view.update(cx, |_, cx| cx.notify());
+        }
+        if mask.contains(PanelDirtyMask::AMBIENT) {
+            self.ambient_view.update(cx, |_, cx| cx.notify());
+        }
+        if mask.contains(PanelDirtyMask::RIGHT_DRAWER) {
+            self.right_drawer_view.update(cx, |_, cx| cx.notify());
+        }
+        if mask.contains(PanelDirtyMask::STATUS_BAR) {
+            self.status_bar_view.update(cx, |_, cx| cx.notify());
+        }
+        if mask.contains(PanelDirtyMask::SHELL_CHROME) {
+            self.pending_scoped_shell_notify = true;
+            cx.notify();
+        }
+    }
+
+    /// Starts or tears down `MacOsPowerEnvironmentObserver` to match `keep_alive.is_enabled()`,
+    /// logging and activating a slow fallback poll interval only if OS registration fails (`RULE-025`).
+    fn sync_keep_alive_power_observer(&mut self) {
+        if self.keep_alive.is_enabled() {
+            if self.power_env_observer.is_none() {
+                match MacOsPowerEnvironmentObserver::register(self.power_env_wakeup_signal.clone())
+                {
+                    Ok(observer) => {
+                        self.power_env_observer = Some(observer);
+                        self.power_probe_fallback_next_ms = None;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "owo-mux failed to register event-driven macOS power/display observer ({err}); falling back to {} ms polling",
+                            POWER_ENV_FALLBACK_POLL_INTERVAL_MS
+                        );
+                        self.power_probe_fallback_next_ms = Some(
+                            self.elapsed_ms()
+                                .saturating_add(POWER_ENV_FALLBACK_POLL_INTERVAL_MS),
+                        );
+                    }
+                }
+            }
+        } else {
+            self.power_env_observer = None;
+            self.power_probe_fallback_next_ms = None;
+            self.power_probe_requeue = false;
+        }
+    }
+
+    /// Pumps runtime/remote events, debounced session saves, OSC 52 clipboard writes, and active repo sync, returning the minimal `PanelDirtyMask` (`RULE-027`).
+    fn pump_runtime_and_side_effects(
+        &mut self,
+        now_ms: u64,
+        cx: &mut Context<Self>,
+    ) -> PanelDirtyMask {
+        let mut inputs = FrameDirtyInputs {
+            tickets_modal_visible: self.kanban_modal.is_visible()
+                || self.ticket_detail_modal.is_visible(),
+            ..Default::default()
+        };
         if self.runtime.is_active_artifact_viewport_scan_due(now_ms) {
             self.cached_snapshot = None;
             self.snapshot_dirty = true;
@@ -1057,16 +1420,19 @@ impl CockpitShell {
             Ok(outcome) => {
                 if outcome.active_terminal_dirty {
                     self.snapshot_dirty = true;
+                    inputs.active_terminal_dirty = true;
+                }
+                if outcome.chrome_dirty {
+                    inputs.chrome_dirty = true;
                 }
                 if outcome.needs_ui_repaint() {
-                    should_notify = true;
                     self.check_sessions_cwd_dirty(now_ms);
                 }
             }
             Err(err) => {
                 self.snapshot_dirty = true;
                 self.last_error = Some(err.to_string());
-                should_notify = true;
+                inputs.error_changed = true;
                 self.check_sessions_cwd_dirty(now_ms);
             }
         }
@@ -1078,7 +1444,7 @@ impl CockpitShell {
         }
 
         if self.sync_active_session_repo_if_cwd_changed(cx) {
-            should_notify = true;
+            inputs.repo_sync_changed = true;
         }
 
         if self.toasts.sync_session_attention_transitions(
@@ -1087,24 +1453,26 @@ impl CockpitShell {
             now_ms,
             &mut self.bell_player,
         ) {
-            should_notify = true;
+            inputs.toast_changed = true;
         }
         if self.sync_last_error_toast(now_ms) {
-            should_notify = true;
+            inputs.toast_changed = true;
         }
 
-        should_notify
+        route_panel_dirty_mask(inputs)
     }
 
     /// Drains live PTY/tmux output, clipboard writes, repo sync, and debounced session saves in one coalesced pass.
     fn drain_pty_events_and_side_effects(&mut self, cx: &mut Context<Self>) -> bool {
         let now_ms = self.elapsed_ms();
-        let should_notify = self.pump_runtime_and_side_effects(now_ms, cx);
+        let dirty_mask = self.pump_runtime_and_side_effects(now_ms, cx);
         self.reschedule_deadline_timer_if_sooner(cx);
-        if should_notify {
-            cx.notify();
+        if !dirty_mask.is_empty() {
+            self.notify_panels(dirty_mask, cx);
+            true
+        } else {
+            false
         }
-        should_notify
     }
 
     /// Returns `true` while the right-hand drawer is open on the `Tickets` tab or a Tickets zoom modal is visible.
@@ -1147,11 +1515,12 @@ impl CockpitShell {
         let sessions_flush_deadline = self
             .sessions_cwd_dirty_since_ms
             .map(|since| since.saturating_add(SESSIONS_CWD_SAVE_DEBOUNCE_MS));
-        let power_probe_deadline = if self.keep_alive.is_enabled() {
-            self.next_power_probe_ms
-        } else {
-            None
-        };
+        let power_probe_deadline =
+            if self.keep_alive.is_enabled() && self.power_env_observer.is_none() {
+                self.power_probe_fallback_next_ms
+            } else {
+                None
+            };
         let tickets_deadline = tickets_next_deadline_ms(
             self.window_is_active,
             self.is_tickets_visible(),
@@ -1221,18 +1590,28 @@ impl CockpitShell {
             self.active_frame_drain = None;
         }
         let now_ms = self.elapsed_ms();
-        let mut should_notify = self.pump_runtime_and_side_effects(now_ms, cx);
+        let mut dirty_mask = self.pump_runtime_and_side_effects(now_ms, cx);
 
         if self.keep_alive.is_enabled() {
-            if self
-                .next_power_probe_ms
-                .is_none_or(|deadline| now_ms >= deadline)
+            if self.power_env_observer.is_none()
+                && self
+                    .power_probe_fallback_next_ms
+                    .is_none_or(|deadline| now_ms >= deadline)
             {
                 self.trigger_keep_alive_environment_probe(cx);
             }
         } else {
-            self.next_power_probe_ms = None;
+            self.power_probe_fallback_next_ms = None;
         }
+
+        let mut tick_inputs = FrameDirtyInputs {
+            buddy_overlay_visible: self.buddy_picker.is_some()
+                || self.kanban_modal.is_visible()
+                || self.ticket_detail_modal.is_visible(),
+            tickets_modal_visible: self.kanban_modal.is_visible()
+                || self.ticket_detail_modal.is_visible(),
+            ..Default::default()
+        };
 
         if self.buddies.poll_frame_changed_if_visible_with_kanban(
             self.runtime.controller(),
@@ -1241,15 +1620,15 @@ impl CockpitShell {
             self.kanban_buddies_visible(),
             now_ms,
         ) {
-            should_notify = true;
+            tick_inputs.buddy_tick_changed = true;
         }
 
         if self.ambient_sliver.advance_frame_if_due(now_ms) {
-            should_notify = true;
+            tick_inputs.ambient_tick_changed = true;
         }
 
         if self.toasts.prune_expired(now_ms) {
-            should_notify = true;
+            tick_inputs.toast_changed = true;
         }
 
         let tickets_visible = self.is_tickets_visible();
@@ -1268,11 +1647,12 @@ impl CockpitShell {
             tickets_visible,
             now_ms,
         ) {
-            should_notify = true;
+            tick_inputs.tickets_status_tick_changed = true;
         }
 
-        if should_notify {
-            cx.notify();
+        dirty_mask = dirty_mask.union(route_panel_dirty_mask(tick_inputs));
+        if !dirty_mask.is_empty() {
+            self.notify_panels(dirty_mask, cx);
         }
 
         self.reschedule_deadline_timer(cx);
@@ -1304,12 +1684,24 @@ impl CockpitShell {
                 let update_result = match poll_outcome {
                     Ok(Some(new_revision)) => this.update(cx, |shell, cx| {
                         shell.artifact_panel.apply_hot_reload(new_revision);
-                        cx.notify();
+                        shell.notify_panels(
+                            route_panel_dirty_mask(FrameDirtyInputs {
+                                artifact_reload_changed: true,
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
                     }),
                     Ok(None) => Ok(()),
                     Err(err) => this.update(cx, |shell, cx| {
                         shell.artifact_panel.set_error(err.to_string());
-                        cx.notify();
+                        shell.notify_panels(
+                            route_panel_dirty_mask(FrameDirtyInputs {
+                                artifact_reload_changed: true,
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
                     }),
                 };
                 if update_result.is_err() {
@@ -1519,8 +1911,11 @@ impl CockpitShell {
         self._control_listener = None;
     }
 
-    /// Explicitly releases the macOS Keep Alive IOKit assertion before app exit so `[NSApp terminate:]` never relies solely on process-exit reaping.
+    /// Explicitly releases the macOS Keep Alive IOKit assertion and unregisters power/display notifications before app exit (`RULE-025`).
     pub(crate) fn shutdown_keep_alive(&mut self) {
+        self.power_env_observer = None;
+        self.power_probe_fallback_next_ms = None;
+        self.power_probe_requeue = false;
         if let Err(err) = self.keep_alive.disable() {
             eprintln!("owo-mux failed to release Keep Alive assertion on quit: {err}");
         }
@@ -4845,11 +5240,13 @@ impl CockpitShell {
                     if self.keep_alive_enabled_since.is_none() {
                         self.keep_alive_enabled_since = Some(Instant::now());
                     }
+                    self.sync_keep_alive_power_observer();
                     self.trigger_keep_alive_environment_probe(cx);
                     self.reschedule_deadline_timer_if_sooner(cx);
                 } else {
                     self.keep_alive_enabled_since = None;
-                    self.next_power_probe_ms = None;
+                    self.sync_keep_alive_power_observer();
+                    self.reschedule_deadline_timer(cx);
                 }
                 self.persist_settings_now();
                 cx.notify();
@@ -4961,7 +5358,13 @@ impl CockpitShell {
                                 next_epoch_secs,
                                 poll_now,
                             ) {
-                                cx.notify();
+                                shell.notify_panels(
+                                    route_panel_dirty_mask(FrameDirtyInputs {
+                                        status_bar_changed: true,
+                                        ..Default::default()
+                                    }),
+                                    cx,
+                                );
                             }
                         }
                         Err(err) => {
@@ -4978,7 +5381,13 @@ impl CockpitShell {
                                 );
                             }
                             if changed {
-                                cx.notify();
+                                shell.notify_panels(
+                                    route_panel_dirty_mask(FrameDirtyInputs {
+                                        status_bar_changed: true,
+                                        ..Default::default()
+                                    }),
+                                    cx,
+                                );
                             }
                         }
                     }
@@ -6707,13 +7116,21 @@ impl CockpitShell {
     }
 
     /// Dispatches macOS IOKit/CoreGraphics power and display probes on a `QOS_CLASS_UTILITY` background task off the GPUI main thread.
+    ///
+    /// Triggered on Keep Alive enable and by event-driven `MacOsPowerEnvironmentObserver` wakeups
+    /// (falling back to `POWER_ENV_FALLBACK_POLL_INTERVAL_MS` only if OS registration failed).
     fn trigger_keep_alive_environment_probe(&mut self, cx: &mut Context<Self>) {
-        let now_ms = self.elapsed_ms();
-        self.next_power_probe_ms = Some(now_ms.saturating_add(POWER_ENV_PROBE_INTERVAL_MS));
+        if self.power_env_observer.is_none() && self.keep_alive.is_enabled() {
+            let now_ms = self.elapsed_ms();
+            self.power_probe_fallback_next_ms =
+                Some(now_ms.saturating_add(POWER_ENV_FALLBACK_POLL_INTERVAL_MS));
+        }
         if self.power_probe_in_flight {
+            self.power_probe_requeue = true;
             return;
         }
         self.power_probe_in_flight = true;
+        self.power_probe_requeue = false;
         cx.spawn(async move |this, cx| {
             let outcome =
                 spawn_on_qos_queue(ThreadQosClass::Utility, probe_macos_power_environment).await;
@@ -6736,7 +7153,17 @@ impl CockpitShell {
                     }
                 };
                 if changed {
-                    cx.notify();
+                    let mask = route_panel_dirty_mask(FrameDirtyInputs {
+                        status_bar_changed: true,
+                        system_monitor_visible: shell.system_monitor.is_some(),
+                        ..Default::default()
+                    });
+                    shell.notify_panels(mask, cx);
+                }
+                if std::mem::replace(&mut shell.power_probe_requeue, false)
+                    && shell.keep_alive.is_enabled()
+                {
+                    shell.trigger_keep_alive_environment_probe(cx);
                 }
             });
         })
@@ -8800,7 +9227,7 @@ impl CockpitShell {
             .id("center-terminal-panel")
             .relative()
             .flex_1()
-            .w_full()
+            .size_full()
             .min_w_0()
             .min_h_0()
             .flex()
@@ -11210,6 +11637,156 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Renders the Left Sidebar subtree inside `SidebarPanelView` for `AnyView::cached` isolation.
+    fn render_sidebar_panel_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let now_ms = self.elapsed_ms();
+        let colors = self.theme_colors;
+        let controller = self.runtime.controller();
+        let sidebar_mode = self.sidebar_mode;
+        let active_sidebar_rename = if sidebar_mode == SidebarMode::Expanded {
+            self.sidebar_rename
+                .as_ref()
+                .filter(|rename| controller.session(rename.session_id()).is_some())
+        } else {
+            None
+        };
+        let active_buddy_picker_session_id = self
+            .buddy_picker
+            .filter(|picker| controller.session(picker.session_id).is_some())
+            .map(|picker| picker.session_id);
+        let active_sidebar_drag = self.sidebar_drag.filter(|drag| {
+            controller.sessions().len() > 1
+                && controller.session(drag.dragged_session_id).is_some()
+        });
+        render_sidebar_panel(
+            controller,
+            &mut self.buddies,
+            sidebar_mode,
+            active_sidebar_rename,
+            active_buddy_picker_session_id,
+            active_sidebar_drag,
+            &self.sidebar_item_spans,
+            now_ms,
+            colors,
+            window,
+            cx,
+        )
+    }
+
+    /// Renders the top Ambient visualization bar inside `AmbientPanelView` for `AnyView::cached` isolation.
+    fn render_ambient_panel_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let now_ms = self.elapsed_ms();
+        self.ambient_sliver.prepare_frame_for_render(now_ms);
+        for retired in self.ambient_sliver.drain_droppable_frames() {
+            cx.drop_image(retired, Some(window));
+        }
+        let custom_ambients: Vec<(&str, &str)> = self
+            .assets
+            .ambients()
+            .values()
+            .map(|spec| (spec.id.as_str(), spec.label.as_str()))
+            .collect();
+        render_ambient_sliver(
+            &self.ambient_sliver,
+            &custom_ambients,
+            self.theme_colors,
+            cx,
+        )
+        .into_any_element()
+    }
+
+    /// Renders the collapsible Unified Right Drawer inside `RightDrawerPanelView` for `AnyView::cached` isolation.
+    fn render_right_drawer_panel_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let controller = self.runtime.controller();
+        let viewport_width_px = f32::from(window.viewport_size().width);
+        let sidebar_width_px = self.current_sidebar_width_px();
+        let active_right_tab = controller.active_right_drawer_tab();
+        let (right_drawer_width_px, _) = resolve_right_drawer_layout_widths(
+            &self.right_drawer_resize,
+            active_right_tab,
+            viewport_width_px,
+            sidebar_width_px,
+        );
+        let Some((active_tab, drawer_width_px)) = active_right_tab.zip(right_drawer_width_px)
+        else {
+            return div().into_any_element();
+        };
+        let now_ms = self.elapsed_ms();
+        render_right_drawer(
+            controller,
+            RightDrawerProps {
+                active_tab,
+                width_px: drawer_width_px,
+                is_resizing: self.right_drawer_resize.is_dragging(),
+                tickets: &self.tickets,
+                now_ms,
+                artifact_list: ArtifactListProps {
+                    items: self.runtime.active_session_artifacts(),
+                    local_host_id: self.runtime.local_host_id(),
+                    loading_status: self.remote_artifact_fetch.in_flight_label(),
+                    error_message: self.artifact_panel.error_message(),
+                    show_configure_hosts: self.artifact_panel.show_configure_hosts(),
+                },
+            },
+            self.theme_colors,
+            cx,
+        )
+        .into_any_element()
+    }
+
+    /// Projects the Bottom Status Bar view model when visible and non-empty (`RULE-027`).
+    fn build_status_bar_view(&self) -> Option<owo_mux_core::StatusBarView> {
+        if !self.app_settings.status_bar.visible {
+            return None;
+        }
+        let controller = self.runtime.controller();
+        let active_session = controller
+            .active_session_id()
+            .and_then(|id| controller.session(id));
+        let active_host_id = self.active_status_bar_host_id();
+        let active_host_label = controller
+            .hosts()
+            .iter()
+            .find(|host| host.id == active_host_id)
+            .map(|host| host.label.as_str());
+        let telemetry = active_session
+            .map(|session| session.telemetry)
+            .unwrap_or_default();
+        let (usage_state, usage_now_epoch_secs) =
+            match self.status_bar_usage_by_host.get(&active_host_id) {
+                Some(cached) => (&cached.state, cached.estimated_now_epoch_secs()),
+                None => (&UsageCacheState::Missing, current_epoch_secs()),
+            };
+        project_status_bar(&StatusBarInput {
+            settings: self.app_settings.status_bar,
+            telemetry,
+            usage: usage_state,
+            now_epoch_secs: usage_now_epoch_secs,
+            keep_alive_enabled: self.keep_alive.is_enabled(),
+            active_host_label,
+        })
+    }
+
+    /// Renders the Bottom Status Bar inside `StatusBarPanelView` for `AnyView::cached` isolation.
+    fn render_status_bar_panel_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        match self.build_status_bar_view() {
+            Some(view) => render_status_bar(&view, self.theme_colors, cx).into_any_element(),
+            None => div().into_any_element(),
+        }
+    }
+
     /// Toggles inline animated Buddy sprites (`PanelSlot::BuddiesSliver`) inside the Left Sidebar.
     pub(crate) fn toggle_buddies_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.runtime.toggle_panel(PanelSlot::BuddiesSliver) {
@@ -11295,6 +11872,7 @@ fn format_command_palette_session_meta(
 
 impl Render for CockpitShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.pending_scoped_shell_notify = false;
         if self.main_window_id.is_none() {
             self.main_window_id = macos_window::cg_window_id_from_window(window);
         }
@@ -11303,7 +11881,6 @@ impl Render for CockpitShell {
             self.focus_handle.focus(window);
         }
         let colors = self.theme_colors;
-        let is_focused = self.focus_handle.is_focused(window);
         let now_ms = self.elapsed_ms();
         if self.sync_last_error_toast(now_ms) {
             self.reschedule_deadline_timer_if_sooner(cx);
@@ -11348,12 +11925,13 @@ impl Render for CockpitShell {
         if modal_finished_closing {
             self.reschedule_deadline_timer(cx);
         }
-        self.ambient_sliver.prepare_frame_for_render(now_ms);
-        for retired in self.ambient_sliver.drain_droppable_frames() {
-            cx.drop_image(retired, Some(window));
+        let ambient_visible = self.ambient_sliver.is_visible();
+        if !ambient_visible {
+            for retired in self.ambient_sliver.drain_droppable_frames() {
+                cx.drop_image(retired, Some(window));
+            }
         }
         let controller = self.runtime.controller();
-        let sidebar_mode = self.sidebar_mode;
         let sidebar_width_px = self.current_sidebar_width_px();
         let active_right_tab = controller.active_right_drawer_tab();
         let viewport_size = window.viewport_size();
@@ -11362,17 +11940,9 @@ impl Render for CockpitShell {
         let sidebar_context_menu = self
             .sidebar_context_menu
             .filter(|(session_id, _)| controller.session(*session_id).is_some());
-        let active_sidebar_rename = if sidebar_mode == SidebarMode::Expanded {
-            self.sidebar_rename
-                .as_ref()
-                .filter(|rename| controller.session(rename.session_id()).is_some())
-        } else {
-            None
-        };
         let active_buddy_picker = self
             .buddy_picker
             .filter(|picker| controller.session(picker.session_id).is_some());
-        let ambient_visible = self.ambient_sliver.is_visible();
         let is_resizing_right_drawer = self.right_drawer_resize.is_dragging();
         let resize_drag_capture = is_resizing_right_drawer.then(|| {
             let move_entity = cx.entity().clone();
@@ -11454,28 +12024,46 @@ impl Render for CockpitShell {
             .absolute()
             .size_0()
         });
-        let sidebar_panel = render_sidebar_panel(
-            controller,
-            &mut self.buddies,
-            sidebar_mode,
-            active_sidebar_rename,
-            active_buddy_picker.map(|picker| picker.session_id),
-            active_sidebar_drag,
-            &self.sidebar_item_spans,
-            now_ms,
-            colors,
-            window,
-            cx,
-        );
+        let sidebar_cached_style = StyleRefinement::default()
+            .flex_shrink_0()
+            .w(px(sidebar_width_px))
+            .h_full();
+        let sidebar_panel = AnyView::from(self.sidebar_view.clone()).cached(sidebar_cached_style);
+        let terminal_cached_style = StyleRefinement::default()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0();
+        let terminal_panel =
+            AnyView::from(self.terminal_view.clone()).cached(terminal_cached_style);
+        let ambient_panel = ambient_visible.then(|| {
+            let ambient_cached_style = StyleRefinement::default()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(crate::theme::AMBIENT_SLIVER_HEIGHT_PX));
+            AnyView::from(self.ambient_view.clone()).cached(ambient_cached_style)
+        });
         let (right_drawer_width_px, artifact_right_inset_px) = resolve_right_drawer_layout_widths(
             &self.right_drawer_resize,
             active_right_tab,
             viewport_width_px,
             sidebar_width_px,
         );
-        let custom_buddy_list: Vec<Arc<CustomBuddyCharacter>> =
-            self.custom_buddy_characters.values().cloned().collect();
+        let right_drawer_panel = active_right_tab.zip(right_drawer_width_px).map(
+            |(_, drawer_width_px)| {
+                let drawer_cached_style = StyleRefinement::default()
+                    .flex_shrink_0()
+                    .w(px(drawer_width_px))
+                    .h_full()
+                    .min_h_0();
+                AnyView::from(self.right_drawer_view.clone()).cached(drawer_cached_style)
+            },
+        );
         let buddy_picker_overlay = active_buddy_picker.map(|picker| {
+            let custom_buddy_list: Vec<Arc<CustomBuddyCharacter>> =
+                self.custom_buddy_characters.values().cloned().collect();
             render_buddy_character_picker(
                 controller,
                 &mut self.buddies,
@@ -11538,36 +12126,16 @@ impl Render for CockpitShell {
             cx,
         );
 
-        let status_bar_element = if self.app_settings.status_bar.visible {
-            let active_session = active_session_id.and_then(|id| controller.session(id));
-            let active_host_id = self.active_status_bar_host_id();
-            let active_host_label = controller
-                .hosts()
-                .iter()
-                .find(|host| host.id == active_host_id)
-                .map(|host| host.label.as_str());
-            let telemetry = active_session
-                .map(|session| session.telemetry)
-                .unwrap_or_default();
-            let (usage_state, usage_now_epoch_secs) =
-                match self.status_bar_usage_by_host.get(&active_host_id) {
-                    Some(cached) => (&cached.state, cached.estimated_now_epoch_secs()),
-                    None => (&UsageCacheState::Missing, current_epoch_secs()),
-                };
-            project_status_bar(&StatusBarInput {
-                settings: self.app_settings.status_bar,
-                telemetry,
-                usage: usage_state,
-                now_epoch_secs: usage_now_epoch_secs,
-                keep_alive_enabled: self.keep_alive.is_enabled(),
-                active_host_label,
-            })
-            .map(|view| render_status_bar(&view, colors, cx))
-        } else {
-            None
-        };
+        let status_bar_visible = self.build_status_bar_view().is_some();
+        let status_bar_element = status_bar_visible.then(|| {
+            let status_bar_cached_style = StyleRefinement::default()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(STATUS_BAR_HEIGHT_PX));
+            AnyView::from(self.status_bar_view.clone()).cached(status_bar_cached_style)
+        });
 
-        let toast_bottom_inset_px = if status_bar_element.is_some() {
+        let toast_bottom_inset_px = if status_bar_visible {
             STATUS_BAR_HEIGHT_PX
         } else {
             0.0
@@ -11693,48 +12261,10 @@ impl Render for CockpitShell {
                                         .h(px(crate::theme::AMBIENT_SLIVER_HEIGHT_PX)),
                                 )
                             })
-                            .child(self.render_terminal_panel(is_focused, cx))
-                            .when(ambient_visible, |el| {
-                                let custom_ambients: Vec<(&str, &str)> = self
-                                    .assets
-                                    .ambients()
-                                    .values()
-                                    .map(|spec| (spec.id.as_str(), spec.label.as_str()))
-                                    .collect();
-                                el.child(render_ambient_sliver(
-                                    &self.ambient_sliver,
-                                    &custom_ambients,
-                                    colors,
-                                    cx,
-                                ))
-                            }),
+                            .child(terminal_panel)
+                            .when_some(ambient_panel, |el, sliver| el.child(sliver)),
                     )
-                    .when_some(
-                        active_right_tab.zip(right_drawer_width_px),
-                        |el, (active_tab, drawer_width_px)| {
-                            el.child(render_right_drawer(
-                                controller,
-                                RightDrawerProps {
-                                    active_tab,
-                                    width_px: drawer_width_px,
-                                    is_resizing: is_resizing_right_drawer,
-                                    tickets: &self.tickets,
-                                    now_ms,
-                                    artifact_list: ArtifactListProps {
-                                        items: self.runtime.active_session_artifacts(),
-                                        local_host_id: self.runtime.local_host_id(),
-                                        loading_status: self.remote_artifact_fetch.in_flight_label(),
-                                        error_message: self.artifact_panel.error_message(),
-                                        show_configure_hosts: self
-                                            .artifact_panel
-                                            .show_configure_hosts(),
-                                    },
-                                },
-                                colors,
-                                cx,
-                            ))
-                        },
-                    ),
+                    .when_some(right_drawer_panel, |el, drawer| el.child(drawer)),
             )
             .when_some(status_bar_element, |el, bar| el.child(bar))
             .when_some(buddy_picker_overlay, |el, picker| el.child(picker))
@@ -16059,5 +16589,99 @@ mod tests {
             t1 + Duration::from_secs(3),
         );
         assert_eq!(delay, Some(Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn route_panel_dirty_mask_isolates_terminal_ambient_buddy_status_bar_and_drawer_frames() {
+        let idle = route_panel_dirty_mask(FrameDirtyInputs::default());
+        assert!(idle.is_empty());
+
+        let terminal_only = route_panel_dirty_mask(FrameDirtyInputs {
+            active_terminal_dirty: true,
+            ..Default::default()
+        });
+        assert_eq!(terminal_only, PanelDirtyMask::TERMINAL);
+        assert!(!terminal_only.contains(PanelDirtyMask::SIDEBAR));
+        assert!(!terminal_only.contains(PanelDirtyMask::AMBIENT));
+        assert!(!terminal_only.contains(PanelDirtyMask::RIGHT_DRAWER));
+        assert!(!terminal_only.contains(PanelDirtyMask::STATUS_BAR));
+        assert!(!terminal_only.contains(PanelDirtyMask::SHELL_CHROME));
+
+        let ambient_only = route_panel_dirty_mask(FrameDirtyInputs {
+            ambient_tick_changed: true,
+            ..Default::default()
+        });
+        assert_eq!(ambient_only, PanelDirtyMask::AMBIENT);
+        assert!(!ambient_only.contains(PanelDirtyMask::TERMINAL));
+        assert!(!ambient_only.contains(PanelDirtyMask::SIDEBAR));
+
+        let buddy_sidebar_only = route_panel_dirty_mask(FrameDirtyInputs {
+            buddy_tick_changed: true,
+            buddy_overlay_visible: false,
+            ..Default::default()
+        });
+        assert_eq!(buddy_sidebar_only, PanelDirtyMask::SIDEBAR);
+        assert!(!buddy_sidebar_only.contains(PanelDirtyMask::TERMINAL));
+        assert!(!buddy_sidebar_only.contains(PanelDirtyMask::SHELL_CHROME));
+
+        let buddy_with_overlay = route_panel_dirty_mask(FrameDirtyInputs {
+            buddy_tick_changed: true,
+            buddy_overlay_visible: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            buddy_with_overlay,
+            PanelDirtyMask::SIDEBAR.union(PanelDirtyMask::SHELL_CHROME)
+        );
+        assert!(!buddy_with_overlay.contains(PanelDirtyMask::TERMINAL));
+        assert!(!buddy_with_overlay.contains(PanelDirtyMask::AMBIENT));
+
+        let chrome_only = route_panel_dirty_mask(FrameDirtyInputs {
+            chrome_dirty: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            chrome_only,
+            PanelDirtyMask::SIDEBAR
+                .union(PanelDirtyMask::RIGHT_DRAWER)
+                .union(PanelDirtyMask::STATUS_BAR)
+        );
+        assert!(!chrome_only.contains(PanelDirtyMask::TERMINAL));
+        assert!(!chrome_only.contains(PanelDirtyMask::AMBIENT));
+
+        let status_only = route_panel_dirty_mask(FrameDirtyInputs {
+            status_bar_changed: true,
+            system_monitor_visible: false,
+            ..Default::default()
+        });
+        assert_eq!(status_only, PanelDirtyMask::STATUS_BAR);
+        assert!(!status_only.contains(PanelDirtyMask::TERMINAL));
+
+        let status_with_monitor = route_panel_dirty_mask(FrameDirtyInputs {
+            status_bar_changed: true,
+            system_monitor_visible: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            status_with_monitor,
+            PanelDirtyMask::STATUS_BAR.union(PanelDirtyMask::SHELL_CHROME)
+        );
+        assert!(!status_with_monitor.contains(PanelDirtyMask::TERMINAL));
+
+        let drawer_only = route_panel_dirty_mask(FrameDirtyInputs {
+            artifact_reload_changed: true,
+            ..Default::default()
+        });
+        assert_eq!(drawer_only, PanelDirtyMask::RIGHT_DRAWER);
+        assert!(!drawer_only.contains(PanelDirtyMask::TERMINAL));
+
+        let toast_only = route_panel_dirty_mask(FrameDirtyInputs {
+            toast_changed: true,
+            ..Default::default()
+        });
+        assert_eq!(toast_only, PanelDirtyMask::SHELL_CHROME);
+        assert!(!toast_only.contains(PanelDirtyMask::TERMINAL));
+        assert!(!toast_only.contains(PanelDirtyMask::SIDEBAR));
+        assert!(!toast_only.contains(PanelDirtyMask::AMBIENT));
     }
 }

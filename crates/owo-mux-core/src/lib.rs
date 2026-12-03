@@ -204,8 +204,8 @@ pub use selection::{
 #[cfg(any(test, feature = "sim"))]
 pub use session_backend::SimSessionBackend;
 pub use session_backend::{
-    SessionBackend, SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig,
-    compute_redraw_bounce_size,
+    SessionBackend, SessionMetadataSnapshot, SessionOutputEvent, SessionProcessLiveness,
+    SessionSpawnConfig, compute_redraw_bounce_size,
 };
 pub use session_history::{
     DEFAULT_SESSION_HISTORY_RELATIVE_PATH, MAX_SESSION_HISTORY_ENTRIES, RankedSessionTrackerItem,

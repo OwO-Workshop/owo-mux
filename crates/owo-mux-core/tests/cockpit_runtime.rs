@@ -1865,3 +1865,163 @@ fn runtime_seeded_persisted_session_preserves_title_on_restart_and_honors_later_
     );
     Ok(())
 }
+
+#[test]
+fn dirty_tracking_backend_skips_clean_idle_metadata_sweeps_and_reads_single_snapshot_when_dirty()
+-> Result<(), CoreError> {
+    use std::cell::Cell;
+
+    struct DirtyTrackingBackend {
+        inner: SimSessionBackend,
+        dirty: bool,
+        snapshot_calls: Cell<usize>,
+        individual_calls: Cell<usize>,
+    }
+
+    impl SessionBackend for DirtyTrackingBackend {
+        fn spawn_session(
+            &mut self,
+            config: owo_mux_core::SessionSpawnConfig,
+        ) -> Result<(), CoreError> {
+            self.inner.spawn_session(config)
+        }
+
+        fn write_input(&mut self, session_id: SessionId, bytes: &[u8]) -> Result<(), CoreError> {
+            self.inner.write_input(session_id, bytes)
+        }
+
+        fn resize_session(
+            &mut self,
+            session_id: SessionId,
+            size: TerminalSize,
+        ) -> Result<(), CoreError> {
+            self.inner.resize_session(session_id, size)
+        }
+
+        fn close_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
+            self.inner.close_session(session_id)
+        }
+
+        fn poll_events(&mut self) -> Vec<owo_mux_core::SessionOutputEvent> {
+            self.inner.poll_events()
+        }
+
+        fn tracks_metadata_dirty(&self) -> bool {
+            true
+        }
+
+        fn take_metadata_dirty(&mut self) -> bool {
+            std::mem::replace(&mut self.dirty, false)
+        }
+
+        fn session_metadata_snapshot(
+            &self,
+            session_id: SessionId,
+        ) -> owo_mux_core::SessionMetadataSnapshot {
+            self.snapshot_calls.set(self.snapshot_calls.get() + 1);
+            owo_mux_core::SessionMetadataSnapshot {
+                liveness: self.inner.session_liveness(session_id),
+                working_directory: self.inner.session_working_directory(session_id),
+                foreground_command: self.inner.session_foreground_command(session_id),
+                pane_title: self.inner.session_pane_title(session_id),
+            }
+        }
+
+        fn session_liveness(&self, session_id: SessionId) -> Option<SessionProcessLiveness> {
+            self.individual_calls.set(self.individual_calls.get() + 1);
+            self.inner.session_liveness(session_id)
+        }
+
+        fn session_working_directory(&self, session_id: SessionId) -> Option<String> {
+            self.individual_calls.set(self.individual_calls.get() + 1);
+            self.inner.session_working_directory(session_id)
+        }
+
+        fn session_foreground_command(&self, session_id: SessionId) -> Option<String> {
+            self.individual_calls.set(self.individual_calls.get() + 1);
+            self.inner.session_foreground_command(session_id)
+        }
+
+        fn session_pane_title(&self, session_id: SessionId) -> Option<String> {
+            self.individual_calls.set(self.individual_calls.get() + 1);
+            self.inner.session_pane_title(session_id)
+        }
+    }
+
+    let size = TerminalSize::new(40, 10, 8, 16)?;
+    let mut runtime = CockpitRuntime::new(
+        Host::local(HostId::new("local"), "Local"),
+        DirtyTrackingBackend {
+            inner: SimSessionBackend::new(),
+            dirty: false,
+            snapshot_calls: Cell::new(0),
+            individual_calls: Cell::new(0),
+        },
+        size,
+        build_sim_terminal,
+    );
+    let session_id = runtime.spawn_local_session("idle".into(), None)?;
+
+    for step in 1..=10_u64 {
+        let outcome = runtime.pump_events_detailed_at(step * 1_000)?;
+        assert!(!outcome.chrome_dirty);
+        assert!(!outcome.active_terminal_dirty);
+    }
+    assert_eq!(runtime.session_backend().snapshot_calls.get(), 0);
+    assert_eq!(runtime.session_backend().individual_calls.get(), 0);
+
+    runtime.session_backend_mut().inner.set_liveness(
+        session_id,
+        Some(SessionProcessLiveness {
+            foreground_job_active: true,
+        }),
+    )?;
+    runtime
+        .session_backend_mut()
+        .inner
+        .set_working_directory(session_id, Some("/workspace/app".into()))?;
+    runtime
+        .session_backend_mut()
+        .inner
+        .set_foreground_command(session_id, Some("claude".into()))?;
+    runtime
+        .session_backend_mut()
+        .inner
+        .set_pane_title(session_id, Some("Build Refactor".into()))?;
+    runtime.session_backend_mut().dirty = true;
+
+    let dirty_outcome = runtime.pump_events_detailed_at(11_000)?;
+    assert!(dirty_outcome.chrome_dirty);
+    assert_eq!(runtime.session_backend().snapshot_calls.get(), 1);
+    assert_eq!(runtime.session_backend().individual_calls.get(), 0);
+    let session = runtime
+        .controller()
+        .session(session_id)
+        .ok_or(CoreError::UnknownSession(session_id))?;
+    assert_eq!(session.working_directory.as_deref(), Some("/workspace/app"));
+    assert_eq!(session.detected_agent, DetectedAgentKind::ClaudeCode);
+    assert_eq!(session.title, "Build Refactor");
+
+    for step in 12..=20_u64 {
+        let idle_again = runtime.pump_events_detailed_at(step * 1_000)?;
+        assert!(!idle_again.chrome_dirty);
+    }
+    assert_eq!(runtime.session_backend().snapshot_calls.get(), 1);
+    assert_eq!(runtime.session_backend().individual_calls.get(), 0);
+
+    runtime
+        .session_backend_mut()
+        .inner
+        .push_output(session_id, b"\x1b]2;Live OSC Title\x07".to_vec())?;
+    let osc_outcome = runtime.pump_events_detailed_at(21_000)?;
+    assert!(osc_outcome.chrome_dirty);
+    assert_eq!(
+        runtime
+            .controller()
+            .session(session_id)
+            .map(|s| s.title.as_str()),
+        Some("Live OSC Title")
+    );
+    assert_eq!(runtime.session_backend().snapshot_calls.get(), 1);
+    Ok(())
+}

@@ -1650,16 +1650,29 @@ where
             return Ok(false);
         }
 
+        let tracks_dirty = self.session_backend.tracks_metadata_dirty();
         let metadata_dirty = self.session_backend.take_metadata_dirty();
+        let any_enter_grace_expired = self
+            .agent_enter_grace_until_ms
+            .values()
+            .any(|&until| now_ms >= until);
         // Clamp elapsed interval at zero if callers pass a non-advancing timestamp.
-        let should_poll_liveness = metadata_dirty
-            || self
-                .last_liveness_poll_ms
-                .is_none_or(|last| now_ms.saturating_sub(last) >= LIVENESS_POLL_INTERVAL_MS);
-        let should_poll_working_directory = metadata_dirty
-            || self.last_working_directory_poll_ms.is_none_or(|last| {
-                now_ms.saturating_sub(last) >= WORKING_DIRECTORY_POLL_INTERVAL_MS
-            });
+        let should_poll_liveness = if tracks_dirty {
+            metadata_dirty || any_enter_grace_expired
+        } else {
+            metadata_dirty
+                || self
+                    .last_liveness_poll_ms
+                    .is_none_or(|last| now_ms.saturating_sub(last) >= LIVENESS_POLL_INTERVAL_MS)
+        };
+        let should_poll_working_directory = if tracks_dirty {
+            metadata_dirty
+        } else {
+            metadata_dirty
+                || self.last_working_directory_poll_ms.is_none_or(|last| {
+                    now_ms.saturating_sub(last) >= WORKING_DIRECTORY_POLL_INTERVAL_MS
+                })
+        };
         let telemetry_interval_elapsed = self
             .last_telemetry_poll_ms
             .is_none_or(|last| now_ms.saturating_sub(last) >= TELEMETRY_POLL_INTERVAL_MS);
@@ -1708,8 +1721,15 @@ where
                 continue;
             }
 
-            if should_poll_working_directory {
-                match self.poll_session_working_directory(session_id, false) {
+            let metadata_snapshot = (should_poll_liveness || should_poll_working_directory)
+                .then(|| self.session_backend.session_metadata_snapshot(session_id));
+
+            if should_poll_working_directory
+                && let Some(raw_dir) = metadata_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.working_directory.as_deref())
+            {
+                match self.apply_backend_working_directory(session_id, raw_dir, false) {
                     Ok(updated) => changed |= updated,
                     Err(err) if first_error.is_none() => first_error = Some(err),
                     Err(_) => {}
@@ -1717,7 +1737,9 @@ where
             }
 
             let liveness = if should_poll_liveness {
-                self.session_backend.session_liveness(session_id)
+                metadata_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.liveness)
             } else {
                 None
             };
@@ -1748,12 +1770,16 @@ where
                         Err(_) => {}
                     }
                 }
+            } else if !in_enter_grace {
+                self.agent_enter_grace_until_ms.remove(&session_id);
             }
             if should_poll_liveness {
-                let pane_title = self.session_backend.session_pane_title(session_id);
+                let pane_title = metadata_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.pane_title.as_deref());
                 let had_previous_synced_pane_title =
                     self.last_synced_pane_titles.contains_key(&session_id);
-                let synced_title_changed = match pane_title.as_deref() {
+                let synced_title_changed = match pane_title {
                     Some(title) => {
                         let is_new = self
                             .last_synced_pane_titles
@@ -1775,7 +1801,7 @@ where
                     && self.idle_shell_sessions.contains(&session_id);
                 if synced_title_changed
                     && !is_initial_idle_pane_title
-                    && let Some(title) = pane_title.as_deref()
+                    && let Some(title) = pane_title
                 {
                     match self.sync_session_title_from_terminal(session_id, title, true) {
                         Ok(updated) => changed |= updated,
@@ -1793,8 +1819,10 @@ where
                         Err(_) => {}
                     }
                 } else if !self.idle_shell_sessions.contains(&session_id) {
-                    let fg_command = self.session_backend.session_foreground_command(session_id);
-                    let agent_title_changed = match pane_title.as_deref() {
+                    let fg_command = metadata_snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.foreground_command.as_deref());
+                    let agent_title_changed = match pane_title {
                         Some(title) => {
                             let is_new = self
                                 .last_backend_pane_titles
@@ -1818,9 +1846,9 @@ where
                             let _ = detector.on_foreground_liveness(true);
                         }
                         if !liveness_is_stale_pre_enter_false {
-                            let _ = detector.on_foreground_command(fg_command.as_deref());
+                            let _ = detector.on_foreground_command(fg_command);
                         }
-                        if agent_title_changed && let Some(title) = pane_title.as_deref() {
+                        if agent_title_changed && let Some(title) = pane_title {
                             let _ = detector.on_title(title);
                         }
                         detector.resolve()
@@ -1893,7 +1921,17 @@ where
         let Some(raw_dir) = self.session_backend.session_working_directory(session_id) else {
             return Ok(false);
         };
-        let Some(normalized) = decode_working_directory_path(&raw_dir) else {
+        self.apply_backend_working_directory(session_id, &raw_dir, force)
+    }
+
+    /// Normalizes a backend-reported working directory for `session_id` and syncs `CockpitController` when changed, missing, or `force` is `true` (`RULE-027`).
+    fn apply_backend_working_directory(
+        &mut self,
+        session_id: SessionId,
+        raw_dir: &str,
+        force: bool,
+    ) -> Result<bool, CoreError> {
+        let Some(normalized) = decode_working_directory_path(raw_dir) else {
             return Ok(false);
         };
 

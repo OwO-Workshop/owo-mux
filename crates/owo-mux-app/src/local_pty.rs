@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use owo_mux_core::{
     CoreError, DEFAULT_FALLBACK_LOGIN_SHELL, INTERACTIVE_SHELL_COMMANDS, SessionBackend, SessionId,
-    SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig, TerminalSize,
-    compute_redraw_bounce_size, is_idle_shell_command,
+    SessionMetadataSnapshot, SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig,
+    TerminalSize, compute_redraw_bounce_size, is_idle_shell_command,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -740,8 +740,37 @@ impl SessionBackend for LocalPtySessionBackend {
         }
     }
 
+    fn tracks_metadata_dirty(&self) -> bool {
+        true
+    }
+
     fn take_metadata_dirty(&mut self) -> bool {
         self.metadata_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    fn session_metadata_snapshot(&self, session_id: SessionId) -> SessionMetadataSnapshot {
+        let (lock, _) = &*self.probe_state;
+        let Ok(guard) = lock.lock() else {
+            return SessionMetadataSnapshot::default();
+        };
+        #[cfg(unix)]
+        let liveness = guard.cached_liveness.get(&session_id).copied();
+        #[cfg(not(unix))]
+        let liveness = None;
+        #[cfg(target_os = "macos")]
+        let working_directory = guard.cached_cwds.get(&session_id).cloned();
+        #[cfg(not(target_os = "macos"))]
+        let working_directory = None;
+        #[cfg(target_os = "macos")]
+        let foreground_command = guard.cached_foreground_commands.get(&session_id).cloned();
+        #[cfg(not(target_os = "macos"))]
+        let foreground_command = None;
+        SessionMetadataSnapshot {
+            liveness,
+            working_directory,
+            foreground_command,
+            pane_title: None,
+        }
     }
 
     #[cfg(unix)]
@@ -1462,10 +1491,17 @@ mod tests {
         backend.spawn_session(config)?;
 
         backend.notify_osc7_working_directory(session_id, "/tmp/osc7-authoritative", 1_000);
+        assert!(backend.tracks_metadata_dirty());
         assert_eq!(
             backend.session_working_directory(session_id).as_deref(),
             Some("/tmp/osc7-authoritative")
         );
+        let snapshot = backend.session_metadata_snapshot(session_id);
+        assert_eq!(
+            snapshot.working_directory.as_deref(),
+            Some("/tmp/osc7-authoritative")
+        );
+        assert_eq!(snapshot.pane_title, None);
 
         backend.close_session(session_id)?;
         Ok(())
