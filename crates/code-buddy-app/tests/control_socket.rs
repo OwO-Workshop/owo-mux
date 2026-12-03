@@ -2768,6 +2768,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 ambient_preset: Some(AmbientPreset::LavaFlow),
                 dangerously_skip_permissions: Some(true),
                 confirm_close_session: Some(false),
+                keep_alive_enabled: None,
             },
             socket_path: None,
         }
@@ -2795,6 +2796,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 ambient_preset: None,
                 dangerously_skip_permissions: Some(false),
                 confirm_close_session: None,
+                keep_alive_enabled: None,
             },
             socket_path: None,
         }
@@ -2822,6 +2824,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 ambient_preset: None,
                 dangerously_skip_permissions: None,
                 confirm_close_session: Some(true),
+                keep_alive_enabled: None,
             },
             socket_path: None,
         }
@@ -2851,6 +2854,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 ambient_preset: Some(AmbientPreset::Aquarium),
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
+                keep_alive_enabled: None,
             },
             socket_path: None,
         }
@@ -2880,6 +2884,67 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 ambient_preset: Some(AmbientPreset::Space),
                 dangerously_skip_permissions: None,
                 confirm_close_session: None,
+                keep_alive_enabled: None,
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "settings".into(),
+            "set".into(),
+            "--keep-alive".into(),
+            "false".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                theme_preset: None,
+                attention_color: None,
+                icon_pack: None,
+                apply_to_all: false,
+                show_inline_buddies: None,
+                default_sidebar_mode: None,
+                terminal_font_size_px: None,
+                ambient_visible: None,
+                ambient_preset: None,
+                dangerously_skip_permissions: None,
+                confirm_close_session: None,
+                keep_alive_enabled: Some(false),
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "ui".into(),
+            "system-monitor".into(),
+            "open".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::NavigateUi {
+                target: UiNavigationTarget::SystemMonitor { open: true },
+            },
+            socket_path: None,
+        }
+    );
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "ui".into(),
+            "system-monitor".into(),
+            "close".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::NavigateUi {
+                target: UiNavigationTarget::SystemMonitor { open: false },
             },
             socket_path: None,
         }

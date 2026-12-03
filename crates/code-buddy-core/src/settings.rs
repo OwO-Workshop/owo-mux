@@ -139,6 +139,8 @@ pub struct AppSettings {
     pub dangerously_skip_permissions: bool,
     /// When `true`, interactive UI close triggers open a confirmation dialog before closing a Session (on by default).
     pub confirm_close_session: bool,
+    /// When `true`, OwO Mux holds an unprivileged macOS Keep Alive idle-sleep assertion while running (on by default).
+    pub keep_alive_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -152,6 +154,7 @@ impl Default for AppSettings {
             terminal_font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
             dangerously_skip_permissions: false,
             confirm_close_session: true,
+            keep_alive_enabled: true,
         }
     }
 }
@@ -246,6 +249,10 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
     root.insert(
         "confirm_close_session".into(),
         JsonValue::Bool(settings.confirm_close_session),
+    );
+    root.insert(
+        "keep_alive_enabled".into(),
+        JsonValue::Bool(settings.keep_alive_enabled),
     );
     let mut serialized = JsonValue::Object(root).to_json_string();
     serialized.push('\n');
@@ -372,6 +379,16 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         }
     };
 
+    let keep_alive_enabled = match root.get("keep_alive_enabled") {
+        None | Some(JsonValue::Null) => defaults.keep_alive_enabled,
+        Some(JsonValue::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(SettingsPersistenceError::Parse(
+                "`keep_alive_enabled` must be a boolean or null".into(),
+            ));
+        }
+    };
+
     Ok(AppSettings {
         icon_pack,
         theme_preset,
@@ -381,6 +398,7 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         terminal_font_size_px,
         dangerously_skip_permissions,
         confirm_close_session,
+        keep_alive_enabled,
     })
 }
 

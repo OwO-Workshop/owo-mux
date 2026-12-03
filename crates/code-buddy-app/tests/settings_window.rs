@@ -130,7 +130,7 @@ fn macos_application_menu_includes_settings_services_and_separators() {
     assert_eq!(menus.len(), 1);
     let app_menu = &menus[0];
     assert_eq!(app_menu.name.as_ref(), "OwO Mux");
-    assert_eq!(app_menu.items.len(), 9);
+    assert_eq!(app_menu.items.len(), 10);
 
     assert!(matches!(
         &app_menu.items[0],
@@ -147,18 +147,22 @@ fn macos_application_menu_includes_settings_services_and_separators() {
     ));
     assert!(matches!(
         &app_menu.items[4],
+        MenuItem::Action { name, .. } if name.as_ref() == "System Monitor"
+    ));
+    assert!(matches!(
+        &app_menu.items[5],
         MenuItem::Action { name, .. } if name.as_ref() == "Reset Panel Layout"
     ));
-    assert!(matches!(&app_menu.items[5], MenuItem::Separator));
+    assert!(matches!(&app_menu.items[6], MenuItem::Separator));
     assert!(matches!(
-        &app_menu.items[6],
+        &app_menu.items[7],
         MenuItem::SystemMenu(os_menu)
             if os_menu.name.as_ref() == "Services"
                 && os_menu.menu_type == SystemMenuType::Services
     ));
-    assert!(matches!(&app_menu.items[7], MenuItem::Separator));
+    assert!(matches!(&app_menu.items[8], MenuItem::Separator));
     assert!(matches!(
-        &app_menu.items[8],
+        &app_menu.items[9],
         MenuItem::Action { name, .. } if name.as_ref() == "Quit OwO Mux"
     ));
 }
@@ -183,6 +187,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         terminal_font_size_px: 16,
         dangerously_skip_permissions: false,
         confirm_close_session: false,
+        keep_alive_enabled: true,
     };
     let (preset, colors) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &custom_settings)?;
@@ -214,6 +219,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         terminal_font_size_px: 13,
         dangerously_skip_permissions: true,
         confirm_close_session: true,
+        keep_alive_enabled: false,
     };
     let (preset2, colors2) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &expanded_settings)?;
@@ -356,6 +362,8 @@ fn settings_ambient_bar_snapshot_and_preset_ids_cover_all_presets_including_aqua
         ambient_preset: AmbientPreset::Aquarium,
         dangerously_skip_permissions: false,
         confirm_close_session: true,
+        keep_alive_enabled: true,
+        keep_alive_headline: "Active — Clamshell Mode supported (AC + external display)",
         session_override_count: 0,
         hosts: Vec::new(),
     };
