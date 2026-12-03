@@ -2,9 +2,9 @@
 use std::path::Path;
 
 #[cfg(test)]
-use code_buddy_core::{ArtifactError, ArtifactResolver};
+use code_buddy_core::{ArtifactError, ArtifactResolver, DiscoveredArtifactKind};
 use code_buddy_core::{
-    CoreError, DiscoveredArtifact, DiscoveredArtifactKind, HostId, ResolvedArtifact, ThemeColors,
+    CoreError, DiscoveredArtifact, DiscoveredArtifactTarget, HostId, ResolvedArtifact, ThemeColors,
     WebViewBounds,
 };
 use gpui::{AnyElement, Context, FontWeight, MouseButton, div, prelude::*, rgb};
@@ -15,18 +15,21 @@ use crate::artifact_server::materialize_sample_wasm_artifact;
 use crate::artifact_server::{ArtifactHotReloadHandle, ArtifactServer};
 use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
+use crate::remote_artifact::{RemoteArtifactError, remote_artifact_pull_display_path};
 
 /// Borrowed active-Session HTML artifacts and inline status banners passed into `render_artifact_tab_content`.
 #[derive(Clone, Copy)]
 pub(crate) struct ArtifactListProps<'a> {
     /// Auto-detected HTML artifacts for the currently active Session ordered newest-first.
     pub(crate) items: &'a [DiscoveredArtifact],
-    /// Local Host identifier used to style local vs. remote Host badges cleanly.
+    /// Local Host identifier used to format local vs. remote Host subtitles cleanly.
     pub(crate) local_host_id: &'a HostId,
     /// Optional non-blocking loading banner displayed while a remote SSH HTML artifact pull is in flight.
     pub(crate) loading_status: Option<&'a str>,
     /// Optional inline error banner displayed when a remote SSH pull or browser open fails.
     pub(crate) error_message: Option<&'a str>,
+    /// `true` when `error_message` originated from an unconfigured remote Host so the banner offers `"Configure"`.
+    pub(crate) show_configure_hosts: bool,
 }
 
 /// Headless Artifact host and loopback asset server manager retained for MCP commands and tests.
@@ -55,6 +58,8 @@ pub struct ArtifactPanelHost {
     revision: Option<u64>,
     /// Latest user-visible fetch, open, or MCP error banner shown in the Artifacts tab.
     error_message: Option<String>,
+    /// `true` when `error_message` came from `RemoteArtifactError::UnconfiguredHost` so the banner offers `"Configure"`.
+    show_configure_hosts: bool,
 }
 
 impl ArtifactPanelHost {
@@ -72,6 +77,7 @@ impl ArtifactPanelHost {
             webview_hidden: false,
             revision: None,
             error_message: None,
+            show_configure_hosts: false,
         }
     }
 
@@ -105,7 +111,7 @@ impl ArtifactPanelHost {
                 Ok(()) => self.webview_hidden = should_be_hidden,
                 Err(err) => {
                     let action = if visible { "show" } else { "hide" };
-                    self.error_message = Some(format!("failed to {action} WebView: {err}"));
+                    self.set_error(format!("failed to {action} WebView: {err}"));
                 }
             }
         }
@@ -153,14 +159,27 @@ impl ArtifactPanelHost {
         self.error_message.as_deref()
     }
 
-    /// Records an error message without mounting WebKit.
-    pub fn set_error(&mut self, message: impl Into<String>) {
-        self.error_message = Some(message.into());
+    /// Returns `true` when the current Artifacts error banner should show the `"Configure"` Hosts button.
+    pub const fn show_configure_hosts(&self) -> bool {
+        self.show_configure_hosts
     }
 
-    /// Clears any displayed Artifacts error banner without modifying WebKit state.
+    /// Records an error message without mounting WebKit, clearing any previous `"Configure"` action.
+    pub fn set_error(&mut self, message: impl Into<String>) {
+        self.error_message = Some(message.into());
+        self.show_configure_hosts = false;
+    }
+
+    /// Records a typed `RemoteArtifactError`, enabling `"Configure"` only for `UnconfiguredHost` (`#169`, `PROG-069`).
+    pub fn set_remote_error(&mut self, err: &RemoteArtifactError) {
+        self.error_message = Some(err.to_string());
+        self.show_configure_hosts = matches!(err, RemoteArtifactError::UnconfiguredHost { .. });
+    }
+
+    /// Clears any displayed Artifacts error banner and `"Configure"` action without modifying WebKit state.
     pub fn clear_error(&mut self) {
         self.error_message = None;
+        self.show_configure_hosts = false;
     }
 
     /// Returns a thread-safe hot-reload handle when a local/WASM loopback server is active.
@@ -211,7 +230,7 @@ impl ArtifactPanelHost {
             && let Err(err) = webview.load_url(&target_url)
         {
             let message = format!("failed to navigate artifact webview: {err}");
-            self.error_message = Some(message.clone());
+            self.set_error(message.clone());
             return Err(CoreError::backend("load artifact URL", message));
         }
 
@@ -226,7 +245,7 @@ impl ArtifactPanelHost {
         self.active_url = Some(target_url);
         self.failed_mount_url = None;
         self.revision = next_revision;
-        self.error_message = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -244,10 +263,10 @@ impl ArtifactPanelHost {
         };
         if let Err(err) = webview.reload() {
             let message = format!("failed to reload artifact webview: {err}");
-            self.error_message = Some(message.clone());
+            self.set_error(message.clone());
             return Err(CoreError::backend("reload artifact webview", message));
         }
-        self.error_message = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -256,12 +275,12 @@ impl ArtifactPanelHost {
         self.revision = Some(new_revision);
         if let Some(webview) = &self.webview {
             if let Err(err) = webview.reload() {
-                self.error_message = Some(format!("hot-reload failed: {err}"));
+                self.set_error(format!("hot-reload failed: {err}"));
             } else {
-                self.error_message = None;
+                self.clear_error();
             }
         } else {
-            self.error_message = None;
+            self.clear_error();
         }
     }
 
@@ -276,7 +295,7 @@ impl ArtifactPanelHost {
         self.failed_mount_url = None;
         self.webview_hidden = false;
         self.revision = None;
-        self.error_message = None;
+        self.clear_error();
     }
 }
 
@@ -297,6 +316,7 @@ pub(crate) fn render_artifact_tab_content(
 ) -> impl IntoElement {
     let loading_banner = list.loading_status.map(ToOwned::to_owned);
     let error_banner = list.error_message.map(ToOwned::to_owned);
+    let show_configure_hosts = list.show_configure_hosts;
     let has_status_banner = loading_banner.is_some() || error_banner.is_some();
 
     div()
@@ -342,9 +362,46 @@ pub(crate) fn render_artifact_tab_content(
                                 .py_1()
                                 .rounded_sm()
                                 .bg(rgb(colors.status_error))
-                                .text_xs()
-                                .text_color(rgb(colors.bg_window))
-                                .child(message),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(rgb(colors.bg_window))
+                                        .child(message),
+                                )
+                                .when(show_configure_hosts, |banner| {
+                                    banner.child(
+                                        div()
+                                            .id("artifact-error-configure-button")
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .bg(rgb(colors.bg_window))
+                                            .border_1()
+                                            .border_color(rgb(colors.border_subtle))
+                                            .hover(move |style| {
+                                                style.bg(rgb(colors.bg_surface_hover))
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(colors.text_primary))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |shell, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    shell.open_settings_window(cx);
+                                                }),
+                                            )
+                                            .child("Configure"),
+                                    )
+                                }),
                         )
                     }),
             )
@@ -412,18 +469,27 @@ fn render_discovered_items_scroll_region(
         .into_any_element()
 }
 
-/// Formats the host/source badge text and remote highlight flag for a discovered HTML artifact row.
-fn artifact_host_badge(item: &DiscoveredArtifact, local_host_id: &HostId) -> (String, bool) {
-    let is_remote = item.is_remote_file || &item.host_id != local_host_id;
-    let label = if is_remote {
-        item.host_id.as_str().to_string()
+/// Formats the subtle host/path metadata subtitle for a unified Artifact row (`#169`, `RULE-027`).
+fn artifact_row_subtitle(item: &DiscoveredArtifact, local_host_id: &HostId) -> String {
+    let host_label = if item.is_remote_file || &item.host_id != local_host_id {
+        item.host_id.as_str()
     } else {
-        "local".to_string()
+        "local"
     };
-    (label, is_remote)
+    match &item.target {
+        DiscoveredArtifactTarget::FilePath(path) => format!("{host_label} \u{00B7} {path}"),
+        DiscoveredArtifactTarget::RemotePull { .. } => {
+            let explicit_title = item
+                .is_explicit_artifact_block()
+                .then_some(item.title.as_str());
+            let store_path = remote_artifact_pull_display_path(explicit_title);
+            format!("{host_label} \u{00B7} {store_path}")
+        }
+        DiscoveredArtifactTarget::Url(url) => url.clone(),
+    }
 }
 
-/// Renders one clickable HTML artifact row with host/source badge, title, target path, and right-side Open in Browser (`↗`) button.
+/// Renders one unified clickable Artifact row with title, subtle host/path metadata, and right-side Open in Browser (`↗`) button.
 fn render_discovered_artifact_row(
     index: usize,
     item: &DiscoveredArtifact,
@@ -431,12 +497,7 @@ fn render_discovered_artifact_row(
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let (host_label, is_remote) = artifact_host_badge(item, local_host_id);
-    let source_badge = match item.kind {
-        DiscoveredArtifactKind::RemotePull => "SSH",
-        _ => "HTML",
-    };
-    let target_label = item.target.display_target();
+    let subtitle_label = artifact_row_subtitle(item, local_host_id);
     let title_label = item.title.clone();
     let item_for_row = item.clone();
     let item_for_button = item.clone();
@@ -472,59 +533,12 @@ fn render_discovered_artifact_row(
                 .gap_0p5()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
                         .min_w_0()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px_1()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(if is_remote {
-                                    rgb(colors.bg_surface_active)
-                                } else {
-                                    rgb(colors.bg_surface)
-                                })
-                                .border_1()
-                                .border_color(if is_remote {
-                                    rgb(colors.border_accent)
-                                } else {
-                                    rgb(colors.border_subtle)
-                                })
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if is_remote {
-                                    rgb(colors.text_primary)
-                                } else {
-                                    rgb(colors.text_secondary)
-                                })
-                                .child(host_label),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px_1()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(colors.bg_surface))
-                                .border_1()
-                                .border_color(rgb(colors.border_subtle))
-                                .text_xs()
-                                .text_color(rgb(colors.text_muted))
-                                .child(source_badge),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(colors.text_primary))
-                                .child(title_label),
-                        ),
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(colors.text_primary))
+                        .child(title_label),
                 )
                 .child(
                     div()
@@ -532,7 +546,7 @@ fn render_discovered_artifact_row(
                         .truncate()
                         .text_xs()
                         .text_color(rgb(colors.text_muted))
-                        .child(target_label),
+                        .child(subtitle_label),
                 ),
         )
         .child(
@@ -731,47 +745,14 @@ mod tests {
     }
 
     #[test]
-    fn host_badge_distinguishes_local_and_remote_html_artifacts() {
-        let local_host = HostId::new("local");
-        let local_item = DiscoveredArtifact {
-            dedup_key: "file:/home/user/report.html".into(),
-            session_id: SessionId::new(1),
-            host_id: HostId::new("local"),
-            is_remote_file: false,
-            kind: DiscoveredArtifactKind::Html,
-            source: DiscoveredArtifactSource::Text,
-            title: "report".into(),
-            target: DiscoveredArtifactTarget::FilePath("/home/user/report.html".into()),
-            last_seen_seq: 1,
-        };
-        assert_eq!(
-            artifact_host_badge(&local_item, &local_host),
-            ("local".into(), false)
-        );
-
-        let remote_item = DiscoveredArtifact {
-            dedup_key: "pull:devbox:q4-audit".into(),
-            session_id: SessionId::new(1),
-            host_id: HostId::new("devbox"),
-            is_remote_file: true,
-            kind: DiscoveredArtifactKind::RemotePull,
-            source: DiscoveredArtifactSource::ArtifactBlock,
-            title: "Q4 Audit".into(),
-            target: DiscoveredArtifactTarget::RemotePull {
-                host: "devbox".into(),
-            },
-            last_seen_seq: 2,
-        };
-        assert_eq!(
-            artifact_host_badge(&remote_item, &local_host),
-            ("devbox".into(), true)
-        );
-
+    fn host_error_set_and_clear_does_not_mount_webview() {
         let mut host = ArtifactPanelHost::new();
         host.set_error("transient error");
         assert_eq!(host.error_message(), Some("transient error"));
+        assert!(!host.show_configure_hosts());
         host.clear_error();
         assert_eq!(host.error_message(), None);
+        assert!(!host.show_configure_hosts());
         assert!(!host.is_webview_mounted());
     }
 
@@ -808,5 +789,110 @@ mod tests {
         );
         host.close();
         Ok(())
+    }
+
+    #[test]
+    fn unified_row_subtitle_and_unconfigured_host_error_action() {
+        let local_host = HostId::new("local");
+        let local_item = DiscoveredArtifact {
+            dedup_key: "file:/home/user/report.html".into(),
+            session_id: SessionId::new(1),
+            host_id: HostId::new("local"),
+            is_remote_file: false,
+            kind: DiscoveredArtifactKind::Html,
+            source: DiscoveredArtifactSource::Text,
+            title: "report".into(),
+            target: DiscoveredArtifactTarget::FilePath("/home/user/report.html".into()),
+            last_seen_seq: 1,
+        };
+        assert_eq!(
+            artifact_row_subtitle(&local_item, &local_host),
+            "local \u{00B7} /home/user/report.html"
+        );
+
+        let remote_file_item = DiscoveredArtifact {
+            dedup_key: "file:~/context/artifacts/code-buddy-audits.html".into(),
+            session_id: SessionId::new(1),
+            host_id: HostId::new("devbox"),
+            is_remote_file: true,
+            kind: DiscoveredArtifactKind::Html,
+            source: DiscoveredArtifactSource::ArtifactBlock,
+            title: "code-buddy \u{2014} Audits".into(),
+            target: DiscoveredArtifactTarget::FilePath(
+                "~/context/artifacts/code-buddy-audits.html".into(),
+            ),
+            last_seen_seq: 2,
+        };
+        assert_eq!(
+            artifact_row_subtitle(&remote_file_item, &local_host),
+            "devbox \u{00B7} ~/context/artifacts/code-buddy-audits.html"
+        );
+
+        let remote_pull_item = DiscoveredArtifact {
+            dedup_key: "pull:devbox-hostname:code-buddy-audits".into(),
+            session_id: SessionId::new(1),
+            host_id: HostId::new("devbox"),
+            is_remote_file: true,
+            kind: DiscoveredArtifactKind::RemotePull,
+            source: DiscoveredArtifactSource::ArtifactBlock,
+            title: "code-buddy \u{2014} Audits".into(),
+            target: DiscoveredArtifactTarget::RemotePull {
+                host: "devbox-hostname".into(),
+            },
+            last_seen_seq: 3,
+        };
+        assert_eq!(
+            artifact_row_subtitle(&remote_pull_item, &local_host),
+            "devbox \u{00B7} ~/context/artifacts/code-buddy-audits.html"
+        );
+
+        let untitled_remote_pull = DiscoveredArtifact {
+            dedup_key: "pull:devbox".into(),
+            session_id: SessionId::new(1),
+            host_id: HostId::new("devbox"),
+            is_remote_file: true,
+            kind: DiscoveredArtifactKind::RemotePull,
+            source: DiscoveredArtifactSource::Text,
+            title: "Remote artifact (devbox)".into(),
+            target: DiscoveredArtifactTarget::RemotePull {
+                host: "devbox".into(),
+            },
+            last_seen_seq: 4,
+        };
+        assert_eq!(
+            artifact_row_subtitle(&untitled_remote_pull, &local_host),
+            "devbox \u{00B7} ~/context/artifacts/latest.html"
+        );
+
+        let mut host = ArtifactPanelHost::new();
+        assert!(!host.show_configure_hosts());
+
+        let unconfigured = RemoteArtifactError::UnconfiguredHost {
+            host: "missing-box".into(),
+        };
+        host.set_remote_error(&unconfigured);
+        assert_eq!(
+            host.error_message(),
+            Some(unconfigured.to_string().as_str())
+        );
+        assert!(host.show_configure_hosts());
+
+        let not_found = RemoteArtifactError::RemoteNotFound {
+            host: "devbox".into(),
+            target: "devbox:~/context/artifacts/missing.html".into(),
+        };
+        host.set_remote_error(&not_found);
+        assert_eq!(host.error_message(), Some(not_found.to_string().as_str()));
+        assert!(!host.show_configure_hosts());
+
+        host.set_remote_error(&unconfigured);
+        assert!(host.show_configure_hosts());
+        host.set_error("plain local error");
+        assert!(!host.show_configure_hosts());
+
+        host.set_remote_error(&unconfigured);
+        host.clear_error();
+        assert_eq!(host.error_message(), None);
+        assert!(!host.show_configure_hosts());
     }
 }

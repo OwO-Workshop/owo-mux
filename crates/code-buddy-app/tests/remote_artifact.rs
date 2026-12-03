@@ -11,7 +11,7 @@ use code_buddy_app::remote_artifact::{
     RemoteArtifactError, RemoteArtifactFetchTracker, RemoteArtifactRequest,
     build_remote_artifact_fetch_command, build_remote_artifact_ssh_args,
     fetch_remote_artifact_with_executor, resolve_allowlisted_remote_host,
-    select_auto_open_candidate,
+    resolve_remote_artifact_request, select_auto_open_candidate,
 };
 use code_buddy_core::{
     ArtifactKind, DiscoveredArtifact, DiscoveredArtifactKind, DiscoveredArtifactSource,
@@ -673,5 +673,99 @@ fn remote_file_normalizes_home_env_vars_and_artifact_pull_resolves_symlinks_and_
     let root = cache.root_dir().to_path_buf();
     cache.cleanup();
     assert!(!root.exists());
+    Ok(())
+}
+
+#[test]
+fn remote_pull_falls_back_to_session_allowlisted_host_when_alias_is_unconfigured()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut configs = configured_hosts()?;
+    let prod = RemoteHostConfig::new(HostId::new("prod"), "Prod Box", "prod-ssh")?;
+    configs.insert(prod.id.clone(), prod);
+
+    let prod_request = RemoteArtifactRequest::ArtifactPull {
+        host: "prod".into(),
+        title: Some("Prod Report".into()),
+    };
+    let (primary_wins, primary_resolved) =
+        resolve_remote_artifact_request(&prod_request, Some("devbox"), &configs)?;
+    assert_eq!(primary_wins.id, HostId::new("prod"));
+    assert_eq!(primary_wins.ssh_alias, "prod-ssh");
+    assert_eq!(primary_resolved.requested_host(), "prod");
+
+    let unknown_request = RemoteArtifactRequest::ArtifactPull {
+        host: "unknown-box".into(),
+        title: Some("Unknown".into()),
+    };
+    assert_eq!(
+        resolve_remote_artifact_request(&unknown_request, Some("local"), &configs),
+        Err(RemoteArtifactError::UnconfiguredHost {
+            host: "unknown-box".into(),
+        })
+    );
+    assert_eq!(
+        resolve_remote_artifact_request(&unknown_request, None, &configs),
+        Err(RemoteArtifactError::UnconfiguredHost {
+            host: "unknown-box".into(),
+        })
+    );
+    for rejected in ["", "   ", "-oProxyCommand=id"] {
+        let bad_req = RemoteArtifactRequest::ArtifactPull {
+            host: rejected.into(),
+            title: Some("Rejected".into()),
+        };
+        assert_eq!(
+            resolve_remote_artifact_request(&bad_req, Some("devbox"), &configs),
+            Err(RemoteArtifactError::UnconfiguredHost {
+                host: rejected.into(),
+            })
+        );
+    }
+
+    let raw_request = RemoteArtifactRequest::ArtifactPull {
+        host: "devbox-hostname".into(),
+        title: Some("code-buddy \u{2014} Audits".into()),
+    };
+    let (resolved_cfg, resolved_request) =
+        resolve_remote_artifact_request(&raw_request, Some("devbox"), &configs)?;
+    assert_eq!(resolved_cfg.id, HostId::new("devbox"));
+    assert_eq!(resolved_cfg.ssh_alias, "devbox-ssh");
+    assert_eq!(
+        resolved_request,
+        RemoteArtifactRequest::ArtifactPull {
+            host: "devbox".into(),
+            title: Some("code-buddy \u{2014} Audits".into()),
+        }
+    );
+
+    let fake_home = TempDirGuard::new("fallback-pull-home")?;
+    let artifact_dir = fake_home.path.join("context/artifacts");
+    fs::create_dir_all(&artifact_dir)?;
+    fs::write(
+        artifact_dir.join("code-buddy-audits.html"),
+        b"<html><body>Audits Via Session Fallback</body></html>",
+    )?;
+
+    let cache = RemoteArtifactCache::new()?;
+    let run_remote_sh = local_sh_executor(fake_home.path.clone());
+    let fetched = fetch_remote_artifact_with_executor(
+        &resolved_request,
+        &configs,
+        &cache,
+        MAX_REMOTE_ARTIFACT_BYTES,
+        |cfg, ssh_args| {
+            assert_eq!(cfg.ssh_alias, "devbox-ssh");
+            assert!(ssh_args.contains(&"devbox-ssh".to_string()));
+            run_remote_sh(cfg, ssh_args)
+        },
+    )?;
+    assert_eq!(
+        fs::read_to_string(&fetched.local_path)?,
+        "<html><body>Audits Via Session Fallback</body></html>"
+    );
+    assert_eq!(
+        fetched.display_target,
+        "devbox:~/context/artifacts/code-buddy-audits.html"
+    );
     Ok(())
 }
