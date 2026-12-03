@@ -2234,7 +2234,6 @@ impl CockpitShell {
             ControlCommand::CancelTicketLauncher => {
                 let was_open = self.tickets.has_open_dispatch_launcher();
                 self.tickets.cancel_dispatch();
-        self.tickets.dismiss_runbook_popover();
                 let mut out = BTreeMap::new();
                 out.insert("open".into(), JsonValue::Bool(false));
                 out.insert("was_open".into(), JsonValue::Bool(was_open));
@@ -3282,6 +3281,7 @@ impl CockpitShell {
         self.sidebar_drag = None;
         self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
+        self.tickets.dismiss_runbook_popover();
         let initial_pack = active_builtin_icon_for_session(
             self.runtime.controller(),
             &self.buddies.controller,
@@ -3474,6 +3474,7 @@ impl CockpitShell {
                     self.ticket_detail_modal.zoom = ZoomModalState::Open;
                     self.sync_modal_webview_occlusion();
                 } else {
+                    self.tickets.dismiss_runbook_popover();
                     self.ticket_detail_modal.close_immediately();
                     self.sync_modal_webview_occlusion();
                     self.reschedule_deadline_timer(cx);
@@ -3644,9 +3645,9 @@ impl CockpitShell {
         self.close_confirm_modal = None;
         if self.kanban_modal.is_visible() {
             self.tickets.cancel_dispatch();
-            self.tickets.dismiss_runbook_popover();
             self.kanban_modal = ZoomModalState::Closed;
         }
+        self.tickets.dismiss_runbook_popover();
         self.ticket_detail_modal.close_immediately();
         self.sync_modal_webview_occlusion();
         if had_modal {
@@ -4575,7 +4576,6 @@ impl CockpitShell {
     /// Closes the Dispatch launcher and invalidates any in-flight worktree launch task.
     pub(crate) fn cancel_ticket_dispatch(&mut self, cx: &mut Context<Self>) {
         self.tickets.cancel_dispatch();
-        self.tickets.dismiss_runbook_popover();
         cx.notify();
     }
 
@@ -4899,7 +4899,6 @@ impl CockpitShell {
         {
             let ticket_id = plan.ticket_id.clone();
             self.tickets.cancel_dispatch();
-            self.tickets.dismiss_runbook_popover();
             if self.kanban_modal.is_interactive() {
                 self.focus_ticket_from_kanban(&ticket_id, window, cx);
             } else {
@@ -8064,21 +8063,37 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Toggles the anchored runbook step-progress popover for `record` when it carries a `runbook:*` label.
-    pub(crate) fn toggle_runbook_popover(
+    /// Toggles the anchored runbook step-progress popover for `ticket_id` when it resolves to a Ticket with a `runbook:*` label.
+    pub(crate) fn toggle_runbook_popover_by_id(
         &mut self,
-        record: TicketRecord,
+        ticket_id: &TicketId,
         anchor_x_px: f32,
         anchor_y_px: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(record) = self
+            .tickets
+            .records
+            .iter()
+            .find(|candidate| &candidate.id == ticket_id)
+            .or_else(|| {
+                self.ticket_detail_modal
+                    .resolve_record(&self.tickets.records)
+                    .filter(|candidate| &candidate.id == ticket_id)
+            })
+            .cloned()
+        else {
+            return;
+        };
+        self.sidebar_rename = None;
+        self.sidebar_drag = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
         self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
         self.tickets
-            .toggle_runbook_popover(record, anchor_x_px, anchor_y_px);
+            .toggle_runbook_popover(&record, anchor_x_px, anchor_y_px);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -8175,7 +8190,8 @@ impl CockpitShell {
                     return;
                 }
                 "enter"
-                    if !self.ticket_detail_modal.is_interactive()
+                    if !self.tickets.has_open_runbook_popover()
+                        && !self.ticket_detail_modal.is_interactive()
                         && self.tickets.has_open_dispatch_launcher() =>
                 {
                     self.confirm_ticket_dispatch(window, cx);
@@ -8224,7 +8240,6 @@ impl CockpitShell {
                 .is_panel_visible(PanelSlot::Tickets)
             {
                 self.tickets.cancel_dispatch();
-                self.tickets.dismiss_runbook_popover();
             }
         }
         self.ticket_detail_modal.close_immediately();
@@ -11583,7 +11598,7 @@ enum BuddyPickerKeyOutcome {
     PassThrough,
 }
 
-/// Routes keyboard input while a floating picker popover (`buddy_picker` or `#ambient-style-popover`) is open:
+/// Routes keyboard input while a floating picker popover (`buddy_picker`, `#ambient-style-popover`, or `runbook_popover`) is open:
 /// dismisses on unmodified `Escape`, lets `Cmd` shortcuts pass through, and consumes other keys so they never leak to a PTY (`RULE-027`).
 fn route_floating_picker_key(
     is_open: bool,

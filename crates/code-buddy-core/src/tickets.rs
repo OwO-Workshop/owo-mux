@@ -38,6 +38,21 @@ pub const NEEDS_INFO_LABEL: &str = "needs-info";
 /// Total number of canonical Ticket Runbook steps (`runbook:01-plan` through `runbook:13-human-review`).
 pub const RUNBOOK_TOTAL_STEPS: u8 = 13;
 
+/// ASCII case-insensitive prefix identifying Ticket Runbook step labels (`runbook:<NN>-<slug>`).
+const RUNBOOK_LABEL_PREFIX: &str = "runbook:";
+
+/// Maximum ASCII decimal digits accepted for a `u8` runbook step number (`1..=255`).
+const MAX_RUNBOOK_STEP_DIGITS: usize = 3;
+
+/// Maximum CommonMark ATX heading level (`#` through `######`) recognized while locating a Rollout/Runbook section.
+const MAX_MARKDOWN_HEADING_LEVEL: usize = 6;
+
+/// Minimum leading delimiter count (` ``` ` or `~~~`) opening a CommonMark fenced code block.
+const MIN_MARKDOWN_CODE_FENCE_LEN: usize = 3;
+
+/// ASCII case-insensitive `"step"` prefix accepted ahead of numbered checklist items (`Step 3: ...`).
+const CHECKLIST_STEP_PREFIX: &str = "step";
+
 /// Canonical fallback step names for `runbook:01` through `runbook:13` when a label omits its slug suffix.
 const RUNBOOK_CANONICAL_STEP_NAMES: [&str; 13] = [
     "Plan",
@@ -630,16 +645,7 @@ impl TicketRecord {
     ///
     /// Strictly returns `None` when the Ticket carries no valid `runbook:*` label.
     pub fn runbook_step_progress(&self) -> Option<RunbookStepProgress> {
-        let mut parsed = self
-            .labels
-            .iter()
-            .filter_map(|label| parse_runbook_step_label(label))
-            .max_by_key(|step| step.step_number)?;
-        let checklist = parse_runbook_rollout_checklist(&self.body);
-        if let Some(checklist_max) = checklist.iter().map(|item| item.step_number).max() {
-            parsed.total_steps = Some(checklist_max.max(parsed.step_number));
-        }
-        Some(parsed)
+        resolve_runbook_progress_and_checklist(self).map(|(progress, _)| progress)
     }
 
     /// Projects this record into the lightweight `Ticket` summary tracked by `CockpitController`.
@@ -2023,6 +2029,21 @@ pub struct RunbookProgressPopoverView {
     pub from_checklist: bool,
 }
 
+impl RunbookProgressPopoverView {
+    /// Returns normalized progress fraction matching the popover header summary:
+    /// checklist completion ratio when `from_checklist` is `true`, otherwise `progress.progress_fraction()`.
+    pub fn progress_fraction(&self) -> Option<f32> {
+        if self.from_checklist {
+            if self.steps.is_empty() {
+                return None;
+            }
+            Some(((self.completed_count as f32) / (self.steps.len() as f32)).clamp(0.0, 1.0))
+        } else {
+            self.progress.progress_fraction()
+        }
+    }
+}
+
 /// Sub-issue completion summary projected for the Ticket Detail status bar.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubIssueProgress {
@@ -2045,7 +2066,7 @@ pub struct TicketStatusBarView {
     pub active_blocker_count: u32,
     /// Sorted, deduplicated open upstream blocker issue numbers resolved against known open Tickets.
     pub open_blocker_numbers: Vec<u64>,
-    /// Optional parsed `runbook:01-*`..`runbook:13-*` progress step.
+    /// Optional parsed `runbook:<NN>-<slug>` progress step.
     pub runbook_step: Option<RunbookStepProgress>,
     /// Optional sub-issue completion progress when `record.sub_issue_total > 0`.
     pub sub_issues: Option<SubIssueProgress>,
@@ -2093,18 +2114,18 @@ fn format_runbook_step_slug(slug: &str, fallback: &str) -> String {
 /// step; custom step numbers or non-canonical slugs parse cleanly with `total_steps = None`.
 pub fn parse_runbook_step_label(label: &str) -> Option<RunbookStepProgress> {
     let trimmed = label.trim();
-    let prefix_len = "runbook:".len();
+    let prefix_len = RUNBOOK_LABEL_PREFIX.len();
     if trimmed.len() <= prefix_len
         || !trimmed
             .as_bytes()
             .get(..prefix_len)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"runbook:"))
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(RUNBOOK_LABEL_PREFIX.as_bytes()))
     {
         return None;
     }
     let after_prefix = &trimmed[prefix_len..];
     let digits_len = after_prefix.bytes().take_while(u8::is_ascii_digit).count();
-    if digits_len == 0 || digits_len > 3 {
+    if digits_len == 0 || digits_len > MAX_RUNBOOK_STEP_DIGITS {
         return None;
     }
     let step_number = after_prefix[..digits_len].parse::<u8>().ok()?;
@@ -2125,9 +2146,6 @@ pub fn parse_runbook_step_label(label: &str) -> Option<RunbookStepProgress> {
             return None;
         }
         let formatted = format_runbook_step_slug(slug, "");
-        if formatted.is_empty() {
-            return None;
-        }
         let matches_canonical =
             canonical_name.is_some_and(|canonical| formatted.eq_ignore_ascii_case(canonical));
         (formatted, matches_canonical)
@@ -2141,10 +2159,10 @@ pub fn parse_runbook_step_label(label: &str) -> Option<RunbookStepProgress> {
     })
 }
 
-/// Parses markdown heading level (`1..=6`) and cleaned heading text from a single trimmed line.
+/// Parses markdown heading level (`1..=MAX_MARKDOWN_HEADING_LEVEL`) and cleaned heading text from a trimmed line.
 fn parse_markdown_heading(line: &str) -> Option<(usize, &str)> {
     let hashes = line.bytes().take_while(|&byte| byte == b'#').count();
-    if hashes == 0 || hashes > 6 {
+    if hashes == 0 || hashes > MAX_MARKDOWN_HEADING_LEVEL {
         return None;
     }
     let after_hashes = &line[hashes..];
@@ -2171,26 +2189,56 @@ fn is_runbook_checklist_heading(heading_text: &str) -> bool {
         || lower.starts_with("runbook:")
 }
 
-/// Strips an optional leading step number (`"1. "`, `"03) "`, `"Step 3: "`, `"Step 3 - "`) from a checklist item label.
+/// Updates CommonMark fenced code block state (` ``` ` / `~~~`), ignoring inline single-line backtick spans
+/// and requiring matching fence delimiter and length to close.
+fn update_code_fence_state(trimmed: &str, active_fence: &mut Option<(u8, usize)>) -> bool {
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    if first != b'`' && first != b'~' {
+        return false;
+    }
+    let fence_len = trimmed.bytes().take_while(|&byte| byte == first).count();
+    if fence_len < MIN_MARKDOWN_CODE_FENCE_LEN {
+        return false;
+    }
+    let rest = &trimmed[fence_len..];
+    if let Some((open_byte, open_len)) = *active_fence {
+        if first == open_byte && fence_len >= open_len && rest.trim().is_empty() {
+            *active_fence = None;
+            return true;
+        }
+        return false;
+    }
+    if first == b'`' && rest.as_bytes().contains(&b'`') {
+        return false;
+    }
+    *active_fence = Some((first, fence_len));
+    true
+}
+
+/// Strips an optional leading step number (`"1. "`, `"03) "`, `"Step 3: "`, `"Step 3 - "`, `"3 — "`)
+/// from a checklist item label without misparsing hyphenated or decimal words like `"64-bit"` or `"1.5x"`.
 fn split_leading_step_number(text: &str) -> (Option<u8>, &str) {
     let trimmed = text.trim();
-    let candidate = if trimmed.len() > 5
+    let step_len = CHECKLIST_STEP_PREFIX.len();
+    let candidate = if trimmed.len() > step_len
         && trimmed
             .as_bytes()
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"step"))
+            .get(..step_len)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CHECKLIST_STEP_PREFIX.as_bytes()))
         && trimmed
             .as_bytes()
-            .get(4)
+            .get(step_len)
             .is_some_and(u8::is_ascii_whitespace)
     {
-        trimmed[5..].trim_start()
+        trimmed[step_len + 1..].trim_start()
     } else {
         trimmed
     };
 
     let digits_len = candidate.bytes().take_while(u8::is_ascii_digit).count();
-    if digits_len == 0 || digits_len > 3 {
+    if digits_len == 0 || digits_len > MAX_RUNBOOK_STEP_DIGITS {
         return (None, trimmed);
     }
     let Ok(parsed_number) = candidate[..digits_len].parse::<u8>() else {
@@ -2200,20 +2248,37 @@ fn split_leading_step_number(text: &str) -> (Option<u8>, &str) {
         return (None, trimmed);
     }
     let after_digits = &candidate[digits_len..];
-    let rest = after_digits
+    let after_delimiter = after_digits
         .strip_prefix('.')
         .or_else(|| after_digits.strip_prefix(')'))
         .or_else(|| after_digits.strip_prefix(':'))
-        .or_else(|| after_digits.strip_prefix('-'))
-        .map(str::trim_start);
+        .or_else(|| {
+            let trimmed_sep = after_digits.trim_start();
+            trimmed_sep
+                .strip_prefix(':')
+                .or_else(|| trimmed_sep.strip_prefix('-'))
+                .or_else(|| trimmed_sep.strip_prefix('–'))
+                .or_else(|| trimmed_sep.strip_prefix('—'))
+        });
 
-    match rest {
-        Some(label) if !label.is_empty() => (Some(parsed_number), label),
-        _ => (None, trimmed),
+    let Some(after_delim) = after_delimiter else {
+        return (None, trimmed);
+    };
+    let Some(first_after_delim) = after_delim.chars().next() else {
+        return (None, trimmed);
+    };
+    if !first_after_delim.is_whitespace() {
+        return (None, trimmed);
+    }
+    let label = after_delim.trim_start();
+    if label.is_empty() {
+        (None, trimmed)
+    } else {
+        (Some(parsed_number), label)
     }
 }
 
-/// Parses one markdown task list line (`- [x] ...`, `- [ ] ...`, `- [-] ...`, or `* [...] ...`).
+/// Parses one top-level markdown task list line (`- [x] ...`, `- [ ] ...`, `- [-] ...`, or `* [...] ...`).
 fn parse_checklist_item_line(line: &str, fallback_step_number: u8) -> Option<RunbookPopoverStep> {
     let after_bullet = line
         .strip_prefix("- ")
@@ -2241,33 +2306,26 @@ fn parse_checklist_item_line(line: &str, fallback_step_number: u8) -> Option<Run
         return None;
     }
     let (explicit_number, label_slice) = split_leading_step_number(&cleaned);
-    let label = if label_slice.is_empty() {
-        cleaned
-    } else {
-        label_slice.to_string()
-    };
     Some(RunbookPopoverStep {
         step_number: explicit_number.unwrap_or(fallback_step_number),
-        label,
+        label: label_slice.to_string(),
         status,
     })
 }
 
-/// Extracts markdown task checklist items under a `Rollout` or `Runbook` heading in a Ticket body,
-/// ignoring unrelated checkboxes outside that section and fenced code blocks.
+/// Extracts top-level markdown task checklist items under a `Rollout` or `Runbook` heading in a Ticket body,
+/// ignoring indented nested sub-tasks, unrelated checkboxes outside that section, and fenced code blocks.
+///
+/// Deliberately clamps sequential fallback step indices at `u8::MAX` via `saturating_add` (`PROG-072`).
 pub fn parse_runbook_rollout_checklist(body: &str) -> Vec<RunbookPopoverStep> {
     let mut items = Vec::new();
     let mut active_heading_level: Option<usize> = None;
-    let mut in_code_fence = false;
+    let mut active_code_fence: Option<(u8, usize)> = None;
     let mut next_fallback_number: u8 = 1;
 
     for raw_line in body.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_code_fence = !in_code_fence;
-            continue;
-        }
-        if in_code_fence {
+        if update_code_fence_state(trimmed, &mut active_code_fence) || active_code_fence.is_some() {
             continue;
         }
         if let Some((level, heading_text)) = parse_markdown_heading(trimmed) {
@@ -2287,8 +2345,11 @@ pub fn parse_runbook_rollout_checklist(body: &str) -> Vec<RunbookPopoverStep> {
         if active_heading_level.is_none() || items.len() >= usize::from(u8::MAX) {
             continue;
         }
+        if raw_line.starts_with('\t') || raw_line.starts_with("  ") {
+            continue;
+        }
         if let Some(item) = parse_checklist_item_line(trimmed, next_fallback_number) {
-            next_fallback_number = item.step_number.saturating_add(1).max(1);
+            next_fallback_number = item.step_number.saturating_add(1);
             items.push(item);
         }
     }
@@ -2296,31 +2357,40 @@ pub fn parse_runbook_rollout_checklist(body: &str) -> Vec<RunbookPopoverStep> {
     items
 }
 
+/// Shared single source of truth resolving a Ticket's highest-numbered `runbook:*` label and optional
+/// Rollout/Runbook checklist with reconciled `total_steps` (`RULE-027`).
+///
+/// Deterministically breaks same-step label ties in favor of canonical 13-step labels.
+fn resolve_runbook_progress_and_checklist(
+    record: &TicketRecord,
+) -> Option<(RunbookStepProgress, Vec<RunbookPopoverStep>)> {
+    let mut progress = record
+        .labels
+        .iter()
+        .filter_map(|label| parse_runbook_step_label(label))
+        .max_by_key(|step| (step.step_number, step.total_steps.is_some()))?;
+
+    let checklist = parse_runbook_rollout_checklist(&record.body);
+    if let Some(checklist_max) = checklist.iter().map(|item| item.step_number).max() {
+        progress.total_steps = Some(checklist_max.max(progress.step_number));
+    }
+
+    Some((progress, checklist))
+}
+
 /// Projects `record` into a `RunbookProgressPopoverView` when it carries a valid `runbook:*` label,
 /// strictly returning `None` when no `runbook:*` label is present (`RULE-027`).
 pub fn project_runbook_progress_popover(
     record: &TicketRecord,
 ) -> Option<RunbookProgressPopoverView> {
-    let mut progress = record
-        .labels
-        .iter()
-        .filter_map(|label| parse_runbook_step_label(label))
-        .max_by_key(|step| step.step_number)?;
+    let (progress, checklist) = resolve_runbook_progress_and_checklist(record)?;
 
-    let checklist = parse_runbook_rollout_checklist(&record.body);
     let (steps, from_checklist) = if !checklist.is_empty() {
-        let checklist_max = checklist
-            .iter()
-            .map(|item| item.step_number)
-            .max()
-            .unwrap_or(0);
-        progress.total_steps = Some(checklist_max.max(progress.step_number));
-
         let mut has_current = false;
         let mut mapped: Vec<RunbookPopoverStep> = checklist
             .into_iter()
             .map(|mut item| {
-                if item.step_number == progress.step_number {
+                if !has_current && item.step_number == progress.step_number {
                     item.status = RunbookStepStatus::Current;
                     has_current = true;
                 }

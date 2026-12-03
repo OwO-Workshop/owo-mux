@@ -1802,6 +1802,56 @@ fn runbook_progress_and_popover_are_opt_in_and_infer_rollout_checklists() -> Res
     assert_eq!(custom_view.steps[14].step_number, 15);
     assert_eq!(custom_view.steps[14].label, "Release");
     assert_eq!(custom_view.steps[14].status, RunbookStepStatus::Current);
+    assert_eq!(custom_view.progress_fraction(), None);
+
+    assert_eq!(checklist_view.progress_fraction(), Some(2.0 / 5.0));
+
+    let mut edge_case_ticket = sample_ticket(&repo, 204, "Checklist edge cases");
+    edge_case_ticket.labels = vec![
+        "runbook:03-implement".to_string(),
+        "runbook:03-wip".to_string(),
+    ];
+    edge_case_ticket.body = concat!(
+        "Run ```cargo test``` before merging.\n",
+        "```markdown\n",
+        "~~~\n",
+        "## Rollout\n",
+        "- [x] 99. Fake item inside code fence\n",
+        "```\n",
+        "## Rollout\n",
+        "- [x] Step 1 - Plan\n",
+        "  - [x] Nested sub-task ignored\n",
+        "- [x] 64-bit binary smoke test\n",
+        "- [ ] Step 3 - Implement\n",
+        "- [ ] 1.5x scaling verification\n",
+        "- [ ] 3 — Duplicate step 3 stays remaining\n",
+    )
+    .to_string();
+
+    let edge_view = project_runbook_progress_popover(&edge_case_ticket)
+        .ok_or_else(|| CoreError::backend("test", "expected edge-case popover view"))?;
+    assert_eq!(edge_view.progress.raw_label, "runbook:03-implement");
+    assert_eq!(edge_view.steps.len(), 5);
+    assert_eq!(edge_view.steps[0].step_number, 1);
+    assert_eq!(edge_view.steps[0].label, "Plan");
+    assert_eq!(edge_view.steps[1].step_number, 2);
+    assert_eq!(edge_view.steps[1].label, "64-bit binary smoke test");
+    assert_eq!(edge_view.steps[2].step_number, 3);
+    assert_eq!(edge_view.steps[2].label, "Implement");
+    assert_eq!(edge_view.steps[2].status, RunbookStepStatus::Current);
+    assert_eq!(edge_view.steps[3].step_number, 4);
+    assert_eq!(edge_view.steps[3].label, "1.5x scaling verification");
+    assert_eq!(edge_view.steps[4].step_number, 3);
+    assert_eq!(edge_view.steps[4].label, "Duplicate step 3 stays remaining");
+    assert_eq!(edge_view.steps[4].status, RunbookStepStatus::Remaining);
+    assert_eq!(
+        edge_view
+            .steps
+            .iter()
+            .filter(|s| s.status == RunbookStepStatus::Current)
+            .count(),
+        1
+    );
     Ok(())
 }
 

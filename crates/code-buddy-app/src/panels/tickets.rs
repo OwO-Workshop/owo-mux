@@ -5,11 +5,11 @@ use code_buddy_core::{
     CockpitController, ContextUsageLevel, DispatchPlan, DispatchRequest, GroupedTicket,
     GroupedTickets, HostId, HostKind, KanbanBoardColumns, KanbanTicket, NEEDS_INFO_LABEL,
     NEEDS_TRIAGE_LABEL, READY_FOR_AGENT_LABEL, READY_FOR_HUMAN_LABEL, RelativeSyncAgeBucket,
-    RepoSlug, RunbookStepProgress, RunbookStepStatus, Session, SessionId, SessionStatus,
-    TICKET_SPINNER_FRAME_DURATION_MS, ThemeColors, TicketFilter, TicketId, TicketRecord,
-    TicketSource, TicketStageTone, TicketSyncPhase, TicketsConfig, TicketsStatusBarInput,
-    TicketsStatusTone, group_tickets, is_safe_openable_url, merge_watched_repos,
-    parse_runbook_step_label, plan_worktree_dispatch, project_kanban_columns,
+    RepoSlug, RunbookProgressPopoverView, RunbookStepProgress, RunbookStepStatus, Session,
+    SessionId, SessionStatus, TICKET_SPINNER_FRAME_DURATION_MS, ThemeColors, TicketFilter,
+    TicketId, TicketRecord, TicketSource, TicketStageTone, TicketSyncPhase, TicketsConfig,
+    TicketsStatusBarInput, TicketsStatusTone, group_tickets, is_safe_openable_url,
+    merge_watched_repos, parse_runbook_step_label, plan_worktree_dispatch, project_kanban_columns,
     project_runbook_progress_popover, project_ticket_status_bar, project_tickets_status_bar,
     relative_sync_age_bucket,
 };
@@ -626,19 +626,19 @@ pub(crate) struct RunbookPopoverViewport {
 
 /// Clamped window-relative layout bounds for the clickable runbook step-progress popover.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct RunbookPopoverAnchor {
+struct RunbookPopoverAnchor {
     /// Horizontal offset from the window's left edge in logical pixels.
-    pub(crate) left_px: f32,
+    left_px: f32,
     /// Vertical offset from the window's top edge in logical pixels.
-    pub(crate) top_px: f32,
+    top_px: f32,
     /// Rendered popover width in logical pixels, shrunk on narrow viewports.
-    pub(crate) width_px: f32,
+    width_px: f32,
     /// Maximum rendered height in logical pixels so long step lists scroll internally without clipping.
-    pub(crate) max_height_px: f32,
+    max_height_px: f32,
 }
 
 /// Computes non-clipping window-relative bounds for the clickable runbook step-progress popover near `(anchor_x_px, anchor_y_px)`.
-pub(crate) fn compute_runbook_popover_anchor(
+fn compute_runbook_popover_anchor(
     anchor_x_px: f32,
     anchor_y_px: f32,
     viewport: RunbookPopoverViewport,
@@ -677,10 +677,7 @@ pub(crate) fn compute_runbook_popover_anchor(
             effective_top_margin
         };
         let top_px = preferred_top.clamp(effective_top_margin, max_top_px);
-        let max_height_px = RUNBOOK_POPOVER_MAX_HEIGHT_PX
-            .min((safe_h - top_px - margin).max(1.0))
-            .max(1.0);
-        (top_px, max_height_px)
+        (top_px, clamped_height.max(1.0))
     } else {
         (
             effective_top_margin,
@@ -697,26 +694,21 @@ pub(crate) fn compute_runbook_popover_anchor(
 }
 
 /// Transient UI state for the clickable runbook step-progress popover anchored near the clicked pill.
+///
+/// Stores the pre-projected `RunbookProgressPopoverView` so 120 Hz renders never re-parse Ticket markdown
+/// bodies and background syncs that remove `runbook:*` labels prune the popover immediately.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RunbookPopoverState {
     /// Canonical Ticket identifier whose runbook step progress is open.
     pub(crate) ticket_id: TicketId,
-    /// Fallback Ticket snapshot if a background sync temporarily removes the Ticket while open.
-    pub(crate) fallback_record: TicketRecord,
+    /// Issue number displayed in the popover header.
+    pub(crate) ticket_number: u64,
+    /// Pre-projected popover view model refreshed whenever `TicketsPanelState::rebuild_grouped` runs.
+    pub(crate) cached_view: RunbookProgressPopoverView,
     /// Window-relative horizontal click coordinate in logical pixels.
     pub(crate) anchor_x_px: f32,
     /// Window-relative vertical click coordinate in logical pixels.
     pub(crate) anchor_y_px: f32,
-}
-
-impl RunbookPopoverState {
-    /// Resolves the live `TicketRecord` from `records` by `ticket_id`, falling back to `fallback_record`.
-    pub(crate) fn resolve_record<'a>(&'a self, records: &'a [TicketRecord]) -> &'a TicketRecord {
-        records
-            .iter()
-            .find(|candidate| candidate.id == self.ticket_id)
-            .unwrap_or(&self.fallback_record)
-    }
 }
 
 /// Active pre-filled state of the Enter-to-go worktree Dispatch launcher.
@@ -841,6 +833,8 @@ pub(crate) struct TicketsPanelState {
     pub records: Vec<TicketRecord>,
     /// Cached grouped view rebuilt only when tickets, filter, `current_repo`, or Session links change.
     pub cached_grouped: GroupedTickets,
+    /// Cached parsed `RunbookStepProgress` per Ticket id rebuilt alongside `cached_grouped` so 120 Hz renders never re-scan markdown bodies.
+    cached_runbook_steps: HashMap<TicketId, RunbookStepProgress>,
     /// Wrapping monotonic generation bumped on `rebuild_grouped` to invalidate `cached_kanban`.
     records_generation: u64,
     /// Cached 4-column Kanban projection reused across 120 Hz zoom frames and background PTY repaints.
@@ -900,6 +894,7 @@ impl TicketsPanelState {
             filter: TicketFilter::CurrentRepo,
             records: Vec::new(),
             cached_grouped: GroupedTickets::default(),
+            cached_runbook_steps: HashMap::new(),
             records_generation: 0,
             cached_kanban: KanbanBoardColumns::default(),
             cached_kanban_key: None,
@@ -1044,14 +1039,14 @@ impl TicketsPanelState {
     /// clicked again for the same Ticket, and returns `true` when the popover is open afterward.
     pub(crate) fn toggle_runbook_popover(
         &mut self,
-        record: TicketRecord,
+        record: &TicketRecord,
         anchor_x_px: f32,
         anchor_y_px: f32,
     ) -> bool {
-        if record.runbook_step_progress().is_none() {
+        let Some(cached_view) = project_runbook_progress_popover(record) else {
             self.runbook_popover = None;
             return false;
-        }
+        };
         if self
             .runbook_popover
             .as_ref()
@@ -1062,11 +1057,34 @@ impl TicketsPanelState {
         }
         self.runbook_popover = Some(RunbookPopoverState {
             ticket_id: record.id.clone(),
-            fallback_record: record,
+            ticket_number: record.number,
+            cached_view,
             anchor_x_px,
             anchor_y_px,
         });
         true
+    }
+
+    /// Refreshes the open runbook popover against updated `self.records`, pruning it immediately if a sync removed its `runbook:*` label.
+    fn sync_runbook_popover_with_records(&mut self) {
+        let Some(popover) = self.runbook_popover.as_mut() else {
+            return;
+        };
+        if let Some(live_record) = self
+            .records
+            .iter()
+            .find(|candidate| candidate.id == popover.ticket_id)
+        {
+            match project_runbook_progress_popover(live_record) {
+                Some(updated_view) => {
+                    popover.ticket_number = live_record.number;
+                    popover.cached_view = updated_view;
+                }
+                None => {
+                    self.runbook_popover = None;
+                }
+            }
+        }
     }
 
     /// Dismisses any open runbook step-progress popover, returning `true` if one was open.
@@ -1119,7 +1137,8 @@ impl TicketsPanelState {
         }
     }
 
-    /// Rebuilds the cached Frontier / Active / Blocked sections so 120 Hz renders stay allocation-free.
+    /// Rebuilds the cached Frontier / Active / Blocked sections, per-Ticket runbook pill cache,
+    /// and live runbook popover state so 120 Hz renders stay allocation-free.
     pub(crate) fn rebuild_grouped(&mut self, controller: &CockpitController) {
         let linked = controller.linked_sessions_by_ticket();
         let effective_filter = self.effective_filter();
@@ -1129,7 +1148,35 @@ impl TicketsPanelState {
             effective_filter,
             self.current_repo.as_ref(),
         );
+        self.cached_runbook_steps.clear();
+        for record in &self.records {
+            if let Some(progress) = record.runbook_step_progress() {
+                self.cached_runbook_steps
+                    .insert(record.id.clone(), progress);
+            }
+        }
+        self.sync_runbook_popover_with_records();
         self.records_generation = self.records_generation.wrapping_add(1);
+    }
+
+    /// Returns the cached 4-column Kanban projection alongside read-only borrows of the runbook pill cache
+    /// and open popover Ticket id so callers avoid cloning while holding the projection borrow.
+    fn kanban_columns_with_runbook_state(
+        &mut self,
+        controller: &CockpitController,
+    ) -> (
+        &KanbanBoardColumns,
+        &HashMap<TicketId, RunbookStepProgress>,
+        Option<&TicketId>,
+    ) {
+        let _ = self.kanban_columns(controller);
+        (
+            &self.cached_kanban,
+            &self.cached_runbook_steps,
+            self.runbook_popover
+                .as_ref()
+                .map(|popover| &popover.ticket_id),
+        )
     }
 
     /// Returns the cached 4-column Kanban projection, rebuilding only when Tickets, scope, links, or a linked Session's live status changed.
@@ -1313,6 +1360,7 @@ pub(crate) fn render_tickets_tab_content(
                     accent_color: colors.status_running,
                     show_repo_badge,
                     kind: SectionKind::Frontier,
+                    cached_runbook_steps: &state.cached_runbook_steps,
                     active_runbook_ticket_id,
                     colors,
                 },
@@ -1326,6 +1374,7 @@ pub(crate) fn render_tickets_tab_content(
                     accent_color: colors.border_accent,
                     show_repo_badge,
                     kind: SectionKind::Active,
+                    cached_runbook_steps: &state.cached_runbook_steps,
                     active_runbook_ticket_id,
                     colors,
                 },
@@ -1339,6 +1388,7 @@ pub(crate) fn render_tickets_tab_content(
                     accent_color: colors.status_attention,
                     show_repo_badge,
                     kind: SectionKind::Blocked,
+                    cached_runbook_steps: &state.cached_runbook_steps,
                     active_runbook_ticket_id,
                     colors,
                 },
@@ -1718,6 +1768,8 @@ struct SectionDisplay<'a> {
     show_repo_badge: bool,
     /// Grouping bucket controlling row border accent and section-specific badges.
     kind: SectionKind,
+    /// Pre-parsed `RunbookStepProgress` cache keyed by `TicketId`.
+    cached_runbook_steps: &'a HashMap<TicketId, RunbookStepProgress>,
     /// Currently open runbook step-progress popover Ticket id, if any, for active pill styling.
     active_runbook_ticket_id: Option<&'a TicketId>,
     /// Active theme palette for borders, surfaces, and text.
@@ -1726,26 +1778,25 @@ struct SectionDisplay<'a> {
 
 /// Renders the shared opt-in clickable runbook step pill (`Step 3/13 · Implement` or `Step N · <name>`)
 /// across Drawer rows, Kanban tiles, and the Ticket Detail modal (`RULE-027`).
-#[allow(clippy::too_many_arguments)]
 fn render_runbook_step_pill(
     id_prefix: &'static str,
-    record: &TicketRecord,
+    ticket_id: &TicketId,
     runbook: &RunbookStepProgress,
     is_active: bool,
     interactive: bool,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    let record_for_click = record.clone();
     let pill_label = runbook.pill_label();
-    let tooltip_copy = format!("{} — click for step progress", runbook.raw_label);
 
     div()
         .id(SharedString::from(format!(
             "{id_prefix}-{}",
-            record.id.as_str()
+            ticket_id.as_str()
         )))
-        .flex_shrink_0()
+        .min_w_0()
+        .max_w_full()
+        .truncate()
         .px_1p5()
         .py_0p5()
         .rounded_full()
@@ -1759,22 +1810,25 @@ fn render_runbook_step_pill(
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(colors.border_accent))
-        .hover(|style| style.bg(rgb(colors.bg_surface_active)))
-        .tooltip(simple_tooltip_builder(tooltip_copy, colors))
         .when(interactive, |pill| {
-            pill.cursor_pointer().on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    shell.toggle_runbook_popover(
-                        record_for_click.clone(),
-                        f32::from(event.position.x),
-                        f32::from(event.position.y),
-                        window,
-                        cx,
-                    );
-                }),
-            )
+            let click_ticket_id = ticket_id.clone();
+            let tooltip_copy = format!("{} — click for step progress", runbook.raw_label);
+            pill.cursor_pointer()
+                .hover(|style| style.bg(rgb(colors.bg_surface_active)))
+                .tooltip(simple_tooltip_builder(tooltip_copy, colors))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        shell.toggle_runbook_popover_by_id(
+                            &click_ticket_id,
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
         })
         .child(pill_label)
 }
@@ -1791,6 +1845,7 @@ fn render_section(
         accent_color,
         show_repo_badge,
         kind,
+        cached_runbook_steps,
         active_runbook_ticket_id,
         colors,
     } = display;
@@ -1839,6 +1894,7 @@ fn render_section(
             controller,
             show_repo_badge,
             kind,
+            cached_runbook_steps.get(&ticket.record.id),
             active_runbook_ticket_id,
             colors,
             cx,
@@ -1849,11 +1905,13 @@ fn render_section(
 }
 
 /// Renders one Ticket row with issue number, badges, optional clickable runbook step pill, title, click-to-open Ticket Detail modal, and linked-Session `Focus` button.
+#[allow(clippy::too_many_arguments)]
 fn render_ticket_row(
     ticket: &GroupedTicket,
     controller: &CockpitController,
     show_repo_badge: bool,
     kind: SectionKind,
+    runbook_step: Option<&RunbookStepProgress>,
     active_runbook_ticket_id: Option<&TicketId>,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
@@ -1932,11 +1990,11 @@ fn render_ticket_row(
         );
     }
 
-    if let Some(runbook) = record.runbook_step_progress() {
+    if let Some(runbook) = runbook_step {
         meta_row = meta_row.child(render_runbook_step_pill(
             "drawer-runbook-pill",
-            record,
-            &runbook,
+            &record.id,
+            runbook,
             active_runbook_ticket_id == Some(&record.id),
             true,
             colors,
@@ -2314,6 +2372,8 @@ struct KanbanColumnDisplay<'a> {
     colors: ThemeColors,
     /// Pre-resolved live Buddy sprites keyed by `SessionId`.
     buddy_sprites: &'a HashMap<SessionId, ImageSource>,
+    /// Pre-parsed `RunbookStepProgress` cache keyed by `TicketId`.
+    cached_runbook_steps: &'a HashMap<TicketId, RunbookStepProgress>,
     /// Currently open runbook step-progress popover Ticket id, if any, for active pill styling.
     active_runbook_ticket_id: Option<&'a TicketId>,
 }
@@ -2415,8 +2475,8 @@ pub(crate) fn render_tickets_kanban_modal(
         has_top_banners = true;
     }
 
-    let active_runbook_ticket_id = state.active_runbook_popover_ticket_id().cloned();
-    let columns = state.kanban_columns(controller);
+    let (columns, cached_runbook_steps, active_runbook_ticket_id) =
+        state.kanban_columns_with_runbook_state(controller);
     let total_count = columns.total_count();
 
     let header = div()
@@ -2582,7 +2642,8 @@ pub(crate) fn render_tickets_kanban_modal(
                 show_repo_badge,
                 colors,
                 buddy_sprites: &buddy_sprites,
-                active_runbook_ticket_id: active_runbook_ticket_id.as_ref(),
+                cached_runbook_steps,
+                active_runbook_ticket_id,
             },
             &columns.frontier,
             controller,
@@ -2598,7 +2659,8 @@ pub(crate) fn render_tickets_kanban_modal(
                 show_repo_badge,
                 colors,
                 buddy_sprites: &buddy_sprites,
-                active_runbook_ticket_id: active_runbook_ticket_id.as_ref(),
+                cached_runbook_steps,
+                active_runbook_ticket_id,
             },
             &columns.active,
             controller,
@@ -2614,7 +2676,8 @@ pub(crate) fn render_tickets_kanban_modal(
                 show_repo_badge,
                 colors,
                 buddy_sprites: &buddy_sprites,
-                active_runbook_ticket_id: active_runbook_ticket_id.as_ref(),
+                cached_runbook_steps,
+                active_runbook_ticket_id,
             },
             &columns.needs_human,
             controller,
@@ -2630,7 +2693,8 @@ pub(crate) fn render_tickets_kanban_modal(
                 show_repo_badge,
                 colors,
                 buddy_sprites: &buddy_sprites,
-                active_runbook_ticket_id: active_runbook_ticket_id.as_ref(),
+                cached_runbook_steps,
+                active_runbook_ticket_id,
             },
             &columns.blocked,
             controller,
@@ -2749,10 +2813,7 @@ fn render_kanban_column(
                 ticket,
                 linked_session,
                 sprite,
-                display.interactive,
-                display.show_repo_badge,
-                display.active_runbook_ticket_id,
-                colors,
+                &display,
                 cx,
             ));
         }
@@ -2911,17 +2972,16 @@ fn render_linked_session_summary(
 
 /// Renders one Kanban Ticket tile with metadata badges, optional clickable runbook step pill,
 /// live linked-Session Buddy/telemetry row, upstream `#n` blocker chips, and `Focus` / safe `GitHub ↗` action buttons.
-#[allow(clippy::too_many_arguments)]
 fn render_kanban_ticket(
     ticket: &KanbanTicket,
     linked_session: Option<&Session>,
     buddy_sprite: Option<ImageSource>,
-    interactive: bool,
-    show_repo_badge: bool,
-    active_runbook_ticket_id: Option<&TicketId>,
-    colors: ThemeColors,
+    display: &KanbanColumnDisplay<'_>,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
+    let interactive = display.interactive;
+    let show_repo_badge = display.show_repo_badge;
+    let colors = display.colors;
     let record = &ticket.grouped.record;
     let ticket_id = record.id.clone();
 
@@ -2998,12 +3058,12 @@ fn render_kanban_ticket(
         );
     }
 
-    if let Some(runbook) = record.runbook_step_progress() {
+    if let Some(runbook) = display.cached_runbook_steps.get(&record.id) {
         meta_row = meta_row.child(render_runbook_step_pill(
             "kanban-runbook-pill",
-            record,
-            &runbook,
-            active_runbook_ticket_id == Some(&record.id),
+            &record.id,
+            runbook,
+            display.active_runbook_ticket_id == Some(&record.id),
             interactive,
             colors,
             cx,
@@ -3467,7 +3527,7 @@ pub(crate) fn render_ticket_detail_modal(
                         .gap_2()
                         .child(render_runbook_step_pill(
                             "detail-runbook-pill",
-                            record,
+                            &record.id,
                             runbook,
                             active_runbook_popover,
                             interactive,
@@ -3855,10 +3915,9 @@ pub(crate) fn render_runbook_step_popover(
     cx: &mut Context<CockpitShell>,
 ) -> Option<impl IntoElement + use<>> {
     let popover = state.runbook_popover.as_ref()?;
-    let record = popover.resolve_record(&state.records);
-    let view = project_runbook_progress_popover(record)?;
+    let view = &popover.cached_view;
     let anchor = compute_runbook_popover_anchor(popover.anchor_x_px, popover.anchor_y_px, viewport);
-    let progress_fraction = view.progress.progress_fraction();
+    let progress_fraction = view.progress_fraction();
 
     let summary_text = if view.from_checklist {
         format!(
@@ -4022,7 +4081,7 @@ pub(crate) fn render_runbook_step_popover(
                                 .text_color(rgb(colors.text_primary))
                                 .child(format!(
                                     "#{} · {}",
-                                    record.number,
+                                    popover.ticket_number,
                                     view.progress.pill_label()
                                 )),
                         )
@@ -4718,11 +4777,12 @@ mod tests {
     }
 
     #[test]
-    fn runbook_popover_state_toggles_switches_refuses_unlabeled_and_clamps_anchor()
+    fn runbook_popover_state_toggles_switches_refuses_unlabeled_prunes_and_clamps_anchor()
     -> Result<(), CoreError> {
         use super::{RunbookPopoverViewport, compute_runbook_popover_anchor};
-        use code_buddy_core::TicketRecord;
+        use code_buddy_core::{CockpitController, Host, TicketRecord};
 
+        let controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
         let repo = RepoSlug::parse("OwO-Workshop/owo-mux")?;
         let plain_ticket = TicketRecord {
             id: repo.ticket_id(166),
@@ -4758,10 +4818,21 @@ mod tests {
         assert!(!state.has_open_runbook_popover());
         assert_eq!(state.active_runbook_popover_ticket_id(), None);
 
-        assert!(!state.toggle_runbook_popover(plain_ticket.clone(), 400.0, 200.0));
+        assert!(!state.toggle_runbook_popover(&plain_ticket, 400.0, 200.0));
         assert!(!state.has_open_runbook_popover());
 
-        assert!(state.toggle_runbook_popover(runbook_ticket_a.clone(), 1200.0, 180.0));
+        state.records = vec![plain_ticket.clone(), runbook_ticket_a.clone()];
+        state.rebuild_grouped(&controller);
+        assert_eq!(state.cached_runbook_steps.get(&plain_ticket.id), None);
+        assert_eq!(
+            state
+                .cached_runbook_steps
+                .get(&runbook_ticket_a.id)
+                .map(|step| step.step_number),
+            Some(3)
+        );
+
+        assert!(state.toggle_runbook_popover(&runbook_ticket_a, 1200.0, 180.0));
         assert!(state.has_open_runbook_popover());
         assert_eq!(
             state.active_runbook_popover_ticket_id(),
@@ -4770,23 +4841,34 @@ mod tests {
 
         let mut updated_a = runbook_ticket_a.clone();
         updated_a.labels = vec!["runbook:04-reviews".into()];
-        let live_records = vec![updated_a.clone()];
-        let resolved = state
-            .runbook_popover
-            .as_ref()
-            .map(|popover| popover.resolve_record(&live_records).labels.clone());
-        assert_eq!(resolved, Some(vec!["runbook:04-reviews".to_string()]));
+        state.records = vec![plain_ticket.clone(), updated_a];
+        state.rebuild_grouped(&controller);
+        assert_eq!(
+            state.runbook_popover.as_ref().map(|popover| popover
+                .cached_view
+                .progress
+                .raw_label
+                .as_str()),
+            Some("runbook:04-reviews")
+        );
 
-        assert!(state.toggle_runbook_popover(runbook_ticket_b.clone(), 600.0, 300.0));
+        let mut stripped_a = runbook_ticket_a.clone();
+        stripped_a.labels = vec!["ready-for-agent".into()];
+        state.records = vec![plain_ticket, stripped_a];
+        state.rebuild_grouped(&controller);
+        assert!(!state.has_open_runbook_popover());
+        assert_eq!(state.cached_runbook_steps.get(&runbook_ticket_a.id), None);
+
+        assert!(state.toggle_runbook_popover(&runbook_ticket_b, 600.0, 300.0));
         assert_eq!(
             state.active_runbook_popover_ticket_id(),
             Some(&runbook_ticket_b.id)
         );
 
-        assert!(!state.toggle_runbook_popover(runbook_ticket_b.clone(), 600.0, 300.0));
+        assert!(!state.toggle_runbook_popover(&runbook_ticket_b, 600.0, 300.0));
         assert!(!state.has_open_runbook_popover());
 
-        assert!(state.toggle_runbook_popover(runbook_ticket_a, 100.0, 100.0));
+        assert!(state.toggle_runbook_popover(&runbook_ticket_a, 100.0, 100.0));
         assert!(state.dismiss_runbook_popover());
         assert!(!state.dismiss_runbook_popover());
 
