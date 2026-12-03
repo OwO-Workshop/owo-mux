@@ -168,7 +168,7 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   code-buddy ctl tickets dispatch <ticket_id> [--host <id>] [--agent <agy|claude|codex>]
   code-buddy ctl tickets launcher (open <ticket_id> | select-host <id> | select-agent <agent> | confirm | cancel)
   code-buddy ctl settings get
-  code-buddy ctl settings set [--theme <preset>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <fitness_frenzy|standard|agent>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow>] [--dangerously-skip-permissions <bool>]
+  code-buddy ctl settings set [--theme <preset>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <fitness_frenzy|standard|agent>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>]
   code-buddy ctl ui settings (open | close)
   code-buddy ctl ui kanban (open | close)
   code-buddy ctl ui ticket-detail (open --ticket <ticket_id> | close)
@@ -1679,6 +1679,7 @@ fn parse_ctl_settings_set(
     let mut ambient_visible: Option<bool> = None;
     let mut ambient_preset: Option<AmbientPreset> = None;
     let mut dangerously_skip_permissions: Option<bool> = None;
+    let mut confirm_close_session: Option<bool> = None;
 
     while let Some(arg) = cursor.next() {
         if arg == "-h" || arg == "--help" {
@@ -1791,6 +1792,11 @@ fn parse_ctl_settings_set(
                 Some(parse_cli_bool("--dangerously-skip-permissions", &value)?);
             continue;
         }
+        if let Some(value) = take_validated_option(&arg, "--confirm-close-session", &mut cursor)? {
+            reject_duplicate_option(&confirm_close_session, "--confirm-close-session")?;
+            confirm_close_session = Some(parse_cli_bool("--confirm-close-session", &value)?);
+            continue;
+        }
         return Err(CliError::UnknownArgument {
             command: "code-buddy ctl settings set",
             argument: arg,
@@ -1807,6 +1813,7 @@ fn parse_ctl_settings_set(
         && ambient_visible.is_none()
         && ambient_preset.is_none()
         && dangerously_skip_permissions.is_none()
+        && confirm_close_session.is_none()
     {
         return Err(CliError::InvalidValue {
             flag: "settings set",
@@ -1826,6 +1833,7 @@ fn parse_ctl_settings_set(
             ambient_visible,
             ambient_preset,
             dangerously_skip_permissions,
+            confirm_close_session,
         },
         socket_path,
     })

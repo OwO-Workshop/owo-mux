@@ -137,6 +137,8 @@ pub struct AppSettings {
     pub terminal_font_size_px: u8,
     /// When `true`, passes each coding agent's skip-permissions CLI flag on launch (off by default).
     pub dangerously_skip_permissions: bool,
+    /// When `true`, interactive UI close triggers open a confirmation dialog before closing a Session (on by default).
+    pub confirm_close_session: bool,
 }
 
 impl Default for AppSettings {
@@ -149,6 +151,7 @@ impl Default for AppSettings {
             default_sidebar_mode: DefaultSidebarMode::default(),
             terminal_font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
             dangerously_skip_permissions: false,
+            confirm_close_session: true,
         }
     }
 }
@@ -239,6 +242,10 @@ pub fn serialize_app_settings(settings: &AppSettings) -> String {
     root.insert(
         "dangerously_skip_permissions".into(),
         JsonValue::Bool(settings.dangerously_skip_permissions),
+    );
+    root.insert(
+        "confirm_close_session".into(),
+        JsonValue::Bool(settings.confirm_close_session),
     );
     let mut serialized = JsonValue::Object(root).to_json_string();
     serialized.push('\n');
@@ -355,6 +362,16 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         }
     };
 
+    let confirm_close_session = match root.get("confirm_close_session") {
+        None | Some(JsonValue::Null) => defaults.confirm_close_session,
+        Some(JsonValue::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(SettingsPersistenceError::Parse(
+                "`confirm_close_session` must be a boolean or null".into(),
+            ));
+        }
+    };
+
     Ok(AppSettings {
         icon_pack,
         theme_preset,
@@ -363,6 +380,7 @@ pub fn parse_app_settings(input: &str) -> Result<AppSettings, SettingsPersistenc
         default_sidebar_mode,
         terminal_font_size_px,
         dangerously_skip_permissions,
+        confirm_close_session,
     })
 }
 

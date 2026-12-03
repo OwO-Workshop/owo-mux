@@ -199,6 +199,7 @@ fn settings_serialize_parse_and_atomic_save_round_trip_with_owner_only_permissio
                             default_sidebar_mode,
                             terminal_font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
                             dangerously_skip_permissions: false,
+                            confirm_close_session: true,
                         };
                         let serialized = serialize_app_settings(&expected);
                         assert!(serialized.ends_with('\n'));
@@ -244,6 +245,7 @@ fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() ->
             default_sidebar_mode: DefaultSidebarMode::Condensed,
             terminal_font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
             dangerously_skip_permissions: false,
+            confirm_close_session: true,
         }
     );
 
@@ -505,6 +507,44 @@ fn settings_dangerously_skip_permissions_defaults_false_round_trips_and_validate
     ));
     assert!(matches!(
         parse_app_settings(r#"{"version": 1, "dangerously_skip_permissions": 1}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn settings_confirm_close_session_defaults_true_round_trips_and_validates() -> TestResult {
+    assert!(AppSettings::default().confirm_close_session);
+
+    let legacy_without_field = r#"{"version": 1, "theme_preset": "midnight"}"#;
+    assert!(parse_app_settings(legacy_without_field)?.confirm_close_session);
+
+    let explicit_null = r#"{"version": 1, "confirm_close_session": null}"#;
+    assert!(parse_app_settings(explicit_null)?.confirm_close_session);
+
+    let disabled = AppSettings {
+        confirm_close_session: false,
+        ..AppSettings::default()
+    };
+    let serialized_off = serialize_app_settings(&disabled);
+    assert!(serialized_off.contains("\"confirm_close_session\":false"));
+    assert_eq!(parse_app_settings(&serialized_off)?, disabled);
+
+    let enabled = AppSettings {
+        confirm_close_session: true,
+        ..AppSettings::default()
+    };
+    let serialized_on = serialize_app_settings(&enabled);
+    assert!(serialized_on.contains("\"confirm_close_session\":true"));
+    assert_eq!(parse_app_settings(&serialized_on)?, enabled);
+
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "confirm_close_session": "false"}"#),
+        Err(SettingsPersistenceError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_app_settings(r#"{"version": 1, "confirm_close_session": 0}"#),
         Err(SettingsPersistenceError::Parse(_))
     ));
 
