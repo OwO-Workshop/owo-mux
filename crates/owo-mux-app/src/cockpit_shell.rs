@@ -43,8 +43,7 @@ use owo_mux_core::{
     UiNavigationTarget, UiStateSnapshot, UnattachedPaneItem, UsageCacheState, WindowsStateSnapshot,
     add_remote_host_to_config_path_with_legacy, apply_buddy_note_command,
     apply_buddy_sprite_command, apply_layout_to_runtime, apply_restored_session_metadata,
-    apply_skip_permissions_flag, artifact_kind_wire_name, build_attach_pane_palette_item,
-    build_reopen_session_palette_item, build_ticket_dispatch_prompt,
+    artifact_kind_wire_name, build_attach_pane_palette_item, build_reopen_session_palette_item, build_ticket_dispatch_prompt,
     capture_closed_session_history_entry, capture_persisted_sessions_preserving_order,
     clamp_terminal_font_size_px, clear_dismissed_remote_pane, current_epoch_ms,
     decode_working_directory_path, default_ambient_state_path, default_assets_dir,
@@ -55,8 +54,8 @@ use owo_mux_core::{
     handle_removed_keep_alive_popover, is_safe_openable_url, is_ticket_sync_stale,
     is_valid_agent_command, load_ambient_state, load_app_settings_or_default, load_session_history,
     load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
-    normalize_html_artifact_path, persisted_adoption_target_index, plan_worktree_dispatch,
-    project_status_bar, record_dismissed_remote_pane, remove_remote_host_from_config_path,
+    normalize_html_artifact_path, persisted_adoption_target_index,
+    plan_worktree_dispatch_with_registry, project_status_bar, record_dismissed_remote_pane, remove_remote_host_from_config_path,
     remove_remote_host_from_config_path_with_legacy, resolve_active_session_repo,
     resolve_relative_artifact_path, resolve_restored_working_directory, resolve_smart_copy_target,
     resolve_target_session_id, serialize_ambient_state, serialize_ambients_list_payload,
@@ -81,7 +80,7 @@ use crate::file_index::{
 };
 use crate::gh_tickets::{GhTicketSource, load_tickets_config};
 use crate::ghostty_backend::GhosttyTerminalBackend;
-use crate::local_pty::LocalPtySessionBackend;
+use crate::local_pty::{LocalPtySessionBackend, scrubbed_env_vars_for_registry};
 use crate::macos_power::{
     MacOsPowerAssertion, MacOsPowerEnvironmentObserver, probe_macos_power_environment,
 };
@@ -95,12 +94,13 @@ use crate::panels::{
     SidebarContextMenuTarget, SidebarDropTarget, SidebarItemSpan, SystemMonitorRenderProps,
     SystemMonitorState, TicketDetailModalState, TicketsPanelState, ZoomModalState,
     ZoomModalViewport, active_builtin_icon_for_session, apply_buddy_picker_sprite,
-    detect_completed_tickets, drop_slot_to_target_index, error_should_offer_configure_hosts,
-    render_ambient_sliver, render_ambient_style_popover_overlay, render_buddy_character_picker,
-    render_command_palette, render_right_drawer, render_runbook_step_popover,
-    render_session_tracker, render_sidebar_panel, render_status_bar, render_system_monitor_modal,
-    render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
-    select_buddy_picker_custom_tab, select_buddy_picker_pack, toggle_buddy_character_picker,
+    detect_completed_tickets, detect_installed_agents, drop_slot_to_target_index,
+    error_should_offer_configure_hosts, render_ambient_sliver,
+    render_ambient_style_popover_overlay, render_buddy_character_picker, render_command_palette,
+    render_right_drawer, render_runbook_step_popover, render_session_tracker, render_sidebar_panel,
+    render_status_bar, render_system_monitor_modal, render_ticket_detail_modal,
+    render_tickets_kanban_modal, render_toast_overlay, select_buddy_picker_custom_tab,
+    select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 use crate::persistence_worker::PersistenceWorker;
 use crate::remote_artifact::{
@@ -848,10 +848,18 @@ impl CockpitShell {
             &configured_remote_host_ids,
             has_adopting_remote_hosts,
         );
-        let local_backend = LocalSessionBackend::from_config_with_wakeup_and_bootstrap(
+        let (tickets_config, config_error) = match load_tickets_config() {
+            Ok(config) => (config, None),
+            Err(err) => (TicketsConfig::default(), Some(err.to_string())),
+        };
+        let scrubbed_env_vars = scrubbed_env_vars_for_registry(&tickets_config.agents);
+        let extra_telemetry_keywords = tickets_config.agents.all_telemetry_keywords();
+        let installed_agents = detect_installed_agents(&tickets_config.agents);
+        let local_backend = LocalSessionBackend::from_config_with_wakeup_bootstrap_and_scrub_env(
             &local_host_config,
             pty_wakeup_signal.clone(),
             bootstrap_local_tmux,
+            scrubbed_env_vars,
         );
         let multi_backend =
             MultiHostSessionBackend::with_local_backend(local_host.id.clone(), local_backend);
@@ -861,6 +869,7 @@ impl CockpitShell {
             initial_size,
             GhosttyTerminalBackend::new,
         );
+        runtime.set_extra_telemetry_keywords(extra_telemetry_keywords);
 
         let mut remote_host_configs: HashMap<HostId, RemoteHostConfig> = HashMap::new();
         let mut ordered_remote_host_configs: Vec<RemoteHostConfig> = Vec::new();
@@ -893,11 +902,8 @@ impl CockpitShell {
                 .add_remote_host(host_id, remote_backend);
         }
 
-        let (tickets_config, config_error) = match load_tickets_config() {
-            Ok(config) => (config, None),
-            Err(err) => (TicketsConfig::default(), Some(err.to_string())),
-        };
         let mut tickets = TicketsPanelState::new(tickets_config, config_error);
+        tickets.installed_agents = installed_agents;
         if !ordered_remote_host_configs.is_empty() {
             tickets.source = Arc::new(GhTicketSource::with_prioritized_remote_hosts(
                 &ordered_remote_host_configs,
@@ -3258,7 +3264,7 @@ impl CockpitShell {
                     active_launcher.selected_host_id = host_id;
                     active_launcher.repo_root = resolved_root;
                     active_launcher.error = None;
-                    active_launcher.recompute_preview();
+                    active_launcher.recompute_preview(&self.tickets.config.agents);
                 }
                 (
                     Ok(serialize_dispatch_launcher_payload(
@@ -3295,7 +3301,7 @@ impl CockpitShell {
                 }
                 launcher.selected_agent = agent;
                 launcher.error = None;
-                launcher.recompute_preview();
+                launcher.recompute_preview(&self.tickets.config.agents);
                 (
                     Ok(serialize_dispatch_launcher_payload(
                         &self.build_dispatch_launcher_snapshot(),
@@ -3327,7 +3333,7 @@ impl CockpitShell {
                 let session_title =
                     title.unwrap_or_else(|| format!("{target_host} #{label_number}"));
                 let effective_args = match program.as_deref() {
-                    Some(cmd) => apply_skip_permissions_flag(
+                    Some(cmd) => self.tickets.config.agents.apply_skip_permissions_flag(
                         cmd,
                         args,
                         self.app_settings.dangerously_skip_permissions,
@@ -3718,7 +3724,7 @@ impl CockpitShell {
         }
         let login_shell = LocalPtySessionBackend::default_login_shell();
         let mut effective_plan = plan.clone();
-        effective_plan.agent_args = apply_skip_permissions_flag(
+        effective_plan.agent_args = self.tickets.config.agents.apply_skip_permissions_flag(
             &effective_plan.agent_command,
             effective_plan.agent_args,
             self.app_settings.dangerously_skip_permissions,
@@ -3891,13 +3897,17 @@ impl CockpitShell {
             ))));
             return;
         };
-        let agent_command = agent.unwrap_or_else(|| self.tickets.config.default_agent.clone());
-        let plan = match plan_worktree_dispatch(&DispatchRequest {
-            ticket: record,
-            host_id: host.id.clone(),
-            repo_root,
-            agent_command,
-        }) {
+        let agent_command = agent.unwrap_or_else(|| self.tickets.resolved_default_agent());
+        let plan = match plan_worktree_dispatch_with_registry(
+            &DispatchRequest {
+                ticket: record,
+                host_id: host.id.clone(),
+                repo_root,
+                agent_command,
+            },
+            &self.tickets.config.agents,
+            false,
+        ) {
             Ok(plan) => plan,
             Err(err) => {
                 let _ = reply.send(Err(ControlError::Core(err)));
@@ -6049,7 +6059,7 @@ impl CockpitShell {
                 launcher.selected_host_id = fallback_host.id;
                 launcher.repo_root = resolved_root;
                 launcher.error = None;
-                launcher.recompute_preview();
+                launcher.recompute_preview(&self.tickets.config.agents);
             }
         }
 
@@ -6580,7 +6590,7 @@ impl CockpitShell {
             launcher.selected_host_id = host_id;
             launcher.repo_root = resolved_root;
             launcher.error = None;
-            launcher.recompute_preview();
+            launcher.recompute_preview(&self.tickets.config.agents);
             cx.notify();
         }
     }
@@ -6593,7 +6603,7 @@ impl CockpitShell {
             }
             launcher.selected_agent = agent;
             launcher.error = None;
-            launcher.recompute_preview();
+            launcher.recompute_preview(&self.tickets.config.agents);
             cx.notify();
         }
     }

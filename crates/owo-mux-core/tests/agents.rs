@@ -1,0 +1,385 @@
+use std::path::PathBuf;
+
+use owo_mux_core::{
+    AgentProfile, AgentRegistry, BASE_SCRUBBED_PARENT_ENV_VARS, BUILTIN_AGENT_IDS, CoreError,
+    DEFAULT_AGENT_FALLBACK, DEFAULT_DISPATCH_AGENT, DispatchRequest, HostId, OwoMuxConfig,
+    RepoSlug, TicketRecord, parse_footer_telemetry, parse_footer_telemetry_with_keywords,
+    parse_mcp_config, parse_tickets_config, plan_worktree_dispatch_with_registry,
+    resolve_default_agent,
+};
+
+fn sample_ticket(repo: &RepoSlug, number: u64, title: &str) -> TicketRecord {
+    TicketRecord {
+        id: repo.ticket_id(number),
+        repository: repo.clone(),
+        number,
+        title: title.to_string(),
+        url: format!("https://github.com/{repo}/issues/{number}"),
+        body: String::new(),
+        labels: Vec::new(),
+        assignees: Vec::new(),
+        is_open: true,
+        parent_number: None,
+        sub_issue_total: 0,
+        sub_issue_completed: 0,
+        open_blocker_count: 0,
+        blocked_by_numbers: Vec::new(),
+        updated_at: None,
+        author: None,
+        comment_count: 0,
+    }
+}
+
+#[test]
+fn builtin_agent_registry_ships_all_eight_validated_profiles() -> Result<(), CoreError> {
+    assert_eq!(DEFAULT_AGENT_FALLBACK, "zsh");
+    assert_eq!(DEFAULT_DISPATCH_AGENT, "zsh");
+    assert_eq!(
+        BUILTIN_AGENT_IDS,
+        [
+            "agy", "claude", "codex", "opencode", "goose", "crush", "aider", "zsh"
+        ]
+    );
+
+    let registry = AgentRegistry::builtin();
+    let ids: Vec<&str> = registry
+        .profiles()
+        .iter()
+        .map(|profile| profile.id.as_str())
+        .collect();
+    assert_eq!(ids, BUILTIN_AGENT_IDS);
+
+    for id in BUILTIN_AGENT_IDS {
+        let profile = registry
+            .get(id)
+            .ok_or_else(|| CoreError::backend("test", format!("missing built-in {id}")))?;
+        assert_eq!(profile.id, id);
+        assert_eq!(profile.command, id);
+        assert!(!registry.is_custom(id));
+    }
+
+    assert_eq!(
+        registry.build_invocation("agy", "Work on #155"),
+        vec!["-i".to_string(), "Work on #155".to_string()]
+    );
+    assert_eq!(
+        registry.build_invocation("claude", "Work on #155"),
+        vec!["Work on #155".to_string()]
+    );
+    assert_eq!(
+        registry.build_invocation("codex", "Work on #155"),
+        vec!["Work on #155".to_string()]
+    );
+    assert_eq!(
+        registry.build_invocation("aider", "Work on #155"),
+        vec!["--message".to_string(), "Work on #155".to_string()]
+    );
+    assert!(registry.build_invocation("zsh", "Work on #155").is_empty());
+    assert!(
+        registry
+            .build_invocation("opencode", "Work on #155")
+            .iter()
+            .any(|arg| arg == "Work on #155")
+    );
+    assert!(
+        registry
+            .build_invocation("goose", "Work on #155")
+            .iter()
+            .any(|arg| arg == "Work on #155")
+    );
+    assert!(
+        registry
+            .build_invocation("crush", "Work on #155")
+            .iter()
+            .any(|arg| arg == "Work on #155")
+    );
+
+    assert_eq!(
+        registry.skip_permissions_flag("agy"),
+        Some("--dangerously-skip-permissions")
+    );
+    assert_eq!(
+        registry.skip_permissions_flag("/opt/homebrew/bin/claude"),
+        Some("--dangerously-skip-permissions")
+    );
+    assert_eq!(
+        registry.skip_permissions_flag("codex"),
+        Some("--dangerously-bypass-approvals-and-sandbox")
+    );
+    assert_eq!(registry.skip_permissions_flag("opencode"), None);
+    assert_eq!(registry.skip_permissions_flag("goose"), None);
+    assert_eq!(registry.skip_permissions_flag("crush"), None);
+    assert_eq!(registry.skip_permissions_flag("aider"), None);
+    assert_eq!(registry.skip_permissions_flag("zsh"), None);
+
+    let scrub = registry.all_scrub_env_vars();
+    for base in BASE_SCRUBBED_PARENT_ENV_VARS {
+        assert!(
+            scrub.iter().any(|entry| entry == base),
+            "missing base scrub env var {base}"
+        );
+    }
+    assert!(scrub.iter().any(|entry| entry == "CLAUDECODE"));
+    Ok(())
+}
+
+#[test]
+fn custom_agent_profile_parses_overrides_dispatches_and_merges_scrub_and_telemetry()
+-> Result<(), CoreError> {
+    let toml_source = r#"
+[tickets]
+watched_repos = ["OwO-Workshop/owo-mux"]
+
+[dispatch]
+default_host = "local"
+default_agent = "mybot"
+
+[hosts.devbox]
+label = "Devbox"
+ssh_alias = "devbox"
+
+[mcp]
+allow_orchestrate = false
+
+[agents.mybot]
+command = "/usr/local/bin/mybot-cli"
+prompt_args = [
+  "--mode",
+  "interactive",
+  "--task={prompt}",
+]
+scrub_env = ["MYBOT_SESSION", "MYBOT_NESTED"]
+telemetry_keywords = ["mybot", "MyBot-Pro"]
+
+[agents.claude]
+scrub_env = ["CLAUDECODE", "CLAUDE_CUSTOM_NESTED"]
+"#;
+
+    let registry = AgentRegistry::parse_toml(toml_source)?;
+    assert!(registry.is_custom("mybot"));
+    assert!(!registry.is_custom("claude"));
+
+    let mybot: &AgentProfile = registry
+        .get("MYBOT")
+        .ok_or_else(|| CoreError::backend("test", "missing custom mybot profile"))?;
+    assert_eq!(mybot.id, "mybot");
+    assert_eq!(mybot.command, "/usr/local/bin/mybot-cli");
+    assert_eq!(
+        mybot.prompt_args,
+        vec![
+            "--mode".to_string(),
+            "interactive".to_string(),
+            "--task={prompt}".to_string(),
+        ]
+    );
+    assert_eq!(mybot.skip_permissions_flag, None);
+    assert_eq!(
+        mybot.scrub_env,
+        vec!["MYBOT_SESSION".to_string(), "MYBOT_NESTED".to_string()]
+    );
+    assert_eq!(
+        mybot.telemetry_keywords,
+        vec!["mybot".to_string(), "mybot-pro".to_string()]
+    );
+
+    let claude = registry
+        .get("claude")
+        .ok_or_else(|| CoreError::backend("test", "missing claude profile"))?;
+    assert_eq!(claude.command, "claude");
+    assert_eq!(claude.prompt_args, vec!["{prompt}".to_string()]);
+    assert_eq!(
+        claude.skip_permissions_flag.as_deref(),
+        Some("--dangerously-skip-permissions")
+    );
+    assert_eq!(
+        claude.scrub_env,
+        vec!["CLAUDECODE".to_string(), "CLAUDE_CUSTOM_NESTED".to_string()]
+    );
+
+    let hostile_prompt = "Fix $(rm -rf /) ; `echo pwn` 'quoted'";
+    assert_eq!(
+        registry.build_invocation("mybot", hostile_prompt),
+        vec![
+            "--mode".to_string(),
+            "interactive".to_string(),
+            format!("--task={hostile_prompt}"),
+        ]
+    );
+    assert_eq!(
+        registry.build_invocation_with_options("mybot", hostile_prompt, true),
+        vec![
+            "--mode".to_string(),
+            "interactive".to_string(),
+            format!("--task={hostile_prompt}"),
+        ]
+    );
+
+    let repo = RepoSlug::parse("owo-workshop/owo-mux")?;
+    let ticket = sample_ticket(&repo, 155, "Agent-agnostic profiles");
+    let plan = plan_worktree_dispatch_with_registry(
+        &DispatchRequest {
+            ticket,
+            repo_root: "/workspace/owo-mux".into(),
+            host_id: HostId::new("local"),
+            agent_command: "mybot".into(),
+        },
+        &registry,
+        false,
+    )?;
+    assert_eq!(plan.agent_command, "/usr/local/bin/mybot-cli");
+    assert_eq!(plan.agent_args.len(), 3);
+    assert_eq!(plan.agent_args[0], "--mode");
+    assert_eq!(plan.agent_args[1], "interactive");
+    assert!(plan.agent_args[2].starts_with("--task=Work on "));
+    assert!(plan.agent_args[2].contains("Agent-agnostic profiles"));
+
+    let scrub = registry.all_scrub_env_vars();
+    assert!(scrub.iter().any(|entry| entry == "TMUX"));
+    assert!(scrub.iter().any(|entry| entry == "CLAUDECODE"));
+    assert!(scrub.iter().any(|entry| entry == "CLAUDE_CUSTOM_NESTED"));
+    assert!(scrub.iter().any(|entry| entry == "MYBOT_SESSION"));
+    assert!(scrub.iter().any(|entry| entry == "MYBOT_NESTED"));
+
+    let keywords = registry.all_telemetry_keywords();
+    assert!(keywords.iter().any(|entry| entry == "mybot"));
+    assert!(keywords.iter().any(|entry| entry == "mybot-pro"));
+
+    let parsed_footer = parse_footer_telemetry_with_keywords(
+        &["mybot-pro • 52% used • 2 agents".to_string()],
+        &keywords,
+    );
+    assert_eq!(parsed_footer.context_used_percent, Some(52));
+    assert_eq!(parsed_footer.active_subagents, Some(2));
+
+    let tickets_cfg = parse_tickets_config(toml_source)?;
+    assert_eq!(tickets_cfg.default_agent, "mybot");
+    assert_eq!(tickets_cfg.configured_default_agent(), Some("mybot"));
+    assert!(tickets_cfg.agents.get("mybot").is_some());
+
+    let host_cfg = OwoMuxConfig::parse_toml(toml_source)
+        .map_err(|err| CoreError::backend("host_config", err.to_string()))?;
+    assert_eq!(host_cfg.hosts.len(), 1);
+    assert_eq!(host_cfg.hosts[0].id, HostId::new("devbox"));
+
+    let mcp_cfg = parse_mcp_config(toml_source)?;
+    assert!(!mcp_cfg.allow_orchestrate);
+    Ok(())
+}
+
+#[test]
+fn invalid_agent_profiles_fail_closed_with_line_numbers() -> Result<(), CoreError> {
+    let cases: [(&str, &str, &str); 10] = [
+        (
+            "[agents.mybot]\ncommand = \"mybot\"\nunknown_key = \"oops\"\n",
+            "agents.mybot.unknown_key",
+            "line 3",
+        ),
+        (
+            "[agents.mybot]\ncommand = \"\"\n",
+            "agents.mybot.command",
+            "line 2",
+        ),
+        (
+            "[agents.mybot]\ncommand = \"mybot --flag\"\n",
+            "agents.mybot.command",
+            "line 2",
+        ),
+        (
+            "[agents.mybot]\ncommand = \"-bad\"\n",
+            "agents.mybot.command",
+            "line 2",
+        ),
+        (
+            "[agents.mybot]\nprompt_args = [\"{prompt}\"]\n",
+            "agents.mybot.command",
+            "line 1",
+        ),
+        (
+            "[agents.mybot]\ncommand = \"mybot\"\nscrub_env = [\"BAD=ENV\"]\n",
+            "agents.mybot.scrub_env",
+            "line 3",
+        ),
+        (
+            "[agents.mybot]\ncommand = \"mybot\"\nprompt_args = [\"bad\\narg\"]\n",
+            "agents.mybot.prompt_args",
+            "line 3",
+        ),
+        ("[agents.]\ncommand = \"mybot\"\n", "line 1", "line 1"),
+        ("[agents.-bad]\ncommand = \"mybot\"\n", "line 1", "line 1"),
+        (
+            "[agents.mybot]\ncommand = \"a\"\n[agents.mybot]\ncommand = \"b\"\n",
+            "agents.mybot",
+            "line 3",
+        ),
+    ];
+
+    for (toml_source, expected_key, expected_line_hint) in cases {
+        let err = AgentRegistry::parse_toml(toml_source);
+        let Err(CoreError::InvalidConfig { key, message }) = err else {
+            return Err(CoreError::backend(
+                "test",
+                format!("expected InvalidConfig for TOML:\n{toml_source}\ngot: {err:?}"),
+            ));
+        };
+        assert_eq!(
+            key, expected_key,
+            "unexpected error key for TOML:\n{toml_source}\nmessage={message}"
+        );
+        assert!(
+            message.contains(expected_line_hint) || key.contains(expected_line_hint),
+            "expected line reference `{expected_line_hint}` in key=`{key}` message=`{message}` for TOML:\n{toml_source}"
+        );
+        assert!(
+            parse_tickets_config(toml_source).is_err(),
+            "parse_tickets_config must also fail loudly on invalid [agents.*]:\n{toml_source}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn resolve_default_agent_prefers_configured_then_first_installed_builtin_then_zsh() {
+    assert_eq!(
+        resolve_default_agent(Some("mybot"), &["claude", "codex"]),
+        "mybot"
+    );
+    assert_eq!(resolve_default_agent(Some("  aider  "), &["agy"]), "aider");
+    assert_eq!(resolve_default_agent(None, &["codex", "claude"]), "claude");
+    assert_eq!(
+        resolve_default_agent(None, &["/opt/homebrew/bin/opencode"]),
+        "opencode"
+    );
+    assert_eq!(
+        resolve_default_agent(Some("   "), &["goose", "aider"]),
+        "goose"
+    );
+    assert_eq!(resolve_default_agent(None, &["crush"]), "crush");
+    assert_eq!(resolve_default_agent(None, &["aider"]), "aider");
+    assert_eq!(resolve_default_agent(None, &["zsh"]), "zsh");
+    assert_eq!(resolve_default_agent(None, &[]), "zsh");
+    assert_eq!(resolve_default_agent(None, &["unknown-tool"]), "zsh");
+}
+
+#[test]
+fn telemetry_recognizes_all_builtin_open_cli_agents_without_extra_config() {
+    for line in [
+        "opencode • 34% used • 1 agent",
+        "goose | 61% left | 2 agents",
+        "crush • 22% used • 3 agents",
+        "aider | 45% used | 1 agent",
+    ] {
+        let parsed = parse_footer_telemetry(&[line.to_string()]);
+        assert!(
+            parsed.context_used_percent.is_some(),
+            "expected context % parsed for `{line}`"
+        );
+        assert!(
+            parsed.active_subagents.is_some(),
+            "expected subagent count parsed for `{line}`"
+        );
+    }
+
+    let path = PathBuf::from("/nonexistent/owo-mux-agents-test/mux.toml");
+    let loaded = AgentRegistry::load_from_path(&path);
+    assert!(loaded.is_ok());
+}

@@ -295,7 +295,27 @@ fn load_tickets_config_from_path_returns_defaults_when_missing_and_errors_when_i
     let missing_path = std::env::temp_dir().join(format!("cb-missing-config-{unique}.toml"));
     let defaults = load_tickets_config_from_path(&missing_path)?;
     assert_eq!(defaults.default_host, HostId::new("local"));
-    assert_eq!(defaults.default_agent, "agy");
+    assert_eq!(defaults.default_agent, "zsh");
+    assert_eq!(defaults.configured_default_agent(), None);
+
+    let custom_agent_path =
+        std::env::temp_dir().join(format!("cb-custom-agent-config-{unique}.toml"));
+    fs::write(
+        &custom_agent_path,
+        "[dispatch]\ndefault_agent = \"mybot\"\n\n[agents.mybot]\ncommand = \"/usr/local/bin/mybot\"\nprompt_args = [\"--prompt\", \"{prompt}\"]\nscrub_env = [\"MYBOT_NESTED\"]\ntelemetry_keywords = [\"mybot\"]\n",
+    )
+    .map_err(|err| CoreError::backend("write custom agent config", err.to_string()))?;
+    let loaded_custom = load_tickets_config_from_path(&custom_agent_path)?;
+    let _ = fs::remove_file(&custom_agent_path);
+    assert_eq!(loaded_custom.default_agent, "mybot");
+    assert_eq!(loaded_custom.configured_default_agent(), Some("mybot"));
+    assert_eq!(
+        loaded_custom
+            .agents
+            .get("mybot")
+            .map(|profile| profile.command.as_str()),
+        Some("/usr/local/bin/mybot")
+    );
 
     let bad_path = std::env::temp_dir().join(format!("cb-bad-config-{unique}.toml"));
     fs::write(&bad_path, "[tickets\nwatched_repos = []\n")

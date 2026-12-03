@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(any(test, feature = "sim"))]
+use crate::agents::AgentRegistry;
 use crate::ambient::{AmbientPreset, AmbientSliverState};
 use crate::artifact_discovery::DiscoveredArtifact;
 #[cfg(any(test, feature = "sim"))]
@@ -63,7 +65,7 @@ use crate::theme::{
 #[cfg(any(test, feature = "sim"))]
 use crate::tickets::{
     DEFAULT_DISPATCH_AGENT, DEFAULT_DISPATCH_HOST, DispatchRequest, TicketRecord, group_tickets,
-    plan_worktree_dispatch,
+    plan_worktree_dispatch_with_registry,
 };
 use crate::tickets::{
     DispatchPlan, RepoSlug, TicketFilter, TicketSyncPhase, is_valid_agent_command,
@@ -1828,9 +1830,9 @@ pub enum ControlCommand {
         /// Registered Host ID to target in the Dispatch launcher.
         host_id: HostId,
     },
-    /// Selects the coding-agent CLI command inside the open Dispatch launcher and recomputes its worktree preview.
+    /// Selects the coding-agent profile or CLI command inside the open Dispatch launcher and recomputes its worktree preview.
     SelectLauncherAgent {
-        /// Validated coding-agent CLI command (`agy`, `claude`, `codex`, etc.).
+        /// Validated agent profile ID from `[agents.*]` or executable command.
         agent: String,
     },
     /// Confirms and launches the currently open Dispatch launcher, preparing a git worktree and linked Session.
@@ -1863,7 +1865,7 @@ pub enum ControlCommand {
         ticket_id: TicketId,
         /// Optional target Host ID; `None` uses the Ticket's default Host.
         host_id: Option<HostId>,
-        /// Optional coding-agent CLI name (`agy`, `claude`, `codex`) to launch in the worktree.
+        /// Optional agent profile ID from `[agents.*]` or executable command to launch in the worktree.
         agent: Option<String>,
     },
     /// Sends text, validated special/control keys, and/or Enter to a target or active Session PTY.
@@ -6789,7 +6791,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "dangerously_skip_permissions",
                         SchemaType::Scalar("boolean"),
-                        "Pass skip-permissions flags when launching coding agents (agy, claude, codex); off by default (requires orchestrate tier in MCP)",
+                        "Pass skip-permissions flags for configured [agents.*] profiles that define one; off by default (requires orchestrate tier in MCP)",
                     ),
                     (
                         "confirm_close_session",
@@ -7595,7 +7597,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                 &[
                     ("ticket_id", SchemaType::Scalar("string"), "Canonical Ticket id (e.g. owner/repo#18)"),
                     ("host_id", SchemaType::Scalar("string"), "Optional target Host id"),
-                    ("agent", SchemaType::Scalar("string"), "Optional agent CLI command (e.g. agy, claude, codex)"),
+                    ("agent", SchemaType::Scalar("string"), "Optional agent profile id from [agents.*] (built-in or custom) or executable command"),
                 ],
                 &["ticket_id"],
             ),
@@ -7626,12 +7628,12 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ));
         tools.push(tool_descriptor(
             "select_launcher_agent",
-            "[orchestrate] Select the coding-agent CLI command inside the currently open Ticket Dispatch launcher.",
+            "[orchestrate] Select the agent profile or CLI command inside the currently open Ticket Dispatch launcher.",
             json_object_schema(
                 &[(
                     "agent",
                     SchemaType::Scalar("string"),
-                    "Coding-agent CLI command (e.g. agy, claude, codex)",
+                    "Agent profile id from [agents.*] (built-in or custom) or executable command",
                 )],
                 &["agent"],
             ),
@@ -7838,15 +7840,24 @@ struct SimDispatchLauncher {
 
 #[cfg(any(test, feature = "sim"))]
 impl SimDispatchLauncher {
-    /// Builds a simulated launcher state with a precomputed `DispatchPlan` preview.
-    fn new(ticket: TicketRecord, selected_host_id: HostId, selected_agent: String) -> Self {
+    /// Builds a simulated launcher state with a precomputed `DispatchPlan` preview resolved via `registry`.
+    fn new(
+        ticket: TicketRecord,
+        selected_host_id: HostId,
+        selected_agent: String,
+        registry: &AgentRegistry,
+    ) -> Self {
         let repo_root = format!("/tmp/{}", ticket.id.as_str().replace(['/', '#'], "-"));
-        let cached_preview = plan_worktree_dispatch(&DispatchRequest {
-            ticket: ticket.clone(),
-            host_id: selected_host_id.clone(),
-            repo_root: repo_root.clone(),
-            agent_command: selected_agent.clone(),
-        })
+        let cached_preview = plan_worktree_dispatch_with_registry(
+            &DispatchRequest {
+                ticket: ticket.clone(),
+                host_id: selected_host_id.clone(),
+                repo_root: repo_root.clone(),
+                agent_command: selected_agent.clone(),
+            },
+            registry,
+            false,
+        )
         .map_err(|err| err.to_string());
         Self {
             ticket,
@@ -7857,14 +7868,18 @@ impl SimDispatchLauncher {
         }
     }
 
-    /// Recomputes `cached_preview` after Host or Agent selection changes.
-    fn recompute_preview(&mut self) {
-        self.cached_preview = plan_worktree_dispatch(&DispatchRequest {
-            ticket: self.ticket.clone(),
-            host_id: self.selected_host_id.clone(),
-            repo_root: self.repo_root.clone(),
-            agent_command: self.selected_agent.clone(),
-        })
+    /// Recomputes `cached_preview` after Host or Agent selection changes using `registry`.
+    fn recompute_preview(&mut self, registry: &AgentRegistry) {
+        self.cached_preview = plan_worktree_dispatch_with_registry(
+            &DispatchRequest {
+                ticket: self.ticket.clone(),
+                host_id: self.selected_host_id.clone(),
+                repo_root: self.repo_root.clone(),
+                agent_command: self.selected_agent.clone(),
+            },
+            registry,
+            false,
+        )
         .map_err(|err| err.to_string());
     }
 
@@ -7987,6 +8002,8 @@ pub struct SimControlServer {
     tickets_last_synced_at_ms: Option<u64>,
     /// Currently open simulated Dispatch launcher, if any.
     dispatch_launcher: Option<SimDispatchLauncher>,
+    /// Declarative built-in and custom `[agents.*]` profiles backing simulated dispatch.
+    agent_registry: AgentRegistry,
     /// Latest simulated top-level cockpit error banner, if any.
     last_error: Option<String>,
     /// Simulated bottom-right toast queue backing `send_toast` and `dismiss_toasts`.
@@ -8062,6 +8079,7 @@ impl SimControlServer {
             tickets_sync_phase: TicketSyncPhase::Idle,
             tickets_last_synced_at_ms: None,
             dispatch_launcher: None,
+            agent_registry: AgentRegistry::builtin(),
             last_error: None,
             toasts: ToastCenter::new(),
             bell: SimBellPlayer::new(),
@@ -8104,6 +8122,11 @@ impl SimControlServer {
     /// Sets the simulated active Session repository used by `TicketFilter::CurrentRepo`.
     pub fn set_current_repo(&mut self, repo: Option<RepoSlug>) {
         self.current_repo = repo;
+    }
+
+    /// Replaces the simulated `[agents.*]` profile registry used by dispatch commands and launcher previews.
+    pub fn set_agent_registry(&mut self, registry: AgentRegistry) {
+        self.agent_registry = registry;
     }
 
     /// Returns how many times a control command requested foreground window activation.
@@ -8393,7 +8416,7 @@ impl SimControlServer {
 
     /// Spawns and links a simulated Session for a prepared `DispatchPlan`, applying `dangerously_skip_permissions` and rolling back on failure.
     fn finish_sim_dispatch(&mut self, plan: DispatchPlan) -> Result<JsonValue, ControlError> {
-        let effective_args = crate::tickets::apply_skip_permissions_flag(
+        let effective_args = self.agent_registry.apply_skip_permissions_flag(
             &plan.agent_command,
             plan.agent_args.clone(),
             self.app_settings.dangerously_skip_permissions,
@@ -9376,6 +9399,7 @@ impl ControlServer for SimControlServer {
                     record,
                     default_host,
                     DEFAULT_DISPATCH_AGENT.to_string(),
+                    &self.agent_registry,
                 );
                 let snap = launcher.snapshot();
                 self.dispatch_launcher = Some(launcher);
@@ -9402,7 +9426,7 @@ impl ControlServer for SimControlServer {
                     ));
                 };
                 launcher.selected_host_id = host_id;
-                launcher.recompute_preview();
+                launcher.recompute_preview(&self.agent_registry);
                 Ok(serialize_dispatch_launcher_payload(&launcher.snapshot()))
             }
             ControlCommand::SelectLauncherAgent { agent } => {
@@ -9418,7 +9442,7 @@ impl ControlServer for SimControlServer {
                     ));
                 };
                 launcher.selected_agent = agent;
-                launcher.recompute_preview();
+                launcher.recompute_preview(&self.agent_registry);
                 Ok(serialize_dispatch_launcher_payload(&launcher.snapshot()))
             }
             ControlCommand::ConfirmTicketLauncher => {
@@ -9463,7 +9487,7 @@ impl ControlServer for SimControlServer {
                     .unwrap_or_else(|| HostId::new(crate::host_config::DEFAULT_LOCAL_HOST_ID));
                 let session_title = title.unwrap_or_else(|| format!("{target_host} session"));
                 let effective_args = match program.as_deref() {
-                    Some(cmd) => crate::tickets::apply_skip_permissions_flag(
+                    Some(cmd) => self.agent_registry.apply_skip_permissions_flag(
                         cmd,
                         args,
                         self.app_settings.dangerously_skip_permissions,
@@ -9534,12 +9558,16 @@ impl ControlServer for SimControlServer {
                     .ok_or_else(|| CoreError::UnknownTicket(ticket_id.clone()))?;
                 let target_host = host_id.unwrap_or_else(|| self.default_dispatch_host_id());
                 let target_agent = agent.unwrap_or_else(|| DEFAULT_DISPATCH_AGENT.to_string());
-                let plan = plan_worktree_dispatch(&DispatchRequest {
-                    ticket: record,
-                    host_id: target_host,
-                    repo_root: format!("/tmp/{}", ticket_id.as_str().replace(['/', '#'], "-")),
-                    agent_command: target_agent,
-                })?;
+                let plan = plan_worktree_dispatch_with_registry(
+                    &DispatchRequest {
+                        ticket: record,
+                        host_id: target_host,
+                        repo_root: format!("/tmp/{}", ticket_id.as_str().replace(['/', '#'], "-")),
+                        agent_command: target_agent,
+                    },
+                    &self.agent_registry,
+                    false,
+                )?;
                 self.finish_sim_dispatch(plan)
             }
             ControlCommand::SendKeys {

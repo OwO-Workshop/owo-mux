@@ -184,8 +184,8 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl tickets filter (all | current-repo | frontier | active | blocked)
   owo-mux ctl tickets refresh
   owo-mux ctl tickets focus <ticket_id> [--no-activate]
-  owo-mux ctl tickets dispatch <ticket_id> [--host <id>] [--agent <agy|claude|codex>]
-  owo-mux ctl tickets launcher (open <ticket_id> | select-host <id> | select-agent <agent> | confirm | cancel)
+  owo-mux ctl tickets dispatch <ticket_id> [--host <id>] [--agent <profile|cmd>]
+  owo-mux ctl tickets launcher (open <ticket_id> | select-host <id> | select-agent <profile|cmd> | confirm | cancel)
   owo-mux ctl settings get
   owo-mux ctl settings set [--theme <preset|custom_id>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <owo_standard|agent>] [--custom-buddy <id|none>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|custom_id>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>] [--toast-enabled <bool>] [--bell-enabled <bool>] [--auto-dismiss <bool>] [--auto-dismiss-secs <2..=60>] [--notify-on-attention <bool>] [--notify-on-error <bool>] [--notify-on-info <bool>] [--toast-info-color <#RRGGBB|swatch|default>] [--toast-attention-color <#RRGGBB|swatch|default>] [--toast-error-color <#RRGGBB|swatch|default>] [--toast-success-color <#RRGGBB|swatch|default>] [--status-bar-visible <bool>] [--status-bar-show-context-window <bool>] [--status-bar-show-5h-quota <bool>] [--status-bar-show-7d-quota <bool>] [--status-bar-show-pace <bool>] [--status-bar-show-subagents <bool>] [--status-bar-show-system-summary <bool>]
   owo-mux ctl toast send [--kind <info|attention|error|success>] --title <text> [--body <text>] [--session <id>] [--action <open_settings|configure>] [--action-label <text>]

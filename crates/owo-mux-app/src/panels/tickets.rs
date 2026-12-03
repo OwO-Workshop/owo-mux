@@ -1,4 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
@@ -6,16 +9,17 @@ use gpui::{
     prelude::*, px, relative, rgb, rgba,
 };
 use owo_mux_core::{
-    CockpitController, ContextUsageLevel, DispatchPlan, DispatchRequest, GroupedTicket,
-    GroupedTickets, HostId, HostKind, KanbanBoardColumns, KanbanTicket, NEEDS_INFO_LABEL,
-    NEEDS_TRIAGE_LABEL, READY_FOR_AGENT_LABEL, READY_FOR_HUMAN_LABEL, RelativeSyncAgeBucket,
-    RepoSlug, RunbookProgressPopoverView, RunbookStepProgress, RunbookStepStatus, Session,
-    SessionId, SessionStatus, TICKET_SPINNER_FRAME_DURATION_MS, ThemeColors, TicketFilter,
-    TicketId, TicketRecord, TicketSource, TicketStageTone, TicketSyncPhase, TicketsConfig,
-    TicketsStatusBarInput, TicketsStatusTone, group_tickets, is_safe_openable_url,
-    merge_watched_repos, parse_runbook_step_label, plan_worktree_dispatch, project_kanban_columns,
-    project_runbook_progress_popover, project_ticket_status_bar, project_tickets_status_bar,
-    relative_sync_age_bucket,
+    AgentRegistry, CockpitController, ContextUsageLevel, DispatchPlan, DispatchRequest,
+    GroupedTicket, GroupedTickets, HostId, HostKind, KanbanBoardColumns, KanbanTicket,
+    NEEDS_INFO_LABEL, NEEDS_TRIAGE_LABEL, READY_FOR_AGENT_LABEL, READY_FOR_HUMAN_LABEL,
+    RelativeSyncAgeBucket, RepoSlug, RunbookProgressPopoverView, RunbookStepProgress,
+    RunbookStepStatus, Session, SessionId, SessionStatus, TICKET_SPINNER_FRAME_DURATION_MS,
+    ThemeColors, TicketFilter, TicketId, TicketRecord, TicketSource, TicketStageTone,
+    TicketSyncPhase, TicketsConfig, TicketsStatusBarInput, TicketsStatusTone, group_tickets,
+    is_safe_openable_url, merge_watched_repos, parse_runbook_step_label,
+    plan_worktree_dispatch_with_registry, project_kanban_columns, project_runbook_progress_popover,
+    project_ticket_status_bar, project_tickets_status_bar, relative_sync_age_bucket,
+    resolve_default_agent,
 };
 
 use crate::cockpit_shell::CockpitShell;
@@ -26,8 +30,98 @@ use crate::panels::{
 };
 use crate::theme;
 
-/// Supported preset coding agent CLIs offered in the Enter-to-go Dispatch launcher.
-const DISPATCH_AGENT_PRESETS: [&str; 4] = ["agy", "claude", "codex", "zsh"];
+/// One dynamically populated agent selector pill displayed in the Dispatch launcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DispatchAgentPillEntry {
+    /// Profile identifier or ad-hoc command string passed to `select_dispatch_agent`.
+    pub(crate) id: String,
+    /// `true` when this pill matches the launcher's currently selected agent.
+    pub(crate) selected: bool,
+    /// `true` when this agent's executable was found on local `PATH` (or at its explicit path).
+    pub(crate) installed: bool,
+    /// `true` when this profile was custom-configured under `[agents.<id>]` in `mux.toml`.
+    pub(crate) custom_configured: bool,
+}
+
+/// Returns `true` when `path` is an existing regular file with any Unix execute bit (`0o111`) set.
+fn is_executable_command_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Pure filesystem check returning the set of profile IDs in `registry` whose `command` is executable
+/// inside `path_dirs` (or directly at `command` when `command` contains a path separator).
+pub(crate) fn detect_installed_agents_in_dirs(
+    registry: &AgentRegistry,
+    path_dirs: &[PathBuf],
+) -> HashSet<String> {
+    let mut installed = HashSet::new();
+    for profile in registry.profiles() {
+        let cmd = profile.command.trim();
+        if cmd.is_empty() {
+            continue;
+        }
+        let found = if cmd.contains('/') {
+            is_executable_command_file(Path::new(cmd))
+        } else {
+            path_dirs
+                .iter()
+                .any(|dir| is_executable_command_file(&dir.join(cmd)))
+        };
+        if found {
+            installed.insert(profile.id.clone());
+        }
+    }
+    installed
+}
+
+/// Scans the current process `PATH` (zero subprocesses) to detect which `registry` agents are installed locally.
+pub(crate) fn detect_installed_agents(registry: &AgentRegistry) -> HashSet<String> {
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|raw| std::env::split_paths(&raw).collect())
+        .unwrap_or_default();
+    detect_installed_agents_in_dirs(registry, &path_dirs)
+}
+
+/// Builds the ordered list of Dispatch launcher agent pills dynamically from `registry`
+/// (highlighting installed and custom-configured profiles, and appending any ad-hoc `selected_agent`).
+pub(crate) fn dispatch_agent_pill_entries(
+    registry: &AgentRegistry,
+    installed_agents: &HashSet<String>,
+    selected_agent: &str,
+) -> Vec<DispatchAgentPillEntry> {
+    let mut entries: Vec<DispatchAgentPillEntry> = registry
+        .profiles()
+        .iter()
+        .map(|profile| DispatchAgentPillEntry {
+            id: profile.id.clone(),
+            selected: selected_agent.eq_ignore_ascii_case(&profile.id),
+            installed: installed_agents.contains(&profile.id),
+            custom_configured: registry.is_custom(&profile.id),
+        })
+        .collect();
+    if !selected_agent.trim().is_empty() && !entries.iter().any(|entry| entry.selected) {
+        entries.push(DispatchAgentPillEntry {
+            id: selected_agent.to_string(),
+            selected: true,
+            installed: false,
+            custom_configured: true,
+        });
+    }
+    entries
+}
 
 /// Diameter in logical pixels of section accent dots and linked-Session status indicators in the Tickets Panel (6 px balances `text_xs` headers).
 const TICKET_STATUS_DOT_PX: f32 = 6.0;
@@ -731,18 +825,20 @@ pub(crate) struct DispatchLauncherState {
 }
 
 impl DispatchLauncherState {
-    /// Builds a launcher state with a precomputed `DispatchPlan` preview.
+    /// Builds a launcher state with a precomputed `DispatchPlan` preview resolved via `registry`.
     pub(crate) fn new(
         ticket: TicketRecord,
         selected_host_id: HostId,
         selected_agent: String,
         repo_root: Option<String>,
+        registry: &AgentRegistry,
     ) -> Self {
         let cached_preview = compute_preview(
             &ticket,
             &selected_host_id,
             &selected_agent,
             repo_root.as_deref(),
+            registry,
         );
         Self {
             ticket,
@@ -756,22 +852,24 @@ impl DispatchLauncherState {
     }
 
     /// Recomputes the cached `DispatchPlan` preview after changing Host, Agent, or repo root.
-    pub(crate) fn recompute_preview(&mut self) {
+    pub(crate) fn recompute_preview(&mut self, registry: &AgentRegistry) {
         self.cached_preview = compute_preview(
             &self.ticket,
             &self.selected_host_id,
             &self.selected_agent,
             self.repo_root.as_deref(),
+            registry,
         );
     }
 }
 
-/// Computes a `DispatchPlan` preview for the launcher, returning an actionable config error if `repo_root` is missing.
+/// Computes a `DispatchPlan` preview for the launcher using `registry`, returning an actionable config error if `repo_root` is missing.
 fn compute_preview(
     ticket: &TicketRecord,
     host_id: &HostId,
     agent_command: &str,
     repo_root: Option<&str>,
+    registry: &AgentRegistry,
 ) -> Result<DispatchPlan, String> {
     let Some(repo_root) = repo_root else {
         return Err(format!(
@@ -779,12 +877,16 @@ fn compute_preview(
             ticket.repository, host_id
         ));
     };
-    plan_worktree_dispatch(&DispatchRequest {
-        ticket: ticket.clone(),
-        repo_root: repo_root.to_string(),
-        host_id: host_id.clone(),
-        agent_command: agent_command.to_string(),
-    })
+    plan_worktree_dispatch_with_registry(
+        &DispatchRequest {
+            ticket: ticket.clone(),
+            repo_root: repo_root.to_string(),
+            host_id: host_id.clone(),
+            agent_command: agent_command.to_string(),
+        },
+        registry,
+        false,
+    )
     .map_err(|err| err.to_string())
 }
 
@@ -805,8 +907,10 @@ struct KanbanCacheKey {
 pub(crate) struct TicketsPanelState {
     /// Ticket tracker adapter (`GhTicketSource` in production) used for background issue fetches and claims.
     pub source: Arc<dyn TicketSource>,
-    /// Parsed `[tickets]` and `[repos]` configuration from `~/.config/owo/mux.toml`.
+    /// Parsed `[tickets]`, `[dispatch]`, `[repos]`, and `[agents.*]` configuration from `~/.config/owo/mux.toml`.
     pub config: TicketsConfig,
+    /// Agent profile IDs detected as installed on the local machine's `PATH` (for launcher highlighting and default fallback).
+    pub installed_agents: HashSet<String>,
     /// Local filesystem checkout roots discovered from local Sessions, keyed by `RepoSlug`.
     pub local_discovered_repo_paths: BTreeMap<RepoSlug, String>,
     /// Repositories discovered across local Sessions, remote Hosts, or `[repos]` matching.
@@ -881,6 +985,7 @@ impl TicketsPanelState {
         Self {
             source: Arc::new(GhTicketSource::new()),
             config,
+            installed_agents: HashSet::new(),
             local_discovered_repo_paths: BTreeMap::new(),
             discovered_repos: BTreeSet::new(),
             dir_repo_cache: HashMap::new(),
@@ -1222,7 +1327,14 @@ impl TicketsPanelState {
         &self.cached_kanban
     }
 
-    /// Opens the pre-filled Dispatch launcher for `ticket` using `config.toml` defaults,
+    /// Resolves the effective default dispatch agent: configured `[dispatch].default_agent`,
+    /// else first installed built-in coding agent on `PATH`, else `"zsh"` (`RULE-027`).
+    pub(crate) fn resolved_default_agent(&self) -> String {
+        let installed_refs: Vec<&str> = self.installed_agents.iter().map(String::as_str).collect();
+        resolve_default_agent(self.config.configured_default_agent(), &installed_refs)
+    }
+
+    /// Opens the pre-filled Dispatch launcher for `ticket` using `mux.toml` and installed-agent defaults,
     /// falling back to the first registered Host when `default_host` is not configured under `[hosts]`.
     pub(crate) fn open_dispatch_launcher(
         &mut self,
@@ -1238,11 +1350,13 @@ impl TicketsPanelState {
             selected_host.map_or_else(|| self.config.default_host.clone(), |host| host.id.clone());
         let host_kind = selected_host.map(|host| &host.kind);
         let repo_root = self.resolve_repo_root_for_host(&ticket.repository, host_kind);
+        let default_agent = self.resolved_default_agent();
         self.dispatch_launcher = Some(DispatchLauncherState::new(
             ticket,
             selected_host_id,
-            self.config.default_agent.clone(),
+            default_agent,
             repo_root,
+            &self.config.agents,
         ));
     }
 
@@ -1296,7 +1410,13 @@ pub(crate) fn render_tickets_tab_content(
 
     if let Some(launcher) = &state.dispatch_launcher {
         content = content.child(render_dispatch_launcher(
-            controller, launcher, "drawer", colors, cx,
+            controller,
+            launcher,
+            &state.config.agents,
+            &state.installed_agents,
+            "drawer",
+            colors,
+            cx,
         ));
     }
 
@@ -2137,10 +2257,70 @@ fn render_selector_pill(
         .child(label)
 }
 
+/// Renders a selectable agent pill button inside the Dispatch launcher, highlighting installed/configured profiles.
+fn render_agent_selector_pill(
+    colors: ThemeColors,
+    id: String,
+    entry: &DispatchAgentPillEntry,
+    on_click: impl Fn(
+        &mut CockpitShell,
+        &gpui::MouseDownEvent,
+        &mut gpui::Window,
+        &mut Context<CockpitShell>,
+    ) + 'static,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let highlighted = entry.selected || entry.installed || entry.custom_configured;
+    let mut pill = div()
+        .id(SharedString::from(id))
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .cursor_pointer()
+        .border_1()
+        .border_color(if entry.selected {
+            rgb(colors.border_accent)
+        } else {
+            rgb(colors.border_subtle)
+        })
+        .bg(if entry.selected {
+            rgb(colors.bg_surface_active)
+        } else {
+            rgb(colors.bg_panel)
+        })
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_xs()
+        .text_color(if highlighted {
+            rgb(colors.text_primary)
+        } else {
+            rgb(colors.text_muted)
+        })
+        .on_mouse_down(MouseButton::Left, cx.listener(on_click));
+    if entry.installed || entry.custom_configured {
+        let dot_color = if entry.installed {
+            colors.status_running
+        } else {
+            colors.accent_primary
+        };
+        pill = pill.child(
+            div()
+                .w(px(TICKET_STATUS_DOT_PX))
+                .h(px(TICKET_STATUS_DOT_PX))
+                .rounded_full()
+                .bg(rgb(dot_color)),
+        );
+    }
+    pill.child(entry.id.clone())
+}
+
 /// Renders the inline Enter-to-go Dispatch launcher displaying Host/agent pills, branch/worktree preview, and Launch/Cancel controls.
 fn render_dispatch_launcher(
     controller: &CockpitController,
     launcher: &DispatchLauncherState,
+    registry: &AgentRegistry,
+    installed_agents: &HashSet<String>,
     id_prefix: &'static str,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
@@ -2162,26 +2342,16 @@ fn render_dispatch_launcher(
         ));
     }
 
-    let mut agent_options: Vec<String> = DISPATCH_AGENT_PRESETS
-        .iter()
-        .map(|preset| (*preset).to_string())
-        .collect();
-    if !agent_options
-        .iter()
-        .any(|candidate| candidate == &launcher.selected_agent)
-    {
-        agent_options.push(launcher.selected_agent.clone());
-    }
+    let agent_entries =
+        dispatch_agent_pill_entries(registry, installed_agents, &launcher.selected_agent);
 
     let mut agent_row = div().flex().items_center().flex_wrap().gap_1();
-    for agent in agent_options {
-        let selected = launcher.selected_agent == agent;
-        let agent_for_click = agent.clone();
-        agent_row = agent_row.child(render_selector_pill(
+    for entry in agent_entries {
+        let agent_for_click = entry.id.clone();
+        agent_row = agent_row.child(render_agent_selector_pill(
             colors,
-            format!("{id_prefix}-dispatch-agent-{agent}"),
-            agent,
-            selected,
+            format!("{id_prefix}-dispatch-agent-{}", entry.id),
+            &entry,
             move |shell, _, _window, cx| {
                 shell.select_dispatch_agent(agent_for_click.clone(), cx);
             },
@@ -2470,7 +2640,13 @@ pub(crate) fn render_tickets_kanban_modal(
     }
     if let Some(launcher) = &state.dispatch_launcher {
         top_banners = top_banners.child(render_dispatch_launcher(
-            controller, launcher, "kanban", colors, cx,
+            controller,
+            launcher,
+            &state.config.agents,
+            &state.installed_agents,
+            "kanban",
+            colors,
+            cx,
         ));
         has_top_banners = true;
     }
@@ -4898,6 +5074,130 @@ mod tests {
         assert!(narrow_anchor.left_px.is_finite() && narrow_anchor.top_px.is_finite());
         assert!(narrow_anchor.width_px <= 240.0);
         assert!(narrow_anchor.max_height_px > 0.0 && narrow_anchor.max_height_px <= 200.0);
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_launcher_pills_and_default_agent_populate_dynamically_from_agent_registry()
+    -> Result<(), owo_mux_core::CoreError> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let config = owo_mux_core::parse_tickets_config(
+            r#"
+[repos]
+"owo-workshop/owo-mux" = "/workspace/owo-mux"
+
+[agents.mybot]
+command = "mybot-bin"
+prompt_args = ["--work", "{prompt}"]
+"#,
+        )?;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let temp_bin_dir = std::env::temp_dir().join(format!("owo-mux-agent-detect-{unique}"));
+        std::fs::create_dir_all(&temp_bin_dir).map_err(|err| {
+            owo_mux_core::CoreError::backend("create temp bin dir", err.to_string())
+        })?;
+
+        let codex_bin = temp_bin_dir.join("codex");
+        let mybot_bin = temp_bin_dir.join("mybot-bin");
+        let non_exec_aider = temp_bin_dir.join("aider");
+        std::fs::write(&codex_bin, "#!/bin/sh\n")
+            .map_err(|err| owo_mux_core::CoreError::backend("write codex bin", err.to_string()))?;
+        std::fs::write(&mybot_bin, "#!/bin/sh\n")
+            .map_err(|err| owo_mux_core::CoreError::backend("write mybot bin", err.to_string()))?;
+        std::fs::write(&non_exec_aider, "not executable")
+            .map_err(|err| owo_mux_core::CoreError::backend("write aider file", err.to_string()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o755))
+                .map_err(|err| owo_mux_core::CoreError::backend("chmod codex", err.to_string()))?;
+            std::fs::set_permissions(&mybot_bin, std::fs::Permissions::from_mode(0o755))
+                .map_err(|err| owo_mux_core::CoreError::backend("chmod mybot", err.to_string()))?;
+            std::fs::set_permissions(&non_exec_aider, std::fs::Permissions::from_mode(0o644))
+                .map_err(|err| owo_mux_core::CoreError::backend("chmod aider", err.to_string()))?;
+        }
+
+        let detected = super::detect_installed_agents_in_dirs(
+            &config.agents,
+            std::slice::from_ref(&temp_bin_dir),
+        );
+        let _ = std::fs::remove_dir_all(&temp_bin_dir);
+
+        assert!(detected.contains("codex"));
+        assert!(detected.contains("mybot"));
+        assert!(!detected.contains("aider"));
+
+        let mut state = TicketsPanelState::new(config, None);
+        state.installed_agents = detected;
+        assert_eq!(state.resolved_default_agent(), "codex");
+
+        let pills = super::dispatch_agent_pill_entries(
+            &state.config.agents,
+            &state.installed_agents,
+            "mybot",
+        );
+        let pill_ids: Vec<&str> = pills.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(
+            pill_ids,
+            vec![
+                "agy", "claude", "codex", "opencode", "goose", "crush", "aider", "zsh", "mybot"
+            ]
+        );
+        let mybot_pill = pills
+            .iter()
+            .find(|entry| entry.id == "mybot")
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "missing mybot pill"))?;
+        assert!(mybot_pill.selected);
+        assert!(mybot_pill.installed);
+        assert!(mybot_pill.custom_configured);
+
+        let repo = RepoSlug::parse("owo-workshop/owo-mux")?;
+        let ticket = owo_mux_core::TicketRecord {
+            id: repo.ticket_id(155),
+            repository: repo,
+            number: 155,
+            title: "Agent-agnostic profiles".into(),
+            url: "https://github.com/owo-workshop/owo-mux/issues/155".into(),
+            body: String::new(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+            is_open: true,
+            parent_number: None,
+            sub_issue_total: 0,
+            sub_issue_completed: 0,
+            open_blocker_count: 0,
+            blocked_by_numbers: Vec::new(),
+            updated_at: None,
+            author: None,
+            comment_count: 0,
+        };
+        let controller = owo_mux_core::CockpitController::new(owo_mux_core::Host::local(
+            HostId::new("local"),
+            "Local",
+        ));
+        state.open_dispatch_launcher(ticket, &controller);
+        let launcher = state
+            .dispatch_launcher
+            .as_mut()
+            .ok_or_else(|| owo_mux_core::CoreError::backend("test", "launcher not opened"))?;
+        assert_eq!(launcher.selected_agent, "codex");
+
+        launcher.selected_agent = "mybot".into();
+        launcher.recompute_preview(&state.config.agents);
+        let plan = launcher
+            .cached_preview
+            .as_ref()
+            .map_err(|err| owo_mux_core::CoreError::backend("test", err.clone()))?;
+        assert_eq!(plan.agent_command, "mybot-bin");
+        assert_eq!(plan.agent_args.len(), 2);
+        assert_eq!(plan.agent_args[0], "--work");
+        assert!(plan.agent_args[1].contains("Agent-agnostic profiles"));
         Ok(())
     }
 }
