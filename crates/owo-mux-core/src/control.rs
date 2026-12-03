@@ -766,7 +766,7 @@ pub struct RegisteredWasmPanel {
 /// Sprite customization payload validated for `set_buddy_sprite`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuddySpriteCommand {
-    /// Switches the Session's Buddy to a built-in Fitness Frenzy species sprite.
+    /// Switches the Session's Buddy to a built-in OwO Standard character sprite.
     Species(crate::domain::BuddySpecies),
     /// Switches the Session's Buddy to any built-in icon across registered Icon Packs (`"<pack>:<slug>"`).
     Icon(BuddyIconId),
@@ -6749,7 +6749,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "icon_pack",
                         SchemaType::Scalar("string"),
-                        "Buddy Icon Pack: fitness_frenzy, standard (code_buddy_standard), or agent",
+                        "Buddy Icon Pack: owo_standard (owo) or agent",
                     ),
                     (
                         "custom_buddy_id",
@@ -7145,7 +7145,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "set_buddy_species",
-            "Switch a Session's Buddy to a built-in Fitness Frenzy pixel-art character.",
+            "Switch a Session's Buddy to a built-in OwO Standard pixel-art character.",
             json_object_schema(
                 &[
                     (
@@ -7744,12 +7744,13 @@ enum SchemaType {
     StringArray,
 }
 
-/// Shared MCP schema description listing all built-in Fitness Frenzy Buddy species slugs.
-const BUILTIN_SPECIES_SCHEMA_HELP: &str = "Built-in Fitness Frenzy species: mumbo, crypto, lil_coach, jumper, shiney, mr_melts, cake, caky3, mini_coach, bronze, silver, gold, diamond";
+/// Shared MCP schema description listing all built-in OwO Standard Buddy character slugs.
+const BUILTIN_SPECIES_SCHEMA_HELP: &str =
+    "Built-in OwO Standard species: pincer, owo_bot, neko, clack, pip, hex, spark, wisp";
 /// Shared MCP schema description for cross-pack `"<pack>:<slug>"` Buddy icon identifiers.
-const BUILTIN_ICON_SCHEMA_HELP: &str = "Cross-pack icon id \"<pack>:<slug>\" (packs: fitness_frenzy, code_buddy_standard, agent; standard slugs: squircle, pill, spark, hex, cloud, cube, orbit, ghost; agent slugs: claude_code, gemini_antigravity, codex, shell)";
+const BUILTIN_ICON_SCHEMA_HELP: &str = "Cross-pack icon id \"<pack>:<slug>\" (packs: owo_standard, agent; owo_standard slugs: pincer, owo_bot, neko, clack, pip, hex, spark, wisp; agent slugs: claude_code, gemini_antigravity, codex, open_cli, shell)";
 
-/// Extracts and validates the required `species` field against built-in Fitness Frenzy species names and legacy aliases.
+/// Extracts and validates the required `species` field against built-in OwO Standard character slugs and aliases.
 fn require_buddy_species(
     tool: &str,
     args: &BTreeMap<String, JsonValue>,

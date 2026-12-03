@@ -94,7 +94,7 @@ fn agent_pack_renders_valid_distinct_unclipped_64x64_bgra_frames_for_all_agents_
     assert_eq!(
         typing_frame_zero_by_agent.len(),
         DetectedAgentKind::ALL.len(),
-        "all 4 DetectedAgentKind icons must render distinct artwork"
+        "all 5 DetectedAgentKind icons must render distinct artwork"
     );
     Ok(())
 }
@@ -161,7 +161,7 @@ fn agent_pack_poses_render_waving_exclamation_snooze_dimming_and_alarmed_questio
 }
 
 #[test]
-fn sprite_atlas_lazily_caches_and_warms_all_pack3_agent_icons() -> TestResult {
+fn sprite_atlas_lazily_caches_and_warms_all_pack2_agent_icons() -> TestResult {
     let mut atlas = BuddySpriteAtlas::new();
     for &icon in IconPackId::Agent.icons() {
         for pose in BuddyPose::ALL {

@@ -1,7 +1,7 @@
 use crate::buddies::BuddyError;
 use crate::icon_packs::normalize_identifier;
 
-/// Number of animation frames per pose for every built-in Pack 3 `"Agent (Auto)"` icon.
+/// Number of animation frames per pose for every built-in Pack 2 `"Agent (Auto)"` icon.
 pub const AGENT_BUDDY_FRAME_COUNT: usize = 8;
 
 /// Interactive shell executable basenames treated as an idle prompt by Signal 0 (`RULE-027`).
@@ -16,17 +16,20 @@ pub enum DetectedAgentKind {
     GeminiAntigravity,
     /// OpenAI Codex CLI session.
     Codex,
+    /// Open-source CLI coding agent session (`opencode`, `goose`, `aider`).
+    OpenCli,
     /// Plain interactive shell or unrecognized non-agent foreground process.
     #[default]
     Shell,
 }
 
 impl DetectedAgentKind {
-    /// Ordered roster of all 4 Pack 3 `"Agent (Auto)"` icons.
-    pub const ALL: [Self; 4] = [
+    /// Ordered roster of all 5 Pack 2 `"Agent (Auto)"` icons.
+    pub const ALL: [Self; 5] = [
         Self::ClaudeCode,
         Self::GeminiAntigravity,
         Self::Codex,
+        Self::OpenCli,
         Self::Shell,
     ];
 
@@ -36,7 +39,8 @@ impl DetectedAgentKind {
             Self::ClaudeCode => 0,
             Self::GeminiAntigravity => 1,
             Self::Codex => 2,
-            Self::Shell => 3,
+            Self::OpenCli => 3,
+            Self::Shell => 4,
         }
     }
 
@@ -52,6 +56,7 @@ impl DetectedAgentKind {
             Self::ClaudeCode => "claude_code",
             Self::GeminiAntigravity => "gemini_antigravity",
             Self::Codex => "codex",
+            Self::OpenCli => "open_cli",
             Self::Shell => "shell",
         }
     }
@@ -62,6 +67,7 @@ impl DetectedAgentKind {
             Self::ClaudeCode => "Claude",
             Self::GeminiAntigravity => "Gemini",
             Self::Codex => "Codex",
+            Self::OpenCli => "Open CLI",
             Self::Shell => "Shell",
         }
     }
@@ -77,6 +83,7 @@ impl DetectedAgentKind {
                 return Ok(Self::GeminiAntigravity);
             }
             "codex" | "openai" => return Ok(Self::Codex),
+            "open_cli" | "opencode" | "goose" | "aider" => return Ok(Self::OpenCli),
             "shell" | "terminal" => return Ok(Self::Shell),
             _ => {}
         }
@@ -85,6 +92,7 @@ impl DetectedAgentKind {
             "claudecode" | "claude" => Ok(Self::ClaudeCode),
             "geminiantigravity" | "gemini" | "antigravity" | "agy" => Ok(Self::GeminiAntigravity),
             "codex" | "openai" => Ok(Self::Codex),
+            "opencli" | "openagent" | "opencode" | "goose" | "aider" => Ok(Self::OpenCli),
             "shell" | "terminal" | "terminalbuddy" => Ok(Self::Shell),
             _ => Err(BuddyError::UnknownIconId(raw.trim().to_string())),
         }
@@ -139,6 +147,13 @@ pub fn classify_foreground_command(command: &str) -> CommandClassification {
     if normalized == "codex" || normalized.starts_with("codex-") {
         return CommandClassification::Agent(DetectedAgentKind::Codex);
     }
+    if matches!(normalized.as_str(), "opencode" | "goose" | "aider")
+        || normalized.starts_with("opencode-")
+        || normalized.starts_with("goose-")
+        || normalized.starts_with("aider-")
+    {
+        return CommandClassification::Agent(DetectedAgentKind::OpenCli);
+    }
     CommandClassification::Fallthrough
 }
 
@@ -152,6 +167,9 @@ const TITLE_TOKEN_RULES: &[(&str, bool, DetectedAgentKind)] = &[
     ("agy", true, DetectedAgentKind::GeminiAntigravity),
     ("codex-cli", true, DetectedAgentKind::Codex),
     ("codex", true, DetectedAgentKind::Codex),
+    ("opencode", true, DetectedAgentKind::OpenCli),
+    ("goose", true, DetectedAgentKind::OpenCli),
+    ("aider", true, DetectedAgentKind::OpenCli),
 ];
 
 /// Token patterns matched for Signal 3 `is_statusline_row` footers (`(needle, require_right_boundary, agent)`).
@@ -176,6 +194,9 @@ const FOOTER_TOKEN_RULES: &[(&str, bool, DetectedAgentKind)] = &[
     ("o3-mini", true, DetectedAgentKind::Codex),
     ("codex-", false, DetectedAgentKind::Codex),
     ("gpt-", false, DetectedAgentKind::Codex),
+    ("opencode", true, DetectedAgentKind::OpenCli),
+    ("goose", true, DetectedAgentKind::OpenCli),
+    ("aider", true, DetectedAgentKind::OpenCli),
 ];
 
 /// Classifies a terminal OSC 0/2 title or `tmux #{pane_title}` string for Signal 2.

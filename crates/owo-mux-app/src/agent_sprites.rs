@@ -2,16 +2,55 @@ use std::f32::consts::{FRAC_PI_6, TAU};
 
 use owo_mux_core::{AGENT_BUDDY_FRAME_COUNT, BuddyPose, DetectedAgentKind};
 
-use crate::standard_pack::{
-    BADGE_MAX_Y_PX, BADGE_MIN_X_PX, CANVAS_CENTER_PX, CHANNEL_MAX_F32, HEX_FOLD_TAN, INK_COLOR,
-    OUTLINE_WIDTH_PX, SNOOZING_LUMA_SCALE, WHITE_COLOR, aa_coverage, composite_over,
-    composite_pose_badge, lerp, sd_circle, sd_four_point_star, sd_regular_hexagon, sd_segment,
-    to_u8_channel,
-};
+use crate::standard_pack::OWO_SNOOZING_LUMA_SCALE;
 
 /// Target Retina physical pixel edge length (64x64 BGRA8, 1:1 at 2x scale for 32x32 logical display).
 pub const AGENT_SPRITE_PIXEL_DIM: u32 = 64;
-/// Logical pixel-art grid edge length upscaled 2x nearest-neighbor for pixel sprites (`ClaudeCode`, `Shell`).
+/// Canvas center coordinate in pixel space (`32.0` for 64x64).
+const CANVAS_CENTER_PX: f32 = 32.0;
+/// Anti-aliasing half-band width in pixels (`1.0` px smooth ramp across `[-0.5, +0.5]`).
+const AA_HALF_WIDTH_PX: f32 = 0.5;
+/// Crisp dark outline stroke thickness around SDF agent bodies in pixels.
+const OUTLINE_WIDTH_PX: f32 = 1.5;
+/// Dark readability outline stroke thickness around top-right pose badges in pixels.
+const GLYPH_OUTLINE_WIDTH_PX: f32 = 1.35;
+/// Maximum 8-bit color channel value as `f32` for alpha conversion and clamping.
+const CHANNEL_MAX_F32: f32 = 255.0;
+/// Small positive threshold avoiding division by zero in compositing and segment SDFs.
+const EPSILON_F32: f32 = 1e-6;
+/// Minimum X pixel coordinate for evaluating top-right pose badges.
+const BADGE_MIN_X_PX: f32 = 38.0;
+/// Maximum Y pixel coordinate for evaluating top-right pose badges.
+const BADGE_MAX_Y_PX: f32 = 30.0;
+/// Signed-distance constants for regular hexagon folding (`-sqrt(3)/2`, `1/2`, `1/sqrt(3)`).
+const HEX_FOLD_X: f32 = -0.866_025_4;
+/// Y component of regular hexagon normal vector (`sin(30 deg)`).
+const HEX_FOLD_Y: f32 = 0.5;
+/// Tangent of 30 degrees (`tan(pi/6) = 1/sqrt(3)`) clamping regular hexagon edges.
+const HEX_FOLD_TAN: f32 = 0.577_350_26;
+/// Dark ink RGB (`#151828`) used for outlines and pose badge borders.
+const INK_COLOR: [f32; 3] = [21.0, 24.0, 40.0];
+/// Soft white highlight RGB (`#F8FAFC`).
+const WHITE_COLOR: [f32; 3] = [248.0, 250.0, 252.0];
+/// Warm amber RGB for the `BuddyPose::Waving` `!` badge (`#E3B341`).
+const WAVING_AMBER_COLOR: [f32; 3] = [227.0, 179.0, 65.0];
+/// Alert coral-red RGB for the `BuddyPose::Alarmed` `?` badge (`#FF6A5C`).
+const ALARMED_RED_COLOR: [f32; 3] = [255.0, 106.0, 92.0];
+/// Cool periwinkle-white RGB for the drifting `BuddyPose::Snoozing` `z` glyph (`#CBD5E1`).
+const SNOOZING_Z_COLOR: [f32; 3] = [203.0, 213.0, 225.0];
+/// Satin brass primary chassis RGBA for `OpenCli` (`#C8A86B`).
+const OPEN_CLI_BRASS: [u8; 4] = [200, 168, 107, 255];
+/// Brass highlight top trim RGBA for `OpenCli` (`#DEC084`).
+const OPEN_CLI_BRASS_TOP: [u8; 4] = [222, 192, 132, 255];
+/// Deep anodized screen well RGBA for `OpenCli` (`#101113`).
+const OPEN_CLI_VISOR: [u8; 4] = [16, 17, 19, 255];
+/// Telemetry cyan glyph RGBA for `OpenCli` (`#39C5CF`).
+const OPEN_CLI_CYAN: [u8; 4] = [57, 197, 207, 255];
+/// Warm white pulse glyph RGBA for `OpenCli` (`#ECEAE4`).
+const OPEN_CLI_GLYPH_BRIGHT: [u8; 4] = [236, 234, 228, 255];
+/// Alert coral glyph RGBA for `OpenCli` in `BuddyPose::Alarmed` (`#FF6A5C`).
+const OPEN_CLI_ALERT: [u8; 4] = [255, 106, 92, 255];
+/// Logical pixel-art grid edge length upscaled 2x nearest-neighbor for pixel sprites (`ClaudeCode`, `OpenCli`, `Shell`).
 const PIXEL_GRID_DIM: usize = 32;
 /// Integer upscale factor turning 32x32 pixel grids into crisp 64x64 Retina BGRA8 buffers.
 const PIXEL_UPSCALE: usize = 2;
@@ -91,7 +130,7 @@ const SDF_ALARMED_DX: [f32; AGENT_BUDDY_FRAME_COUNT] = [-2.8, 2.8, -2.4, 2.4, -2
 /// Per-frame 64px vertical jitter for SDF agent sprites in `BuddyPose::Alarmed`.
 const SDF_ALARMED_DY: [f32; AGENT_BUDDY_FRAME_COUNT] = [0.0, -1.2, 0.5, -1.0, 0.0, -1.2, 0.4, -0.8];
 
-/// Precomputed pose badge drift and luminance parameters shared by all Pack 3 sprites.
+/// Precomputed pose badge drift and luminance parameters shared by all Pack 2 sprites.
 #[derive(Clone, Copy)]
 struct PoseBadgeParams {
     /// Horizontal top-right badge drift offset in pixels.
@@ -100,11 +139,11 @@ struct PoseBadgeParams {
     badge_dy: f32,
     /// Opacity multiplier for drifting `BuddyPose::Snoozing` `z` glyph.
     z_alpha: f32,
-    /// RGB luminance multiplier (`1.0` normally, `SNOOZING_LUMA_SCALE` when snoozing).
+    /// RGB luminance multiplier (`1.0` normally, `OWO_SNOOZING_LUMA_SCALE` when snoozing).
     luma_scale: f32,
 }
 
-/// Renders one animated Pack 3 `"Agent (Auto)"` icon frame into a 64x64 Retina BGRA8 buffer (`16,384` bytes).
+/// Renders one animated Pack 2 `"Agent (Auto)"` icon frame into a 64x64 Retina BGRA8 buffer (`16,384` bytes).
 pub fn render_agent_buddy_bgra(
     agent: DetectedAgentKind,
     pose: BuddyPose,
@@ -115,6 +154,7 @@ pub fn render_agent_buddy_bgra(
         DetectedAgentKind::ClaudeCode => render_claude_pixel_bgra(pose, frame),
         DetectedAgentKind::GeminiAntigravity => render_gemini_star_bgra(pose, frame),
         DetectedAgentKind::Codex => render_codex_knot_bgra(pose, frame),
+        DetectedAgentKind::OpenCli => render_open_cli_buddy_bgra(pose, frame),
         DetectedAgentKind::Shell => render_shell_buddy_bgra(pose, frame),
     }
 }
@@ -140,7 +180,7 @@ fn pose_badge_params(pose: BuddyPose, frame: usize) -> PoseBadgeParams {
                 badge_dx: drift * 4.0,
                 badge_dy: -drift * 4.5,
                 z_alpha: (1.0 - (drift - 0.35).abs() * 0.9).clamp(0.55, 1.0),
-                luma_scale: SNOOZING_LUMA_SCALE,
+                luma_scale: OWO_SNOOZING_LUMA_SCALE,
             }
         }
         BuddyPose::Alarmed => PoseBadgeParams {
@@ -208,7 +248,7 @@ where
     bgra
 }
 
-/// Logical 32x32 RGBA pixel canvas used to author crisp pixel-art Pack 3 sprites before 2x Retina upscaling.
+/// Logical 32x32 RGBA pixel canvas used to author crisp pixel-art Pack 2 sprites before 2x Retina upscaling.
 struct PixelGrid32 {
     /// Row-major 32x32 RGBA8 pixel buffer.
     rgba: [[u8; 4]; PIXEL_GRID_DIM * PIXEL_GRID_DIM],
@@ -641,4 +681,271 @@ fn render_codex_knot_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
             out_r, out_g, out_b, out_a, body_r, body_g, body_b, outer_cov,
         );
     })
+}
+
+/// Renders the open-source CLI agent pixel companion (`OpenCli`: brass chassis with glowing cyan `< >` visor).
+fn render_open_cli_buddy_bgra(pose: BuddyPose, frame: usize) -> Vec<u8> {
+    let mut grid = PixelGrid32::new();
+    let (dx, dy) = match pose {
+        BuddyPose::Typing => (
+            0,
+            if matches!(frame, 2 | 3 | 6 | 7) {
+                -1
+            } else {
+                0
+            },
+        ),
+        BuddyPose::Waving => (0, PIXEL_WAVING_DY[frame]),
+        BuddyPose::Snoozing => (0, if frame < 4 { 1 } else { 2 }),
+        BuddyPose::Alarmed => (PIXEL_ALARMED_DX[frame], PIXEL_ALARMED_DY[frame]),
+    };
+
+    let x0 = 6 + dx;
+    let x1 = 26 + dx;
+    let y0 = 9 + dy;
+    let y1 = 23 + dy;
+
+    let antenna_bob = i32::from(pose == BuddyPose::Typing && frame.is_multiple_of(2));
+    grid.fill_rect(x0 + 3, y0 - 3 + antenna_bob, x0 + 5, y0, OPEN_CLI_BRASS);
+    grid.fill_rect(
+        x1 - 5,
+        y0 - 3 + (1 - antenna_bob),
+        x1 - 3,
+        y0,
+        OPEN_CLI_BRASS,
+    );
+
+    grid.fill_rect(x0, y0, x1, y1, OPEN_CLI_BRASS);
+    grid.fill_rect(x0 + 1, y0, x1 - 1, y0 + 2, OPEN_CLI_BRASS_TOP);
+    grid.fill_rect(x0 + 2, y0 + 3, x1 - 2, y1 - 2, OPEN_CLI_VISOR);
+
+    let foot_lift = match pose {
+        BuddyPose::Waving => i32::from(frame % 2 == 1),
+        BuddyPose::Alarmed => i32::from(frame.is_multiple_of(2)),
+        _ => 0,
+    };
+    grid.fill_rect(x0 + 4, y1, x0 + 7, y1 + 2 - foot_lift, OPEN_CLI_BRASS);
+    grid.fill_rect(x1 - 7, y1, x1 - 4, y1 + 2 - foot_lift, OPEN_CLI_BRASS);
+
+    grid.apply_outline(SHELL_OUTLINE);
+
+    let glyph = match pose {
+        BuddyPose::Alarmed => OPEN_CLI_ALERT,
+        BuddyPose::Typing if frame.is_multiple_of(4) => OPEN_CLI_GLYPH_BRIGHT,
+        _ => OPEN_CLI_CYAN,
+    };
+    let gy = y0 + 6;
+    let lx = x0 + 4;
+    grid.set(lx + 2, gy, glyph);
+    grid.set(lx + 1, gy + 1, glyph);
+    grid.set(lx, gy + 2, glyph);
+    grid.set(lx + 1, gy + 3, glyph);
+    grid.set(lx + 2, gy + 4, glyph);
+
+    let rx = x1 - 7;
+    grid.set(rx, gy, glyph);
+    grid.set(rx + 1, gy + 1, glyph);
+    grid.set(rx + 2, gy + 2, glyph);
+    grid.set(rx + 1, gy + 3, glyph);
+    grid.set(rx, gy + 4, glyph);
+
+    let mid_x = (x0 + x1) / 2;
+    if pose != BuddyPose::Snoozing || frame < 4 {
+        grid.set(mid_x, gy + 1, glyph);
+        grid.set(mid_x - 1, gy + 2, glyph);
+        grid.set(mid_x - 1, gy + 3, glyph);
+    }
+
+    grid.finish_bgra64(pose, frame)
+}
+
+/// Composites crisp pose status badges in the top-right quadrant (`!` amber, `z` drifting, `?` coral-red).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn composite_pose_badge(
+    pose: BuddyPose,
+    fx: f32,
+    fy: f32,
+    badge_dx: f32,
+    badge_dy: f32,
+    z_alpha: f32,
+    out_r: &mut f32,
+    out_g: &mut f32,
+    out_b: &mut f32,
+    out_a: &mut f32,
+) {
+    match pose {
+        BuddyPose::Typing => {}
+        BuddyPose::Waving => {
+            let bx = fx - (54.5 + badge_dx);
+            let by = fy - (14.2 + badge_dy);
+            if bx.abs() > 5.0 || !(-11.5..=11.0).contains(&by) {
+                return;
+            }
+            let stem = sd_segment(bx, by, 0.0, -7.2, 0.0, 1.8) - 2.1;
+            let dot = sd_circle(bx, by - 6.6, 2.1);
+            let d = stem.min(dot);
+            composite_outlined_glyph(d, WAVING_AMBER_COLOR, 1.0, out_r, out_g, out_b, out_a);
+        }
+        BuddyPose::Snoozing => {
+            let bx = fx - (49.5 + badge_dx);
+            let by = fy - (15.5 + badge_dy);
+            if bx.abs() > 7.8 || by.abs() > 7.6 {
+                return;
+            }
+            let top = sd_segment(bx, by, -4.0, -3.8, 4.0, -3.8);
+            let diag = sd_segment(bx, by, 4.0, -3.8, -4.0, 3.8);
+            let bot = sd_segment(bx, by, -4.0, 3.8, 4.0, 3.8);
+            let d = top.min(diag).min(bot) - 1.35;
+            composite_outlined_glyph(d, SNOOZING_Z_COLOR, z_alpha, out_r, out_g, out_b, out_a);
+        }
+        BuddyPose::Alarmed => {
+            let bx = fx - (51.8 + badge_dx);
+            let by = fy - (14.2 + badge_dy);
+            if bx.abs() > 8.5 || !(-11.2..=11.5).contains(&by) {
+                return;
+            }
+            let hook = sd_question_hook_arc(bx, by + 3.2, 4.0) - 1.85;
+            let stem = sd_segment(bx, by, 0.2, 0.8, 0.2, 3.0) - 1.85;
+            let neck = sd_segment(bx, by, 3.6, -1.8, 0.2, 0.8) - 1.85;
+            let dot = sd_circle(bx - 0.2, by - 7.0, 2.0);
+            let d = hook.min(stem).min(neck).min(dot);
+            composite_outlined_glyph(d, ALARMED_RED_COLOR, 1.0, out_r, out_g, out_b, out_a);
+        }
+    }
+}
+
+/// Continuous Euclidean distance to the 270-degree top-and-right circular hook arc of `?` centered at the origin.
+#[inline]
+fn sd_question_hook_arc(x: f32, y: f32, radius: f32) -> f32 {
+    if y <= 0.0 || x >= 0.0 {
+        sd_circle(x, y, radius).abs()
+    } else {
+        let d_left = ((x + radius) * (x + radius) + y * y).sqrt();
+        let d_bottom = (x * x + (y - radius) * (y - radius)).sqrt();
+        d_left.min(d_bottom)
+    }
+}
+
+/// Composites an anti-aliased glyph with dark readability outline over the current pixel.
+#[inline]
+fn composite_outlined_glyph(
+    sdf: f32,
+    fill_rgb: [f32; 3],
+    opacity: f32,
+    out_r: &mut f32,
+    out_g: &mut f32,
+    out_b: &mut f32,
+    out_a: &mut f32,
+) {
+    let outer_cov = aa_coverage(sdf - GLYPH_OUTLINE_WIDTH_PX) * opacity;
+    if outer_cov <= 0.0 {
+        return;
+    }
+    let fill_cov = aa_coverage(sdf);
+    let r = lerp(INK_COLOR[0], fill_rgb[0], fill_cov);
+    let g = lerp(INK_COLOR[1], fill_rgb[1], fill_cov);
+    let b = lerp(INK_COLOR[2], fill_rgb[2], fill_cov);
+    composite_over(out_r, out_g, out_b, out_a, r, g, b, outer_cov);
+}
+
+/// Converts signed distance (pixels, negative inside) to `[0.0, 1.0]` analytical anti-aliased coverage.
+#[inline]
+fn aa_coverage(sdf: f32) -> f32 {
+    (AA_HALF_WIDTH_PX - sdf).clamp(0.0, 1.0)
+}
+
+/// Straight-alpha Porter-Duff `source-over` compositing onto an accumulated pixel.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn composite_over(
+    dst_r: &mut f32,
+    dst_g: &mut f32,
+    dst_b: &mut f32,
+    dst_a: &mut f32,
+    src_r: f32,
+    src_g: f32,
+    src_b: f32,
+    src_a: f32,
+) {
+    if src_a <= 0.0 {
+        return;
+    }
+    let inv = 1.0 - src_a;
+    let new_a = src_a + *dst_a * inv;
+    if new_a > EPSILON_F32 {
+        let dst_weight = *dst_a * inv;
+        *dst_r = (src_r * src_a + *dst_r * dst_weight) / new_a;
+        *dst_g = (src_g * src_a + *dst_g * dst_weight) / new_a;
+        *dst_b = (src_b * src_a + *dst_b * dst_weight) / new_a;
+        *dst_a = new_a;
+    }
+}
+
+/// Linearly interpolates between `a` and `b` by `t`.
+#[inline]
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Clamps and rounds a floating-point channel `[0.0, 255.0]` to `u8`.
+#[inline]
+fn to_u8_channel(value: f32) -> u8 {
+    value.clamp(0.0, CHANNEL_MAX_F32).round() as u8
+}
+
+/// Signed distance to a circle of radius `r` centered at the origin.
+#[inline]
+fn sd_circle(x: f32, y: f32, r: f32) -> f32 {
+    (x * x + y * y).sqrt() - r
+}
+
+/// Signed distance to a regular flat-top hexagon with apothem `r`.
+#[inline]
+fn sd_regular_hexagon(x: f32, y: f32, r: f32) -> f32 {
+    let mut px = x.abs();
+    let mut py = y.abs();
+    let dot = (HEX_FOLD_X * px + HEX_FOLD_Y * py).min(0.0);
+    px -= 2.0 * dot * HEX_FOLD_X;
+    py -= 2.0 * dot * HEX_FOLD_Y;
+    px -= px.clamp(-HEX_FOLD_TAN * r, HEX_FOLD_TAN * r);
+    py -= r;
+    (px * px + py * py).sqrt() * py.signum()
+}
+
+/// Signed distance to a plump concave 4-point star with outer reach `outer` and inner waist `waist`.
+#[inline]
+fn sd_four_point_star(x: f32, y: f32, outer: f32, waist: f32) -> f32 {
+    let ax = x.abs();
+    let ay = y.abs();
+    let (px, py) = if ax > ay { (ax, ay) } else { (ay, ax) };
+    let dx = px - outer;
+    let dy = py;
+    let ex = waist - outer;
+    let ey = waist;
+    let t = ((dx * ex + dy * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+    let cx = dx - ex * t;
+    let cy = dy - ey * t;
+    let dist = (cx * cx + cy * cy).sqrt();
+    let cross = dx * ey - dy * ex;
+    let signed = if cross < 0.0 { -dist } else { dist };
+    signed - 2.4
+}
+
+/// Signed distance to a line segment from `(ax, ay)` to `(bx, by)`.
+#[inline]
+fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = bax * bax + bay * bay;
+    let h = if denom > EPSILON_F32 {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    (dx * dx + dy * dy).sqrt()
 }

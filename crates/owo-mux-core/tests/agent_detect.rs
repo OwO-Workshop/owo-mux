@@ -4,16 +4,15 @@ use std::collections::{BTreeMap, HashSet};
 
 use owo_mux_core::{
     AGENT_BUDDY_FRAME_COUNT, ArtifactStateSnapshot, BuddyError, BuddyIconId, BuddyPose,
-    BuddySpecies, BuddyStateController, CockpitRuntime, CockpitStateSnapshot,
-    CommandClassification, CoreError, DetectedAgentKind, DispatchLauncherSnapshot, Host,
-    HostConnectionStatus, HostId, IconPackId, KeepAliveController, PowerEnvironment, PowerSource,
-    SessionAgentDetector, SessionBackend, SessionIconContext, SessionProcessLiveness,
-    SettingsStateSnapshot, SimPowerAssertion, SimSessionBackend, SimTerminalBackend, StandardBuddy,
-    TELEMETRY_POLL_INTERVAL_MS, TerminalSize, ThemeColors, ThemePreset, TicketFilter,
-    TicketSyncPhase, TicketsStateSnapshot, UiStateSnapshot, WindowsStateSnapshot,
-    classify_foreground_command, classify_title, encode_list_panes, execute_get_session_status,
-    execute_list_sessions, parse_footer_telemetry_and_agent, parse_pane_row,
-    serialize_cockpit_state,
+    BuddyStateController, CockpitRuntime, CockpitStateSnapshot, CommandClassification, CoreError,
+    DetectedAgentKind, DispatchLauncherSnapshot, Host, HostConnectionStatus, HostId, IconPackId,
+    KeepAliveController, PowerEnvironment, PowerSource, SessionAgentDetector, SessionBackend,
+    SessionIconContext, SessionProcessLiveness, SettingsStateSnapshot, SimPowerAssertion,
+    SimSessionBackend, SimTerminalBackend, StandardBuddy, TELEMETRY_POLL_INTERVAL_MS, TerminalSize,
+    ThemeColors, ThemePreset, TicketFilter, TicketSyncPhase, TicketsStateSnapshot, UiStateSnapshot,
+    WindowsStateSnapshot, classify_foreground_command, classify_title, encode_list_panes,
+    execute_get_session_status, execute_list_sessions, parse_footer_telemetry_and_agent,
+    parse_pane_row, serialize_cockpit_state,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -40,18 +39,15 @@ fn pack3_agent_registry_wire_ids_dense_indices_and_context_resolution() -> TestR
             DetectedAgentKind::ClaudeCode,
             DetectedAgentKind::GeminiAntigravity,
             DetectedAgentKind::Codex,
+            DetectedAgentKind::OpenCli,
             DetectedAgentKind::Shell,
         ]
     );
     assert_eq!(
         IconPackId::ALL,
-        [
-            IconPackId::FitnessFrenzy,
-            IconPackId::CodeBuddyStandard,
-            IconPackId::Agent,
-        ]
+        [IconPackId::OwOStandard, IconPackId::Agent]
     );
-    assert_eq!(IconPackId::Agent.index(), 2);
+    assert_eq!(IconPackId::Agent.index(), 1);
     assert_eq!(IconPackId::Agent.slug(), "agent");
     assert_eq!(IconPackId::Agent.label(), "Agent (Auto)");
     assert_eq!(IconPackId::parse("agent"), Ok(IconPackId::Agent));
@@ -60,7 +56,7 @@ fn pack3_agent_registry_wire_ids_dense_indices_and_context_resolution() -> TestR
 
     assert_eq!(
         BuddyIconId::TOTAL_COUNT,
-        BuddySpecies::ALL.len() + StandardBuddy::ALL.len() + DetectedAgentKind::ALL.len()
+        StandardBuddy::ALL.len() + DetectedAgentKind::ALL.len()
     );
     assert_eq!(
         IconPackId::Agent.icons().len(),
@@ -79,22 +75,42 @@ fn pack3_agent_registry_wire_ids_dense_indices_and_context_resolution() -> TestR
     }
     assert_eq!(
         seen_picker_dense.len(),
-        BuddySpecies::DEFAULT_ROTATION.len()
-            + StandardBuddy::ALL.len()
-            + DetectedAgentKind::ALL.len()
+        StandardBuddy::ALL.len() + DetectedAgentKind::ALL.len()
     );
 
     let mut seen_atlas_dense = HashSet::new();
-    for &species in &BuddySpecies::ALL {
-        assert!(seen_atlas_dense.insert(BuddyIconId::FitnessFrenzy(species).dense_index()));
-    }
     for &buddy in &StandardBuddy::ALL {
-        assert!(seen_atlas_dense.insert(BuddyIconId::CodeBuddyStandard(buddy).dense_index()));
+        assert!(seen_atlas_dense.insert(BuddyIconId::OwOStandard(buddy).dense_index()));
     }
     for &agent in &DetectedAgentKind::ALL {
         assert!(seen_atlas_dense.insert(BuddyIconId::Agent(agent).dense_index()));
     }
     assert_eq!(seen_atlas_dense.len(), BuddyIconId::TOTAL_COUNT);
+
+    assert_eq!(
+        BuddyIconId::Agent(DetectedAgentKind::OpenCli).wire_id(),
+        "agent:open_cli"
+    );
+    assert_eq!(
+        BuddyIconId::parse_wire_id("agent:opencode"),
+        Ok(BuddyIconId::Agent(DetectedAgentKind::OpenCli))
+    );
+    assert_eq!(
+        classify_foreground_command("opencode"),
+        CommandClassification::Agent(DetectedAgentKind::OpenCli)
+    );
+    assert_eq!(
+        classify_foreground_command("goose"),
+        CommandClassification::Agent(DetectedAgentKind::OpenCli)
+    );
+    assert_eq!(
+        classify_foreground_command("aider"),
+        CommandClassification::Agent(DetectedAgentKind::OpenCli)
+    );
+    assert_eq!(
+        classify_title("OpenCode — refactor sprite atlas"),
+        Some(DetectedAgentKind::OpenCli)
+    );
 
     assert_eq!(
         BuddyIconId::Agent(DetectedAgentKind::ClaudeCode).wire_id(),

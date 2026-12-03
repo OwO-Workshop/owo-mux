@@ -59,7 +59,7 @@ fn sample_entry(
         host_id: HostId::new(host),
         working_directory: cwd.map(ToString::to_string),
         tmux_pane_id: pane_id.map(ToString::to_string),
-        buddy_species: Some(BuddySpecies::Crypto),
+        buddy_species: Some(BuddySpecies::OwoBot),
         buddy_icon: None,
         linked_ticket_id: None,
         closed_at_ms,
@@ -92,8 +92,8 @@ fn save_and_load_round_trip_preserves_all_fields_and_sets_0600_mode()
         host_id: HostId::new("devbox"),
         working_directory: Some("/workspace/owo-mux".into()),
         tmux_pane_id: Some("%7".into()),
-        buddy_species: Some(BuddySpecies::MrMelts),
-        buddy_icon: Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Spark)),
+        buddy_species: Some(BuddySpecies::Pip),
+        buddy_icon: Some(BuddyIconId::OwOStandard(StandardBuddy::Spark)),
         linked_ticket_id: Some(TicketId::new("OwO-Workshop/owo-mux#164")),
         closed_at_ms: 1_700_000_000_000,
     });
@@ -102,7 +102,7 @@ fn save_and_load_round_trip_preserves_all_fields_and_sets_0600_mode()
         host_id: HostId::new("local"),
         working_directory: None,
         tmux_pane_id: None,
-        buddy_species: Some(BuddySpecies::Mumbo),
+        buddy_species: Some(BuddySpecies::Pincer),
         buddy_icon: None,
         linked_ticket_id: None,
         closed_at_ms: 1_700_000_050_000,
@@ -125,7 +125,7 @@ fn save_and_load_round_trip_preserves_all_fields_and_sets_0600_mode()
     assert_eq!(loaded_history.entries()[1].title, "Ticket #164 worker");
     assert_eq!(
         loaded_history.entries()[1].buddy_icon,
-        Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Spark))
+        Some(BuddyIconId::OwOStandard(StandardBuddy::Spark))
     );
     assert_eq!(
         loaded_history.entries()[1].linked_ticket_id,
@@ -275,7 +275,7 @@ fn capture_closed_session_extracts_title_host_cwd_buddy_ticket_and_pane_id()
     )?;
 
     let mut buddies = BuddyStateController::new();
-    buddies.set_species_override(session_id, BuddySpecies::Gold);
+    buddies.set_species_override(session_id, BuddySpecies::Hex);
 
     let Some(captured) =
         capture_closed_session_history_entry(&controller, &buddies, session_id, 9_999_000, |id| {
@@ -292,7 +292,7 @@ fn capture_closed_session_extracts_title_host_cwd_buddy_ticket_and_pane_id()
         Some("/workspace/owo-mux")
     );
     assert_eq!(captured.tmux_pane_id.as_deref(), Some("%9"));
-    assert_eq!(captured.buddy_species, Some(BuddySpecies::Gold));
+    assert_eq!(captured.buddy_species, Some(BuddySpecies::Hex));
     assert_eq!(
         captured.linked_ticket_id,
         Some(TicketId::new("OwO-Workshop/owo-mux#164"))

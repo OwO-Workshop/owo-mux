@@ -15,11 +15,11 @@ use crate::cockpit_shell::CockpitShell;
 use crate::panels::simple_tooltip_builder;
 use crate::theme;
 
-/// Number of character columns in the floating Buddy character picker grid (4 columns lay out all 8 Fitness Frenzy and Code Buddy Standard characters across 2 compact rows).
+/// Number of character columns in the floating Buddy character picker grid (4 columns lay out all 8 OwO Standard characters across 2 compact rows).
 const BUDDY_PICKER_COLUMNS: usize = 4;
 /// Width in logical pixels of the floating Buddy character picker (fits 4 animated Buddy columns comfortably).
 const BUDDY_PICKER_WIDTH_PX: f32 = 344.0;
-/// Conservative logical height in pixels of the multi-pack Buddy character picker (3 pack tabs + wrap headroom + up to 4 rows of 4 sprites for future packs).
+/// Conservative logical height in pixels of the multi-pack Buddy character picker (OwO, Agent, and Custom tabs + wrap headroom + up to 4 rows of 4 sprites).
 const BUDDY_PICKER_ESTIMATED_HEIGHT_PX: f32 = 424.0;
 /// Vertical alignment offset in logical pixels lifting the Buddy character picker header beside the clicked Sidebar row (24 px centers the header against a ~44 px Sidebar Session row).
 const BUDDY_PICKER_VERTICAL_ALIGN_OFFSET_PX: f32 = 24.0;
@@ -218,7 +218,7 @@ pub(crate) fn select_buddy_picker_custom_tab(
 pub(crate) const fn buddy_picker_reset_label(active_pack: IconPackId) -> &'static str {
     match active_pack {
         IconPackId::Agent => "Auto (Detect)",
-        IconPackId::FitnessFrenzy | IconPackId::CodeBuddyStandard => "Pack Default",
+        IconPackId::OwOStandard => "Pack Default",
     }
 }
 
@@ -1454,7 +1454,7 @@ mod tests {
         ));
         buddies
             .controller
-            .set_species_override(session_id, BuddySpecies::LilCoach);
+            .set_species_override(session_id, BuddySpecies::Clack);
         assert!(buddies.poll_frame_changed_if_visible(
             &controller,
             true,
@@ -1523,7 +1523,7 @@ mod tests {
 
         buddies
             .controller
-            .set_species_override(attention_id, BuddySpecies::LilCoach);
+            .set_species_override(attention_id, BuddySpecies::Clack);
         buddies
             .controller
             .set_note(attention_id, Some("review PR".to_string()))?;
@@ -1533,7 +1533,7 @@ mod tests {
         assert_eq!(views[0].pose, BuddyPose::Typing);
         assert_eq!(views[0].lid_safe_badge, None);
         assert_eq!(views[1].pose, BuddyPose::Waving);
-        assert_eq!(views[1].species, BuddySpecies::LilCoach);
+        assert_eq!(views[1].species, BuddySpecies::Clack);
         assert_eq!(views[1].note.as_deref(), Some("review PR"));
         assert_eq!(
             views[1].lid_safe_badge.as_deref(),
@@ -1613,7 +1613,7 @@ mod tests {
         let picker = Some(BuddyCharacterPickerState {
             session_id: running_id,
             anchor_y_px: 120.0,
-            selected_pack: IconPackId::FitnessFrenzy,
+            selected_pack: IconPackId::OwOStandard,
             custom_tab_selected: false,
         });
         assert_eq!(
@@ -1823,27 +1823,27 @@ mod tests {
     }
 
     #[test]
-    fn buddy_character_picker_state_transitions_and_all_13_species_selection() -> TestResult {
+    fn buddy_character_picker_state_transitions_and_all_8_characters_selection() -> TestResult {
         let mut controller = build_controller_with_local_and_remote_hosts()?;
         let mut buddies = BuddiesSliverState::new();
         let s1 = controller.create_session(&HostId::new("local"), "one".to_string(), None)?;
         let s2 = controller.create_session(&HostId::new("devbox"), "two".to_string(), None)?;
 
-        assert_eq!(BuddySpecies::ALL.len(), 13);
+        assert_eq!(BuddySpecies::ALL.len(), 8);
         let mut picker: Option<BuddyCharacterPickerState> = None;
 
         assert!(toggle_buddy_character_picker(
             &mut picker,
             s1,
             140.0,
-            IconPackId::FitnessFrenzy
+            IconPackId::OwOStandard
         ));
         assert_eq!(
             picker,
             Some(BuddyCharacterPickerState {
                 session_id: s1,
                 anchor_y_px: 140.0,
-                selected_pack: IconPackId::FitnessFrenzy,
+                selected_pack: IconPackId::OwOStandard,
                 custom_tab_selected: false,
             })
         );
@@ -1852,7 +1852,7 @@ mod tests {
             &mut picker,
             s1,
             140.0,
-            IconPackId::FitnessFrenzy
+            IconPackId::OwOStandard
         ));
         assert_eq!(picker, None);
 
@@ -1860,27 +1860,27 @@ mod tests {
             &mut picker,
             s1,
             120.0,
-            IconPackId::FitnessFrenzy
+            IconPackId::OwOStandard
         ));
         assert!(toggle_buddy_character_picker(
             &mut picker,
             s2,
             220.0,
-            IconPackId::CodeBuddyStandard
+            IconPackId::Agent
         ));
         assert_eq!(
             picker,
             Some(BuddyCharacterPickerState {
                 session_id: s2,
                 anchor_y_px: 220.0,
-                selected_pack: IconPackId::CodeBuddyStandard,
+                selected_pack: IconPackId::Agent,
                 custom_tab_selected: false,
             })
         );
 
         assert_eq!(
             active_builtin_icon_for_session(&controller, &buddies.controller, s1),
-            Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo))
+            Some(BuddyIconId::OwOStandard(BuddySpecies::Pincer))
         );
         buddies
             .controller
@@ -1891,12 +1891,12 @@ mod tests {
         );
 
         for &species in &BuddySpecies::ALL {
-            let icon = BuddyIconId::FitnessFrenzy(species);
+            let icon = BuddyIconId::OwOStandard(species);
             assert!(toggle_buddy_character_picker(
                 &mut picker,
                 s1,
                 160.0,
-                IconPackId::FitnessFrenzy
+                IconPackId::OwOStandard
             ));
             apply_buddy_picker_sprite(
                 &controller,
@@ -1933,7 +1933,7 @@ mod tests {
             &mut picker,
             s1,
             160.0,
-            IconPackId::FitnessFrenzy
+            IconPackId::OwOStandard
         ));
         let missing_id = owo_mux_core::SessionId::new(999);
         let err = apply_buddy_picker_sprite(
@@ -1941,7 +1941,7 @@ mod tests {
             &mut buddies.controller,
             &mut picker,
             missing_id,
-            BuddySpriteCommand::Icon(BuddyIconId::FitnessFrenzy(BuddySpecies::Diamond)),
+            BuddySpriteCommand::Icon(BuddyIconId::OwOStandard(BuddySpecies::Wisp)),
         );
         assert_eq!(
             err.err(),
@@ -1959,7 +1959,8 @@ mod tests {
     }
 
     #[test]
-    fn buddy_character_picker_selection_persists_all_13_species_across_restart() -> TestResult {
+    fn buddy_character_picker_selection_persists_all_8_owo_characters_across_restart() -> TestResult
+    {
         for &species in &BuddySpecies::ALL {
             let terminal_size = owo_mux_core::TerminalSize::new(80, 24, 8, 16)?;
             let mut runtime = owo_mux_core::CockpitRuntime::new(
@@ -1973,7 +1974,7 @@ mod tests {
             let mut picker = Some(BuddyCharacterPickerState {
                 session_id: s1,
                 anchor_y_px: 100.0,
-                selected_pack: IconPackId::FitnessFrenzy,
+                selected_pack: IconPackId::OwOStandard,
                 custom_tab_selected: false,
             });
             apply_buddy_picker_sprite(
@@ -1981,7 +1982,7 @@ mod tests {
                 &mut buddies.controller,
                 &mut picker,
                 s1,
-                BuddySpriteCommand::Icon(BuddyIconId::FitnessFrenzy(species)),
+                BuddySpriteCommand::Icon(BuddyIconId::OwOStandard(species)),
             )?;
 
             let persisted = owo_mux_core::capture_persisted_sessions(
@@ -2015,7 +2016,7 @@ mod tests {
                     &restored_buddies.controller,
                     restored_id
                 ),
-                Some(BuddyIconId::FitnessFrenzy(species))
+                Some(BuddyIconId::OwOStandard(species))
             );
         }
         Ok(())
@@ -2031,7 +2032,7 @@ mod tests {
         let picker = Some(BuddyCharacterPickerState {
             session_id,
             anchor_y_px: 120.0,
-            selected_pack: IconPackId::FitnessFrenzy,
+            selected_pack: IconPackId::OwOStandard,
             custom_tab_selected: false,
         });
 
@@ -2097,7 +2098,7 @@ mod tests {
         let stale_picker = Some(BuddyCharacterPickerState {
             session_id: owo_mux_core::SessionId::new(999),
             anchor_y_px: 120.0,
-            selected_pack: IconPackId::FitnessFrenzy,
+            selected_pack: IconPackId::OwOStandard,
             custom_tab_selected: false,
         });
         assert!(!buddies.poll_frame_changed_if_visible(
@@ -2124,40 +2125,31 @@ mod tests {
         let s2 = runtime.spawn_local_session("dev-2".into(), None)?;
 
         let mut picker: Option<BuddyCharacterPickerState> = None;
-        assert!(!select_buddy_picker_pack(
-            &mut picker,
-            IconPackId::CodeBuddyStandard
-        ));
+        assert!(!select_buddy_picker_pack(&mut picker, IconPackId::Agent));
 
         assert!(toggle_buddy_character_picker(
             &mut picker,
             s1,
             100.0,
-            IconPackId::FitnessFrenzy
+            IconPackId::OwOStandard
         ));
         assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, picker, 0));
         assert!(!select_buddy_picker_pack(
             &mut picker,
-            IconPackId::FitnessFrenzy
+            IconPackId::OwOStandard
         ));
-        assert!(select_buddy_picker_pack(
-            &mut picker,
-            IconPackId::CodeBuddyStandard
-        ));
-        assert_eq!(
-            picker.map(|p| p.selected_pack),
-            Some(IconPackId::CodeBuddyStandard)
-        );
+        assert!(select_buddy_picker_pack(&mut picker, IconPackId::Agent));
+        assert_eq!(picker.map(|p| p.selected_pack), Some(IconPackId::Agent));
         assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, picker, 0));
         picker = None;
 
         for &companion in &StandardBuddy::ALL {
-            let icon = BuddyIconId::CodeBuddyStandard(companion);
+            let icon = BuddyIconId::OwOStandard(companion);
             assert!(toggle_buddy_character_picker(
                 &mut picker,
                 s1,
                 100.0,
-                IconPackId::CodeBuddyStandard
+                IconPackId::OwOStandard
             ));
             apply_buddy_picker_sprite(
                 runtime.controller(),
@@ -2174,8 +2166,8 @@ mod tests {
             );
             assert_eq!(
                 active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s1)
-                    .and_then(BuddyIconId::as_fitness_frenzy),
-                None
+                    .and_then(BuddyIconId::as_owo_standard),
+                Some(companion)
             );
             let frame_index = owo_mux_core::frame_index_for_icon_at(icon, BuddyPose::Typing, 250);
             let image = buddies
@@ -2198,9 +2190,9 @@ mod tests {
         ))?;
         assert_eq!(
             decoded.sessions[0].buddy_icon,
-            Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Ghost))
+            Some(BuddyIconId::OwOStandard(StandardBuddy::Wisp))
         );
-        assert_eq!(decoded.sessions[0].buddy_species, None);
+        assert_eq!(decoded.sessions[0].buddy_species, Some(StandardBuddy::Wisp));
 
         let mut restored_runtime = owo_mux_core::CockpitRuntime::new(
             Host::local(HostId::new("local"), "Local"),
@@ -2222,26 +2214,24 @@ mod tests {
                 &restored_buddies.controller,
                 restored_s1
             ),
-            Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Ghost))
+            Some(BuddyIconId::OwOStandard(StandardBuddy::Wisp))
         );
 
-        buddies
-            .controller
-            .set_active_pack(IconPackId::CodeBuddyStandard);
+        buddies.controller.set_active_pack(IconPackId::OwOStandard);
         assert_eq!(
             active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s2),
-            Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Pill))
+            Some(BuddyIconId::OwOStandard(StandardBuddy::OwoBot))
         );
         assert_eq!(
             active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s1),
-            Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Ghost))
+            Some(BuddyIconId::OwOStandard(StandardBuddy::Wisp))
         );
 
         assert!(toggle_buddy_character_picker(
             &mut picker,
             s1,
             100.0,
-            IconPackId::CodeBuddyStandard
+            IconPackId::OwOStandard
         ));
         apply_buddy_picker_sprite(
             runtime.controller(),
@@ -2254,7 +2244,7 @@ mod tests {
         assert!(!buddies.controller.has_sprite_override(s1));
         assert_eq!(
             active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s1),
-            Some(BuddyIconId::CodeBuddyStandard(StandardBuddy::Squircle))
+            Some(BuddyIconId::OwOStandard(StandardBuddy::Pincer))
         );
 
         let missing_id = owo_mux_core::SessionId::new(999);
@@ -2262,7 +2252,7 @@ mod tests {
             &mut picker,
             s1,
             100.0,
-            IconPackId::CodeBuddyStandard
+            IconPackId::OwOStandard
         ));
         assert_eq!(
             apply_buddy_picker_sprite(
@@ -2279,16 +2269,14 @@ mod tests {
         );
         assert_eq!(picker, None);
 
-        buddies
-            .controller
-            .set_active_pack(IconPackId::FitnessFrenzy);
+        buddies.controller.set_active_pack(IconPackId::Agent);
         assert_eq!(
             active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s1),
-            Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Mumbo))
+            Some(BuddyIconId::Agent(DetectedAgentKind::Shell))
         );
         assert_eq!(
             active_builtin_icon_for_session(runtime.controller(), &buddies.controller, s2),
-            Some(BuddyIconId::FitnessFrenzy(BuddySpecies::Crypto))
+            Some(BuddyIconId::Agent(DetectedAgentKind::Shell))
         );
         Ok(())
     }
@@ -2298,11 +2286,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(buddy_picker_reset_label(IconPackId::Agent), "Auto (Detect)");
         assert_eq!(
-            buddy_picker_reset_label(IconPackId::FitnessFrenzy),
-            "Pack Default"
-        );
-        assert_eq!(
-            buddy_picker_reset_label(IconPackId::CodeBuddyStandard),
+            buddy_picker_reset_label(IconPackId::OwOStandard),
             "Pack Default"
         );
 
@@ -2415,41 +2399,33 @@ mod tests {
     }
 
     #[test]
-    fn fitness_frenzy_picker_shows_8_pets_only_and_use_for_all_visibility_tracks_overrides() {
-        let icons = IconPackId::FitnessFrenzy.icons();
+    fn owo_standard_picker_shows_all_8_characters_and_use_for_all_visibility_tracks_overrides() {
+        let icons = IconPackId::OwOStandard.icons();
         assert_eq!(icons.len(), 8);
-        for retired in [
-            BuddySpecies::LilCoach,
-            BuddySpecies::Bronze,
-            BuddySpecies::Silver,
-            BuddySpecies::Gold,
-            BuddySpecies::Diamond,
-        ] {
-            assert!(!icons.contains(&BuddyIconId::FitnessFrenzy(retired)));
-        }
+        assert_eq!(icons[0], BuddyIconId::OwOStandard(StandardBuddy::Pincer));
 
-        let strip = crate::settings_window::pack_preview_strip(IconPackId::FitnessFrenzy);
+        let strip = crate::settings_window::pack_preview_strip(IconPackId::OwOStandard);
         assert_eq!(strip.icons.len(), 8);
         assert_eq!(strip.overflow_count, 0);
 
         assert!(buddy_picker_show_use_for_all(
-            IconPackId::CodeBuddyStandard,
-            IconPackId::FitnessFrenzy,
+            IconPackId::Agent,
+            IconPackId::OwOStandard,
             false
         ));
         assert!(buddy_picker_show_use_for_all(
-            IconPackId::CodeBuddyStandard,
-            IconPackId::FitnessFrenzy,
+            IconPackId::Agent,
+            IconPackId::OwOStandard,
             true
         ));
         assert!(buddy_picker_show_use_for_all(
-            IconPackId::FitnessFrenzy,
-            IconPackId::FitnessFrenzy,
+            IconPackId::OwOStandard,
+            IconPackId::OwOStandard,
             true
         ));
         assert!(!buddy_picker_show_use_for_all(
-            IconPackId::FitnessFrenzy,
-            IconPackId::FitnessFrenzy,
+            IconPackId::OwOStandard,
+            IconPackId::OwOStandard,
             false
         ));
     }
@@ -2466,7 +2442,7 @@ mod tests {
 
         buddies
             .controller
-            .set_species_override(s1, BuddySpecies::Cake);
+            .set_species_override(s1, BuddySpecies::Spark);
         assert!(has_any_live_sprite_overrides(
             &controller,
             &buddies.controller
@@ -2491,7 +2467,7 @@ mod tests {
             &mut picker,
             s1,
             120.0,
-            IconPackId::FitnessFrenzy,
+            IconPackId::OwOStandard,
         ));
         assert!(super::select_buddy_picker_custom_tab(&mut picker));
         assert!(

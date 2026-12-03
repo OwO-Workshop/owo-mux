@@ -169,9 +169,9 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
   "sessions": [
     {
       "active": true,
-      "buddy_icon": "fitness_frenzy:mumbo",
+      "buddy_icon": "owo_standard:pincer",
       "buddy_note": null,
-      "buddy_species": "mumbo",
+      "buddy_species": "pincer",
       "detected_agent": "shell",
       "has_custom_sprite": false,
       "host_id": "local",
@@ -191,7 +191,7 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     "dangerously_skip_permissions": false,
     "default_sidebar_mode": "expanded",
     "effective_attention_color": "#FBBF24",
-    "icon_pack": "fitness_frenzy",
+    "icon_pack": "owo_standard",
     "keep_alive_enabled": true,
     "notifications": {
       "auto_dismiss": true,
@@ -428,7 +428,7 @@ owo-mux ctl settings get
 owo-mux ctl settings set \
   [--theme <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light|custom_id>] \
   [--attention-color <#RRGGBB|amber|cyan|violet|emerald|coral|crisp-white|crisp-ink|default>] \
-  [--icon-pack <fitness_frenzy|standard|agent>] [--custom-buddy <id|none>] [--apply-to-all] \
+  [--icon-pack <owo_standard|agent>] [--custom-buddy <id|none>] [--apply-to-all] \
   [--show-inline-buddies <true|false>] \
   [--default-sidebar-mode <expanded|condensed>] \
   [--terminal-font-size <9..=28>] \
@@ -468,7 +468,7 @@ owo-mux ctl settings set \
   "dangerously_skip_permissions": false,
   "default_sidebar_mode": "condensed",
   "effective_attention_color": "#22D3EE",
-  "icon_pack": "code_buddy_standard",
+  "icon_pack": "owo_standard",
   "keep_alive_enabled": true,
   "notifications": {
     "auto_dismiss": true,

@@ -179,7 +179,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
     let mut buddies = BuddyStateController::new();
 
     let custom_settings = AppSettings {
-        icon_pack: IconPackId::CodeBuddyStandard,
+        icon_pack: IconPackId::Agent,
         theme_preset: ThemePreset::MonochromeDark,
         attention_color: Some(0x22D3EE),
         show_inline_buddies: false,
@@ -194,7 +194,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
     let (preset, colors) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &custom_settings)?;
 
-    assert_eq!(buddies.active_pack(), IconPackId::CodeBuddyStandard);
+    assert_eq!(buddies.active_pack(), IconPackId::Agent);
     assert_eq!(preset, ThemePreset::MonochromeDark);
     assert_eq!(
         colors,
@@ -213,7 +213,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
     assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
 
     let expanded_settings = AppSettings {
-        icon_pack: IconPackId::FitnessFrenzy,
+        icon_pack: IconPackId::OwOStandard,
         theme_preset: ThemePreset::MonochromeLight,
         attention_color: None,
         show_inline_buddies: true,
@@ -227,7 +227,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
     };
     let (preset2, colors2) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &expanded_settings)?;
-    assert_eq!(buddies.active_pack(), IconPackId::FitnessFrenzy);
+    assert_eq!(buddies.active_pack(), IconPackId::OwOStandard);
     assert_eq!(preset2, ThemePreset::MonochromeLight);
     assert_eq!(
         colors2,
@@ -251,10 +251,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
 
     let session_id =
         runtime.spawn_session(&HostId::new("local"), "Work".into(), None, Vec::new(), None)?;
-    buddies.set_icon_override(
-        session_id,
-        BuddyIconId::CodeBuddyStandard(StandardBuddy::Orbit),
-    );
+    buddies.set_icon_override(session_id, BuddyIconId::OwOStandard(StandardBuddy::Spark));
     buddies.set_note(session_id, Some("ship #107".into()))?;
     assert!(buddies.has_sprite_override(session_id));
 
@@ -355,7 +352,7 @@ fn settings_ambient_bar_snapshot_and_preset_ids_cover_all_presets_including_aqua
     );
 
     let hidden_aquarium = SettingsSnapshot {
-        icon_pack: IconPackId::FitnessFrenzy,
+        icon_pack: IconPackId::OwOStandard,
         theme_preset: ThemePreset::Midnight,
         custom_palette_id: None,
         custom_palettes: Vec::new(),

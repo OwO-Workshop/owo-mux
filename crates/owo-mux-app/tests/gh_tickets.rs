@@ -584,7 +584,7 @@ fn gh_ticket_source_local_success_skips_remote_fallback() -> Result<(), CoreErro
 fn gh_ticket_source_falls_back_to_remote_on_auth_404_and_spawn_errors_and_caches_remote()
 -> Result<(), CoreError> {
     let repo_a = RepoSlug::parse("owo-workshop/demo-app")?;
-    let repo_b = RepoSlug::parse("Fitness-Frenzy-AI/fitness-frenzy")?;
+    let repo_b = RepoSlug::parse("owo-workshop/demo-lib")?;
 
     for local_failure in [
         Ok(CommandOutput {

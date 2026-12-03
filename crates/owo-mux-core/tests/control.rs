@@ -607,7 +607,7 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
 
     let mut species_args = BTreeMap::new();
     species_args.insert("session_id".into(), JsonValue::Integer(1));
-    species_args.insert("species".into(), JsonValue::String("lil_coach".into()));
+    species_args.insert("species".into(), JsonValue::String("clack".into()));
     let species_resp = extract_tool_payload(&call_tool(
         &mut server,
         80,
@@ -616,17 +616,17 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
     )?)?;
     assert_eq!(
         species_resp.get("species").and_then(JsonValue::as_str),
-        Some("lil_coach")
+        Some("clack")
     );
     let buddies_species = server
         .backend()
         .buddies()
         .project_buddies(server.backend().runtime().controller(), 0);
-    assert_eq!(buddies_species[0].species, BuddySpecies::LilCoach);
+    assert_eq!(buddies_species[0].species, BuddySpecies::Clack);
 
     let mut trophy_args = BTreeMap::new();
     trophy_args.insert("session_id".into(), JsonValue::Integer(1));
-    trophy_args.insert("species".into(), JsonValue::String("diamond".into()));
+    trophy_args.insert("species".into(), JsonValue::String("wisp".into()));
     let _ = extract_tool_payload(&call_tool(
         &mut server,
         81,
@@ -637,7 +637,7 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         .backend()
         .buddies()
         .project_buddies(server.backend().runtime().controller(), 0);
-    assert_eq!(buddies_trophy[0].species, BuddySpecies::Diamond);
+    assert_eq!(buddies_trophy[0].species, BuddySpecies::Wisp);
 
     let mut bad_species_args = BTreeMap::new();
     bad_species_args.insert("session_id".into(), JsonValue::Integer(1));
@@ -658,7 +658,7 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
 
     let mut extra_key_args = BTreeMap::new();
     extra_key_args.insert("session_id".into(), JsonValue::Integer(1));
-    extra_key_args.insert("species".into(), JsonValue::String("mumbo".into()));
+    extra_key_args.insert("species".into(), JsonValue::String("pincer".into()));
     extra_key_args.insert("clear".into(), JsonValue::Bool(true));
     let extra_key_resp = call_tool(
         &mut server,
@@ -676,7 +676,7 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
 
     let mut unknown_session_args = BTreeMap::new();
     unknown_session_args.insert("session_id".into(), JsonValue::Integer(999));
-    unknown_session_args.insert("species".into(), JsonValue::String("mumbo".into()));
+    unknown_session_args.insert("species".into(), JsonValue::String("pincer".into()));
     let unknown_session_resp = call_tool(
         &mut server,
         84,
@@ -695,11 +695,11 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         .backend()
         .buddies()
         .project_buddies(server.backend().runtime().controller(), 0);
-    assert_eq!(buddies_unchanged[0].species, BuddySpecies::Diamond);
+    assert_eq!(buddies_unchanged[0].species, BuddySpecies::Wisp);
 
     let mut sprite_args = BTreeMap::new();
     sprite_args.insert("session_id".into(), JsonValue::Integer(1));
-    sprite_args.insert("species".into(), JsonValue::String("capybara".into()));
+    sprite_args.insert("species".into(), JsonValue::String("spark".into()));
     let _ = extract_tool_payload(&call_tool(
         &mut server,
         8,
@@ -710,7 +710,7 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         .backend()
         .buddies()
         .project_buddies(server.backend().runtime().controller(), 0);
-    assert_eq!(buddies[0].species, BuddySpecies::Shiney);
+    assert_eq!(buddies[0].species, BuddySpecies::Spark);
 
     let mut custom = BTreeMap::new();
     custom.insert("width".into(), JsonValue::Integer(1));
@@ -776,13 +776,13 @@ fn default_tier_customize_and_read_tools_succeed_end_to_end() -> TestResult {
         sessions_arr[0]
             .get("buddy_species")
             .and_then(JsonValue::as_str),
-        Some("mumbo")
+        Some("pincer")
     );
     assert_eq!(
         sessions_arr[1]
             .get("buddy_species")
             .and_then(JsonValue::as_str),
-        Some("crypto")
+        Some("owo_bot")
     );
 
     let mut status_args = BTreeMap::new();
@@ -3429,7 +3429,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
     assert_eq!(initial.get("attention_color"), Some(&JsonValue::Null));
     assert_eq!(
         initial.get("icon_pack").and_then(JsonValue::as_str),
-        Some("fitness_frenzy")
+        Some("owo_standard")
     );
     assert_eq!(
         initial
@@ -3469,7 +3469,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
         "session_id".into(),
         JsonValue::Integer(i64::try_from(session_id.raw())?),
     );
-    sprite_args.insert("species".into(), JsonValue::String("crypto".into()));
+    sprite_args.insert("species".into(), JsonValue::String("owo_bot".into()));
     let _ = extract_tool_payload(&call_tool(
         &mut server,
         11,
@@ -3519,7 +3519,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
     );
     assert_eq!(
         updated.get("icon_pack").and_then(JsonValue::as_str),
-        Some("code_buddy_standard")
+        Some("owo_standard")
     );
     assert_eq!(
         updated
@@ -4543,7 +4543,10 @@ fn mcp_status_bar_settings_get_update_flat_nested_and_validation_parity() -> Tes
         .get("status_bar")
         .and_then(JsonValue::as_object)
         .ok_or("missing status_bar after flat update")?;
-    assert_eq!(sb_flat.get("visible").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(
+        sb_flat.get("visible").and_then(JsonValue::as_bool),
+        Some(false)
+    );
     assert_eq!(
         sb_flat.get("show_pace").and_then(JsonValue::as_bool),
         Some(false)
@@ -4673,7 +4676,8 @@ fn mcp_status_bar_settings_get_update_flat_nested_and_validation_parity() -> Tes
 
     let mut tier_args = BTreeMap::new();
     tier_args.insert("status_bar_visible".into(), JsonValue::Bool(false));
-    let tier_cmd = ControlCommand::from_tool_call("update_settings", &JsonValue::Object(tier_args))?;
+    let tier_cmd =
+        ControlCommand::from_tool_call("update_settings", &JsonValue::Object(tier_args))?;
     assert_eq!(tier_cmd.tier(), CapabilityTier::Customize);
     assert_eq!(ControlCommand::GetSettings.tier(), CapabilityTier::Read);
 

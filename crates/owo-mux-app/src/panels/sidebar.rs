@@ -646,7 +646,7 @@ fn render_buddy_status_dot(
     )
 }
 
-/// Renders an animated Fitness Frenzy Buddy sprite at exact 1:1 Retina pixel scale with a corner status dot,
+/// Renders an animated OwO Buddy sprite at exact 1:1 Retina pixel scale with a corner status dot,
 /// a distinct accent hover affordance + `"Click to change icon"` tooltip, and click handler opening or toggling the floating Buddy character picker.
 fn render_inline_buddy_sprite(
     session_id: SessionId,

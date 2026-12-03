@@ -285,143 +285,17 @@ impl BuddyId {
     }
 }
 
-/// Number of animation frames per pet row in Fitness Frenzy's `pets.png` sprite sheet.
-pub const PETS_SHEET_FRAME_COUNT: usize = 8;
-/// Number of animation frames per row (`IDLE` / `RUN`) in Fitness Frenzy's `robot_spritesheet_full.png`.
-pub const ROBOT_SHEET_FRAME_COUNT: usize = 7;
+/// Canonical OwO Standard Buddy character species (`pincer`, `owo_bot`, `neko`, `clack`, `pip`, `hex`, `spark`, `wisp`).
+pub type BuddySpecies = crate::icon_packs::StandardBuddy;
 
-/// Supported Fitness Frenzy pixel-art sprite pets for a Buddy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BuddySpecies {
-    /// Mumbo pet sprite (8-frame sheet).
-    Mumbo,
-    /// Crypto pet sprite (8-frame sheet).
-    Crypto,
-    /// Lil Coach robot sprite (7-frame sheet).
-    LilCoach,
-    /// Jumper pet sprite (8-frame sheet).
-    Jumper,
-    /// Shiney pet sprite (8-frame sheet).
-    Shiney,
-    /// Mr. Melts pet sprite (8-frame sheet).
-    MrMelts,
-    /// Cake pet sprite (8-frame sheet).
-    Cake,
-    /// Caky3 pet sprite (8-frame sheet).
-    Caky3,
-    /// Mini Coach pet sprite (8-frame sheet).
-    MiniCoach,
-    /// Bronze trophy cup sprite (8-frame sheet).
-    Bronze,
-    /// Silver trophy cup sprite (8-frame sheet).
-    Silver,
-    /// Gold trophy cup sprite (8-frame sheet).
-    Gold,
-    /// Diamond trophy cup sprite (8-frame sheet).
-    Diamond,
-}
-
-impl BuddySpecies {
-    /// Default 8-pet rotation assigned to newly created Sessions.
-    pub const DEFAULT_ROTATION: [Self; 8] = [
-        Self::Mumbo,
-        Self::Crypto,
-        Self::Jumper,
-        Self::Shiney,
-        Self::MrMelts,
-        Self::Cake,
-        Self::Caky3,
-        Self::MiniCoach,
-    ];
-
-    /// Complete roster of built-in Fitness Frenzy Buddy pets, including trophy cups and Mini Coach.
-    pub const ALL: [Self; 13] = [
-        Self::Mumbo,
-        Self::Crypto,
-        Self::LilCoach,
-        Self::Jumper,
-        Self::Shiney,
-        Self::MrMelts,
-        Self::Cake,
-        Self::Caky3,
-        Self::MiniCoach,
-        Self::Bronze,
-        Self::Silver,
-        Self::Gold,
-        Self::Diamond,
-    ];
-
-    /// Picks a deterministic default species for a zero-based sequence index.
-    pub const fn from_sequence(sequence_index: usize) -> Self {
-        Self::DEFAULT_ROTATION[sequence_index % Self::DEFAULT_ROTATION.len()]
-    }
-
-    /// Number of native animation frames in this species' Fitness Frenzy sprite sheet.
-    pub const fn frame_count(self) -> usize {
-        match self {
-            Self::LilCoach => ROBOT_SHEET_FRAME_COUNT,
-            Self::Mumbo
-            | Self::Crypto
-            | Self::Jumper
-            | Self::Shiney
-            | Self::MrMelts
-            | Self::Cake
-            | Self::Caky3
-            | Self::MiniCoach
-            | Self::Bronze
-            | Self::Silver
-            | Self::Gold
-            | Self::Diamond => PETS_SHEET_FRAME_COUNT,
-        }
-    }
-
-    /// Short plain display label for a Buddy species.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Mumbo => "Mumbo",
-            Self::Crypto => "Crypto",
-            Self::LilCoach => "Lil Coach",
-            Self::Jumper => "Jumper",
-            Self::Shiney => "Shiney",
-            Self::MrMelts => "Mr. Melts",
-            Self::Cake => "Cake",
-            Self::Caky3 => "Caky3",
-            Self::MiniCoach => "Mini Coach",
-            Self::Bronze => "Bronze",
-            Self::Silver => "Silver",
-            Self::Gold => "Gold",
-            Self::Diamond => "Diamond",
-        }
-    }
-
-    /// Canonical snake_case identifier used in JSON-RPC and MCP payloads.
-    pub const fn slug(self) -> &'static str {
-        match self {
-            Self::Mumbo => "mumbo",
-            Self::Crypto => "crypto",
-            Self::LilCoach => "lil_coach",
-            Self::Jumper => "jumper",
-            Self::Shiney => "shiney",
-            Self::MrMelts => "mr_melts",
-            Self::Cake => "cake",
-            Self::Caky3 => "caky3",
-            Self::MiniCoach => "mini_coach",
-            Self::Bronze => "bronze",
-            Self::Silver => "silver",
-            Self::Gold => "gold",
-            Self::Diamond => "diamond",
-        }
-    }
-}
-
-/// The animated Fitness Frenzy pixel-art sprite pet representing a single Session.
+/// The animated 2-color OwO pixel-art Buddy representing a single Session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Buddy {
     /// Unique identifier for this Buddy paired with its Session.
     pub id: BuddyId,
     /// Identifier of the owning Session whose status drives this Buddy's pose.
     pub session_id: SessionId,
-    /// Pixel-art species currently rendered for this Buddy.
+    /// Default OwO Standard character species assigned to this Buddy.
     pub species: BuddySpecies,
     /// Optional short status note set by an agent via MCP `set_buddy_note`.
     pub note: Option<String>,

@@ -9,7 +9,7 @@ Native macOS Rust desktop cockpit for organizing parallel AI coding agents (`agy
 ## Workspace Layout
 
 - `crates/owo-mux-core` — pure-Rust domain model (`GLOSSARY.md` types), `CockpitController`, `CockpitRuntime`, MCP JSON-RPC 2.0 protocol handler (`ControlServer`), VT key/paste encoders, and port traits (`TerminalBackend`, `SessionBackend`, `TicketSource`, `ControlServer`, `PowerAssertion`) with compile-time gated sim adapters.
-- `crates/owo-mux-app` — native macOS GPUI desktop shell (`owo-mux`) with full-height Terminal Canvas backed by `libghostty-vt 1.0` (`ghostty-vt`), native local PTYs (`portable-pty`), remote `tmux -C` over SSH, docked `wry` Artifact & WASM Panels, inline GPUI Metal Fitness Frenzy Buddies on Left Sidebar Session rows, and the opt-in `owo-mux mcp` stdio server over a user-only `0o600` Unix socket.
+- `crates/owo-mux-app` — native macOS GPUI desktop shell (`owo-mux`) with full-height Terminal Canvas backed by `libghostty-vt 1.0` (`ghostty-vt`), native local PTYs (`portable-pty`), remote `tmux -C` over SSH, docked `wry` Artifact & WASM Panels, inline GPUI Metal OwO Buddies on Left Sidebar Session rows, and the opt-in `owo-mux mcp` stdio server over a user-only `0o600` Unix socket.
 
 ## Development
 

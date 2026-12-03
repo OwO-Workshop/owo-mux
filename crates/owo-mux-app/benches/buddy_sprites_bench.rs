@@ -56,7 +56,7 @@ fn make_custom_rgba(width: u32, height: u32, seed: u8) -> Vec<u8> {
     rgba
 }
 
-/// Warms all 13 `BuddySpecies::ALL` x 4 `BuddyPose::ALL` on a fresh `BuddySpriteAtlas`.
+/// Warms all 8 `StandardBuddy::ALL` x 4 `BuddyPose::ALL` on a fresh `BuddySpriteAtlas`.
 fn warm_full_atlas() -> Result<(f64, usize), Box<dyn Error>> {
     let mut atlas = BuddySpriteAtlas::new();
     let mut total_frames = 0usize;
@@ -74,21 +74,21 @@ fn warm_full_atlas() -> Result<(f64, usize), Box<dyn Error>> {
     Ok((elapsed_ms, total_frames))
 }
 
-/// Rasterizes all 8 `StandardBuddy::ALL` x 4 `BuddyPose::ALL` x 8 frames via pure-Rust analytical SDFs.
-fn bench_standard_pack_sdf() -> (f64, usize) {
+/// Slices and R↔B swizzles all 8 `StandardBuddy::ALL` x 4 `BuddyPose::ALL` x 8 frames from `owo-buddies-sheet.png`.
+fn bench_owo_standard_pack() -> Result<(f64, usize), Box<dyn Error>> {
     let mut total_frames = 0usize;
     let start = Instant::now();
     for buddy in StandardBuddy::ALL {
         for pose in BuddyPose::ALL {
             for frame_index in 0..STANDARD_BUDDY_FRAME_COUNT {
-                let bgra = render_standard_buddy_bgra(buddy, pose, frame_index);
+                let bgra = render_standard_buddy_bgra(buddy, pose, frame_index)?;
                 black_box(bgra);
                 total_frames += 1;
             }
         }
     }
     let elapsed_ms = start.elapsed().as_secs_f64() * MS_PER_SEC;
-    (elapsed_ms, total_frames)
+    Ok((elapsed_ms, total_frames))
 }
 
 /// Builds a 10-session `CockpitController` spanning local (`local`) and remote (`devbox`) hosts.
@@ -136,7 +136,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let warm_median_ms = percentile_f64(&warm_samples_ms, P50);
     println!(
         "{:<34} first_cold={:>7.2} ms  median_rebuild={:>7.2} ms  ({pose_count} poses, {frame_count} frames, {:.1} us/frame)",
-        "atlas_warm_13x4_all",
+        "atlas_warm_8x4_owo_standard",
         first_cold_ms,
         warm_median_ms,
         (warm_median_ms * US_PER_MS) / (frame_count.max(1) as f64),
@@ -145,14 +145,14 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut standard_samples_ms = Vec::with_capacity(ATLAS_WARM_ITERS);
     let mut standard_frame_count = 0usize;
     for _ in 0..ATLAS_WARM_ITERS {
-        let (elapsed_ms, frames) = bench_standard_pack_sdf();
+        let (elapsed_ms, frames) = bench_owo_standard_pack()?;
         standard_frame_count = frames;
         standard_samples_ms.push(elapsed_ms);
     }
     let standard_median_ms = percentile_f64(&standard_samples_ms, P50);
     println!(
         "{:<34} median_all={:>7.2} ms  ({standard_frame_count} frames, {:.1} us/frame)",
-        "standard_pack_sdf_8x4x8",
+        "owo_standard_pack_8x4x8",
         standard_median_ms,
         (standard_median_ms * US_PER_MS) / (standard_frame_count.max(1) as f64),
     );

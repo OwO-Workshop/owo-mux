@@ -28,7 +28,7 @@ use crate::panels::{resolve_icon_sprite_source, simple_tooltip_builder};
 pub const SETTINGS_WINDOW_WIDTH_PX: f32 = 520.0;
 /// Default height in logical pixels of the native macOS Settings window (480 px opens comfortably with vertical scrolling across all preference sections).
 pub const SETTINGS_WINDOW_HEIGHT_PX: f32 = 480.0;
-/// Maximum number of animated character sprites shown per Icon Pack preview strip (8 matches `BuddySpecies::DEFAULT_ROTATION` and `StandardBuddy::ALL` on a single 464 px card row).
+/// Maximum number of animated character sprites shown per Icon Pack preview strip (8 matches `StandardBuddy::ALL` on a single 464 px card row).
 pub const SETTINGS_PREVIEW_MAX_ICONS: usize = 8;
 /// Logical width and height in pixels of each animated Buddy preview sprite (28 px keeps 8 sprites plus an overflow badge on one row with comfortable gaps).
 pub const SETTINGS_PREVIEW_SPRITE_PX: f32 = 28.0;

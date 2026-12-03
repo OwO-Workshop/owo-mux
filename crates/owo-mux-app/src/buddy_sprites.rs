@@ -1,18 +1,19 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::Cursor;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use owo_mux_core::{
     AGENT_BUDDY_FRAME_COUNT, BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyIconId,
-    BuddyPose, BuddySpecies, CustomSpriteGrid, PETS_SHEET_FRAME_COUNT, ROBOT_SHEET_FRAME_COUNT,
-    STANDARD_BUDDY_FRAME_COUNT,
+    BuddyPose, BuddySpecies, CustomSpriteGrid, STANDARD_BUDDY_FRAME_COUNT,
 };
 
 use crate::agent_sprites::{AGENT_SPRITE_PIXEL_DIM, render_agent_buddy_bgra};
-use crate::standard_pack::{STANDARD_SPRITE_PIXEL_DIM, render_standard_buddy_bgra};
+use crate::standard_pack::{
+    STANDARD_SPRITE_PIXEL_DIM, render_standard_buddy_bgra, render_standard_buddy_rgba,
+};
 
 const _: () = assert!(
     STANDARD_BUDDY_FRAME_COUNT > 0
@@ -23,20 +24,14 @@ const _: () = assert!(
 
 /// Logical display width and height of a Buddy pixel-art sprite in GPUI logical pixels.
 pub const BUDDY_SPRITE_LOGICAL_PX: f32 = 32.0;
-/// Integer nearest-neighbor pre-upscale factor turning 32x32 logical art into 64x64 Retina device pixels (1:1 at 2x scale).
-pub const BUDDY_SPRITE_UPSCALE_FACTOR: u32 = 2;
-/// Target Retina physical pixel dimension (`32 * 2 = 64` px) for nearest-neighbor sprite buffers.
+/// Integer nearest-neighbor upscale factor turning 16x16 logical pixel art into 64x64 Retina device pixels (1:1 at 2x scale).
+pub const BUDDY_SPRITE_UPSCALE_FACTOR: u32 = 4;
+/// Target Retina physical pixel dimension (`16 * 4 = 64` px) for nearest-neighbor sprite buffers.
 const TARGET_RETINA_SPRITE_PX: u32 = BUDDY_SPRITE_GRID_SIZE as u32 * BUDDY_SPRITE_UPSCALE_FACTOR;
 /// Maximum allowed output width or height after upscaling to bound memory usage.
 pub const MAX_UPSCALED_SPRITE_DIM: u32 = 512;
 /// Maximum number of cached custom sprite textures retained in `BuddySpriteAtlas`.
 pub const MAX_CACHED_CUSTOM_SPRITES: usize = 64;
-/// Solid purple backdrop color in `robot_spritesheet_full.png` keyed out to full transparency.
-pub const ROBOT_BACKGROUND_KEY_RGBA: [u8; 4] = [118, 66, 138, 255];
-/// Fully transparent RGBA pixel value used when keying out backdrop pixels.
-const TRANSPARENT_RGBA: [u8; 4] = [0, 0, 0, 0];
-/// Native 1:1 integer blit scale used for `LilCoach` and `misc_sprite_sheet.png` markers on the 32x32 canvas.
-const NATIVE_BLIT_SCALE: usize = 1;
 
 /// Number of bytes per RGBA/BGRA pixel.
 const RGBA_BYTES_PER_PIXEL: usize = 4;
@@ -44,97 +39,7 @@ const RGBA_BYTES_PER_PIXEL: usize = 4;
 const BUILTIN_SLOT_COUNT: usize =
     BuddyIconId::TOTAL_COUNT * BuddyPose::ALL.len() * BUDDY_ANIMATION_FRAME_COUNT;
 
-/// Embedded Fitness Frenzy `pets.png` sprite sheet (`64x144`, 8x8 tiles, 8 animation frames per row).
-const PETS_SHEET_PNG: &[u8] = include_bytes!("../assets/fitness-frenzy/pets.png");
-/// Embedded Fitness Frenzy `robot_spritesheet_full.png` (`180x64`, 7 `IDLE` + 7 `RUN` frames on purple backdrop).
-const ROBOT_SHEET_PNG: &[u8] =
-    include_bytes!("../assets/fitness-frenzy/robot_spritesheet_full.png");
-/// Embedded Fitness Frenzy `misc_sprite_sheet.png` (`16x80`, 16x16 tiles for `mark__!` and `mark__?`).
-const MISC_SHEET_PNG: &[u8] = include_bytes!("../assets/fitness-frenzy/misc_sprite_sheet.png");
-
-/// Source tile edge size in pixels for `pets.png`.
-const PETS_TILE_SIZE: usize = 8;
-/// Integer scale factor blitting 8x8 `pets.png` tiles cleanly to 24x24 inside the 32x32 logical canvas.
-const PETS_BLIT_SCALE: usize = 3;
-/// Horizontal origin centering 24x24 `pets.png` sprites inside the 32x32 logical canvas.
-const PETS_BASE_X: i32 = 4;
-/// Vertical origin bottom-aligning 24x24 `pets.png` sprites with 2 px foot clearance inside the 32x32 canvas.
-const PETS_BASE_Y: i32 = 6;
-/// Highest non-empty row index read from `pets.png` (`Diamond` trophy on row 12).
-const PETS_MAX_ROW_INDEX: usize = 12;
-
-/// Horizontal pixel start of frame 0 in `robot_spritesheet_full.png`.
-const ROBOT_FIRST_FRAME_X: usize = 17;
-/// Horizontal stride in pixels between consecutive frames in `robot_spritesheet_full.png`.
-const ROBOT_FRAME_STRIDE_X: usize = 16;
-/// Exact non-backdrop pixel width of each `LilCoach` frame.
-const ROBOT_FRAME_WIDTH: usize = 12;
-/// Exact non-backdrop pixel height spanning all `LilCoach` frames per animation row.
-const ROBOT_FRAME_HEIGHT: usize = 19;
-/// Top y-coordinate of the 7-frame `IDLE` row in `robot_spritesheet_full.png` (`y = 11..30`).
-const ROBOT_IDLE_START_Y: usize = 11;
-/// Top y-coordinate of the 7-frame `RUN` row in `robot_spritesheet_full.png` (`y = 35..54`).
-const ROBOT_RUN_START_Y: usize = 35;
-/// Horizontal origin centering 12x19 `LilCoach` sprites inside the 32x32 logical canvas.
-const ROBOT_BASE_X: i32 = 10;
-/// Vertical origin bottom-aligning 12x19 `LilCoach` sprites with 2 px foot clearance inside the 32x32 canvas.
-const ROBOT_BASE_Y: i32 = 11;
-
-/// Source rectangle inside an RGBA sprite sheet.
-#[derive(Clone, Copy)]
-struct SpriteRect {
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
-}
-
-/// Cropped bounding rectangle for yellow `mark__!` in `misc_sprite_sheet.png` tile `(0, 0)`.
-const MARK_EXCLAMATION_RECT: SpriteRect = SpriteRect {
-    x: 6,
-    y: 2,
-    width: 5,
-    height: 13,
-};
-/// Cropped bounding rectangle for white `mark__?` in `misc_sprite_sheet.png` tile `(0, 1)`.
-const MARK_QUESTION_RECT: SpriteRect = SpriteRect {
-    x: 3,
-    y: 19,
-    width: 11,
-    height: 11,
-};
-/// Top-right canvas x-origin for `mark__!` during `BuddyPose::Waving`.
-const MARK_EXCLAMATION_DST_X: i32 = 26;
-/// Top-right canvas x-origin for red-tinted `mark__?` during `BuddyPose::Alarmed`.
-const MARK_QUESTION_DST_X: i32 = 20;
-
-/// Vertical hop offsets per frame for 8-frame `pets.png` sprites in `BuddyPose::Waving`.
-const PETS_WAVING_DY: [i32; PETS_SHEET_FRAME_COUNT] = [0, -3, -2, -1, 0, -3, -2, -1];
-/// Vertical hop offsets per frame for 7-frame `LilCoach` in `BuddyPose::Waving` (wrap-continuous across 6 -> 0).
-const ROBOT_WAVING_DY: [i32; ROBOT_SHEET_FRAME_COUNT] = [0, -2, -3, -3, -2, -1, -1];
-/// Vertical bob y-origins for `mark__!` on 8-frame sheets.
-const PETS_MARKER_Y: [i32; PETS_SHEET_FRAME_COUNT] = [1, 0, 1, 0, 1, 0, 1, 0];
-/// Vertical bob y-origins for `mark__!` and `mark__?` on 7-frame `LilCoach` (wrap-continuous across 6 -> 0).
-const ROBOT_MARKER_Y: [i32; ROBOT_SHEET_FRAME_COUNT] = [1, 0, 1, 0, 1, 2, 0];
-/// Horizontal wiggle offsets per frame for 8-frame `pets.png` sprites in `BuddyPose::Alarmed`.
-const PETS_ALARMED_DX: [i32; PETS_SHEET_FRAME_COUNT] = [-2, 2, -2, 2, -2, 2, -2, 2];
-/// Vertical jitter offsets per frame for 8-frame `pets.png` sprites in `BuddyPose::Alarmed`.
-const PETS_ALARMED_DY: [i32; PETS_SHEET_FRAME_COUNT] = [0, -1, 0, 0, 0, -1, 0, 0];
-/// Horizontal wiggle offsets per frame for 7-frame `LilCoach` in `BuddyPose::Alarmed` (passes through 0 on frame 6).
-const ROBOT_ALARMED_DX: [i32; ROBOT_SHEET_FRAME_COUNT] = [-2, 2, -2, 2, -2, 2, 0];
-/// Vertical jitter offsets per frame for 7-frame `LilCoach` in `BuddyPose::Alarmed`.
-const ROBOT_ALARMED_DY: [i32; ROBOT_SHEET_FRAME_COUNT] = [0, -1, 0, -1, 0, -1, 0];
-
-/// RGB multiplier (`166 / 255 ≈ 65%`) dimming `BuddyPose::Snoozing` sprites so active Buddies stand out.
-const SNOOZING_DIM_RGB: [u8; 3] = [166, 166, 166];
-/// Alert-red RGB tint applied to white `mark__?` pixels while preserving its black pixel outline.
-const ALARM_QUESTION_TINT_RGB: [u8; 3] = [248, 86, 86];
-/// Rounding half-step for integer `/ 255` channel tint multiplication.
-const CHANNEL_ROUND_BIAS: u16 = 127;
-/// Maximum 8-bit channel value used as the divisor for channel tinting.
-const CHANNEL_MAX: u16 = 255;
-
-/// Raw RGBA pixel buffer produced by decoding, sprite compositing, or nearest-neighbor upscaling.
+/// Raw RGBA pixel buffer produced by decoding, sprite slicing, or nearest-neighbor upscaling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbaSpriteBuffer {
     pub width: u32,
@@ -142,10 +47,10 @@ pub struct RgbaSpriteBuffer {
     pub rgba: Vec<u8>,
 }
 
-/// Typed errors returned by PNG decoding, sprite compositing, upscaling, and BGRA8 `RenderImage` construction helpers.
+/// Typed errors returned by PNG decoding, sprite slicing, upscaling, and BGRA8 `RenderImage` construction helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpriteError {
-    /// Width or height was zero or exceeded `MAX_UPSCALED_SPRITE_DIM`.
+    /// Width or height was zero or exceeded the allowed dimension cap.
     InvalidDimensions { width: u32, height: u32 },
     /// Integer upscale factor must be strictly positive.
     InvalidScale(u32),
@@ -179,88 +84,23 @@ impl fmt::Display for SpriteError {
 
 impl std::error::Error for SpriteError {}
 
-/// Decoded built-in Fitness Frenzy PNG sprite sheets cached once per process.
-struct FitnessFrenzySheets {
-    /// Decoded `pets.png` sprite sheet holding 8-frame animations for 12 pet species.
-    pets: RgbaSpriteBuffer,
-    /// Decoded `robot_spritesheet_full.png` with purple backdrop keyed to transparent.
-    robot: RgbaSpriteBuffer,
-    /// Decoded `misc_sprite_sheet.png` holding exclamation and question pose overlays.
-    misc: RgbaSpriteBuffer,
-}
-
-static FITNESS_FRENZY_SHEETS: OnceLock<Result<FitnessFrenzySheets, SpriteError>> = OnceLock::new();
-
-/// Lazily decodes, validates, and caches the embedded Fitness Frenzy sprite sheets once per process.
-fn load_fitness_frenzy_sheets() -> Result<&'static FitnessFrenzySheets, SpriteError> {
-    FITNESS_FRENZY_SHEETS
-        .get_or_init(|| {
-            let pets = decode_rgba_png(PETS_SHEET_PNG)?;
-            let mut robot = decode_rgba_png(ROBOT_SHEET_PNG)?;
-            let misc = decode_rgba_png(MISC_SHEET_PNG)?;
-
-            validate_sheet_bounds(
-                "pets.png",
-                &pets,
-                PETS_SHEET_FRAME_COUNT * PETS_TILE_SIZE,
-                (PETS_MAX_ROW_INDEX + 1) * PETS_TILE_SIZE,
-            )?;
-            validate_sheet_bounds(
-                "robot_spritesheet_full.png",
-                &robot,
-                ROBOT_FIRST_FRAME_X
-                    + (ROBOT_SHEET_FRAME_COUNT - 1) * ROBOT_FRAME_STRIDE_X
-                    + ROBOT_FRAME_WIDTH,
-                (ROBOT_IDLE_START_Y + ROBOT_FRAME_HEIGHT)
-                    .max(ROBOT_RUN_START_Y + ROBOT_FRAME_HEIGHT),
-            )?;
-            validate_sheet_bounds(
-                "misc_sprite_sheet.png",
-                &misc,
-                (MARK_EXCLAMATION_RECT.x + MARK_EXCLAMATION_RECT.width)
-                    .max(MARK_QUESTION_RECT.x + MARK_QUESTION_RECT.width),
-                (MARK_EXCLAMATION_RECT.y + MARK_EXCLAMATION_RECT.height)
-                    .max(MARK_QUESTION_RECT.y + MARK_QUESTION_RECT.height),
-            )?;
-
-            // Key out the solid purple backdrop in robot_spritesheet_full.png once on load.
-            for pixel in robot.rgba.as_chunks_mut::<RGBA_BYTES_PER_PIXEL>().0 {
-                if *pixel == ROBOT_BACKGROUND_KEY_RGBA {
-                    *pixel = TRANSPARENT_RGBA;
-                }
-            }
-
-            Ok(FitnessFrenzySheets { pets, robot, misc })
-        })
-        .as_ref()
-        .map_err(Clone::clone)
-}
-
-/// Verifies decoded sprite sheet `sheet` meets at least `min_width x min_height`, returning `SpriteError::PngDecode` otherwise.
-fn validate_sheet_bounds(
-    name: &str,
-    sheet: &RgbaSpriteBuffer,
-    min_width: usize,
-    min_height: usize,
-) -> Result<(), SpriteError> {
-    if (sheet.width as usize) < min_width || (sheet.height as usize) < min_height {
-        return Err(SpriteError::PngDecode(format!(
-            "{name} dimensions {}x{} are smaller than required {}x{}",
-            sheet.width, sheet.height, min_width, min_height
-        )));
-    }
-    Ok(())
-}
-
-/// Decodes a standard 8-bit RGBA PNG byte slice into a raw `RgbaSpriteBuffer`.
+/// Decodes a standard 8-bit RGBA PNG byte slice enforcing `MAX_UPSCALED_SPRITE_DIM` bounds.
 pub fn decode_rgba_png(png_bytes: &[u8]) -> Result<RgbaSpriteBuffer, SpriteError> {
+    decode_rgba_png_with_limits(png_bytes, MAX_UPSCALED_SPRITE_DIM, MAX_UPSCALED_SPRITE_DIM)
+}
+
+/// Decodes a standard 8-bit RGBA PNG byte slice enforcing explicit `max_width x max_height` bounds (`PROG-064`).
+pub(crate) fn decode_rgba_png_with_limits(
+    png_bytes: &[u8],
+    max_width: u32,
+    max_height: u32,
+) -> Result<RgbaSpriteBuffer, SpriteError> {
     let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
     let mut reader = decoder
         .read_info()
         .map_err(|err| SpriteError::PngDecode(err.to_string()))?;
 
-    // Validate output format and dimension caps before allocating decode memory (`PROG-064`).
     let (out_color, out_depth) = reader.output_color_type();
     if out_color != png::ColorType::Rgba || out_depth != png::BitDepth::Eight {
         return Err(SpriteError::PngDecode(format!(
@@ -271,8 +111,8 @@ pub fn decode_rgba_png(png_bytes: &[u8]) -> Result<RgbaSpriteBuffer, SpriteError
     let header_height = reader.info().height;
     if header_width == 0
         || header_height == 0
-        || header_width > MAX_UPSCALED_SPRITE_DIM
-        || header_height > MAX_UPSCALED_SPRITE_DIM
+        || header_width > max_width
+        || header_height > max_height
     {
         return Err(SpriteError::InvalidDimensions {
             width: header_width,
@@ -359,14 +199,14 @@ impl BuddySpriteAtlas {
         Ok(built)
     }
 
-    /// Returns the cached pre-upscaled BGRA8 GPUI `RenderImage` for a Pack 1 Fitness Frenzy species, pose, and frame.
+    /// Returns the cached 64x64 Retina BGRA8 GPUI `RenderImage` for an `OwOStandard` character, pose, and frame.
     pub fn builtin_image(
         &mut self,
         species: BuddySpecies,
         pose: BuddyPose,
         frame_index: usize,
     ) -> Result<Arc<RenderImage>, SpriteError> {
-        self.icon_image(BuddyIconId::FitnessFrenzy(species), pose, frame_index)
+        self.icon_image(BuddyIconId::OwOStandard(species), pose, frame_index)
     }
 
     /// Returns all animation frames for `(icon, pose)` on the first call for that pair so callers
@@ -391,13 +231,13 @@ impl BuddySpriteAtlas {
         Ok(Some(frames))
     }
 
-    /// Returns all animation frames for a Pack 1 Fitness Frenzy `(species, pose)` on first call.
+    /// Returns all animation frames for an `OwOStandard` `(species, pose)` on first call.
     pub fn take_pose_frames_to_warm(
         &mut self,
         species: BuddySpecies,
         pose: BuddyPose,
     ) -> Result<Option<Vec<Arc<RenderImage>>>, SpriteError> {
-        self.take_icon_pose_frames_to_warm(BuddyIconId::FitnessFrenzy(species), pose)
+        self.take_icon_pose_frames_to_warm(BuddyIconId::OwOStandard(species), pose)
     }
 
     /// Returns a cached integer-upscaled BGRA8 GPUI `RenderImage` for a validated custom RGBA sprite grid.
@@ -467,11 +307,8 @@ fn build_icon_render_image(
     frame_index: usize,
 ) -> Result<Arc<RenderImage>, SpriteError> {
     match icon {
-        BuddyIconId::FitnessFrenzy(species) => {
-            build_builtin_render_image(species, pose, frame_index)
-        }
-        BuddyIconId::CodeBuddyStandard(buddy) => {
-            let bgra = render_standard_buddy_bgra(buddy, pose, frame_index);
+        BuddyIconId::OwOStandard(buddy) => {
+            let bgra = render_standard_buddy_bgra(buddy, pose, frame_index)?;
             wrap_bgra_render_image(STANDARD_SPRITE_PIXEL_DIM, STANDARD_SPRITE_PIXEL_DIM, bgra)
         }
         BuddyIconId::Agent(kind) => {
@@ -481,21 +318,13 @@ fn build_icon_render_image(
     }
 }
 
-/// Composes a built-in 32x32 Fitness Frenzy sprite and upscales it 2x nearest-neighbor directly to a 64x64 BGRA8 `RenderImage`.
-fn build_builtin_render_image(
+/// Renders a 64x64 Retina RGBA frame for an `OwOStandard` Buddy character directly from `owo-buddies-sheet.png`.
+pub fn render_buddy_base_sprite(
     species: BuddySpecies,
     pose: BuddyPose,
     frame_index: usize,
-) -> Result<Arc<RenderImage>, SpriteError> {
-    let base = render_buddy_base_sprite(species, pose, frame_index)?;
-    let bgra = upscale_nearest_impl(
-        &base.rgba,
-        BUDDY_SPRITE_GRID_SIZE,
-        BUDDY_SPRITE_GRID_SIZE,
-        BUDDY_SPRITE_UPSCALE_FACTOR as usize,
-        true,
-    );
-    wrap_bgra_render_image(TARGET_RETINA_SPRITE_PX, TARGET_RETINA_SPRITE_PX, bgra)
+) -> Result<RgbaSpriteBuffer, SpriteError> {
+    render_standard_buddy_rgba(species, pose, frame_index)
 }
 
 /// Validates, nearest-neighbor upscales, and R↔B swizzles an RGBA buffer directly into a GPUI BGRA8 `RenderImage`.
@@ -652,216 +481,4 @@ fn checked_rgba_byte_len(width: u32, height: u32) -> Result<usize, SpriteError> 
     w.checked_mul(h)
         .and_then(|pixels| pixels.checked_mul(RGBA_BYTES_PER_PIXEL))
         .ok_or(SpriteError::ArithmeticOverflow)
-}
-
-/// Logical 32x32 RGBA pixel canvas for compositing Fitness Frenzy Buddy sprite frames.
-struct PixelCanvas {
-    /// Row-major 32x32x4 RGBA pixel buffer.
-    rgba: Vec<u8>,
-}
-
-impl PixelCanvas {
-    /// Allocates a transparent 32x32 RGBA pixel canvas.
-    fn new() -> Self {
-        Self {
-            rgba: vec![0u8; BUDDY_SPRITE_GRID_SIZE * BUDDY_SPRITE_GRID_SIZE * RGBA_BYTES_PER_PIXEL],
-        }
-    }
-
-    /// Writes `color` at `(x, y)` if inside the 32x32 canvas bounds, silently clipping out-of-bounds pixels.
-    fn set(&mut self, x: i32, y: i32, color: [u8; 4]) {
-        if x < 0
-            || y < 0
-            || x >= BUDDY_SPRITE_GRID_SIZE as i32
-            || y >= BUDDY_SPRITE_GRID_SIZE as i32
-        {
-            return;
-        }
-        let offset = (y as usize * BUDDY_SPRITE_GRID_SIZE + x as usize) * RGBA_BYTES_PER_PIXEL;
-        self.rgba[offset..offset + RGBA_BYTES_PER_PIXEL].copy_from_slice(&color);
-    }
-
-    /// Blits non-transparent pixels from `src` in `sheet` onto `dst` with integer `scale` and optional RGB tint multiplication.
-    fn blit_region(
-        &mut self,
-        sheet: &RgbaSpriteBuffer,
-        src: SpriteRect,
-        dst: (i32, i32),
-        scale: usize,
-        rgb_tint: Option<[u8; 3]>,
-    ) {
-        let sheet_w = sheet.width as usize;
-        let sheet_h = sheet.height as usize;
-        // Sheet bounds are validated once in load_fitness_frenzy_sheets (`PROG-068`).
-        assert!(src.x + src.width <= sheet_w && src.y + src.height <= sheet_h);
-
-        let (dst_x, dst_y) = dst;
-        for sy in 0..src.height {
-            let row_base = (src.y + sy) * sheet_w;
-            for sx in 0..src.width {
-                let px_off = (row_base + src.x + sx) * RGBA_BYTES_PER_PIXEL;
-                let Some(src_px) = sheet.rgba.get(px_off..px_off + RGBA_BYTES_PER_PIXEL) else {
-                    continue;
-                };
-                if src_px[3] == 0 {
-                    continue;
-                }
-                let color = match rgb_tint {
-                    Some(tint) => [
-                        mul_channel(src_px[0], tint[0]),
-                        mul_channel(src_px[1], tint[1]),
-                        mul_channel(src_px[2], tint[2]),
-                        src_px[3],
-                    ],
-                    None => [src_px[0], src_px[1], src_px[2], src_px[3]],
-                };
-
-                let block_x = dst_x + (sx * scale) as i32;
-                let block_y = dst_y + (sy * scale) as i32;
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        self.set(block_x + dx as i32, block_y + dy as i32, color);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Consumes the canvas into a 32x32 `RgbaSpriteBuffer`.
-    fn into_buffer(self) -> RgbaSpriteBuffer {
-        RgbaSpriteBuffer {
-            width: BUDDY_SPRITE_GRID_SIZE as u32,
-            height: BUDDY_SPRITE_GRID_SIZE as u32,
-            rgba: self.rgba,
-        }
-    }
-}
-
-/// Multiplies an 8-bit color `channel` by normalized `factor / 255` with nearest-integer rounding.
-const fn mul_channel(channel: u8, factor: u8) -> u8 {
-    ((channel as u16 * factor as u16 + CHANNEL_ROUND_BIAS) / CHANNEL_MAX) as u8
-}
-
-/// Maps a `pets.png` species to its 1-based row index (matching Fitness Frenzy `avatar.dart`).
-const fn pets_sheet_row(species: BuddySpecies) -> Option<usize> {
-    match species {
-        BuddySpecies::Crypto => Some(1),
-        BuddySpecies::MrMelts => Some(2),
-        BuddySpecies::Mumbo => Some(3),
-        BuddySpecies::Jumper => Some(4),
-        BuddySpecies::Shiney => Some(5),
-        BuddySpecies::Cake => Some(6),
-        BuddySpecies::MiniCoach => Some(7),
-        BuddySpecies::Caky3 => Some(8),
-        BuddySpecies::Bronze => Some(9),
-        BuddySpecies::Silver => Some(10),
-        BuddySpecies::Gold => Some(11),
-        BuddySpecies::Diamond => Some(12),
-        BuddySpecies::LilCoach => None,
-    }
-}
-
-/// Renders a 32x32 RGBA Buddy frame directly from the embedded Fitness Frenzy sprite sheets.
-pub fn render_buddy_base_sprite(
-    species: BuddySpecies,
-    pose: BuddyPose,
-    frame_index: usize,
-) -> Result<RgbaSpriteBuffer, SpriteError> {
-    let sheets = load_fitness_frenzy_sheets()?;
-    let frame = frame_index % species.frame_count();
-    let is_robot = species == BuddySpecies::LilCoach;
-    let mut canvas = PixelCanvas::new();
-
-    let (dx, dy) = match pose {
-        BuddyPose::Typing | BuddyPose::Snoozing => (0, 0),
-        BuddyPose::Waving => {
-            let hop_y = if is_robot {
-                ROBOT_WAVING_DY[frame]
-            } else {
-                PETS_WAVING_DY[frame]
-            };
-            (0, hop_y)
-        }
-        BuddyPose::Alarmed => {
-            if is_robot {
-                (ROBOT_ALARMED_DX[frame], ROBOT_ALARMED_DY[frame])
-            } else {
-                (PETS_ALARMED_DX[frame], PETS_ALARMED_DY[frame])
-            }
-        }
-    };
-
-    let pet_tint = if pose == BuddyPose::Snoozing {
-        Some(SNOOZING_DIM_RGB)
-    } else {
-        None
-    };
-
-    match pets_sheet_row(species) {
-        Some(row_index) => {
-            let src = SpriteRect {
-                x: frame * PETS_TILE_SIZE,
-                y: row_index * PETS_TILE_SIZE,
-                width: PETS_TILE_SIZE,
-                height: PETS_TILE_SIZE,
-            };
-            canvas.blit_region(
-                &sheets.pets,
-                src,
-                (PETS_BASE_X + dx, PETS_BASE_Y + dy),
-                PETS_BLIT_SCALE,
-                pet_tint,
-            );
-        }
-        None => {
-            let row_start_y = if pose == BuddyPose::Snoozing {
-                ROBOT_IDLE_START_Y
-            } else {
-                ROBOT_RUN_START_Y
-            };
-            let src = SpriteRect {
-                x: ROBOT_FIRST_FRAME_X + frame * ROBOT_FRAME_STRIDE_X,
-                y: row_start_y,
-                width: ROBOT_FRAME_WIDTH,
-                height: ROBOT_FRAME_HEIGHT,
-            };
-            canvas.blit_region(
-                &sheets.robot,
-                src,
-                (ROBOT_BASE_X + dx, ROBOT_BASE_Y + dy),
-                NATIVE_BLIT_SCALE,
-                pet_tint,
-            );
-        }
-    }
-
-    let marker_y = if is_robot {
-        ROBOT_MARKER_Y[frame]
-    } else {
-        PETS_MARKER_Y[frame]
-    };
-
-    match pose {
-        BuddyPose::Waving => {
-            canvas.blit_region(
-                &sheets.misc,
-                MARK_EXCLAMATION_RECT,
-                (MARK_EXCLAMATION_DST_X, marker_y),
-                NATIVE_BLIT_SCALE,
-                None,
-            );
-        }
-        BuddyPose::Alarmed => {
-            canvas.blit_region(
-                &sheets.misc,
-                MARK_QUESTION_RECT,
-                (MARK_QUESTION_DST_X, marker_y),
-                NATIVE_BLIT_SCALE,
-                Some(ALARM_QUESTION_TINT_RGB),
-            );
-        }
-        BuddyPose::Typing | BuddyPose::Snoozing => {}
-    }
-
-    Ok(canvas.into_buffer())
 }

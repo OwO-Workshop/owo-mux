@@ -523,7 +523,7 @@ fn palette_surfaces_reopen_history_and_attach_unattached_panes_in_search_and_ses
         host_id: HostId::new("mini"),
         working_directory: Some("/workspace/auth-service".into()),
         tmux_pane_id: Some("%8".into()),
-        buddy_species: Some(BuddySpecies::Cake),
+        buddy_species: Some(BuddySpecies::Clack),
         buddy_icon: None,
         linked_ticket_id: None,
         closed_at_ms: 1_700_000_000_000,

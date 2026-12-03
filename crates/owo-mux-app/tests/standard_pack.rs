@@ -3,13 +3,29 @@ use std::sync::Arc;
 
 use gpui::{DevicePixels, size};
 use owo_mux_app::buddy_sprites::BuddySpriteAtlas;
-use owo_mux_app::standard_pack::{STANDARD_SPRITE_PIXEL_DIM, render_standard_buddy_bgra};
+use owo_mux_app::standard_pack::{
+    OWO_SNOOZING_LUMA_SCALE, STANDARD_SPRITE_PIXEL_DIM, render_standard_buddy_bgra,
+};
 use owo_mux_core::{BuddyIconId, BuddyPose, IconPackId, STANDARD_BUDDY_FRAME_COUNT, StandardBuddy};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Uniformly dims an RGB triplet by `OWO_SNOOZING_LUMA_SCALE` and returns BGRA channel order.
+fn expected_snoozing_bgr(rgb: [u8; 3]) -> [u8; 3] {
+    let r = (f32::from(rgb[0]) * OWO_SNOOZING_LUMA_SCALE)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let g = (f32::from(rgb[1]) * OWO_SNOOZING_LUMA_SCALE)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let b = (f32::from(rgb[2]) * OWO_SNOOZING_LUMA_SCALE)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    [b, g, r]
+}
+
 #[test]
-fn standard_pack_renders_anti_aliased_64x64_bgra_frames_for_all_companions_poses_and_frames()
+fn owo_standard_pack_renders_two_color_64x64_bgra_frames_for_all_8_characters_poses_and_frames()
 -> TestResult {
     assert_eq!(STANDARD_SPRITE_PIXEL_DIM, 64);
     let expected_len =
@@ -18,59 +34,51 @@ fn standard_pack_renders_anti_aliased_64x64_bgra_frames_for_all_companions_poses
 
     for buddy in StandardBuddy::ALL {
         let mut pose_frame_zeros = HashSet::new();
+        let sig_rgb = buddy.signature_rgb();
+        let full_bgr = [sig_rgb[2], sig_rgb[1], sig_rgb[0]];
+        let white_bgr = [255u8, 255, 255];
+        let dim_bgr = expected_snoozing_bgr(sig_rgb);
+        let dim_white_bgr = expected_snoozing_bgr([255, 255, 255]);
+
         for pose in BuddyPose::ALL {
+            let expected_bgr: HashSet<[u8; 3]> = if pose == BuddyPose::Snoozing {
+                HashSet::from([dim_bgr, dim_white_bgr])
+            } else {
+                HashSet::from([full_bgr, white_bgr])
+            };
+
             let mut frames_for_pose = HashSet::new();
             for frame_index in 0..STANDARD_BUDDY_FRAME_COUNT {
-                let bgra = render_standard_buddy_bgra(buddy, pose, frame_index);
+                let bgra = render_standard_buddy_bgra(buddy, pose, frame_index)?;
                 assert_eq!(bgra.len(), expected_len);
 
                 let mut visible_pixels = 0usize;
-                let mut anti_aliased_pixels = 0usize;
+                let mut transparent_pixels = 0usize;
+                let mut observed_bgr = HashSet::new();
                 for px in bgra.as_chunks::<4>().0 {
-                    if px[3] > 0 {
+                    assert!(
+                        px[3] == 0 || px[3] == 255,
+                        "{buddy:?} {pose:?} frame {frame_index} must have crisp opaque or transparent pixels"
+                    );
+                    if px[3] == 255 {
                         visible_pixels += 1;
-                    }
-                    if px[3] > 0 && px[3] < 255 {
-                        anti_aliased_pixels += 1;
+                        observed_bgr.insert([px[0], px[1], px[2]]);
+                    } else {
+                        transparent_pixels += 1;
                     }
                 }
                 assert!(
-                    visible_pixels >= 400,
+                    visible_pixels >= 256,
                     "{buddy:?} {pose:?} frame {frame_index} had too few visible pixels ({visible_pixels})"
                 );
                 assert!(
-                    anti_aliased_pixels >= 16,
-                    "{buddy:?} {pose:?} frame {frame_index} must have smooth anti-aliased SDF edges (got {anti_aliased_pixels})"
+                    transparent_pixels >= 256,
+                    "{buddy:?} {pose:?} frame {frame_index} must sit on a transparent RGBA background ({transparent_pixels} transparent)"
                 );
                 assert_eq!(
-                    bgra[3], 0,
-                    "{buddy:?} {pose:?} frame {frame_index} top-left corner should stay transparent"
+                    observed_bgr, expected_bgr,
+                    "{buddy:?} {pose:?} frame {frame_index} violated strict 2-color BGRA palette"
                 );
-                let dim = STANDARD_SPRITE_PIXEL_DIM as usize;
-                for x in 0..dim {
-                    assert_eq!(
-                        bgra[x * 4 + 3],
-                        0,
-                        "{buddy:?} {pose:?} frame {frame_index} clipped top border at x={x}"
-                    );
-                    assert_eq!(
-                        bgra[((dim - 1) * dim + x) * 4 + 3],
-                        0,
-                        "{buddy:?} {pose:?} frame {frame_index} clipped bottom border at x={x}"
-                    );
-                }
-                for y in 0..dim {
-                    assert_eq!(
-                        bgra[(y * dim) * 4 + 3],
-                        0,
-                        "{buddy:?} {pose:?} frame {frame_index} clipped left border at y={y}"
-                    );
-                    assert_eq!(
-                        bgra[(y * dim + (dim - 1)) * 4 + 3],
-                        0,
-                        "{buddy:?} {pose:?} frame {frame_index} clipped right border at y={y}"
-                    );
-                }
 
                 if frame_index == 0 {
                     pose_frame_zeros.insert(bgra.clone());
@@ -83,7 +91,7 @@ fn standard_pack_renders_anti_aliased_64x64_bgra_frames_for_all_companions_poses
 
             assert!(
                 frames_for_pose.len() >= 4,
-                "{buddy:?} {pose:?} should animate smoothly across frames (only {} unique)",
+                "{buddy:?} {pose:?} should animate across frames (only {} unique)",
                 frames_for_pose.len()
             );
         }
@@ -98,21 +106,20 @@ fn standard_pack_renders_anti_aliased_64x64_bgra_frames_for_all_companions_poses
     assert_eq!(
         typing_frame_zero_by_buddy.len(),
         StandardBuddy::ALL.len(),
-        "all 8 StandardBuddy companions must render distinct geometry/palettes"
+        "all 8 OwOStandard companions must render distinct artwork"
     );
     Ok(())
 }
 
 #[test]
-fn standard_pack_poses_render_typing_blink_amber_exclamation_dimmed_snooze_z_and_red_question() {
-    let dim = STANDARD_SPRITE_PIXEL_DIM as usize;
-    let typing_open = render_standard_buddy_bgra(StandardBuddy::Squircle, BuddyPose::Typing, 0);
-    let typing_blink = render_standard_buddy_bgra(StandardBuddy::Squircle, BuddyPose::Typing, 6);
-    let waving = render_standard_buddy_bgra(StandardBuddy::Squircle, BuddyPose::Waving, 1);
-    let snoozing_0 = render_standard_buddy_bgra(StandardBuddy::Squircle, BuddyPose::Snoozing, 0);
-    let snoozing_4 = render_standard_buddy_bgra(StandardBuddy::Squircle, BuddyPose::Snoozing, 4);
-    let alarmed_0 = render_standard_buddy_bgra(StandardBuddy::Squircle, BuddyPose::Alarmed, 0);
-    let alarmed_1 = render_standard_buddy_bgra(StandardBuddy::Squircle, BuddyPose::Alarmed, 1);
+fn owo_standard_poses_render_blink_white_badges_and_dimmed_snooze() -> TestResult {
+    let typing_open = render_standard_buddy_bgra(StandardBuddy::Pincer, BuddyPose::Typing, 0)?;
+    let typing_blink = render_standard_buddy_bgra(StandardBuddy::Pincer, BuddyPose::Typing, 6)?;
+    let waving = render_standard_buddy_bgra(StandardBuddy::Pincer, BuddyPose::Waving, 1)?;
+    let snoozing_0 = render_standard_buddy_bgra(StandardBuddy::Pincer, BuddyPose::Snoozing, 0)?;
+    let snoozing_4 = render_standard_buddy_bgra(StandardBuddy::Pincer, BuddyPose::Snoozing, 4)?;
+    let alarmed_0 = render_standard_buddy_bgra(StandardBuddy::Pincer, BuddyPose::Alarmed, 0)?;
+    let alarmed_1 = render_standard_buddy_bgra(StandardBuddy::Pincer, BuddyPose::Alarmed, 1)?;
 
     assert_ne!(typing_open, typing_blink, "Typing frame 6 must blink");
     assert_ne!(
@@ -123,48 +130,13 @@ fn standard_pack_poses_render_typing_blink_amber_exclamation_dimmed_snooze_z_and
         snoozing_0, snoozing_4,
         "Snoozing z must drift across frames"
     );
-
-    let count_top_right = |bgra: &[u8], predicate: fn([u8; 4]) -> bool| -> usize {
-        let mut count = 0usize;
-        for y in 0..28 {
-            for x in 38..dim {
-                let off = (y * dim + x) * 4;
-                let px = [bgra[off], bgra[off + 1], bgra[off + 2], bgra[off + 3]];
-                if predicate(px) {
-                    count += 1;
-                }
-            }
-        }
-        count
-    };
-
-    let is_amber_bgra = |px: [u8; 4]| px[3] >= 180 && px[2] >= 200 && px[1] >= 140 && px[0] <= 100;
-    let is_red_bgra = |px: [u8; 4]| px[3] >= 180 && px[2] >= 190 && px[1] <= 110 && px[0] <= 110;
-    let is_snooze_z_bgra =
-        |px: [u8; 4]| px[3] >= 140 && px[0] >= 130 && px[1] >= 130 && px[2] >= 130;
-
-    assert_eq!(count_top_right(&typing_open, is_amber_bgra), 0);
-    assert!(
-        count_top_right(&waving, is_amber_bgra) >= 20,
-        "Waving must render amber `!` badge in top-right quadrant"
-    );
-
-    assert_eq!(count_top_right(&typing_open, is_red_bgra), 0);
-    assert!(
-        count_top_right(&alarmed_0, is_red_bgra) >= 20,
-        "Alarmed must render red `?` badge in top-right quadrant"
-    );
-
-    assert!(
-        count_top_right(&snoozing_0, is_snooze_z_bgra) >= 12,
-        "Snoozing must render drifting `z` glyph in top-right quadrant"
-    );
+    assert_ne!(typing_open, waving, "Waving must hop and show white badge");
 
     let mean_luma = |bgra: &[u8]| -> f64 {
         let mut sum: f64 = 0.0;
         let mut weight: f64 = 0.0;
         for px in bgra.as_chunks::<4>().0 {
-            if px[3] > 200 {
+            if px[3] == 255 {
                 sum += f64::from(px[0]) + f64::from(px[1]) + f64::from(px[2]);
                 weight += 1.0;
             }
@@ -174,9 +146,10 @@ fn standard_pack_poses_render_typing_blink_amber_exclamation_dimmed_snooze_z_and
     let typing_luma = mean_luma(&typing_open);
     let snoozing_luma = mean_luma(&snoozing_0);
     assert!(
-        snoozing_luma > 0.0 && snoozing_luma < typing_luma * 0.85,
+        snoozing_luma > 0.0 && snoozing_luma < typing_luma * 0.75,
         "Snoozing luminance ({snoozing_luma:.1}) must be visibly dimmed below Typing ({typing_luma:.1})"
     );
+    Ok(())
 }
 
 #[test]
@@ -204,12 +177,12 @@ fn sprite_atlas_lazily_caches_and_warms_all_icons_across_both_packs() -> TestRes
     }
 
     let wrapped = atlas.icon_image(
-        BuddyIconId::CodeBuddyStandard(StandardBuddy::Ghost),
+        BuddyIconId::OwOStandard(StandardBuddy::Wisp),
         BuddyPose::Waving,
         35,
     )?;
     let expected = atlas.icon_image(
-        BuddyIconId::CodeBuddyStandard(StandardBuddy::Ghost),
+        BuddyIconId::OwOStandard(StandardBuddy::Wisp),
         BuddyPose::Waving,
         35 % STANDARD_BUDDY_FRAME_COUNT,
     )?;

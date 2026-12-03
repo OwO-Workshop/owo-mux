@@ -473,7 +473,7 @@ fn owo_mux_mcp_stdio_binary_enforces_two_tier_boundary_and_opt_in_paths() -> Tes
                 &register_wasm_req,
                 r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"set_theme","arguments":{"preset":"gruvbox"}}}"#,
                 r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"set_buddy_note","arguments":{"session_id":1,"note":"MCP live"}}}"#,
-                r#"{"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"set_buddy_species","arguments":{"session_id":1,"species":"lil_coach"}}}"#,
+                r#"{"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"set_buddy_species","arguments":{"session_id":1,"species":"clack"}}}"#,
                 r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_tickets","arguments":{}}}"#,
                 r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"send_keys","arguments":{"session_id":1,"text":"blocked","enter":true}}}"#,
                 r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"create_session","arguments":{"title":"blocked"}}}"#,
@@ -2778,7 +2778,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 theme_preset: Some(ThemePreset::MonochromeDark),
                 custom_palette_id: None,
                 attention_color: Some(AttentionColorUpdate::Color(0x22D3EE)),
-                icon_pack: Some(IconPackId::CodeBuddyStandard),
+                icon_pack: Some(IconPackId::OwOStandard),
                 custom_buddy_id: None,
                 apply_to_all: true,
                 show_inline_buddies: Some(false),
@@ -3908,7 +3908,10 @@ fn cli_status_bar_settings_flags_parse_validate_and_round_trip_over_socket() -> 
         .and_then(JsonValue::as_object)
         .ok_or("missing status_bar in settings set response")?;
     assert_eq!(sb.get("visible").and_then(JsonValue::as_bool), Some(false));
-    assert_eq!(sb.get("show_pace").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(
+        sb.get("show_pace").and_then(JsonValue::as_bool),
+        Some(false)
+    );
     assert_eq!(
         sb.get("show_system_summary").and_then(JsonValue::as_bool),
         Some(false)

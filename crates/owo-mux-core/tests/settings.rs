@@ -64,7 +64,7 @@ fn defaults_paths_and_theme_preset_metadata_match_contract() {
     assert_eq!(SETTINGS_SCHEMA_VERSION, 1);
 
     let defaults = AppSettings::default();
-    assert_eq!(defaults.icon_pack, IconPackId::FitnessFrenzy);
+    assert_eq!(defaults.icon_pack, IconPackId::OwOStandard);
     assert_eq!(defaults.theme_preset, ThemePreset::OwoBrass);
     assert_eq!(ThemePreset::default(), ThemePreset::OwoBrass);
     assert_eq!(
@@ -291,7 +291,7 @@ fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() ->
     assert_eq!(
         parsed,
         AppSettings {
-            icon_pack: IconPackId::CodeBuddyStandard,
+            icon_pack: IconPackId::OwOStandard,
             theme_preset: ThemePreset::Gruvbox,
             attention_color: None,
             show_inline_buddies: false,
@@ -748,5 +748,28 @@ fn settings_status_bar_defaults_round_trip_and_validation() -> TestResult {
         Err(SettingsPersistenceError::Parse(_))
     ));
 
+    Ok(())
+}
+
+#[test]
+fn settings_migrates_legacy_icon_pack_slugs_gracefully_to_owo_standard() -> TestResult {
+    let retired_slug = concat!("fitness", "_", "frenzy");
+    let retired_json = format!(r#"{{"version": 1, "icon_pack": "{retired_slug}"}}"#);
+    assert_eq!(
+        parse_app_settings(&retired_json)?.icon_pack,
+        IconPackId::OwOStandard
+    );
+
+    let legacy_standard_json = r#"{"version": 1, "icon_pack": "code_buddy_standard"}"#;
+    assert_eq!(
+        parse_app_settings(legacy_standard_json)?.icon_pack,
+        IconPackId::OwOStandard
+    );
+
+    let canonical_json = r#"{"version": 1, "icon_pack": "owo_standard"}"#;
+    assert_eq!(
+        parse_app_settings(canonical_json)?.icon_pack,
+        IconPackId::OwOStandard
+    );
     Ok(())
 }
