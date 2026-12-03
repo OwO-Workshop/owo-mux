@@ -145,6 +145,10 @@ const SESSIONS_CWD_SAVE_DEBOUNCE_MS: u64 = 1_000;
 /// Brief delay after replying to `quit` so the control socket flushes the JSON response before `[NSApp terminate:]` runs (`PROG-051`).
 const CONTROL_QUIT_FLUSH_DELAY: Duration = Duration::from_millis(50);
 /// Brief delay between bracketed paste and Enter (`\r`) during coordinated Ticket Dispatch so TUI harnesses flush paste buffers before submitting (`PROG-051`).
+#[expect(
+    dead_code,
+    reason = "Retained intact while Tickets UI Dispatch buttons are removed (#174)"
+)]
 const COORDINATED_DISPATCH_SUBMIT_DELAY: Duration = Duration::from_millis(50);
 /// Extra top inset in logical pixels above the terminal surface while the 56 px ambient bar is visible so row 0 stays crisp beneath the downward drop shadow.
 const AMBIENT_TERMINAL_TOP_INSET_PX: f32 = 4.0;
@@ -267,6 +271,10 @@ pub struct CockpitShell {
     /// Tickets currently undergoing background worktree creation to block duplicate concurrent dispatches.
     in_flight_dispatches: HashSet<TicketId>,
     /// Active Sessions with a coordinated Ticket dispatch paste awaiting its delayed `\r` submit.
+    #[expect(
+        dead_code,
+        reason = "Retained intact while Tickets UI Dispatch buttons are removed (#174)"
+    )]
     in_flight_coordinated_dispatches: HashSet<SessionId>,
     /// Monotonic sequence counter generating unique remote staging directory identifiers per drop.
     next_file_drop_sequence: u64,
@@ -4227,6 +4235,10 @@ impl CockpitShell {
 
     /// Sends a coordinated `/ticket-runbook` sub-agent dispatch prompt into the currently active driver Session
     /// via bracketed paste followed by a separate delayed `\r` submit write, without overwriting `linked_ticket_id`.
+    #[expect(
+        dead_code,
+        reason = "Retained intact while Tickets UI Dispatch buttons are removed (#174)"
+    )]
     pub(crate) fn dispatch_ticket_to_active_session(
         &mut self,
         record: TicketRecord,
