@@ -1863,7 +1863,7 @@ where
         Ok(changed)
     }
 
-    /// Clears Layer 1 and Layer 2 telemetry for `session_id` and resets `CockpitController` telemetry to default.
+    /// Clears Layer 1 and Layer 2 telemetry for `session_id`, resets `CockpitController` telemetry, and syncs `active_subagents = 0` into `SessionStateDetector`.
     fn clear_session_telemetry(
         &mut self,
         session_id: SessionId,
@@ -1875,7 +1875,7 @@ where
         self.sync_session_telemetry(session_id, now_ms)
     }
 
-    /// Merges an authoritative Layer 1 OSC 7501 telemetry update into `session_id` and syncs `CockpitController`.
+    /// Merges an authoritative Layer 1 OSC 7501 telemetry update into `session_id` and syncs both `CockpitController` and `SessionStateDetector`.
     fn apply_osc_telemetry(
         &mut self,
         session_id: SessionId,

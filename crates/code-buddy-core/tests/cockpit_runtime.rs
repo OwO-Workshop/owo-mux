@@ -1108,3 +1108,124 @@ fn runtime_keeps_session_running_during_active_subagents_and_viewport_work_indic
     );
     Ok(())
 }
+
+#[test]
+fn runtime_osc7501_deferred_subagent_completion_survives_pty_output_and_foreground_exit()
+-> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let deferred_osc = runtime.spawn_local_session("osc-deferred".into(), None)?;
+    let exit_deferred = runtime.spawn_local_session("exit-deferred".into(), None)?;
+    let footer_agent = runtime.spawn_local_session("footer-subagents".into(), None)?;
+    let _focused = runtime.spawn_local_session("focused".into(), None)?;
+
+    for session_id in [deferred_osc, exit_deferred, footer_agent] {
+        runtime.session_backend_mut().set_liveness(
+            session_id,
+            Some(code_buddy_core::SessionProcessLiveness {
+                foreground_job_active: true,
+            }),
+        )?;
+    }
+
+    runtime.session_backend_mut().push_output(
+        deferred_osc,
+        b"\x1b]7501;state=working:subagents=2\x07".to_vec(),
+    )?;
+    runtime.session_backend_mut().push_output(
+        exit_deferred,
+        b"\x1b]7501;state=working:subagents=2\x07".to_vec(),
+    )?;
+    runtime.session_backend_mut().push_output(
+        footer_agent,
+        b"opus 4.6 \xe2\x94\x82 ctx 40% \xe2\x94\x82 2 subagents\r\n".to_vec(),
+    )?;
+    runtime.pump_events_at(1_000)?;
+
+    runtime
+        .session_backend_mut()
+        .push_output(deferred_osc, b"\x1b]7501;state=done\x07".to_vec())?;
+    runtime
+        .session_backend_mut()
+        .push_output(exit_deferred, b"\x1b]7501;state=done\x07".to_vec())?;
+    runtime.pump_events_at(2_000)?;
+    assert_eq!(
+        runtime.controller().session(deferred_osc).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+    assert_eq!(
+        runtime
+            .controller()
+            .session(exit_deferred)
+            .map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+
+    runtime.session_backend_mut().push_output(
+        deferred_osc,
+        b"subagent-1 finished writing review report\r\n".to_vec(),
+    )?;
+    runtime.pump_events_at(3_000)?;
+    assert_eq!(
+        runtime.controller().session(deferred_osc).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(deferred_osc, b"\x1b]7501;subagents=0\x07".to_vec())?;
+    runtime.pump_events_at(4_000)?;
+    assert_eq!(
+        runtime.controller().session(deferred_osc).map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
+
+    runtime.session_backend_mut().push_output(
+        deferred_osc,
+        b"\x1b]7501;state=done:subagents=2\x07".to_vec(),
+    )?;
+    runtime.pump_events_at(5_000)?;
+    assert_eq!(
+        runtime.controller().session(deferred_osc).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+    runtime
+        .session_backend_mut()
+        .push_output(deferred_osc, b"\x1b]7501;subagents=0\x07".to_vec())?;
+    runtime.pump_events_at(6_000)?;
+    assert_eq!(
+        runtime.controller().session(deferred_osc).map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
+
+    runtime.session_backend_mut().set_liveness(
+        exit_deferred,
+        Some(code_buddy_core::SessionProcessLiveness {
+            foreground_job_active: false,
+        }),
+    )?;
+    runtime.pump_events_at(7_000)?;
+    assert_eq!(
+        runtime
+            .controller()
+            .session(exit_deferred)
+            .map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
+
+    runtime
+        .session_backend_mut()
+        .push_output(footer_agent, b"\x1b[2J\xe2\x9d\xaf \r\n".to_vec())?;
+    runtime.pump_events_at(8_000)?;
+    let footer_cleared_at = 8_000 + code_buddy_core::TELEMETRY_POLL_INTERVAL_MS;
+    runtime.pump_events_at(footer_cleared_at)?;
+    assert_eq!(
+        runtime.controller().session(footer_agent).map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+    runtime.pump_events_at(footer_cleared_at + code_buddy_core::SILENCE_DEBOUNCE_MS)?;
+    assert_eq!(
+        runtime.controller().session(footer_agent).map(|s| s.status),
+        Some(SessionStatus::NeedsAttention)
+    );
+    Ok(())
+}

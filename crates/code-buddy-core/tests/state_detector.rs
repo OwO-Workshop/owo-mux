@@ -907,19 +907,52 @@ fn detector_active_subagents_via_osc_7501_keeps_session_running_until_zero() {
         SessionStatus::Error
     );
     assert_eq!(detector.on_process_exit(Some(0)), SessionStatus::Stopped);
+
+    let mut progress_detector = SessionStateDetector::new(false);
+    assert_eq!(
+        progress_detector.on_active_subagents_changed(2, 1_000),
+        SessionStatus::Running
+    );
+    assert_eq!(
+        progress_detector.on_terminal_event(
+            &TerminalEvent::ProgressReport {
+                state: TerminalProgressState::Pause,
+                progress: Some(50),
+            },
+            1_500,
+        ),
+        SessionStatus::NeedsAttention
+    );
+    assert_eq!(
+        progress_detector.on_terminal_event(
+            &TerminalEvent::ProgressReport {
+                state: TerminalProgressState::Remove,
+                progress: None,
+            },
+            2_000,
+        ),
+        SessionStatus::Running
+    );
 }
 
 #[test]
 fn detector_viewport_active_work_indicators_suppress_silence_and_allow_permission_prompts() {
-    let active_cases: [&[&str]; 8] = [
+    let active_cases: [&[&str]; 10] = [
         &["⠋ Thinking… (esc to interrupt · 12s)"],
         &["• Working (12s • esc to interrupt)"],
         &["Working... (esc to cancel)"],
+        &["esc to cancel"],
         &["✶ Crunching… (ctrl+c to interrupt)"],
         &["agy │ ⠸ Building workspace"],
         &["Thinking…"],
         &["Working..."],
         &["✽ Deliberating… (3s · thinking)"],
+        &[
+            "Allow Bash(cargo test)? (y/n)",
+            "y",
+            "⠋ Thinking… (esc to interrupt · 8s)",
+            "opus 4.6 │ ctx 27% │ main",
+        ],
     ];
     for lines in active_cases {
         let owned: Vec<String> = lines.iter().map(|line| (*line).to_string()).collect();
@@ -929,7 +962,7 @@ fn detector_viewport_active_work_indicators_suppress_silence_and_allow_permissio
         );
     }
 
-    let idle_or_prompt_cases: [&[&str]; 5] = [
+    let idle_or_prompt_cases: [&[&str]; 12] = [
         &["❯ ", "opus 4.6 │ ctx 27% │ main"],
         &[
             "Do you want to proceed?",
@@ -937,7 +970,24 @@ fn detector_viewport_active_work_indicators_suppress_silence_and_allow_permissio
             "  2. No",
             "Enter to confirm · Esc to cancel",
         ],
+        &[
+            "Do you want to make this edit to src/main.rs?",
+            "❯ 1. Yes",
+            "  2. No",
+            "Esc to cancel · Tab to amend",
+        ],
+        &[
+            "Do you want to proceed?",
+            "❯ 1. Yes",
+            "  2. No",
+            "Esc to cancel",
+        ],
+        &["↑↓ to navigate · Esc to cancel"],
         &["Allow Bash(cargo test)? (y/n)"],
+        &["Working...", "Allow Bash(rm -rf /tmp/foo)? (y/n)"],
+        &["opus 4.6 │ thinking │ ctx 27%"],
+        &["✓ Working (all tests pass)"],
+        &["Working... done"],
         &["I was thinking about this fix and it is working now."],
         &["braille spinner glyphs: ⠋⠙⠹"],
     ];
