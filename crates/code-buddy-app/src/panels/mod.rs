@@ -4,6 +4,7 @@ mod buddies_sliver;
 mod command_palette;
 mod session_tracker;
 mod sidebar;
+mod system_monitor;
 mod tickets;
 
 use code_buddy_core::{
@@ -30,6 +31,9 @@ pub(crate) use command_palette::{CommandPaletteState, render_command_palette};
 pub(crate) use session_tracker::{SessionTrackerState, render_session_tracker};
 pub(crate) use sidebar::{
     SessionDragReorderState, SidebarItemSpan, render_sidebar_panel, resolve_default_spawn_host,
+};
+pub(crate) use system_monitor::{
+    MonitorHostPill, SystemMonitorRenderProps, SystemMonitorState, render_system_monitor_modal,
 };
 pub(crate) use tickets::{
     RunbookPopoverViewport, TicketDetailModalState, TicketsPanelState, ZoomModalState,
@@ -247,26 +251,64 @@ pub(crate) fn render_right_drawer(
                         )
                         .child(
                             div()
-                                .id("right-drawer-collapse-button")
                                 .flex_shrink_0()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(rgb(colors.bg_surface))
-                                .border_1()
-                                .border_color(rgb(colors.border_subtle))
-                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                                .text_xs()
-                                .text_color(rgb(colors.text_muted))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, window, cx| {
-                                        cx.stop_propagation();
-                                        shell.toggle_right_drawer(window, cx);
-                                    }),
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("right-drawer-system-monitor-button")
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(rgb(colors.bg_surface))
+                                        .border_1()
+                                        .border_color(rgb(colors.border_subtle))
+                                        .hover(|style| {
+                                            style
+                                                .bg(rgb(colors.bg_surface_hover))
+                                                .border_color(rgb(colors.border_accent))
+                                        })
+                                        .tooltip(simple_tooltip_builder(
+                                            "System Monitor (⌘⇧M)",
+                                            colors,
+                                        ))
+                                        .text_xs()
+                                        .text_color(rgb(colors.text_muted))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|shell, _, window, cx| {
+                                                cx.stop_propagation();
+                                                shell.toggle_system_monitor(window, cx);
+                                            }),
+                                        )
+                                        .child("⌘⇧M"),
                                 )
-                                .child("⌘B"),
+                                .child(
+                                    div()
+                                        .id("right-drawer-collapse-button")
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(rgb(colors.bg_surface))
+                                        .border_1()
+                                        .border_color(rgb(colors.border_subtle))
+                                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                        .text_xs()
+                                        .text_color(rgb(colors.text_muted))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|shell, _, window, cx| {
+                                                cx.stop_propagation();
+                                                shell.toggle_right_drawer(window, cx);
+                                            }),
+                                        )
+                                        .child("⌘B"),
+                                ),
                         ),
                 )
                 .child(body),

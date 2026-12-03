@@ -168,9 +168,10 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   code-buddy ctl tickets dispatch <ticket_id> [--host <id>] [--agent <agy|claude|codex>]
   code-buddy ctl tickets launcher (open <ticket_id> | select-host <id> | select-agent <agent> | confirm | cancel)
   code-buddy ctl settings get
-  code-buddy ctl settings set [--theme <preset>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <fitness_frenzy|standard|agent>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>]
+  code-buddy ctl settings set [--theme <preset>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <fitness_frenzy|standard|agent>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>]
   code-buddy ctl ui settings (open | close)
   code-buddy ctl ui kanban (open | close)
+  code-buddy ctl ui system-monitor (open | close)
   code-buddy ctl ui ticket-detail (open --ticket <ticket_id> | close)
   code-buddy ctl ui command-palette (open [--query <text>] | close)
   code-buddy ctl ui icon-picker (open [--session <id>] | close)
@@ -1680,6 +1681,7 @@ fn parse_ctl_settings_set(
     let mut ambient_preset: Option<AmbientPreset> = None;
     let mut dangerously_skip_permissions: Option<bool> = None;
     let mut confirm_close_session: Option<bool> = None;
+    let mut keep_alive_enabled: Option<bool> = None;
 
     while let Some(arg) = cursor.next() {
         if arg == "-h" || arg == "--help" {
@@ -1797,6 +1799,13 @@ fn parse_ctl_settings_set(
             confirm_close_session = Some(parse_cli_bool("--confirm-close-session", &value)?);
             continue;
         }
+        if let Some(value) = take_validated_option(&arg, "--keep-alive", &mut cursor)?.or(
+            take_validated_option(&arg, "--keep-alive-enabled", &mut cursor)?,
+        ) {
+            reject_duplicate_option(&keep_alive_enabled, "--keep-alive")?;
+            keep_alive_enabled = Some(parse_cli_bool("--keep-alive", &value)?);
+            continue;
+        }
         return Err(CliError::UnknownArgument {
             command: "code-buddy ctl settings set",
             argument: arg,
@@ -1814,6 +1823,7 @@ fn parse_ctl_settings_set(
         && ambient_preset.is_none()
         && dangerously_skip_permissions.is_none()
         && confirm_close_session.is_none()
+        && keep_alive_enabled.is_none()
     {
         return Err(CliError::InvalidValue {
             flag: "settings set",
@@ -1834,6 +1844,7 @@ fn parse_ctl_settings_set(
             ambient_preset,
             dangerously_skip_permissions,
             confirm_close_session,
+            keep_alive_enabled,
         },
         socket_path,
     })
@@ -1878,6 +1889,12 @@ fn parse_ctl_ui_args(
         "ambient-picker" | "ambient_picker" => parse_ctl_ui_open_close(
             "code-buddy ctl ui ambient-picker",
             |open| UiNavigationTarget::AmbientPicker { open },
+            cursor,
+            socket_path,
+        ),
+        "system-monitor" | "system_monitor" => parse_ctl_ui_open_close(
+            "code-buddy ctl ui system-monitor",
+            |open| UiNavigationTarget::SystemMonitor { open },
             cursor,
             socket_path,
         ),

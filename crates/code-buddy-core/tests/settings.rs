@@ -200,6 +200,7 @@ fn settings_serialize_parse_and_atomic_save_round_trip_with_owner_only_permissio
                             terminal_font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
                             dangerously_skip_permissions: false,
                             confirm_close_session: true,
+                            keep_alive_enabled: true,
                         };
                         let serialized = serialize_app_settings(&expected);
                         assert!(serialized.ends_with('\n'));
@@ -246,6 +247,7 @@ fn settings_parse_ignores_unknown_keys_and_defaults_missing_optional_fields() ->
             terminal_font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
             dangerously_skip_permissions: false,
             confirm_close_session: true,
+            keep_alive_enabled: true,
         }
     );
 

@@ -192,6 +192,7 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     "default_sidebar_mode": "expanded",
     "effective_attention_color": "#FBBF24",
     "icon_pack": "fitness_frenzy",
+    "keep_alive_enabled": true,
     "session_override_count": 0,
     "show_inline_buddies": true,
     "terminal_font_size_px": 13,
@@ -248,6 +249,7 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     "right_tab": "artifacts",
     "settings_open": false,
     "sidebar_mode": "expanded",
+    "system_monitor_open": false,
     "ticket_detail_id": null
   },
   "wasm_panels": [],
@@ -368,7 +370,8 @@ code-buddy ctl settings set \
   [--ambient-visible <true|false>] \
   [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space>] \
   [--dangerously-skip-permissions <true|false>] \
-  [--confirm-close-session <true|false>]
+  [--confirm-close-session <true|false>] \
+  [--keep-alive <true|false>]
 ```
 
 - `settings get` (`get_settings`, `CapabilityTier::Read`) and `settings set` (`update_settings`, `CapabilityTier::Customize`) return the full persisted preferences object:
@@ -383,6 +386,7 @@ code-buddy ctl settings set \
   "default_sidebar_mode": "condensed",
   "effective_attention_color": "#22D3EE",
   "icon_pack": "code_buddy_standard",
+  "keep_alive_enabled": true,
   "session_override_count": 0,
   "show_inline_buddies": true,
   "terminal_font_size_px": 16,
@@ -400,6 +404,7 @@ code-buddy ctl settings set \
 ```bash
 code-buddy ctl ui settings (open | close)
 code-buddy ctl ui kanban (open | close)
+code-buddy ctl ui system-monitor (open | close)
 code-buddy ctl ui ticket-detail (open --ticket <ticket_id> | close)
 code-buddy ctl ui command-palette (open [--query <text>] | close)
 code-buddy ctl ui icon-picker (open [--session <id>] | close)
@@ -422,6 +427,7 @@ Maps to MCP `navigate_ui` (`CapabilityTier::Customize`). Every command returns t
     "right_tab": "tickets",
     "settings_open": true,
     "sidebar_mode": "expanded",
+    "system_monitor_open": false,
     "ticket_detail_id": null
   },
   "windows": {

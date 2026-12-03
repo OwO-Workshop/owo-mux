@@ -426,6 +426,10 @@ pub struct SettingsSnapshot {
     pub dangerously_skip_permissions: bool,
     /// Whether interactive UI close triggers open a confirmation dialog before closing a Session (on by default).
     pub confirm_close_session: bool,
+    /// Whether OwO Mux's macOS Keep Alive ("caffeine") assertion is enabled (on by default).
+    pub keep_alive_enabled: bool,
+    /// Honest macOS Keep Alive / Clamshell status headline displayed in the `KEEP ALIVE` section.
+    pub keep_alive_headline: &'static str,
     /// Count of live Sessions currently carrying an explicit Buddy sprite override.
     pub session_override_count: usize,
     /// Ordered list of the local Host and configured remote SSH Hosts for the `HOSTS` section.
@@ -1695,6 +1699,107 @@ impl SettingsWindow {
             )
     }
 
+    /// Renders the Keep Alive ("Caffeine") section toggling OwO Mux's macOS idle-sleep assertion and linking to System Monitor.
+    fn render_keep_alive_section(
+        &self,
+        snapshot: &SettingsSnapshot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = snapshot.theme_colors;
+        let enabled = snapshot.keep_alive_enabled;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_heading("KEEP ALIVE", colors))
+            .child(
+                div()
+                    .px_3()
+                    .py_2p5()
+                    .rounded_lg()
+                    .bg(rgb(colors.bg_surface))
+                    .border_1()
+                    .border_color(rgb(colors.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text_primary))
+                                            .child("Keep Alive (Caffeine)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-open-system-monitor")
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .bg(rgb(colors.bg_window))
+                                            .border_1()
+                                            .border_color(rgb(colors.border_subtle))
+                                            .hover(|style| {
+                                                style
+                                                    .bg(rgb(colors.bg_surface_hover))
+                                                    .border_color(rgb(colors.border_accent))
+                                            })
+                                            .text_xs()
+                                            .text_color(rgb(colors.text_secondary))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|view, _, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    if let Some(cockpit) = view.cockpit.upgrade() {
+                                                        cockpit.update(cx, |shell, cx| {
+                                                            shell.open_system_monitor_headless(cx);
+                                                        });
+                                                    }
+                                                }),
+                                            )
+                                            .child("System Monitor ⌘⇧M"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(colors.text_muted))
+                                    .child(snapshot.keep_alive_headline),
+                            ),
+                    )
+                    .child(render_toggle_switch(
+                        "settings-toggle-keep-alive",
+                        enabled,
+                        colors.border_accent,
+                        colors.accent_primary,
+                        colors,
+                        cx.listener(|view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.toggle_keep_alive_setting(cx);
+                                });
+                            }
+                        }),
+                    )),
+            )
+    }
+
     /// Renders the Hosts section listing the local Host and configured remote SSH Hosts with inline add and remove controls.
     fn render_hosts_section(
         &self,
@@ -2265,6 +2370,7 @@ impl Render for SettingsWindow {
                     .child(self.render_interface_section(&snapshot, cx))
                     .child(self.render_ambient_bar_section(&snapshot, cx))
                     .child(self.render_agents_section(&snapshot, cx))
+                    .child(self.render_keep_alive_section(&snapshot, cx))
                     .child(self.render_hosts_section(&snapshot, cx)),
             )
             .child(

@@ -19,6 +19,7 @@ mod remote_tmux;
 pub mod settings_window;
 mod sidebar_rename;
 pub mod standard_pack;
+pub mod system_metrics;
 mod terminal_canvas;
 mod theme;
 pub mod wakeup;
@@ -67,7 +68,8 @@ actions!(
         ResetLayout,
         OpenSettings,
         ToggleCommandPalette,
-        ToggleTicketsKanban
+        ToggleTicketsKanban,
+        ToggleSystemMonitor
     ]
 );
 
@@ -85,6 +87,7 @@ pub fn build_app_menus() -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Command Palette…", ToggleCommandPalette),
             MenuItem::action("Tickets Kanban Board", ToggleTicketsKanban),
+            MenuItem::action("System Monitor", ToggleSystemMonitor),
             MenuItem::action("Reset Panel Layout", ResetLayout),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
@@ -121,6 +124,7 @@ pub fn launch_app_with_options(options: LaunchOptions) {
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("cmd-k", ToggleCommandPalette, None),
             KeyBinding::new("cmd-shift-k", ToggleTicketsKanban, None),
+            KeyBinding::new("cmd-shift-m", ToggleSystemMonitor, None),
             KeyBinding::new("cmd-shift-0", ResetLayout, None),
         ]);
         cx.on_action(|_: &QuitApp, cx| cx.quit());
@@ -225,6 +229,11 @@ pub fn launch_app_with_options(options: LaunchOptions) {
                 cx.on_action(move |_: &ToggleTicketsKanban, cx| {
                     let _ = window_handle.update(cx, |shell, window, cx| {
                         shell.toggle_tickets_kanban(window, cx);
+                    });
+                });
+                cx.on_action(move |_: &ToggleSystemMonitor, cx| {
+                    let _ = window_handle.update(cx, |shell, window, cx| {
+                        shell.toggle_system_monitor(window, cx);
                     });
                 });
                 // Persist sessions, detach tmux clients, and unlink control.sock before `[NSApp terminate:]` bypasses Rust `Drop` on Cmd+Q.

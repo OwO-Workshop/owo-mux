@@ -24,6 +24,7 @@ mod session_persistence;
 mod settings;
 mod simd;
 mod state_detector;
+mod system_metrics;
 mod telemetry;
 mod terminal;
 mod theme;
@@ -201,6 +202,24 @@ pub use state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, MAX_OSC8_HYPERLINK_BYTES, OSC_7501_CAPABILITY_RESPONSE,
     OUTPUT_ACTIVITY_WINDOW_MS, OUTPUT_BURST_THRESHOLD_BYTES, OscSignalScanner, POST_ENTER_GRACE_MS,
     SILENCE_DEBOUNCE_MS, SessionStateDetector,
+};
+pub use system_metrics::{
+    AgentUsageMetrics, CpuCoreTicks, CpuMetrics, CpuTicksSample, DEFAULT_TOP_MEMORY_PROCESS_LIMIT,
+    FALLBACK_USAGE_CACHE_RELATIVE_PATH, LOAD_HIGH_THRESHOLD_PERCENT, LOAD_WARN_THRESHOLD_PERCENT,
+    LoadLevel, MAX_PROCESS_NAME_DISPLAY_CHARS, MemoryMetrics, PACE_BURNING_FAST_MIN,
+    PACE_COASTING_MIN, PACE_ON_PACE_MIN, PRIMARY_USAGE_CACHE_RELATIVE_PATH, PaceMood,
+    ProcessMemoryEntry, REMOTE_METRICS_SECTION_CPU_TICKS_1, REMOTE_METRICS_SECTION_CPU_TICKS_2,
+    REMOTE_METRICS_SECTION_DF, REMOTE_METRICS_SECTION_EPOCH, REMOTE_METRICS_SECTION_MEMINFO,
+    REMOTE_METRICS_SECTION_MEMSIZE, REMOTE_METRICS_SECTION_OS, REMOTE_METRICS_SECTION_PS,
+    REMOTE_METRICS_SECTION_SWAPUSAGE, REMOTE_METRICS_SECTION_TOP_CPU, REMOTE_METRICS_SECTION_USAGE,
+    REMOTE_METRICS_SECTION_VM_STAT, REMOTE_USAGE_MISSING_SENTINEL,
+    SYSTEM_MONITOR_INITIAL_CPU_SAMPLE_MS, SYSTEM_MONITOR_POLL_INTERVAL_MS, StorageVolume,
+    SystemMetricsSnapshot, USAGE_STALE_THRESHOLD_SECS, UsageCacheState,
+    build_remote_metrics_collection_script, classify_load_level, classify_pace_mood,
+    compute_cpu_metrics, format_bytes, format_duration_compact, format_load_bar,
+    load_usage_cache_from_home, parse_collected_metrics_output, parse_cpu_ticks, parse_df_storage,
+    parse_linux_meminfo, parse_macos_memory, parse_macos_swap_usage, parse_ps_memory_by_process,
+    parse_top_cpu_usage, parse_usage_tsv, usage_cache_candidate_paths, usage_percent,
 };
 pub use telemetry::{
     FOOTER_TELEMETRY_TAIL_ROWS, FooterScanResult, TELEMETRY_POLL_INTERVAL_MS,

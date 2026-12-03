@@ -1162,6 +1162,11 @@ pub enum UiNavigationTarget {
         /// `true` to open the ambient style picker (showing the bar if hidden), `false` to close it.
         open: bool,
     },
+    /// Open or close the multi-Host System Monitor modal overlay (`⌘⇧M`).
+    SystemMonitor {
+        /// `true` to open the System Monitor modal, `false` to close it.
+        open: bool,
+    },
     /// Switch the Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
     SidebarMode(SidebarMode),
     /// Open the unified right drawer on `Tickets` or `Artifact` (`artifacts`).
@@ -1178,6 +1183,7 @@ impl UiNavigationTarget {
             Self::CommandPalette { .. } => "command_palette",
             Self::IconPicker { .. } => "icon_picker",
             Self::AmbientPicker { .. } => "ambient_picker",
+            Self::SystemMonitor { .. } => "system_monitor",
             Self::SidebarMode(_) => "sidebar_mode",
             Self::RightTab(_) => "right_tab",
         }
@@ -1191,7 +1197,8 @@ impl UiNavigationTarget {
             | Self::TicketDetail { open, .. }
             | Self::CommandPalette { open, .. }
             | Self::IconPicker { open, .. }
-            | Self::AmbientPicker { open } => {
+            | Self::AmbientPicker { open }
+            | Self::SystemMonitor { open } => {
                 if *open {
                     "open"
                 } else {
@@ -1269,6 +1276,8 @@ pub enum ControlCommand {
         dangerously_skip_permissions: Option<bool>,
         /// Optional flag gating interactive UI Session closes behind a confirmation dialog.
         confirm_close_session: Option<bool>,
+        /// Optional flag enabling or disabling OwO Mux's macOS Keep Alive ("caffeine") assertion.
+        keep_alive_enabled: Option<bool>,
     },
     /// Navigates cockpit UI overlays, modals, popovers, Sidebar mode, right-drawer tab, or Settings window.
     NavigateUi {
@@ -1620,6 +1629,7 @@ impl ControlCommand {
                         "ambient_preset",
                         "dangerously_skip_permissions",
                         "confirm_close_session",
+                        "keep_alive_enabled",
                     ],
                 )?;
                 let theme_preset = optional_non_empty_string(name, args, "theme_preset")?
@@ -1677,6 +1687,7 @@ impl ControlCommand {
                 let dangerously_skip_permissions =
                     optional_bool(name, args, "dangerously_skip_permissions")?;
                 let confirm_close_session = optional_bool(name, args, "confirm_close_session")?;
+                let keep_alive_enabled = optional_bool(name, args, "keep_alive_enabled")?;
 
                 if theme_preset.is_none()
                     && attention_color.is_none()
@@ -1689,6 +1700,7 @@ impl ControlCommand {
                     && ambient_preset.is_none()
                     && dangerously_skip_permissions.is_none()
                     && confirm_close_session.is_none()
+                    && keep_alive_enabled.is_none()
                 {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
@@ -1708,6 +1720,7 @@ impl ControlCommand {
                     ambient_preset,
                     dangerously_skip_permissions,
                     confirm_close_session,
+                    keep_alive_enabled,
                 })
             }
             "navigate_ui" => {
@@ -1861,6 +1874,17 @@ impl ControlCommand {
                             open: parse_open_close(&normalized_action)?,
                         }
                     }
+                    "system_monitor" => {
+                        if has_ticket_id || has_query || has_session_id {
+                            return Err(ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: "`system_monitor` does not accept `ticket_id`, `query`, or `session_id`".into(),
+                            });
+                        }
+                        UiNavigationTarget::SystemMonitor {
+                            open: parse_open_close(&normalized_action)?,
+                        }
+                    }
                     "sidebar_mode" => {
                         if has_ticket_id || has_query || has_session_id {
                             return Err(ControlError::InvalidParams {
@@ -1889,7 +1913,7 @@ impl ControlCommand {
                         return Err(ControlError::InvalidParams {
                             tool: name.into(),
                             message: format!(
-                                "unknown UI navigation target `{raw_target}` (expected settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, sidebar_mode, or right_tab)"
+                                "unknown UI navigation target `{raw_target}` (expected settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, sidebar_mode, or right_tab)"
                             ),
                         });
                     }
@@ -2404,6 +2428,7 @@ impl ControlCommand {
                 ambient_preset,
                 dangerously_skip_permissions,
                 confirm_close_session,
+                keep_alive_enabled,
             } => {
                 if let Some(preset) = theme_preset {
                     map.insert(
@@ -2458,6 +2483,9 @@ impl ControlCommand {
                         "confirm_close_session".into(),
                         JsonValue::Bool(*confirm_close),
                     );
+                }
+                if let Some(keep_alive) = keep_alive_enabled {
+                    map.insert("keep_alive_enabled".into(), JsonValue::Bool(*keep_alive));
                 }
             }
             Self::NavigateUi { target } => {
@@ -3320,6 +3348,8 @@ pub struct SettingsStateSnapshot {
     pub dangerously_skip_permissions: bool,
     /// Whether interactive UI close triggers prompt for confirmation before closing a Session (on by default).
     pub confirm_close_session: bool,
+    /// Whether OwO Mux's macOS Keep Alive ("caffeine") assertion is enabled (on by default).
+    pub keep_alive_enabled: bool,
     /// Count of live Sessions carrying a per-Session Buddy sprite override.
     pub session_override_count: usize,
 }
@@ -3340,6 +3370,7 @@ impl Default for SettingsStateSnapshot {
             ambient_preset: AmbientPreset::default(),
             dangerously_skip_permissions: defaults.dangerously_skip_permissions,
             confirm_close_session: defaults.confirm_close_session,
+            keep_alive_enabled: defaults.keep_alive_enabled,
             session_override_count: 0,
         }
     }
@@ -3360,6 +3391,8 @@ pub struct UiStateSnapshot {
     pub icon_picker_open: bool,
     /// Whether the floating Ambient Style Picker popover is currently open.
     pub ambient_picker_open: bool,
+    /// Whether the Cmd+Shift+M System Monitor modal is currently open.
+    pub system_monitor_open: bool,
     /// Current live 2-state Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
     pub sidebar_mode: SidebarMode,
     /// Currently visible right-drawer tab (`Tickets` or `Artifact`), or `None` when collapsed.
@@ -3428,6 +3461,10 @@ pub fn serialize_settings_state_payload(settings: &SettingsStateSnapshot) -> Jso
         JsonValue::Bool(settings.confirm_close_session),
     );
     out.insert(
+        "keep_alive_enabled".into(),
+        JsonValue::Bool(settings.keep_alive_enabled),
+    );
+    out.insert(
         "session_override_count".into(),
         usize_to_json(settings.session_override_count),
     );
@@ -3454,6 +3491,10 @@ pub fn serialize_ui_state_payload(ui: &UiStateSnapshot) -> JsonValue {
     out.insert(
         "ambient_picker_open".into(),
         JsonValue::Bool(ui.ambient_picker_open),
+    );
+    out.insert(
+        "system_monitor_open".into(),
+        JsonValue::Bool(ui.system_monitor_open),
     );
     out.insert(
         "sidebar_mode".into(),
@@ -5426,19 +5467,24 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         SchemaType::Scalar("boolean"),
                         "Show a confirmation dialog before closing a Session from interactive UI triggers (on by default)",
                     ),
+                    (
+                        "keep_alive_enabled",
+                        SchemaType::Scalar("boolean"),
+                        "Keep macOS awake via an unprivileged Keep Alive idle-sleep assertion while OwO Mux runs (on by default)",
+                    ),
                 ],
                 &[],
             ),
         ),
         tool_descriptor(
             "navigate_ui",
-            "Open, close, or switch Code Buddy UI surfaces (settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, sidebar_mode, right_tab) and return live UI + window_id metadata.",
+            "Open, close, or switch Code Buddy UI surfaces (settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, sidebar_mode, right_tab) and return live UI + window_id metadata.",
             json_object_schema(
                 &[
                     (
                         "target",
                         SchemaType::Scalar("string"),
-                        "UI target: settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, sidebar_mode, or right_tab",
+                        "UI target: settings, kanban, ticket_detail, command_palette, icon_picker, ambient_picker, system_monitor, sidebar_mode, or right_tab",
                     ),
                     (
                         "action",
@@ -6265,6 +6311,8 @@ pub struct SimControlServer {
     icon_picker_open: bool,
     /// Whether the simulated Ambient Style Picker popover is currently open.
     ambient_picker_open: bool,
+    /// Whether the simulated System Monitor modal is currently open.
+    system_monitor_open: bool,
     /// Simulated macOS `CGWindowID` for the main cockpit window.
     main_window_id: Option<u32>,
     /// Simulated macOS `CGWindowID` for the Settings window while open.
@@ -6345,6 +6393,7 @@ impl SimControlServer {
             command_palette_query: None,
             icon_picker_open: false,
             ambient_picker_open: false,
+            system_monitor_open: false,
             main_window_id: Some(1001),
             settings_window_id: None,
             wasm_panels: BTreeMap::new(),
@@ -6463,6 +6512,7 @@ impl SimControlServer {
             ambient_preset: self.ambient.preset(),
             dangerously_skip_permissions: self.app_settings.dangerously_skip_permissions,
             confirm_close_session: self.app_settings.confirm_close_session,
+            keep_alive_enabled: self.app_settings.keep_alive_enabled,
             session_override_count,
         }
     }
@@ -6476,6 +6526,7 @@ impl SimControlServer {
             command_palette_open: self.command_palette_open,
             icon_picker_open: self.icon_picker_open,
             ambient_picker_open: self.ambient_picker_open,
+            system_monitor_open: self.system_monitor_open,
             sidebar_mode: self.sidebar_mode,
             right_tab: self.runtime.controller().active_right_drawer_tab(),
         }
@@ -6789,6 +6840,7 @@ impl ControlServer for SimControlServer {
                 ambient_preset,
                 dangerously_skip_permissions,
                 confirm_close_session,
+                keep_alive_enabled,
             } => {
                 if let Some(next_preset) = theme_preset {
                     self.theme_preset = next_preset;
@@ -6838,6 +6890,20 @@ impl ControlServer for SimControlServer {
                 if let Some(confirm_close) = confirm_close_session {
                     self.app_settings.confirm_close_session = confirm_close;
                 }
+                if let Some(keep_alive) = keep_alive_enabled {
+                    if keep_alive {
+                        self.keep_alive.enable()?;
+                        if let Err(err) = self.keep_alive.refresh_environment() {
+                            self.keep_alive_error = Some(err.to_string());
+                        } else {
+                            self.keep_alive_error = None;
+                        }
+                    } else {
+                        self.keep_alive.disable()?;
+                        self.keep_alive_error = None;
+                    }
+                    self.app_settings.keep_alive_enabled = keep_alive;
+                }
                 Ok(serialize_settings_state_payload(
                     &self.settings_state_snapshot(),
                 ))
@@ -6862,6 +6928,7 @@ impl ControlServer for SimControlServer {
                             self.ticket_detail_id = None;
                             self.icon_picker_open = false;
                             self.ambient_picker_open = false;
+                            self.system_monitor_open = false;
                         } else {
                             self.ticket_detail_id = None;
                         }
@@ -6880,6 +6947,7 @@ impl ControlServer for SimControlServer {
                             self.command_palette_query = None;
                             self.icon_picker_open = false;
                             self.ambient_picker_open = false;
+                            self.system_monitor_open = false;
                             self.ticket_detail_id = Some(id);
                         } else {
                             self.ticket_detail_id = None;
@@ -6891,6 +6959,7 @@ impl ControlServer for SimControlServer {
                             self.ticket_detail_id = None;
                             self.icon_picker_open = false;
                             self.ambient_picker_open = false;
+                            self.system_monitor_open = false;
                             self.command_palette_open = true;
                             self.command_palette_query = query;
                         } else {
@@ -6910,6 +6979,7 @@ impl ControlServer for SimControlServer {
                             self.command_palette_open = false;
                             self.command_palette_query = None;
                             self.ambient_picker_open = false;
+                            self.system_monitor_open = false;
                             self.icon_picker_open = true;
                         } else {
                             self.icon_picker_open = false;
@@ -6922,10 +6992,24 @@ impl ControlServer for SimControlServer {
                             self.command_palette_open = false;
                             self.command_palette_query = None;
                             self.icon_picker_open = false;
+                            self.system_monitor_open = false;
                             self.ambient.set_visible(true);
                             self.ambient_picker_open = true;
                         } else {
                             self.ambient_picker_open = false;
+                        }
+                    }
+                    UiNavigationTarget::SystemMonitor { open } => {
+                        if open {
+                            self.kanban_open = false;
+                            self.ticket_detail_id = None;
+                            self.command_palette_open = false;
+                            self.command_palette_query = None;
+                            self.icon_picker_open = false;
+                            self.ambient_picker_open = false;
+                            self.system_monitor_open = true;
+                        } else {
+                            self.system_monitor_open = false;
                         }
                     }
                     UiNavigationTarget::SidebarMode(mode) => {
@@ -7176,6 +7260,7 @@ impl ControlServer for SimControlServer {
             }
             ControlCommand::ToggleKeepAlive => {
                 let state = self.keep_alive.toggle()?;
+                self.app_settings.keep_alive_enabled = state.enabled;
                 if state.enabled {
                     if let Err(err) = self.keep_alive.refresh_environment() {
                         self.keep_alive_error = Some(err.to_string());
