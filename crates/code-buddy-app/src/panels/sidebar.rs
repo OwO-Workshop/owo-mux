@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use code_buddy_core::{
-    CockpitController, ContextUsageLevel, HostKind, PanelSlot, SessionId, SessionStatus,
-    SidebarMode, ThemeColors,
+    CockpitController, ContextUsageLevel, Host, HostId, HostKind, PanelSlot, SessionId,
+    SessionStatus, SidebarMode, ThemeColors,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, FontWeight, ImageSource, MouseButton,
@@ -18,8 +18,7 @@ use crate::panels::buddies_sliver::{
     resolve_buddy_sprite_source,
 };
 use crate::panels::{
-    AmbientFooterProps, BuddiesSliverState, context_usage_color, simple_tooltip_builder,
-    status_color,
+    BuddiesSliverState, context_usage_color, simple_tooltip_builder, status_color,
 };
 use crate::sidebar_rename::InlineSessionRename;
 use crate::theme::{self, session_status_label};
@@ -32,8 +31,8 @@ const INLINE_RENAME_CARET_WIDTH_PX: f32 = 1.5;
 const INLINE_RENAME_CARET_HEIGHT_PX: f32 = 14.0;
 /// Mouse click count threshold that triggers inline Session rename on a Sidebar row.
 const DOUBLE_CLICK_COUNT: usize = 2;
-/// Maximum number of plain inline status/telemetry segments rendered on one Sidebar Session row (`status`, `%`, `⚡N`, `lid-safe`).
-const MAX_SIDEBAR_SUBTITLE_SEGMENTS: usize = 4;
+/// Maximum number of plain inline status/telemetry segments rendered on one Sidebar Session row (`status`, `%`, `⚡N`).
+const MAX_SIDEBAR_SUBTITLE_SEGMENTS: usize = 3;
 /// Middle-dot separator placed between plain Sidebar Session subtitle segments.
 const SIDEBAR_META_SEPARATOR: &str = "·";
 /// Outer logical size in pixels of the inline Sidebar Buddy button, reserving `SIDEBAR_BUDDY_BORDER_PX` per edge so hover accent borders never shift or shrink the 32×32 Retina sprite.
@@ -326,21 +325,103 @@ struct SidebarMetaSegment {
     color: u32,
 }
 
+/// Pure view model for one launch pill inside the horizontally scrollable Sidebar Host carousel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostCarouselItem {
+    /// Target Host identifier spawned when this pill is clicked.
+    host_id: HostId,
+    /// Stable GPUI element identifier (`new-host-session-<host_id>`).
+    element_id: String,
+    /// Compact pill copy (`+ <host_id>`).
+    label: String,
+    /// Plain-English hover tooltip naming the target Host label and transport.
+    tooltip: String,
+}
+
+/// Projects all registered Hosts into the Sidebar Host carousel order: remote SSH Hosts first
+/// (in registration order), followed by all non-remote Hosts so every configured Host is one click away.
+fn build_host_carousel_items(hosts: &[Host]) -> Vec<HostCarouselItem> {
+    let to_item = |host: &Host| {
+        let tooltip = match &host.kind {
+            HostKind::Local => format!("New local Session on {}", host.label),
+            HostKind::RemoteSsh { .. } => format!("New SSH Session on {}", host.label),
+        };
+        HostCarouselItem {
+            host_id: host.id.clone(),
+            element_id: format!("new-host-session-{}", host.id),
+            label: format!("+ {}", host.id),
+            tooltip,
+        }
+    };
+    hosts
+        .iter()
+        .filter(|host| matches!(host.kind, HostKind::RemoteSsh { .. }))
+        .chain(
+            hosts
+                .iter()
+                .filter(|host| !matches!(host.kind, HostKind::RemoteSsh { .. })),
+        )
+        .map(to_item)
+        .collect()
+}
+
+/// Resolves the target Host for the static blue `+` button: the active Session's Host when registered,
+/// otherwise the default (local) Host.
+pub(crate) fn resolve_default_spawn_host(controller: &CockpitController) -> Option<HostId> {
+    if let Some(active_id) = controller.active_session_id()
+        && let Some(session) = controller.session(active_id)
+        && controller
+            .hosts()
+            .iter()
+            .any(|host| host.id == session.host_id)
+    {
+        return Some(session.host_id.clone());
+    }
+    controller
+        .hosts()
+        .iter()
+        .find(|host| matches!(host.kind, HostKind::Local))
+        .or_else(|| controller.hosts().first())
+        .map(|host| host.id.clone())
+}
+
+/// Formats the hover tooltip for the static blue `+` button targeting `default_host`, appending `(⌘N)`
+/// only when targeting the local Host (since `⌘N` always spawns locally).
+fn format_quick_new_session_tooltip(
+    default_host: Option<&HostId>,
+    targets_local_host: bool,
+) -> String {
+    match (default_host, targets_local_host) {
+        (Some(host_id), true) => format!("New Session on {host_id} (⌘N)"),
+        (Some(host_id), false) => format!("New Session on {host_id}"),
+        (None, _) => "New Session (⌘N)".to_string(),
+    }
+}
+
+/// Returns `true` when `default_host` resolves to a registered local Host (matching `⌘N` behavior).
+fn is_local_host_target(controller: &CockpitController, default_host: Option<&HostId>) -> bool {
+    default_host.is_some_and(|host_id| {
+        controller
+            .hosts()
+            .iter()
+            .any(|host| &host.id == host_id && matches!(host.kind, HostKind::Local))
+    })
+}
+
 /// Pure view model for the plain unbordered status, telemetry, and optional Buddy note beneath a Sidebar Session title.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarRowSubtitle {
-    /// Ordered status and `·`-separated inline telemetry segments (`working`, `42%`, `⚡2`, `lid-safe`).
+    /// Ordered status and `·`-separated inline telemetry segments (`working`, `42%`, `⚡2`).
     segments: Vec<SidebarMetaSegment>,
     /// Optional single-line pre-truncated Buddy status note rendered beneath `segments`.
     note: Option<String>,
 }
 
-/// Projects plain status text, compact telemetry segments, `lid-safe`, and a normalized pre-truncated Buddy note for one Sidebar Session row.
+/// Projects plain status text, compact telemetry segments, and a normalized pre-truncated Buddy note for one Sidebar Session row.
 fn build_sidebar_row_subtitle(
     status: SessionStatus,
     context_used_percent: Option<u8>,
     active_subagents: Option<u16>,
-    is_lid_safe: bool,
     buddy_note: Option<&str>,
     colors: ThemeColors,
 ) -> SidebarRowSubtitle {
@@ -361,12 +442,6 @@ fn build_sidebar_row_subtitle(
         segments.push(SidebarMetaSegment {
             text: SharedString::from(format!("⚡{subagent_count}")),
             color: colors.border_accent,
-        });
-    }
-    if is_lid_safe {
-        segments.push(SidebarMetaSegment {
-            text: SharedString::new_static("lid-safe"),
-            color: colors.status_running,
         });
     }
     let note = buddy_note.and_then(normalize_sidebar_note);
@@ -420,24 +495,17 @@ const fn resolve_session_item_palette(
 }
 
 /// Formats the rich hover tooltip for a Condensed rail Session tile by reusing `build_sidebar_row_subtitle`
-/// and `SIDEBAR_META_SEPARATOR` so plain status, telemetry, and `lid-safe` copy live in one function (`RULE-027`).
+/// and `SIDEBAR_META_SEPARATOR` so plain status and telemetry copy live in one function (`RULE-027`).
 fn format_condensed_session_tooltip(
     title: &str,
     status: SessionStatus,
     host_id: &str,
     context_used_percent: Option<u8>,
     active_subagents: Option<u16>,
-    is_lid_safe: bool,
     colors: ThemeColors,
 ) -> String {
-    let subtitle = build_sidebar_row_subtitle(
-        status,
-        context_used_percent,
-        active_subagents,
-        is_lid_safe,
-        None,
-        colors,
-    );
+    let subtitle =
+        build_sidebar_row_subtitle(status, context_used_percent, active_subagents, None, colors);
     let mut parts: Vec<&str> = Vec::with_capacity(subtitle.segments.len() + 1);
     let mut segments = subtitle.segments.iter().map(|seg| seg.text.as_ref());
     if session_status_label(status).is_some()
@@ -456,15 +524,14 @@ fn render_sidebar_mode_toggle_button(
     id: &'static str,
     glyph: &'static str,
     tooltip: &'static str,
-    compact: bool,
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement + use<> {
     div()
         .id(id)
         .px_1p5()
-        .when(compact, |el| el.py_0p5().rounded_sm())
-        .when(!compact, |el| el.py_1().rounded_md())
+        .py_1()
+        .rounded_md()
         .bg(rgb(colors.bg_surface))
         .border_1()
         .border_color(rgb(colors.border_subtle))
@@ -750,8 +817,8 @@ fn render_shortcut_strip(
     strip
 }
 
-/// Renders the compact 60 px Condensed icon-only Sessions rail with header expand/new controls,
-/// centered 44×44 Buddy tiles with rich hover tooltips, and icon-only footer controls.
+/// Renders the compact 60 px Condensed icon-only Sessions rail with a clean header expand toggle,
+/// dedicated blue `+` launch strip, centered 44×44 Buddy tiles with rich hover tooltips, and Reload footer.
 #[allow(clippy::too_many_arguments)]
 fn render_condensed_sidebar_panel(
     controller: &CockpitController,
@@ -760,7 +827,6 @@ fn render_condensed_sidebar_panel(
     active_drag: Option<SessionDragReorderState>,
     item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
     now_ms: u64,
-    ambient_props: AmbientFooterProps,
     colors: ThemeColors,
     window: &mut Window,
     cx: &mut Context<CockpitShell>,
@@ -768,7 +834,11 @@ fn render_condensed_sidebar_panel(
     let active_id = controller.active_session_id();
     let sessions = controller.sessions();
     let active_visual_drag = active_drag.filter(|drag| drag.is_dragging);
-    let hosts = controller.hosts();
+    let default_spawn_host = resolve_default_spawn_host(controller);
+    let quick_new_tooltip = format_quick_new_session_tooltip(
+        default_spawn_host.as_ref(),
+        is_local_host_target(controller, default_spawn_host.as_ref()),
+    );
     let buddies_visible = controller.is_panel_visible(PanelSlot::BuddiesSliver);
     let projected_buddies = if buddies_visible {
         buddies_state.controller.project_buddies(controller, now_ms)
@@ -799,8 +869,6 @@ fn render_condensed_sidebar_panel(
         let show_drop_after = active_visual_drag.is_some_and(|drag| {
             index + 1 == sessions.len() && drag.drop_slot_index >= sessions.len()
         });
-        let session_host = hosts.iter().find(|host| host.id == session.host_id);
-        let is_lid_safe = session_host.is_some_and(|host| host.is_lid_safe);
         let palette = resolve_session_item_palette(
             is_active,
             session.unread_attention,
@@ -845,7 +913,6 @@ fn render_condensed_sidebar_panel(
             session.host_id.as_str(),
             session.telemetry.context_used_percent,
             session.telemetry.active_subagents,
-            is_lid_safe,
             colors,
         );
 
@@ -945,8 +1012,8 @@ fn render_condensed_sidebar_panel(
         );
     }
 
-    let footer_controls =
-        render_condensed_sidebar_footer_controls(controller, ambient_props, colors, cx);
+    let footer_controls = render_condensed_sidebar_footer_controls(controller, colors, cx);
+    let accent_foreground = theme::contrasting_foreground_for_bg(colors.accent_primary);
 
     div()
         .flex_shrink_0()
@@ -967,18 +1034,26 @@ fn render_condensed_sidebar_panel(
                 .border_b_1()
                 .border_color(rgb(colors.border_subtle))
                 .flex()
-                .flex_col()
                 .items_center()
                 .justify_center()
-                .gap_1()
                 .child(render_sidebar_mode_toggle_button(
                     "sidebar-expand-button",
                     "›",
                     "Expand Sidebar (⌘\\)",
-                    true,
                     colors,
                     cx,
-                ))
+                )),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .py_1p5()
+                .border_b_1()
+                .border_color(rgb(colors.border_subtle))
+                .flex()
+                .items_center()
+                .justify_center()
                 .child(
                     div()
                         .id("condensed-new-session-button")
@@ -986,20 +1061,26 @@ fn render_condensed_sidebar_panel(
                         .py_0p5()
                         .rounded_md()
                         .bg(rgb(colors.accent_primary))
-                        .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
-                        .tooltip(simple_tooltip_builder("New Session (⌘N)", colors))
+                        .border_1()
+                        .border_color(rgb(colors.accent_primary))
+                        .hover(|style| {
+                            style
+                                .bg(rgb(colors.accent_primary_hover))
+                                .border_color(rgb(colors.accent_primary_hover))
+                        })
+                        .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(colors.text_primary))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(accent_foreground))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|shell, _, window, cx| {
                                 cx.stop_propagation();
-                                shell.spawn_new_session(window, cx);
+                                shell.spawn_new_session_on_active_or_default_host(window, cx);
                             }),
                         )
                         .child("+"),
@@ -1020,7 +1101,6 @@ pub(crate) fn render_sidebar_panel(
     active_drag: Option<SessionDragReorderState>,
     item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
     now_ms: u64,
-    ambient_props: AmbientFooterProps,
     colors: ThemeColors,
     window: &mut Window,
     cx: &mut Context<CockpitShell>,
@@ -1046,7 +1126,6 @@ pub(crate) fn render_sidebar_panel(
             active_drag,
             item_spans,
             now_ms,
-            ambient_props,
             colors,
             window,
             cx,
@@ -1064,22 +1143,16 @@ pub(crate) fn render_sidebar_panel(
         Vec::new()
     };
     let hosts = controller.hosts();
-    let remote_hosts: Vec<_> = hosts
+    let has_remote_hosts = hosts
         .iter()
-        .filter(|host| matches!(host.kind, HostKind::RemoteSsh { .. }))
-        .collect();
-    let host_summary = if hosts.len() <= 1 {
-        hosts.first().map_or_else(
-            || "Host: local".to_string(),
-            |host| match host.kind {
-                HostKind::Local => format!("Host: {} (local)", host.id),
-                HostKind::RemoteSsh { .. } => format!("Host: {} (ssh)", host.id),
-            },
-        )
-    } else {
-        let labels: Vec<&str> = hosts.iter().map(|host| host.id.as_str()).collect();
-        format!("Hosts: {}", labels.join(" • "))
-    };
+        .any(|host| matches!(host.kind, HostKind::RemoteSsh { .. }));
+    let host_carousel_items = build_host_carousel_items(hosts);
+    let default_spawn_host = resolve_default_spawn_host(controller);
+    let quick_new_tooltip = format_quick_new_session_tooltip(
+        default_spawn_host.as_ref(),
+        is_local_host_target(controller, default_spawn_host.as_ref()),
+    );
+    let accent_foreground = theme::contrasting_foreground_for_bg(colors.accent_primary);
 
     let mut session_list = div()
         .id("sidebar-session-list")
@@ -1097,7 +1170,6 @@ pub(crate) fn render_sidebar_panel(
         let session_host = hosts.iter().find(|host| host.id == session.host_id);
         let host_is_remote =
             session_host.is_some_and(|host| matches!(host.kind, HostKind::RemoteSsh { .. }));
-        let is_lid_safe = session_host.is_some_and(|host| host.is_lid_safe);
         let host_badge = session.host_id.to_string();
 
         let palette = resolve_session_item_palette(
@@ -1140,7 +1212,6 @@ pub(crate) fn render_sidebar_panel(
             session.status,
             session.telemetry.context_used_percent,
             session.telemetry.active_subagents,
-            is_lid_safe,
             buddy_note,
             colors,
         );
@@ -1289,7 +1360,7 @@ pub(crate) fn render_sidebar_panel(
                     .items_center()
                     .gap_1()
                     .flex_shrink_0()
-                    .when(!remote_hosts.is_empty(), |el| {
+                    .when(has_remote_hosts, |el| {
                         el.child(
                             div()
                                 .max_w(px(HOST_BADGE_MAX_WIDTH_PX))
@@ -1358,11 +1429,97 @@ pub(crate) fn render_sidebar_panel(
                 .bg(rgb(colors.bg_surface))
                 .text_xs()
                 .text_color(rgb(colors.text_secondary))
-                .child("No active Sessions. Press ⌘N or click + New."),
+                .child("No active Sessions. Press ⌘N or click +."),
         );
     }
 
-    let footer_controls = render_sidebar_footer_controls(controller, ambient_props, colors, cx);
+    let footer_controls = render_sidebar_footer_controls(colors, cx);
+
+    let mut host_carousel_row = div()
+        .id("sidebar-host-carousel")
+        .flex_1()
+        .min_w_0()
+        .overflow_x_scroll()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5();
+    for item in host_carousel_items {
+        let host_id = item.host_id;
+        let element_id = SharedString::from(item.element_id);
+        host_carousel_row = host_carousel_row.child(
+            div()
+                .id(element_id)
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .bg(rgb(colors.bg_surface))
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.bg_surface_hover))
+                        .border_color(rgb(colors.border_accent))
+                })
+                .border_1()
+                .border_color(rgb(colors.border_subtle))
+                .tooltip(simple_tooltip_builder(item.tooltip, colors))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(rgb(colors.text_primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |shell, _, window, cx| {
+                        cx.stop_propagation();
+                        shell.spawn_new_session_on_host(host_id.clone(), window, cx);
+                    }),
+                )
+                .child(item.label),
+        );
+    }
+
+    let host_launch_bar = div()
+        .flex_shrink_0()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .px_2p5()
+        .py_1p5()
+        .border_b_1()
+        .border_color(rgb(colors.border_subtle))
+        .child(
+            div()
+                .id("new-session-button")
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .bg(rgb(colors.accent_primary))
+                .border_1()
+                .border_color(rgb(colors.accent_primary))
+                .hover(|style| {
+                    style
+                        .bg(rgb(colors.accent_primary_hover))
+                        .border_color(rgb(colors.accent_primary_hover))
+                })
+                .tooltip(simple_tooltip_builder(quick_new_tooltip, colors))
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(accent_foreground))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| {
+                        cx.stop_propagation();
+                        shell.spawn_new_session_on_active_or_default_host(window, cx);
+                    }),
+                )
+                .child("+"),
+        )
+        .child(host_carousel_row);
 
     div()
         .flex_shrink_0()
@@ -1387,100 +1544,21 @@ pub(crate) fn render_sidebar_panel(
                 .child(
                     div()
                         .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(colors.text_primary))
-                                .child("Code Buddy"),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(colors.text_muted))
-                                .child(host_summary),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .id("new-session-button")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(colors.accent_primary))
-                                .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(rgb(colors.text_primary))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|shell, _, window, cx| {
-                                        shell.spawn_new_session(window, cx);
-                                    }),
-                                )
-                                .child("+ New"),
-                        )
-                        .child(render_sidebar_mode_toggle_button(
-                            "sidebar-condense-button",
-                            "‹",
-                            "Condense Sidebar (⌘\\)",
-                            false,
-                            colors,
-                            cx,
-                        )),
-                ),
-        )
-        .when(!remote_hosts.is_empty(), |el| {
-            let mut remote_bar = div()
-                .flex_shrink_0()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1p5()
-                .px_3()
-                .py_1p5()
-                .border_b_1()
-                .border_color(rgb(colors.border_subtle));
-            for remote_host in &remote_hosts {
-                let host_id = remote_host.id.clone();
-                let button_label = format!("+ {}", remote_host.id);
-                remote_bar = remote_bar.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "new-remote-session-{}",
-                            remote_host.id
-                        )))
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(rgb(colors.bg_surface))
-                        .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                        .border_1()
-                        .border_color(rgb(colors.border_subtle))
-                        .cursor_pointer()
-                        .text_xs()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |shell, _, window, cx| {
-                                shell.spawn_new_session_on_host(host_id.clone(), window, cx);
-                            }),
-                        )
-                        .child(button_label),
-                );
-            }
-            el.child(remote_bar)
-        })
+                        .child(crate::APP_DISPLAY_NAME),
+                )
+                .child(render_sidebar_mode_toggle_button(
+                    "sidebar-condense-button",
+                    "‹",
+                    "Condense Sidebar (⌘\\)",
+                    colors,
+                    cx,
+                )),
+        )
+        .child(host_launch_bar)
         .child(
             div()
                 .flex_shrink_0()
@@ -1522,8 +1600,8 @@ pub(crate) fn render_sidebar_panel(
                 }),
         )
         .child(session_list)
-        .child(footer_controls)
         .child(render_shortcut_strip(colors, cx))
+        .child(footer_controls)
         .into_any_element()
 }
 
@@ -1531,14 +1609,18 @@ pub(crate) fn render_sidebar_panel(
 mod tests {
     use std::collections::HashSet;
 
-    use code_buddy_core::{SessionId, SessionStatus, ThemeColors, ThemePreset};
+    use code_buddy_core::{
+        CockpitController, Host, HostId, SessionId, SessionStatus, ThemeColors, ThemePreset,
+    };
 
     use super::{
         BUDDY_SPRITE_TOOLTIP, SESSION_DRAG_THRESHOLD_PX, SHORTCUT_STRIP_ITEMS,
         SIDEBAR_BUDDY_BUTTON_SIZE_PX, SessionDragReorderState, SessionItemPalette,
-        ShortcutStripAction, SidebarItemSpan, build_sidebar_row_subtitle, compute_drop_slot_index,
-        drop_slot_to_target_index, format_condensed_session_tooltip, format_unread_attention_label,
-        normalize_sidebar_note, resolve_session_item_palette,
+        ShortcutStripAction, SidebarItemSpan, build_host_carousel_items,
+        build_sidebar_row_subtitle, compute_drop_slot_index, drop_slot_to_target_index,
+        format_condensed_session_tooltip, format_quick_new_session_tooltip,
+        format_unread_attention_label, is_local_host_target, normalize_sidebar_note,
+        resolve_default_spawn_host, resolve_session_item_palette,
     };
     use crate::buddy_sprites::BUDDY_SPRITE_LOGICAL_PX;
     use crate::theme::{self, session_status_label};
@@ -1558,24 +1640,18 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_row_subtitle_renders_plain_status_telemetry_lid_safe_and_note() {
+    fn sidebar_row_subtitle_renders_plain_status_telemetry_and_note_without_lid_safe() {
         let colors = ThemeColors::from_preset(ThemePreset::Midnight);
 
         let local_plain =
-            build_sidebar_row_subtitle(SessionStatus::Running, None, None, false, None, colors);
+            build_sidebar_row_subtitle(SessionStatus::Running, None, None, None, colors);
         assert_eq!(local_plain.segments.len(), 1);
         assert_eq!(local_plain.segments[0].text.as_ref(), "working");
         assert_eq!(local_plain.segments[0].color, colors.text_secondary);
         assert_eq!(local_plain.note, None);
 
-        let attention_plain = build_sidebar_row_subtitle(
-            SessionStatus::NeedsAttention,
-            None,
-            None,
-            false,
-            None,
-            colors,
-        );
+        let attention_plain =
+            build_sidebar_row_subtitle(SessionStatus::NeedsAttention, None, None, None, colors);
         assert!(attention_plain.segments.is_empty());
         assert_eq!(attention_plain.note, None);
 
@@ -1583,7 +1659,6 @@ mod tests {
             SessionStatus::NeedsAttention,
             Some(42),
             Some(2),
-            true,
             Some("  running tests \n now  "),
             colors,
         );
@@ -1592,19 +1667,23 @@ mod tests {
             .iter()
             .map(|seg| seg.text.as_ref())
             .collect();
-        assert_eq!(texts, vec!["42%", "⚡2", "lid-safe"]);
+        assert_eq!(texts, vec!["42%", "⚡2"]);
         assert!(
             texts
                 .iter()
                 .all(|seg| !seg.to_ascii_lowercase().contains("needs input"))
         );
+        assert!(
+            texts
+                .iter()
+                .all(|seg| !seg.to_ascii_lowercase().contains("lid-safe"))
+        );
         assert_eq!(remote_full.segments[0].color, colors.context_warn);
         assert_eq!(remote_full.segments[1].color, colors.border_accent);
-        assert_eq!(remote_full.segments[2].color, colors.status_running);
         assert_eq!(remote_full.note.as_deref(), Some("running tests now"));
 
         let low_context =
-            build_sidebar_row_subtitle(SessionStatus::Stopped, Some(15), None, false, None, colors);
+            build_sidebar_row_subtitle(SessionStatus::Stopped, Some(15), None, None, colors);
         let low_texts: Vec<&str> = low_context
             .segments
             .iter()
@@ -1618,7 +1697,6 @@ mod tests {
             SessionStatus::Error,
             Some(92),
             Some(0),
-            false,
             Some("   "),
             colors,
         );
@@ -1631,6 +1709,77 @@ mod tests {
         assert_eq!(zero_subagents.segments[0].color, colors.status_error);
         assert_eq!(zero_subagents.segments[1].color, colors.status_error);
         assert_eq!(zero_subagents.note, None);
+    }
+
+    #[test]
+    fn host_carousel_lists_all_registered_hosts_with_remote_first_and_resolves_default_spawn_host()
+    -> Result<(), code_buddy_core::CoreError> {
+        assert!(build_host_carousel_items(&[]).is_empty());
+
+        let local_only = vec![Host::local(HostId::new("mbp"), "MacBook Pro")];
+        let local_items = build_host_carousel_items(&local_only);
+        assert_eq!(local_items.len(), 1);
+        assert_eq!(local_items[0].host_id, HostId::new("mbp"));
+        assert_eq!(local_items[0].label, "+ mbp");
+        assert_eq!(local_items[0].element_id, "new-host-session-mbp");
+        assert_eq!(local_items[0].tooltip, "New local Session on MacBook Pro");
+
+        let multi_hosts = vec![
+            Host::local(HostId::new("mbp"), "MacBook Pro"),
+            Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"),
+            Host::remote_ssh(HostId::new("gpu"), "GPU Box", "gpu"),
+        ];
+        let multi_items = build_host_carousel_items(&multi_hosts);
+        let labels: Vec<&str> = multi_items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, vec!["+ mini", "+ gpu", "+ mbp"]);
+        assert_eq!(multi_items[0].tooltip, "New SSH Session on Mac Mini");
+        assert_eq!(multi_items[1].tooltip, "New SSH Session on GPU Box");
+        assert_eq!(multi_items[2].tooltip, "New local Session on MacBook Pro");
+        let unique_ids: HashSet<&str> = multi_items
+            .iter()
+            .map(|item| item.element_id.as_str())
+            .collect();
+        assert_eq!(unique_ids.len(), multi_items.len());
+
+        let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
+        controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"))?;
+        let default_host = resolve_default_spawn_host(&controller);
+        assert_eq!(default_host, Some(HostId::new("mbp")));
+        assert!(is_local_host_target(&controller, default_host.as_ref()));
+        assert_eq!(
+            format_quick_new_session_tooltip(default_host.as_ref(), true),
+            "New Session on mbp (⌘N)"
+        );
+        assert_eq!(
+            format_quick_new_session_tooltip(None, false),
+            "New Session (⌘N)"
+        );
+
+        let remote_session =
+            controller.create_session(&HostId::new("mini"), "remote".to_string(), None)?;
+        controller.focus_session(remote_session)?;
+        let remote_default = resolve_default_spawn_host(&controller);
+        assert_eq!(remote_default, Some(HostId::new("mini")));
+        assert!(!is_local_host_target(&controller, remote_default.as_ref()));
+        assert_eq!(
+            format_quick_new_session_tooltip(remote_default.as_ref(), false),
+            "New Session on mini"
+        );
+
+        controller.close_session(remote_session)?;
+        assert_eq!(
+            resolve_default_spawn_host(&controller),
+            Some(HostId::new("mbp"))
+        );
+
+        let local_session =
+            controller.create_session(&HostId::new("mbp"), "local".to_string(), None)?;
+        controller.focus_session(local_session)?;
+        assert_eq!(
+            resolve_default_spawn_host(&controller),
+            Some(HostId::new("mbp"))
+        );
+        Ok(())
     }
 
     #[test]
@@ -1713,7 +1862,8 @@ mod tests {
     }
 
     #[test]
-    fn condensed_session_tooltip_includes_title_status_host_and_dot_joined_telemetry() {
+    fn condensed_session_tooltip_includes_title_status_host_and_dot_joined_telemetry_without_lid_safe()
+     {
         let colors = ThemeColors::from_preset(ThemePreset::Midnight);
         assert_eq!(
             format_condensed_session_tooltip(
@@ -1722,23 +1872,20 @@ mod tests {
                 "mbp",
                 None,
                 None,
-                false,
                 colors,
             ),
             "Backend API\nworking · mbp"
         );
-        assert_eq!(
-            format_condensed_session_tooltip(
-                "Remote Fuzzer",
-                SessionStatus::NeedsAttention,
-                "mini",
-                Some(42),
-                Some(2),
-                true,
-                colors,
-            ),
-            "Remote Fuzzer\nmini · 42% · ⚡2 · lid-safe"
+        let remote_attention = format_condensed_session_tooltip(
+            "Remote Fuzzer",
+            SessionStatus::NeedsAttention,
+            "mini",
+            Some(42),
+            Some(2),
+            colors,
         );
+        assert_eq!(remote_attention, "Remote Fuzzer\nmini · 42% · ⚡2");
+        assert!(!remote_attention.contains("lid-safe"));
         assert_eq!(
             format_condensed_session_tooltip(
                 "Waiting Local",
@@ -1746,7 +1893,6 @@ mod tests {
                 "mbp",
                 None,
                 None,
-                false,
                 colors,
             ),
             "Waiting Local\nmbp"
@@ -1758,23 +1904,20 @@ mod tests {
                 "mbp",
                 Some(15),
                 Some(0),
-                false,
                 colors,
             ),
             "Finished Build\nstopped · mbp · 15%"
         );
-        assert_eq!(
-            format_condensed_session_tooltip(
-                "Broken Runner",
-                SessionStatus::Error,
-                "mini",
-                Some(95),
-                None,
-                true,
-                colors,
-            ),
-            "Broken Runner\nerror · mini · 95% · lid-safe"
+        let broken_remote = format_condensed_session_tooltip(
+            "Broken Runner",
+            SessionStatus::Error,
+            "mini",
+            Some(95),
+            None,
+            colors,
         );
+        assert_eq!(broken_remote, "Broken Runner\nerror · mini · 95%");
+        assert!(!broken_remote.contains("lid-safe"));
     }
 
     #[test]

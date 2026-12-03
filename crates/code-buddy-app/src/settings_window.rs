@@ -202,7 +202,7 @@ pub(crate) fn settings_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
-            title: Some("Settings".into()),
+            title: Some(crate::SETTINGS_WINDOW_TITLE.into()),
             ..Default::default()
         }),
         focus: true,
