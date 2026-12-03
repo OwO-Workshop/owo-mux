@@ -28,7 +28,7 @@ use crate::state_detector::{
     FOCUS_IN_SEQUENCE, FOCUS_OUT_SEQUENCE, SessionStateDetector, status_for_exit_code,
 };
 use crate::telemetry::{
-    FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS,
+    FOOTER_TELEMETRY_TAIL_ROWS, TELEMETRY_POLL_INTERVAL_MS, is_builtin_statusline_keyword,
     parse_footer_telemetry_and_agent_with_keywords,
 };
 use crate::terminal::{
@@ -2182,9 +2182,22 @@ where
         self.sync_session_detected_agent(session_id, detected)
     }
 
-    /// Replaces extra lowercased statusline footer keywords sourced from configured `[agents.*]` profiles.
+    /// Replaces extra lowercased statusline footer keywords sourced from configured `[agents.*]` profiles,
+    /// filtering out empty entries and keywords already covered by built-in `STATUSLINE_KEYWORDS` so default
+    /// setups perform zero duplicate scans on the 500 ms hot path.
     pub fn set_extra_telemetry_keywords(&mut self, keywords: Vec<String>) {
-        self.extra_telemetry_keywords = keywords;
+        let mut filtered = Vec::new();
+        for raw in keywords {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || is_builtin_statusline_keyword(trimmed) {
+                continue;
+            }
+            let lowered = trimmed.to_ascii_lowercase();
+            if !filtered.contains(&lowered) {
+                filtered.push(lowered);
+            }
+        }
+        self.extra_telemetry_keywords = filtered;
     }
 
     /// Scans the bottom visible rows of a dirty non-idle Session for Layer 2 footer telemetry, viewport active-work indicators, and Signal 3 agent hints.

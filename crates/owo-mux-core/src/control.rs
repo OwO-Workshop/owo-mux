@@ -8417,7 +8417,7 @@ impl SimControlServer {
     /// Spawns and links a simulated Session for a prepared `DispatchPlan`, applying `dangerously_skip_permissions` and rolling back on failure.
     fn finish_sim_dispatch(&mut self, plan: DispatchPlan) -> Result<JsonValue, ControlError> {
         let effective_args = self.agent_registry.apply_skip_permissions_flag(
-            &plan.agent_command,
+            &plan.agent_profile,
             plan.agent_args.clone(),
             self.app_settings.dangerously_skip_permissions,
         );

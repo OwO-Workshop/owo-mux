@@ -57,12 +57,6 @@ pub(crate) fn default_scrubbed_env_vars() -> Vec<String> {
     AgentRegistry::builtin_ref().all_scrub_env_vars()
 }
 
-/// Returns the deduplicated parent environment variables scrubbed for `registry`
-/// (universal base vars plus every configured `AgentProfile::scrub_env` entry, `RULE-027`).
-pub(crate) fn scrubbed_env_vars_for_registry(registry: &AgentRegistry) -> Vec<String> {
-    registry.all_scrub_env_vars()
-}
-
 /// Shared master PTY handle allowing safe resizing on the main thread and off-thread `tcgetpgrp` probing.
 type SharedMasterPty = Arc<Mutex<Box<dyn MasterPty + Send>>>;
 
@@ -1627,7 +1621,7 @@ command = "mybot"
 scrub_env = ["MYBOT_SESSION_TOKEN", "TMUX"]
 "#,
         )?;
-        let scrub_vars = super::scrubbed_env_vars_for_registry(&registry);
+        let scrub_vars = registry.all_scrub_env_vars();
         for base in owo_mux_core::BASE_SCRUBBED_PARENT_ENV_VARS {
             assert!(
                 scrub_vars.iter().any(|entry| entry == base),

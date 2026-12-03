@@ -263,7 +263,7 @@ pub use system_metrics::{
 };
 pub use telemetry::{
     FOOTER_TELEMETRY_TAIL_ROWS, FooterScanResult, TELEMETRY_POLL_INTERVAL_MS,
-    parse_footer_telemetry, parse_footer_telemetry_and_agent,
+    is_builtin_statusline_keyword, parse_footer_telemetry, parse_footer_telemetry_and_agent,
     parse_footer_telemetry_and_agent_with_keywords, parse_footer_telemetry_with_keywords,
 };
 #[cfg(any(test, feature = "sim"))]

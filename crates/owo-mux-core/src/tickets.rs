@@ -1840,6 +1840,8 @@ pub struct DispatchPlan {
     pub worktree_path: String,
     pub branch_name: String,
     pub host_id: HostId,
+    /// Originating `[agents.*]` profile ID or requested command selector preserved for spawn-time flag resolution.
+    pub agent_profile: String,
     pub agent_command: String,
     pub agent_args: Vec<String>,
     pub session_title: String,
@@ -2666,6 +2668,7 @@ pub fn plan_worktree_dispatch_with_registry(
         worktree_path: worktree_path.to_string_lossy().into_owned(),
         branch_name,
         host_id: HostId::new(trimmed_host),
+        agent_profile: trimmed_agent.to_string(),
         agent_command: resolved_command,
         agent_args,
         session_title,

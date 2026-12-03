@@ -80,7 +80,7 @@ use crate::file_index::{
 };
 use crate::gh_tickets::{GhTicketSource, load_tickets_config};
 use crate::ghostty_backend::GhosttyTerminalBackend;
-use crate::local_pty::{LocalPtySessionBackend, scrubbed_env_vars_for_registry};
+use crate::local_pty::LocalPtySessionBackend;
 use crate::macos_power::{
     MacOsPowerAssertion, MacOsPowerEnvironmentObserver, probe_macos_power_environment,
 };
@@ -852,7 +852,7 @@ impl CockpitShell {
             Ok(config) => (config, None),
             Err(err) => (TicketsConfig::default(), Some(err.to_string())),
         };
-        let scrubbed_env_vars = scrubbed_env_vars_for_registry(&tickets_config.agents);
+        let scrubbed_env_vars = tickets_config.agents.all_scrub_env_vars();
         let extra_telemetry_keywords = tickets_config.agents.all_telemetry_keywords();
         let installed_agents = detect_installed_agents(&tickets_config.agents);
         let local_backend = LocalSessionBackend::from_config_with_wakeup_bootstrap_and_scrub_env(
@@ -3725,7 +3725,7 @@ impl CockpitShell {
         let login_shell = LocalPtySessionBackend::default_login_shell();
         let mut effective_plan = plan.clone();
         effective_plan.agent_args = self.tickets.config.agents.apply_skip_permissions_flag(
-            &effective_plan.agent_command,
+            &effective_plan.agent_profile,
             effective_plan.agent_args,
             self.app_settings.dangerously_skip_permissions,
         );

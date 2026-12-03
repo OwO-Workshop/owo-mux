@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use owo_mux_core::{
     CoreError, DispatchPlan, Host, HostKind, LEGACY_WORKTREE_SETUP_HOOK_RELATIVE_PATH,
     REMOTE_HOMEBREW_PATH_PREFIX, RemoteHostConfig, RepoSlug, WORKTREE_SETUP_HOOK_RELATIVE_PATH,
-    build_ssh_multiplexed_command_args, parse_github_remote_url,
+    build_ssh_multiplexed_command_args, is_idle_shell_command, parse_github_remote_url,
 };
 
 pub use owo_mux_core::{decode_working_directory_path, shell_single_quote};
@@ -284,7 +284,7 @@ pub fn build_dispatch_spawn_command(
 
     match &host.kind {
         HostKind::Local => {
-            if plan.agent_args.is_empty() {
+            if plan.agent_args.is_empty() && is_idle_shell_command(&plan.agent_command) {
                 let default_shell_name = Path::new(login_shell)
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -314,7 +314,7 @@ pub fn build_dispatch_spawn_command(
             }
         }
         HostKind::RemoteSsh { .. } => {
-            if plan.agent_args.is_empty() {
+            if plan.agent_args.is_empty() && is_idle_shell_command(&plan.agent_command) {
                 if plan.agent_command == "zsh" {
                     DispatchSpawnCommand {
                         program: None,

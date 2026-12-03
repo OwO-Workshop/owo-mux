@@ -9,17 +9,17 @@ use gpui::{
     prelude::*, px, relative, rgb, rgba,
 };
 use owo_mux_core::{
-    AgentRegistry, CockpitController, ContextUsageLevel, DispatchPlan, DispatchRequest,
-    GroupedTicket, GroupedTickets, HostId, HostKind, KanbanBoardColumns, KanbanTicket,
-    NEEDS_INFO_LABEL, NEEDS_TRIAGE_LABEL, READY_FOR_AGENT_LABEL, READY_FOR_HUMAN_LABEL,
-    RelativeSyncAgeBucket, RepoSlug, RunbookProgressPopoverView, RunbookStepProgress,
-    RunbookStepStatus, Session, SessionId, SessionStatus, TICKET_SPINNER_FRAME_DURATION_MS,
-    ThemeColors, TicketFilter, TicketId, TicketRecord, TicketSource, TicketStageTone,
-    TicketSyncPhase, TicketsConfig, TicketsStatusBarInput, TicketsStatusTone, group_tickets,
-    is_safe_openable_url, merge_watched_repos, parse_runbook_step_label,
-    plan_worktree_dispatch_with_registry, project_kanban_columns, project_runbook_progress_popover,
-    project_ticket_status_bar, project_tickets_status_bar, relative_sync_age_bucket,
-    resolve_default_agent,
+    AgentRegistry, BUILTIN_AGENT_IDS, CockpitController, ContextUsageLevel, DispatchPlan,
+    DispatchRequest, GroupedTicket, GroupedTickets, HostId, HostKind, KanbanBoardColumns,
+    KanbanTicket, NEEDS_INFO_LABEL, NEEDS_TRIAGE_LABEL, READY_FOR_AGENT_LABEL,
+    READY_FOR_HUMAN_LABEL, RelativeSyncAgeBucket, RepoSlug, RunbookProgressPopoverView,
+    RunbookStepProgress, RunbookStepStatus, Session, SessionId, SessionStatus,
+    TICKET_SPINNER_FRAME_DURATION_MS, ThemeColors, TicketFilter, TicketId, TicketRecord,
+    TicketSource, TicketStageTone, TicketSyncPhase, TicketsConfig, TicketsStatusBarInput,
+    TicketsStatusTone, group_tickets, is_safe_openable_url, merge_watched_repos,
+    parse_runbook_step_label, plan_worktree_dispatch_with_registry, project_kanban_columns,
+    project_runbook_progress_popover, project_ticket_status_bar, project_tickets_status_bar,
+    relative_sync_age_bucket, resolve_default_agent,
 };
 
 use crate::cockpit_shell::CockpitShell;
@@ -43,7 +43,15 @@ pub(crate) struct DispatchAgentPillEntry {
     pub(crate) custom_configured: bool,
 }
 
-/// Returns `true` when `path` is an existing regular file with any Unix execute bit (`0o111`) set.
+/// Unix execute permission bitmask (`user | group | other` = `0o111`) checked when probing local agent binaries (`PROG-051`).
+#[cfg(unix)]
+const UNIX_EXECUTE_MASK: u32 = 0o111;
+
+/// Standard macOS fallback binary directories checked after `$PATH` so Finder/Dock `.app` launches
+/// (which inherit only `/usr/bin:/bin:/usr/sbin:/sbin`) still discover Homebrew installs (`PROG-051`).
+const MACOS_FALLBACK_AGENT_PATH_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+
+/// Returns `true` when `path` is an existing regular file with any Unix execute bit (`UNIX_EXECUTE_MASK`) set.
 fn is_executable_command_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -53,7 +61,7 @@ fn is_executable_command_file(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        metadata.permissions().mode() & 0o111 != 0
+        metadata.permissions().mode() & UNIX_EXECUTE_MASK != 0
     }
     #[cfg(not(unix))]
     {
@@ -62,7 +70,7 @@ fn is_executable_command_file(path: &Path) -> bool {
 }
 
 /// Pure filesystem check returning the set of profile IDs in `registry` whose `command` is executable
-/// inside `path_dirs` (or directly at `command` when `command` contains a path separator).
+/// inside non-empty `path_dirs` (or directly at `command` when `command` contains a path separator).
 pub(crate) fn detect_installed_agents_in_dirs(
     registry: &AgentRegistry,
     path_dirs: &[PathBuf],
@@ -78,6 +86,7 @@ pub(crate) fn detect_installed_agents_in_dirs(
         } else {
             path_dirs
                 .iter()
+                .filter(|dir| !dir.as_os_str().is_empty())
                 .any(|dir| is_executable_command_file(&dir.join(cmd)))
         };
         if found {
@@ -87,11 +96,28 @@ pub(crate) fn detect_installed_agents_in_dirs(
     installed
 }
 
-/// Scans the current process `PATH` (zero subprocesses) to detect which `registry` agents are installed locally.
+/// Scans the current process `PATH` plus `$HOME/.local/bin`, `/opt/homebrew/bin`, and `/usr/local/bin`
+/// (zero subprocesses) to detect which `registry` agents are installed locally even on GUI `.app` launches.
 pub(crate) fn detect_installed_agents(registry: &AgentRegistry) -> HashSet<String> {
-    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|raw| std::env::split_paths(&raw).collect())
+    let mut path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|raw| {
+            std::env::split_paths(&raw)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .collect()
+        })
         .unwrap_or_default();
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        let local_bin = PathBuf::from(home).join(".local").join("bin");
+        if !path_dirs.contains(&local_bin) {
+            path_dirs.push(local_bin);
+        }
+    }
+    for fallback in MACOS_FALLBACK_AGENT_PATH_DIRS {
+        let fallback_dir = PathBuf::from(fallback);
+        if !path_dirs.contains(&fallback_dir) {
+            path_dirs.push(fallback_dir);
+        }
+    }
     detect_installed_agents_in_dirs(registry, &path_dirs)
 }
 
@@ -105,11 +131,12 @@ pub(crate) fn dispatch_agent_pill_entries(
     let mut entries: Vec<DispatchAgentPillEntry> = registry
         .profiles()
         .iter()
-        .map(|profile| DispatchAgentPillEntry {
+        .enumerate()
+        .map(|(index, profile)| DispatchAgentPillEntry {
             id: profile.id.clone(),
             selected: selected_agent.eq_ignore_ascii_case(&profile.id),
             installed: installed_agents.contains(&profile.id),
-            custom_configured: registry.is_custom(&profile.id),
+            custom_configured: index >= BUILTIN_AGENT_IDS.len(),
         })
         .collect();
     if !selected_agent.trim().is_empty() && !entries.iter().any(|entry| entry.selected) {
@@ -2220,12 +2247,15 @@ fn render_ticket_row(
     row
 }
 
-/// Renders a selectable pill button inside the Dispatch launcher for choosing a target Host or agent CLI.
+/// Renders a selectable pill button inside the Dispatch launcher for choosing a target Host or agent profile (`RULE-027`).
+#[allow(clippy::too_many_arguments)]
 fn render_selector_pill(
     colors: ThemeColors,
     id: String,
     label: String,
     selected: bool,
+    dot_color: Option<u32>,
+    muted: bool,
     on_click: impl Fn(
         &mut CockpitShell,
         &gpui::MouseDownEvent,
@@ -2234,7 +2264,7 @@ fn render_selector_pill(
     ) + 'static,
     cx: &mut Context<CockpitShell>,
 ) -> impl IntoElement {
-    div()
+    let mut pill = div()
         .id(SharedString::from(id))
         .px_2()
         .py_0p5()
@@ -2251,68 +2281,26 @@ fn render_selector_pill(
         } else {
             rgb(colors.bg_panel)
         })
-        .text_xs()
-        .text_color(rgb(colors.text_primary))
-        .on_mouse_down(MouseButton::Left, cx.listener(on_click))
-        .child(label)
-}
-
-/// Renders a selectable agent pill button inside the Dispatch launcher, highlighting installed/configured profiles.
-fn render_agent_selector_pill(
-    colors: ThemeColors,
-    id: String,
-    entry: &DispatchAgentPillEntry,
-    on_click: impl Fn(
-        &mut CockpitShell,
-        &gpui::MouseDownEvent,
-        &mut gpui::Window,
-        &mut Context<CockpitShell>,
-    ) + 'static,
-    cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
-    let highlighted = entry.selected || entry.installed || entry.custom_configured;
-    let mut pill = div()
-        .id(SharedString::from(id))
-        .px_2()
-        .py_0p5()
-        .rounded_sm()
-        .cursor_pointer()
-        .border_1()
-        .border_color(if entry.selected {
-            rgb(colors.border_accent)
-        } else {
-            rgb(colors.border_subtle)
-        })
-        .bg(if entry.selected {
-            rgb(colors.bg_surface_active)
-        } else {
-            rgb(colors.bg_panel)
-        })
         .flex()
         .items_center()
         .gap_1()
         .text_xs()
-        .text_color(if highlighted {
-            rgb(colors.text_primary)
-        } else {
+        .text_color(if muted {
             rgb(colors.text_muted)
+        } else {
+            rgb(colors.text_primary)
         })
         .on_mouse_down(MouseButton::Left, cx.listener(on_click));
-    if entry.installed || entry.custom_configured {
-        let dot_color = if entry.installed {
-            colors.status_running
-        } else {
-            colors.accent_primary
-        };
+    if let Some(dot) = dot_color {
         pill = pill.child(
             div()
                 .w(px(TICKET_STATUS_DOT_PX))
                 .h(px(TICKET_STATUS_DOT_PX))
                 .rounded_full()
-                .bg(rgb(dot_color)),
+                .bg(rgb(dot)),
         );
     }
-    pill.child(entry.id.clone())
+    pill.child(label)
 }
 
 /// Renders the inline Enter-to-go Dispatch launcher displaying Host/agent pills, branch/worktree preview, and Launch/Cancel controls.
@@ -2335,6 +2323,8 @@ fn render_dispatch_launcher(
             format!("{id_prefix}-dispatch-host-{label}"),
             label,
             selected,
+            None,
+            false,
             move |shell, _, _window, cx| {
                 shell.select_dispatch_host(host_id.clone(), cx);
             },
@@ -2347,11 +2337,22 @@ fn render_dispatch_launcher(
 
     let mut agent_row = div().flex().items_center().flex_wrap().gap_1();
     for entry in agent_entries {
+        let dot_color = if entry.installed {
+            Some(colors.status_running)
+        } else if entry.custom_configured {
+            Some(colors.accent_primary)
+        } else {
+            None
+        };
+        let muted = !(entry.selected || entry.installed || entry.custom_configured);
         let agent_for_click = entry.id.clone();
-        agent_row = agent_row.child(render_agent_selector_pill(
+        agent_row = agent_row.child(render_selector_pill(
             colors,
             format!("{id_prefix}-dispatch-agent-{}", entry.id),
-            &entry,
+            entry.id,
+            entry.selected,
+            dot_color,
+            muted,
             move |shell, _, _window, cx| {
                 shell.select_dispatch_agent(agent_for_click.clone(), cx);
             },
@@ -5125,7 +5126,7 @@ prompt_args = ["--work", "{prompt}"]
 
         let detected = super::detect_installed_agents_in_dirs(
             &config.agents,
-            std::slice::from_ref(&temp_bin_dir),
+            &[std::path::PathBuf::new(), temp_bin_dir.clone()],
         );
         let _ = std::fs::remove_dir_all(&temp_bin_dir);
 

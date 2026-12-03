@@ -1,11 +1,9 @@
-use std::path::PathBuf;
-
 use owo_mux_core::{
     AgentProfile, AgentRegistry, BASE_SCRUBBED_PARENT_ENV_VARS, BUILTIN_AGENT_IDS, CoreError,
     DEFAULT_AGENT_FALLBACK, DEFAULT_DISPATCH_AGENT, DispatchRequest, HostId, OwoMuxConfig,
-    RepoSlug, TicketRecord, parse_footer_telemetry, parse_footer_telemetry_with_keywords,
-    parse_mcp_config, parse_tickets_config, plan_worktree_dispatch_with_registry,
-    resolve_default_agent,
+    RepoSlug, SessionTelemetry, TicketRecord, is_valid_agent_command, parse_footer_telemetry,
+    parse_footer_telemetry_with_keywords, parse_mcp_config, parse_tickets_config,
+    plan_worktree_dispatch_with_registry, resolve_default_agent,
 };
 
 fn sample_ticket(repo: &RepoSlug, number: u64, title: &str) -> TicketRecord {
@@ -268,7 +266,7 @@ scrub_env = ["CLAUDECODE", "CLAUDE_CUSTOM_NESTED"]
 
 #[test]
 fn invalid_agent_profiles_fail_closed_with_line_numbers() -> Result<(), CoreError> {
-    let cases: [(&str, &str, &str); 10] = [
+    let cases: [(&str, &str, &str); 17] = [
         (
             "[agents.mybot]\ncommand = \"mybot\"\nunknown_key = \"oops\"\n",
             "agents.mybot.unknown_key",
@@ -290,12 +288,37 @@ fn invalid_agent_profiles_fail_closed_with_line_numbers() -> Result<(), CoreErro
             "line 2",
         ),
         (
+            "[agents.mybot]\ncommand = \"../bin/sh\"\n",
+            "agents.mybot.command",
+            "line 2",
+        ),
+        (
+            "[agents.mybot]\ncommand = \"\\nmybot\\r\"\n",
+            "agents.mybot.command",
+            "line 2",
+        ),
+        (
             "[agents.mybot]\nprompt_args = [\"{prompt}\"]\n",
             "agents.mybot.command",
             "line 1",
         ),
         (
+            "[agents.mybot]\ncommand = \"mybot\"\nskip_permissions_flag = \"--a --b\"\n",
+            "agents.mybot.skip_permissions_flag",
+            "line 3",
+        ),
+        (
+            "[agents.mybot]\ncommand = \"mybot\"\nskip_permissions_flag = \"\\t--yolo\\n\"\n",
+            "agents.mybot.skip_permissions_flag",
+            "line 3",
+        ),
+        (
             "[agents.mybot]\ncommand = \"mybot\"\nscrub_env = [\"BAD=ENV\"]\n",
+            "agents.mybot.scrub_env",
+            "line 3",
+        ),
+        (
+            "[agents.mybot]\ncommand = \"mybot\"\nscrub_env = [\"\\nMY_VAR\\r\"]\n",
             "agents.mybot.scrub_env",
             "line 3",
         ),
@@ -304,8 +327,14 @@ fn invalid_agent_profiles_fail_closed_with_line_numbers() -> Result<(), CoreErro
             "agents.mybot.prompt_args",
             "line 3",
         ),
+        (
+            "[agents.mybot]\ncommand = \"mybot\"\ntelemetry_keywords = [\"\\nmybot\\r\"]\n",
+            "agents.mybot.telemetry_keywords",
+            "line 3",
+        ),
         ("[agents.]\ncommand = \"mybot\"\n", "line 1", "line 1"),
         ("[agents.-bad]\ncommand = \"mybot\"\n", "line 1", "line 1"),
+        ("[[agents.mybot]\ncommand = \"mybot\"\n", "line 1", "line 1"),
         (
             "[agents.mybot]\ncommand = \"a\"\n[agents.mybot]\ncommand = \"b\"\n",
             "agents.mybot",
@@ -379,7 +408,67 @@ fn telemetry_recognizes_all_builtin_open_cli_agents_without_extra_config() {
         );
     }
 
-    let path = PathBuf::from("/nonexistent/owo-mux-agents-test/mux.toml");
-    let loaded = AgentRegistry::load_from_path(&path);
-    assert!(loaded.is_ok());
+    assert_eq!(
+        parse_footer_telemetry_with_keywords(&["foo | 50% used".to_string()], &[String::new()]),
+        SessionTelemetry::default()
+    );
+}
+
+#[test]
+fn skip_permissions_flag_preserves_custom_profile_identity_and_fail_closed_opt_out()
+-> Result<(), CoreError> {
+    assert!(!is_valid_agent_command("../sh"));
+    assert!(!is_valid_agent_command("/usr/local/../bin/sh"));
+    assert!(!is_valid_agent_command(".."));
+
+    let toml_source = r#"
+[foreign]
+nested = [
+  ["a", "b"],
+]
+
+[agents . claude-safe]
+command = "claude"
+skip_permissions_flag = ""
+
+["agents".yolo-bot]
+command = "mybot"
+skip_permissions_flag = "--yolo"
+
+[agents.codex]
+skip_permissions_flag = ""
+"#;
+
+    let registry = AgentRegistry::parse_toml(toml_source)?;
+    assert_eq!(registry.skip_permissions_flag("claude-safe"), None);
+    assert_eq!(registry.skip_permissions_flag("yolo-bot"), Some("--yolo"));
+    assert_eq!(registry.skip_permissions_flag("codex"), None);
+
+    let repo = RepoSlug::parse("owo-workshop/owo-mux")?;
+    let ticket = sample_ticket(&repo, 155, "Safe claude alias");
+    let plan = plan_worktree_dispatch_with_registry(
+        &DispatchRequest {
+            ticket,
+            repo_root: "/workspace/owo-mux".into(),
+            host_id: HostId::new("local"),
+            agent_command: "claude-safe".into(),
+        },
+        &registry,
+        false,
+    )?;
+    assert_eq!(plan.agent_profile, "claude-safe");
+    assert_eq!(plan.agent_command, "claude");
+
+    let applied_args =
+        registry.apply_skip_permissions_flag(&plan.agent_profile, plan.agent_args.clone(), true);
+    assert!(
+        !applied_args
+            .iter()
+            .any(|arg| arg == "--dangerously-skip-permissions"),
+        "custom claude-safe profile with empty skip_permissions_flag must not inherit built-in claude flag"
+    );
+
+    let yolo_args = registry.build_invocation_with_options("yolo-bot", "fix bug", true);
+    assert_eq!(yolo_args, vec!["--yolo".to_string(), "fix bug".to_string()]);
+    Ok(())
 }

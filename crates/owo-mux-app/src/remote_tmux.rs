@@ -3375,21 +3375,6 @@ impl LocalSessionBackend {
         Self::from_config_inner(config, None, true, default_scrubbed_env_vars())
     }
 
-    /// Constructs the local backend from `config` wired to `wakeup_signal`, deferring creation of
-    /// an empty `owo-mux-local` `tmux` session when `bootstrap_if_missing` is `false`.
-    pub fn from_config_with_wakeup_and_bootstrap(
-        config: &LocalHostConfig,
-        wakeup_signal: WakeupSignal,
-        bootstrap_if_missing: bool,
-    ) -> Self {
-        Self::from_config_inner(
-            config,
-            Some(wakeup_signal),
-            bootstrap_if_missing,
-            default_scrubbed_env_vars(),
-        )
-    }
-
     /// Constructs the local backend from `config` wired to `wakeup_signal` and an explicit parent env scrub list.
     pub fn from_config_with_wakeup_bootstrap_and_scrub_env(
         config: &LocalHostConfig,

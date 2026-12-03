@@ -917,7 +917,7 @@ fn take_non_empty_title_option(
     Ok(Some(trimmed.to_string()))
 }
 
-/// Validates a coding-agent CLI command name (`agy`, `claude`, `codex`, etc.) for CLI flags and positionals (`RULE-027`).
+/// Validates a configured `[agents.*]` profile ID or executable command for CLI flags and positionals (`RULE-027`).
 fn validate_cli_agent_command(flag: &'static str, raw: &str) -> Result<(), CliError> {
     if !is_valid_agent_command(raw) {
         return Err(CliError::InvalidValue {

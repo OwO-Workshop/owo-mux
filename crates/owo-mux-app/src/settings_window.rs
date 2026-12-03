@@ -3198,7 +3198,7 @@ impl SettingsWindow {
                                         rgb(colors.text_muted)
                                     })
                                     .child(
-                                        "Off by default. Bypasses confirmation prompts on agy, claude, and codex launches.",
+                                        "Off by default. Bypasses confirmation prompts on configured [agents.*] profiles that define skip_permissions_flag.",
                                     ),
                             ),
                     )

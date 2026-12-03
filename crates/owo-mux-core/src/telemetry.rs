@@ -42,6 +42,13 @@ const STATUSLINE_KEYWORDS: &[&str] = &[
     "shortcuts",
 ];
 
+/// Returns `true` when `keyword` (ASCII case-insensitive) is already covered by built-in `STATUSLINE_KEYWORDS`.
+pub fn is_builtin_statusline_keyword(keyword: &str) -> bool {
+    STATUSLINE_KEYWORDS
+        .iter()
+        .any(|builtin| builtin.eq_ignore_ascii_case(keyword))
+}
+
 /// Combined Layer 2 footer scan output extracted from a single `tail_visible_lines(8)` pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FooterScanResult {
@@ -251,10 +258,14 @@ fn is_statusline_row(lower: &str, extra_keywords: &[String]) -> bool {
         return true;
     }
     extra_keywords.iter().any(|keyword| {
-        if keyword.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            contains_word(lower, &keyword.to_ascii_lowercase())
+        let trimmed = keyword.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            contains_word(lower, &trimmed.to_ascii_lowercase())
         } else {
-            contains_word(lower, keyword)
+            contains_word(lower, trimmed)
         }
     })
 }
@@ -507,6 +518,9 @@ fn next_ascii_word(input: &str) -> Option<&str> {
 
 /// Returns `true` when `keyword` appears in `haystack` bounded on the left (and on the right unless hyphen-terminated).
 fn contains_word(haystack: &str, keyword: &str) -> bool {
+    if keyword.is_empty() {
+        return false;
+    }
     let bytes = haystack.as_bytes();
     let mut search_from = 0usize;
     while let Some(offset) = haystack[search_from..].find(keyword) {

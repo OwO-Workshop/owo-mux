@@ -1,12 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::LazyLock;
 
+use crate::agent_detect::INTERACTIVE_SHELL_COMMANDS;
 use crate::error::CoreError;
-use crate::host_config::{
-    LEGACY_CONFIG_DEPRECATION_WARNING, OwoMuxConfig, read_default_config_with_fallback,
-    warn_legacy_config_once,
-};
 use crate::tickets::{
     array_brackets_balanced, parse_toml_key, parse_toml_string, parse_toml_string_array,
     split_toml_key_value, strip_toml_comment,
@@ -33,13 +30,12 @@ pub const BUILTIN_AGENT_IDS: [&str; 8] = [
     "agy", "claude", "codex", "opencode", "goose", "crush", "aider", "zsh",
 ];
 
-/// Interactive login shell executable basenames launched with zero prompt arguments when invoked directly.
-const INTERACTIVE_FALLBACK_SHELLS: [&str; 4] = ["zsh", "bash", "sh", "fish"];
-
-/// Maximum allowed character length of a profile identifier in `[agents.<id>]` (`PROG-051`).
+/// Maximum character length of an `[agents.<id>]` identifier (64 bytes fits concise profile names
+/// and UI launcher pills cleanly while rejecting oversized untrusted keys, `PROG-051`).
 const MAX_AGENT_ID_LEN: usize = 64;
 
-/// Maximum allowed byte length of an agent `command` string (`PROG-051`).
+/// Maximum byte length of an agent `command` string (512 bytes covers deeply nested macOS binary
+/// paths while bounding untrusted config and IPC input, `PROG-051`).
 const MAX_AGENT_COMMAND_BYTES: usize = 512;
 
 /// Process-wide immutable built-in `AgentRegistry` avoiding per-call allocations on hot helpers.
@@ -100,47 +96,6 @@ impl AgentRegistry {
         &BUILTIN_AGENT_REGISTRY
     }
 
-    /// Loads `[agents.*]` profiles from `~/.config/owo/mux.toml` (falling back for 1 release to
-    /// `~/.config/code-buddy/config.toml`), returning built-in defaults if neither file exists (`PROG-074`).
-    pub fn load_default() -> Result<Self, CoreError> {
-        let Some(primary) = OwoMuxConfig::default_path() else {
-            return Ok(Self::builtin());
-        };
-        let legacy = OwoMuxConfig::legacy_default_path();
-        let (registry, warning) = Self::load_from_paths(&primary, legacy.as_deref())?;
-        if warning.is_some() {
-            warn_legacy_config_once();
-        }
-        Ok(registry)
-    }
-
-    /// Loads `[agents.*]` profiles from `primary`, falling back to `legacy` only when `primary` is absent (`RULE-027`).
-    pub fn load_from_paths(
-        primary: &Path,
-        legacy: Option<&Path>,
-    ) -> Result<(Self, Option<&'static str>), CoreError> {
-        match read_default_config_with_fallback(primary, legacy) {
-            Ok(Some(loaded)) => {
-                let registry = Self::parse_toml(&loaded.content)?;
-                let warning = loaded
-                    .used_legacy
-                    .then_some(LEGACY_CONFIG_DEPRECATION_WARNING);
-                Ok((registry, warning))
-            }
-            Ok(None) => Ok((Self::builtin(), None)),
-            Err((path, err)) => Err(CoreError::InvalidConfig {
-                key: path.display().to_string(),
-                message: err.to_string(),
-            }),
-        }
-    }
-
-    /// Loads `[agents.*]` profiles from `path`, returning built-in defaults on `NotFound` and errors on invalid TOML.
-    pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
-        let (registry, _) = Self::load_from_paths(path, None)?;
-        Ok(registry)
-    }
-
     /// Parses and validates `[agents.<id>]` tables from `toml_source`, merging user overrides
     /// and custom profiles over the 8 built-in defaults (`PROG-075`).
     ///
@@ -162,10 +117,17 @@ impl AgentRegistry {
             }
 
             if let Some(after_open) = stripped.strip_prefix('[') {
-                if let Some(array_inner) = after_open
-                    .strip_prefix('[')
-                    .and_then(|rest| rest.strip_suffix("]]"))
-                {
+                if active_agent_id.is_none() && stripped.ends_with(',') {
+                    line_index += 1;
+                    continue;
+                }
+                if let Some(after_double) = after_open.strip_prefix('[') {
+                    let Some(array_inner) = after_double.strip_suffix("]]") else {
+                        return Err(CoreError::InvalidConfig {
+                            key: format!("line {line_number}"),
+                            message: format!("unclosed array table header at line {line_number}"),
+                        });
+                    };
                     let trimmed = array_inner.trim();
                     if is_agents_table_prefix(trimmed) {
                         return Err(CoreError::InvalidConfig {
@@ -359,7 +321,7 @@ impl AgentRegistry {
             profile.build_prompt_args(initial_prompt)
         } else {
             let binary_name = extract_command_basename(agent_id_or_cmd);
-            if INTERACTIVE_FALLBACK_SHELLS
+            if INTERACTIVE_SHELL_COMMANDS
                 .iter()
                 .any(|shell| shell.eq_ignore_ascii_case(binary_name))
             {
@@ -373,16 +335,16 @@ impl AgentRegistry {
 
     /// Returns the deduplicated union of `BASE_SCRUBBED_PARENT_ENV_VARS` and every profile's `scrub_env` entries.
     pub fn all_scrub_env_vars(&self) -> Vec<String> {
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut vars = Vec::new();
         for base in BASE_SCRUBBED_PARENT_ENV_VARS {
-            if seen.insert(base.to_string()) {
+            if seen.insert(base) {
                 vars.push(base.to_string());
             }
         }
         for profile in &self.profiles {
             for env_var in &profile.scrub_env {
-                if seen.insert(env_var.clone()) {
+                if seen.insert(env_var.as_str()) {
                     vars.push(env_var.clone());
                 }
             }
@@ -390,13 +352,13 @@ impl AgentRegistry {
         vars
     }
 
-    /// Returns the deduplicated list of lowercased extra footer telemetry keywords across all profiles.
+    /// Returns the deduplicated list of lowercased footer telemetry keywords across all profiles.
     pub fn all_telemetry_keywords(&self) -> Vec<String> {
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut keywords = Vec::new();
         for profile in &self.profiles {
             for keyword in &profile.telemetry_keywords {
-                if seen.insert(keyword.clone()) {
+                if seen.insert(keyword.as_str()) {
                     keywords.push(keyword.clone());
                 }
             }
@@ -430,7 +392,7 @@ pub fn resolve_default_agent(configured: Option<&str>, installed_on_path: &[&str
 }
 
 /// Returns `true` for a single non-empty executable name or path free of whitespace, ASCII control bytes,
-/// and leading `'-'` option injection (`RULE-027`).
+/// leading `'-'` option injection, and `..` path traversal components (`RULE-027`, `policies/security.md` §5).
 pub fn is_valid_agent_command(command: &str) -> bool {
     !command.is_empty()
         && command.len() <= MAX_AGENT_COMMAND_BYTES
@@ -438,6 +400,9 @@ pub fn is_valid_agent_command(command: &str) -> bool {
         && command
             .bytes()
             .all(|byte| !byte.is_ascii_whitespace() && !byte.is_ascii_control())
+        && !Path::new(command)
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
 }
 
 /// Returns `true` for a valid `[agents.<id>]` identifier (`[A-Za-z0-9._-]`, non-empty, not starting with `'-'`, not `.`/`..`).
@@ -486,9 +451,27 @@ fn extract_command_basename(command: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-/// Returns `true` when `section` names `agents` or a child `agents.*` table.
+/// Splits the leading `agents` table prefix (unquoted or quoted, allowing TOML whitespace around `.`),
+/// returning `Some(Some(remainder))` for `agents.<rest>`, `Some(None)` for bare `agents`, or `None` for foreign tables.
+fn strip_agents_table_prefix(section: &str) -> Option<Option<&str>> {
+    let trimmed = section.trim();
+    for prefix in ["agents", "\"agents\"", "'agents'"] {
+        if let Some(after_prefix) = trimmed.strip_prefix(prefix) {
+            let after_ws = after_prefix.trim_start();
+            if after_ws.is_empty() {
+                return Some(None);
+            }
+            if let Some(after_dot) = after_ws.strip_prefix('.') {
+                return Some(Some(after_dot.trim()));
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when `section` names `agents` or a child `agents.*` table (including quoted or whitespace-padded TOML keys).
 fn is_agents_table_prefix(section: &str) -> bool {
-    section == "agents" || section.starts_with("agents.")
+    strip_agents_table_prefix(section).is_some()
 }
 
 /// Parses an `[agents.<id>]` table header into its normalized lowercase agent ID.
@@ -499,18 +482,17 @@ fn parse_agents_section_header(
     trimmed_section: &str,
     line_number: usize,
 ) -> Result<Option<String>, CoreError> {
-    if trimmed_section == "agents" {
+    let Some(rest) = strip_agents_table_prefix(trimmed_section) else {
+        return Ok(None);
+    };
+    let Some(trimmed_id) = rest else {
         return Err(CoreError::InvalidConfig {
             key: format!("line {line_number}"),
             message: format!(
                 "`[agents]` requires a profile id (`[agents.<id>]`) at line {line_number}"
             ),
         });
-    }
-    let Some(raw_id) = trimmed_section.strip_prefix("agents.") else {
-        return Ok(None);
     };
-    let trimmed_id = raw_id.trim();
     if trimmed_id.is_empty() {
         return Err(CoreError::InvalidConfig {
             key: format!("line {line_number}"),
@@ -593,16 +575,17 @@ impl AgentProfileDraft {
         match key {
             "command" => {
                 let raw_cmd = parse_toml_string(raw_value, &qualified_key, line_number)?;
-                let trimmed = raw_cmd.trim();
-                if !is_valid_agent_command(trimmed) {
+                if raw_cmd.bytes().any(|byte| byte.is_ascii_control())
+                    || !is_valid_agent_command(raw_cmd.trim())
+                {
                     return Err(CoreError::InvalidConfig {
                         key: qualified_key,
                         message: format!(
-                            "command `{trimmed}` must be a non-empty executable name or path without whitespace, control characters, or leading `-` (line {line_number})"
+                            "command `{raw_cmd}` must be a non-empty executable name or path without whitespace, control characters, `..`, or leading `-` (line {line_number})"
                         ),
                     });
                 }
-                self.command = Some(trimmed.to_string());
+                self.command = Some(raw_cmd.trim().to_string());
             }
             "prompt_args" => {
                 let raw_args = parse_toml_string_array(raw_value, &qualified_key, line_number)?;
@@ -620,6 +603,14 @@ impl AgentProfileDraft {
             }
             "skip_permissions_flag" => {
                 let raw_flag = parse_toml_string(raw_value, &qualified_key, line_number)?;
+                if raw_flag.bytes().any(|byte| byte.is_ascii_control()) {
+                    return Err(CoreError::InvalidConfig {
+                        key: qualified_key,
+                        message: format!(
+                            "skip_permissions_flag cannot contain ASCII control characters (line {line_number})"
+                        ),
+                    });
+                }
                 let trimmed = raw_flag.trim();
                 if trimmed.is_empty() {
                     self.skip_permissions_flag = Some(None);
@@ -638,6 +629,14 @@ impl AgentProfileDraft {
                 let raw_vars = parse_toml_string_array(raw_value, &qualified_key, line_number)?;
                 let mut deduped = Vec::with_capacity(raw_vars.len());
                 for var in raw_vars {
+                    if var.bytes().any(|byte| byte.is_ascii_control()) {
+                        return Err(CoreError::InvalidConfig {
+                            key: qualified_key,
+                            message: format!(
+                                "scrub_env entry cannot contain ASCII control characters (line {line_number})"
+                            ),
+                        });
+                    }
                     let trimmed = var.trim();
                     if !is_valid_env_var_name(trimmed) {
                         return Err(CoreError::InvalidConfig {
@@ -657,12 +656,20 @@ impl AgentProfileDraft {
                 let raw_keywords = parse_toml_string_array(raw_value, &qualified_key, line_number)?;
                 let mut deduped = Vec::with_capacity(raw_keywords.len());
                 for keyword in raw_keywords {
-                    let trimmed = keyword.trim();
-                    if trimmed.is_empty() || trimmed.bytes().any(|byte| byte.is_ascii_control()) {
+                    if keyword.bytes().any(|byte| byte.is_ascii_control()) {
                         return Err(CoreError::InvalidConfig {
                             key: qualified_key,
                             message: format!(
-                                "telemetry_keywords entries must be non-empty and free of control characters (line {line_number})"
+                                "telemetry_keywords entries cannot contain ASCII control characters (line {line_number})"
+                            ),
+                        });
+                    }
+                    let trimmed = keyword.trim();
+                    if trimmed.is_empty() {
+                        return Err(CoreError::InvalidConfig {
+                            key: qualified_key,
+                            message: format!(
+                                "telemetry_keywords entries must be non-empty (line {line_number})"
                             ),
                         });
                     }

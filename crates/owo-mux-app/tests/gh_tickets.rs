@@ -500,6 +500,40 @@ fn worktree_dispatch_handles_setup_hook_duplicate_rollback_osc7_and_spawn_comman
     assert!(remote_script.contains("worktree remove --force"));
     assert!(remote_script.contains("branch -D"));
 
+    let custom_empty_registry = owo_mux_core::AgentRegistry::parse_toml(
+        r#"
+[agents.mybot]
+command = "mybot"
+prompt_args = []
+"#,
+    )?;
+    let custom_empty_plan = owo_mux_core::plan_worktree_dispatch_with_registry(
+        &DispatchRequest {
+            ticket: tickets[0].clone(),
+            repo_root: plain_repo.to_string_lossy().into_owned(),
+            host_id: HostId::new("local"),
+            agent_command: "mybot".into(),
+        },
+        &custom_empty_registry,
+        false,
+    )?;
+    assert_eq!(custom_empty_plan.agent_command, "mybot");
+    assert!(custom_empty_plan.agent_args.is_empty());
+
+    let custom_local_spawn =
+        build_dispatch_spawn_command(&custom_empty_plan, &local_host, "/bin/zsh");
+    assert_eq!(custom_local_spawn.program.as_deref(), Some("/bin/zsh"));
+    assert_eq!(custom_local_spawn.args.len(), 3);
+    assert!(custom_local_spawn.args[2].contains("'mybot'"));
+    assert!(!custom_local_spawn.args[2].contains("'mybot' '-l'"));
+
+    let custom_remote_spawn =
+        build_dispatch_spawn_command(&custom_empty_plan, &remote_host, "/bin/zsh");
+    assert_eq!(custom_remote_spawn.program.as_deref(), Some("/bin/zsh"));
+    assert_eq!(custom_remote_spawn.args.len(), 3);
+    assert!(custom_remote_spawn.args[2].contains("'mybot'"));
+    assert!(!custom_remote_spawn.args[2].contains("'mybot' '-l'"));
+
     let _ = fs::remove_dir_all(&sandbox_root);
     Ok(())
 }
