@@ -2,7 +2,18 @@ use std::ops::Range;
 
 use crate::domain::{HostId, SessionId, SessionStatus, TicketId};
 use crate::input::KeyModifiers;
+use crate::session_history::{
+    SessionHistoryEntry, UnattachedPaneItem, format_history_entry_subtitle,
+    format_relative_closed_age, format_unattached_pane_subtitle, history_entry_keywords,
+};
 use crate::theme::ThemePreset;
+
+/// Base `default_priority` offset placing unattached live `tmux` panes after already-open Sessions in `Cmd+K` (10,000 leaves room for any realistic live session count) (`PROG-051`).
+const UNATTACHED_PANE_PRIORITY_OFFSET: u32 = 10_000;
+/// Base `default_priority` offset placing closed Session history items after live panes under `@ Sessions` (20,000 separates live panes from history cleanly) (`PROG-051`).
+const REOPEN_HISTORY_PRIORITY_OFFSET: u32 = 20_000;
+/// Ranking penalty subtracted from `PaletteCategory::History` matches in `Cmd+K` (equals `TITLE_MATCH_BONUS` so generic tokens like `"open"` keep Actions/Sessions/Files above `"Reopen: "` history rows) (`PROG-051`).
+const HISTORY_CATEGORY_SCORE_PENALTY: i64 = TITLE_MATCH_BONUS;
 
 /// Default maximum number of ranked results shown in the Command Palette list (`PROG-051`).
 pub const DEFAULT_MAX_PALETTE_RESULTS: usize = 50;
@@ -460,6 +471,8 @@ pub fn char_indices_to_byte_ranges(text: &str, char_indices: &[usize]) -> Vec<Ra
 pub enum PaletteCategory {
     /// An open local or remote terminal Session.
     Session,
+    /// A recently closed Session persisted in `session-history.json`.
+    History,
     /// A file inside the active Session's local or remote workspace.
     File,
     /// An open GitHub Issue synced into the Tickets Panel.
@@ -475,6 +488,7 @@ impl PaletteCategory {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Session => "Session",
+            Self::History => "History",
             Self::File => "File",
             Self::Ticket => "Ticket",
             Self::Artifact => "Artifact",
@@ -490,6 +504,7 @@ impl PaletteCategory {
             Self::Artifact => 2,
             Self::Ticket => 3,
             Self::File => 4,
+            Self::History => 5,
         }
     }
 }
@@ -504,7 +519,7 @@ pub enum PalettePrefixFilter {
     Commands,
     /// `#` — restrict results to synced Tickets.
     Tickets,
-    /// `@` — restrict results to open Sessions.
+    /// `@` — restrict results to open Sessions, unattached live panes, and closed Session history.
     Sessions,
     /// `/` — restrict results to active workspace Files.
     Files,
@@ -517,7 +532,10 @@ impl PalettePrefixFilter {
             Self::All => true,
             Self::Commands => matches!(category, PaletteCategory::Action),
             Self::Tickets => matches!(category, PaletteCategory::Ticket),
-            Self::Sessions => matches!(category, PaletteCategory::Session),
+            Self::Sessions => matches!(
+                category,
+                PaletteCategory::Session | PaletteCategory::History
+            ),
             Self::Files => matches!(category, PaletteCategory::File),
         }
     }
@@ -578,6 +596,8 @@ pub fn parse_palette_query(raw: &str) -> ParsedPaletteQuery<'_> {
 pub enum PaletteActionKind {
     /// Spawns a new local terminal Session (`Cmd+N`).
     NewSession,
+    /// Opens the searchable Session Tracker & History modal (`Cmd+S`).
+    OpenSessionTracker,
     /// Switches the Left Sessions Sidebar between Expanded and Condensed (`Cmd+\`).
     ToggleSidebar,
     /// Toggles the collapsible right drawer (`Cmd+B`).
@@ -646,6 +666,10 @@ pub enum PaletteItemKind {
         /// Whether this Session is currently active in the center Terminal.
         is_active: bool,
     },
+    /// Attaches a live unattached `tmux` pane without spawning a duplicate Session.
+    AttachUnattachedPane(UnattachedPaneItem),
+    /// Reopens a recently closed Session from `session-history.json` (or re-attaches if its `tmux` pane is live).
+    ReopenSession(SessionHistoryEntry),
     /// Interacts with an indexed file inside the active Session's workspace.
     File {
         /// Host owning the workspace containing this file.
@@ -689,6 +713,59 @@ pub struct PaletteItem {
     pub default_priority: u32,
     /// Action payload executed when this item is selected.
     pub kind: PaletteItemKind,
+}
+
+/// Builds a `Cmd+K` Command Palette item for attaching a live unattached `tmux` pane (`RULE-027`).
+pub fn build_attach_pane_palette_item(index: usize, pane: &UnattachedPaneItem) -> PaletteItem {
+    let subtitle = format_unattached_pane_subtitle(pane);
+    let mut keywords = format!(
+        "attach live tmux pane {} {} {}",
+        pane.host_id, pane.tmux_pane_id, pane.tmux_window_id
+    );
+    if let Some(cmd) = pane.current_command.as_deref() {
+        keywords.push(' ');
+        keywords.push_str(cmd);
+    }
+    PaletteItem {
+        id: format!("attach-pane:{}:{}", pane.host_id, pane.tmux_pane_id),
+        category: PaletteCategory::Session,
+        title: format!("Attach: {}", pane.title),
+        subtitle,
+        keywords,
+        shortcut: None,
+        default_priority: UNATTACHED_PANE_PRIORITY_OFFSET
+            .saturating_add(u32::try_from(index).unwrap_or(u32::MAX)),
+        kind: PaletteItemKind::AttachUnattachedPane(pane.clone()),
+    }
+}
+
+/// Builds a `Cmd+K` Command Palette item for reopening a closed Session from `session-history.json` (`RULE-027`).
+pub fn build_reopen_session_palette_item(
+    index: usize,
+    entry: &SessionHistoryEntry,
+    now_ms: u64,
+) -> PaletteItem {
+    let age = format_relative_closed_age(entry.closed_at_ms, now_ms);
+    let base_sub = format_history_entry_subtitle(entry);
+    let subtitle = format!("{base_sub} · {age}");
+    let keywords = format!(
+        "reopen history closed session {}",
+        history_entry_keywords(entry)
+    );
+    PaletteItem {
+        id: format!(
+            "reopen-history:{index}:{}:{}",
+            entry.host_id, entry.closed_at_ms
+        ),
+        category: PaletteCategory::History,
+        title: format!("Reopen: {}", entry.title),
+        subtitle,
+        keywords,
+        shortcut: None,
+        default_priority: REOPEN_HISTORY_PRIORITY_OFFSET
+            .saturating_add(u32::try_from(index).unwrap_or(u32::MAX)),
+        kind: PaletteItemKind::ReopenSession(entry.clone()),
+    }
 }
 
 /// Ranked Command Palette candidate paired with its score and character highlight indices.
@@ -740,12 +817,25 @@ struct ScoredCandidate {
     subtitle_matched_indices: Vec<usize>,
 }
 
-/// Scores a single `PaletteItem` against pre-lowercased query `tokens`, lazily preparing fields only after zero-alloc subsequence checks succeed.
-fn score_palette_item(
+/// Splits `query` on whitespace and lowercases each token for shared multi-field fuzzy scoring (`RULE-027`).
+pub(crate) fn tokenize_query_lower(query: &str) -> Vec<Vec<char>> {
+    query
+        .split_whitespace()
+        .map(|token| token.chars().map(fold_char_lower).collect())
+        .collect()
+}
+
+/// Scores pre-lowercased query `tokens` against `(title, subtitle, keywords)`, lazily preparing fields only after zero-alloc subsequence checks succeed (`RULE-027`).
+pub(crate) fn score_text_fields(
     tokens: &[Vec<char>],
-    item: &PaletteItem,
-    item_index: usize,
-) -> Option<ScoredCandidate> {
+    title: &str,
+    subtitle: &str,
+    keywords: &str,
+) -> Option<(i64, Vec<usize>, Vec<usize>)> {
+    if tokens.is_empty() {
+        return Some((0, Vec::new(), Vec::new()));
+    }
+
     let mut title_field: Option<PreparedField> = None;
     let mut subtitle_field: Option<PreparedField> = None;
     let mut keyword_field: Option<PreparedField> = None;
@@ -755,8 +845,8 @@ fn score_palette_item(
     let mut subtitle_indices: Vec<usize> = Vec::new();
 
     for token in tokens {
-        if !item.title.is_empty() && is_subsequence_of_str(token, &item.title) {
-            let field = title_field.get_or_insert_with(|| PreparedField::from_str(&item.title));
+        if !title.is_empty() && is_subsequence_of_str(token, title) {
+            let field = title_field.get_or_insert_with(|| PreparedField::from_str(title));
             if let Some((score, indices)) =
                 fuzzy_match_lower_token(token, &field.chars, &field.lower, field.basename_start)
             {
@@ -768,24 +858,24 @@ fn score_palette_item(
             }
         }
 
-        if !item.subtitle.is_empty() && is_subsequence_of_str(token, &item.subtitle) {
-            let field =
-                subtitle_field.get_or_insert_with(|| PreparedField::from_str(&item.subtitle));
+        if !subtitle.is_empty() && is_subsequence_of_str(token, subtitle) {
+            let field = subtitle_field.get_or_insert_with(|| PreparedField::from_str(subtitle));
             if let Some((score, indices)) =
                 fuzzy_match_lower_token(token, &field.chars, &field.lower, field.basename_start)
             {
-                total_score = total_score.saturating_add((score / SUBTITLE_MATCH_DIVISOR).max(1));
+                total_score = total_score
+                    .saturating_add((score / SUBTITLE_MATCH_DIVISOR).max(MIN_POSITIVE_TOKEN_SCORE));
                 subtitle_indices.extend(indices);
                 continue;
             }
         }
 
-        if !item.keywords.is_empty() && is_subsequence_of_str(token, &item.keywords) {
-            let field =
-                keyword_field.get_or_insert_with(|| PreparedField::from_str(&item.keywords));
+        if !keywords.is_empty() && is_subsequence_of_str(token, keywords) {
+            let field = keyword_field.get_or_insert_with(|| PreparedField::from_str(keywords));
             if let Some((score, _)) = fuzzy_match_lower_token(token, &field.chars, &field.lower, 0)
             {
-                total_score = total_score.saturating_add((score / KEYWORD_MATCH_DIVISOR).max(1));
+                total_score = total_score
+                    .saturating_add((score / KEYWORD_MATCH_DIVISOR).max(MIN_POSITIVE_TOKEN_SCORE));
                 continue;
             }
         }
@@ -798,11 +888,28 @@ fn score_palette_item(
     subtitle_indices.sort_unstable();
     subtitle_indices.dedup();
 
+    Some((total_score, title_indices, subtitle_indices))
+}
+
+/// Scores a single `PaletteItem` against pre-lowercased query `tokens`, applying a mild penalty to `History` rows so generic prefixes keep live items on top.
+fn score_palette_item(
+    tokens: &[Vec<char>],
+    item: &PaletteItem,
+    item_index: usize,
+) -> Option<ScoredCandidate> {
+    let (mut score, title_matched_indices, subtitle_matched_indices) =
+        score_text_fields(tokens, &item.title, &item.subtitle, &item.keywords)?;
+    if item.category == PaletteCategory::History {
+        score = score
+            .saturating_sub(HISTORY_CATEGORY_SCORE_PENALTY)
+            .max(MIN_POSITIVE_TOKEN_SCORE);
+    }
+
     Some(ScoredCandidate {
         item_index,
-        score: total_score,
-        title_matched_indices: title_indices,
-        subtitle_matched_indices: subtitle_indices,
+        score,
+        title_matched_indices,
+        subtitle_matched_indices,
     })
 }
 
@@ -820,11 +927,7 @@ pub fn rank_palette_items(
     }
 
     let parsed = parse_palette_query(raw_query);
-    let tokens: Vec<Vec<char>> = parsed
-        .terms
-        .split_whitespace()
-        .map(|token| token.chars().map(fold_char_lower).collect())
-        .collect();
+    let tokens = tokenize_query_lower(parsed.terms);
 
     if tokens.is_empty() {
         let mut default_indices: Vec<usize> = items
@@ -895,7 +998,7 @@ pub fn rank_palette_items(
 /// High-level outcome produced by routing one keyboard event through `PaletteInputState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteKeyAction {
-    /// Close the Command Palette (`Esc` or `Cmd+K`) and restore terminal focus.
+    /// Close the active searchable modal (`Esc`, `Cmd+K` for Command Palette, or `Cmd+S` for Session Tracker) and restore terminal focus.
     Dismiss,
     /// Move selection upward (`Up` or `Ctrl+P`).
     SelectPrev,
@@ -1020,12 +1123,24 @@ impl PaletteInputState {
         modifiers: KeyModifiers,
         result_count: usize,
     ) -> PaletteKeyAction {
+        self.handle_key_with_dismiss_key(key, key_char, modifiers, result_count, "k")
+    }
+
+    /// Routes one keyboard event for a searchable modal whose toggle chord is `Cmd+<dismiss_cmd_key>`, guaranteeing zero leakage to the PTY (`RULE-027`).
+    pub fn handle_key_with_dismiss_key(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        modifiers: KeyModifiers,
+        result_count: usize,
+        dismiss_cmd_key: &str,
+    ) -> PaletteKeyAction {
         if modifiers.platform {
             if !modifiers.control && !modifiers.alt && !modifiers.shift {
                 if key.eq_ignore_ascii_case("q") {
                     return PaletteKeyAction::PassThroughQuit;
                 }
-                if key.eq_ignore_ascii_case("k") {
+                if key.eq_ignore_ascii_case(dismiss_cmd_key) {
                     return PaletteKeyAction::Dismiss;
                 }
                 if key.eq_ignore_ascii_case("c") {

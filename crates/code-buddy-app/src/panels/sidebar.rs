@@ -1575,29 +1575,66 @@ pub(crate) fn render_sidebar_panel(
                         .text_color(rgb(colors.text_secondary))
                         .child(format!("SESSIONS ({})", sessions.len())),
                 )
-                .when(unread_count > 0, |el| {
-                    el.child(
-                        div()
-                            .id("unread-attention-badge")
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(rgb(colors.status_attention))
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(theme::contrasting_foreground_for_bg(
-                                colors.status_attention,
-                            )))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|shell, _, window, cx| {
-                                    shell.jump_next_attention_session(window, cx);
-                                }),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(unread_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .id("unread-attention-badge")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(rgb(colors.status_attention))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(theme::contrasting_foreground_for_bg(
+                                        colors.status_attention,
+                                    )))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|shell, _, window, cx| {
+                                            shell.jump_next_attention_session(window, cx);
+                                        }),
+                                    )
+                                    .child(format_unread_attention_label(unread_count)),
                             )
-                            .child(format_unread_attention_label(unread_count)),
-                    )
-                }),
+                        })
+                        .child(
+                            div()
+                                .id("sidebar-session-tracker-button")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(rgb(colors.bg_surface))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle))
+                                .hover(|style| {
+                                    style
+                                        .bg(rgb(colors.bg_surface_hover))
+                                        .border_color(rgb(colors.border_accent))
+                                        .text_color(rgb(colors.text_primary))
+                                })
+                                .tooltip(simple_tooltip_builder(
+                                    "Session Tracker & History (⌘S)",
+                                    colors,
+                                ))
+                                .text_xs()
+                                .text_color(rgb(colors.text_secondary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.toggle_session_tracker(window, cx);
+                                    }),
+                                )
+                                .child("History"),
+                        ),
+                ),
         )
         .child(session_list)
         .child(render_shortcut_strip(colors, cx))

@@ -1,8 +1,10 @@
 use code_buddy_core::{
-    DEFAULT_MAX_PALETTE_RESULTS, HostId, KeyModifiers, MAX_PALETTE_QUERY_CHARS, PaletteActionKind,
-    PaletteArtifactAction, PaletteCategory, PaletteInputState, PaletteItem, PaletteItemKind,
-    PaletteKeyAction, PalettePrefixFilter, SessionId, SessionStatus, ThemePreset, TicketId,
-    char_indices_to_byte_ranges, fuzzy_match, parse_palette_query, rank_palette_items,
+    BuddySpecies, DEFAULT_MAX_PALETTE_RESULTS, HostId, KeyModifiers, MAX_PALETTE_QUERY_CHARS,
+    PaletteActionKind, PaletteArtifactAction, PaletteCategory, PaletteInputState, PaletteItem,
+    PaletteItemKind, PaletteKeyAction, PalettePrefixFilter, SessionHistoryEntry, SessionId,
+    SessionStatus, ThemePreset, TicketId, UnattachedPaneItem, build_attach_pane_palette_item,
+    build_reopen_session_palette_item, char_indices_to_byte_ranges, fuzzy_match,
+    parse_palette_query, rank_palette_items,
 };
 
 fn plain_mods() -> KeyModifiers {
@@ -503,4 +505,115 @@ fn palette_input_state_routes_navigation_editing_actions_and_prevents_pty_leakag
     let huge = "x".repeat(MAX_PALETTE_QUERY_CHARS + 50);
     state.paste(&huge);
     assert_eq!(state.query().chars().count(), MAX_PALETTE_QUERY_CHARS);
+}
+
+#[test]
+fn palette_surfaces_reopen_history_and_attach_unattached_panes_in_search_and_sessions_prefix() {
+    let mut items = sample_palette_items();
+    let unattached = UnattachedPaneItem {
+        host_id: HostId::new("mini"),
+        tmux_pane_id: "%12".into(),
+        tmux_window_id: "@4".into(),
+        title: "cargo-bench".into(),
+        working_directory: Some("/Volumes/Tabletop/Office/code-buddy".into()),
+        current_command: Some("cargo".into()),
+    };
+    let closed_entry = SessionHistoryEntry {
+        title: "Auth refactor".into(),
+        host_id: HostId::new("mini"),
+        working_directory: Some("/Volumes/Tabletop/Office/auth-service".into()),
+        tmux_pane_id: Some("%8".into()),
+        buddy_species: Some(BuddySpecies::Cake),
+        buddy_icon: None,
+        linked_ticket_id: None,
+        closed_at_ms: 1_700_000_000_000,
+    };
+    let attach_item = build_attach_pane_palette_item(0, &unattached);
+    let reopen_item = build_reopen_session_palette_item(0, &closed_entry, 1_700_000_120_000);
+    let tracker_action = PaletteItem {
+        id: "action:session-tracker".into(),
+        category: PaletteCategory::Action,
+        title: "Session Tracker / History".into(),
+        subtitle: "Browse and reopen closed or unattached Sessions".into(),
+        keywords: "history reopen attach tracker".into(),
+        shortcut: Some("⌘S"),
+        default_priority: 1,
+        kind: PaletteItemKind::Action(PaletteActionKind::OpenSessionTracker),
+    };
+
+    assert_eq!(attach_item.title, "Attach: cargo-bench");
+    assert_eq!(attach_item.category, PaletteCategory::Session);
+    assert_eq!(reopen_item.title, "Reopen: Auth refactor");
+    assert_eq!(reopen_item.category, PaletteCategory::History);
+
+    items.push(attach_item);
+    items.push(reopen_item);
+    items.push(tracker_action);
+
+    let empty = rank_palette_items("", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert!(
+        !empty
+            .iter()
+            .any(|entry| entry.item.category == PaletteCategory::History),
+        "empty default Cmd+K view should not flood with History entries"
+    );
+    assert!(
+        empty
+            .iter()
+            .any(|entry| matches!(entry.item.kind, PaletteItemKind::AttachUnattachedPane(_))),
+        "live unattached panes should remain discoverable under default Sessions"
+    );
+
+    let open_hits = rank_palette_items("open", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert!(!open_hits.is_empty());
+    assert_ne!(
+        open_hits[0].item.category,
+        PaletteCategory::History,
+        "generic `open` query must rank live Actions/Artifacts ahead of `Reopen:` history entries"
+    );
+
+    let reopen_hits = rank_palette_items("reopen auth", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert!(!reopen_hits.is_empty());
+    assert!(matches!(
+        &reopen_hits[0].item.kind,
+        PaletteItemKind::ReopenSession(entry) if entry.title == "Auth refactor"
+    ));
+
+    let attach_hits = rank_palette_items("attach bench", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert!(!attach_hits.is_empty());
+    assert!(matches!(
+        &attach_hits[0].item.kind,
+        PaletteItemKind::AttachUnattachedPane(pane) if pane.tmux_pane_id == "%12"
+    ));
+
+    let sessions_prefix = rank_palette_items("@", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    assert!(
+        sessions_prefix
+            .iter()
+            .any(|entry| matches!(entry.item.kind, PaletteItemKind::ReopenSession(_))),
+        "@ Sessions filter should include previous closed sessions"
+    );
+    assert!(
+        sessions_prefix
+            .iter()
+            .any(|entry| matches!(entry.item.kind, PaletteItemKind::AttachUnattachedPane(_))),
+        "@ Sessions filter should include unattached live panes"
+    );
+}
+
+#[test]
+fn palette_input_state_supports_custom_cmd_s_dismiss_key_for_session_tracker() {
+    let mut state = PaletteInputState::new();
+    assert_eq!(
+        state.handle_key_with_dismiss_key("s", Some("s"), cmd_mods(), 3, "s"),
+        PaletteKeyAction::Dismiss
+    );
+    assert_eq!(
+        state.handle_key_with_dismiss_key("k", Some("k"), cmd_mods(), 3, "s"),
+        PaletteKeyAction::Consumed
+    );
+    assert_eq!(
+        state.handle_key_with_dismiss_key("escape", None, plain_mods(), 3, "s"),
+        PaletteKeyAction::Dismiss
+    );
 }

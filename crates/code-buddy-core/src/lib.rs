@@ -19,6 +19,7 @@ mod prompt_edit;
 mod runtime;
 mod selection;
 mod session_backend;
+mod session_history;
 mod session_persistence;
 mod settings;
 mod simd;
@@ -135,7 +136,8 @@ pub use palette::{
     DEFAULT_MAX_PALETTE_RESULTS, FuzzyMatch, MAX_PALETTE_QUERY_CHARS, PaletteActionKind,
     PaletteArtifactAction, PaletteCategory, PaletteInputState, PaletteItem, PaletteItemKind,
     PaletteKeyAction, PalettePrefixFilter, ParsedPaletteQuery, RankedPaletteItem,
-    char_indices_to_byte_ranges, fuzzy_match, parse_palette_query, rank_palette_items,
+    build_attach_pane_palette_item, build_reopen_session_palette_item, char_indices_to_byte_ranges,
+    fuzzy_match, parse_palette_query, rank_palette_items,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use power::SimPowerAssertion;
@@ -167,6 +169,15 @@ pub use session_backend::SimSessionBackend;
 pub use session_backend::{
     SessionBackend, SessionOutputEvent, SessionProcessLiveness, SessionSpawnConfig,
     compute_redraw_bounce_size,
+};
+pub use session_history::{
+    DEFAULT_SESSION_HISTORY_RELATIVE_PATH, MAX_SESSION_HISTORY_ENTRIES, RankedSessionTrackerItem,
+    SESSION_HISTORY_SCHEMA_VERSION, SessionHistory, SessionHistoryEntry, SessionHistoryError,
+    SessionTrackerItem, SessionTrackerSection, UnattachedPaneItem,
+    capture_closed_session_history_entry, default_session_history_path,
+    format_history_entry_subtitle, format_relative_closed_age, format_unattached_pane_subtitle,
+    load_session_history, parse_session_history, rank_session_tracker_items,
+    save_session_history_atomic, serialize_session_history,
 };
 pub use session_persistence::{
     DEFAULT_SESSIONS_STATE_RELATIVE_PATH, PersistedSession, PersistedSessionsState,
