@@ -320,6 +320,15 @@ where
         close_result
     }
 
+    /// Moves `session_id` to `target_index` (clamped to the last valid slot) in Sidebar display order without changing active focus.
+    pub fn reorder_session(
+        &mut self,
+        session_id: SessionId,
+        target_index: usize,
+    ) -> Result<bool, CoreError> {
+        self.controller.reorder_session(session_id, target_index)
+    }
+
     /// Focuses the given Session and emits DECSET 1004 focus transitions where enabled.
     pub fn focus_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
         self.controller.focus_session(session_id)?;

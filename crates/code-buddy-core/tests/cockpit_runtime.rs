@@ -824,6 +824,37 @@ fn set_timestamp_ms_anchors_user_input_and_scrolled_up_telemetry_skips_timer_dea
 }
 
 #[test]
+fn runtime_reorder_session_updates_display_and_cycle_order() -> Result<(), CoreError> {
+    let mut runtime = build_sim_runtime()?;
+    let s1 = runtime.spawn_local_session("Alpha".into(), None)?;
+    let s2 = runtime.spawn_local_session("Beta".into(), None)?;
+    let s3 = runtime.spawn_local_session("Gamma".into(), None)?;
+    assert_eq!(runtime.controller().active_session_id(), Some(s3));
+
+    assert!(runtime.reorder_session(s3, 0)?);
+    assert!(!runtime.reorder_session(s3, 0)?);
+    assert_eq!(
+        runtime
+            .controller()
+            .sessions()
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>(),
+        vec![s3, s1, s2]
+    );
+    assert_eq!(runtime.focus_next_session(), Some(s1));
+    assert_eq!(runtime.focus_next_session(), Some(s2));
+    assert_eq!(runtime.focus_previous_session(), Some(s1));
+
+    let missing = SessionId::new(777);
+    assert_eq!(
+        runtime.reorder_session(missing, 1),
+        Err(CoreError::UnknownSession(missing))
+    );
+    Ok(())
+}
+
+#[test]
 fn compute_redraw_bounce_size_handles_standard_and_ultra_narrow_terminals_safely()
 -> Result<(), CoreError> {
     let standard = TerminalSize::new(100, 32, 8, 19)?;

@@ -596,3 +596,178 @@ fn capture_and_restore_never_auto_pins_default_fitness_frenzy_sessions_on_relaun
     );
     Ok(())
 }
+
+#[test]
+fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_custom_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::HashMap;
+
+    use code_buddy_core::{
+        capture_persisted_sessions_preserving_order, persisted_adoption_target_index,
+    };
+
+    let mut runtime = build_sim_runtime()?;
+    let buddies = BuddyStateController::new();
+    let mbp = HostId::new("mbp");
+    let mini_id = HostId::new("mini");
+
+    let pending_mini_top = PersistedSession {
+        host_id: mini_id.clone(),
+        title: "Mini Top".into(),
+        working_directory: Some("/Volumes/Tabletop".into()),
+        linked_ticket_id: None,
+        buddy_species: None,
+        buddy_icon: None,
+        buddy_note: None,
+        active: true,
+        tmux_pane_id: Some("%5".into()),
+    };
+    let pending_mini_mid = PersistedSession {
+        host_id: mini_id.clone(),
+        title: "Mini Mid".into(),
+        working_directory: None,
+        linked_ticket_id: None,
+        buddy_species: None,
+        buddy_icon: None,
+        buddy_note: None,
+        active: false,
+        tmux_pane_id: Some("%2".into()),
+    };
+
+    let mbp_slot1 = runtime.adopt_session(&mbp, "Local Slot 1".into(), None)?;
+    let mbp_slot3 = runtime.adopt_session(&mbp, "Local Slot 3".into(), None)?;
+    let mut live_saved_slots = HashMap::from([(mbp_slot1, 1usize), (mbp_slot3, 3usize)]);
+
+    let partial_snapshot = capture_persisted_sessions_preserving_order(
+        runtime.controller(),
+        &buddies,
+        &[
+            (0usize, pending_mini_top.clone()),
+            (2usize, pending_mini_mid.clone()),
+        ],
+        &live_saved_slots,
+        |id| {
+            if id == mbp_slot1 {
+                Some("%1".into())
+            } else if id == mbp_slot3 {
+                Some("%0".into())
+            } else {
+                None
+            }
+        },
+    );
+    let partial_titles: Vec<&str> = partial_snapshot
+        .sessions
+        .iter()
+        .map(|entry| entry.title.as_str())
+        .collect();
+    assert_eq!(
+        partial_titles,
+        vec!["Mini Top", "Local Slot 1", "Mini Mid", "Local Slot 3"]
+    );
+    let active_flags: Vec<bool> = partial_snapshot
+        .sessions
+        .iter()
+        .map(|entry| entry.active)
+        .collect();
+    assert_eq!(active_flags, vec![false, true, false, false]);
+
+    let mini_slot0 = runtime.adopt_session(&mini_id, "Mini Top".into(), None)?;
+    let target0 = persisted_adoption_target_index(
+        runtime.controller().sessions(),
+        mini_slot0,
+        0,
+        &live_saved_slots,
+    );
+    assert_eq!(target0, Some(0));
+    if let Some(target_idx) = target0 {
+        runtime.reorder_session(mini_slot0, target_idx)?;
+    }
+    live_saved_slots.insert(mini_slot0, 0);
+
+    let mini_slot2 = runtime.adopt_session(&mini_id, "Mini Mid".into(), None)?;
+    let target2 = persisted_adoption_target_index(
+        runtime.controller().sessions(),
+        mini_slot2,
+        2,
+        &live_saved_slots,
+    );
+    assert_eq!(target2, Some(2));
+    if let Some(target_idx) = target2 {
+        runtime.reorder_session(mini_slot2, target_idx)?;
+    }
+    live_saved_slots.insert(mini_slot2, 2);
+
+    let unsaved_new = runtime.adopt_session(&mini_id, "Brand New".into(), None)?;
+
+    let live_ids: Vec<_> = runtime
+        .controller()
+        .sessions()
+        .iter()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(
+        live_ids,
+        vec![mini_slot0, mbp_slot1, mini_slot2, mbp_slot3, unsaved_new]
+    );
+
+    let late_saved = runtime.adopt_session(&mini_id, "Late Saved Slot 4".into(), None)?;
+    let target4 = persisted_adoption_target_index(
+        runtime.controller().sessions(),
+        late_saved,
+        4,
+        &live_saved_slots,
+    );
+    assert_eq!(target4, Some(4));
+    if let Some(target_idx) = target4 {
+        runtime.reorder_session(late_saved, target_idx)?;
+    }
+    live_saved_slots.insert(late_saved, 4);
+    assert_eq!(
+        runtime
+            .controller()
+            .sessions()
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>(),
+        vec![
+            mini_slot0,
+            mbp_slot1,
+            mini_slot2,
+            mbp_slot3,
+            late_saved,
+            unsaved_new,
+        ]
+    );
+
+    runtime.reorder_session(mbp_slot3, 0)?;
+    let manual_snapshot = capture_persisted_sessions_preserving_order(
+        runtime.controller(),
+        &buddies,
+        &[(
+            0usize,
+            PersistedSession {
+                host_id: mini_id,
+                title: "Offline Pending".into(),
+                working_directory: None,
+                linked_ticket_id: None,
+                buddy_species: None,
+                buddy_icon: None,
+                buddy_note: None,
+                active: false,
+                tmux_pane_id: Some("%99".into()),
+            },
+        )],
+        &HashMap::new(),
+        |_| None,
+    );
+    assert_eq!(manual_snapshot.sessions[0].title, "Local Slot 3");
+    assert_eq!(
+        manual_snapshot
+            .sessions
+            .last()
+            .map(|entry| entry.title.as_str()),
+        Some("Offline Pending")
+    );
+    Ok(())
+}
