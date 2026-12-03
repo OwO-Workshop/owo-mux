@@ -3615,6 +3615,18 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
             .and_then(JsonValue::as_i64),
         Some(JSONRPC_INVALID_PARAMS)
     );
+    let unchanged_after_bad = extract_tool_payload(&call_tool(
+        &mut server,
+        1192,
+        "get_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        unchanged_after_bad
+            .get("confirm_close_session")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
 
     let mut deny_skip_args = BTreeMap::new();
     deny_skip_args.insert("dangerously_skip_permissions".into(), JsonValue::Bool(true));
@@ -3708,7 +3720,7 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
     let mut close_args = BTreeMap::new();
     close_args.insert(
         "session_id".into(),
-        JsonValue::Integer(created_id.raw() as i64),
+        JsonValue::Integer(i64::try_from(created_id.raw())?),
     );
     let closed_directly = extract_tool_payload(&call_tool(
         &mut orchestrate_server,

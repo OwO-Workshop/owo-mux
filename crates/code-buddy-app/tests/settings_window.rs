@@ -1,8 +1,8 @@
 use code_buddy_app::settings_window::{
     ATTENTION_COLOR_SWATCHES, AddRemoteHostField, AddRemoteHostFormState,
-    CONFIRM_CLOSE_SESSION_LABEL, SETTINGS_PREVIEW_MAX_ICONS, SETTINGS_WINDOW_HEIGHT_PX,
-    SETTINGS_WINDOW_WIDTH_PX, SettingsSnapshot, SettingsWindowKeyAction,
-    apply_startup_app_settings, pack_preview_strip, resolve_settings_window_key,
+    SETTINGS_PREVIEW_MAX_ICONS, SETTINGS_WINDOW_HEIGHT_PX, SETTINGS_WINDOW_WIDTH_PX,
+    SettingsWindowKeyAction, apply_startup_app_settings, pack_preview_strip,
+    resolve_settings_window_key,
 };
 use code_buddy_app::{APP_DISPLAY_NAME, SETTINGS_WINDOW_TITLE, build_app_menus};
 use code_buddy_core::{
@@ -320,27 +320,4 @@ fn add_remote_host_form_state_edits_cycles_fields_and_builds_validated_config() 
     assert!(minimal.build_remote_host_config().is_err());
 
     Ok(())
-}
-
-#[test]
-fn settings_snapshot_exposes_confirm_close_session_toggle_metadata() {
-    assert_eq!(
-        CONFIRM_CLOSE_SESSION_LABEL,
-        "Confirm before closing a Session"
-    );
-    let defaults = AppSettings::default();
-    let snapshot = SettingsSnapshot {
-        icon_pack: defaults.icon_pack,
-        theme_preset: defaults.theme_preset,
-        attention_color: defaults.attention_color,
-        theme_colors: ThemeColors::from_preset(defaults.theme_preset),
-        show_inline_buddies: defaults.show_inline_buddies,
-        default_sidebar_mode: defaults.default_sidebar_mode,
-        terminal_font_size_px: defaults.terminal_font_size_px,
-        dangerously_skip_permissions: defaults.dangerously_skip_permissions,
-        confirm_close_session: defaults.confirm_close_session,
-        session_override_count: 0,
-        hosts: Vec::new(),
-    };
-    assert!(snapshot.confirm_close_session);
 }

@@ -38,8 +38,6 @@ const SETTINGS_THEME_SWATCH_SIDEBAR_PX: f32 = 14.0;
 const SETTINGS_THEME_SWATCH_DOT_PX: f32 = 6.0;
 /// Diameter in logical pixels of each circular Needs-Attention color swatch button in Settings (18 px is easy to click while keeping all swatches on one compact row).
 const SETTINGS_ATTENTION_SWATCH_PX: f32 = 18.0;
-/// Human-readable label for the interactive Session close confirmation toggle in the Settings `INTERFACE` section.
-pub const CONFIRM_CLOSE_SESSION_LABEL: &str = "Confirm before closing a Session";
 
 /// Curated Needs-Attention border highlight swatch offered inside the Settings window (`RULE-027`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1408,7 +1406,7 @@ impl SettingsWindow {
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(colors.text_primary))
-                                            .child(CONFIRM_CLOSE_SESSION_LABEL),
+                                            .child("Confirm before closing a Session"),
                                     )
                                     .child(
                                         div()

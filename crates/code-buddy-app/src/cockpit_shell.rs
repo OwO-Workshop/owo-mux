@@ -136,11 +136,11 @@ const MAX_MOUSE_WHEEL_STEPS_PER_EVENT: usize = 20;
 const INITIAL_SESSION_LABEL_NUMBER: u64 = 2;
 /// Semi-transparent dark scrim behind the centered Session close confirmation modal (`~47%` alpha black, matching the Command Palette backdrop).
 const CLOSE_CONFIRM_BACKDROP_RGBA: u32 = 0x0000_0078;
-/// Maximum logical width in pixels of the centered Session close confirmation card.
+/// Maximum logical width in pixels of the centered Session close confirmation card (400 px comfortably fits a Session title, Host badge, and two action buttons on one row).
 const CLOSE_CONFIRM_MAX_WIDTH_PX: f32 = 400.0;
-/// Minimum horizontal viewport margin in logical pixels preserved on each side of the close confirmation card.
+/// Minimum horizontal viewport margin in logical pixels preserved on each side of the close confirmation card (24 px matches standard modal edge breathing room).
 const CLOSE_CONFIRM_EDGE_MARGIN_PX: f32 = 24.0;
-/// Floor width in logical pixels for the close confirmation card on narrow windows.
+/// Floor width in logical pixels for the close confirmation card on narrow windows (240 px keeps the headline and wrapped footer controls readable without clipping).
 const CLOSE_CONFIRM_MIN_WIDTH_PX: f32 = 240.0;
 /// Starting monotonic sequence counter used to generate collision-free remote file-drop directory IDs.
 const INITIAL_FILE_DROP_SEQUENCE: u64 = 1;
@@ -3037,29 +3037,24 @@ impl CockpitShell {
             self.artifact_panel.invalidate_bounds();
         }
         self.close_confirm_modal = Some(modal);
+        self.pending_terminal_focus = true;
         self.sync_modal_webview_occlusion();
         self.reschedule_deadline_timer(cx);
         cx.notify();
     }
 
     /// Dismisses the active Session close confirmation modal without closing the target Session.
-    fn cancel_close_session_confirm(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
+    fn cancel_close_session_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_confirm_modal.take().is_some() {
             self.sync_modal_webview_occlusion();
             self.reschedule_deadline_timer(cx);
-            if let Some(window) = window {
-                self.focus_handle.focus(window);
-            }
+            self.focus_handle.focus(window);
             cx.notify();
         }
     }
 
     /// Confirms the active Session close modal, closing the target Session and restoring modal occlusion and focus.
-    fn confirm_close_session_modal(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+    fn confirm_close_session_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(modal) = self.close_confirm_modal.take() else {
             return;
         };
@@ -3073,9 +3068,7 @@ impl CockpitShell {
             let _ = self.close_session_inner(modal.session_id, cx);
         }
         self.reschedule_deadline_timer(cx);
-        if let Some(window) = window {
-            self.focus_handle.focus(window);
-        }
+        self.focus_handle.focus(window);
         cx.notify();
     }
 
@@ -5806,9 +5799,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) -> bool {
         let closed_menu = self.terminal_selection.dismiss_context_menu();
-        if self.command_palette.is_some()
-            || self.kanban_modal.is_visible()
-            || self.ticket_detail_modal.is_visible()
+        if self.has_open_modal_overlay()
             || self.ambient_sliver.is_picker_open()
             || self.sidebar_context_menu.is_some()
             || self.buddy_picker.is_some()
@@ -7763,7 +7754,7 @@ impl CockpitShell {
                 .session(modal.session_id)
                 .is_none()
         {
-            self.cancel_close_session_confirm(Some(window), cx);
+            self.cancel_close_session_confirm(window, cx);
             return;
         }
         let modifiers = to_key_modifiers(event.keystroke.modifiers);
@@ -7775,11 +7766,11 @@ impl CockpitShell {
             }
             CloseSessionConfirmKeyAction::Cancel => {
                 cx.stop_propagation();
-                self.cancel_close_session_confirm(Some(window), cx);
+                self.cancel_close_session_confirm(window, cx);
             }
             CloseSessionConfirmKeyAction::Confirm => {
                 cx.stop_propagation();
-                self.confirm_close_session_modal(Some(window), cx);
+                self.confirm_close_session_modal(window, cx);
             }
         }
     }
@@ -7821,6 +7812,9 @@ impl CockpitShell {
 
     /// Toggles the Tickets Kanban board modal open or smoothly zooms it back down into the Tickets drawer.
     pub(crate) fn toggle_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_confirm_modal.is_some() {
+            return;
+        }
         if self.kanban_modal.is_interactive() {
             self.close_tickets_kanban(window, cx);
         } else {
@@ -8032,6 +8026,9 @@ impl CockpitShell {
 
     /// Opens the Cmd+K Command Palette if closed, or dismisses it cleanly and restores terminal focus if open.
     pub(crate) fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_confirm_modal.is_some() {
+            return;
+        }
         if self.command_palette.is_some() {
             self.close_command_palette(window, cx);
         } else {
@@ -9065,6 +9062,7 @@ impl Render for CockpitShell {
                 .is_none()
         {
             self.close_confirm_modal = None;
+            modal_finished_closing = true;
         }
         self.sync_modal_webview_occlusion();
         if modal_finished_closing {
@@ -9902,22 +9900,6 @@ fn resolve_close_session_confirm_key(
     CloseSessionConfirmKeyAction::Consume
 }
 
-/// Applies a resolved key action to `pending`, returning `Some(SessionId)` only when confirmed.
-#[cfg(test)]
-fn apply_close_session_confirm_action(
-    pending: &mut Option<CloseSessionConfirmModal>,
-    action: CloseSessionConfirmKeyAction,
-) -> Option<SessionId> {
-    match action {
-        CloseSessionConfirmKeyAction::Confirm => pending.take().map(|modal| modal.session_id),
-        CloseSessionConfirmKeyAction::Cancel => {
-            *pending = None;
-            None
-        }
-        CloseSessionConfirmKeyAction::Consume | CloseSessionConfirmKeyAction::PassThrough => None,
-    }
-}
-
 /// Clears `pending` if it targets `closed_session_id`, returning `true` when a modal was dismissed.
 fn clear_close_confirm_for_session(
     pending: &mut Option<CloseSessionConfirmModal>,
@@ -9963,11 +9945,15 @@ fn render_close_session_confirm_modal(
         })
         .child(
             div()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap_1p5()
                 .child(
                     div()
+                        .min_w_0()
+                        .overflow_hidden()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(colors.text_primary))
@@ -9983,6 +9969,7 @@ fn render_close_session_confirm_modal(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_2()
@@ -9995,12 +9982,14 @@ fn render_close_session_confirm_modal(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .gap_2()
                         .child(
                             div()
                                 .id("close-session-confirm-cancel")
+                                .flex_shrink_0()
                                 .px_3()
                                 .py_1p5()
                                 .rounded_md()
@@ -10016,7 +10005,7 @@ fn render_close_session_confirm_modal(
                                     MouseButton::Left,
                                     cx.listener(|shell, _, window, cx| {
                                         cx.stop_propagation();
-                                        shell.cancel_close_session_confirm(Some(window), cx);
+                                        shell.cancel_close_session_confirm(window, cx);
                                     }),
                                 )
                                 .child("Cancel"),
@@ -10024,6 +10013,7 @@ fn render_close_session_confirm_modal(
                         .child(
                             div()
                                 .id("close-session-confirm-submit")
+                                .flex_shrink_0()
                                 .px_3()
                                 .py_1p5()
                                 .rounded_md()
@@ -10039,7 +10029,7 @@ fn render_close_session_confirm_modal(
                                     MouseButton::Left,
                                     cx.listener(|shell, _, window, cx| {
                                         cx.stop_propagation();
-                                        shell.confirm_close_session_modal(Some(window), cx);
+                                        shell.confirm_close_session_modal(window, cx);
                                     }),
                                 )
                                 .child("Close Session"),
@@ -10060,14 +10050,14 @@ fn render_close_session_confirm_modal(
             MouseButton::Left,
             cx.listener(|shell, _, window, cx| {
                 cx.stop_propagation();
-                shell.cancel_close_session_confirm(Some(window), cx);
+                shell.cancel_close_session_confirm(window, cx);
             }),
         )
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(|shell, _, window, cx| {
                 cx.stop_propagation();
-                shell.cancel_close_session_confirm(Some(window), cx);
+                shell.cancel_close_session_confirm(window, cx);
             }),
         )
         .child(modal_card)
@@ -12459,9 +12449,6 @@ mod tests {
             InteractiveCloseDecision::IgnoreMissing
         );
 
-        let mut pending = Some(modal.clone());
-        assert_eq!(pending.as_ref(), Some(&modal));
-
         let plain = key_modifiers(false, false, false, false);
         let cmd_only = key_modifiers(true, false, false, false);
         let shift_only = key_modifiers(false, false, false, true);
@@ -12504,30 +12491,7 @@ mod tests {
             );
         }
 
-        assert_eq!(
-            apply_close_session_confirm_action(&mut pending, CloseSessionConfirmKeyAction::Consume),
-            None
-        );
-        assert!(pending.is_some());
-
-        assert_eq!(
-            apply_close_session_confirm_action(&mut pending, CloseSessionConfirmKeyAction::Cancel),
-            None
-        );
-        assert!(pending.is_none());
-
-        pending = Some(modal);
-        assert_eq!(
-            apply_close_session_confirm_action(&mut pending, CloseSessionConfirmKeyAction::Confirm),
-            Some(target_id)
-        );
-        assert!(pending.is_none());
-
-        let mut stale_pending = Some(CloseSessionConfirmModal::new(
-            target_id,
-            "Code Buddy",
-            "mini",
-        ));
+        let mut stale_pending = Some(modal);
         assert!(!clear_close_confirm_for_session(
             &mut stale_pending,
             SessionId::new(99)
