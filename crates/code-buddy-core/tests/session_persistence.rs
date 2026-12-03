@@ -1,5 +1,6 @@
 #![cfg(feature = "sim")]
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,9 +9,11 @@ use code_buddy_core::{
     BuddyIconId, BuddySpecies, BuddyStateController, CockpitRuntime, CoreError, Host, HostId,
     IconPackId, PersistedSession, PersistedSessionsState, SessionId, SessionPersistenceError,
     SidebarMode, SimSessionBackend, SimTerminalBackend, StandardBuddy, TerminalSize, TicketId,
-    apply_restored_session_metadata, capture_persisted_sessions, default_sessions_state_path,
-    load_sessions_state, parse_sessions_state, resolve_restored_working_directory,
-    save_sessions_state_atomic, serialize_sessions_state, take_matching_persisted_remote,
+    apply_restored_session_metadata, capture_persisted_sessions, clear_dismissed_remote_pane,
+    default_sessions_state_path, is_remote_pane_dismissed, load_sessions_state,
+    parse_sessions_state, record_dismissed_remote_pane, resolve_restored_working_directory,
+    save_sessions_state_atomic, serialize_sessions_state, should_auto_adopt_discovered_remote_pane,
+    take_matching_persisted_remote,
 };
 
 /// Monotonic counter isolating per-test temporary directories across parallel test threads.
@@ -102,6 +105,10 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
             },
         ],
         sidebar_mode: SidebarMode::Condensed,
+        dismissed_remote_panes: BTreeMap::from([(
+            HostId::new("mini"),
+            BTreeSet::from(["%12".to_string(), "%9".to_string()]),
+        )]),
     };
 
     let json = serialize_sessions_state(&state);
@@ -131,6 +138,7 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             tmux_pane_id: None,
         }],
         sidebar_mode: SidebarMode::Expanded,
+        dismissed_remote_panes: BTreeMap::new(),
     };
     save_sessions_state_atomic(&nested_path, &first_state)?;
     assert_eq!(load_sessions_state(&nested_path)?, Some(first_state));
@@ -148,6 +156,10 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             tmux_pane_id: None,
         }],
         sidebar_mode: SidebarMode::Condensed,
+        dismissed_remote_panes: BTreeMap::from([(
+            HostId::new("mini"),
+            BTreeSet::from(["%12".to_string(), "%9".to_string()]),
+        )]),
     };
     save_sessions_state_atomic(&nested_path, &second_state)?;
     assert_eq!(load_sessions_state(&nested_path)?, Some(second_state));
@@ -776,4 +788,150 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         Some("Offline Pending")
     );
     Ok(())
+}
+
+#[test]
+fn dismissed_remote_panes_parse_compat_validation_and_mutation_helpers()
+-> Result<(), SessionPersistenceError> {
+    let legacy_without_field = parse_sessions_state(r#"{"version":1,"sessions":[]}"#)?;
+    assert!(legacy_without_field.dismissed_remote_panes.is_empty());
+
+    let explicit_null = parse_sessions_state(
+        r#"{"version":1,"sessions":[],"dismissed_remote_panes":null}"#,
+    )?;
+    assert!(explicit_null.dismissed_remote_panes.is_empty());
+
+    let parsed = parse_sessions_state(
+        r#"{"version":1,"sessions":[],"dismissed_remote_panes":{" mini ":[" %1 ","%2","%1","  "],"empty":[]}}"#,
+    )?;
+    assert_eq!(parsed.dismissed_remote_panes.len(), 1);
+    assert_eq!(
+        parsed.dismissed_remote_panes.get(&HostId::new("mini")),
+        Some(&BTreeSet::from(["%1".to_string(), "%2".to_string()]))
+    );
+
+    let encoded = serialize_sessions_state(&parsed);
+    assert!(encoded.contains("\"dismissed_remote_panes\""));
+    assert_eq!(parse_sessions_state(&encoded)?, parsed);
+
+    let empty_encoded = serialize_sessions_state(&PersistedSessionsState::default());
+    assert!(!empty_encoded.contains("\"dismissed_remote_panes\""));
+
+    assert_eq!(
+        parse_sessions_state(r#"{"version":1,"sessions":[],"dismissed_remote_panes":[]}"#),
+        Err(SessionPersistenceError::Parse(
+            "dismissed_remote_panes must be an object or null".into()
+        ))
+    );
+    assert_eq!(
+        parse_sessions_state(r#"{"version":1,"sessions":[],"dismissed_remote_panes":{"  ":["%1"]}}"#),
+        Err(SessionPersistenceError::Parse(
+            "dismissed_remote_panes host key cannot be empty".into()
+        ))
+    );
+    assert_eq!(
+        parse_sessions_state(r#"{"version":1,"sessions":[],"dismissed_remote_panes":{"mini":"%1"}}"#),
+        Err(SessionPersistenceError::Parse(
+            "dismissed_remote_panes[mini] must be an array of strings".into()
+        ))
+    );
+    assert_eq!(
+        parse_sessions_state(r#"{"version":1,"sessions":[],"dismissed_remote_panes":{"mini":[42]}}"#),
+        Err(SessionPersistenceError::Parse(
+            "dismissed_remote_panes[mini][0] must be a string".into()
+        ))
+    );
+
+    let mini = HostId::new("mini");
+    let mut dismissed = BTreeMap::new();
+    assert!(!record_dismissed_remote_pane(&mut dismissed, mini.clone(), "   "));
+    assert!(record_dismissed_remote_pane(&mut dismissed, mini.clone(), " %3 "));
+    assert!(!record_dismissed_remote_pane(&mut dismissed, mini.clone(), "%3"));
+    assert!(is_remote_pane_dismissed(&dismissed, &mini, "%3"));
+    assert!(!is_remote_pane_dismissed(&dismissed, &mini, "%4"));
+    assert!(!clear_dismissed_remote_pane(&mut dismissed, &mini, "%4"));
+    assert!(clear_dismissed_remote_pane(&mut dismissed, &mini, " %3 "));
+    assert!(!is_remote_pane_dismissed(&dismissed, &mini, "%3"));
+    assert!(dismissed.is_empty());
+
+    let chained = PersistedSessionsState::default().with_dismissed_remote_panes(BTreeMap::from([(
+        mini.clone(),
+        BTreeSet::from(["%8".to_string()]),
+    )]));
+    assert!(is_remote_pane_dismissed(
+        &chained.dismissed_remote_panes,
+        &mini,
+        "%8"
+    ));
+    Ok(())
+}
+
+#[test]
+fn should_auto_adopt_discovered_remote_pane_enforces_saved_roster_and_dismissed_rules() {
+    let mini = HostId::new("mini");
+    let other = HostId::new("studio");
+    let empty_roster = HashSet::new();
+    let empty_dismissed = BTreeMap::new();
+
+    assert!(should_auto_adopt_discovered_remote_pane(
+        &mini,
+        "%1",
+        false,
+        &empty_roster,
+        &empty_dismissed
+    ));
+
+    let saved_roster = HashSet::from([mini.clone()]);
+    assert!(should_auto_adopt_discovered_remote_pane(
+        &mini,
+        "%1",
+        true,
+        &saved_roster,
+        &empty_dismissed
+    ));
+    assert!(!should_auto_adopt_discovered_remote_pane(
+        &mini,
+        "%2",
+        false,
+        &saved_roster,
+        &empty_dismissed
+    ));
+    assert!(should_auto_adopt_discovered_remote_pane(
+        &other,
+        "%9",
+        false,
+        &saved_roster,
+        &empty_dismissed
+    ));
+
+    let mut dismissed = BTreeMap::new();
+    record_dismissed_remote_pane(&mut dismissed, mini.clone(), "%5");
+    assert!(!should_auto_adopt_discovered_remote_pane(
+        &mini,
+        "%5",
+        false,
+        &empty_roster,
+        &dismissed
+    ));
+    assert!(should_auto_adopt_discovered_remote_pane(
+        &mini,
+        "%6",
+        false,
+        &empty_roster,
+        &dismissed
+    ));
+    assert!(!should_auto_adopt_discovered_remote_pane(
+        &mini,
+        "%6",
+        false,
+        &saved_roster,
+        &dismissed
+    ));
+    assert!(should_auto_adopt_discovered_remote_pane(
+        &mini,
+        "%5",
+        true,
+        &saved_roster,
+        &dismissed
+    ));
 }

@@ -20,8 +20,8 @@ use code_buddy_core::{
     IconPackId, JsonValue, KeepAliveController, KeyModifiers, LayoutPreset,
     MAX_CONTROL_STATE_DISCOVERED_ARTIFACTS, McpConfig, McpPolicy, PaletteActionKind,
     PaletteArtifactAction, PaletteCategory, PaletteItem, PaletteItemKind, PaletteKeyAction,
-    PalettePrefixFilter, PanelSlot, PersistedSession, PowerAssertion, PumpOutcome,
-    RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend,
+    PalettePrefixFilter, PanelSlot, PersistedSession, PersistedSessionsState, PowerAssertion,
+    PumpOutcome, RegisteredWasmPanel, RemoteHostConfig, RepoSlug, RightDrawerTab, SessionBackend,
     SessionHistory, SessionHistoryEntry, SessionHistoryError, SessionId, SessionStatus,
     SessionTrackerItem, SettingsStateSnapshot, SidebarMode, SmartCopyTarget,
     TERMINAL_FONT_SIZE_STEP_PX, TICKET_SYNC_STALE_THRESHOLD_MS, TerminalBackend, TerminalKeyInput,
@@ -33,8 +33,9 @@ use code_buddy_core::{
     apply_layout_to_runtime, apply_restored_session_metadata, apply_skip_permissions_flag,
     artifact_kind_wire_name, build_attach_pane_palette_item, build_reopen_session_palette_item,
     build_ticket_dispatch_prompt, capture_closed_session_history_entry,
-    capture_persisted_sessions_preserving_order, clamp_terminal_font_size_px, current_epoch_ms,
-    decode_working_directory_path, default_ambient_state_path, default_session_history_path,
+    capture_persisted_sessions_preserving_order, clamp_terminal_font_size_px,
+    clear_dismissed_remote_pane, current_epoch_ms, decode_working_directory_path,
+    default_ambient_state_path, default_session_history_path,
     default_sessions_state_path, default_settings_path, encode_primary_screen_cmd_shortcut,
     execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
     expand_tilde_path, extract_logical_line_at, extract_word_at, file_url_to_html_path,
@@ -42,16 +43,18 @@ use code_buddy_core::{
     is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command, load_ambient_state,
     load_app_settings_or_default, load_session_history, load_sessions_state,
     match_configured_repo_for_dir, merge_repo_ticket_records, normalize_html_artifact_path,
-    persisted_adoption_target_index, plan_worktree_dispatch, remove_remote_host_from_config_path,
-    resolve_active_session_repo, resolve_relative_artifact_path,
-    resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
-    save_ambient_state_atomic, save_app_settings_atomic, save_session_history_atomic,
+    persisted_adoption_target_index, plan_worktree_dispatch, record_dismissed_remote_pane,
+    remove_remote_host_from_config_path, resolve_active_session_repo,
+    resolve_relative_artifact_path, resolve_restored_working_directory, resolve_smart_copy_target,
+    resolve_target_session_id, save_ambient_state_atomic, save_app_settings_atomic,
+    save_session_history_atomic,
     save_sessions_state_atomic, serialize_attention_result, serialize_close_result,
     serialize_cockpit_state, serialize_cycle_result, serialize_dispatch_launcher_payload,
     serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
     serialize_navigate_ui_payload, serialize_panels_payload, serialize_settings_state_payload,
     serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
-    should_auto_refresh_visible_tickets, terminal_line_height_for_font_size,
+    should_auto_adopt_discovered_remote_pane, should_auto_refresh_visible_tickets,
+    terminal_line_height_for_font_size,
     tickets_next_deadline_ms,
 };
 use gpui::{
@@ -89,7 +92,7 @@ use crate::remote_artifact::{
 };
 use crate::remote_tmux::{
     DiscoveredRemotePane, LocalSessionBackend, MultiHostSessionBackend, RemoteConnectionStatus,
-    RemoteTmuxSessionBackend,
+    RemoteTmuxSessionBackend, upsert_discovered_pane,
 };
 use crate::settings_window::{
     self, SettingsHostRow, SettingsSnapshot, SettingsWindow, apply_startup_app_settings,
@@ -239,6 +242,14 @@ pub struct CockpitShell {
     user_reordered_sessions: bool,
     /// `tmux`-backed Hosts (local and remote) whose initial `list-panes` sync has already pruned stale persisted entries.
     pruned_remote_hosts: HashSet<HostId>,
+    /// Per-Host sets of remote `tmux` pane IDs explicitly closed/detached by the user so restarts never re-adopt them.
+    dismissed_remote_panes: BTreeMap<HostId, BTreeSet<String>>,
+    /// Remote Hosts that already had saved Sessions or dismissed panes in `sessions.json` on startup.
+    saved_remote_roster_hosts: HashSet<HostId>,
+    /// Live remote `tmux` panes left unattached (dismissed or outside the saved Host roster) for on-demand attach.
+    unadopted_remote_panes: Vec<DiscoveredRemotePane>,
+    /// When `true`, spawns one default local shell if all configured `tmux` Hosts settle with zero open Sessions.
+    startup_fallback_shell_pending: bool,
     /// Tracks whether the user explicitly changed Session focus after startup so late remote adoption never steals focus.
     user_switched_session: bool,
     /// Tracks whether `persist_sessions_on_quit` already flushed state during app shutdown so `Drop` avoids duplicate I/O.
@@ -403,11 +414,33 @@ impl CockpitShell {
         };
         let (pty_wakeup_signal, pty_wakeup_rx) = wakeup_channel();
         let (control_wakeup_signal, control_wakeup_rx) = wakeup_channel();
+        let home_dir = std::env::var("HOME")
+            .ok()
+            .filter(|home| !home.trim().is_empty());
+        let sessions_state_path = home_dir
+            .as_deref()
+            .map(|home| default_sessions_state_path(Path::new(home)));
         let local_host_config = loaded_config.resolved_local_host();
         let local_host = local_host_config.to_host();
-        let local_backend = LocalSessionBackend::from_config_with_wakeup(
+        let effective_remote_hosts = loaded_config.effective_remote_hosts();
+        let configured_remote_host_ids: HashSet<HostId> = effective_remote_hosts
+            .iter()
+            .map(|cfg| cfg.id.clone())
+            .collect();
+        let has_adopting_remote_hosts = effective_remote_hosts
+            .iter()
+            .any(|cfg| cfg.adopt_existing_sessions);
+        let loaded_sessions_state = load_startup_sessions_state(sessions_state_path.as_deref());
+        let bootstrap_local_tmux = should_bootstrap_local_tmux_session(
+            loaded_sessions_state.as_ref(),
+            &local_host.id,
+            &configured_remote_host_ids,
+            has_adopting_remote_hosts,
+        );
+        let local_backend = LocalSessionBackend::from_config_with_wakeup_and_bootstrap(
             &local_host_config,
             pty_wakeup_signal.clone(),
+            bootstrap_local_tmux,
         );
         let multi_backend =
             MultiHostSessionBackend::with_local_backend(local_host.id.clone(), local_backend);
@@ -420,7 +453,7 @@ impl CockpitShell {
 
         let mut remote_host_configs: HashMap<HostId, RemoteHostConfig> = HashMap::new();
         let mut ordered_remote_host_configs: Vec<RemoteHostConfig> = Vec::new();
-        for remote_host_config in loaded_config.effective_remote_hosts() {
+        for remote_host_config in effective_remote_hosts {
             let host = remote_host_config.to_host();
             let host_id = host.id.clone();
             // Construct remote backend BEFORE registering Host in controller (PROG-064).
@@ -462,12 +495,6 @@ impl CockpitShell {
         }
 
         let mut buddies = BuddiesSliverState::new();
-        let home_dir = std::env::var("HOME")
-            .ok()
-            .filter(|home| !home.trim().is_empty());
-        let sessions_state_path = home_dir
-            .as_deref()
-            .map(|home| default_sessions_state_path(Path::new(home)));
         let session_history_path = home_dir
             .as_deref()
             .map(|home| default_session_history_path(Path::new(home)));
@@ -499,10 +526,13 @@ impl CockpitShell {
             live_saved_session_slots,
             next_session_label_number,
             sidebar_mode,
+            dismissed_remote_panes,
+            saved_remote_roster_hosts,
+            startup_fallback_shell_pending,
         } = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
-            sessions_state_path.as_deref(),
+            loaded_sessions_state,
             home_dir.as_deref(),
             app_settings.default_sidebar_mode.to_sidebar_mode(),
             &mut last_error,
@@ -675,6 +705,10 @@ impl CockpitShell {
             live_saved_session_slots,
             user_reordered_sessions: false,
             pruned_remote_hosts: HashSet::new(),
+            dismissed_remote_panes,
+            saved_remote_roster_hosts,
+            unadopted_remote_panes: Vec::new(),
+            startup_fallback_shell_pending,
             user_switched_session: false,
             persisted_on_shutdown: false,
             last_sessions_cwd_hash,
@@ -1007,135 +1041,31 @@ impl CockpitShell {
     fn poll_and_adopt_remote_events(&mut self, now_ms: u64) -> Result<PumpOutcome, CoreError> {
         let active_before = self.runtime.controller().active_session_id();
         let mut outcome = PumpOutcome::default();
-        let mut adopted_any = false;
-        let mut adopted_linked_ticket = false;
-        let mut first_error: Option<CoreError> = None;
+        let ReconcileDiscoveredOutcome {
+            adopted_any,
+            pruned_any,
+            adopted_linked_ticket,
+            spawned_fallback_shell,
+            mut first_error,
+        } = reconcile_discovered_panes_into_runtime(
+            &mut self.runtime,
+            &mut self.buddies.controller,
+            &mut self.pending_remote_sessions,
+            &mut self.live_saved_session_slots,
+            self.user_reordered_sessions,
+            self.user_switched_session,
+            &mut self.pruned_remote_hosts,
+            &mut self.saved_remote_roster_hosts,
+            &mut self.dismissed_remote_panes,
+            &mut self.unadopted_remote_panes,
+            &mut self.startup_fallback_shell_pending,
+            &mut self.next_session_label_number,
+        );
 
-        let local_host_id = self.runtime.local_host_id().clone();
-        let synced_tmux_hosts = self.runtime.session_backend().synced_tmux_host_ids();
-        let mut discovered = self.runtime.session_backend_mut().drain_discovered_panes();
-        sort_discovered_panes_by_persisted_order(&mut discovered, &self.pending_remote_sessions);
-        for pane in discovered {
-            let matched_persisted = take_matching_indexed_persisted_remote(
-                &mut self.pending_remote_sessions,
-                &pane.host_id,
-                &pane.pane.pane_id,
-            )
-            .or_else(|| {
-                if pane.host_id == local_host_id {
-                    take_first_legacy_local_persisted(
-                        &mut self.pending_remote_sessions,
-                        &local_host_id,
-                    )
-                } else {
-                    None
-                }
-            });
-            let title = resolve_adopted_pane_title(
-                &pane,
-                &local_host_id,
-                matched_persisted.as_ref().map(|(_, entry)| entry),
-            );
-            match self.runtime.adopt_session(
-                &pane.host_id,
-                title,
-                pane.pane.working_directory.clone(),
-            ) {
-                Ok(session_id) => {
-                    let viewport = self.runtime.viewport_size();
-                    if let Err(err) = self
-                        .runtime
-                        .session_backend_mut()
-                        .adopt_pane(session_id, &pane, viewport)
-                    {
-                        if let Some(saved) = matched_persisted {
-                            self.pending_remote_sessions.push(saved);
-                        }
-                        if let Err(close_err) = self.runtime.close_session(session_id) {
-                            eprintln!(
-                                "code-buddy failed to roll back adopted session {session_id}: {close_err}"
-                            );
-                        }
-                        if first_error.is_none() {
-                            first_error = Some(err);
-                        }
-                    } else {
-                        if let Some((saved_slot, saved)) = matched_persisted {
-                            if !self.user_reordered_sessions {
-                                if let Some(target_index) = persisted_adoption_target_index(
-                                    self.runtime.controller().sessions(),
-                                    session_id,
-                                    saved_slot,
-                                    &self.live_saved_session_slots,
-                                ) && let Err(reorder_err) =
-                                    self.runtime.reorder_session(session_id, target_index)
-                                {
-                                    eprintln!(
-                                        "code-buddy failed to restore saved order for adopted session {session_id}: {reorder_err}"
-                                    );
-                                }
-                                self.live_saved_session_slots.insert(session_id, saved_slot);
-                            }
-                            if saved.linked_ticket_id.is_some() {
-                                adopted_linked_ticket = true;
-                            }
-                            if let Err(meta_err) = apply_restored_session_metadata(
-                                &mut self.runtime,
-                                &mut self.buddies.controller,
-                                session_id,
-                                &saved,
-                            ) {
-                                eprintln!(
-                                    "code-buddy failed to restore metadata for remote session {session_id}: {meta_err}"
-                                );
-                            }
-                            if saved.active
-                                && !self.user_switched_session
-                                && let Err(focus_err) = self.runtime.focus_session(session_id)
-                            {
-                                eprintln!(
-                                    "code-buddy failed to focus restored remote session {session_id}: {focus_err}"
-                                );
-                            }
-                        }
-                        adopted_any = true;
-                        outcome.chrome_dirty = true;
-                    }
-                }
-                Err(err) => {
-                    if let Some(saved) = matched_persisted {
-                        self.pending_remote_sessions.push(saved);
-                    }
-                    if first_error.is_none() {
-                        first_error = Some(err);
-                    }
-                }
-            }
-        }
-
-        let mut pruned_any = false;
-        for host_id in synced_tmux_hosts {
-            if self.pruned_remote_hosts.insert(host_id.clone()) {
-                let before_len = self.pending_remote_sessions.len();
-                self.pending_remote_sessions
-                    .retain(|(_, entry)| entry.host_id != host_id);
-                if self.pending_remote_sessions.len() != before_len {
-                    pruned_any = true;
-                }
-            }
-        }
-
-        if adopted_any {
-            let next_after_adopted = u64::try_from(self.runtime.controller().sessions().len())
-                .ok()
-                .and_then(|count| count.checked_add(1))
-                .unwrap_or(self.next_session_label_number);
-            self.next_session_label_number = self.next_session_label_number.max(next_after_adopted);
-        }
         if adopted_linked_ticket {
             self.sync_tickets_to_controller();
         }
-        if adopted_any || pruned_any {
+        if adopted_any || pruned_any || spawned_fallback_shell {
             outcome.chrome_dirty = true;
             self.persist_sessions_now();
         }
@@ -1162,6 +1092,49 @@ impl CockpitShell {
         }
     }
 
+    /// Returns live remote `tmux` panes that were left unattached so the Session Tracker can list and attach them on demand.
+    pub fn unadopted_remote_panes(&self) -> &[DiscoveredRemotePane] {
+        &self.unadopted_remote_panes
+    }
+
+    /// Attaches an unadopted live remote `tmux` pane by `(host_id, pane_id)`, clearing any dismissed entry and persisting state.
+    pub fn attach_unadopted_remote_pane(
+        &mut self,
+        host_id: &HostId,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<SessionId, CoreError> {
+        let session_id = attach_unadopted_remote_pane_in_runtime(
+            &mut self.runtime,
+            &mut self.unadopted_remote_panes,
+            &mut self.dismissed_remote_panes,
+            host_id,
+            pane_id,
+        )?;
+        if host_id != self.runtime.local_host_id() {
+            self.saved_remote_roster_hosts.insert(host_id.clone());
+        }
+        self.startup_fallback_shell_pending = false;
+        self.user_switched_session = true;
+        bump_next_session_label_number(
+            &mut self.next_session_label_number,
+            self.runtime.controller().sessions().len(),
+        );
+        if let Err(err) = self.runtime.focus_session(session_id) {
+            eprintln!("code-buddy failed to focus reattached remote session {session_id}: {err}");
+        }
+        self.dismiss_transient_overlays();
+        self.last_error = None;
+        self.snapshot_dirty = true;
+        self.scroll_pixel_remainder = 0.0;
+        self.persist_sessions_now();
+        self.sync_active_session_repo(cx);
+        self.sync_tickets_to_controller();
+        self.reschedule_deadline_timer_if_sooner(cx);
+        cx.notify();
+        Ok(session_id)
+    }
+
     /// Flushes persisted open Sessions during `on_app_quit` and marks shutdown persistence complete.
     pub(crate) fn persist_sessions_on_quit(&mut self) {
         self.persist_sessions_now();
@@ -1183,7 +1156,8 @@ impl CockpitShell {
             &self.live_saved_session_slots,
             |session_id| backend.session_tmux_pane_id(session_id),
         )
-        .with_sidebar_mode(self.sidebar_mode);
+        .with_sidebar_mode(self.sidebar_mode)
+        .with_dismissed_remote_panes(self.dismissed_remote_panes.clone());
         if let Err(err) = save_sessions_state_atomic(path, &state) {
             eprintln!(
                 "code-buddy failed to persist sessions ({}): {err}",
@@ -2294,6 +2268,9 @@ impl CockpitShell {
                     working_directory.clone(),
                 ) {
                     Ok(session_id) => {
+                        if &target_host != self.runtime.local_host_id() {
+                            self.saved_remote_roster_hosts.insert(target_host.clone());
+                        }
                         if let Some(next_number) = self.next_session_label_number.checked_add(1) {
                             self.next_session_label_number = next_number;
                         }
@@ -2948,7 +2925,16 @@ impl CockpitShell {
         self.buddy_picker = None;
         self.ambient_sliver.set_picker_open(false);
         match result {
-            Ok(_) => {
+            Ok(session_id) => {
+                if let Some(host_id) = self
+                    .runtime
+                    .controller()
+                    .session(session_id)
+                    .map(|session| session.host_id.clone())
+                    && &host_id != self.runtime.local_host_id()
+                {
+                    self.saved_remote_roster_hosts.insert(host_id);
+                }
                 if let Some(next_number) = self.next_session_label_number.checked_add(1) {
                     self.next_session_label_number = next_number;
                 }
@@ -3015,6 +3001,7 @@ impl CockpitShell {
                     .flatten()
             },
         );
+        let closed_pane_info = self.runtime.session_backend().session_pane_info(session_id);
         let close_result = self.runtime.close_session(session_id);
         let removed_from_controller = self.runtime.controller().session(session_id).is_none();
         self.buddies
@@ -3024,6 +3011,13 @@ impl CockpitShell {
             if let Some(entry) = closed_history_entry {
                 self.record_closed_session_history(entry);
             }
+            record_closed_remote_pane(
+                &local_host_id,
+                closed_pane_info,
+                &mut self.dismissed_remote_panes,
+                &mut self.saved_remote_roster_hosts,
+                &mut self.unadopted_remote_panes,
+            );
             self.live_saved_session_slots.remove(&session_id);
             self.snapshot_dirty = true;
             self.scroll_pixel_remainder = 0.0;
@@ -4063,6 +4057,10 @@ impl CockpitShell {
 
         self.remote_host_configs.remove(host_id);
         self.pruned_remote_hosts.remove(host_id);
+        self.saved_remote_roster_hosts.remove(host_id);
+        self.dismissed_remote_panes.remove(host_id);
+        self.unadopted_remote_panes
+            .retain(|pane| &pane.host_id != host_id);
         self.pending_remote_sessions
             .retain(|(_, persisted)| &persisted.host_id != host_id);
         self.tickets
@@ -9000,7 +8998,17 @@ impl CockpitShell {
     /// Projects any live unattached `tmux` panes into the pure `&[UnattachedPaneItem]` seam consumed
     /// by both the Session Tracker modal and `Cmd+K` Command Palette (`RULE-027`).
     fn unattached_live_panes(&self) -> Vec<UnattachedPaneItem> {
-        Vec::new()
+        self.unadopted_remote_panes
+            .iter()
+            .map(|discovered| UnattachedPaneItem {
+                host_id: discovered.host_id.clone(),
+                tmux_pane_id: discovered.pane.pane_id.clone(),
+                tmux_window_id: discovered.pane.window_id.clone(),
+                title: discovered.display_title(),
+                working_directory: discovered.pane.working_directory.clone(),
+                current_command: discovered.pane.current_command.clone(),
+            })
+            .collect()
     }
 
     /// Toggles the `Cmd+S` Session Tracker & History modal open or closed.
@@ -9322,6 +9330,15 @@ impl CockpitShell {
                     self.finish_session_spawn(Err(err), window, cx);
                     return;
                 }
+                self.unadopted_remote_panes.retain(|entry| {
+                    !(entry.host_id == pane.host_id && entry.pane.pane_id == pane.tmux_pane_id)
+                });
+                clear_dismissed_remote_pane(
+                    &mut self.dismissed_remote_panes,
+                    &pane.host_id,
+                    &pane.tmux_pane_id,
+                );
+                self.startup_fallback_shell_pending = false;
                 if let Some(entry) = effective_metadata.as_ref() {
                     self.restore_history_entry_metadata(session_id, entry);
                 }
@@ -10159,28 +10176,58 @@ struct RestoredStartupSessions {
     next_session_label_number: u64,
     /// Restored Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
     sidebar_mode: SidebarMode,
+    /// Per-Host sets of remote `tmux` pane IDs explicitly dismissed by the user.
+    dismissed_remote_panes: BTreeMap<HostId, BTreeSet<String>>,
+    /// Remote Hosts that already have a saved session roster or dismissed panes in `sessions.json`.
+    saved_remote_roster_hosts: HashSet<HostId>,
+    /// `true` when startup deferred spawning a fallback local shell until configured `tmux` Hosts settle.
+    startup_fallback_shell_pending: bool,
 }
 
-/// Restores persisted local Sessions in order on startup (or queues tmux metadata for adoption),
-/// restores persisted `SidebarMode` (defaulting to `default_sidebar_mode` when `sessions.json` is absent),
-/// and returns indexed pending metadata, live restored slot map, next label counter, and mode.
-fn restore_startup_sessions(
-    runtime: &mut LiveRuntime,
-    buddies: &mut BuddiesSliverState,
-    sessions_state_path: Option<&Path>,
-    home_dir: Option<&str>,
-    default_sidebar_mode: SidebarMode,
-    last_error: &mut Option<String>,
-) -> RestoredStartupSessions {
-    let uses_local_tmux = runtime.session_backend().uses_local_tmux();
-    let mut pending_remote_sessions = Vec::new();
-    let mut live_saved_session_slots = HashMap::new();
-    let mut restored_local_count: u64 = 0;
-    let mut pending_local_count: u64 = 0;
-    let mut max_seen_label_number: u64 = 0;
-    let mut restored_sidebar_mode = default_sidebar_mode;
+/// Determines whether local persistent `tmux` should eagerly bootstrap an empty `code-buddy-local`
+/// session when no local session is already running.
+///
+/// Returns `false` when `sessions.json` has zero saved local Sessions and either saved remote Sessions
+/// or adopting remote Hosts are configured, preventing a spurious local `zsh` pane on restart.
+fn should_bootstrap_local_tmux_session(
+    loaded_sessions_state: Option<&PersistedSessionsState>,
+    local_host_id: &HostId,
+    registered_remote_hosts: &HashSet<HostId>,
+    has_adopting_remote_hosts: bool,
+) -> bool {
+    let has_saved_local = loaded_sessions_state.is_some_and(|state| {
+        state
+            .sessions
+            .iter()
+            .any(|entry| &entry.host_id == local_host_id)
+    });
+    if has_saved_local {
+        return true;
+    }
+    let has_saved_remote = loaded_sessions_state.is_some_and(|state| {
+        state.sessions.iter().any(|entry| {
+            &entry.host_id != local_host_id
+                && entry.tmux_pane_id.is_some()
+                && registered_remote_hosts.contains(&entry.host_id)
+        })
+    });
+    !has_saved_remote && !has_adopting_remote_hosts
+}
 
-    let loaded_state = match sessions_state_path {
+/// Advances `next_label_number` so it always stays strictly above `session_count` (`RULE-027`).
+fn bump_next_session_label_number(next_label_number: &mut u64, session_count: usize) {
+    let next_after = u64::try_from(session_count)
+        .ok()
+        .and_then(|count| count.checked_add(1))
+        .unwrap_or(*next_label_number);
+    *next_label_number = (*next_label_number).max(next_after);
+}
+
+/// Loads `sessions.json` once at startup, logging read/parse errors instead of silently swallowing them (`RULE-025`).
+fn load_startup_sessions_state(
+    sessions_state_path: Option<&Path>,
+) -> Option<PersistedSessionsState> {
+    match sessions_state_path {
         Some(path) => match load_sessions_state(path) {
             Ok(state) => state,
             Err(err) => {
@@ -10195,7 +10242,366 @@ fn restore_startup_sessions(
             eprintln!("code-buddy HOME environment variable unset; session persistence disabled");
             None
         }
+    }
+}
+
+/// Records a closed remote `tmux` pane: marks its Host as managed and, for adopted (still-live
+/// detached) panes, persists the pane ID in `dismissed_remote_panes` and retains it in
+/// `unadopted_remote_panes` for on-demand re-attach.
+fn record_closed_remote_pane(
+    local_host_id: &HostId,
+    closed_pane_info: Option<(DiscoveredRemotePane, bool)>,
+    dismissed_remote_panes: &mut BTreeMap<HostId, BTreeSet<String>>,
+    saved_remote_roster_hosts: &mut HashSet<HostId>,
+    unadopted_remote_panes: &mut Vec<DiscoveredRemotePane>,
+) {
+    let Some((pane_info, adopted)) = closed_pane_info else {
+        return;
     };
+    if &pane_info.host_id == local_host_id {
+        return;
+    }
+    saved_remote_roster_hosts.insert(pane_info.host_id.clone());
+    if adopted {
+        record_dismissed_remote_pane(
+            dismissed_remote_panes,
+            pane_info.host_id.clone(),
+            pane_info.pane.pane_id.clone(),
+        );
+        if !pane_info.pane.is_dead {
+            upsert_discovered_pane(unadopted_remote_panes, pane_info);
+        }
+    }
+}
+
+/// Synchronizes `unadopted_remote_panes` for synced remote Hosts against live unattached panes reported by backends.
+fn sync_unadopted_remote_panes_from_backend(
+    unadopted: &mut Vec<DiscoveredRemotePane>,
+    synced_remote_hosts: &HashSet<HostId>,
+    attached_panes: &HashSet<(HostId, String)>,
+    pending_remote_sessions: &[(usize, PersistedSession)],
+    backend_unattached: Vec<DiscoveredRemotePane>,
+) {
+    unadopted.retain(|pane| {
+        !synced_remote_hosts.contains(&pane.host_id)
+            && !attached_panes.contains(&(pane.host_id.clone(), pane.pane.pane_id.clone()))
+    });
+    for pane in backend_unattached {
+        if !synced_remote_hosts.contains(&pane.host_id) {
+            continue;
+        }
+        if attached_panes.contains(&(pane.host_id.clone(), pane.pane.pane_id.clone())) {
+            continue;
+        }
+        let is_pending = pending_remote_sessions.iter().any(|(_, entry)| {
+            entry.host_id == pane.host_id
+                && entry.tmux_pane_id.as_deref() == Some(pane.pane.pane_id.as_str())
+        });
+        if is_pending {
+            continue;
+        }
+        upsert_discovered_pane(unadopted, pane);
+    }
+}
+
+/// Outcome returned by `reconcile_discovered_panes_into_runtime`.
+#[derive(Default)]
+struct ReconcileDiscoveredOutcome {
+    /// `true` when at least one discovered `tmux` pane was adopted into the runtime.
+    adopted_any: bool,
+    /// `true` when at least one stale pending entry was pruned after a Host completed initial sync.
+    pruned_any: bool,
+    /// `true` when an adopted Session restored a linked Ticket requiring Tickets Panel refresh.
+    adopted_linked_ticket: bool,
+    /// `true` when a deferred fallback local shell was spawned after all `tmux` Hosts settled empty.
+    spawned_fallback_shell: bool,
+    /// First non-fatal backend/runtime error observed during reconciliation, if any.
+    first_error: Option<CoreError>,
+}
+
+/// Drains discovered `tmux` panes, adopts eligible saved/local/first-seen panes in saved order,
+/// keeps dismissed or unrelated remote panes in `unadopted_remote_panes`, prunes synced pending
+/// entries, and spawns a fallback local shell once all configured `tmux` Hosts settle with zero sessions.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_discovered_panes_into_runtime(
+    runtime: &mut LiveRuntime,
+    buddies: &mut code_buddy_core::BuddyStateController,
+    pending_remote_sessions: &mut Vec<(usize, PersistedSession)>,
+    live_saved_session_slots: &mut HashMap<SessionId, usize>,
+    user_reordered_sessions: bool,
+    user_switched_session: bool,
+    pruned_remote_hosts: &mut HashSet<HostId>,
+    saved_remote_roster_hosts: &mut HashSet<HostId>,
+    dismissed_remote_panes: &mut BTreeMap<HostId, BTreeSet<String>>,
+    unadopted_remote_panes: &mut Vec<DiscoveredRemotePane>,
+    startup_fallback_shell_pending: &mut bool,
+    next_session_label_number: &mut u64,
+) -> ReconcileDiscoveredOutcome {
+    let mut outcome = ReconcileDiscoveredOutcome::default();
+    let local_host_id = runtime.local_host_id().clone();
+    let synced_tmux_hosts = runtime.session_backend().synced_tmux_host_ids();
+    let mut discovered = runtime.session_backend_mut().drain_discovered_panes();
+    sort_discovered_panes_by_persisted_order(&mut discovered, pending_remote_sessions);
+
+    for pane in discovered {
+        let matched_persisted = take_matching_indexed_persisted_remote(
+            pending_remote_sessions,
+            &pane.host_id,
+            &pane.pane.pane_id,
+        )
+        .or_else(|| {
+            if pane.host_id == local_host_id {
+                take_first_legacy_local_persisted(pending_remote_sessions, &local_host_id)
+            } else {
+                None
+            }
+        });
+
+        if pane.host_id != local_host_id
+            && !should_auto_adopt_discovered_remote_pane(
+                &pane.host_id,
+                &pane.pane.pane_id,
+                matched_persisted.is_some(),
+                saved_remote_roster_hosts,
+                dismissed_remote_panes,
+            )
+        {
+            if !pane.pane.is_dead {
+                upsert_discovered_pane(unadopted_remote_panes, pane);
+            }
+            continue;
+        }
+
+        let title = resolve_adopted_pane_title(
+            &pane,
+            &local_host_id,
+            matched_persisted.as_ref().map(|(_, entry)| entry),
+        );
+        match runtime.adopt_session(&pane.host_id, title, pane.pane.working_directory.clone()) {
+            Ok(session_id) => {
+                let viewport = runtime.viewport_size();
+                if let Err(err) = runtime
+                    .session_backend_mut()
+                    .adopt_pane(session_id, &pane, viewport)
+                {
+                    if let Some(saved) = matched_persisted {
+                        pending_remote_sessions.push(saved);
+                    }
+                    if let Err(close_err) = runtime.close_session(session_id) {
+                        eprintln!(
+                            "code-buddy failed to roll back adopted session {session_id}: {close_err}"
+                        );
+                    }
+                    if outcome.first_error.is_none() {
+                        outcome.first_error = Some(err);
+                    }
+                } else {
+                    unadopted_remote_panes.retain(|entry| {
+                        !(entry.host_id == pane.host_id && entry.pane.pane_id == pane.pane.pane_id)
+                    });
+                    if pane.host_id != local_host_id {
+                        clear_dismissed_remote_pane(
+                            dismissed_remote_panes,
+                            &pane.host_id,
+                            &pane.pane.pane_id,
+                        );
+                    }
+                    if let Some((saved_slot, saved)) = matched_persisted {
+                        if !user_reordered_sessions {
+                            if let Some(target_index) = persisted_adoption_target_index(
+                                runtime.controller().sessions(),
+                                session_id,
+                                saved_slot,
+                                live_saved_session_slots,
+                            ) && let Err(reorder_err) =
+                                runtime.reorder_session(session_id, target_index)
+                            {
+                                eprintln!(
+                                    "code-buddy failed to restore saved order for adopted session {session_id}: {reorder_err}"
+                                );
+                            }
+                            live_saved_session_slots.insert(session_id, saved_slot);
+                        }
+                        if saved.linked_ticket_id.is_some() {
+                            outcome.adopted_linked_ticket = true;
+                        }
+                        if let Err(meta_err) =
+                            apply_restored_session_metadata(runtime, buddies, session_id, &saved)
+                        {
+                            eprintln!(
+                                "code-buddy failed to restore metadata for remote session {session_id}: {meta_err}"
+                            );
+                        }
+                        if saved.active
+                            && !user_switched_session
+                            && let Err(focus_err) = runtime.focus_session(session_id)
+                        {
+                            eprintln!(
+                                "code-buddy failed to focus restored remote session {session_id}: {focus_err}"
+                            );
+                        }
+                    }
+                    outcome.adopted_any = true;
+                }
+            }
+            Err(err) => {
+                if let Some(saved) = matched_persisted {
+                    pending_remote_sessions.push(saved);
+                }
+                if outcome.first_error.is_none() {
+                    outcome.first_error = Some(err);
+                }
+            }
+        }
+    }
+
+    let mut newly_synced_remote_host = false;
+    for host_id in synced_tmux_hosts {
+        if pruned_remote_hosts.insert(host_id.clone()) {
+            if host_id != local_host_id {
+                saved_remote_roster_hosts.insert(host_id.clone());
+                newly_synced_remote_host = true;
+            }
+            let before_len = pending_remote_sessions.len();
+            pending_remote_sessions.retain(|(_, entry)| entry.host_id != host_id);
+            if pending_remote_sessions.len() != before_len {
+                outcome.pruned_any = true;
+            }
+        }
+    }
+
+    let backend_unattached_dirty = runtime.session_backend().take_remote_unattached_dirty();
+    if outcome.adopted_any
+        || outcome.pruned_any
+        || newly_synced_remote_host
+        || backend_unattached_dirty
+    {
+        let synced_remote_hosts: HashSet<HostId> = pruned_remote_hosts
+            .iter()
+            .filter(|host_id| *host_id != &local_host_id)
+            .cloned()
+            .collect();
+        if !synced_remote_hosts.is_empty() {
+            let attached_panes: HashSet<(HostId, String)> = runtime
+                .controller()
+                .sessions()
+                .iter()
+                .filter_map(|session| {
+                    let pane_id = runtime.session_backend().session_tmux_pane_id(session.id)?;
+                    Some((session.host_id.clone(), pane_id))
+                })
+                .collect();
+            let backend_unattached = runtime.session_backend().remote_unattached_live_panes();
+            sync_unadopted_remote_panes_from_backend(
+                unadopted_remote_panes,
+                &synced_remote_hosts,
+                &attached_panes,
+                pending_remote_sessions,
+                backend_unattached,
+            );
+        }
+    }
+
+    if !runtime.controller().sessions().is_empty() {
+        *startup_fallback_shell_pending = false;
+    } else if *startup_fallback_shell_pending
+        && runtime
+            .session_backend()
+            .are_all_tmux_hosts_settled(pruned_remote_hosts)
+    {
+        *startup_fallback_shell_pending = false;
+        let initial_title = default_shell_label();
+        match runtime.spawn_local_session(initial_title, None) {
+            Ok(_) => {
+                outcome.spawned_fallback_shell = true;
+            }
+            Err(err) => {
+                if outcome.first_error.is_none() {
+                    outcome.first_error = Some(err);
+                }
+            }
+        }
+    }
+
+    if outcome.adopted_any || outcome.spawned_fallback_shell {
+        bump_next_session_label_number(
+            next_session_label_number,
+            runtime.controller().sessions().len(),
+        );
+    }
+
+    outcome
+}
+
+/// Attaches a live remote `tmux` pane from `unadopted_remote_panes` into `runtime`, clearing it from
+/// `dismissed_remote_panes` and rolling back both collections cleanly if backend adoption fails (`PROG-064`).
+fn attach_unadopted_remote_pane_in_runtime(
+    runtime: &mut LiveRuntime,
+    unadopted_remote_panes: &mut Vec<DiscoveredRemotePane>,
+    dismissed_remote_panes: &mut BTreeMap<HostId, BTreeSet<String>>,
+    host_id: &HostId,
+    pane_id: &str,
+) -> Result<SessionId, CoreError> {
+    let position = unadopted_remote_panes
+        .iter()
+        .position(|entry| &entry.host_id == host_id && entry.pane.pane_id == pane_id)
+        .ok_or_else(|| {
+            CoreError::backend(
+                "attach unadopted remote pane",
+                format!("remote pane {pane_id} on host {host_id} is not available"),
+            )
+        })?;
+    let pane = unadopted_remote_panes.remove(position);
+    let title = pane.display_title();
+    let session_id = match runtime.adopt_session(
+        &pane.host_id,
+        title,
+        pane.pane.working_directory.clone(),
+    ) {
+        Ok(id) => id,
+        Err(err) => {
+            unadopted_remote_panes.insert(position, pane);
+            return Err(err);
+        }
+    };
+    let viewport = runtime.viewport_size();
+    if let Err(err) = runtime
+        .session_backend_mut()
+        .adopt_pane(session_id, &pane, viewport)
+    {
+        if let Err(close_err) = runtime.close_session(session_id) {
+            eprintln!(
+                "code-buddy failed to roll back attached remote session {session_id}: {close_err}"
+            );
+        }
+        unadopted_remote_panes.insert(position, pane);
+        return Err(err);
+    }
+    clear_dismissed_remote_pane(dismissed_remote_panes, host_id, pane_id);
+    Ok(session_id)
+}
+
+/// Restores persisted local Sessions in order on startup (or queues tmux metadata for adoption),
+/// restores persisted `SidebarMode` and dismissed remote pane markers, and defers fallback local
+/// shell spawning whenever saved remote Sessions or adopting remote Hosts are pending.
+fn restore_startup_sessions(
+    runtime: &mut LiveRuntime,
+    buddies: &mut BuddiesSliverState,
+    loaded_state: Option<PersistedSessionsState>,
+    home_dir: Option<&str>,
+    default_sidebar_mode: SidebarMode,
+    last_error: &mut Option<String>,
+) -> RestoredStartupSessions {
+    let uses_local_tmux = runtime.session_backend().uses_local_tmux();
+    let has_adopting_remote_hosts = runtime.session_backend().has_adopting_remote_hosts();
+    let mut pending_remote_sessions = Vec::new();
+    let mut live_saved_session_slots = HashMap::new();
+    let mut dismissed_remote_panes = BTreeMap::new();
+    let mut saved_remote_roster_hosts = HashSet::new();
+    let mut restored_local_count: u64 = 0;
+    let mut pending_local_count: u64 = 0;
+    let mut max_seen_label_number: u64 = 0;
+    let mut restored_sidebar_mode = default_sidebar_mode;
 
     if let Some(state) = loaded_state {
         restored_sidebar_mode = state.sidebar_mode;
@@ -10206,6 +10612,14 @@ fn restore_startup_sessions(
             .iter()
             .map(|host| host.id.clone())
             .collect();
+        for (host_id, panes) in state.dismissed_remote_panes {
+            if host_id != local_host_id && !panes.is_empty() {
+                if registered_host_ids.contains(&host_id) {
+                    saved_remote_roster_hosts.insert(host_id.clone());
+                }
+                dismissed_remote_panes.insert(host_id, panes);
+            }
+        }
         let mut first_restored_local: Option<SessionId> = None;
         let mut active_restored_local: Option<SessionId> = None;
 
@@ -10217,10 +10631,12 @@ fn restore_startup_sessions(
                 let keep_for_tmux_adoption = entry.tmux_pane_id.is_some()
                     || (uses_local_tmux && entry.host_id == local_host_id);
                 if keep_for_tmux_adoption && registered_host_ids.contains(&entry.host_id) {
-                    if entry.host_id == local_host_id
-                        && let Some(next_count) = pending_local_count.checked_add(1)
-                    {
-                        pending_local_count = next_count;
+                    if entry.host_id == local_host_id {
+                        if let Some(next_count) = pending_local_count.checked_add(1) {
+                            pending_local_count = next_count;
+                        }
+                    } else {
+                        saved_remote_roster_hosts.insert(entry.host_id.clone());
                     }
                     pending_remote_sessions.push((saved_slot, entry));
                 }
@@ -10286,7 +10702,11 @@ fn restore_startup_sessions(
         }
     }
 
-    if !uses_local_tmux && restored_local_count == 0 {
+    let should_spawn_default_local = !uses_local_tmux
+        && restored_local_count == 0
+        && pending_remote_sessions.is_empty()
+        && !has_adopting_remote_hosts;
+    if should_spawn_default_local {
         let initial_title = default_shell_label();
         if let Err(err) = runtime.spawn_local_session(initial_title, None)
             && last_error.is_none()
@@ -10294,6 +10714,9 @@ fn restore_startup_sessions(
             *last_error = Some(err.to_string());
         }
     }
+    let startup_fallback_shell_pending = !should_spawn_default_local
+        && restored_local_count == 0
+        && (!pending_remote_sessions.is_empty() || has_adopting_remote_hosts || uses_local_tmux);
 
     let highest_index = restored_local_count
         .max(pending_local_count)
@@ -10307,6 +10730,9 @@ fn restore_startup_sessions(
         live_saved_session_slots,
         next_session_label_number: next_label_number,
         sidebar_mode: restored_sidebar_mode,
+        dismissed_remote_panes,
+        saved_remote_roster_hosts,
+        startup_fallback_shell_pending,
     }
 }
 
@@ -11786,30 +12212,126 @@ mod tests {
         Ok(())
     }
 
+    /// RAII temporary file guard removing a test fixture file on drop.
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Offline `TmuxTransport` fixture that always fails connect cleanly without touching SSH or local `tmux`.
+    struct IdleTestTransport;
+    impl crate::remote_tmux::TmuxTransport for IdleTestTransport {
+        fn connect(&mut self) -> Result<crate::remote_tmux::TmuxTransportConnection, CoreError> {
+            Err(CoreError::backend("idle test transport", "offline"))
+        }
+    }
+
+    /// One-shot scripted `TmuxTransport` fixture backed by in-memory channels (`RULE-027`).
+    struct OneShotTestTransport(std::sync::Mutex<Option<crate::remote_tmux::TmuxTransportConnection>>);
+
+    impl OneShotTestTransport {
+        /// Builds a one-shot transport together with `(wire_tx, cmd_rx)` channels for scripted `tmux -C` exchanges.
+        fn pair() -> (Self, mpsc::Sender<Vec<u8>>, mpsc::Receiver<String>) {
+            use std::io::{self, Read, Write};
+
+            struct ChannelReader {
+                rx: mpsc::Receiver<Vec<u8>>,
+                buf: Vec<u8>,
+                pos: usize,
+            }
+            impl Read for ChannelReader {
+                fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                    if self.pos < self.buf.len() {
+                        let count = (self.buf.len() - self.pos).min(out.len());
+                        out[..count].copy_from_slice(&self.buf[self.pos..self.pos + count]);
+                        self.pos += count;
+                        return Ok(count);
+                    }
+                    match self.rx.recv() {
+                        Ok(chunk) if chunk.is_empty() => Ok(0),
+                        Ok(chunk) => {
+                            self.buf = chunk;
+                            self.pos = 0;
+                            let count = self.buf.len().min(out.len());
+                            out[..count].copy_from_slice(&self.buf[..count]);
+                            self.pos = count;
+                            Ok(count)
+                        }
+                        Err(_) => Ok(0),
+                    }
+                }
+            }
+
+            struct ChannelWriter {
+                tx: mpsc::Sender<String>,
+                pending: String,
+            }
+            impl Write for ChannelWriter {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    self.pending.push_str(&String::from_utf8_lossy(buf));
+                    while let Some(newline) = self.pending.find('\n') {
+                        let line: String = self.pending.drain(..=newline).collect();
+                        self.tx
+                            .send(line)
+                            .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err))?;
+                    }
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let (wire_tx, wire_rx) = mpsc::channel::<Vec<u8>>();
+            let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+            let shutdown_tx = wire_tx.clone();
+            let transport = Self(std::sync::Mutex::new(Some(
+                crate::remote_tmux::TmuxTransportConnection {
+                    stdin: Box::new(ChannelWriter {
+                        tx: cmd_tx,
+                        pending: String::new(),
+                    }),
+                    stdout: Box::new(ChannelReader {
+                        rx: wire_rx,
+                        buf: Vec::new(),
+                        pos: 0,
+                    }),
+                    shutdown: Box::new(move || {
+                        let _ = shutdown_tx.send(Vec::new());
+                    }),
+                },
+            )));
+            (transport, wire_tx, cmd_rx)
+        }
+    }
+
+    impl crate::remote_tmux::TmuxTransport for OneShotTestTransport {
+        fn connect(&mut self) -> Result<crate::remote_tmux::TmuxTransportConnection, CoreError> {
+            self.0
+                .lock()
+                .map_err(|_| CoreError::backend("oneshot transport", "poisoned"))?
+                .take()
+                .ok_or_else(|| CoreError::backend("oneshot transport", "exhausted"))
+        }
+    }
+
+    /// Sends a scripted `tmux -C` wire payload and propagates channel closure as a `CoreError` (`RULE-025`).
+    fn send_test_wire(wire_tx: &mpsc::Sender<Vec<u8>>, payload: &str) -> Result<(), CoreError> {
+        wire_tx
+            .send(payload.as_bytes().to_vec())
+            .map_err(|err| CoreError::backend("send test wire", err.to_string()))
+    }
+
     #[test]
     fn restore_startup_sessions_skips_duplicate_local_spawn_when_local_tmux_is_active()
     -> Result<(), CoreError> {
-        struct TempFileGuard(PathBuf);
-        impl Drop for TempFileGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-
-        struct IdleLocalTransport;
-        impl crate::remote_tmux::TmuxTransport for IdleLocalTransport {
-            fn connect(
-                &mut self,
-            ) -> Result<crate::remote_tmux::TmuxTransportConnection, CoreError> {
-                Err(CoreError::backend("idle test transport", "offline"))
-            }
-        }
-
         let local_cfg = code_buddy_core::LocalHostConfig::new(HostId::new("local"), "Local")
             .map_err(CoreError::from)?;
         let local_tmux = RemoteTmuxSessionBackend::with_local_transport(
             &local_cfg,
-            IdleLocalTransport,
+            IdleTestTransport,
             Duration::from_secs(30),
             Duration::from_secs(30),
         )?;
@@ -11858,6 +12380,7 @@ mod tests {
                 },
             ],
             sidebar_mode: SidebarMode::Condensed,
+            dismissed_remote_panes: BTreeMap::new(),
         };
         save_sessions_state_atomic(&temp_path, &saved_state)
             .map_err(|err| CoreError::backend("save test sessions", err.to_string()))?;
@@ -11867,10 +12390,13 @@ mod tests {
             live_saved_session_slots: live_slots,
             next_session_label_number: next_label,
             sidebar_mode: restored_sidebar_mode,
+            dismissed_remote_panes: _,
+            saved_remote_roster_hosts: _,
+            startup_fallback_shell_pending: _,
         } = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
-            Some(&temp_path),
+            load_startup_sessions_state(Some(&temp_path)),
             Some("/tmp"),
             SidebarMode::Expanded,
             &mut last_error,
@@ -11903,7 +12429,7 @@ mod tests {
         let restored_hidden = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
-            Some(&temp_path),
+            load_startup_sessions_state(Some(&temp_path)),
             Some("/tmp"),
             SidebarMode::Expanded,
             &mut last_error,
@@ -11916,7 +12442,7 @@ mod tests {
         let restored_missing = restore_startup_sessions(
             &mut runtime,
             &mut buddies,
-            Some(&missing_path),
+            load_startup_sessions_state(Some(&missing_path)),
             Some("/tmp"),
             SidebarMode::Condensed,
             &mut last_error,
@@ -11924,6 +12450,448 @@ mod tests {
         assert_eq!(last_error, None);
         assert_eq!(restored_missing.sidebar_mode, SidebarMode::Condensed);
         assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
+        Ok(())
+    }
+
+    #[test]
+    fn restore_startup_sessions_skips_default_local_zsh_when_remote_sessions_are_pending()
+    -> Result<(), CoreError> {
+        let mbp = HostId::new("mbp");
+        let mini = HostId::new("mini");
+        let mut multi = MultiHostSessionBackend::new(
+            mbp.clone(),
+            crate::local_pty::LocalPtySessionBackend::new(),
+        );
+        let remote_cfg = code_buddy_core::RemoteHostConfig::new(mini.clone(), "Mac Mini", "mini")
+            .map_err(CoreError::from)?;
+        let remote_tmux = RemoteTmuxSessionBackend::with_transport(
+            remote_cfg.clone(),
+            IdleTestTransport,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )?;
+        multi.add_remote_host(mini.clone(), remote_tmux);
+
+        let size = TerminalSize::new(80, 24, 8, 16)?;
+        let mut runtime = CockpitRuntime::new(
+            Host::local(mbp, "MacBook Pro"),
+            multi,
+            size,
+            GhosttyTerminalBackend::new,
+        );
+        runtime.register_host(remote_cfg.to_host())?;
+        let mut buddies = BuddiesSliverState::new();
+        let mut last_error = None;
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "code-buddy-test-remote-only-restore-{}.json",
+            std::process::id()
+        ));
+        let _temp_guard = TempFileGuard(temp_path.clone());
+        std::fs::write(
+            &temp_path,
+            r#"{"version":1,"sidebar_mode":"expanded","sessions":[{"host_id":"mini","title":"Mini Agent","working_directory":"/Volumes/Tabletop","active":true,"tmux_pane_id":"%7"}]}"#,
+        )
+        .map_err(|err| CoreError::backend("write remote-only sessions", err.to_string()))?;
+
+        let restored = restore_startup_sessions(
+            &mut runtime,
+            &mut buddies,
+            load_startup_sessions_state(Some(&temp_path)),
+            Some("/tmp"),
+            SidebarMode::Expanded,
+            &mut last_error,
+        );
+
+        assert_eq!(last_error, None);
+        assert!(
+            runtime.controller().sessions().is_empty(),
+            "must not spawn an extra local zsh when saved remote sessions are pending"
+        );
+        assert_eq!(restored.pending_remote_sessions.len(), 1);
+        assert_eq!(
+            restored.pending_remote_sessions[0].1.tmux_pane_id.as_deref(),
+            Some("%7")
+        );
+        assert!(restored.startup_fallback_shell_pending);
+        assert!(restored.saved_remote_roster_hosts.contains(&mini));
+        Ok(())
+    }
+
+    #[test]
+    fn should_bootstrap_local_tmux_session_defers_when_remote_sessions_or_adopters_exist() {
+        let mbp = HostId::new("mbp");
+        let mini = HostId::new("mini");
+        let no_remotes = HashSet::new();
+        let with_mini = HashSet::from([mini.clone()]);
+
+        assert!(should_bootstrap_local_tmux_session(
+            None,
+            &mbp,
+            &no_remotes,
+            false
+        ));
+        assert!(!should_bootstrap_local_tmux_session(
+            None,
+            &mbp,
+            &with_mini,
+            true
+        ));
+        assert!(should_bootstrap_local_tmux_session(
+            None,
+            &mbp,
+            &with_mini,
+            false
+        ));
+
+        let remote_only = PersistedSessionsState {
+            sessions: vec![PersistedSession {
+                host_id: mini.clone(),
+                title: "Mini".into(),
+                working_directory: None,
+                linked_ticket_id: None,
+                buddy_species: None,
+                buddy_icon: None,
+                buddy_note: None,
+                active: true,
+                tmux_pane_id: Some("%1".into()),
+            }],
+            sidebar_mode: SidebarMode::Expanded,
+            dismissed_remote_panes: BTreeMap::new(),
+        };
+        assert!(!should_bootstrap_local_tmux_session(
+            Some(&remote_only),
+            &mbp,
+            &with_mini,
+            false
+        ));
+
+        let with_local = PersistedSessionsState {
+            sessions: vec![
+                PersistedSession {
+                    host_id: mbp.clone(),
+                    title: "Local".into(),
+                    working_directory: None,
+                    linked_ticket_id: None,
+                    buddy_species: None,
+                    buddy_icon: None,
+                    buddy_note: None,
+                    active: true,
+                    tmux_pane_id: Some("%0".into()),
+                },
+                remote_only.sessions[0].clone(),
+            ],
+            sidebar_mode: SidebarMode::Expanded,
+            dismissed_remote_panes: BTreeMap::new(),
+        };
+        assert!(should_bootstrap_local_tmux_session(
+            Some(&with_local),
+            &mbp,
+            &with_mini,
+            true
+        ));
+    }
+
+    #[test]
+    fn reconcile_remote_adoption_preserves_saved_order_skips_unrelated_and_supports_close_and_reattach()
+    -> Result<(), CoreError> {
+        let (transport, wire_tx, cmd_rx) = OneShotTestTransport::pair();
+        let mbp = HostId::new("mbp");
+        let mini = HostId::new("mini");
+        let remote_cfg = code_buddy_core::RemoteHostConfig::new(mini.clone(), "Mac Mini", "mini")
+            .map_err(CoreError::from)?;
+        let remote_tmux = RemoteTmuxSessionBackend::with_transport(
+            remote_cfg.clone(),
+            transport,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )?;
+        let mut multi = MultiHostSessionBackend::new(
+            mbp.clone(),
+            crate::local_pty::LocalPtySessionBackend::new(),
+        );
+        multi.add_remote_host(mini.clone(), remote_tmux);
+
+        let size = TerminalSize::new(80, 24, 8, 16)?;
+        let mut runtime = CockpitRuntime::new(
+            Host::local(mbp, "MacBook Pro"),
+            multi,
+            size,
+            GhosttyTerminalBackend::new,
+        );
+        runtime.register_host(remote_cfg.to_host())?;
+        let mut buddies = BuddiesSliverState::new();
+        let mut last_error = None;
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "code-buddy-test-remote-roster-{}.json",
+            std::process::id()
+        ));
+        let _temp_guard = TempFileGuard(temp_path.clone());
+        let saved_state = PersistedSessionsState {
+            sessions: vec![
+                PersistedSession {
+                    host_id: mini.clone(),
+                    title: "Saved First".into(),
+                    working_directory: Some("/Volumes/Tabletop/a".into()),
+                    linked_ticket_id: None,
+                    buddy_species: None,
+                    buddy_icon: None,
+                    buddy_note: None,
+                    active: false,
+                    tmux_pane_id: Some("%1".into()),
+                },
+                PersistedSession {
+                    host_id: mini.clone(),
+                    title: "Saved Second".into(),
+                    working_directory: Some("/Volumes/Tabletop/b".into()),
+                    linked_ticket_id: None,
+                    buddy_species: None,
+                    buddy_icon: None,
+                    buddy_note: None,
+                    active: true,
+                    tmux_pane_id: Some("%2".into()),
+                },
+            ],
+            sidebar_mode: SidebarMode::Expanded,
+            dismissed_remote_panes: BTreeMap::from([(
+                mini.clone(),
+                BTreeSet::from(["%9".to_string()]),
+            )]),
+        };
+        save_sessions_state_atomic(&temp_path, &saved_state)
+            .map_err(|err| CoreError::backend("save roster sessions", err.to_string()))?;
+
+        let mut restored = restore_startup_sessions(
+            &mut runtime,
+            &mut buddies,
+            load_startup_sessions_state(Some(&temp_path)),
+            Some("/tmp"),
+            SidebarMode::Expanded,
+            &mut last_error,
+        );
+        assert_eq!(last_error, None);
+        assert!(runtime.controller().sessions().is_empty());
+
+        send_test_wire(&wire_tx, "%begin 100 1 0\n%end 100 1 0\n")?;
+        let cmd1 = cmd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("recv pause-after", err.to_string()))?;
+        assert!(cmd1.starts_with("refresh-client -f pause-after="));
+        send_test_wire(&wire_tx, "%begin 100 2 1\n%end 100 2 1\n")?;
+
+        let cmd2 = cmd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("recv list-panes", err.to_string()))?;
+        assert!(cmd2.starts_with("list-panes -s -F "));
+        send_test_wire(
+            &wire_tx,
+            concat!(
+                "%begin 100 3 1\n",
+                "$0\tAI-Welcome-Kit\t@0\tworker-a\t%10\t/Volumes/Tabletop/kit\t0\t\t\t1001\tzsh\n",
+                "$0\tcode-buddy\t@1\tsecond\t%2\t/Volumes/Tabletop/b\t0\t\t\t1002\tclaude\n",
+                "$0\tAI-Welcome-Kit\t@2\tdismissed\t%9\t/Volumes/Tabletop/kit\t0\t\t\t1003\tzsh\n",
+                "$0\tcode-buddy\t@3\tfirst\t%1\t/Volumes/Tabletop/a\t0\t\t\t1004\tclaude\n",
+                "%end 100 3 1\n",
+            ),
+        )?;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !runtime
+            .session_backend()
+            .synced_tmux_host_ids()
+            .contains(&mini)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(runtime.session_backend().synced_tmux_host_ids().contains(&mini));
+
+        let mut pruned_hosts = HashSet::new();
+        let mut unadopted = Vec::new();
+        let outcome = reconcile_discovered_panes_into_runtime(
+            &mut runtime,
+            &mut buddies.controller,
+            &mut restored.pending_remote_sessions,
+            &mut restored.live_saved_session_slots,
+            false,
+            false,
+            &mut pruned_hosts,
+            &mut restored.saved_remote_roster_hosts,
+            &mut restored.dismissed_remote_panes,
+            &mut unadopted,
+            &mut restored.startup_fallback_shell_pending,
+            &mut restored.next_session_label_number,
+        );
+        assert!(outcome.first_error.is_none());
+        assert!(outcome.adopted_any);
+        assert!(!outcome.spawned_fallback_shell);
+        assert!(!restored.startup_fallback_shell_pending);
+
+        let titles: Vec<&str> = runtime
+            .controller()
+            .sessions()
+            .iter()
+            .map(|session| session.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["Saved First", "Saved Second"]);
+
+        let unadopted_ids: BTreeSet<&str> = unadopted
+            .iter()
+            .map(|pane| pane.pane.pane_id.as_str())
+            .collect();
+        assert_eq!(unadopted_ids, BTreeSet::from(["%9", "%10"]));
+
+        let second_id = runtime.controller().sessions()[1].id;
+        let closed_info = runtime.session_backend().session_pane_info(second_id);
+        assert_eq!(
+            closed_info
+                .as_ref()
+                .map(|(pane, adopted)| (pane.pane.pane_id.as_str(), *adopted)),
+            Some(("%2", true))
+        );
+        runtime.close_session(second_id)?;
+        let local_host_id = runtime.local_host_id().clone();
+        record_closed_remote_pane(
+            &local_host_id,
+            closed_info,
+            &mut restored.dismissed_remote_panes,
+            &mut restored.saved_remote_roster_hosts,
+            &mut unadopted,
+        );
+        assert!(code_buddy_core::is_remote_pane_dismissed(
+            &restored.dismissed_remote_panes,
+            &mini,
+            "%2"
+        ));
+        assert!(unadopted.iter().any(|pane| pane.pane.pane_id == "%2"));
+
+        while let Ok(cmd) = cmd_rx.recv_timeout(Duration::from_millis(80)) {
+            assert!(
+                !cmd.starts_with("kill-pane"),
+                "closing adopted remote pane must never send kill-pane, got: {cmd}"
+            );
+        }
+
+        let reattached_id = attach_unadopted_remote_pane_in_runtime(
+            &mut runtime,
+            &mut unadopted,
+            &mut restored.dismissed_remote_panes,
+            &mini,
+            "%2",
+        )?;
+        assert_eq!(
+            runtime.session_backend().session_tmux_pane_id(reattached_id).as_deref(),
+            Some("%2")
+        );
+        assert!(!code_buddy_core::is_remote_pane_dismissed(
+            &restored.dismissed_remote_panes,
+            &mini,
+            "%2"
+        ));
+        assert!(!unadopted.iter().any(|pane| pane.pane.pane_id == "%2"));
+
+        let unadopted_before_err = unadopted.clone();
+        let dismissed_before_err = restored.dismissed_remote_panes.clone();
+        let sessions_before_err = runtime.controller().sessions().len();
+        let missing_err = attach_unadopted_remote_pane_in_runtime(
+            &mut runtime,
+            &mut unadopted,
+            &mut restored.dismissed_remote_panes,
+            &mini,
+            "%999",
+        );
+        assert!(matches!(missing_err, Err(CoreError::BackendFailure { .. })));
+        assert_eq!(unadopted, unadopted_before_err);
+        assert_eq!(restored.dismissed_remote_panes, dismissed_before_err);
+        assert_eq!(runtime.controller().sessions().len(), sessions_before_err);
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_spawns_fallback_local_shell_when_remote_host_syncs_with_zero_sessions()
+    -> Result<(), CoreError> {
+        let (transport, wire_tx, cmd_rx) = OneShotTestTransport::pair();
+        let mbp = HostId::new("mbp");
+        let mini = HostId::new("mini");
+        let remote_cfg = code_buddy_core::RemoteHostConfig::new(mini.clone(), "Mac Mini", "mini")
+            .map_err(CoreError::from)?;
+        let remote_tmux = RemoteTmuxSessionBackend::with_transport(
+            remote_cfg.clone(),
+            transport,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )?;
+        let mut multi = MultiHostSessionBackend::new(
+            mbp.clone(),
+            crate::local_pty::LocalPtySessionBackend::new(),
+        );
+        multi.add_remote_host(mini.clone(), remote_tmux);
+
+        let size = TerminalSize::new(80, 24, 8, 16)?;
+        let mut runtime = CockpitRuntime::new(
+            Host::local(mbp.clone(), "MacBook Pro"),
+            multi,
+            size,
+            GhosttyTerminalBackend::new,
+        );
+        runtime.register_host(remote_cfg.to_host())?;
+        let mut buddies = BuddiesSliverState::new();
+        let mut last_error = None;
+
+        let mut restored = restore_startup_sessions(
+            &mut runtime,
+            &mut buddies,
+            None,
+            Some("/tmp"),
+            SidebarMode::Expanded,
+            &mut last_error,
+        );
+        assert_eq!(last_error, None);
+        assert!(runtime.controller().sessions().is_empty());
+        assert!(restored.startup_fallback_shell_pending);
+
+        send_test_wire(&wire_tx, "%begin 100 1 0\n%end 100 1 0\n")?;
+        let _ = cmd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("recv pause", err.to_string()))?;
+        send_test_wire(&wire_tx, "%begin 100 2 1\n%end 100 2 1\n")?;
+        let _ = cmd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("recv list", err.to_string()))?;
+        send_test_wire(&wire_tx, "%begin 100 3 1\n%end 100 3 1\n")?;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !runtime
+            .session_backend()
+            .synced_tmux_host_ids()
+            .contains(&mini)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut pruned_hosts = HashSet::new();
+        let mut unadopted = Vec::new();
+        let outcome = reconcile_discovered_panes_into_runtime(
+            &mut runtime,
+            &mut buddies.controller,
+            &mut restored.pending_remote_sessions,
+            &mut restored.live_saved_session_slots,
+            false,
+            false,
+            &mut pruned_hosts,
+            &mut restored.saved_remote_roster_hosts,
+            &mut restored.dismissed_remote_panes,
+            &mut unadopted,
+            &mut restored.startup_fallback_shell_pending,
+            &mut restored.next_session_label_number,
+        );
+        assert!(outcome.first_error.is_none());
+        assert!(outcome.spawned_fallback_shell);
+        assert!(!restored.startup_fallback_shell_pending);
+        assert_eq!(runtime.controller().sessions().len(), 1);
+        assert_eq!(runtime.controller().sessions()[0].host_id, mbp);
         Ok(())
     }
 

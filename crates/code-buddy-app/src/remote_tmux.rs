@@ -89,6 +89,8 @@ const WORKER_SHUTDOWN_POLL_SLICE: Duration = Duration::from_millis(10);
 const TMUX_REDRAW_RESTORE_DELAY: Duration = Duration::from_millis(40);
 /// Settle delay after restoring `tmux` dimensions so full-screen TUIs finish repainting before `capture-pane`.
 const TMUX_REDRAW_CAPTURE_DELAY: Duration = Duration::from_millis(50);
+/// Minimum consecutive remote reconnect attempts before startup considers an unreachable Host settled for local fallback (`PROG-051`).
+const MIN_RECONNECT_ATTEMPTS_FOR_FALLBACK: u32 = 2;
 
 /// Live connection status for a remote SSH Host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,6 +412,20 @@ impl LocalTmuxTransport {
         socket_name: impl Into<String>,
         session_name: impl Into<String>,
     ) -> Result<Self, CoreError> {
+        Self::probe_and_connect_with_bootstrap(socket_name, session_name, true)
+            .map(|(transport, _)| transport)
+    }
+
+    /// Validates `socket_name`/`session_name` and probes local `tmux >= 3.2`, attaching immediately if
+    /// the isolated session already exists or bootstrapping a new session only when `bootstrap_if_missing` is `true`.
+    ///
+    /// Returns `(transport, connected_to_session)` where `connected_to_session` is `false` when no
+    /// local session existed and `bootstrap_if_missing` was `false` so the worker can start idle.
+    pub fn probe_and_connect_with_bootstrap(
+        socket_name: impl Into<String>,
+        session_name: impl Into<String>,
+        bootstrap_if_missing: bool,
+    ) -> Result<(Self, bool), CoreError> {
         let socket_name = socket_name.into();
         let session_name = session_name.into();
         let validation_config = LocalHostConfig {
@@ -426,10 +442,15 @@ impl LocalTmuxTransport {
             session_name,
             initial_connection: None,
         };
-        transport.ensure_session_started()?;
+        if !transport.has_existing_session()? {
+            if !bootstrap_if_missing {
+                return Ok((transport, false));
+            }
+            transport.ensure_session_started()?;
+        }
         let initial = transport.spawn_connection()?;
         transport.initial_connection = Some(initial);
-        Ok(transport)
+        Ok((transport, true))
     }
 
     /// Returns `true` when `self.session_name` already exists on `self.socket_name` using exact `=` matching.
@@ -774,6 +795,7 @@ enum PendingRedrawStage {
 struct BoundPane {
     pane_id: String,
     window_id: String,
+    last_pane_info: TmuxPaneInfo,
     size: TerminalSize,
     adopted: bool,
     exited: bool,
@@ -830,6 +852,8 @@ impl Drop for ActiveConnection {
 /// recovers automatically from dropped sockets / laptop sleep, and detaches cleanly on `Drop`.
 pub struct RemoteTmuxSessionBackend {
     host_id: HostId,
+    adopt_existing_sessions: bool,
+    kill_adopted_on_close: bool,
     command_tx: SyncSender<WorkerCommand>,
     output_rxs: BTreeMap<SessionId, Receiver<Vec<u8>>>,
     bg_poll_cursor: usize,
@@ -839,6 +863,9 @@ pub struct RemoteTmuxSessionBackend {
     session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
     session_runtime_metadata: Arc<Mutex<HashMap<SessionId, PaneRuntimeMetadata>>>,
     session_pane_ids: Arc<Mutex<HashMap<SessionId, String>>>,
+    session_pane_infos: Arc<Mutex<HashMap<SessionId, (DiscoveredRemotePane, bool)>>>,
+    unattached_live_panes: Arc<Mutex<Vec<DiscoveredRemotePane>>>,
+    unattached_dirty: Arc<AtomicBool>,
     initial_list_synced: Arc<AtomicBool>,
     metadata_dirty: Arc<AtomicBool>,
     host_is_active: Arc<AtomicBool>,
@@ -895,34 +922,39 @@ impl RemoteTmuxSessionBackend {
 
     /// Creates a dedicated persistent local `tmux -C` backend (`code-buddy-local`, zero SSH).
     pub fn new_local(local_config: &LocalHostConfig) -> Result<Self, CoreError> {
-        Self::new_local_inner(local_config, None)
+        Self::new_local_inner(local_config, None, true)
     }
 
-    /// Creates a dedicated persistent local `tmux -C` backend wired to an event-driven `WakeupSignal`.
-    pub fn new_local_with_wakeup(
+    /// Creates a dedicated persistent local `tmux -C` backend wired to `wakeup_signal`, deferring
+    /// new session creation when `bootstrap_if_missing` is `false` and no local session exists yet.
+    pub fn new_local_with_wakeup_and_bootstrap(
         local_config: &LocalHostConfig,
         wakeup_signal: WakeupSignal,
+        bootstrap_if_missing: bool,
     ) -> Result<Self, CoreError> {
-        Self::new_local_inner(local_config, Some(wakeup_signal))
+        Self::new_local_inner(local_config, Some(wakeup_signal), bootstrap_if_missing)
     }
 
     /// Probes local `tmux >= 3.2`, connects the isolated local server, and launches the local `tmux` worker.
     fn new_local_inner(
         local_config: &LocalHostConfig,
         wakeup_signal: Option<WakeupSignal>,
+        bootstrap_if_missing: bool,
     ) -> Result<Self, CoreError> {
         let carrier = build_local_tmux_carrier(local_config)?;
-        let transport = LocalTmuxTransport::probe_and_connect(
+        let (transport, connected_to_session) = LocalTmuxTransport::probe_and_connect_with_bootstrap(
             &local_config.tmux_socket,
             &local_config.tmux_session,
+            bootstrap_if_missing,
         )?;
-        Self::with_transport_options_and_wakeup(
+        Self::with_transport_options_wakeup_and_idle(
             carrier,
             transport,
             DEFAULT_RECONNECT_INITIAL_BACKOFF,
             DEFAULT_PANE_LIVENESS_POLL_INTERVAL,
             RemoteTmuxOptions::local_persistent(),
             wakeup_signal,
+            !connected_to_session,
         )
     }
 
@@ -988,6 +1020,27 @@ impl RemoteTmuxSessionBackend {
         options: RemoteTmuxOptions,
         wakeup_signal: Option<WakeupSignal>,
     ) -> Result<Self, CoreError> {
+        Self::with_transport_options_wakeup_and_idle(
+            host_config,
+            transport,
+            initial_reconnect_backoff,
+            liveness_poll_interval,
+            options,
+            wakeup_signal,
+            false,
+        )
+    }
+
+    /// Shared constructor wiring `RemoteWorker` with optional initial `idle_empty` state (`RULE-027`).
+    fn with_transport_options_wakeup_and_idle<T: TmuxTransport>(
+        host_config: RemoteHostConfig,
+        transport: T,
+        initial_reconnect_backoff: Duration,
+        liveness_poll_interval: Duration,
+        options: RemoteTmuxOptions,
+        wakeup_signal: Option<WakeupSignal>,
+        start_idle_empty: bool,
+    ) -> Result<Self, CoreError> {
         host_config.validate().map_err(CoreError::from)?;
 
         let clamped_backoff = initial_reconnect_backoff.min(MAX_RECONNECT_BACKOFF);
@@ -1001,11 +1054,19 @@ impl RemoteTmuxSessionBackend {
         let session_cwds = Arc::new(Mutex::new(HashMap::new()));
         let session_runtime_metadata = Arc::new(Mutex::new(HashMap::new()));
         let session_pane_ids = Arc::new(Mutex::new(HashMap::new()));
-        let initial_list_synced = Arc::new(AtomicBool::new(false));
+        let session_pane_infos = Arc::new(Mutex::new(HashMap::new()));
+        let unattached_live_panes = Arc::new(Mutex::new(Vec::new()));
+        let unattached_dirty = Arc::new(AtomicBool::new(false));
+        let initial_list_synced = Arc::new(AtomicBool::new(start_idle_empty));
         let metadata_dirty = Arc::new(AtomicBool::new(false));
         let host_is_active = Arc::new(AtomicBool::new(true));
         let worker_wakeup = wakeup_signal.clone();
-        let status = Arc::new(Mutex::new(RemoteConnectionStatus::Connecting));
+        let initial_status = if start_idle_empty {
+            RemoteConnectionStatus::Disconnected
+        } else {
+            RemoteConnectionStatus::Connecting
+        };
+        let status = Arc::new(Mutex::new(initial_status));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let worker_exited = Arc::new(AtomicBool::new(false));
         let force_shutdown: SharedShutdownHook = Arc::new(Mutex::new(None));
@@ -1027,6 +1088,8 @@ impl RemoteTmuxSessionBackend {
                 CoreError::backend("spawn remote tmux command bridge", err.to_string())
             })?;
 
+        let adopt_existing_sessions = host_config.adopt_existing_sessions;
+        let kill_adopted_on_close = options.kill_adopted_on_close;
         let worker_state = RemoteWorker {
             host_config: host_config.clone(),
             options,
@@ -1040,6 +1103,9 @@ impl RemoteTmuxSessionBackend {
             session_cwds: Arc::clone(&session_cwds),
             session_runtime_metadata: Arc::clone(&session_runtime_metadata),
             session_pane_ids: Arc::clone(&session_pane_ids),
+            session_pane_infos: Arc::clone(&session_pane_infos),
+            unattached_live_panes: Arc::clone(&unattached_live_panes),
+            unattached_dirty: Arc::clone(&unattached_dirty),
             initial_list_synced: Arc::clone(&initial_list_synced),
             metadata_dirty: Arc::clone(&metadata_dirty),
             host_is_active: Arc::clone(&host_is_active),
@@ -1059,7 +1125,7 @@ impl RemoteTmuxSessionBackend {
             session_by_pane: HashMap::new(),
             announced_panes: HashSet::new(),
             closed_panes: HashSet::new(),
-            idle_empty: false,
+            idle_empty: start_idle_empty,
             kill_bootstrap_pane_on_next_list: false,
             last_liveness_poll: Instant::now(),
         };
@@ -1072,6 +1138,8 @@ impl RemoteTmuxSessionBackend {
 
         Ok(Self {
             host_id,
+            adopt_existing_sessions,
+            kill_adopted_on_close,
             command_tx,
             output_rxs: BTreeMap::new(),
             bg_poll_cursor: 0,
@@ -1081,6 +1149,9 @@ impl RemoteTmuxSessionBackend {
             session_cwds,
             session_runtime_metadata,
             session_pane_ids,
+            session_pane_infos,
+            unattached_live_panes,
+            unattached_dirty,
             initial_list_synced,
             metadata_dirty,
             host_is_active,
@@ -1166,6 +1237,32 @@ impl RemoteTmuxSessionBackend {
         self.initial_list_synced.load(Ordering::Acquire)
     }
 
+    /// Returns `true` when this Host is configured to discover and adopt pre-existing `tmux` panes.
+    pub fn adopts_existing_sessions(&self) -> bool {
+        self.adopt_existing_sessions
+    }
+
+    /// Returns the latest `DiscoveredRemotePane` snapshot and `adopted` flag for `session_id`, if bound.
+    pub fn session_pane_info(&self, session_id: SessionId) -> Option<(DiscoveredRemotePane, bool)> {
+        self.session_pane_infos
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).cloned())
+    }
+
+    /// Returns all currently live, unattached `tmux` panes last observed on this Host.
+    pub fn unattached_live_panes(&self) -> Vec<DiscoveredRemotePane> {
+        self.unattached_live_panes
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` if `unattached_live_panes` changed since the last check and clears the flag.
+    pub fn take_unattached_dirty(&self) -> bool {
+        self.unattached_dirty.swap(false, Ordering::AcqRel)
+    }
+
     /// Returns the `tmux` pane identifier (for example `%3`) bound to `session_id`, if any.
     pub fn session_tmux_pane_id(&self, session_id: SessionId) -> Option<String> {
         self.session_pane_ids
@@ -1199,6 +1296,9 @@ impl RemoteTmuxSessionBackend {
         if let Ok(mut map) = self.session_runtime_metadata.lock() {
             map.insert(session_id, runtime_metadata_from_pane(&discovered.pane));
         }
+        if let Ok(mut infos) = self.session_pane_infos.lock() {
+            infos.insert(session_id, (discovered.clone(), true));
+        }
         self.metadata_dirty.store(true, Ordering::Release);
         let (output_tx, output_rx) =
             mpsc::sync_channel::<Vec<u8>>(MAX_QUEUED_REMOTE_CHUNKS_PER_SESSION);
@@ -1219,10 +1319,20 @@ impl RemoteTmuxSessionBackend {
             if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
                 pane_ids.remove(&session_id);
             }
+            if let Ok(mut infos) = self.session_pane_infos.lock() {
+                infos.remove(&session_id);
+            }
             if let Ok(mut map) = self.session_runtime_metadata.lock() {
                 map.remove(&session_id);
             }
             return Err(err);
+        }
+        if let Ok(mut unattached) = self.unattached_live_panes.lock() {
+            let before_len = unattached.len();
+            unattached.retain(|entry| entry.pane.pane_id != discovered.pane.pane_id);
+            if unattached.len() != before_len {
+                self.unattached_dirty.store(true, Ordering::Release);
+            }
         }
         Ok(())
     }
@@ -1399,6 +1509,20 @@ impl SessionBackend for RemoteTmuxSessionBackend {
         if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
             pane_ids.remove(&session_id);
         }
+        let closed_info = self
+            .session_pane_infos
+            .lock()
+            .ok()
+            .and_then(|mut infos| infos.remove(&session_id));
+        if let Some((pane_info, adopted)) = closed_info
+            && adopted
+            && !self.kill_adopted_on_close
+            && !pane_info.pane.is_dead
+            && let Ok(mut unattached) = self.unattached_live_panes.lock()
+            && upsert_discovered_pane(&mut unattached, pane_info)
+        {
+            self.unattached_dirty.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -1520,6 +1644,9 @@ struct RemoteWorker<T: TmuxTransport> {
     session_cwds: Arc<Mutex<HashMap<SessionId, String>>>,
     session_runtime_metadata: Arc<Mutex<HashMap<SessionId, PaneRuntimeMetadata>>>,
     session_pane_ids: Arc<Mutex<HashMap<SessionId, String>>>,
+    session_pane_infos: Arc<Mutex<HashMap<SessionId, (DiscoveredRemotePane, bool)>>>,
+    unattached_live_panes: Arc<Mutex<Vec<DiscoveredRemotePane>>>,
+    unattached_dirty: Arc<AtomicBool>,
     initial_list_synced: Arc<AtomicBool>,
     metadata_dirty: Arc<AtomicBool>,
     host_is_active: Arc<AtomicBool>,
@@ -1899,6 +2026,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             BoundPane {
                 pane_id: pane_id.clone(),
                 window_id: pane.window_id.clone(),
+                last_pane_info: pane.clone(),
                 size,
                 adopted,
                 exited: pane.is_dead,
@@ -1913,7 +2041,26 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             sessions.insert(session_id);
         }
         if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
-            pane_ids.insert(session_id, pane_id);
+            pane_ids.insert(session_id, pane_id.clone());
+        }
+        if let Ok(mut infos) = self.session_pane_infos.lock() {
+            infos.insert(
+                session_id,
+                (
+                    DiscoveredRemotePane {
+                        host_id: self.host_config.id.clone(),
+                        pane: pane.clone(),
+                    },
+                    adopted,
+                ),
+            );
+        }
+        if let Ok(mut unattached) = self.unattached_live_panes.lock() {
+            let before_len = unattached.len();
+            unattached.retain(|entry| entry.pane.pane_id != pane_id);
+            if unattached.len() != before_len {
+                self.unattached_dirty.store(true, Ordering::Release);
+            }
         }
         if let Some(dir) = pane.working_directory.as_deref() {
             self.update_session_working_directory(session_id, dir);
@@ -2203,6 +2350,21 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 if let Ok(mut pane_ids) = self.session_pane_ids.lock() {
                     pane_ids.remove(&session_id);
                 }
+                if let Ok(mut infos) = self.session_pane_infos.lock() {
+                    infos.remove(&session_id);
+                }
+                if bound.adopted && !self.options.kill_adopted_on_close && !bound.exited {
+                    let pane_info = DiscoveredRemotePane {
+                        host_id: self.host_config.id.clone(),
+                        pane: bound.last_pane_info,
+                    };
+                    if let Ok(mut unattached) = self.unattached_live_panes.lock()
+                        && upsert_discovered_pane(&mut unattached, pane_info)
+                    {
+                        self.unattached_dirty.store(true, Ordering::Release);
+                        self.signal_wakeup();
+                    }
+                }
                 if self.options.kill_adopted_on_close && self.sessions_by_id.is_empty() {
                     self.idle_empty = true;
                     self.closed_panes.clear();
@@ -2415,6 +2577,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
     fn reconcile_panes(&mut self, panes: Vec<TmuxPaneInfo>) {
         let mut live_pane_ids = HashSet::with_capacity(panes.len());
         let mut all_discovered_enqueued = true;
+        let mut unattached_live = Vec::new();
         let kill_bootstrap_panes = self.kill_bootstrap_pane_on_next_list;
         if kill_bootstrap_panes {
             self.kill_bootstrap_pane_on_next_list = false;
@@ -2425,8 +2588,11 @@ impl<T: TmuxTransport> RemoteWorker<T> {
             live_pane_ids.insert(pane.pane_id.clone());
 
             if let Some(&session_id) = self.session_by_pane.get(&pane.pane_id) {
+                let mut bound_adopted = false;
                 if let Some(bound) = self.sessions_by_id.get_mut(&session_id) {
                     bound.window_id = pane.window_id.clone();
+                    bound.last_pane_info = pane.clone();
+                    bound_adopted = bound.adopted;
                     if pane.is_dead && !bound.exited {
                         bound.exited = true;
                         let exit_code = pane.effective_exit_code();
@@ -2439,6 +2605,18 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 if let Some(dir) = pane.working_directory.as_deref() {
                     self.update_session_working_directory(session_id, dir);
                 }
+                if let Ok(mut infos) = self.session_pane_infos.lock() {
+                    infos.insert(
+                        session_id,
+                        (
+                            DiscoveredRemotePane {
+                                host_id: self.host_config.id.clone(),
+                                pane: pane.clone(),
+                            },
+                            bound_adopted,
+                        ),
+                    );
+                }
                 self.update_session_runtime_metadata(session_id, &pane);
                 continue;
             }
@@ -2449,17 +2627,21 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                 continue;
             }
 
+            let discovered = DiscoveredRemotePane {
+                host_id: self.host_config.id.clone(),
+                pane: pane.clone(),
+            };
+            if !pane.is_dead {
+                unattached_live.push(discovered.clone());
+            }
+
             let adoptable = !pane.is_dead || self.options.configure_isolated_server;
             if self.host_config.adopt_existing_sessions
                 && adoptable
                 && !self.closed_panes.contains(&pane.pane_id)
                 && !self.announced_panes.contains(&pane.pane_id)
             {
-                let pane_id = pane.pane_id.clone();
-                let discovered = DiscoveredRemotePane {
-                    host_id: self.host_config.id.clone(),
-                    pane,
-                };
+                let pane_id = pane.pane_id;
                 // Insert into `announced_panes` only after enqueue succeeds so a full queue retries next poll.
                 if self.discovered_tx.try_send(discovered).is_ok() {
                     self.announced_panes.insert(pane_id);
@@ -2468,6 +2650,13 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     all_discovered_enqueued = false;
                 }
             }
+        }
+
+        if let Ok(mut guard) = self.unattached_live_panes.lock()
+            && *guard != unattached_live
+        {
+            *guard = unattached_live;
+            self.unattached_dirty.store(true, Ordering::Release);
         }
 
         for pane_id in bootstrap_panes_to_kill {
@@ -2729,9 +2918,41 @@ impl<T: TmuxTransport> RemoteWorker<T> {
     }
 
     fn set_status(&self, new_status: RemoteConnectionStatus) {
-        if let Ok(mut guard) = self.status.lock() {
-            *guard = new_status;
+        let changed = if let Ok(mut guard) = self.status.lock() {
+            if *guard != new_status {
+                *guard = new_status;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.signal_wakeup();
         }
+    }
+}
+
+/// Inserts or refreshes `pane` inside `panes`, matching by `(host_id, pane_id)` (`RULE-027`).
+///
+/// Returns `true` when `pane` was inserted or replaced a differing snapshot.
+pub(crate) fn upsert_discovered_pane(
+    panes: &mut Vec<DiscoveredRemotePane>,
+    pane: DiscoveredRemotePane,
+) -> bool {
+    if let Some(existing) = panes
+        .iter_mut()
+        .find(|entry| entry.host_id == pane.host_id && entry.pane.pane_id == pane.pane.pane_id)
+    {
+        if *existing == pane {
+            return false;
+        }
+        *existing = pane;
+        true
+    } else {
+        panes.push(pane);
+        true
     }
 }
 
@@ -2773,26 +2994,36 @@ pub enum LocalSessionBackend {
 impl LocalSessionBackend {
     /// Constructs the local backend from `config`, logging a warning and falling back to `Pty` if local `tmux` is unavailable.
     pub fn from_config(config: &LocalHostConfig) -> Self {
-        Self::from_config_inner(config, None)
+        Self::from_config_inner(config, None, true)
     }
 
-    /// Constructs the local backend from `config` wired to an event-driven `WakeupSignal`.
-    pub fn from_config_with_wakeup(config: &LocalHostConfig, wakeup_signal: WakeupSignal) -> Self {
-        Self::from_config_inner(config, Some(wakeup_signal))
+    /// Constructs the local backend from `config` wired to `wakeup_signal`, deferring creation of
+    /// an empty `code-buddy-local` `tmux` session when `bootstrap_if_missing` is `false`.
+    pub fn from_config_with_wakeup_and_bootstrap(
+        config: &LocalHostConfig,
+        wakeup_signal: WakeupSignal,
+        bootstrap_if_missing: bool,
+    ) -> Self {
+        Self::from_config_inner(config, Some(wakeup_signal), bootstrap_if_missing)
     }
 
     /// Resolves persistent local `tmux -C` when configured and available, falling back to ephemeral local PTY otherwise.
-    fn from_config_inner(config: &LocalHostConfig, wakeup_signal: Option<WakeupSignal>) -> Self {
+    fn from_config_inner(
+        config: &LocalHostConfig,
+        wakeup_signal: Option<WakeupSignal>,
+        bootstrap_if_missing: bool,
+    ) -> Self {
         if !config.persistent_tmux {
             return Self::Pty(match wakeup_signal {
                 Some(signal) => LocalPtySessionBackend::with_wakeup_signal(signal),
                 None => LocalPtySessionBackend::new(),
             });
         }
-        let tmux_result = match wakeup_signal.clone() {
-            Some(signal) => RemoteTmuxSessionBackend::new_local_with_wakeup(config, signal),
-            None => RemoteTmuxSessionBackend::new_local(config),
-        };
+        let tmux_result = RemoteTmuxSessionBackend::new_local_inner(
+            config,
+            wakeup_signal.clone(),
+            bootstrap_if_missing,
+        );
         match tmux_result {
             Ok(backend) => Self::Tmux(backend),
             Err(err) => {
@@ -2816,6 +3047,14 @@ impl LocalSessionBackend {
     pub fn session_tmux_pane_id(&self, session_id: SessionId) -> Option<String> {
         match self {
             Self::Tmux(backend) => backend.session_tmux_pane_id(session_id),
+            Self::Pty(_) => None,
+        }
+    }
+
+    /// Returns the latest `DiscoveredRemotePane` snapshot and `adopted` flag for `session_id`, or `None` for ephemeral PTY.
+    pub fn session_pane_info(&self, session_id: SessionId) -> Option<(DiscoveredRemotePane, bool)> {
+        match self {
+            Self::Tmux(backend) => backend.session_pane_info(session_id),
             Self::Pty(_) => None,
         }
     }
@@ -3071,6 +3310,61 @@ impl MultiHostSessionBackend {
         } else {
             self.remotes.get(host_id)?.session_tmux_pane_id(session_id)
         }
+    }
+
+    /// Returns the latest `DiscoveredRemotePane` snapshot and `adopted` flag for `session_id`, if backed by `tmux`.
+    pub fn session_pane_info(&self, session_id: SessionId) -> Option<(DiscoveredRemotePane, bool)> {
+        let host_id = self.session_hosts.get(&session_id)?;
+        if host_id == &self.local_host_id {
+            self.local.session_pane_info(session_id)
+        } else {
+            self.remotes.get(host_id)?.session_pane_info(session_id)
+        }
+    }
+
+    /// Returns `true` when at least one registered remote SSH Host has `adopt_existing_sessions` enabled.
+    pub fn has_adopting_remote_hosts(&self) -> bool {
+        self.remotes
+            .values()
+            .any(RemoteTmuxSessionBackend::adopts_existing_sessions)
+    }
+
+    /// Returns all currently live, unattached `tmux` panes across all registered remote Hosts.
+    pub fn remote_unattached_live_panes(&self) -> Vec<DiscoveredRemotePane> {
+        let mut panes = Vec::new();
+        for remote in self.remotes.values() {
+            panes.extend(remote.unattached_live_panes());
+        }
+        panes
+    }
+
+    /// Returns `true` if any remote Host's unattached live pane snapshot changed since the last check.
+    pub fn take_remote_unattached_dirty(&self) -> bool {
+        let mut dirty = false;
+        for remote in self.remotes.values() {
+            dirty |= remote.take_unattached_dirty();
+        }
+        dirty
+    }
+
+    /// Returns `true` once every configured `tmux` Host has either completed initial pane adoption
+    /// or settled into a disconnected/reconnecting state after repeated connection failures.
+    pub fn are_all_tmux_hosts_settled(&self, adopted_synced_hosts: &HashSet<HostId>) -> bool {
+        self.configured_tmux_host_ids().iter().all(|host_id| {
+            if adopted_synced_hosts.contains(host_id) {
+                return true;
+            }
+            if host_id == &self.local_host_id {
+                return false;
+            }
+            match self.remote_connection_status(host_id) {
+                Some(RemoteConnectionStatus::Disconnected) => true,
+                Some(RemoteConnectionStatus::Reconnecting { attempt, .. }) => {
+                    attempt >= MIN_RECONNECT_ATTEMPTS_FOR_FALLBACK
+                }
+                _ => false,
+            }
+        })
     }
 
     /// Returns all configured `tmux`-backed Host identifiers (local when persistent `tmux` is active, plus all remote Hosts).

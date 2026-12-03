@@ -2368,3 +2368,135 @@ fn remote_tmux_resize_cancels_pending_redraw_and_overlapping_captures_stay_suppr
     );
     Ok(())
 }
+
+#[test]
+fn remote_tmux_tracks_unattached_live_panes_and_restores_adopted_pane_to_unattached_on_close()
+-> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        make_test_host_config()?,
+        transport,
+        Duration::from_millis(25),
+        Duration::from_secs(30),
+    )?;
+
+    conn.send_wire("%begin 400 1 0\n%end 400 1 0\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 400 2 1\n%end 400 2 1\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire(concat!(
+        "%begin 400 3 1\n",
+        "$0\twork\t@0\talpha\t%1\t/Volumes/Tabletop/a\t0\t\t\t111\tclaude\n",
+        "$0\tkit\t@1\tbeta\t%2\t/Volumes/Tabletop/b\t0\t\t\t222\tzsh\n",
+        "%end 400 3 1\n",
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut discovered = Vec::new();
+    while Instant::now() < deadline && discovered.len() < 2 {
+        discovered.extend(backend.drain_discovered_panes());
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(discovered.len(), 2);
+    assert_eq!(backend.unattached_live_panes().len(), 2);
+
+    let session_id = SessionId::new(1);
+    let size = TerminalSize::new(100, 30, 8, 16)?;
+    backend.adopt_pane(session_id, &discovered[0], size)?;
+    let pane_info = backend.session_pane_info(session_id);
+    assert_eq!(
+        pane_info
+            .as_ref()
+            .map(|(entry, adopted)| (entry.pane.pane_id.as_str(), *adopted)),
+        Some(("%1", true))
+    );
+    let remaining_ids: Vec<String> = backend
+        .unattached_live_panes()
+        .into_iter()
+        .map(|entry| entry.pane.pane_id)
+        .collect();
+    assert_eq!(remaining_ids, vec!["%2".to_string()]);
+
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 401 4 1\n%end 401 4 1\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 401 5 1\n%end 401 5 1\n");
+
+    backend.close_session(session_id)?;
+    assert_eq!(backend.session_pane_info(session_id), None);
+    let after_close_ids: Vec<String> = backend
+        .unattached_live_panes()
+        .into_iter()
+        .map(|entry| entry.pane.pane_id)
+        .collect();
+    assert!(after_close_ids.contains(&"%1".to_string()));
+    assert!(after_close_ids.contains(&"%2".to_string()));
+
+    assert!(
+        conn.recv_command(Duration::from_millis(120)).is_err(),
+        "closing an adopted remote pane must not send kill-pane"
+    );
+    Ok(())
+}
+
+#[test]
+fn local_tmux_probe_with_bootstrap_false_skips_empty_session_and_attaches_existing()
+-> Result<(), CoreError> {
+    let Some(tmux_bin) = find_tmux_binary() else {
+        return Ok(());
+    };
+    let socket_name = format!("code-buddy-lazy-bootstrap-{}", std::process::id());
+    let session_name = "lazy-local";
+    let _ = Command::new(&tmux_bin)
+        .args(["-L", &socket_name, "kill-server"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _cleanup = TempTmuxServer {
+        tmux_bin: tmux_bin.clone(),
+        socket_name: socket_name.clone(),
+    };
+
+    let (transport_idle, connected_idle) =
+        LocalTmuxTransport::probe_and_connect_with_bootstrap(&socket_name, session_name, false)?;
+    assert!(!connected_idle);
+    drop(transport_idle);
+
+    let has_session_after_idle = Command::new(&tmux_bin)
+        .args([
+            "-L",
+            &socket_name,
+            "has-session",
+            "-t",
+            &format!("={session_name}"),
+        ])
+        .status()
+        .map_err(|err| CoreError::backend("has-session", err.to_string()))?;
+    assert!(
+        !has_session_after_idle.success(),
+        "bootstrap_if_missing=false must not spawn an empty local tmux session"
+    );
+
+    let started = Command::new(&tmux_bin)
+        .args([
+            "-L",
+            &socket_name,
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            session_name,
+        ])
+        .status()
+        .map_err(|err| CoreError::backend("start existing local session", err.to_string()))?;
+    assert!(started.success());
+
+    let (transport_attached, connected_existing) =
+        LocalTmuxTransport::probe_and_connect_with_bootstrap(&socket_name, session_name, false)?;
+    assert!(connected_existing);
+    drop(transport_attached);
+    Ok(())
+}

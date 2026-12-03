@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -91,13 +91,15 @@ impl SidebarMode {
     }
 }
 
-/// Ordered collection of persisted open Sessions and Sidebar display mode stored in `sessions.json`.
+/// Ordered collection of persisted open Sessions, Sidebar display mode, and dismissed remote panes stored in `sessions.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PersistedSessionsState {
     /// Persisted Sessions in Sidebar display order.
     pub sessions: Vec<PersistedSession>,
     /// Persisted Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
     pub sidebar_mode: SidebarMode,
+    /// Per-Host sets of remote `tmux` pane identifiers explicitly closed/detached by the user.
+    pub dismissed_remote_panes: BTreeMap<HostId, BTreeSet<String>>,
 }
 
 impl PersistedSessionsState {
@@ -106,6 +108,86 @@ impl PersistedSessionsState {
         self.sidebar_mode = sidebar_mode;
         self
     }
+
+    /// Returns `self` with `dismissed_remote_panes` set for fluent builder chaining alongside `capture_persisted_sessions`.
+    pub fn with_dismissed_remote_panes(
+        mut self,
+        dismissed_remote_panes: BTreeMap<HostId, BTreeSet<String>>,
+    ) -> Self {
+        self.dismissed_remote_panes = dismissed_remote_panes;
+        self
+    }
+}
+
+/// Records `tmux_pane_id` as explicitly dismissed on `host_id`, ignoring blank pane identifiers.
+pub fn record_dismissed_remote_pane(
+    dismissed: &mut BTreeMap<HostId, BTreeSet<String>>,
+    host_id: HostId,
+    tmux_pane_id: impl Into<String>,
+) -> bool {
+    let raw = tmux_pane_id.into();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    dismissed
+        .entry(host_id)
+        .or_default()
+        .insert(trimmed.to_string())
+}
+
+/// Clears `tmux_pane_id` from `host_id`'s dismissed set, removing the Host entry when empty.
+pub fn clear_dismissed_remote_pane(
+    dismissed: &mut BTreeMap<HostId, BTreeSet<String>>,
+    host_id: &HostId,
+    tmux_pane_id: &str,
+) -> bool {
+    let trimmed = tmux_pane_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(panes) = dismissed.get_mut(host_id) else {
+        return false;
+    };
+    let removed = panes.remove(trimmed);
+    if panes.is_empty() {
+        dismissed.remove(host_id);
+    }
+    removed
+}
+
+/// Returns `true` when `(host_id, tmux_pane_id)` is recorded in `dismissed`.
+pub fn is_remote_pane_dismissed(
+    dismissed: &BTreeMap<HostId, BTreeSet<String>>,
+    host_id: &HostId,
+    tmux_pane_id: &str,
+) -> bool {
+    let trimmed = tmux_pane_id.trim();
+    !trimmed.is_empty()
+        && dismissed
+            .get(host_id)
+            .is_some_and(|panes| panes.contains(trimmed))
+}
+
+/// Returns `true` when a discovered remote `tmux` pane should be auto-adopted into the Sidebar.
+///
+/// Panes matching a saved `sessions.json` entry always reattach. Otherwise, panes explicitly
+/// dismissed by the user or belonging to a remote Host that already has a saved roster in
+/// `sessions.json` stay unattached for on-demand attach instead of flooding the Sidebar.
+pub fn should_auto_adopt_discovered_remote_pane(
+    host_id: &HostId,
+    tmux_pane_id: &str,
+    matches_persisted_session: bool,
+    hosts_with_saved_roster: &HashSet<HostId>,
+    dismissed_remote_panes: &BTreeMap<HostId, BTreeSet<String>>,
+) -> bool {
+    if matches_persisted_session {
+        return true;
+    }
+    if is_remote_pane_dismissed(dismissed_remote_panes, host_id, tmux_pane_id) {
+        return false;
+    }
+    !hosts_with_saved_roster.contains(host_id)
 }
 
 /// Typed errors returned when loading, parsing, or atomically saving `sessions.json`.
@@ -173,6 +255,24 @@ pub fn serialize_sessions_state(state: &PersistedSessionsState) -> String {
         JsonValue::String(state.sidebar_mode.as_str().into()),
     );
     root.insert("sessions".into(), JsonValue::Array(sessions_json));
+    let mut dismissed_obj = BTreeMap::new();
+    for (host_id, panes) in &state.dismissed_remote_panes {
+        let encoded_panes: Vec<JsonValue> = panes
+            .iter()
+            .map(|pane_id| pane_id.trim())
+            .filter(|pane_id| !pane_id.is_empty())
+            .map(|pane_id| JsonValue::String(pane_id.to_string()))
+            .collect();
+        if !encoded_panes.is_empty() {
+            dismissed_obj.insert(host_id.to_string(), JsonValue::Array(encoded_panes));
+        }
+    }
+    if !dismissed_obj.is_empty() {
+        root.insert(
+            "dismissed_remote_panes".into(),
+            JsonValue::Object(dismissed_obj),
+        );
+    }
 
     let mut serialized = JsonValue::Object(root).to_json_string();
     serialized.push('\n');
@@ -234,9 +334,12 @@ pub fn parse_sessions_state(
         sessions.push(session);
     }
 
+    let dismissed_remote_panes = parse_dismissed_remote_panes(root.get("dismissed_remote_panes"))?;
+
     Ok(PersistedSessionsState {
         sessions,
         sidebar_mode,
+        dismissed_remote_panes,
     })
 }
 
@@ -491,6 +594,7 @@ where
     PersistedSessionsState {
         sessions,
         sidebar_mode: SidebarMode::Expanded,
+        dismissed_remote_panes: BTreeMap::new(),
     }
 }
 
@@ -606,6 +710,57 @@ fn persisted_session_to_json(session: &PersistedSession) -> JsonValue {
         optional_string_to_json(session.tmux_pane_id.as_deref()),
     );
     JsonValue::Object(map)
+}
+
+/// Parses optional `"dismissed_remote_panes"` (`{ "<host_id>": ["%1", ...] }`) with backward compatibility when missing or `null`.
+fn parse_dismissed_remote_panes(
+    value: Option<&JsonValue>,
+) -> Result<BTreeMap<HostId, BTreeSet<String>>, SessionPersistenceError> {
+    let Some(raw) = value else {
+        return Ok(BTreeMap::new());
+    };
+    if matches!(raw, JsonValue::Null) {
+        return Ok(BTreeMap::new());
+    }
+    let Some(hosts_map) = raw.as_object() else {
+        return Err(SessionPersistenceError::Parse(
+            "dismissed_remote_panes must be an object or null".into(),
+        ));
+    };
+
+    let mut parsed: BTreeMap<HostId, BTreeSet<String>> = BTreeMap::new();
+    for (raw_host_id, raw_panes) in hosts_map {
+        let trimmed_host = raw_host_id.trim();
+        if trimmed_host.is_empty() {
+            return Err(SessionPersistenceError::Parse(
+                "dismissed_remote_panes host key cannot be empty".into(),
+            ));
+        }
+        let Some(pane_values) = raw_panes.as_array() else {
+            return Err(SessionPersistenceError::Parse(format!(
+                "dismissed_remote_panes[{trimmed_host}] must be an array of strings"
+            )));
+        };
+        let mut host_panes = BTreeSet::new();
+        for (pane_index, raw_pane) in pane_values.iter().enumerate() {
+            let Some(pane_str) = raw_pane.as_str() else {
+                return Err(SessionPersistenceError::Parse(format!(
+                    "dismissed_remote_panes[{trimmed_host}][{pane_index}] must be a string"
+                )));
+            };
+            let trimmed_pane = pane_str.trim();
+            if !trimmed_pane.is_empty() {
+                host_panes.insert(trimmed_pane.to_string());
+            }
+        }
+        if !host_panes.is_empty() {
+            parsed
+                .entry(HostId::new(trimmed_host))
+                .or_default()
+                .extend(host_panes);
+        }
+    }
+    Ok(parsed)
 }
 
 /// Converts an optional string slice into `JsonValue::String` or `JsonValue::Null`.
