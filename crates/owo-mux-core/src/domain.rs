@@ -165,6 +165,20 @@ impl SessionTelemetry {
     }
 }
 
+/// Maximum Unicode scalar length allowed for a Sidebar Session folder name (matches bounded single-line Sidebar header width).
+pub const MAX_FOLDER_NAME_CHARS: usize = 64;
+
+/// A collapsible Sidebar folder grouping related terminal Sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFolder {
+    /// Stable unique identifier persisted in `sessions.json` (for example `folder-1`).
+    pub id: String,
+    /// User-visible folder name rendered in the Sidebar folder header.
+    pub name: String,
+    /// Whether child Sessions assigned to this folder are currently collapsed in the Sidebar.
+    pub collapsed: bool,
+}
+
 /// A single persistent terminal process running on a Host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
@@ -188,6 +202,8 @@ pub struct Session {
     pub telemetry: SessionTelemetry,
     /// Live coding agent detected for this Session via multi-signal classification.
     pub detected_agent: DetectedAgentKind,
+    /// Optional Sidebar folder identifier grouping this Session (`None` means root level).
+    pub folder_id: Option<String>,
 }
 
 /// Unique identifier for a dockable Panel inside the OwO Mux window.

@@ -1,4 +1,7 @@
-use owo_mux_app::{InlineRenameOutcome, InlineSessionRename, MAX_SESSION_TITLE_CHARS};
+use owo_mux_app::{
+    InlineRenameOutcome, InlineSessionRename, InlineSidebarRename, InlineSidebarRenameOutcome,
+    MAX_FOLDER_NAME_CHARS, MAX_SESSION_TITLE_CHARS, SidebarRenameTarget,
+};
 use owo_mux_core::SessionId;
 
 #[test]
@@ -149,5 +152,50 @@ fn inline_rename_handles_key_events_including_tab_option_chars_and_ctrl_shortcut
     assert_eq!(
         rename.handle_key("enter", None, false, false),
         InlineRenameOutcome::Commit(session_id, "api".into())
+    );
+}
+
+#[test]
+fn inline_sidebar_rename_supports_folder_and_session_targets_with_distinct_char_limits() {
+    let mut folder_rename = InlineSidebarRename::for_folder("folder-1", "New Folder");
+    assert_eq!(
+        folder_rename.target(),
+        &SidebarRenameTarget::Folder("folder-1".into())
+    );
+    assert!(folder_rename.is_all_selected());
+    assert_eq!(folder_rename.draft(), "New Folder");
+
+    assert_eq!(
+        folder_rename.handle_key("a", Some("Agents"), false, false),
+        InlineSidebarRenameOutcome::Continue
+    );
+    assert_eq!(
+        folder_rename.handle_key("enter", None, false, false),
+        InlineSidebarRenameOutcome::Commit(
+            SidebarRenameTarget::Folder("folder-1".into()),
+            "Agents".into()
+        )
+    );
+
+    let over_folder_limit = "f".repeat(MAX_FOLDER_NAME_CHARS + 8);
+    let clamped_folder = InlineSidebarRename::for_folder("folder-2", &over_folder_limit);
+    assert_eq!(clamped_folder.draft().chars().count(), MAX_FOLDER_NAME_CHARS);
+
+    let mut blank_folder = InlineSidebarRename::for_folder("folder-3", "   ");
+    assert_eq!(blank_folder.commit(), InlineSidebarRenameOutcome::Cancel);
+    assert_eq!(
+        blank_folder.handle_key("escape", None, false, false),
+        InlineSidebarRenameOutcome::Cancel
+    );
+
+    let session_id = SessionId::new(11);
+    let mut session_rename = InlineSidebarRename::for_session(session_id, "shell");
+    assert_eq!(
+        session_rename.target(),
+        &SidebarRenameTarget::Session(session_id)
+    );
+    assert_eq!(
+        session_rename.handle_key("enter", None, false, false),
+        InlineSidebarRenameOutcome::Commit(SidebarRenameTarget::Session(session_id), "shell".into())
     );
 }

@@ -17,6 +17,12 @@ pub enum CoreError {
     SessionIndexOutOfRange { index: usize, count: usize },
     /// Attempted to create or rename a Session with an empty or whitespace-only title.
     EmptySessionTitle,
+    /// Referenced a Sidebar Session folder identifier that does not exist in the controller.
+    UnknownFolder(String),
+    /// Attempted to create or rename a Sidebar Session folder with an empty or whitespace-only name.
+    EmptyFolderName,
+    /// Attempted to group a Session with itself into a new folder.
+    CannotGroupSameSession(SessionId),
     /// Terminal dimensions must be strictly positive in both columns and rows.
     InvalidTerminalSize { cols: u16, rows: u16 },
     /// A port adapter failed while talking to its underlying engine or OS primitive.
@@ -56,6 +62,11 @@ impl fmt::Display for CoreError {
                 write!(f, "session index {index} out of range for {count} sessions")
             }
             Self::EmptySessionTitle => write!(f, "session title cannot be empty"),
+            Self::UnknownFolder(folder_id) => write!(f, "unknown session folder: {folder_id}"),
+            Self::EmptyFolderName => write!(f, "folder name cannot be empty"),
+            Self::CannotGroupSameSession(session_id) => {
+                write!(f, "cannot group session {session_id} with itself")
+            }
             Self::InvalidTerminalSize { cols, rows } => {
                 write!(
                     f,

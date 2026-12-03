@@ -35,8 +35,11 @@ pub(crate) use buddies_sliver::{
 };
 pub(crate) use command_palette::{CommandPaletteState, render_command_palette};
 pub(crate) use session_tracker::{SessionTrackerState, render_session_tracker};
+#[cfg(test)]
+pub(crate) use sidebar::SidebarSpanKind;
 pub(crate) use sidebar::{
-    SessionDragReorderState, SidebarItemSpan, render_sidebar_panel, resolve_default_spawn_host,
+    DEFAULT_NEW_FOLDER_NAME, SessionDragReorderState, SidebarContextMenuTarget, SidebarDropTarget,
+    SidebarItemSpan, drop_slot_to_target_index, render_sidebar_panel, resolve_default_spawn_host,
 };
 pub(crate) use status_bar::{STATUS_BAR_HEIGHT_PX, render_status_bar};
 pub(crate) use system_monitor::{

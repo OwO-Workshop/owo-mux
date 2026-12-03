@@ -89,18 +89,18 @@ use crate::macos_qos::{ThreadQosClass, spawn_future_on_qos_queue, spawn_on_qos_q
 use crate::macos_window;
 use crate::panels::{
     AmbientSliverHost, ArtifactListProps, ArtifactPanelHost, BuddiesSliverState,
-    BuddyCharacterPickerState, BuddyCharacterPickerViewport, CommandPaletteState, MacOsBellPlayer,
-    MonitorHostPill, RightDrawerProps, RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX,
-    SessionDragReorderState, SessionTrackerState, SidebarItemSpan, SystemMonitorRenderProps,
+    BuddyCharacterPickerState, BuddyCharacterPickerViewport, CommandPaletteState,
+    DEFAULT_NEW_FOLDER_NAME, MacOsBellPlayer, MonitorHostPill, RightDrawerProps,
+    RunbookPopoverViewport, STATUS_BAR_HEIGHT_PX, SessionDragReorderState, SessionTrackerState,
+    SidebarContextMenuTarget, SidebarDropTarget, SidebarItemSpan, SystemMonitorRenderProps,
     SystemMonitorState, TicketDetailModalState, TicketsPanelState, ZoomModalState,
     ZoomModalViewport, active_builtin_icon_for_session, apply_buddy_picker_sprite,
-    detect_completed_tickets, error_should_offer_configure_hosts, render_ambient_sliver,
-    render_ambient_style_popover_overlay, render_buddy_character_picker, render_command_palette,
-    render_right_drawer,
-    render_runbook_step_popover, render_session_tracker, render_sidebar_panel, render_status_bar,
-    render_system_monitor_modal, render_ticket_detail_modal, render_tickets_kanban_modal,
-    render_toast_overlay, select_buddy_picker_custom_tab, select_buddy_picker_pack,
-    toggle_buddy_character_picker,
+    detect_completed_tickets, drop_slot_to_target_index, error_should_offer_configure_hosts,
+    render_ambient_sliver, render_ambient_style_popover_overlay, render_buddy_character_picker,
+    render_command_palette, render_right_drawer, render_runbook_step_popover,
+    render_session_tracker, render_sidebar_panel, render_status_bar, render_system_monitor_modal,
+    render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
+    select_buddy_picker_custom_tab, select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 use crate::persistence_worker::PersistenceWorker;
 use crate::remote_artifact::{
@@ -114,7 +114,9 @@ use crate::remote_tmux::{
 use crate::settings_window::{
     self, SettingsHostRow, SettingsSnapshot, SettingsWindow, apply_startup_app_settings,
 };
-use crate::sidebar_rename::{InlineRenameOutcome, InlineSessionRename};
+use crate::sidebar_rename::{
+    InlineSidebarRename, InlineSidebarRenameOutcome, SidebarRenameTarget,
+};
 use crate::system_metrics::{
     MetricsHostTarget, collect_metrics_for_host, collect_usage_cache_for_host, current_epoch_secs,
 };
@@ -125,9 +127,8 @@ use crate::terminal_canvas::{
     resolve_cmd_click_open_url, resolve_cmd_shift_c_copy_text, resolve_selected_copy_text,
 };
 use crate::theme::{
-    ResizeDividerMouseDownOutcome, RightPanelResizeState, SIDEBAR_CONTEXT_MENU_HEIGHT_PX,
-    TERMINAL_CONTEXT_MENU_WIDTH_PX, TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX, sidebar_width_px,
-    terminal_selection_colors,
+    ResizeDividerMouseDownOutcome, RightPanelResizeState, SIDEBAR_CONTEXT_MENU_WIDTH_PX,
+    TERMINAL_SMART_CONTEXT_MENU_WIDTH_PX, sidebar_width_px, terminal_selection_colors,
 };
 use crate::wakeup::{WakeupSignal, wakeup_channel};
 use crate::worktree_dispatch::{
@@ -596,12 +597,12 @@ pub struct CockpitShell {
     shaped_row_cache: Rc<RefCell<ShapedRowCache>>,
     /// Cached terminal geometry, drag/click selection state, and right-click context menu anchor.
     terminal_selection: TerminalSelectionState,
-    /// Active inline rename editor state for a Sidebar Session row, if any.
-    sidebar_rename: Option<InlineSessionRename>,
+    /// Active inline rename editor state for a Sidebar Session row or Folder header, if any.
+    sidebar_rename: Option<InlineSidebarRename>,
     /// Current 2-state display mode of the Left Sessions Sidebar (`Expanded` or `Condensed`).
     sidebar_mode: SidebarMode,
-    /// Active right-click context menu target and window coordinates for a Sidebar Session row, if any.
-    sidebar_context_menu: Option<(SessionId, Point<Pixels>)>,
+    /// Active right-click context menu target and window coordinates inside the Left Sessions Sidebar, if any.
+    sidebar_context_menu: Option<(SidebarContextMenuTarget, Point<Pixels>)>,
     /// Active floating Buddy character picker targeting a Sidebar Session row, if any.
     buddy_picker: Option<BuddyCharacterPickerState>,
     /// Active or threshold-armed Sidebar Session drag-reorder interaction shared by Expanded and Condensed modes.
@@ -4256,8 +4257,44 @@ impl CockpitShell {
         cx.notify();
     }
 
+    /// Spawns a new interactive Session on the active/default Host and assigns it directly into `folder_id`.
+    pub(crate) fn spawn_new_session_in_folder(
+        &mut self,
+        folder_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime.controller().folder(folder_id).is_none() {
+            return;
+        }
+        let target_host = crate::panels::resolve_default_spawn_host(self.runtime.controller());
+        let local_host_id = self.runtime.local_host_id().clone();
+        let label_number = self.next_session_label_number;
+        let result = match target_host {
+            Some(host_id) if host_id != local_host_id => {
+                let title = format!("{host_id} #{label_number}");
+                self.runtime
+                    .spawn_session(&host_id, title, None, Vec::new(), None)
+            }
+            _ => {
+                let title = format!("{} #{label_number}", default_shell_label());
+                self.runtime.spawn_local_session(title, None)
+            }
+        };
+        if let Ok(session_id) = result {
+            if let Err(err) = self.runtime.set_session_folder(session_id, Some(folder_id)) {
+                eprintln!(
+                    "owo-mux failed to assign spawned session {session_id} to folder {folder_id}: {err}"
+                );
+            } else if let Err(err) = self.runtime.set_folder_collapsed(folder_id, false) {
+                eprintln!("owo-mux failed to expand folder {folder_id}: {err}");
+            }
+        }
+        self.finish_session_spawn(result, window, cx);
+    }
+
     /// Focuses `session_id` on single left mouse-down in the Left Sessions Sidebar (Expanded or Condensed)
-    /// and arms a threshold-gated drag-reorder interaction when multiple Sessions exist.
+    /// and arms a threshold-gated drag-reorder/drag-to-folder interaction when reordering or folders are available.
     pub(crate) fn handle_sidebar_session_mouse_down(
         &mut self,
         session_id: SessionId,
@@ -4267,8 +4304,10 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.focus_session_by_id(session_id, window, cx);
-        let sessions = self.runtime.controller().sessions();
-        if sessions.len() > 1
+        let controller = self.runtime.controller();
+        let sessions = controller.sessions();
+        let can_drag = sessions.len() > 1 || !controller.folders().is_empty();
+        if can_drag
             && let Some(resolved_index) = sessions
                 .get(source_index)
                 .filter(|session| session.id == session_id)
@@ -4303,8 +4342,148 @@ impl CockpitShell {
             return;
         }
         self.dismiss_transient_overlays();
-        self.sidebar_rename = Some(InlineSessionRename::new(session_id, &current_title));
+        self.sidebar_rename = Some(InlineSidebarRename::for_session(session_id, &current_title));
         self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Enters inline rename mode on `folder_id`'s Sidebar header, auto-expanding a Condensed Sidebar first
+    /// so the inline editor is visible and focusing the shell so all keystrokes stay out of the PTY.
+    pub(crate) fn start_folder_rename(
+        &mut self,
+        folder_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current_name) = self
+            .runtime
+            .controller()
+            .folder(folder_id)
+            .map(|folder| folder.name.clone())
+        else {
+            return;
+        };
+        if self.sidebar_mode != SidebarMode::Expanded
+            && !self.set_sidebar_mode(SidebarMode::Expanded, cx)
+        {
+            cx.notify();
+            return;
+        }
+        self.dismiss_transient_overlays();
+        self.sidebar_rename = Some(InlineSidebarRename::for_folder(folder_id, &current_name));
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Creates a new Sidebar Session folder with `DEFAULT_NEW_FOLDER_NAME`, persists `sessions.json`, and opens inline rename on it.
+    pub(crate) fn create_folder_and_start_rename(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_transient_overlays();
+        match self.runtime.create_folder(DEFAULT_NEW_FOLDER_NAME) {
+            Ok(folder) => {
+                self.last_error = None;
+                self.persist_sessions_now();
+                self.start_folder_rename(&folder.id, window, cx);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Creates a new Sidebar Session folder containing `session_id`, persists `sessions.json`, and opens inline rename on it.
+    pub(crate) fn create_folder_with_session_and_start_rename(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime.controller().session(session_id).is_none() {
+            return;
+        }
+        self.dismiss_transient_overlays();
+        match self.runtime.create_folder(DEFAULT_NEW_FOLDER_NAME) {
+            Ok(folder) => {
+                if let Err(err) = self.runtime.set_session_folder(session_id, Some(&folder.id)) {
+                    self.last_error = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
+                self.last_error = None;
+                self.persist_sessions_now();
+                self.start_folder_rename(&folder.id, window, cx);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Toggles the collapsed state of `folder_id` and persists `sessions.json`.
+    pub(crate) fn toggle_folder_collapsed(&mut self, folder_id: &str, cx: &mut Context<Self>) {
+        self.dismiss_transient_overlays();
+        match self.runtime.toggle_folder_collapsed(folder_id) {
+            Ok(_) => {
+                self.last_error = None;
+                self.persist_sessions_now();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Moves `session_id` into `folder_id` (expanding that folder) or back to root (`None`) and persists `sessions.json`.
+    pub(crate) fn move_session_to_folder(
+        &mut self,
+        session_id: SessionId,
+        folder_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_transient_overlays();
+        match self.runtime.set_session_folder(session_id, folder_id) {
+            Ok(changed) => {
+                let expanded_changed = if let Some(target_folder_id) = folder_id {
+                    match self.runtime.set_folder_collapsed(target_folder_id, false) {
+                        Ok(expanded) => expanded,
+                        Err(err) => {
+                            eprintln!("owo-mux failed to expand folder {target_folder_id}: {err}");
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                self.last_error = None;
+                if changed || expanded_changed {
+                    self.persist_sessions_now();
+                }
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Deletes `folder_id` and moves all child Sessions back to root without closing any Session, then persists `sessions.json`.
+    pub(crate) fn ungroup_folder(&mut self, folder_id: &str, cx: &mut Context<Self>) {
+        self.dismiss_transient_overlays();
+        match self.runtime.delete_folder(folder_id) {
+            Ok(_) => {
+                self.last_error = None;
+                self.persist_sessions_now();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
         cx.notify();
     }
 
@@ -4323,19 +4502,28 @@ impl CockpitShell {
         }
     }
 
-    /// Opens the floating right-click context menu (`Rename` / `Change Character…` / `Close`) anchored to `position` for `session_id`.
+    /// Opens the floating right-click context menu anchored to `position` for `target` (`PanelBackground`, `Folder`, or `Session`).
     pub(crate) fn open_sidebar_context_menu(
         &mut self,
-        session_id: SessionId,
+        target: SidebarContextMenuTarget,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.runtime.controller().session(session_id).is_none() {
+        let target_valid = match &target {
+            SidebarContextMenuTarget::PanelBackground => true,
+            SidebarContextMenuTarget::Session(session_id) => {
+                self.runtime.controller().session(*session_id).is_some()
+            }
+            SidebarContextMenuTarget::Folder(folder_id) => {
+                self.runtime.controller().folder(folder_id).is_some()
+            }
+        };
+        if !target_valid {
             return;
         }
         self.dismiss_transient_overlays();
-        self.sidebar_context_menu = Some((session_id, position));
+        self.sidebar_context_menu = Some((target, position));
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -5964,20 +6152,20 @@ impl CockpitShell {
         cx.notify();
     }
 
-    /// Commits a non-blank manual Session rename, persists `sessions.json`, and returns focus to the terminal.
+    /// Commits a non-blank manual Session or Folder rename, persists `sessions.json`, and returns focus to the terminal.
     fn apply_inline_rename_outcome(
         &mut self,
-        outcome: InlineRenameOutcome,
+        outcome: InlineSidebarRenameOutcome,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match outcome {
-            InlineRenameOutcome::Continue => {}
-            InlineRenameOutcome::Cancel => {
+            InlineSidebarRenameOutcome::Continue => {}
+            InlineSidebarRenameOutcome::Cancel => {
                 self.sidebar_rename = None;
                 self.focus_handle.focus(window);
             }
-            InlineRenameOutcome::Commit(session_id, title) => {
+            InlineSidebarRenameOutcome::Commit(SidebarRenameTarget::Session(session_id), title) => {
                 self.sidebar_rename = None;
                 match self.runtime.rename_session(session_id, title) {
                     Ok(()) => {
@@ -5985,6 +6173,20 @@ impl CockpitShell {
                         self.persist_sessions_now();
                     }
                     Err(CoreError::EmptySessionTitle) => {}
+                    Err(err) => {
+                        self.last_error = Some(err.to_string());
+                    }
+                }
+                self.focus_handle.focus(window);
+            }
+            InlineSidebarRenameOutcome::Commit(SidebarRenameTarget::Folder(folder_id), name) => {
+                self.sidebar_rename = None;
+                match self.runtime.rename_folder(&folder_id, name) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        self.persist_sessions_now();
+                    }
+                    Err(CoreError::EmptyFolderName) => {}
                     Err(err) => {
                         self.last_error = Some(err.to_string());
                     }
@@ -8152,7 +8354,7 @@ impl CockpitShell {
         event: &MouseMoveEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(mut drag) = self.sidebar_drag else {
+        let Some(mut drag) = self.sidebar_drag.clone() else {
             return false;
         };
         if event.pressed_button != Some(MouseButton::Left) {
@@ -8160,8 +8362,10 @@ impl CockpitShell {
             cx.notify();
             return true;
         }
-        let sessions = self.runtime.controller().sessions();
+        let controller = self.runtime.controller();
+        let sessions = controller.sessions();
         let session_count = sessions.len();
+        let can_drag = session_count > 1 || !controller.folders().is_empty();
         let Some(current_source_index) = sessions
             .iter()
             .position(|session| session.id == drag.dragged_session_id)
@@ -8170,7 +8374,7 @@ impl CockpitShell {
             cx.notify();
             return true;
         };
-        if session_count <= 1 {
+        if !can_drag {
             self.sidebar_drag = None;
             cx.notify();
             return true;
@@ -8187,11 +8391,12 @@ impl CockpitShell {
         true
     }
 
-    /// Finalizes an armed or active Sidebar Session drag on left mouse-up, committing any non-no-op
-    /// reorder and persisting `sessions.json`; returns `true` when a drag interaction consumed the event.
+    /// Finalizes an armed or active Sidebar Session drag on left mouse-up, committing any reorder,
+    /// folder assignment, or new-folder grouping and persisting `sessions.json`; returns `true` when consumed.
     fn handle_sidebar_drag_mouse_up(
         &mut self,
         event: &MouseUpEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if event.button != MouseButton::Left || self.sidebar_drag.is_none() {
@@ -8203,11 +8408,19 @@ impl CockpitShell {
             &mut self.live_saved_session_slots,
             &mut self.user_reordered_sessions,
         ) {
-            Ok(true) => {
+            Ok(SidebarDragCommitOutcome::CreatedFolder(folder_id)) => {
+                self.last_error = None;
+                self.persist_sessions_now();
+                if self.sidebar_mode == SidebarMode::Expanded {
+                    self.start_folder_rename(&folder_id, window, cx);
+                    return true;
+                }
+            }
+            Ok(SidebarDragCommitOutcome::Moved) => {
                 self.last_error = None;
                 self.persist_sessions_now();
             }
-            Ok(false) => {}
+            Ok(SidebarDragCommitOutcome::NoOp) => {}
             Err(err) => {
                 self.last_error = Some(err.to_string());
             }
@@ -8298,7 +8511,7 @@ impl CockpitShell {
     fn handle_root_mouse_up(
         &mut self,
         event: &MouseUpEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.right_drawer_resize.end_drag() {
@@ -8306,7 +8519,7 @@ impl CockpitShell {
             cx.notify();
             return;
         }
-        if self.handle_sidebar_drag_mouse_up(event, cx) {
+        if self.handle_sidebar_drag_mouse_up(event, window, cx) {
             return;
         }
         let active_id = self.runtime.controller().active_session_id();
@@ -8676,16 +8889,16 @@ impl CockpitShell {
         }
 
         if let Some(rename) = self.sidebar_rename.as_mut() {
+            let controller = self.runtime.controller();
+            let target_exists = match rename.target() {
+                SidebarRenameTarget::Session(session_id) => {
+                    controller.session(*session_id).is_some()
+                }
+                SidebarRenameTarget::Folder(folder_id) => controller.folder(folder_id).is_some(),
+            };
             let rename_still_valid = self.sidebar_mode == SidebarMode::Expanded
-                && self
-                    .runtime
-                    .controller()
-                    .is_panel_visible(PanelSlot::Sidebar)
-                && self
-                    .runtime
-                    .controller()
-                    .session(rename.session_id())
-                    .is_some();
+                && controller.is_panel_visible(PanelSlot::Sidebar)
+                && target_exists;
             if !rename_still_valid {
                 self.sidebar_rename = None;
             } else {
@@ -9640,32 +9853,34 @@ impl CockpitShell {
             .child(paste_row)
     }
 
-    /// Renders the floating right-click context menu (`Rename` / `Change Character…` / `Close`) for a Sidebar Session row.
+    /// Renders the floating right-click context menu for Sidebar background, Folder headers, or Session rows.
     fn render_sidebar_context_menu(
         &self,
-        session_id: SessionId,
+        target: SidebarContextMenuTarget,
         click_position: Point<Pixels>,
         viewport_size: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = self.theme_colors;
+        let entries = build_sidebar_context_menu_entries(&target, self.runtime.controller());
+        let menu_height_px = estimate_sidebar_context_menu_height(&entries);
         let (menu_x, menu_y) = clamp_menu_origin(
             f32::from(click_position.x),
             f32::from(click_position.y),
-            TERMINAL_CONTEXT_MENU_WIDTH_PX,
-            SIDEBAR_CONTEXT_MENU_HEIGHT_PX,
+            SIDEBAR_CONTEXT_MENU_WIDTH_PX,
+            menu_height_px,
             f32::from(viewport_size.width),
             f32::from(viewport_size.height),
         );
         let anchor_y_px = f32::from(click_position.y);
 
-        div()
+        let mut menu = div()
             .id("sidebar-context-menu")
             .occlude()
             .absolute()
             .left(px(menu_x))
             .top(px(menu_y))
-            .w(px(TERMINAL_CONTEXT_MENU_WIDTH_PX))
+            .w(px(SIDEBAR_CONTEXT_MENU_WIDTH_PX))
             .py_1()
             .rounded_md()
             .bg(rgb(colors.bg_panel))
@@ -9674,7 +9889,6 @@ impl CockpitShell {
             .shadow_md()
             .flex()
             .flex_col()
-            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -9683,76 +9897,112 @@ impl CockpitShell {
             })
             .on_mouse_down(MouseButton::Right, |_, _, cx| {
                 cx.stop_propagation();
-            })
-            .child(
-                div()
-                    .id("sidebar-context-rename")
-                    .px_3()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(rgb(colors.text_primary))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, _, window, cx| {
-                            cx.stop_propagation();
-                            shell.start_session_rename(session_id, window, cx);
-                        }),
-                    )
-                    .child("Rename"),
-            )
-            .child(
-                div()
-                    .id("sidebar-context-change-character")
-                    .px_3()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(rgb(colors.text_primary))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, _, window, cx| {
-                            cx.stop_propagation();
-                            shell.toggle_buddy_character_picker(
-                                session_id,
-                                anchor_y_px,
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .child("Change Character…"),
-            )
-            .child(
-                div()
-                    .id("sidebar-context-close")
-                    .px_3()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(rgb(colors.status_error))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, _, _window, cx| {
-                            cx.stop_propagation();
-                            shell.sidebar_context_menu = None;
-                            shell.close_session_by_id(session_id, cx);
-                        }),
-                    )
-                    .child("Close"),
-            )
+            });
+
+        for (entry_index, entry) in entries.into_iter().enumerate() {
+            match entry {
+                SidebarContextMenuEntry::Divider => {
+                    menu = menu.child(div().h_px().my_1().bg(rgb(colors.border_subtle)));
+                }
+                SidebarContextMenuEntry::Action {
+                    id,
+                    label,
+                    destructive,
+                    action,
+                } => {
+                    let text_color = if destructive {
+                        colors.status_error
+                    } else {
+                        colors.text_primary
+                    };
+                    let element_id = gpui::SharedString::from(format!("{id}-{entry_index}"));
+                    menu = menu.child(
+                        div()
+                            .id(element_id)
+                            .px_3()
+                            .py_1()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(rgb(text_color))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, window, cx| {
+                                    cx.stop_propagation();
+                                    shell.sidebar_context_menu = None;
+                                    match &action {
+                                        SidebarContextMenuAction::CreateSession => {
+                                            shell.spawn_new_session_on_active_or_default_host(
+                                                window, cx,
+                                            );
+                                        }
+                                        SidebarContextMenuAction::CreateFolder => {
+                                            shell.create_folder_and_start_rename(window, cx);
+                                        }
+                                        SidebarContextMenuAction::CreateSessionInFolder(
+                                            folder_id,
+                                        ) => {
+                                            shell.spawn_new_session_in_folder(
+                                                folder_id, window, cx,
+                                            );
+                                        }
+                                        SidebarContextMenuAction::RenameFolder(folder_id) => {
+                                            shell.start_folder_rename(folder_id, window, cx);
+                                        }
+                                        SidebarContextMenuAction::ToggleFolderCollapsed(
+                                            folder_id,
+                                        ) => {
+                                            shell.toggle_folder_collapsed(folder_id, cx);
+                                        }
+                                        SidebarContextMenuAction::UngroupFolder(folder_id) => {
+                                            shell.ungroup_folder(folder_id, cx);
+                                        }
+                                        SidebarContextMenuAction::RenameSession(session_id) => {
+                                            shell.start_session_rename(*session_id, window, cx);
+                                        }
+                                        SidebarContextMenuAction::ChangeCharacter(session_id) => {
+                                            shell.toggle_buddy_character_picker(
+                                                *session_id,
+                                                anchor_y_px,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        SidebarContextMenuAction::CreateFolderWithSession(
+                                            session_id,
+                                        ) => {
+                                            shell.create_folder_with_session_and_start_rename(
+                                                *session_id,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        SidebarContextMenuAction::MoveSessionToFolder(
+                                            session_id,
+                                            folder_id,
+                                        ) => {
+                                            shell.move_session_to_folder(
+                                                *session_id,
+                                                folder_id.as_deref(),
+                                                cx,
+                                            );
+                                        }
+                                        SidebarContextMenuAction::CloseSession(session_id) => {
+                                            shell.close_session_by_id(*session_id, cx);
+                                        }
+                                    }
+                                }),
+                            )
+                            .child(div().truncate().child(label)),
+                    );
+                }
+            }
+        }
+
+        menu
     }
 
     /// Routes keyboard input while the Session close confirmation dialog is open, blocking leaks to the terminal behind it.
@@ -11703,9 +11953,12 @@ impl CockpitShell {
         let controller = self.runtime.controller();
         let sidebar_mode = self.sidebar_mode;
         let active_sidebar_rename = if sidebar_mode == SidebarMode::Expanded {
-            self.sidebar_rename
-                .as_ref()
-                .filter(|rename| controller.session(rename.session_id()).is_some())
+            self.sidebar_rename.as_ref().filter(|rename| match rename.target() {
+                SidebarRenameTarget::Session(session_id) => {
+                    controller.session(*session_id).is_some()
+                }
+                SidebarRenameTarget::Folder(folder_id) => controller.folder(folder_id).is_some(),
+            })
         } else {
             None
         };
@@ -11713,10 +11966,11 @@ impl CockpitShell {
             .buddy_picker
             .filter(|picker| controller.session(picker.session_id).is_some())
             .map(|picker| picker.session_id);
-        let active_sidebar_drag = self.sidebar_drag.filter(|drag| {
-            controller.sessions().len() > 1
-                && controller.session(drag.dragged_session_id).is_some()
-        });
+        let can_drag = controller.sessions().len() > 1 || !controller.folders().is_empty();
+        let active_sidebar_drag = self
+            .sidebar_drag
+            .as_ref()
+            .filter(|drag| can_drag && controller.session(drag.dragged_session_id).is_some());
         render_sidebar_panel(
             controller,
             &mut self.buddies,
@@ -11980,9 +12234,17 @@ impl Render for CockpitShell {
         let viewport_size = window.viewport_size();
         let viewport_width_px = f32::from(viewport_size.width);
         let active_session_id = controller.active_session_id();
-        let sidebar_context_menu = self
-            .sidebar_context_menu
-            .filter(|(session_id, _)| controller.session(*session_id).is_some());
+        let sidebar_context_menu = self.sidebar_context_menu.clone().filter(|(target, _)| {
+            match target {
+                SidebarContextMenuTarget::PanelBackground => true,
+                SidebarContextMenuTarget::Session(session_id) => {
+                    controller.session(*session_id).is_some()
+                }
+                SidebarContextMenuTarget::Folder(folder_id) => {
+                    controller.folder(folder_id).is_some()
+                }
+            }
+        });
         let active_buddy_picker = self
             .buddy_picker
             .filter(|picker| controller.session(picker.session_id).is_some());
@@ -12022,9 +12284,11 @@ impl Render for CockpitShell {
             .absolute()
             .size_0()
         });
-        let active_sidebar_drag = self.sidebar_drag.filter(|drag| {
-            controller.sessions().len() > 1 && controller.session(drag.dragged_session_id).is_some()
-        });
+        let can_drag = controller.sessions().len() > 1 || !controller.folders().is_empty();
+        let active_sidebar_drag = self
+            .sidebar_drag
+            .as_ref()
+            .filter(|drag| can_drag && controller.session(drag.dragged_session_id).is_some());
         let sidebar_drag_capture = active_sidebar_drag.map(|drag| {
             let move_entity = cx.entity().clone();
             let up_entity = cx.entity().clone();
@@ -12050,11 +12314,11 @@ impl Render for CockpitShell {
                     });
                     window.on_mouse_event({
                         let entity = up_entity.clone();
-                        move |event: &MouseUpEvent, phase, _window, cx| {
+                        move |event: &MouseUpEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture && event.button == MouseButton::Left
                             {
                                 let consumed = entity.update(cx, |shell, cx| {
-                                    shell.handle_sidebar_drag_mouse_up(event, cx)
+                                    shell.handle_sidebar_drag_mouse_up(event, window, cx)
                                 });
                                 if consumed {
                                     cx.stop_propagation();
@@ -12329,8 +12593,8 @@ impl Render for CockpitShell {
                     el.child(self.render_terminal_context_menu(menu_state, viewport_size, cx))
                 },
             )
-            .when_some(sidebar_context_menu, |el, (session_id, click_pos)| {
-                el.child(self.render_sidebar_context_menu(session_id, click_pos, viewport_size, cx))
+            .when_some(sidebar_context_menu, |el, (target, click_pos)| {
+                el.child(self.render_sidebar_context_menu(target, click_pos, viewport_size, cx))
             })
             .when_some(kanban_modal_overlay, |el, modal| el.child(modal))
             .when_some(ticket_detail_modal_overlay, |el, modal| el.child(modal))
@@ -12994,6 +13258,7 @@ fn restore_startup_sessions(
 
     if let Some(state) = loaded_state {
         restored_sidebar_mode = state.sidebar_mode;
+        runtime.restore_folders(state.folders);
         let local_host_id = runtime.local_host_id().clone();
         let registered_host_ids: HashSet<HostId> = runtime
             .controller()
@@ -13943,8 +14208,8 @@ fn apply_default_layout_reset<S: SessionBackend, T: TerminalBackend>(
 /// outside `Expanded`.
 fn dismiss_sidebar_overlays_for_mode(
     mode: SidebarMode,
-    sidebar_rename: &mut Option<InlineSessionRename>,
-    sidebar_context_menu: &mut Option<(SessionId, Point<Pixels>)>,
+    sidebar_rename: &mut Option<InlineSidebarRename>,
+    sidebar_context_menu: &mut Option<(SidebarContextMenuTarget, Point<Pixels>)>,
 ) {
     *sidebar_context_menu = None;
     match mode {
@@ -14017,16 +14282,211 @@ fn handle_sidebar_drag_escape_key(
     }
 }
 
-/// Completes a Sidebar Session drag on mouse-up: clears `sidebar_drag`, reorders `runtime` if active
-/// and non-no-op, and switches persistence tracking to manual order once Session order changes.
+/// Action executed when the user clicks an item in the floating Left Sessions Sidebar context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SidebarContextMenuAction {
+    /// Spawns a new Session on the active/default Host.
+    CreateSession,
+    /// Creates a new empty Sidebar folder and opens inline rename on it.
+    CreateFolder,
+    /// Spawns a new Session directly inside the specified folder.
+    CreateSessionInFolder(String),
+    /// Opens inline rename on the specified folder.
+    RenameFolder(String),
+    /// Toggles collapsed state of the specified folder.
+    ToggleFolderCollapsed(String),
+    /// Deletes the folder and moves all its Sessions back to root without closing them.
+    UngroupFolder(String),
+    /// Opens inline rename on the specified Session.
+    RenameSession(SessionId),
+    /// Opens the floating Buddy character picker for the specified Session.
+    ChangeCharacter(SessionId),
+    /// Creates a new folder containing the specified Session and opens inline rename on it.
+    CreateFolderWithSession(SessionId),
+    /// Moves the specified Session into a target folder (`Some`) or back to root (`None`).
+    MoveSessionToFolder(SessionId, Option<String>),
+    /// Closes the specified Session (honoring `confirm_close_session`).
+    CloseSession(SessionId),
+}
+
+/// Pure view-model entry rendered inside the floating Left Sessions Sidebar context menu (`RULE-024`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SidebarContextMenuEntry {
+    /// Horizontal separator between menu action groups.
+    Divider,
+    /// Clickable menu row bound to a typed `SidebarContextMenuAction`.
+    Action {
+        /// Stable GPUI element id prefix for this menu item.
+        id: &'static str,
+        /// Human-readable menu item label.
+        label: String,
+        /// Renders label in `status_error` red for destructive actions like `Close Session`.
+        destructive: bool,
+        /// Action executed on left click.
+        action: SidebarContextMenuAction,
+    },
+}
+
+/// Projects the menu items for a right-click on Sidebar empty space, a Folder header, or a Session row (`RULE-024`).
+fn build_sidebar_context_menu_entries(
+    target: &SidebarContextMenuTarget,
+    controller: &CockpitController,
+) -> Vec<SidebarContextMenuEntry> {
+    match target {
+        SidebarContextMenuTarget::PanelBackground => vec![
+            SidebarContextMenuEntry::Action {
+                id: "sidebar-context-create-session",
+                label: "Create Session".into(),
+                destructive: false,
+                action: SidebarContextMenuAction::CreateSession,
+            },
+            SidebarContextMenuEntry::Action {
+                id: "sidebar-context-create-folder",
+                label: "Create Folder".into(),
+                destructive: false,
+                action: SidebarContextMenuAction::CreateFolder,
+            },
+        ],
+        SidebarContextMenuTarget::Folder(folder_id) => {
+            let Some(folder) = controller.folder(folder_id) else {
+                return Vec::new();
+            };
+            let toggle_label = if folder.collapsed {
+                "Expand Folder"
+            } else {
+                "Collapse Folder"
+            };
+            vec![
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-create-session-in-folder",
+                    label: "Create Session in Folder".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::CreateSessionInFolder(folder.id.clone()),
+                },
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-rename-folder",
+                    label: "Rename Folder".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::RenameFolder(folder.id.clone()),
+                },
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-toggle-folder",
+                    label: toggle_label.into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::ToggleFolderCollapsed(folder.id.clone()),
+                },
+                SidebarContextMenuEntry::Divider,
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-ungroup-folder",
+                    label: "Ungroup Folder".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::UngroupFolder(folder.id.clone()),
+                },
+            ]
+        }
+        SidebarContextMenuTarget::Session(session_id) => {
+            let Some(session) = controller.session(*session_id) else {
+                return Vec::new();
+            };
+            let current_folder_id = session.folder_id.as_deref();
+            let mut entries = vec![
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-rename",
+                    label: "Rename".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::RenameSession(*session_id),
+                },
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-change-character",
+                    label: "Change Character…".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::ChangeCharacter(*session_id),
+                },
+                SidebarContextMenuEntry::Divider,
+                SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-new-folder-with-session",
+                    label: "New Folder with Session".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::CreateFolderWithSession(*session_id),
+                },
+            ];
+
+            for folder in controller.folders() {
+                if current_folder_id != Some(folder.id.as_str()) {
+                    entries.push(SidebarContextMenuEntry::Action {
+                        id: "sidebar-context-move-to-folder",
+                        label: format!("Move to {}", folder.name),
+                        destructive: false,
+                        action: SidebarContextMenuAction::MoveSessionToFolder(
+                            *session_id,
+                            Some(folder.id.clone()),
+                        ),
+                    });
+                }
+            }
+            if current_folder_id.is_some() {
+                entries.push(SidebarContextMenuEntry::Action {
+                    id: "sidebar-context-remove-from-folder",
+                    label: "Remove from Folder".into(),
+                    destructive: false,
+                    action: SidebarContextMenuAction::MoveSessionToFolder(*session_id, None),
+                });
+            }
+            entries.push(SidebarContextMenuEntry::Action {
+                id: "sidebar-context-create-session",
+                label: "Create Session".into(),
+                destructive: false,
+                action: SidebarContextMenuAction::CreateSession,
+            });
+            entries.push(SidebarContextMenuEntry::Divider);
+            entries.push(SidebarContextMenuEntry::Action {
+                id: "sidebar-context-close",
+                label: "Close Session".into(),
+                destructive: true,
+                action: SidebarContextMenuAction::CloseSession(*session_id),
+            });
+            entries
+        }
+    }
+}
+
+/// Estimates the floating Sidebar context menu height in logical pixels for viewport clamping (`RULE-027`).
+fn estimate_sidebar_context_menu_height(entries: &[SidebarContextMenuEntry]) -> f32 {
+    let mut item_count = 0usize;
+    let mut divider_count = 0usize;
+    for entry in entries {
+        match entry {
+            SidebarContextMenuEntry::Divider => divider_count = divider_count.saturating_add(1),
+            SidebarContextMenuEntry::Action { .. } => item_count = item_count.saturating_add(1),
+        }
+    }
+    estimate_terminal_context_menu_height(item_count, divider_count)
+}
+
+/// Outcome returned by `commit_sidebar_drag_drop` when finalizing a Left Sessions Sidebar drag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SidebarDragCommitOutcome {
+    /// Drag was sub-threshold, canceled, or landed on a no-op slot with unchanged folder membership.
+    NoOp,
+    /// Reordered a Session and/or moved it into or out of a folder.
+    Moved,
+    /// Grouped two root Sessions into a newly created folder (`folder_id`) so the shell can open inline rename on it.
+    CreatedFolder(String),
+}
+
+/// Completes a Sidebar Session drag on mouse-up: clears `sidebar_drag`, applies `InsertBefore`,
+/// `GroupWithSession`, or `IntoFolder`, and switches persistence tracking to manual order on change.
 fn commit_sidebar_drag_drop<S: SessionBackend, T: TerminalBackend>(
     sidebar_drag: &mut Option<SessionDragReorderState>,
     runtime: &mut CockpitRuntime<S, T>,
     live_saved_session_slots: &mut HashMap<SessionId, usize>,
     user_reordered_sessions: &mut bool,
-) -> Result<bool, CoreError> {
+) -> Result<SidebarDragCommitOutcome, CoreError> {
     let Some(drag) = sidebar_drag.take() else {
-        return Ok(false);
+        return Ok(SidebarDragCommitOutcome::NoOp);
+    };
+    let Some(drop_target) = drag.active_drop_target().cloned() else {
+        return Ok(SidebarDragCommitOutcome::NoOp);
     };
     let sessions = runtime.controller().sessions();
     let session_count = sessions.len();
@@ -14034,17 +14494,66 @@ fn commit_sidebar_drag_drop<S: SessionBackend, T: TerminalBackend>(
         .iter()
         .position(|session| session.id == drag.dragged_session_id)
     else {
-        return Ok(false);
+        return Ok(SidebarDragCommitOutcome::NoOp);
     };
-    let Some(target_index) = drag.target_index_for_drop(current_source_index, session_count) else {
-        return Ok(false);
-    };
-    let changed = runtime.reorder_session(drag.dragged_session_id, target_index)?;
-    if changed {
-        *user_reordered_sessions = true;
-        live_saved_session_slots.clear();
+
+    match drop_target {
+        SidebarDropTarget::GroupWithSession(target_session_id) => {
+            if runtime.controller().session(target_session_id).is_none()
+                || target_session_id == drag.dragged_session_id
+            {
+                return Ok(SidebarDragCommitOutcome::NoOp);
+            }
+            let folder = runtime.group_sessions_into_folder(
+                drag.dragged_session_id,
+                target_session_id,
+                DEFAULT_NEW_FOLDER_NAME,
+            )?;
+            *user_reordered_sessions = true;
+            live_saved_session_slots.clear();
+            Ok(SidebarDragCommitOutcome::CreatedFolder(folder.id))
+        }
+        SidebarDropTarget::IntoFolder(folder_id) => {
+            if runtime.controller().folder(&folder_id).is_none() {
+                return Ok(SidebarDragCommitOutcome::NoOp);
+            }
+            let folder_changed =
+                runtime.set_session_folder(drag.dragged_session_id, Some(&folder_id))?;
+            let expanded_changed = runtime.set_folder_collapsed(&folder_id, false)?;
+            if folder_changed || expanded_changed {
+                *user_reordered_sessions = true;
+                live_saved_session_slots.clear();
+                Ok(SidebarDragCommitOutcome::Moved)
+            } else {
+                Ok(SidebarDragCommitOutcome::NoOp)
+            }
+        }
+        SidebarDropTarget::InsertBefore {
+            session_slot_index,
+            target_folder_id,
+            ..
+        } => {
+            let valid_target_folder = target_folder_id
+                .as_deref()
+                .filter(|folder_id| runtime.controller().folder(folder_id).is_some());
+            let folder_changed =
+                runtime.set_session_folder(drag.dragged_session_id, valid_target_folder)?;
+            let order_changed = if let Some(target_index) =
+                drop_slot_to_target_index(current_source_index, session_slot_index, session_count)
+            {
+                runtime.reorder_session(drag.dragged_session_id, target_index)?
+            } else {
+                false
+            };
+            if folder_changed || order_changed {
+                *user_reordered_sessions = true;
+                live_saved_session_slots.clear();
+                Ok(SidebarDragCommitOutcome::Moved)
+            } else {
+                Ok(SidebarDragCommitOutcome::NoOp)
+            }
+        }
     }
-    Ok(changed)
 }
 
 /// Switches the active workspace Icon Pack to `pack`, clears all live and pending-remote Buddy sprite
@@ -14429,8 +14938,11 @@ mod tests {
         assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
         assert!(buddies.poll_frame_changed_if_visible(runtime.controller(), true, None, 500));
 
-        let mut sidebar_rename = Some(InlineSessionRename::new(s1, "one"));
-        let mut sidebar_context_menu = Some((s1, Point::new(px(24.0), px(48.0))));
+        let mut sidebar_rename = Some(InlineSidebarRename::for_session(s1, "one"));
+        let mut sidebar_context_menu = Some((
+            SidebarContextMenuTarget::Session(s1),
+            Point::new(px(24.0), px(48.0)),
+        ));
         dismiss_sidebar_overlays_for_mode(
             SidebarMode::Condensed,
             &mut sidebar_rename,
@@ -14514,6 +15026,7 @@ mod tests {
                     buddy_note: None,
                     active: true,
                     tmux_pane_id: Some("%0".into()),
+                    folder_id: None,
                 },
             ),
             (
@@ -14528,6 +15041,7 @@ mod tests {
                     buddy_note: None,
                     active: false,
                     tmux_pane_id: Some("%5".into()),
+                    folder_id: None,
                 },
             ),
         ];
@@ -14835,6 +15349,7 @@ mod tests {
                     buddy_note: None,
                     active: true,
                     tmux_pane_id: Some("%0".into()),
+                    folder_id: None,
                 },
                 PersistedSession {
                     host_id: HostId::new("local"),
@@ -14846,8 +15361,10 @@ mod tests {
                     buddy_note: None,
                     active: false,
                     tmux_pane_id: None,
+                    folder_id: None,
                 },
             ],
+            folders: Vec::new(),
             sidebar_mode: SidebarMode::Condensed,
             dismissed_remote_panes: BTreeMap::new(),
         };
@@ -15021,7 +15538,9 @@ mod tests {
                 buddy_note: None,
                 active: true,
                 tmux_pane_id: Some("%1".into()),
+                folder_id: None,
             }],
+            folders: Vec::new(),
             sidebar_mode: SidebarMode::Expanded,
             dismissed_remote_panes: BTreeMap::new(),
         };
@@ -15044,9 +15563,11 @@ mod tests {
                     buddy_note: None,
                     active: true,
                     tmux_pane_id: Some("%0".into()),
+                    folder_id: None,
                 },
                 remote_only.sessions[0].clone(),
             ],
+            folders: Vec::new(),
             sidebar_mode: SidebarMode::Expanded,
             dismissed_remote_panes: BTreeMap::new(),
         };
@@ -15106,6 +15627,7 @@ mod tests {
                     buddy_note: None,
                     active: false,
                     tmux_pane_id: Some("%1".into()),
+                    folder_id: None,
                 },
                 PersistedSession {
                     host_id: mini.clone(),
@@ -15117,8 +15639,10 @@ mod tests {
                     buddy_note: None,
                     active: true,
                     tmux_pane_id: Some("%2".into()),
+                    folder_id: None,
                 },
             ],
+            folders: Vec::new(),
             sidebar_mode: SidebarMode::Expanded,
             dismissed_remote_panes: BTreeMap::from([(
                 mini.clone(),
@@ -15857,8 +16381,11 @@ mod tests {
             crate::theme::SIDEBAR_CONDENSED_WIDTH_PX
         );
 
-        let mut sidebar_rename = Some(InlineSessionRename::new(s1, "one"));
-        let mut sidebar_context_menu = Some((s1, Point::new(px(24.0), px(48.0))));
+        let mut sidebar_rename = Some(InlineSidebarRename::for_session(s1, "one"));
+        let mut sidebar_context_menu = Some((
+            SidebarContextMenuTarget::Session(s1),
+            Point::new(px(24.0), px(48.0)),
+        ));
         dismiss_sidebar_overlays_for_mode(
             SidebarMode::Condensed,
             &mut sidebar_rename,
@@ -15887,8 +16414,11 @@ mod tests {
             crate::theme::SIDEBAR_WIDTH_PX
         );
 
-        let mut expanded_rename = Some(InlineSessionRename::new(s1, "one"));
-        let mut expanded_context_menu = Some((s1, Point::new(px(30.0), px(72.0))));
+        let mut expanded_rename = Some(InlineSidebarRename::for_session(s1, "one"));
+        let mut expanded_context_menu = Some((
+            SidebarContextMenuTarget::Session(s1),
+            Point::new(px(30.0), px(72.0)),
+        ));
         dismiss_sidebar_overlays_for_mode(
             SidebarMode::Expanded,
             &mut expanded_rename,
@@ -16247,6 +16777,7 @@ mod tests {
                 buddy_note: Some("remote note".into()),
                 active: false,
                 tmux_pane_id: Some("%4".into()),
+                folder_id: None,
             },
         )];
 
@@ -16350,7 +16881,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_sidebar_drag_drop_reorders_updates_cycling_clears_saved_slots_and_ignores_noops()
+    fn commit_sidebar_drag_drop_reorders_groups_moves_into_folder_and_unfolds_to_root()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut runtime = build_sim_runtime()?;
         let s1 = runtime.spawn_local_session("One".into(), None)?;
@@ -16360,17 +16891,29 @@ mod tests {
 
         let spans = vec![
             SidebarItemSpan {
-                session_id: s1,
+                kind: crate::panels::SidebarSpanKind::SessionRow {
+                    session_id: s1,
+                    session_index: 0,
+                    folder_id: None,
+                },
                 top_y_px: 100.0,
                 bottom_y_px: 144.0,
             },
             SidebarItemSpan {
-                session_id: s2,
+                kind: crate::panels::SidebarSpanKind::SessionRow {
+                    session_id: s2,
+                    session_index: 1,
+                    folder_id: None,
+                },
                 top_y_px: 150.0,
                 bottom_y_px: 194.0,
             },
             SidebarItemSpan {
-                session_id: s3,
+                kind: crate::panels::SidebarSpanKind::SessionRow {
+                    session_id: s3,
+                    session_index: 2,
+                    folder_id: None,
+                },
                 top_y_px: 200.0,
                 bottom_y_px: 244.0,
             },
@@ -16383,12 +16926,15 @@ mod tests {
         if let Some(drag) = sub_threshold_drag.as_mut() {
             assert!(!drag.update_pointer(124.5, &spans, 3));
         }
-        assert!(!commit_sidebar_drag_drop(
-            &mut sub_threshold_drag,
-            &mut runtime,
-            &mut live_saved_slots,
-            &mut user_reordered,
-        )?);
+        assert_eq!(
+            commit_sidebar_drag_drop(
+                &mut sub_threshold_drag,
+                &mut runtime,
+                &mut live_saved_slots,
+                &mut user_reordered,
+            )?,
+            SidebarDragCommitOutcome::NoOp
+        );
         assert!(sub_threshold_drag.is_none());
         assert!(!user_reordered);
         assert_eq!(live_saved_slots.len(), 3);
@@ -16396,14 +16942,16 @@ mod tests {
         let mut noop_slot_drag = SessionDragReorderState::begin(s1, 0, 120.0);
         if let Some(drag) = noop_slot_drag.as_mut() {
             assert!(drag.update_pointer(126.0, &spans, 3));
-            assert_eq!(drag.drop_slot_index, 1);
         }
-        assert!(!commit_sidebar_drag_drop(
-            &mut noop_slot_drag,
-            &mut runtime,
-            &mut live_saved_slots,
-            &mut user_reordered,
-        )?);
+        assert_eq!(
+            commit_sidebar_drag_drop(
+                &mut noop_slot_drag,
+                &mut runtime,
+                &mut live_saved_slots,
+                &mut user_reordered,
+            )?,
+            SidebarDragCommitOutcome::NoOp
+        );
         assert!(noop_slot_drag.is_none());
         assert!(!user_reordered);
         assert_eq!(live_saved_slots.len(), 3);
@@ -16412,26 +16960,31 @@ mod tests {
         if let Some(drag) = closed_session_drag.as_mut() {
             assert!(drag.update_pointer(240.0, &spans, 3));
         }
-        assert!(!commit_sidebar_drag_drop(
-            &mut closed_session_drag,
-            &mut runtime,
-            &mut live_saved_slots,
-            &mut user_reordered,
-        )?);
+        assert_eq!(
+            commit_sidebar_drag_drop(
+                &mut closed_session_drag,
+                &mut runtime,
+                &mut live_saved_slots,
+                &mut user_reordered,
+            )?,
+            SidebarDragCommitOutcome::NoOp
+        );
         assert!(closed_session_drag.is_none());
         assert!(!user_reordered);
 
         let mut active_drag = SessionDragReorderState::begin(s1, 0, 120.0);
         if let Some(drag) = active_drag.as_mut() {
             assert!(drag.update_pointer(240.0, &spans, 3));
-            assert_eq!(drag.drop_slot_index, 3);
         }
-        assert!(commit_sidebar_drag_drop(
-            &mut active_drag,
-            &mut runtime,
-            &mut live_saved_slots,
-            &mut user_reordered,
-        )?);
+        assert_eq!(
+            commit_sidebar_drag_drop(
+                &mut active_drag,
+                &mut runtime,
+                &mut live_saved_slots,
+                &mut user_reordered,
+            )?,
+            SidebarDragCommitOutcome::Moved
+        );
         assert!(active_drag.is_none());
         assert!(user_reordered);
         assert!(live_saved_slots.is_empty());
@@ -16445,10 +16998,270 @@ mod tests {
         assert_eq!(ordered_ids, vec![s2, s3, s1]);
         assert_eq!(runtime.controller().active_session_id(), Some(s1));
 
-        assert_eq!(runtime.focus_next_session(), Some(s2));
-        assert_eq!(runtime.focus_next_session(), Some(s3));
-        assert_eq!(runtime.focus_previous_session(), Some(s2));
-        assert_eq!(runtime.focus_previous_session(), Some(s1));
+        let reordered_spans = vec![
+            SidebarItemSpan {
+                kind: crate::panels::SidebarSpanKind::SessionRow {
+                    session_id: s2,
+                    session_index: 0,
+                    folder_id: None,
+                },
+                top_y_px: 100.0,
+                bottom_y_px: 144.0,
+            },
+            SidebarItemSpan {
+                kind: crate::panels::SidebarSpanKind::SessionRow {
+                    session_id: s3,
+                    session_index: 1,
+                    folder_id: None,
+                },
+                top_y_px: 150.0,
+                bottom_y_px: 194.0,
+            },
+            SidebarItemSpan {
+                kind: crate::panels::SidebarSpanKind::SessionRow {
+                    session_id: s1,
+                    session_index: 2,
+                    folder_id: None,
+                },
+                top_y_px: 200.0,
+                bottom_y_px: 244.0,
+            },
+        ];
+
+        let mut group_drag = SessionDragReorderState::begin(s1, 2, 220.0);
+        if let Some(drag) = group_drag.as_mut() {
+            assert!(drag.update_pointer(122.0, &reordered_spans, 3));
+            assert_eq!(
+                drag.active_drop_target(),
+                Some(&SidebarDropTarget::GroupWithSession(s2))
+            );
+        }
+        let outcome = commit_sidebar_drag_drop(
+            &mut group_drag,
+            &mut runtime,
+            &mut live_saved_slots,
+            &mut user_reordered,
+        )?;
+        let SidebarDragCommitOutcome::CreatedFolder(folder_id) = outcome else {
+            return Err(format!("expected CreatedFolder outcome, got {outcome:?}").into());
+        };
+        assert_eq!(
+            runtime.controller().session(s2).and_then(|s| s.folder_id.as_deref()),
+            Some(folder_id.as_str())
+        );
+        assert_eq!(
+            runtime.controller().session(s1).and_then(|s| s.folder_id.as_deref()),
+            Some(folder_id.as_str())
+        );
+        assert_eq!(
+            runtime.controller().session(s3).and_then(|s| s.folder_id.as_deref()),
+            None
+        );
+
+        runtime.set_folder_collapsed(&folder_id, true)?;
+        let collapsed_spans = vec![
+            SidebarItemSpan {
+                kind: crate::panels::SidebarSpanKind::FolderHeader {
+                    folder_id: folder_id.clone(),
+                },
+                top_y_px: 60.0,
+                bottom_y_px: 92.0,
+            },
+            SidebarItemSpan {
+                kind: crate::panels::SidebarSpanKind::SessionRow {
+                    session_id: s3,
+                    session_index: 2,
+                    folder_id: None,
+                },
+                top_y_px: 100.0,
+                bottom_y_px: 144.0,
+            },
+        ];
+        let mut into_folder_drag = SessionDragReorderState::begin(s3, 2, 120.0);
+        if let Some(drag) = into_folder_drag.as_mut() {
+            assert!(drag.update_pointer(76.0, &collapsed_spans, 3));
+            assert_eq!(
+                drag.active_drop_target(),
+                Some(&SidebarDropTarget::IntoFolder(folder_id.clone()))
+            );
+        }
+        assert_eq!(
+            commit_sidebar_drag_drop(
+                &mut into_folder_drag,
+                &mut runtime,
+                &mut live_saved_slots,
+                &mut user_reordered,
+            )?,
+            SidebarDragCommitOutcome::Moved
+        );
+        assert_eq!(
+            runtime.controller().session(s3).and_then(|s| s.folder_id.as_deref()),
+            Some(folder_id.as_str())
+        );
+        assert!(runtime.controller().folder(&folder_id).is_some_and(|f| !f.collapsed));
+
+        let all_foldered_spans = vec![
+            SidebarItemSpan {
+                kind: crate::panels::SidebarSpanKind::FolderHeader {
+                    folder_id: folder_id.clone(),
+                },
+                top_y_px: 60.0,
+                bottom_y_px: 92.0,
+            },
+            SidebarItemSpan {
+                kind: crate::panels::SidebarSpanKind::SessionRow {
+                    session_id: s2,
+                    session_index: 0,
+                    folder_id: Some(folder_id.clone()),
+                },
+                top_y_px: 96.0,
+                bottom_y_px: 140.0,
+            },
+        ];
+        let mut unfolder_drag = SessionDragReorderState::begin(s2, 0, 118.0);
+        if let Some(drag) = unfolder_drag.as_mut() {
+            assert!(drag.update_pointer(210.0, &all_foldered_spans, 3));
+        }
+        assert_eq!(
+            commit_sidebar_drag_drop(
+                &mut unfolder_drag,
+                &mut runtime,
+                &mut live_saved_slots,
+                &mut user_reordered,
+            )?,
+            SidebarDragCommitOutcome::Moved
+        );
+        assert_eq!(
+            runtime.controller().session(s2).and_then(|s| s.folder_id.as_deref()),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_context_menu_entries_route_background_folder_and_session_targets_with_dynamic_height()
+    -> Result<(), CoreError> {
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let local_id = HostId::new("local");
+        let s1 = controller.create_session(&local_id, "api".into(), None)?;
+        let f1 = controller.create_folder("Backend")?;
+        let f2 = controller.create_folder("Frontend")?;
+        controller.set_folder_collapsed(&f2.id, true)?;
+
+        let bg_entries = build_sidebar_context_menu_entries(
+            &SidebarContextMenuTarget::PanelBackground,
+            &controller,
+        );
+        assert_eq!(bg_entries.len(), 2);
+        assert!(matches!(
+            &bg_entries[0],
+            SidebarContextMenuEntry::Action {
+                label,
+                action: SidebarContextMenuAction::CreateSession,
+                ..
+            } if label == "Create Session"
+        ));
+        assert!(matches!(
+            &bg_entries[1],
+            SidebarContextMenuEntry::Action {
+                label,
+                action: SidebarContextMenuAction::CreateFolder,
+                ..
+            } if label == "Create Folder"
+        ));
+
+        let expanded_folder_entries = build_sidebar_context_menu_entries(
+            &SidebarContextMenuTarget::Folder(f1.id.clone()),
+            &controller,
+        );
+        assert!(expanded_folder_entries.iter().any(|entry| matches!(
+            entry,
+            SidebarContextMenuEntry::Action {
+                label,
+                action: SidebarContextMenuAction::CreateSessionInFolder(id),
+                ..
+            } if label == "Create Session in Folder" && id == &f1.id
+        )));
+        assert!(expanded_folder_entries.iter().any(|entry| matches!(
+            entry,
+            SidebarContextMenuEntry::Action {
+                label,
+                action: SidebarContextMenuAction::ToggleFolderCollapsed(id),
+                ..
+            } if label == "Collapse Folder" && id == &f1.id
+        )));
+        assert!(expanded_folder_entries.iter().any(|entry| matches!(
+            entry,
+            SidebarContextMenuEntry::Action {
+                label,
+                action: SidebarContextMenuAction::UngroupFolder(id),
+                ..
+            } if label == "Ungroup Folder" && id == &f1.id
+        )));
+
+        let collapsed_folder_entries = build_sidebar_context_menu_entries(
+            &SidebarContextMenuTarget::Folder(f2.id.clone()),
+            &controller,
+        );
+        assert!(collapsed_folder_entries.iter().any(|entry| matches!(
+            entry,
+            SidebarContextMenuEntry::Action {
+                label,
+                action: SidebarContextMenuAction::ToggleFolderCollapsed(id),
+                ..
+            } if label == "Expand Folder" && id == &f2.id
+        )));
+
+        let root_session_entries = build_sidebar_context_menu_entries(
+            &SidebarContextMenuTarget::Session(s1),
+            &controller,
+        );
+        assert!(root_session_entries.iter().any(|entry| matches!(
+            entry,
+            SidebarContextMenuEntry::Action {
+                action: SidebarContextMenuAction::MoveSessionToFolder(sid, Some(fid)),
+                ..
+            } if *sid == s1 && fid == &f1.id
+        )));
+        assert!(!root_session_entries.iter().any(|entry| matches!(
+            entry,
+            SidebarContextMenuEntry::Action {
+                action: SidebarContextMenuAction::MoveSessionToFolder(_, None),
+                ..
+            }
+        )));
+
+        controller.set_session_folder(s1, Some(&f1.id))?;
+        let foldered_session_entries = build_sidebar_context_menu_entries(
+            &SidebarContextMenuTarget::Session(s1),
+            &controller,
+        );
+        assert!(!foldered_session_entries.iter().any(|entry| matches!(
+            entry,
+            SidebarContextMenuEntry::Action {
+                action: SidebarContextMenuAction::MoveSessionToFolder(_, Some(fid)),
+                ..
+            } if fid == &f1.id
+        )));
+        assert!(foldered_session_entries.iter().any(|entry| matches!(
+            entry,
+            SidebarContextMenuEntry::Action {
+                action: SidebarContextMenuAction::MoveSessionToFolder(sid, Some(fid)),
+                ..
+            } if *sid == s1 && fid == &f2.id
+        )));
+        assert!(foldered_session_entries.iter().any(|entry| matches!(
+            entry,
+            SidebarContextMenuEntry::Action {
+                label,
+                action: SidebarContextMenuAction::MoveSessionToFolder(sid, None),
+                ..
+            } if label == "Remove from Folder" && *sid == s1
+        )));
+        assert!(
+            estimate_sidebar_context_menu_height(&foldered_session_entries)
+                > estimate_sidebar_context_menu_height(&bg_entries)
+        );
         Ok(())
     }
 
@@ -16468,6 +17281,7 @@ mod tests {
                     buddy_note: None,
                     active: false,
                     tmux_pane_id: Some("%1".into()),
+                    folder_id: None,
                 },
             ),
             (
@@ -16482,6 +17296,7 @@ mod tests {
                     buddy_note: None,
                     active: true,
                     tmux_pane_id: Some("%4".into()),
+                    folder_id: None,
                 },
             ),
         ];

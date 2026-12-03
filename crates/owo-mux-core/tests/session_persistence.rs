@@ -91,6 +91,7 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 buddy_note: Some("Shipping v2".into()),
                 active: false,
                 tmux_pane_id: None,
+                folder_id: None,
             },
             PersistedSession {
                 host_id: HostId::new("devbox"),
@@ -102,8 +103,10 @@ fn serialize_and_parse_sessions_state_round_trips_all_fields_in_order()
                 buddy_note: None,
                 active: true,
                 tmux_pane_id: Some("%3".into()),
+                folder_id: None,
             },
         ],
+        folders: Vec::new(),
         sidebar_mode: SidebarMode::Condensed,
         dismissed_remote_panes: BTreeMap::from([(
             HostId::new("mini"),
@@ -136,7 +139,9 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             buddy_note: Some("hello".into()),
             active: true,
             tmux_pane_id: None,
+            folder_id: None,
         }],
+        folders: Vec::new(),
         sidebar_mode: SidebarMode::Expanded,
         dismissed_remote_panes: BTreeMap::new(),
     };
@@ -154,7 +159,9 @@ fn save_and_load_sessions_state_atomic_writes_cleanly_and_recovers_from_missing_
             buddy_note: None,
             active: true,
             tmux_pane_id: None,
+            folder_id: None,
         }],
+        folders: Vec::new(),
         sidebar_mode: SidebarMode::Condensed,
         dismissed_remote_panes: BTreeMap::from([(
             HostId::new("mini"),
@@ -274,6 +281,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
             buddy_note: Some("Pending".into()),
             active: true,
             tmux_pane_id: Some("%7".into()),
+            folder_id: None,
         },
         PersistedSession {
             host_id: HostId::new("devbox"),
@@ -285,6 +293,7 @@ fn capture_and_remote_reassociation_preserves_order_buddies_tickets_and_unadopte
             buddy_note: None,
             active: false,
             tmux_pane_id: Some("%3".into()),
+            folder_id: None,
         },
     ];
 
@@ -387,6 +396,7 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
         buddy_note: Some("Standalone note".into()),
         active: true,
         tmux_pane_id: None,
+        folder_id: None,
     };
     apply_restored_session_metadata(&mut runtime, &mut buddies, s1, &standalone)?;
     assert_eq!(buddies.species_override(s1), Some(BuddySpecies::Spark));
@@ -404,6 +414,7 @@ fn apply_restored_session_metadata_restores_standalone_note_recovers_oversized_n
         buddy_note: Some(oversized_note),
         active: false,
         tmux_pane_id: None,
+        folder_id: None,
     };
     apply_restored_session_metadata(&mut runtime, &mut buddies, s2, &hand_edited)?;
     assert_eq!(buddies.species_override(s2), Some(BuddySpecies::Hex));
@@ -630,6 +641,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         buddy_note: None,
         active: true,
         tmux_pane_id: Some("%5".into()),
+        folder_id: None,
     };
     let pending_mini_mid = PersistedSession {
         host_id: devbox_id.clone(),
@@ -641,6 +653,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
         buddy_note: None,
         active: false,
         tmux_pane_id: Some("%2".into()),
+        folder_id: None,
     };
 
     let local_slot1 = runtime.adopt_session(&local, "Local Slot 1".into(), None)?;
@@ -771,6 +784,7 @@ fn persisted_adoption_order_and_partial_startup_capture_preserve_interleaved_cus
                 buddy_note: None,
                 active: false,
                 tmux_pane_id: Some("%99".into()),
+                folder_id: None,
             },
         )],
         &HashMap::new(),
@@ -949,4 +963,92 @@ fn should_auto_adopt_discovered_remote_pane_enforces_saved_roster_and_dismissed_
         &saved_roster,
         &dismissed
     ));
+}
+
+#[test]
+fn sessions_state_persists_folders_backward_compatibly_and_normalizes_dangling_folder_ids()
+-> Result<(), Box<dyn std::error::Error>> {
+    let legacy_json = r#"{"version":1,"sidebar_mode":"expanded","sessions":[{"host_id":"local","title":"shell","working_directory":null,"linked_ticket_id":null,"buddy_species":null,"buddy_icon":null,"buddy_note":null,"active":true,"tmux_pane_id":null}]}"#;
+    let legacy = parse_sessions_state(legacy_json)?;
+    assert!(legacy.folders.is_empty());
+    assert_eq!(legacy.sessions.len(), 1);
+    assert_eq!(legacy.sessions[0].folder_id, None);
+
+    let dangling_json = r#"{"version":1,"folders":[{"id":"folder-1","name":"Backend","collapsed":true},{"id":"folder-1","name":"Duplicate","collapsed":false}],"sessions":[{"host_id":"local","title":"api","active":true,"folder_id":"folder-1"},{"host_id":"devbox","title":"worker","active":false,"tmux_pane_id":"%7","folder_id":"folder-missing"}]}"#;
+    let parsed = parse_sessions_state(dangling_json)?;
+    assert_eq!(parsed.folders.len(), 1);
+    assert_eq!(parsed.folders[0].id, "folder-1");
+    assert_eq!(parsed.folders[0].name, "Backend");
+    assert!(parsed.folders[0].collapsed);
+    assert_eq!(parsed.sessions[0].folder_id.as_deref(), Some("folder-1"));
+    assert_eq!(parsed.sessions[1].folder_id, None);
+
+    let encoded = serialize_sessions_state(&parsed);
+    assert!(encoded.contains("\"folders\""));
+    assert_eq!(parse_sessions_state(&encoded)?, parsed);
+
+    let empty_encoded = serialize_sessions_state(&PersistedSessionsState::default());
+    assert!(!empty_encoded.contains("\"folders\""));
+
+    let mut runtime = build_sim_runtime()?;
+    let buddies = BuddyStateController::new();
+    let local_id = HostId::new("local");
+    let devbox_id = HostId::new("devbox");
+    let s1 = runtime.spawn_local_session("api".into(), None)?;
+    let folder = runtime.create_folder("Agents")?;
+    runtime.set_session_folder(s1, Some(&folder.id))?;
+    runtime.set_folder_collapsed(&folder.id, true)?;
+
+    let pending_remote = vec![PersistedSession {
+        host_id: devbox_id.clone(),
+        title: "remote-worker".into(),
+        working_directory: Some("/srv/app".into()),
+        linked_ticket_id: None,
+        buddy_species: None,
+        buddy_icon: None,
+        buddy_note: None,
+        active: false,
+        tmux_pane_id: Some("%11".into()),
+        folder_id: Some(folder.id.clone()),
+    }];
+
+    let captured = capture_persisted_sessions(
+        runtime.controller(),
+        &buddies,
+        &pending_remote,
+        |_| None,
+    );
+    assert_eq!(captured.folders.len(), 1);
+    assert_eq!(captured.folders[0].id, folder.id);
+    assert!(captured.folders[0].collapsed);
+    assert_eq!(captured.sessions.len(), 2);
+    assert_eq!(
+        captured.sessions[0].folder_id.as_deref(),
+        Some(folder.id.as_str())
+    );
+    assert_eq!(
+        captured.sessions[1].folder_id.as_deref(),
+        Some(folder.id.as_str())
+    );
+
+    let mut restored_runtime = build_sim_runtime()?;
+    let mut restored_buddies = BuddyStateController::new();
+    restored_runtime.restore_folders(captured.folders.clone());
+    let adopted_remote = restored_runtime.adopt_session(&devbox_id, "remote-worker".into(), None)?;
+    apply_restored_session_metadata(
+        &mut restored_runtime,
+        &mut restored_buddies,
+        adopted_remote,
+        &captured.sessions[1],
+    )?;
+    assert_eq!(
+        restored_runtime
+            .controller()
+            .session(adopted_remote)
+            .and_then(|s| s.folder_id.as_deref()),
+        Some(folder.id.as_str())
+    );
+    assert_eq!(restored_runtime.controller().sessions().len(), 1);
+    let _ = local_id;
+    Ok(())
 }

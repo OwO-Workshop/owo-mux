@@ -48,7 +48,8 @@ pub const ATTENTION_PULSE_MIN_OPACITY: f32 = 0.35;
 pub const ATTENTION_PULSE_MAX_OPACITY: f32 = 1.0;
 /// Dimmed opacity applied to `Stopped` Sidebar status indicators (0.55 recedes finished Sessions without losing legibility).
 pub const STOPPED_RING_OPACITY: f32 = 0.55;
-/// Width of the right-click terminal Copy/Paste context menu in logical pixels (160 px fits "Copy ⌘C" / "Paste ⌘V" with comfortable padding).
+/// Width of the legacy right-click terminal Copy/Paste context menu used in clamping unit tests.
+#[cfg(test)]
 pub const TERMINAL_CONTEXT_MENU_WIDTH_PX: f32 = 160.0;
 /// Approximate height of the two-item terminal Copy/Paste context menu used for viewport edge clamping (two 28 px rows plus 16 px padding/border).
 pub const TERMINAL_CONTEXT_MENU_HEIGHT_PX: f32 = 72.0;
@@ -60,7 +61,10 @@ pub const TERMINAL_CONTEXT_MENU_ROW_HEIGHT_PX: f32 = 26.0;
 pub const TERMINAL_CONTEXT_MENU_SEPARATOR_HEIGHT_PX: f32 = 9.0;
 /// Vertical chrome height (`py_1` padding plus 1 px top/bottom border) around floating context menu items (8 px padding plus 2 px border).
 pub const TERMINAL_CONTEXT_MENU_VERTICAL_PADDING_PX: f32 = 10.0;
-/// Approximate height of the three-item Sidebar Session context menu (`Rename` / `Change Character…` / `Close`) used for viewport edge clamping (three 28 px rows plus 16 px padding/border).
+/// Width of the floating Left Sessions Sidebar right-click context menu in logical pixels (200 px fits "Create Session in Folder" and "New Folder with Session" without truncation).
+pub const SIDEBAR_CONTEXT_MENU_WIDTH_PX: f32 = 200.0;
+/// Approximate height of a three-item Sidebar Session context menu used in unit tests for viewport edge clamping.
+#[cfg(test)]
 pub const SIDEBAR_CONTEXT_MENU_HEIGHT_PX: f32 = 100.0;
 /// Minimum margin from window edges when clamping floating terminal context menus (8 px keeps drop shadow visible).
 pub const TERMINAL_CONTEXT_MENU_MARGIN_PX: f32 = 8.0;

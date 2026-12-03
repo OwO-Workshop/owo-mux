@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::buddies::{BuddyStateController, parse_species_name};
 use crate::controller::CockpitController;
-use crate::domain::{BuddySpecies, HostId, Session, SessionId, TicketId};
+use crate::domain::{
+    BuddySpecies, HostId, MAX_FOLDER_NAME_CHARS, Session, SessionFolder, SessionId, TicketId,
+};
 use crate::error::CoreError;
 use crate::icon_packs::BuddyIconId;
 use crate::json::{JsonValue, parse_json};
@@ -54,6 +56,8 @@ pub struct PersistedSession {
     pub active: bool,
     /// Remote `tmux` pane identifier (for example `%3`) used to re-associate remote panes on startup.
     pub tmux_pane_id: Option<String>,
+    /// Optional Sidebar folder identifier grouping this Session (`None` means root level).
+    pub folder_id: Option<String>,
 }
 
 /// Display mode of the Left Sessions Sidebar (`Expanded` 264 px or `Condensed` 60 px icon rail).
@@ -94,11 +98,13 @@ impl SidebarMode {
     }
 }
 
-/// Ordered collection of persisted open Sessions, Sidebar display mode, and dismissed remote panes stored in `sessions.json`.
+/// Ordered collection of persisted open Sessions, Sidebar folders, Sidebar display mode, and dismissed remote panes stored in `sessions.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PersistedSessionsState {
     /// Persisted Sessions in Sidebar display order.
     pub sessions: Vec<PersistedSession>,
+    /// Persisted collapsible Sidebar Session folders in display order.
+    pub folders: Vec<SessionFolder>,
     /// Persisted Left Sessions Sidebar display mode (`Expanded` or `Condensed`).
     pub sidebar_mode: SidebarMode,
     /// Per-Host sets of remote `tmux` pane identifiers explicitly closed/detached by the user.
@@ -106,6 +112,12 @@ pub struct PersistedSessionsState {
 }
 
 impl PersistedSessionsState {
+    /// Returns `self` with `folders` set for fluent builder chaining alongside `capture_persisted_sessions`.
+    pub fn with_folders(mut self, folders: Vec<SessionFolder>) -> Self {
+        self.folders = folders;
+        self
+    }
+
     /// Returns `self` with `sidebar_mode` set for fluent builder chaining alongside `capture_persisted_sessions`.
     pub const fn with_sidebar_mode(mut self, sidebar_mode: SidebarMode) -> Self {
         self.sidebar_mode = sidebar_mode;
@@ -258,6 +270,10 @@ pub fn serialize_sessions_state(state: &PersistedSessionsState) -> String {
         JsonValue::String(state.sidebar_mode.as_str().into()),
     );
     root.insert("sessions".into(), JsonValue::Array(sessions_json));
+    if !state.folders.is_empty() {
+        let folders_json = state.folders.iter().map(session_folder_to_json).collect();
+        root.insert("folders".into(), JsonValue::Array(folders_json));
+    }
     let mut dismissed_obj = BTreeMap::new();
     for (host_id, panes) in &state.dismissed_remote_panes {
         let encoded_panes: Vec<JsonValue> = panes
@@ -316,6 +332,9 @@ pub fn parse_sessions_state(
         }
     };
 
+    let folders = parse_persisted_folders(root.get("folders"))?;
+    let valid_folder_ids: HashSet<&str> = folders.iter().map(|folder| folder.id.as_str()).collect();
+
     let raw_sessions = root
         .get("sessions")
         .and_then(JsonValue::as_array)
@@ -327,6 +346,11 @@ pub fn parse_sessions_state(
     let mut seen_active = false;
     for (index, item) in raw_sessions.iter().enumerate() {
         let mut session = parse_persisted_session(item, index)?;
+        if let Some(folder_id) = session.folder_id.as_deref()
+            && !valid_folder_ids.contains(folder_id)
+        {
+            session.folder_id = None;
+        }
         if session.active {
             if seen_active {
                 session.active = false;
@@ -341,6 +365,7 @@ pub fn parse_sessions_state(
 
     Ok(PersistedSessionsState {
         sessions,
+        folders,
         sidebar_mode,
         dismissed_remote_panes,
     })
@@ -562,6 +587,9 @@ where
     let mut has_live_active = false;
     let preserve_saved_slots = !live_saved_slots.is_empty();
 
+    let folders = controller.folders().to_vec();
+    let valid_folder_ids: HashSet<&str> = folders.iter().map(|folder| folder.id.as_str()).collect();
+
     for (live_index, session) in controller.sessions().iter().enumerate() {
         let is_active = active_id == Some(session.id);
         has_live_active |= is_active;
@@ -576,6 +604,11 @@ where
             .note_override(session.id)
             .map(ToString::to_string)
             .or_else(|| buddy.and_then(|entry| entry.note.clone()));
+        let folder_id = session
+            .folder_id
+            .as_deref()
+            .filter(|id| valid_folder_ids.contains(id))
+            .map(ToString::to_string);
 
         let sort_key = if preserve_saved_slots {
             let slot = live_saved_slots
@@ -599,6 +632,7 @@ where
                 buddy_note,
                 active: is_active,
                 tmux_pane_id,
+                folder_id,
             },
         ));
     }
@@ -612,6 +646,11 @@ where
             continue;
         }
         let mut preserved = remote.clone();
+        if let Some(folder_id) = preserved.folder_id.as_deref()
+            && !valid_folder_ids.contains(folder_id)
+        {
+            preserved.folder_id = None;
+        }
         if preserved.active {
             if seen_pending_active {
                 preserved.active = false;
@@ -638,6 +677,7 @@ where
 
     PersistedSessionsState {
         sessions,
+        folders,
         sidebar_mode: SidebarMode::Expanded,
         dismissed_remote_panes: BTreeMap::new(),
     }
@@ -717,6 +757,12 @@ where
         eprintln!("owo-mux ignoring invalid persisted buddy note for {session_id}: {err}");
     }
 
+    if let Some(folder_id) = persisted.folder_id.as_deref()
+        && runtime.controller().folder(folder_id).is_some()
+    {
+        runtime.set_session_folder(session_id, Some(folder_id))?;
+    }
+
     Ok(())
 }
 
@@ -754,7 +800,87 @@ fn persisted_session_to_json(session: &PersistedSession) -> JsonValue {
         "tmux_pane_id".into(),
         optional_string_to_json(session.tmux_pane_id.as_deref()),
     );
+    map.insert(
+        "folder_id".into(),
+        optional_string_to_json(session.folder_id.as_deref()),
+    );
     JsonValue::Object(map)
+}
+
+/// Serializes one `SessionFolder` into a deterministic `JsonValue::Object`.
+fn session_folder_to_json(folder: &SessionFolder) -> JsonValue {
+    let mut map = BTreeMap::new();
+    map.insert("id".into(), JsonValue::String(folder.id.clone()));
+    map.insert("name".into(), JsonValue::String(folder.name.clone()));
+    map.insert("collapsed".into(), JsonValue::Bool(folder.collapsed));
+    JsonValue::Object(map)
+}
+
+/// Parses optional `"folders"` array (`[{ "id", "name", "collapsed" }]`) backward-compatibly when missing or `null`, deduplicating IDs.
+fn parse_persisted_folders(
+    value: Option<&JsonValue>,
+) -> Result<Vec<SessionFolder>, SessionPersistenceError> {
+    let Some(raw) = value else {
+        return Ok(Vec::new());
+    };
+    if matches!(raw, JsonValue::Null) {
+        return Ok(Vec::new());
+    }
+    let Some(items) = raw.as_array() else {
+        return Err(SessionPersistenceError::Parse(
+            "folders must be an array or null".into(),
+        ));
+    };
+
+    let mut folders = Vec::with_capacity(items.len());
+    let mut seen_ids = HashSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(map) = item.as_object() else {
+            return Err(SessionPersistenceError::Parse(format!(
+                "folders[{index}] must be a JSON object"
+            )));
+        };
+        let Some(raw_id) = map.get("id").and_then(JsonValue::as_str) else {
+            return Err(SessionPersistenceError::Parse(format!(
+                "folders[{index}].id must be a non-empty string"
+            )));
+        };
+        let id = raw_id.trim();
+        if id.is_empty() {
+            return Err(SessionPersistenceError::Parse(format!(
+                "folders[{index}].id cannot be empty"
+            )));
+        }
+        let Some(raw_name) = map.get("name").and_then(JsonValue::as_str) else {
+            return Err(SessionPersistenceError::Parse(format!(
+                "folders[{index}].name must be a non-empty string"
+            )));
+        };
+        let trimmed_name = raw_name.trim();
+        if trimmed_name.is_empty() {
+            return Err(SessionPersistenceError::Parse(format!(
+                "folders[{index}].name cannot be empty"
+            )));
+        }
+        let bounded_name: String = trimmed_name.chars().take(MAX_FOLDER_NAME_CHARS).collect();
+        let collapsed = match map.get("collapsed") {
+            None | Some(JsonValue::Null) => false,
+            Some(JsonValue::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(SessionPersistenceError::Parse(format!(
+                    "folders[{index}].collapsed must be a boolean"
+                )));
+            }
+        };
+        if seen_ids.insert(id.to_string()) {
+            folders.push(SessionFolder {
+                id: id.to_string(),
+                name: bounded_name.trim().to_string(),
+                collapsed,
+            });
+        }
+    }
+    Ok(folders)
 }
 
 /// Parses optional `"dismissed_remote_panes"` (`{ "<host_id>": ["%1", ...] }`) with backward compatibility when missing or `null`.
@@ -845,6 +971,7 @@ fn parse_persisted_session(
     };
     let buddy_note = parse_optional_string(map, "buddy_note", index)?;
     let tmux_pane_id = parse_optional_string(map, "tmux_pane_id", index)?;
+    let folder_id = parse_optional_string(map, "folder_id", index)?;
     let active = match map.get("active") {
         None => false,
         Some(JsonValue::Bool(flag)) => *flag,
@@ -865,6 +992,7 @@ fn parse_persisted_session(
         buddy_note,
         active,
         tmux_pane_id,
+        folder_id,
     })
 }
 

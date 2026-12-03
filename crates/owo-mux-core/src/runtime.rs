@@ -393,6 +393,67 @@ where
         self.controller.reorder_session(session_id, target_index)
     }
 
+    /// Restores persisted Sidebar Session folders onto the controller before local/remote Sessions attach.
+    pub fn restore_folders(&mut self, folders: Vec<crate::domain::SessionFolder>) {
+        self.controller.restore_folders(folders);
+    }
+
+    /// Creates a new expanded Sidebar folder with a validated name.
+    pub fn create_folder(
+        &mut self,
+        name: impl Into<String>,
+    ) -> Result<crate::domain::SessionFolder, CoreError> {
+        self.controller.create_folder(name)
+    }
+
+    /// Renames an existing Sidebar folder with a validated non-empty name.
+    pub fn rename_folder(
+        &mut self,
+        folder_id: &str,
+        new_name: impl Into<String>,
+    ) -> Result<(), CoreError> {
+        self.controller.rename_folder(folder_id, new_name)
+    }
+
+    /// Explicitly sets a Sidebar folder's collapsed flag, returning `Ok(true)` when it changed.
+    pub fn set_folder_collapsed(
+        &mut self,
+        folder_id: &str,
+        collapsed: bool,
+    ) -> Result<bool, CoreError> {
+        self.controller.set_folder_collapsed(folder_id, collapsed)
+    }
+
+    /// Toggles a Sidebar folder's collapsed state and returns the updated `collapsed` value.
+    pub fn toggle_folder_collapsed(&mut self, folder_id: &str) -> Result<bool, CoreError> {
+        self.controller.toggle_folder_collapsed(folder_id)
+    }
+
+    /// Assigns `session_id` to `folder_id` (`Some`) or moves it back to root (`None`).
+    pub fn set_session_folder(
+        &mut self,
+        session_id: SessionId,
+        folder_id: Option<&str>,
+    ) -> Result<bool, CoreError> {
+        self.controller.set_session_folder(session_id, folder_id)
+    }
+
+    /// Groups `target_id` and `dragged_id` into a newly created expanded folder in order.
+    pub fn group_sessions_into_folder(
+        &mut self,
+        dragged_id: SessionId,
+        target_id: SessionId,
+        default_name: impl Into<String>,
+    ) -> Result<crate::domain::SessionFolder, CoreError> {
+        self.controller
+            .group_sessions_into_folder(dragged_id, target_id, default_name)
+    }
+
+    /// Deletes a Sidebar folder and moves its member Sessions back to root without closing them.
+    pub fn delete_folder(&mut self, folder_id: &str) -> Result<usize, CoreError> {
+        self.controller.delete_folder(folder_id)
+    }
+
     /// Focuses the given Session and emits DECSET 1004 focus transitions where enabled.
     pub fn focus_session(&mut self, session_id: SessionId) -> Result<(), CoreError> {
         self.controller.focus_session(session_id)?;

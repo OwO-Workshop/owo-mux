@@ -57,7 +57,10 @@ pub use remote_tmux::{
     TmuxTransport, TmuxTransportConnection, parse_tmux_version, probe_local_tmux_binary_from,
 };
 pub use settings_window::SettingsWindow;
-pub use sidebar_rename::{InlineRenameOutcome, InlineSessionRename, MAX_SESSION_TITLE_CHARS};
+pub use sidebar_rename::{
+    InlineRenameOutcome, InlineSessionRename, InlineSidebarRename, InlineSidebarRenameOutcome,
+    MAX_FOLDER_NAME_CHARS, MAX_SESSION_TITLE_CHARS, SidebarRenameTarget,
+};
 pub use wakeup::{WakeupReceiver, WakeupSignal, wakeup_channel};
 pub use worktree_dispatch::{
     DispatchSpawnCommand, LEGACY_SETUP_HOOK_DEPRECATION_WARNING, PreparedWorktree,
