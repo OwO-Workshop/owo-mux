@@ -79,10 +79,11 @@ use crate::macos_window;
 use crate::panels::{
     AmbientSliverHost, ArtifactListProps, ArtifactPanelHost, BuddiesSliverState,
     BuddyCharacterPickerState, BuddyCharacterPickerViewport, CommandPaletteState, RightDrawerProps,
-    SessionDragReorderState, SessionTrackerState, SidebarItemSpan, TicketDetailModalState,
-    TicketsPanelState, ZoomModalState, ZoomModalViewport, active_builtin_icon_for_session,
-    apply_buddy_picker_sprite, render_ambient_sliver, render_buddy_character_picker,
-    render_command_palette, render_right_drawer, render_session_tracker, render_sidebar_panel,
+    RunbookPopoverViewport, SessionDragReorderState, SessionTrackerState, SidebarItemSpan,
+    TicketDetailModalState, TicketsPanelState, ZoomModalState, ZoomModalViewport,
+    active_builtin_icon_for_session, apply_buddy_picker_sprite, render_ambient_sliver,
+    render_buddy_character_picker, render_command_palette, render_right_drawer,
+    render_runbook_step_popover, render_session_tracker, render_sidebar_panel,
     render_ticket_detail_modal, render_tickets_kanban_modal, select_buddy_picker_pack,
     toggle_buddy_character_picker,
 };
@@ -573,6 +574,7 @@ impl CockpitShell {
                 shell.sidebar_drag = None;
                 shell.sidebar_context_menu = None;
                 shell.buddy_picker = None;
+                shell.tickets.dismiss_runbook_popover();
                 if shell.right_drawer_resize.end_drag() {
                     shell.artifact_panel.invalidate_bounds();
                 }
@@ -3053,6 +3055,7 @@ impl CockpitShell {
         self.sidebar_drag = None;
         self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
+        self.tickets.dismiss_runbook_popover();
     }
 
     /// Handles interactive UI requests to close `session_id` (Sidebar `×`, `⌘W`, or Sidebar context menu `Close`).
@@ -3278,6 +3281,7 @@ impl CockpitShell {
         self.sidebar_drag = None;
         self.ambient_sliver.set_picker_open(false);
         self.terminal_selection.dismiss_context_menu();
+        self.tickets.dismiss_runbook_popover();
         let initial_pack = active_builtin_icon_for_session(
             self.runtime.controller(),
             &self.buddies.controller,
@@ -3425,6 +3429,7 @@ impl CockpitShell {
                     self.sync_modal_webview_occlusion();
                 } else {
                     self.tickets.cancel_dispatch();
+                    self.tickets.dismiss_runbook_popover();
                     self.ticket_detail_modal.close_immediately();
                     self.kanban_modal = ZoomModalState::Closed;
                     self.sync_modal_webview_occlusion();
@@ -3469,6 +3474,7 @@ impl CockpitShell {
                     self.ticket_detail_modal.zoom = ZoomModalState::Open;
                     self.sync_modal_webview_occlusion();
                 } else {
+                    self.tickets.dismiss_runbook_popover();
                     self.ticket_detail_modal.close_immediately();
                     self.sync_modal_webview_occlusion();
                     self.reschedule_deadline_timer(cx);
@@ -3641,6 +3647,7 @@ impl CockpitShell {
             self.tickets.cancel_dispatch();
             self.kanban_modal = ZoomModalState::Closed;
         }
+        self.tickets.dismiss_runbook_popover();
         self.ticket_detail_modal.close_immediately();
         self.sync_modal_webview_occlusion();
         if had_modal {
@@ -4245,6 +4252,7 @@ impl CockpitShell {
         self.sync_modal_webview_occlusion();
         if !tickets_visible && !self.kanban_modal.is_visible() {
             self.tickets.cancel_dispatch();
+            self.tickets.dismiss_runbook_popover();
         }
         if !was_tickets_visible && tickets_visible {
             self.maybe_auto_refresh_stale_tickets(cx);
@@ -6464,6 +6472,7 @@ impl CockpitShell {
             || self.ambient_sliver.is_picker_open()
             || self.sidebar_context_menu.is_some()
             || self.buddy_picker.is_some()
+            || self.tickets.has_open_runbook_popover()
             || self
                 .terminal_selection
                 .context_menu_for(active_id)
@@ -6496,6 +6505,7 @@ impl CockpitShell {
         self.sidebar_rename = None;
         self.sidebar_context_menu = None;
         self.buddy_picker = None;
+        self.tickets.dismiss_runbook_popover();
         cx.stop_propagation();
     }
 
@@ -6905,6 +6915,26 @@ impl CockpitShell {
             ) {
                 BuddyPickerKeyOutcome::Dismissed => {
                     self.ambient_sliver.set_picker_open(false);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                BuddyPickerKeyOutcome::Consumed => {
+                    cx.stop_propagation();
+                    return;
+                }
+                BuddyPickerKeyOutcome::PassThrough => {}
+            }
+        }
+
+        if self.tickets.has_open_runbook_popover() {
+            match route_floating_picker_key(
+                true,
+                keystroke.key.as_str(),
+                to_key_modifiers(modifiers),
+            ) {
+                BuddyPickerKeyOutcome::Dismissed => {
+                    self.tickets.dismiss_runbook_popover();
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -7966,6 +7996,7 @@ impl CockpitShell {
             return;
         }
         self.tickets.cancel_dispatch();
+        self.tickets.dismiss_runbook_popover();
         let now_ms = self.elapsed_ms();
         if self.ticket_detail_modal.is_visible() {
             self.ticket_detail_modal.close(now_ms);
@@ -8020,6 +8051,7 @@ impl CockpitShell {
         if !self.ticket_detail_modal.is_visible() {
             return;
         }
+        self.tickets.dismiss_runbook_popover();
         let now_ms = self.elapsed_ms();
         self.ticket_detail_modal.close(now_ms);
         if !self.window_is_active {
@@ -8029,6 +8061,48 @@ impl CockpitShell {
         self.reschedule_deadline_timer(cx);
         self.focus_handle.focus(window);
         cx.notify();
+    }
+
+    /// Toggles the anchored runbook step-progress popover for `ticket_id` when it resolves to a Ticket with a `runbook:*` label.
+    pub(crate) fn toggle_runbook_popover_by_id(
+        &mut self,
+        ticket_id: &TicketId,
+        anchor_x_px: f32,
+        anchor_y_px: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(record) = self
+            .tickets
+            .records
+            .iter()
+            .find(|candidate| &candidate.id == ticket_id)
+            .or_else(|| {
+                self.ticket_detail_modal
+                    .resolve_record(&self.tickets.records)
+                    .filter(|candidate| &candidate.id == ticket_id)
+            })
+            .cloned()
+        else {
+            return;
+        };
+        self.sidebar_rename = None;
+        self.sidebar_drag = None;
+        self.sidebar_context_menu = None;
+        self.buddy_picker = None;
+        self.ambient_sliver.set_picker_open(false);
+        self.terminal_selection.dismiss_context_menu();
+        self.tickets
+            .toggle_runbook_popover(&record, anchor_x_px, anchor_y_px);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    /// Dismisses any open runbook step-progress popover without closing underlying Ticket modals.
+    pub(crate) fn dismiss_runbook_popover(&mut self, cx: &mut Context<Self>) {
+        if self.tickets.dismiss_runbook_popover() {
+            cx.notify();
+        }
     }
 
     /// Focuses the live Session linked to `ticket_id` and smoothly closes Ticket Detail and Kanban modals.
@@ -8093,10 +8167,14 @@ impl CockpitShell {
             match keystroke.key.as_str() {
                 "escape" => {
                     match resolve_tickets_modal_escape_action(
+                        self.tickets.has_open_runbook_popover(),
                         self.ticket_detail_modal.is_interactive(),
                         self.tickets.has_open_dispatch_launcher(),
                         self.kanban_modal.is_interactive(),
                     ) {
+                        TicketsModalEscapeAction::CloseRunbookPopover => {
+                            self.dismiss_runbook_popover(cx);
+                        }
                         TicketsModalEscapeAction::CloseDetail => {
                             self.close_ticket_detail(window, cx);
                         }
@@ -8112,7 +8190,8 @@ impl CockpitShell {
                     return;
                 }
                 "enter"
-                    if !self.ticket_detail_modal.is_interactive()
+                    if !self.tickets.has_open_runbook_popover()
+                        && !self.ticket_detail_modal.is_interactive()
                         && self.tickets.has_open_dispatch_launcher() =>
                 {
                     self.confirm_ticket_dispatch(window, cx);
@@ -9848,6 +9927,16 @@ impl Render for CockpitShell {
                 cx,
             )
         });
+        let runbook_popover_overlay = render_runbook_step_popover(
+            &self.tickets,
+            RunbookPopoverViewport {
+                width_px: viewport_width_px,
+                height_px: f32::from(viewport_size.height),
+                ambient_visible,
+            },
+            colors,
+            cx,
+        );
 
         div()
             .id("code-buddy-root")
@@ -9880,6 +9969,9 @@ impl Render for CockpitShell {
                     if shell.sidebar_drag.take().is_some() {
                         changed = true;
                     }
+                    if shell.tickets.dismiss_runbook_popover() {
+                        changed = true;
+                    }
                     if changed {
                         cx.notify();
                     }
@@ -9906,6 +9998,9 @@ impl Render for CockpitShell {
                         changed = true;
                     }
                     if shell.ambient_sliver.set_picker_open(false) {
+                        changed = true;
+                    }
+                    if shell.tickets.dismiss_runbook_popover() {
                         changed = true;
                     }
                     if changed {
@@ -9987,6 +10082,7 @@ impl Render for CockpitShell {
             })
             .when_some(kanban_modal_overlay, |el, modal| el.child(modal))
             .when_some(ticket_detail_modal_overlay, |el, modal| el.child(modal))
+            .when_some(runbook_popover_overlay, |el, popover| el.child(popover))
             .when_some(self.command_palette.as_ref(), |el, palette| {
                 el.child(render_command_palette(
                     palette,
@@ -11136,6 +11232,8 @@ fn is_toggle_tickets_kanban_shortcut(key: &str, modifiers: KeyModifiers) -> bool
 /// Precedence outcome when pressing `Escape` while Tickets modal overlays (Detail and/or Kanban) are open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TicketsModalEscapeAction {
+    /// Dismiss the floating runbook step-progress popover without closing underlying Ticket modals.
+    CloseRunbookPopover,
     /// Close the topmost Ticket Detail zoom modal without dismissing the Kanban board behind it.
     CloseDetail,
     /// Cancel the inline Dispatch launcher while keeping the Kanban board open.
@@ -11146,13 +11244,16 @@ enum TicketsModalEscapeAction {
     Ignore,
 }
 
-/// Resolves `Escape` precedence across stacked Tickets modals: Detail first, Dispatch launcher second, Kanban board third.
+/// Resolves `Escape` precedence across stacked Tickets modals: Runbook popover first, Detail second, Dispatch launcher third, Kanban board fourth.
 const fn resolve_tickets_modal_escape_action(
+    has_runbook_popover: bool,
     detail_interactive: bool,
     has_dispatch_launcher: bool,
     kanban_interactive: bool,
 ) -> TicketsModalEscapeAction {
-    if detail_interactive {
+    if has_runbook_popover {
+        TicketsModalEscapeAction::CloseRunbookPopover
+    } else if detail_interactive {
         TicketsModalEscapeAction::CloseDetail
     } else if !kanban_interactive {
         TicketsModalEscapeAction::Ignore
@@ -11497,7 +11598,7 @@ enum BuddyPickerKeyOutcome {
     PassThrough,
 }
 
-/// Routes keyboard input while a floating picker popover (`buddy_picker` or `#ambient-style-popover`) is open:
+/// Routes keyboard input while a floating picker popover (`buddy_picker`, `#ambient-style-popover`, or `runbook_popover`) is open:
 /// dismisses on unmodified `Escape`, lets `Cmd` shortcuts pass through, and consumes other keys so they never leak to a PTY (`RULE-027`).
 fn route_floating_picker_key(
     is_open: bool,
@@ -13454,33 +13555,45 @@ mod tests {
     }
 
     #[test]
-    fn tickets_modal_escape_action_closes_detail_before_launcher_and_board() {
+    fn tickets_modal_escape_action_closes_runbook_popover_detail_launcher_then_board() {
         assert_eq!(
-            resolve_tickets_modal_escape_action(true, true, true),
+            resolve_tickets_modal_escape_action(true, true, true, true),
+            TicketsModalEscapeAction::CloseRunbookPopover
+        );
+        assert_eq!(
+            resolve_tickets_modal_escape_action(true, false, false, true),
+            TicketsModalEscapeAction::CloseRunbookPopover
+        );
+        assert_eq!(
+            resolve_tickets_modal_escape_action(true, false, false, false),
+            TicketsModalEscapeAction::CloseRunbookPopover
+        );
+        assert_eq!(
+            resolve_tickets_modal_escape_action(false, true, true, true),
             TicketsModalEscapeAction::CloseDetail
         );
         assert_eq!(
-            resolve_tickets_modal_escape_action(true, false, true),
+            resolve_tickets_modal_escape_action(false, true, false, true),
             TicketsModalEscapeAction::CloseDetail
         );
         assert_eq!(
-            resolve_tickets_modal_escape_action(true, false, false),
+            resolve_tickets_modal_escape_action(false, true, false, false),
             TicketsModalEscapeAction::CloseDetail
         );
         assert_eq!(
-            resolve_tickets_modal_escape_action(false, true, true),
+            resolve_tickets_modal_escape_action(false, false, true, true),
             TicketsModalEscapeAction::CancelDispatchLauncher
         );
         assert_eq!(
-            resolve_tickets_modal_escape_action(false, false, true),
+            resolve_tickets_modal_escape_action(false, false, false, true),
             TicketsModalEscapeAction::CloseBoard
         );
         assert_eq!(
-            resolve_tickets_modal_escape_action(false, true, false),
+            resolve_tickets_modal_escape_action(false, false, true, false),
             TicketsModalEscapeAction::Ignore
         );
         assert_eq!(
-            resolve_tickets_modal_escape_action(false, false, false),
+            resolve_tickets_modal_escape_action(false, false, false, false),
             TicketsModalEscapeAction::Ignore
         );
     }
