@@ -2500,3 +2500,88 @@ fn local_tmux_probe_with_bootstrap_false_skips_empty_session_and_attaches_existi
     drop(transport_attached);
     Ok(())
 }
+
+#[test]
+fn remote_tmux_coalesces_500_line_single_read_burst_without_dropping_or_capture_pane_resync()
+-> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
+    let mut backend = RemoteTmuxSessionBackend::with_transport(
+        make_test_host_config()?,
+        transport,
+        Duration::from_millis(25),
+        Duration::from_secs(30),
+    )?;
+
+    conn.send_wire("%begin 500 1 0\n%end 500 1 0\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 500 2 1\n%end 500 2 1\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire(concat!(
+        "%begin 500 3 1\n",
+        "$0\twork\t@0\tzsh\t%0\t/workspace\t0\t\t\t4242\tzsh\n",
+        "%end 500 3 1\n",
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut discovered = Vec::new();
+    while Instant::now() < deadline && discovered.is_empty() {
+        discovered.extend(backend.drain_discovered_panes());
+        if discovered.is_empty() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(discovered.len(), 1);
+
+    let session_id = SessionId::new(1);
+    let size = TerminalSize::new(100, 30, 8, 16)?;
+    backend.adopt_pane(session_id, &discovered[0], size)?;
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 500 4 1\n%end 500 4 1\n");
+    let _ = conn.recv_command(Duration::from_secs(2))?;
+    conn.send_wire("%begin 500 5 1\n%end 500 5 1\n");
+
+    let mut burst_wire = String::with_capacity(500 * 32);
+    let mut expected = String::with_capacity(500 * 18);
+    for idx in 0..500_usize {
+        burst_wire.push_str(&format!("%output %0 burst_line_{idx:03}\\015\\012\n"));
+        expected.push_str(&format!("burst_line_{idx:03}\r\n"));
+    }
+    conn.send_wire(&burst_wire);
+    conn.send_wire("%window-renamed @0 synced\n");
+
+    let list_cmd = conn.recv_command(Duration::from_secs(2))?;
+    assert!(list_cmd.starts_with("list-panes "));
+    conn.send_wire(concat!(
+        "%begin 501 6 1\n",
+        "$0\twork\t@0\tsynced\t%0\t/workspace\t0\t\t\t4242\tzsh\n",
+        "%end 501 6 1\n",
+    ));
+
+    let resync_check = conn.recv_command(Duration::from_millis(150));
+    assert!(
+        resync_check.is_err(),
+        "500-line burst must not schedule capture-pane resync, got {resync_check:?}"
+    );
+
+    let output_chunks: Vec<Vec<u8>> = backend
+        .poll_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            SessionOutputEvent::Output {
+                session_id: evt_id,
+                bytes,
+            } if evt_id == session_id => Some(bytes),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(output_chunks.len(), 1);
+    assert_eq!(String::from_utf8_lossy(&output_chunks[0]), expected);
+    assert!(
+        backend
+            .poll_events()
+            .into_iter()
+            .all(|evt| !matches!(evt, SessionOutputEvent::Output { .. }))
+    );
+    Ok(())
+}

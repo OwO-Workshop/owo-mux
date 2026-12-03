@@ -24,6 +24,22 @@ pub const DEFAULT_FALLBACK_LOGIN_SHELL: &str = "/bin/zsh";
 const TMUX_CLIENT_COMMAND_FLAG: u64 = 1;
 /// Byte length of a tmux octal escape (`\` plus 3 octal digits).
 const OCTAL_ESCAPE_BYTE_LEN: usize = 4;
+/// Input byte width decoded per ARM64 NEON `vld4q_u8` pass (`16` consecutive 4-byte `\ooo` escapes).
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+const NEON_OCTAL_INPUT_BYTES: usize = 64;
+/// Output byte width produced per ARM64 NEON `vld4q_u8` pass (`16` decoded bytes).
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+const NEON_OCTAL_OUTPUT_BYTES: usize = 16;
+/// Separator between `%extended-output` header metadata and its octal-encoded payload.
+const EXTENDED_OUTPUT_SEPARATOR: &[u8] = b" : ";
 /// ASCII Escape byte (`ESC`) starting tmux DCS passthrough wrappers.
 const ASCII_ESC: u8 = 0x1B;
 /// Bitmask for valid high octal digits (`0..=3`) so `\000`..=`\377` fits in `u8`.
@@ -414,8 +430,40 @@ fn parse_complete_line(
 
 /// Decodes tmux control-mode octal escapes (`\ooo`) into raw terminal bytes.
 ///
-/// Preserves raw UTF-8 and ANSI/OSC bytes intact while rejecting malformed or out-of-range escapes.
+/// Uses an ARM64 NEON `vld4q_u8` (`LD4`) 64-to-16 fast path for consecutive escape runs on Apple
+/// Silicon, a tight scalar consecutive-escape loop for 4–63 B runs, and a portable scalar fallback
+/// elsewhere (`PROG-095`). Preserves raw UTF-8 and ANSI/OSC bytes intact while rejecting malformed
+/// or out-of-range escapes.
 pub fn decode_tmux_octal_bytes(input: &[u8]) -> Result<Vec<u8>, TmuxProtocolError> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    {
+        decode_tmux_octal_bytes_impl::<true>(input)
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    {
+        decode_tmux_octal_bytes_impl::<false>(input)
+    }
+}
+
+/// Portable scalar reference decoder for tmux control-mode octal escapes (`PROG-095`).
+#[cfg(test)]
+fn decode_tmux_octal_bytes_scalar(input: &[u8]) -> Result<Vec<u8>, TmuxProtocolError> {
+    decode_tmux_octal_bytes_impl::<false>(input)
+}
+
+/// Shared outer octal-unescape driver parameterized by `USE_NEON` so literal jumping stays in one function (`RULE-027`).
+#[inline]
+fn decode_tmux_octal_bytes_impl<const USE_NEON: bool>(
+    input: &[u8],
+) -> Result<Vec<u8>, TmuxProtocolError> {
     let Some(first_slash) = simd::find_byte(input, b'\\') else {
         return Ok(input.to_vec());
     };
@@ -425,22 +473,22 @@ pub fn decode_tmux_octal_bytes(input: &[u8]) -> Result<Vec<u8>, TmuxProtocolErro
     let mut index = first_slash;
 
     while index < input.len() {
-        let remaining = &input[index..];
-        if remaining.len() < OCTAL_ESCAPE_BYTE_LEN {
-            return Err(TmuxProtocolError::InvalidOctalEscape {
-                escape: String::from_utf8_lossy(remaining).into_owned(),
-            });
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        if USE_NEON
+            && input.len() - index >= NEON_OCTAL_INPUT_BYTES
+            && input[index + OCTAL_ESCAPE_BYTE_LEN] == b'\\'
+            && input[index + NEON_OCTAL_INPUT_BYTES - OCTAL_ESCAPE_BYTE_LEN] == b'\\'
+        {
+            decode_octal_runs_neon(input, &mut index, &mut output);
         }
-        let decoded =
-            decode_octal_escape(remaining[1], remaining[2], remaining[3]).ok_or_else(|| {
-                TmuxProtocolError::InvalidOctalEscape {
-                    escape: String::from_utf8_lossy(&remaining[..OCTAL_ESCAPE_BYTE_LEN])
-                        .into_owned(),
-                }
-            })?;
-        output.push(decoded);
-        index += OCTAL_ESCAPE_BYTE_LEN;
-
+        decode_consecutive_octal_escapes_scalar(input, &mut index, &mut output)?;
+        if index >= input.len() {
+            break;
+        }
         match simd::find_byte(&input[index..], b'\\') {
             Some(next_rel) => {
                 output.extend_from_slice(&input[index..index + next_rel]);
@@ -454,6 +502,90 @@ pub fn decode_tmux_octal_bytes(input: &[u8]) -> Result<Vec<u8>, TmuxProtocolErro
     }
 
     Ok(output)
+}
+
+/// Decodes all consecutive `\ooo` escapes starting at `input[*index]` into `output` using scalar math.
+#[inline]
+fn decode_consecutive_octal_escapes_scalar(
+    input: &[u8],
+    index: &mut usize,
+    output: &mut Vec<u8>,
+) -> Result<(), TmuxProtocolError> {
+    while *index < input.len() && input[*index] == b'\\' {
+        let remaining = &input[*index..];
+        if remaining.len() < OCTAL_ESCAPE_BYTE_LEN {
+            return Err(TmuxProtocolError::InvalidOctalEscape {
+                escape: String::from_utf8_lossy(remaining).into_owned(),
+            });
+        }
+        let decoded =
+            decode_octal_escape(remaining[1], remaining[2], remaining[3]).ok_or_else(|| {
+                TmuxProtocolError::InvalidOctalEscape {
+                    escape: String::from_utf8_lossy(&remaining[..OCTAL_ESCAPE_BYTE_LEN])
+                        .into_owned(),
+                }
+            })?;
+        output.push(decoded);
+        *index += OCTAL_ESCAPE_BYTE_LEN;
+    }
+    Ok(())
+}
+
+/// Decodes full 64-byte (`16 x \ooo`) consecutive octal blocks into `output`, stopping before any partial, literal, or invalid block.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+#[inline]
+fn decode_octal_runs_neon(input: &[u8], index: &mut usize, output: &mut Vec<u8>) {
+    use std::arch::aarch64::{
+        vandq_u8, vdupq_n_u8, veorq_u8, vld4q_u8, vmaxvq_u8, vorrq_u8, vshlq_n_u8, vst1q_u8,
+        vsubq_u8,
+    };
+
+    let len = input.len();
+    let ptr = input.as_ptr();
+    let mut cursor = *index;
+
+    // SAFETY: `cfg` guarantees `aarch64` little-endian with `target_feature = "neon"`, the loop guard `len - cursor >= 64` keeps `ptr.add(cursor)` in bounds for the 64-byte `vld4q_u8` load (which supports arbitrary byte alignment), and `decoded_bytes` is a 16-byte stack array valid for `vst1q_u8`.
+    unsafe {
+        let slash_vec = vdupq_n_u8(b'\\');
+        let zero_vec = vdupq_n_u8(b'0');
+        let bad_high_mask = vdupq_n_u8(!OCTAL_HIGH_DIGIT_MASK);
+        let bad_digit_mask = vdupq_n_u8(!OCTAL_DIGIT_MASK);
+
+        while len - cursor >= NEON_OCTAL_INPUT_BYTES {
+            let chunk = vld4q_u8(ptr.add(cursor));
+            let slash_diff = veorq_u8(chunk.0, slash_vec);
+            let high = vsubq_u8(chunk.1, zero_vec);
+            let mid = vsubq_u8(chunk.2, zero_vec);
+            let low = vsubq_u8(chunk.3, zero_vec);
+
+            let bad_high = vandq_u8(high, bad_high_mask);
+            let bad_mid = vandq_u8(mid, bad_digit_mask);
+            let bad_low = vandq_u8(low, bad_digit_mask);
+            let any_bad = vorrq_u8(vorrq_u8(slash_diff, bad_high), vorrq_u8(bad_mid, bad_low));
+
+            if vmaxvq_u8(any_bad) != 0 {
+                break;
+            }
+
+            let decoded = vorrq_u8(
+                vorrq_u8(
+                    vshlq_n_u8::<{ OCTAL_HIGH_SHIFT as i32 }>(high),
+                    vshlq_n_u8::<{ OCTAL_MID_SHIFT as i32 }>(mid),
+                ),
+                low,
+            );
+            let mut decoded_bytes = [0u8; NEON_OCTAL_OUTPUT_BYTES];
+            vst1q_u8(decoded_bytes.as_mut_ptr(), decoded);
+            output.extend_from_slice(&decoded_bytes);
+            cursor += NEON_OCTAL_INPUT_BYTES;
+        }
+    }
+
+    *index = cursor;
 }
 
 /// Stateful per-pane unwrapper for `tmux` `allow-passthrough` DCS frames (`\x1bPtmux;...\x1b\\`).
@@ -1046,16 +1178,33 @@ fn parse_output_notification(rest: &[u8]) -> Result<TmuxControlEvent, TmuxProtoc
     })
 }
 
+/// Locates the `" : "` payload separator in a `%extended-output` notification using SIMD `b':'` scanning.
+#[inline]
+fn find_extended_output_separator(rest: &[u8]) -> Option<usize> {
+    if rest.len() < EXTENDED_OUTPUT_SEPARATOR.len() {
+        return None;
+    }
+    let search_end = rest.len() - 1;
+    let mut cursor = 1usize;
+    while cursor < search_end {
+        let rel_colon = simd::find_byte(&rest[cursor..search_end], b':')?;
+        let colon_pos = cursor + rel_colon;
+        if rest[colon_pos - 1] == b' ' && rest[colon_pos + 1] == b' ' {
+            return Some(colon_pos - 1);
+        }
+        cursor = colon_pos + 1;
+    }
+    None
+}
+
 /// Parses a `%extended-output <pane_id> <age_ms> ... : <octal_payload>` notification into `TmuxControlEvent::ExtendedOutput`.
 fn parse_extended_output_notification(rest: &[u8]) -> Result<TmuxControlEvent, TmuxProtocolError> {
-    let separator = b" : ";
-    let sep_pos = rest
-        .windows(separator.len())
-        .position(|window| window == separator)
-        .ok_or_else(|| TmuxProtocolError::MalformedNotification {
+    let sep_pos = find_extended_output_separator(rest).ok_or_else(|| {
+        TmuxProtocolError::MalformedNotification {
             line: format!("%extended-output {}", String::from_utf8_lossy(rest)),
             reason: "missing ' : ' payload separator".into(),
-        })?;
+        }
+    })?;
 
     let header = std::str::from_utf8(&rest[..sep_pos]).map_err(|_| {
         TmuxProtocolError::MalformedNotification {
@@ -1073,7 +1222,7 @@ fn parse_extended_output_notification(rest: &[u8]) -> Result<TmuxControlEvent, T
     validate_pane_id(pane_id)?;
     let age_ms = next_header_u64(&mut fields, &format!("%extended-output {header}"), "age_ms")?;
 
-    let encoded_payload = &rest[sep_pos + separator.len()..];
+    let encoded_payload = &rest[sep_pos + EXTENDED_OUTPUT_SEPARATOR.len()..];
     let bytes = decode_tmux_octal_bytes(encoded_payload)?;
     Ok(TmuxControlEvent::ExtendedOutput {
         pane_id: pane_id.to_string(),
@@ -1241,7 +1390,10 @@ fn non_empty_string(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_RETAINED_LINE_BUFFER_CAPACITY, TmuxControlParser, TmuxProtocolError};
+    use super::{
+        MAX_RETAINED_LINE_BUFFER_CAPACITY, TmuxControlParser, TmuxProtocolError,
+        decode_tmux_octal_bytes, decode_tmux_octal_bytes_scalar,
+    };
 
     #[test]
     fn line_buffer_stays_unallocated_for_complete_lines_reuses_normal_capacity_and_shrinks_spikes()
@@ -1271,5 +1423,62 @@ mod tests {
         assert!(parser.line_buffer.is_empty());
         assert!(parser.line_buffer.capacity() <= MAX_RETAINED_LINE_BUFFER_CAPACITY);
         Ok(())
+    }
+
+    #[test]
+    fn neon_octal_decoder_matches_scalar_reference_across_all_octals_lanes_and_tails() {
+        let mut all_octals = Vec::with_capacity(256 * 4);
+        for byte in 0u8..=255u8 {
+            all_octals.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+        }
+        for align in 0..=64 {
+            let mut input = vec![b'a'; align];
+            input.extend_from_slice(&all_octals);
+            input.extend_from_slice(b"end");
+            assert_eq!(
+                decode_tmux_octal_bytes(&input),
+                decode_tmux_octal_bytes_scalar(&input),
+                "parity mismatch at align={align}"
+            );
+        }
+
+        let mut block = Vec::with_capacity(80);
+        for lane in 0..20_u8 {
+            block.extend_from_slice(format!("\\{:03o}", lane.wrapping_mul(13)).as_bytes());
+        }
+        for lane in 0..16_usize {
+            for offset in 0..4_usize {
+                for &bad_byte in &[b'/', b'4', b'8', b':', b'X', 0x00, 0xFF] {
+                    let mut mutated = block.clone();
+                    mutated[lane * 4 + offset] = bad_byte;
+                    assert_eq!(
+                        decode_tmux_octal_bytes(&mutated),
+                        decode_tmux_octal_bytes_scalar(&mutated),
+                        "parity mismatch at lane={lane} offset={offset} byte={bad_byte:#x}"
+                    );
+                }
+            }
+        }
+
+        for run_len in [0usize, 1, 15, 16, 17, 31, 32, 33] {
+            for tail in [
+                &b""[..],
+                &b"\\"[..],
+                &b"\\0"[..],
+                &b"\\01"[..],
+                &b"\\377"[..],
+            ] {
+                let mut input = Vec::with_capacity(run_len * 4 + tail.len());
+                for idx in 0..run_len {
+                    input.extend_from_slice(format!("\\{:03o}", (idx * 7) & 0xFF).as_bytes());
+                }
+                input.extend_from_slice(tail);
+                assert_eq!(
+                    decode_tmux_octal_bytes(&input),
+                    decode_tmux_octal_bytes_scalar(&input),
+                    "parity mismatch for run_len={run_len} tail={tail:?}"
+                );
+            }
+        }
     }
 }
