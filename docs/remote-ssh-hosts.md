@@ -1,0 +1,73 @@
+# Remote SSH Hosts (`tmux -C` + OpenSSH `ControlPersist`)
+
+Code Buddy connects to remote SSH Hosts (such as a remote build workstation `devbox`) using `tmux` Control Mode over a persistent multiplexed OpenSSH `ControlMaster`/`ControlPersist` connection. Local (`local`) and remote (`devbox`) Sessions live side-by-side in one Sidebar, pre-existing `tmux` sessions on `devbox` are adopted automatically, and remote Sessions survive laptop lid-closes and Wi-Fi drops.
+
+## 1. Configure `~/.config/code-buddy/config.toml`
+
+Create `~/.config/code-buddy/config.toml` on your local machine:
+
+```toml
+[hosts.devbox]
+label = "Dev Box"
+ssh_alias = "devbox"
+# Attach to the default tmux server so existing tmux sessions are adopted automatically.
+# Uncomment tmux_socket to isolate Code Buddy on its own tmux server (-L code-buddy).
+# tmux_socket = "code-buddy"
+tmux_session = "code-buddy"
+adopt_existing_sessions = true
+# Compression=no avoids zlib CPU latency on Gigabit LAN / VPN.
+compression = false
+control_persist_secs = 600
+server_alive_interval_secs = 15
+server_alive_count_max = 3
+pause_after_secs = 5
+# Optional loopback forwards (for example Codex CLI OAuth callback on port 1455):
+local_forwards = ["1455:localhost:1455"]
+default_working_directory = "~/projects"
+```
+
+If `~/.config/code-buddy/config.toml` is absent, Code Buddy starts with the local `local` Host only. If the file exists with invalid syntax or unknown keys, Code Buddy surfaces the config error immediately without opening SSH connections.
+
+When running Code Buddy natively on `devbox`, add a `[local]` table so `host_id = "devbox"` targets the local PTY and `[hosts.devbox]` is skipped without self-SSH:
+
+```toml
+[local]
+id = "devbox"
+label = "Dev Box"
+```
+
+## 2. Enable Remote Login Full Disk Access (TCC) on Remote macOS Hosts
+
+On macOS remote Hosts, macOS attributes SSH commands to `/usr/libexec/sshd-keygen-wrapper`. Without Full Disk Access, commands under `~/Documents` or mounted volumes fail with `EPERM`:
+
+1. Open **System Settings -> General -> Sharing -> Remote Login** (click the info `(i)` button).
+2. Enable **Allow full disk access for remote users**.
+
+## 3. Bootstrap `tmux` inside the Remote macOS `Aqua` GUI Session (CLI OAuth Keychain Compatibility)
+
+On macOS, SSH login shells run in a `Background` Mach bootstrap session with no WindowServer access. If a `tmux` server is cold-started from SSH, every pane inherits that `Background` session and CLI OAuth tools (`claude`, `agy`, `codex`) fail with `errSecInteractionNotAllowed` (`OSStatus -25308`) when reading `login.keychain-db`.
+
+Cold-starting `tmux` inside the remote macOS Host's **`Aqua`** GUI session fixes this permanently - every pane attached over SSH inherits `Aqua` Keychain access, identical to sitting in front of the machine in a local terminal.
+
+Run the bundled bootstrap helper directly on the remote macOS Host (from a GUI terminal or once via SSH while logged into the GUI desktop):
+
+```bash
+./scripts/macos-aqua-tmux-bootstrap.sh install
+```
+
+This installs and loads `~/Library/LaunchAgents/dev.constdecimalserrno.code-buddy.tmux-aqua.plist` with `LimitLoadToSessionType = Aqua` and `AbandonProcessGroup = true`, starting `tmux new-session -d -A -s code-buddy` inside the GUI session on login (writing logs to `~/Library/Logs/`).
+
+To verify `tmux >= 3.2`, TCC workspace access (defaulting to the remote `$HOME`), and Keychain lock state from your local machine:
+
+```bash
+./scripts/macos-aqua-tmux-bootstrap.sh doctor devbox
+```
+
+Pass an explicit remote absolute path as a second argument (e.g. `doctor devbox /path/to/projects`) to check a specific workspace directory.
+
+## 4. Wire-Protocol Notes
+
+- Code Buddy invokes `ssh -T` (non-PTY) with `exec tmux -C new-session -A -s <session>` because `tmux -CC` calls `tcgetattr(STDIN_FILENO)` and fails on non-PTY pipes; `ssh -T` disables remote TTY echo and MOTD banners cleanly.
+- Input bytes are sent via binary-safe `send-keys -t %<pane> -H <hex...>` (chunked to 256 bytes per command).
+- Backpressure uses `refresh-client -f pause-after=<secs>`; when `tmux` emits `%pause %<pane>`, Code Buddy snapshots state via `capture-pane -t %<pane> -p -e -J -S -` and resumes with `refresh-client -A '%<pane>:continue'`.
+- Closing an adopted pre-existing remote pane detaches it from Code Buddy without killing the remote pane; closing a Code Buddy-spawned remote Session terminates its remote pane (`kill-pane`). Closing Code Buddy sends `detach-client` and drops only the local SSH client - remote `tmux` sessions keep running independently on the remote Host.

@@ -91,12 +91,12 @@ fn bench_standard_pack_sdf() -> (f64, usize) {
     (elapsed_ms, total_frames)
 }
 
-/// Builds a 10-session `CockpitController` spanning local (`mbp`) and remote (`mini`) hosts.
+/// Builds a 10-session `CockpitController` spanning local (`local`) and remote (`devbox`) hosts.
 fn build_ten_session_controller() -> Result<CockpitController, Box<dyn Error>> {
-    let local_id = HostId::new("mbp");
-    let remote_id = HostId::new("mini");
-    let mut controller = CockpitController::new(Host::local(local_id.clone(), "MacBook Pro"));
-    controller.register_host(Host::remote_ssh(remote_id.clone(), "Mac mini", "mini"))?;
+    let local_id = HostId::new("local");
+    let remote_id = HostId::new("devbox");
+    let mut controller = CockpitController::new(Host::local(local_id.clone(), "Local"));
+    controller.register_host(Host::remote_ssh(remote_id.clone(), "Dev Box", "devbox"))?;
 
     let statuses = [
         SessionStatus::Running,
@@ -113,7 +113,7 @@ fn build_ten_session_controller() -> Result<CockpitController, Box<dyn Error>> {
             &remote_id
         };
         let title = format!("Agent Session {}", idx + 1);
-        let cwd = Some(format!("/Volumes/Tabletop/Office/project-{idx}"));
+        let cwd = Some(format!("/workspace/project-{idx}"));
         let session_id = controller.create_session(host_id, title, cwd)?;
         let status = statuses[idx % statuses.len()];
         controller.set_session_status(session_id, status)?;

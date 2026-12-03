@@ -33,7 +33,7 @@ pub struct WorkspaceFileIndex {
 /// Remote SSH target metadata required to run a multiplexed file-index command over a warm ControlMaster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteFileIndexTarget {
-    /// OpenSSH host alias from `~/.ssh/config` or `config.toml` (for example `"mini"`).
+    /// OpenSSH host alias from `~/.ssh/config` or `config.toml` (for example `"devbox"`).
     pub ssh_alias: String,
     /// Optional parsed `RemoteHostConfig` providing `ControlPath` and keepalive settings.
     pub host_config: Option<RemoteHostConfig>,
@@ -42,7 +42,7 @@ pub struct RemoteFileIndexTarget {
 /// Complete specification of a local or remote workspace root to index off-thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileIndexTarget {
-    /// Host owning the workspace (`mbp`, `mini`, etc.).
+    /// Host owning the workspace (`local`, `devbox`, etc.).
     pub host_id: HostId,
     /// Absolute directory path of the workspace root on `host_id`.
     pub root_dir: String,

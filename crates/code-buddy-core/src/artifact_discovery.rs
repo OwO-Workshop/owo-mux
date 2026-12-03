@@ -843,7 +843,7 @@ fn is_git_diff_pseudo_path(path: &str) -> bool {
     path.starts_with("a/") || path.starts_with("b/")
 }
 
-/// Returns `true` when a relative path's first segment contains `:` (e.g. `localhost:3000/index.html`, `127.0.0.1:8080/a.html`, `mini:~/a.html`).
+/// Returns `true` when a relative path's first segment contains `:` (e.g. `localhost:3000/index.html`, `127.0.0.1:8080/a.html`, `devbox:~/a.html`).
 fn has_host_or_scheme_colon_prefix(path: &str) -> bool {
     if path.starts_with('/')
         || path.starts_with("~/")

@@ -732,16 +732,16 @@ mod tests {
 
     #[test]
     fn host_badge_distinguishes_local_and_remote_html_artifacts() {
-        let local_host = HostId::new("mbp");
+        let local_host = HostId::new("local");
         let local_item = DiscoveredArtifact {
-            dedup_key: "file:/Users/dev/report.html".into(),
+            dedup_key: "file:/home/user/report.html".into(),
             session_id: SessionId::new(1),
-            host_id: HostId::new("mbp"),
+            host_id: HostId::new("local"),
             is_remote_file: false,
             kind: DiscoveredArtifactKind::Html,
             source: DiscoveredArtifactSource::Text,
             title: "report".into(),
-            target: DiscoveredArtifactTarget::FilePath("/Users/dev/report.html".into()),
+            target: DiscoveredArtifactTarget::FilePath("/home/user/report.html".into()),
             last_seen_seq: 1,
         };
         assert_eq!(
@@ -750,21 +750,21 @@ mod tests {
         );
 
         let remote_item = DiscoveredArtifact {
-            dedup_key: "pull:mini:q4-audit".into(),
+            dedup_key: "pull:devbox:q4-audit".into(),
             session_id: SessionId::new(1),
-            host_id: HostId::new("mini"),
+            host_id: HostId::new("devbox"),
             is_remote_file: true,
             kind: DiscoveredArtifactKind::RemotePull,
             source: DiscoveredArtifactSource::ArtifactBlock,
             title: "Q4 Audit".into(),
             target: DiscoveredArtifactTarget::RemotePull {
-                host: "mini".into(),
+                host: "devbox".into(),
             },
             last_seen_seq: 2,
         };
         assert_eq!(
             artifact_host_badge(&remote_item, &local_host),
-            ("mini".into(), true)
+            ("devbox".into(), true)
         );
 
         let mut host = ArtifactPanelHost::new();

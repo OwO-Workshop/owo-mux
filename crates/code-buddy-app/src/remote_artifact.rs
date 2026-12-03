@@ -162,7 +162,7 @@ pub struct FetchedRemoteArtifact {
     pub local_path: PathBuf,
     /// Canonical `ResolvedArtifact` validated by `ArtifactResolver` (never a raw `file://` URL).
     pub resolved_artifact: ResolvedArtifact,
-    /// Human-readable remote origin label (for example `mini:~/context/artifacts/q4-audit.html`).
+    /// Human-readable remote origin label (for example `devbox:~/context/artifacts/q4-audit.html`).
     pub display_target: String,
     /// Exact byte count transferred over SSH.
     pub bytes_fetched: usize,

@@ -149,7 +149,7 @@ pub trait TmuxTransport: Send + 'static {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RemoteTmuxOptions {
     /// When `true`, `close_session` sends `kill-pane` even for panes adopted at startup (`code-buddy-local`).
-    /// When `false`, closing an adopted pane detaches locally so shared remote `mini` panes remain alive.
+    /// When `false`, closing an adopted pane detaches locally so shared remote panes remain alive.
     pub kill_adopted_on_close: bool,
     /// When `true`, configures isolated server/session options on connect and sets `remain-on-exit on` on adopted panes.
     pub configure_isolated_server: bool,

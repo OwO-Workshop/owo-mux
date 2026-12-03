@@ -932,7 +932,7 @@ impl TicketsPanelState {
     /// Resolves the checkout root path for `repo` on `host_kind`.
     ///
     /// Local Hosts prefer locally discovered checkout paths (falling back to `[repos]` config).
-    /// Remote SSH Hosts strictly require `[repos]` config so local MacBook paths are never sent over SSH.
+    /// Remote SSH Hosts strictly require `[repos]` config so local paths are never sent over SSH.
     pub(crate) fn resolve_repo_root_for_host(
         &self,
         repo: &RepoSlug,
@@ -3601,14 +3601,8 @@ mod tests {
         let mut state = TicketsPanelState::new(TicketsConfig::default(), None);
         state.filter = TicketFilter::CurrentRepo;
 
-        let active_key = (
-            HostId::new("mini"),
-            "/Volumes/Tabletop/Office/a".to_string(),
-        );
-        let other_key = (
-            HostId::new("mini"),
-            "/Volumes/Tabletop/Office/b".to_string(),
-        );
+        let active_key = (HostId::new("devbox"), "/workspace/a".to_string());
+        let other_key = (HostId::new("devbox"), "/workspace/b".to_string());
         state.in_flight_dir_lookups.insert(other_key);
 
         state.update_loading_flag(Some(&active_key));
@@ -3934,9 +3928,9 @@ mod tests {
     -> Result<(), CoreError> {
         use code_buddy_core::{CockpitController, Host, SessionStatus, TicketRecord, TicketState};
 
-        let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
         let session_id =
-            controller.create_session(&HostId::new("mbp"), "Issue #103".into(), None)?;
+            controller.create_session(&HostId::new("local"), "Issue #103".into(), None)?;
         let repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
         let ticket_id = repo.ticket_id(103);
         let record = TicketRecord {
@@ -4119,7 +4113,7 @@ mod tests {
     -> Result<(), CoreError> {
         use code_buddy_core::{CockpitController, Host, TicketRecord};
 
-        let controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
+        let controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
         let repo = RepoSlug::parse("OwO-Workshop/owo-mux")?;
         let record = TicketRecord {
             id: repo.ticket_id(174),

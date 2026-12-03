@@ -13,16 +13,16 @@ fn failing_terminal_factory(_size: TerminalSize) -> Result<SimTerminalBackend, C
 
 #[test]
 fn controller_register_host_adds_remote_host_and_rejects_duplicate() -> Result<(), CoreError> {
-    let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
-    let mini = Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini");
+    let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+    let devbox = Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox");
 
-    controller.register_host(mini.clone())?;
+    controller.register_host(devbox.clone())?;
     assert_eq!(controller.hosts().len(), 2);
-    assert_eq!(controller.hosts()[1].id, HostId::new("mini"));
+    assert_eq!(controller.hosts()[1].id, HostId::new("devbox"));
     assert!(controller.hosts()[1].is_lid_safe);
 
     assert!(matches!(
-        controller.register_host(mini),
+        controller.register_host(devbox),
         Err(CoreError::BackendFailure { .. })
     ));
     Ok(())
@@ -32,8 +32,8 @@ fn controller_register_host_adds_remote_host_and_rejects_duplicate() -> Result<(
 fn runtime_adopt_session_preserves_active_focus_and_rolls_back_on_terminal_error()
 -> Result<(), CoreError> {
     let size = TerminalSize::new(80, 24, 8, 16)?;
-    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
-    let mini_host = Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini");
+    let local_host = Host::local(HostId::new("local"), "Local");
+    let devbox_host = Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox");
 
     let mut runtime = CockpitRuntime::new(
         local_host,
@@ -41,15 +41,15 @@ fn runtime_adopt_session_preserves_active_focus_and_rolls_back_on_terminal_error
         size,
         |terminal_size| Ok(SimTerminalBackend::new(terminal_size)),
     );
-    runtime.register_host(mini_host.clone())?;
+    runtime.register_host(devbox_host.clone())?;
 
     let local_id = runtime.spawn_local_session("local-shell".into(), None)?;
     assert_eq!(runtime.controller().active_session_id(), Some(local_id));
 
     let adopted_id = runtime.adopt_session(
-        &mini_host.id,
+        &devbox_host.id,
         "work:claude".into(),
-        Some("/Volumes/Tabletop".into()),
+        Some("/workspace".into()),
     )?;
     assert_eq!(runtime.controller().active_session_id(), Some(local_id));
     assert_eq!(runtime.controller().sessions().len(), 2);
@@ -58,7 +58,7 @@ fn runtime_adopt_session_preserves_active_focus_and_rolls_back_on_terminal_error
             .controller()
             .session(adopted_id)
             .map(|session| &session.host_id),
-        Some(&mini_host.id)
+        Some(&devbox_host.id)
     );
 
     let unknown = HostId::new("unknown");
@@ -69,14 +69,14 @@ fn runtime_adopt_session_preserves_active_focus_and_rolls_back_on_terminal_error
     assert_eq!(runtime.controller().sessions().len(), 2);
 
     let mut failing_runtime = CockpitRuntime::new(
-        Host::local(HostId::new("mbp"), "MacBook Pro"),
+        Host::local(HostId::new("local"), "Local"),
         SimSessionBackend::new(),
         size,
         failing_terminal_factory,
     );
-    failing_runtime.register_host(mini_host.clone())?;
+    failing_runtime.register_host(devbox_host.clone())?;
     assert!(matches!(
-        failing_runtime.adopt_session(&mini_host.id, "work".into(), None),
+        failing_runtime.adopt_session(&devbox_host.id, "work".into(), None),
         Err(CoreError::BackendFailure { .. })
     ));
     assert!(failing_runtime.controller().sessions().is_empty());
@@ -87,8 +87,8 @@ fn runtime_adopt_session_preserves_active_focus_and_rolls_back_on_terminal_error
 #[test]
 fn runtime_adopt_session_registers_state_detector_for_layer2_liveness() -> Result<(), CoreError> {
     let size = TerminalSize::new(80, 24, 8, 16)?;
-    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
-    let mini_host = Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini");
+    let local_host = Host::local(HostId::new("local"), "Local");
+    let devbox_host = Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox");
 
     let mut runtime = CockpitRuntime::new(
         local_host,
@@ -96,15 +96,15 @@ fn runtime_adopt_session_registers_state_detector_for_layer2_liveness() -> Resul
         size,
         |terminal_size| Ok(SimTerminalBackend::new(terminal_size)),
     );
-    runtime.register_host(mini_host.clone())?;
+    runtime.register_host(devbox_host.clone())?;
     runtime.set_window_focused(false)?;
 
-    let adopted_id = runtime.adopt_session(&mini_host.id, "mini:claude".into(), None)?;
+    let adopted_id = runtime.adopt_session(&devbox_host.id, "devbox:claude".into(), None)?;
     runtime
         .session_backend_mut()
         .spawn_session(SessionSpawnConfig {
             session_id: adopted_id,
-            host_id: mini_host.id,
+            host_id: devbox_host.id,
             title: None,
             program: None,
             args: Vec::new(),

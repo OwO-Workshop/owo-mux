@@ -11,7 +11,7 @@ use code_buddy_core::{
 
 fn build_sim_runtime() -> Result<CockpitRuntime<SimSessionBackend, SimTerminalBackend>, CoreError> {
     let size = TerminalSize::new(100, 24, 8, 16)?;
-    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let local_host = Host::local(HostId::new("local"), "Local");
     Ok(CockpitRuntime::new(
         local_host,
         SimSessionBackend::new(),
@@ -151,7 +151,7 @@ fn footer_parser_prefers_bottom_rows_and_rejects_scrollback_false_positives() {
     );
 
     let false_positives = [
-        "/dev/disk3s1 85% used /Volumes/Tabletop",
+        "/dev/disk3s1 85% used /workspace",
         "| /dev/disk3s1 | 85% used |",
         "• Disk is 85% used",
         "Battery: 40% left",
@@ -340,7 +340,7 @@ fn runtime_layer1_osc_overrides_layer2_footer_and_clears_on_lifecycle_transition
 
     runtime
         .session_backend_mut()
-        .push_output(session_id, b"\x1b]133;D;0\x07user@mbp % ".to_vec())?;
+        .push_output(session_id, b"\x1b]133;D;0\x07user@local % ".to_vec())?;
     assert!(runtime.pump_events_at(4_400)?);
     assert_eq!(
         runtime
@@ -374,7 +374,7 @@ fn runtime_layer1_osc_overrides_layer2_footer_and_clears_on_lifecycle_transition
     )?;
     runtime
         .session_backend_mut()
-        .push_output(session_id, b"user@mbp % ".to_vec())?;
+        .push_output(session_id, b"user@local % ".to_vec())?;
     assert!(runtime.pump_events_at(5_600)?);
     assert_eq!(
         runtime
@@ -424,18 +424,18 @@ fn runtime_layer1_osc_overrides_layer2_footer_and_clears_on_lifecycle_transition
 fn runtime_scans_adopted_remote_panes_and_ignores_scrolled_off_scrollback() -> Result<(), CoreError>
 {
     let mut runtime = build_sim_runtime()?;
-    let remote_host = Host::remote_ssh(HostId::new("mini"), "Mac mini", "mini");
+    let remote_host = Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox");
     let remote_host_id = remote_host.id.clone();
     runtime.register_host(remote_host)?;
 
-    let adopted_id = runtime.adopt_session(&remote_host_id, "mini-claude".into(), None)?;
+    let adopted_id = runtime.adopt_session(&remote_host_id, "devbox-claude".into(), None)?;
     let viewport = runtime.viewport_size();
     runtime
         .session_backend_mut()
         .spawn_session(SessionSpawnConfig {
             session_id: adopted_id,
             host_id: remote_host_id,
-            title: Some("mini-claude".into()),
+            title: Some("devbox-claude".into()),
             program: None,
             args: Vec::new(),
             working_directory: None,
@@ -575,7 +575,7 @@ fn theme_presets_expose_high_contrast_context_warn_token() -> Result<(), CoreErr
 fn runtime_re_dirties_on_idle_to_active_transition_clears_on_error_and_rejects_unknown_session()
 -> Result<(), CoreError> {
     let mut controller =
-        code_buddy_core::CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
+        code_buddy_core::CockpitController::new(Host::local(HostId::new("local"), "Local"));
     let missing_id = code_buddy_core::SessionId::new(999);
     assert_eq!(
         controller.set_session_telemetry(

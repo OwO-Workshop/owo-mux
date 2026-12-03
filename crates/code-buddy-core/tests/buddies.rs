@@ -12,8 +12,8 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn build_controller_with_local_and_remote_hosts()
 -> Result<CockpitController, Box<dyn std::error::Error>> {
-    let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
-    controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"))?;
+    let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+    controller.register_host(Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox"))?;
     Ok(controller)
 }
 
@@ -138,12 +138,12 @@ fn session_frame_stagger_uses_whole_frames_without_mid_frame_repaint_churn() {
 #[test]
 fn compact_pill_label_prefers_linked_ticket_then_project_folder_then_session_title() -> TestResult {
     let mut controller = build_controller_with_local_and_remote_hosts()?;
-    let local_id = HostId::new("mbp");
+    let local_id = HostId::new("local");
 
     let session_a = controller.create_session(
         &local_id,
         "zsh #1".into(),
-        Some("/Volumes/Tabletop/Office/code-buddy".into()),
+        Some("/workspace/code-buddy".into()),
     )?;
 
     let session_ref = controller
@@ -159,7 +159,7 @@ fn compact_pill_label_prefers_linked_ticket_then_project_folder_then_session_tit
     assert_eq!(compact_pill_label(&ticket_session), "WAY-42");
 
     let mut slash_session = session_ref.clone();
-    slash_session.working_directory = Some("/Users/dev/system-tui///".into());
+    slash_session.working_directory = Some("/home/user/system-tui///".into());
     assert_eq!(compact_pill_label(&slash_session), "system-tui");
 
     let mut root_session = session_ref.clone();
@@ -238,8 +238,8 @@ fn species_parser_handles_fitness_frenzy_names_aliases_legacy_names_and_rejects_
 #[test]
 fn projects_live_status_transitions_active_focus_and_remote_lid_safe_badges() -> TestResult {
     let mut controller = build_controller_with_local_and_remote_hosts()?;
-    let local_id = HostId::new("mbp");
-    let remote_id = HostId::new("mini");
+    let local_id = HostId::new("local");
+    let remote_id = HostId::new("devbox");
 
     let local_session =
         controller.create_session(&local_id, "local".into(), Some("/work/code-buddy".into()))?;
@@ -267,7 +267,10 @@ fn projects_live_status_transitions_active_focus_and_remote_lid_safe_badges() ->
     assert!(views[1].is_active);
     assert!(!views[1].unread_attention);
     assert_eq!(views[1].pill_label, "system-tui");
-    assert_eq!(views[1].lid_safe_badge.as_deref(), Some("Lid-safe (mini)"));
+    assert_eq!(
+        views[1].lid_safe_badge.as_deref(),
+        Some("Lid-safe (devbox)")
+    );
 
     controller.focus_session(local_session)?;
     controller.set_session_status(remote_session, SessionStatus::Stopped)?;
@@ -282,7 +285,7 @@ fn projects_live_status_transitions_active_focus_and_remote_lid_safe_badges() ->
 #[test]
 fn dispatched_ticket_buddy_note_strips_redundant_ticket_number_and_truncates() -> TestResult {
     let mut controller = build_controller_with_local_and_remote_hosts()?;
-    let local_id = HostId::new("mbp");
+    let local_id = HostId::new("local");
     let ticket_id = TicketId::new("constdecimalserrno/code-buddy#27");
     controller.sync_tickets(vec![Ticket {
         id: ticket_id.clone(),
@@ -317,7 +320,7 @@ fn dispatched_ticket_buddy_note_strips_redundant_ticket_number_and_truncates() -
 fn buddy_overrides_validate_inputs_preserve_state_on_error_and_prune_closed_sessions() -> TestResult
 {
     let mut controller = build_controller_with_local_and_remote_hosts()?;
-    let local_id = HostId::new("mbp");
+    let local_id = HostId::new("local");
     let session_a = controller.create_session(&local_id, "agent-a".into(), None)?;
     let session_b = controller.create_session(&local_id, "agent-b".into(), None)?;
 
@@ -427,7 +430,7 @@ fn buddy_overrides_validate_inputs_preserve_state_on_error_and_prune_closed_sess
 fn frame_signature_tracks_animation_and_rendered_attributes_and_stays_quiet_for_static_custom_sprites()
 -> TestResult {
     let mut controller = build_controller_with_local_and_remote_hosts()?;
-    let local_id = HostId::new("mbp");
+    let local_id = HostId::new("local");
     let session = controller.create_session(&local_id, "agent".into(), None)?;
 
     let mut buddy_controller = BuddyStateController::new();
@@ -460,8 +463,8 @@ fn frame_signature_tracks_animation_and_rendered_attributes_and_stays_quiet_for_
 fn frame_signature_matches_full_projection_for_custom_sprites_tickets_truncation_and_remote_badges()
 -> TestResult {
     let mut controller = build_controller_with_local_and_remote_hosts()?;
-    let local_id = HostId::new("mbp");
-    let remote_id = HostId::new("mini");
+    let local_id = HostId::new("local");
+    let remote_id = HostId::new("devbox");
 
     let s_ticket = controller.create_session(&local_id, "ticket-work".into(), None)?;
     let ticket_id = TicketId::new("constdecimalserrno/code-buddy#27");
@@ -482,7 +485,7 @@ fn frame_signature_matches_full_projection_for_custom_sprites_tickets_truncation
     let s_remote_custom = controller.create_session(
         &remote_id,
         "remote-custom".into(),
-        Some("/Volumes/Tabletop/Office/very-long-project-name-exceeding-pill".into()),
+        Some("/workspace/very-long-project-name-exceeding-pill".into()),
     )?;
     controller.set_session_status(s_remote_custom, SessionStatus::NeedsAttention)?;
 
@@ -554,7 +557,7 @@ fn frame_signature_matches_full_projection_for_custom_sprites_tickets_truncation
 fn next_frame_deadline_ms_returns_exact_pose_boundaries_and_none_for_empty_or_custom_only()
 -> TestResult {
     let mut controller = build_controller_with_local_and_remote_hosts()?;
-    let local_id = HostId::new("mbp");
+    let local_id = HostId::new("local");
     let mut buddy_controller = BuddyStateController::new();
 
     assert_eq!(
@@ -605,7 +608,7 @@ fn next_frame_deadline_ms_returns_exact_pose_boundaries_and_none_for_empty_or_cu
 #[test]
 fn has_any_sprite_overrides_tracks_icon_and_custom_overrides_only() -> TestResult {
     let mut controller = build_controller_with_local_and_remote_hosts()?;
-    let local_id = HostId::new("mbp");
+    let local_id = HostId::new("local");
     let s1 = controller.create_session(&local_id, "one".into(), None)?;
     let s2 = controller.create_session(&local_id, "two".into(), None)?;
 

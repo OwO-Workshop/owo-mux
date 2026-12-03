@@ -71,7 +71,7 @@ pub enum SessionOutputEvent {
     },
 }
 
-/// Transport-agnostic Session runtime seam (local native PTYs on `mbp`, `tmux -CC` on `mini`, or sim).
+/// Transport-agnostic Session runtime seam (local native PTYs, `tmux -CC` over SSH, or sim).
 ///
 /// Dropping a local backend terminates owned local PTYs; remote SSH backends detach on drop so
 /// remote `tmux` sessions outlive local app restarts.

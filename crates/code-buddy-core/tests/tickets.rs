@@ -246,6 +246,7 @@ fn fallback_body_parsers_extract_blockers_and_parent_respecting_boundaries() {
 fn config_parser_validates_known_sections_and_skips_foreign_sections() -> Result<(), CoreError> {
     let empty = parse_tickets_config("")?;
     assert!(empty.watched_repos.is_empty());
+    assert_eq!(DEFAULT_DISPATCH_HOST, "local");
     assert_eq!(empty.default_host, HostId::new(DEFAULT_DISPATCH_HOST));
     assert_eq!(empty.default_agent, DEFAULT_DISPATCH_AGENT);
     assert!(empty.repo_paths.is_empty());
@@ -259,15 +260,15 @@ watched_repos = [
 ]
 
 [dispatch]
-default_host = "mbp"
+default_host = "local"
 default_agent = "claude"
 
 [repos]
-"constdecimalserrno/code-buddy" = "/Volumes/Tabletop/Office/code-buddy"
+"constdecimalserrno/code-buddy" = "/workspace/code-buddy"
 
 [hosts]
 # Foreign sections using richer TOML syntax must not break Tickets config loading.
-ssh.mini = { alias = "mini", persist = true }
+ssh.devbox = { alias = "devbox", persist = true }
 notes = """
 multiline string in foreign section
 """
@@ -281,14 +282,14 @@ multiline string in foreign section
             RepoSlug::parse("constdecimalserrno/harness")?,
         ]
     );
-    assert_eq!(parsed.default_host, HostId::new("mbp"));
+    assert_eq!(parsed.default_host, HostId::new("local"));
     assert_eq!(parsed.default_agent, "claude");
     assert_eq!(
         parsed
             .repo_paths
             .get(&RepoSlug::parse("constdecimalserrno/code-buddy")?)
             .map(String::as_str),
-        Some("/Volumes/Tabletop/Office/code-buddy")
+        Some("/workspace/code-buddy")
     );
 
     assert!(matches!(
@@ -354,21 +355,15 @@ fn worktree_dispatch_planner_builds_paths_branches_and_validates_fields() -> Res
 
     let plan = plan_worktree_dispatch(&DispatchRequest {
         ticket: ticket.clone(),
-        repo_root: "/Volumes/Tabletop/Office/code-buddy".into(),
+        repo_root: "/workspace/code-buddy".into(),
         host_id: HostId::new(DEFAULT_DISPATCH_HOST),
         agent_command: DEFAULT_DISPATCH_AGENT.into(),
     })?;
 
-    assert_eq!(
-        plan.worktree_parent_dir,
-        "/Volumes/Tabletop/Office/code-buddy-wt"
-    );
-    assert_eq!(
-        plan.worktree_path,
-        "/Volumes/Tabletop/Office/code-buddy-wt/issue-15"
-    );
+    assert_eq!(plan.worktree_parent_dir, "/workspace/code-buddy-wt");
+    assert_eq!(plan.worktree_path, "/workspace/code-buddy-wt/issue-15");
     assert_eq!(plan.branch_name, "cb/15-build-right-hand-tickets-panel");
-    assert_eq!(plan.host_id, HostId::new("mini"));
+    assert_eq!(plan.host_id, HostId::new("local"));
     assert_eq!(plan.agent_command, "agy");
     assert_eq!(plan.agent_args.len(), 2);
     assert_eq!(plan.agent_args[0], "-i");
@@ -478,7 +473,7 @@ fn worktree_dispatch_planner_builds_paths_branches_and_validates_fields() -> Res
     let skip_plan = plan_worktree_dispatch_with_skip_permissions(
         &DispatchRequest {
             ticket: ticket.clone(),
-            repo_root: "/Volumes/Tabletop/Office/code-buddy".into(),
+            repo_root: "/workspace/code-buddy".into(),
             host_id: HostId::new(DEFAULT_DISPATCH_HOST),
             agent_command: "codex".into(),
         },
@@ -495,7 +490,7 @@ fn worktree_dispatch_planner_builds_paths_branches_and_validates_fields() -> Res
         plan_worktree_dispatch(&DispatchRequest {
             ticket: ticket.clone(),
             repo_root: "   ".into(),
-            host_id: HostId::new("mini"),
+            host_id: HostId::new("devbox"),
             agent_command: "agy".into(),
         }),
         Err(CoreError::InvalidDispatchRequest { field, .. }) if field == "repo_root"
@@ -513,7 +508,7 @@ fn worktree_dispatch_planner_builds_paths_branches_and_validates_fields() -> Res
         plan_worktree_dispatch(&DispatchRequest {
             ticket,
             repo_root: "/tmp/demo".into(),
-            host_id: HostId::new("mini"),
+            host_id: HostId::new("devbox"),
             agent_command: "agy --bad".into(),
         }),
         Err(CoreError::InvalidDispatchRequest { field, .. }) if field == "agent_command"
@@ -523,10 +518,10 @@ fn worktree_dispatch_planner_builds_paths_branches_and_validates_fields() -> Res
 
 #[test]
 fn controller_links_relinks_and_closes_ticket_session_and_buddy_cleanly() -> Result<(), CoreError> {
-    let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
-    controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"))?;
+    let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+    controller.register_host(Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox"))?;
     assert!(matches!(
-        controller.register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini")),
+        controller.register_host(Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox")),
         Err(CoreError::BackendFailure { context, .. }) if context == "register host"
     ));
 
@@ -538,11 +533,11 @@ fn controller_links_relinks_and_closes_ticket_session_and_buddy_cleanly() -> Res
         ticket_16.to_domain_ticket(TicketState::Frontier, None),
     ]);
 
-    let s1 = controller.create_session(&HostId::new("mbp"), "shell-1".into(), None)?;
+    let s1 = controller.create_session(&HostId::new("local"), "shell-1".into(), None)?;
     let s2 = controller.create_session(
-        &HostId::new("mini"),
+        &HostId::new("devbox"),
         "#15 Tickets panel".into(),
-        Some("/Volumes/Tabletop/Office/code-buddy-wt/issue-15".into()),
+        Some("/workspace/code-buddy-wt/issue-15".into()),
     )?;
     controller.focus_session(s1)?;
     assert_eq!(controller.active_session_id(), Some(s1));
@@ -599,16 +594,16 @@ fn controller_links_relinks_and_closes_ticket_session_and_buddy_cleanly() -> Res
 #[test]
 fn decode_working_directory_normalizes_osc7_uris_and_trailing_slashes() {
     assert_eq!(
-        decode_working_directory_path("file://macbook.local/Users/dev/my%20repo/"),
-        Some("/Users/dev/my repo".to_string())
+        decode_working_directory_path("file://laptop.local/home/user/my%20repo/"),
+        Some("/home/user/my repo".to_string())
     );
     assert_eq!(
-        decode_working_directory_path("file:///Volumes/Tabletop/Office/code-buddy"),
-        Some("/Volumes/Tabletop/Office/code-buddy".to_string())
+        decode_working_directory_path("file:///workspace/code-buddy"),
+        Some("/workspace/code-buddy".to_string())
     );
     assert_eq!(
-        decode_working_directory_path("/Volumes/Tabletop/Office/code-buddy///"),
-        Some("/Volumes/Tabletop/Office/code-buddy".to_string())
+        decode_working_directory_path("/workspace/code-buddy///"),
+        Some("/workspace/code-buddy".to_string())
     );
     assert_eq!(decode_working_directory_path("/"), Some("/".to_string()));
     assert_eq!(
@@ -636,56 +631,44 @@ fn match_configured_repo_matches_subdirectories_worktrees_and_longest_prefix()
     let other = RepoSlug::parse("constdecimalserrno/code-buddy-extra")?;
 
     let mut repo_paths = BTreeMap::new();
-    repo_paths.insert(
-        code_buddy.clone(),
-        "/Volumes/Tabletop/Office/code-buddy/".to_string(),
-    );
+    repo_paths.insert(code_buddy.clone(), "/workspace/code-buddy/".to_string());
     repo_paths.insert(
         nested.clone(),
-        "/Volumes/Tabletop/Office/code-buddy/vendor/nested-inner".to_string(),
+        "/workspace/code-buddy/vendor/nested-inner".to_string(),
     );
-    repo_paths.insert(
-        other.clone(),
-        "/Volumes/Tabletop/Office/code-buddy-extra".to_string(),
-    );
+    repo_paths.insert(other.clone(), "/workspace/code-buddy-extra".to_string());
 
     assert_eq!(
-        match_configured_repo_for_dir("/Volumes/Tabletop/Office/code-buddy", &repo_paths),
+        match_configured_repo_for_dir("/workspace/code-buddy", &repo_paths),
+        Some(code_buddy.clone())
+    );
+    assert_eq!(
+        match_configured_repo_for_dir("/workspace/code-buddy/crates/code-buddy-app", &repo_paths),
         Some(code_buddy.clone())
     );
     assert_eq!(
         match_configured_repo_for_dir(
-            "/Volumes/Tabletop/Office/code-buddy/crates/code-buddy-app",
+            "file://devbox.local/workspace/code-buddy-wt/30-current-repo-tickets/crates",
             &repo_paths
         ),
         Some(code_buddy.clone())
     );
     assert_eq!(
-        match_configured_repo_for_dir(
-            "file://mini.local/Volumes/Tabletop/Office/code-buddy-wt/30-current-repo-tickets/crates",
-            &repo_paths
-        ),
-        Some(code_buddy.clone())
-    );
-    assert_eq!(
-        match_configured_repo_for_dir("/Volumes/Tabletop/Office/code-buddy-wt", &repo_paths),
+        match_configured_repo_for_dir("/workspace/code-buddy-wt", &repo_paths),
         Some(code_buddy.clone())
     );
 
     assert_eq!(
-        match_configured_repo_for_dir(
-            "/Volumes/Tabletop/Office/code-buddy/vendor/nested-inner/src",
-            &repo_paths
-        ),
+        match_configured_repo_for_dir("/workspace/code-buddy/vendor/nested-inner/src", &repo_paths),
         Some(nested)
     );
 
     assert_eq!(
-        match_configured_repo_for_dir("/Volumes/Tabletop/Office/code-buddy-extra/src", &repo_paths),
+        match_configured_repo_for_dir("/workspace/code-buddy-extra/src", &repo_paths),
         Some(other)
     );
     assert_eq!(
-        match_configured_repo_for_dir("/Volumes/Tabletop/Office/code-buddy-wt-other", &repo_paths),
+        match_configured_repo_for_dir("/workspace/code-buddy-wt-other", &repo_paths),
         None
     );
     assert_eq!(match_configured_repo_for_dir("/tmp", &repo_paths), None);
@@ -744,62 +727,56 @@ fn merge_repo_ticket_records_replaces_target_repo_without_clobbering_others()
 #[test]
 fn active_repo_resolution_and_current_repo_auto_fetch_work_for_unconfigured_local_and_remote_sessions()
 -> Result<(), CoreError> {
-    let mbp = HostId::new("mbp");
-    let mini = HostId::new("mini");
-    let mut controller = CockpitController::new(Host::local(mbp.clone(), "MacBook Pro"));
-    controller.register_host(Host::remote_ssh(mini.clone(), "Mac Mini", "mini"))?;
+    let local = HostId::new("local");
+    let devbox = HostId::new("devbox");
+    let mut controller = CockpitController::new(Host::local(local.clone(), "Local"));
+    controller.register_host(Host::remote_ssh(devbox.clone(), "Dev Box", "devbox"))?;
 
     let configured_repo = RepoSlug::parse("constdecimalserrno/code-buddy")?;
     let unconfigured_remote_repo = RepoSlug::parse("constdecimalserrno/secret-side-project")?;
     let mut repo_paths = BTreeMap::new();
-    repo_paths.insert(
-        configured_repo.clone(),
-        "/Volumes/Tabletop/Office/code-buddy".to_string(),
-    );
+    repo_paths.insert(configured_repo.clone(), "/workspace/code-buddy".to_string());
     let mut dir_repo_cache: HashMap<(HostId, String), Option<RepoSlug>> = HashMap::new();
 
     let local_session = controller.create_session(
-        &mbp,
+        &local,
         "zsh".into(),
-        Some(
-            "file://mbp.local/Volumes/Tabletop/Office/code-buddy-wt/30-current-repo-tickets/"
-                .into(),
-        ),
+        Some("file://local.local/workspace/code-buddy-wt/30-current-repo-tickets/".into()),
     )?;
     assert_eq!(
         resolve_active_session_repo(
             &controller,
             &repo_paths,
             &dir_repo_cache,
-            &mbp,
+            &local,
             Some("/tmp"),
         ),
         ActiveRepoResolution::Resolved(Some(configured_repo.clone()))
     );
 
     let remote_session = controller.create_session(
-        &mini,
-        "mini:0".into(),
-        Some("/Volumes/Tabletop/Office/secret-side-project/src/".into()),
+        &devbox,
+        "devbox:0".into(),
+        Some("/workspace/secret-side-project/src/".into()),
     )?;
     assert_eq!(
         resolve_active_session_repo(
             &controller,
             &repo_paths,
             &dir_repo_cache,
-            &mbp,
-            Some("/Volumes/Tabletop/Office/code-buddy"),
+            &local,
+            Some("/workspace/code-buddy"),
         ),
         ActiveRepoResolution::NeedsBackgroundLookup {
-            host_id: mini.clone(),
-            normalized_dir: "/Volumes/Tabletop/Office/secret-side-project/src".to_string(),
+            host_id: devbox.clone(),
+            normalized_dir: "/workspace/secret-side-project/src".to_string(),
         }
     );
 
     dir_repo_cache.insert(
         (
-            mini.clone(),
-            "/Volumes/Tabletop/Office/secret-side-project/src".to_string(),
+            devbox.clone(),
+            "/workspace/secret-side-project/src".to_string(),
         ),
         Some(unconfigured_remote_repo.clone()),
     );
@@ -807,8 +784,8 @@ fn active_repo_resolution_and_current_repo_auto_fetch_work_for_unconfigured_loca
         &controller,
         &repo_paths,
         &dir_repo_cache,
-        &mbp,
-        Some("/Volumes/Tabletop/Office/code-buddy"),
+        &local,
+        Some("/workspace/code-buddy"),
     );
     assert_eq!(
         resolved,
@@ -844,29 +821,29 @@ fn active_repo_resolution_and_current_repo_auto_fetch_work_for_unconfigured_loca
         );
     }
 
-    let remote_no_cwd = controller.create_session(&mini, "mini:1".into(), None)?;
+    let remote_no_cwd = controller.create_session(&devbox, "devbox:1".into(), None)?;
     assert_eq!(controller.active_session_id(), Some(remote_no_cwd));
     assert_eq!(
         resolve_active_session_repo(
             &controller,
             &repo_paths,
             &dir_repo_cache,
-            &mbp,
-            Some("/Volumes/Tabletop/Office/code-buddy"),
+            &local,
+            Some("/workspace/code-buddy"),
         ),
         ActiveRepoResolution::Resolved(None)
     );
 
     controller.focus_session(local_session)?;
     controller.set_session_working_directory(local_session, "/tmp".into())?;
-    dir_repo_cache.insert((mbp.clone(), "/tmp".to_string()), None);
+    dir_repo_cache.insert((local.clone(), "/tmp".to_string()), None);
     assert_eq!(
         resolve_active_session_repo(
             &controller,
             &repo_paths,
             &dir_repo_cache,
-            &mbp,
-            Some("/Volumes/Tabletop/Office/code-buddy"),
+            &local,
+            Some("/workspace/code-buddy"),
         ),
         ActiveRepoResolution::Resolved(None)
     );
@@ -1079,7 +1056,7 @@ fn classify_ticket_sync_error_distinguishes_rate_limit_auth_network_and_other() 
         TicketSyncErrorKind::Network
     );
     assert_eq!(
-        classify_ticket_sync_error("ssh: connect to host mini port 22: Operation timed out"),
+        classify_ticket_sync_error("ssh: connect to host devbox port 22: Operation timed out"),
         TicketSyncErrorKind::Network
     );
     assert_eq!(
@@ -1679,8 +1656,8 @@ fn project_ticket_status_bar_covers_runbook_triage_blockers_sub_issues_sessions_
         Some("Updated 2026-12-02 17:15 UTC")
     );
 
-    let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
-    let session_id = controller.create_session(&HostId::new("mbp"), "Driver".into(), None)?;
+    let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+    let session_id = controller.create_session(&HostId::new("local"), "Driver".into(), None)?;
     let running_session = controller
         .session(session_id)
         .ok_or(CoreError::UnknownSession(session_id))?;

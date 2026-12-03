@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# update-mbp.sh: pull-only updater for MacBook Pro (Countertop).
-# Snapshots live sessions, pulls play-kit/ from mini via rsync, atomically updates PATH links,
+# update-from-remote.sh: pull-only updater from a remote build host.
+# Snapshots live sessions, pulls play-kit/ from --source via rsync, atomically updates PATH links,
 # cleanly restarts Code Buddy, waits for health, and restores any un-reattached sessions.
 set -euo pipefail
 
 usage() {
     cat >&2 <<USAGE
 Usage:
-  $0 [--restore] [--no-restart] [--allow-orchestrate] [--source <rsync-src>] [--dest <dir>] [--socket <path>]
+  $0 --source <rsync-src> [--dest <dir>] [--restore] [--no-restart] [--allow-orchestrate] [--socket <path>]
 
 Options:
+  --source <src>        Required rsync source (or set CODE_BUDDY_PULL_SOURCE), e.g. devbox:~/projects/owo-mux/play-kit/
+  --dest <dir>          Install destination (default: ~/.local/share/owo-mux)
   --restore             Fail loudly if session restore cannot run via \`code-buddy ctl\`
   --no-restart          Pull and update binary links without quitting or relaunching Code Buddy
   --allow-orchestrate   Relaunch Code Buddy with --allow-orchestrate enabled
-  --source <src>        Override rsync source (default: mini:/Volumes/Tabletop/Office/code-buddy/play-kit/)
-  --dest <dir>          Override Countertop destination (default: ~/Documents/Countertop/code-buddy)
   --socket <path>       Override Code Buddy Unix control socket path
   -h, --help            Print this help message
 USAGE
@@ -32,8 +32,8 @@ fi
 SCRIPT_PATH="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(dirname "${SCRIPT_PATH}")"
 RESTORE_SCRIPT="${SCRIPT_DIR}/restore-sessions.sh"
-PULL_SOURCE="${CODE_BUDDY_PULL_SOURCE:-mini:/Volumes/Tabletop/Office/code-buddy/play-kit/}"
-DEST_DIR="${CODE_BUDDY_DEST_DIR:-${HOME}/Documents/Countertop/code-buddy}"
+PULL_SOURCE="${CODE_BUDDY_PULL_SOURCE:-}"
+DEST_DIR="${CODE_BUDDY_DEST_DIR:-${HOME}/.local/share/owo-mux}"
 LOCAL_BIN="${CODE_BUDDY_LOCAL_BIN:-${HOME}/.local/bin/code-buddy}"
 CARGO_BIN_LINK="${CODE_BUDDY_CARGO_BIN_LINK:-${HOME}/.cargo/bin/code-buddy}"
 APP_SUPPORT_DIR="${HOME}/Library/Application Support/code-buddy"
@@ -98,9 +98,24 @@ if ! command -v "${PS_BIN}" >/dev/null 2>&1; then
     echo "error: ps binary not found: ${PS_BIN}" >&2
     exit 1
 fi
-if [[ -z "${PULL_SOURCE}" || -z "${DEST_DIR}" ]]; then
-    echo "error: pull source and destination must be non-empty" >&2
-    exit 1
+if [[ -z "${PULL_SOURCE}" ]]; then
+    echo "error: --source <rsync-src> (or CODE_BUDDY_PULL_SOURCE) is required" >&2
+    usage
+    exit 2
+fi
+if [[ "${PULL_SOURCE}" == -* ]]; then
+    echo "error: invalid --source value (cannot start with '-'): ${PULL_SOURCE}" >&2
+    usage
+    exit 2
+fi
+if [[ -z "${DEST_DIR}" ]]; then
+    echo "error: destination directory must be non-empty" >&2
+    exit 2
+fi
+if [[ "${DEST_DIR}" == -* ]]; then
+    echo "error: invalid --dest value (cannot start with '-'): ${DEST_DIR}" >&2
+    usage
+    exit 2
 fi
 if [[ ! "${QUIT_TIMEOUT_SECS}" =~ ^[0-9]+$ || ! "${HEALTH_TIMEOUT_SECS}" =~ ^[0-9]+$ || ! "${TMUX_SYNC_TIMEOUT_SECS}" =~ ^[0-9]+$ ]]; then
     echo "error: timeout settings must be non-negative integers (quit=${QUIT_TIMEOUT_SECS}, health=${HEALTH_TIMEOUT_SECS}, tmux_sync=${TMUX_SYNC_TIMEOUT_SECS})" >&2
@@ -302,7 +317,7 @@ fi
 
 mkdir -p "${DEST_DIR}"
 ABS_DEST_DIR="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${DEST_DIR}")"
-rsync -a --ignore-times "${PULL_SOURCE%/}/" "${ABS_DEST_DIR}/"
+rsync -a --ignore-times -- "${PULL_SOURCE%/}/" "${ABS_DEST_DIR}/"
 
 NEW_BIN="${ABS_DEST_DIR}/code-buddy"
 if [[ ! -f "${NEW_BIN}" || ! -x "${NEW_BIN}" ]]; then

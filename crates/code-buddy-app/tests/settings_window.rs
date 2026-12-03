@@ -164,7 +164,7 @@ fn macos_application_menu_includes_settings_services_and_separators() {
 
 #[test]
 fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> TestResult {
-    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let local_host = Host::local(HostId::new("local"), "Local");
     let mut runtime = CockpitRuntime::new(
         local_host,
         SimSessionBackend::new(),
@@ -237,7 +237,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
     assert!(runtime.controller().is_panel_visible(PanelSlot::Sidebar));
 
     let session_id =
-        runtime.spawn_session(&HostId::new("mbp"), "Work".into(), None, Vec::new(), None)?;
+        runtime.spawn_session(&HostId::new("local"), "Work".into(), None, Vec::new(), None)?;
     buddies.set_icon_override(
         session_id,
         BuddyIconId::CodeBuddyStandard(StandardBuddy::Orbit),
@@ -258,16 +258,16 @@ fn add_remote_host_form_state_edits_cycles_fields_and_builds_validated_config() 
 
     assert!(form.build_remote_host_config().is_err());
 
-    form.insert_text("mini");
-    assert_eq!(form.field_value(AddRemoteHostField::HostId), "mini");
+    form.insert_text("devbox");
+    assert_eq!(form.field_value(AddRemoteHostField::HostId), "devbox");
 
     form.focus_next_field();
     assert_eq!(form.active_field(), AddRemoteHostField::Label);
-    form.insert_text("Mac Mini");
+    form.insert_text("Dev Box");
 
     form.focus_next_field();
     assert_eq!(form.active_field(), AddRemoteHostField::SshAlias);
-    form.insert_text("mini-ssh");
+    form.insert_text("devbox-ssh");
 
     form.focus_next_field();
     assert_eq!(form.active_field(), AddRemoteHostField::TmuxSession);
@@ -278,7 +278,7 @@ fn add_remote_host_form_state_edits_cycles_fields_and_builds_validated_config() 
         form.active_field(),
         AddRemoteHostField::DefaultWorkingDirectory
     );
-    form.insert_text("/Volumes/Tabletop/Office");
+    form.insert_text("/workspace");
 
     form.focus_next_field();
     assert_eq!(form.active_field(), AddRemoteHostField::HostId);
@@ -289,14 +289,11 @@ fn add_remote_host_form_state_edits_cycles_fields_and_builds_validated_config() 
     );
 
     let cfg = form.build_remote_host_config()?;
-    assert_eq!(cfg.id, HostId::new("mini"));
-    assert_eq!(cfg.label, "Mac Mini");
-    assert_eq!(cfg.ssh_alias, "mini-ssh");
+    assert_eq!(cfg.id, HostId::new("devbox"));
+    assert_eq!(cfg.label, "Dev Box");
+    assert_eq!(cfg.ssh_alias, "devbox-ssh");
     assert_eq!(cfg.tmux_session, "work-mux");
-    assert_eq!(
-        cfg.default_working_directory.as_deref(),
-        Some("/Volumes/Tabletop/Office")
-    );
+    assert_eq!(cfg.default_working_directory.as_deref(), Some("/workspace"));
 
     let mut minimal = AddRemoteHostFormState::new();
     minimal.set_active_field(AddRemoteHostField::HostId);

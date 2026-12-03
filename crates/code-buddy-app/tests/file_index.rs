@@ -145,16 +145,16 @@ fn index_local_workspace_uses_git_ls_files_and_respects_gitignore() -> TestResul
 
 #[test]
 fn remote_file_index_command_quotes_root_bounds_bytes_and_reuses_control_master() -> TestResult {
-    let remote_root = "/Volumes/Tabletop/Office/my'repo";
+    let remote_root = "/workspace/my'repo";
     let cmd = build_remote_file_index_command(remote_root);
     assert!(cmd.contains(&code_buddy_core::shell_single_quote(remote_root)));
-    assert!(cmd.contains("'/Volumes/Tabletop/Office/my'\\''repo'"));
+    assert!(cmd.contains("'/workspace/my'\\''repo'"));
     assert!(cmd.contains("git ls-files --cached --others --exclude-standard -z"));
     assert!(cmd.contains("find . -maxdepth 4"));
     assert!(cmd.contains("head -c 1048576"));
 
-    let config = RemoteHostConfig::new(HostId::new("mini"), "Mac mini", "mini")?;
-    let ssh_args = build_remote_file_index_ssh_args("mini", Some(&config), remote_root);
+    let config = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")?;
+    let ssh_args = build_remote_file_index_ssh_args("devbox", Some(&config), remote_root);
     assert!(ssh_args.contains(&"ControlMaster=no".to_string()));
     assert!(ssh_args.iter().any(|arg| arg.starts_with("ControlPath=")));
     assert!(ssh_args.contains(&"BatchMode=yes".to_string()));
@@ -165,7 +165,7 @@ fn remote_file_index_command_quotes_root_bounds_bytes_and_reuses_control_master(
 #[test]
 fn file_index_cache_enforces_30s_ttl_stale_while_revalidate_and_generation_cancellation() {
     let mut cache = FileIndexCache::new();
-    let key = (HostId::new("mbp"), "/repo".to_string());
+    let key = (HostId::new("local"), "/repo".to_string());
     let start = Instant::now();
 
     assert_eq!(cache.lookup(&key, start), (FileCacheStatus::Miss, None));
@@ -202,12 +202,12 @@ fn file_index_cache_enforces_30s_ttl_stale_while_revalidate_and_generation_cance
 #[test]
 fn path_join_and_artifact_preview_extensions_handle_edge_cases() {
     assert_eq!(
-        join_workspace_path("/Volumes/Tabletop/Office/code-buddy", "src/lib.rs"),
-        "/Volumes/Tabletop/Office/code-buddy/src/lib.rs"
+        join_workspace_path("/workspace/code-buddy", "src/lib.rs"),
+        "/workspace/code-buddy/src/lib.rs"
     );
     assert_eq!(
-        join_workspace_path("/Volumes/Tabletop/Office/code-buddy/", "./src/lib.rs"),
-        "/Volumes/Tabletop/Office/code-buddy/src/lib.rs"
+        join_workspace_path("/workspace/code-buddy/", "./src/lib.rs"),
+        "/workspace/code-buddy/src/lib.rs"
     );
     assert_eq!(join_workspace_path("/", "etc/hosts"), "/etc/hosts");
 
@@ -227,7 +227,7 @@ fn indexers_reject_missing_local_dirs_and_invalid_remote_paths() {
     ));
     assert!(index_local_workspace(&missing_local).is_err());
 
-    assert!(index_remote_workspace("mini", None, "relative/path").is_err());
-    assert!(index_remote_workspace("mini", None, "/tmp/bad\npath").is_err());
-    assert!(index_remote_workspace("mini", None, "/tmp/bad\0path").is_err());
+    assert!(index_remote_workspace("devbox", None, "relative/path").is_err());
+    assert!(index_remote_workspace("devbox", None, "/tmp/bad\npath").is_err());
+    assert!(index_remote_workspace("devbox", None, "/tmp/bad\0path").is_err());
 }

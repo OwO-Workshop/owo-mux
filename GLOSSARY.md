@@ -5,7 +5,7 @@ Native macOS multi-agent terminal cockpit organizing local and remote coding age
 ## Language
 
 **Host**:
-A machine capable of running coding agent terminals, either the local MacBook Pro or a remote SSH target such as the Mac Mini.
+A machine capable of running coding agent terminals, either the local machine or a remote SSH target such as a build workstation.
 _Avoid_: Node, server, machine, target
 
 **Session**:

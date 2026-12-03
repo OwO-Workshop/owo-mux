@@ -507,7 +507,7 @@ fn flat_snapshot_inlines_scalars_interns_clusters_and_compacts_overwritten_graph
 #[test]
 fn cockpit_runtime_only_accepts_osc52_clipboard_writes_from_effectively_focused_session()
 -> Result<(), CoreError> {
-    let host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let host = Host::local(HostId::new("local"), "Local");
     let size = TerminalSize::new(40, 10, 8, 16)?;
     let mut runtime = CockpitRuntime::new(host, SimSessionBackend::new(), size, |sz| {
         Ok(SimTerminalBackend::new(sz))
@@ -681,7 +681,7 @@ fn smart_copy_target_detects_urls_paths_osc8_priority_and_rejects_false_positive
                 "[docs](https://en.wikipedia.org/wiki/Rust_(lang)), ok",
                 false,
             ),
-            ("open file:///Users/dev/report.html;", false),
+            ("open file:///home/user/report.html;", false),
         ],
         54,
     );
@@ -709,7 +709,7 @@ fn smart_copy_target_detects_urls_paths_osc8_priority_and_rejects_false_positive
     assert_eq!(
         extract_smart_target_at(&url_snapshot, TerminalCellPoint { col: 10, row: 2 }),
         Some(SmartCopyTarget::Url(
-            "file:///Users/dev/report.html".to_string()
+            "file:///home/user/report.html".to_string()
         ))
     );
     assert_eq!(
@@ -849,9 +849,9 @@ fn smart_copy_target_detects_urls_paths_osc8_priority_and_rejects_false_positive
     assert!(is_safe_openable_url("http://127.0.0.1:8080/health"));
     assert!(is_safe_openable_url("https://[::1]:8080/health"));
     assert!(is_safe_openable_url("HTTPS://Example.ORG"));
-    assert!(!is_safe_openable_url("file:///Users/dev/report.html"));
+    assert!(!is_safe_openable_url("file:///home/user/report.html"));
     assert!(!is_safe_openable_url("javascript:alert(1)"));
-    assert!(!is_safe_openable_url("ssh://mini"));
+    assert!(!is_safe_openable_url("ssh://devbox"));
     assert!(!is_safe_openable_url("https://"));
     assert!(!is_safe_openable_url("http:///no-host"));
     assert!(!is_safe_openable_url("https://\\"));
@@ -913,7 +913,7 @@ fn cockpit_runtime_delegates_active_hyperlink_and_output_block_queries() -> Resu
         }
     }
 
-    let host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let host = Host::local(HostId::new("local"), "Local");
     let size = TerminalSize::new(40, 10, 8, 16)?;
     let mut runtime = CockpitRuntime::new(host, SimSessionBackend::new(), size, |sz| {
         Ok(SmartCopyTestBackend {

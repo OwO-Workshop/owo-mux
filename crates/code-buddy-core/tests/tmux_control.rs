@@ -18,7 +18,7 @@ const RECORDED_TMUX_38_TRACE: &str = concat!(
     "%session-changed $0 probe\n",
     "%window-renamed @0 tmux\n",
     "%begin 1796082135 316 1\n",
-    "$0\tprobe\t@0\ttmux\t%0\t/Users/constdecimalserrno\t0\t\t\t82640\ttmux\n",
+    "$0\tprobe\t@0\ttmux\t%0\t/home/user\t0\t\t\t82640\ttmux\n",
     "%end 1796082135 316 1\n",
     "%extended-output %0 0 : \\033]7501;working\\007HI\\015\\012\n",
     "%window-add @1\n",
@@ -27,7 +27,7 @@ const RECORDED_TMUX_38_TRACE: &str = concat!(
     "%continue %0\n",
     "%window-close @1\n",
     "%begin 1796082135 322 1\n",
-    "$0\tprobe\t@0\tsh[dead]\t%0\t/Users/constdecimalserrno\t1\t4\t\t82640\tsh\n",
+    "$0\tprobe\t@0\tsh[dead]\t%0\t/home/user\t1\t4\t\t82640\tsh\n",
     "%end 1796082135 322 1\n",
     "%exit\n",
 );
@@ -73,9 +73,7 @@ fn parser_decodes_recorded_tmux_38_wire_trace_including_osc_7501_and_blocks()
             timestamp: 1796082135,
             command_number: 316,
             flags: 1,
-            lines: vec![
-                "$0\tprobe\t@0\ttmux\t%0\t/Users/constdecimalserrno\t0\t\t\t82640\ttmux".into()
-            ],
+            lines: vec!["$0\tprobe\t@0\ttmux\t%0\t/home/user\t0\t\t\t82640\ttmux".into()],
             is_error: false,
         })
     );
@@ -441,13 +439,13 @@ fn encoders_produce_valid_tmux_control_commands_and_reject_unsafe_ids()
 
     let new_win = encode_new_window(
         Some("codex's session"),
-        Some("/Volumes/Tabletop/Office"),
+        Some("/workspace"),
         Some("/bin/zsh"),
         &["-l".into()],
     )?;
     assert!(new_win.starts_with("new-window -P -F "));
     assert!(new_win.contains("-n 'codex'\\''s session'"));
-    assert!(new_win.contains("-c '/Volumes/Tabletop/Office'"));
+    assert!(new_win.contains("-c '/workspace'"));
     assert!(new_win.ends_with(" -- '/bin/zsh' '-l'\n"));
 
     let single_prog = encode_new_window(None, None, Some("/my path/agent"), &[])?;
@@ -508,7 +506,7 @@ fn encoders_produce_valid_tmux_control_commands_and_reject_unsafe_ids()
 #[test]
 fn pane_list_parser_extracts_live_exited_and_signaled_panes() -> Result<(), TmuxProtocolError> {
     let lines = vec![
-        "$0\twork\t@0\tzsh\t%0\t/Volumes/Tabletop\t0\t\t\t1234\tzsh".into(),
+        "$0\twork\t@0\tzsh\t%0\t/workspace\t0\t\t\t1234\tzsh".into(),
         "$1\tagent\t@3\tclaude\t%9\t/tmp/repo\t1\t130\t\t5678\tclaude".into(),
         "$1\tagent\t@4\tcodex\t%10\t/tmp/repo\t1\t\t9\t5679\tcodex".into(),
     ];
@@ -522,7 +520,7 @@ fn pane_list_parser_extracts_live_exited_and_signaled_panes() -> Result<(), Tmux
                 window_id: "@0".into(),
                 window_name: "zsh".into(),
                 pane_id: "%0".into(),
-                working_directory: Some("/Volumes/Tabletop".into()),
+                working_directory: Some("/workspace".into()),
                 is_dead: false,
                 dead_status: None,
                 dead_signal: None,

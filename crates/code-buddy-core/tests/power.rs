@@ -278,26 +278,26 @@ fn clamshell_classification_is_honest_for_every_power_and_display_combination()
 
 #[test]
 fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Result<(), CoreError> {
-    let mbp = Host::local(HostId::new("mbp"), "MacBook Pro");
-    let mini = Host::remote_ssh(HostId::new("mini"), "Mac Mini", " mini ");
+    let local = Host::local(HostId::new("local"), "Local");
+    let devbox = Host::remote_ssh(HostId::new("devbox"), "Dev Box", " devbox ");
     let blank_remote = Host::remote_ssh(HostId::new("   "), "Unnamed", "   ");
 
-    assert_eq!(lid_safe_badge_label(&mbp), None);
+    assert_eq!(lid_safe_badge_label(&local), None);
     assert_eq!(
-        lid_safe_badge_label(&mini),
-        Some("Lid-safe (mini)".to_string())
+        lid_safe_badge_label(&devbox),
+        Some("Lid-safe (devbox)".to_string())
     );
     assert_eq!(
         lid_safe_badge_label(&blank_remote),
         Some("Lid-safe (remote)".to_string())
     );
 
-    let hosts = vec![mbp, mini];
+    let hosts = vec![local, devbox];
     let one_live_plus_stopped = vec![
         Session {
             id: SessionId::new(1),
             title: "local-zsh".into(),
-            host_id: HostId::new("mbp"),
+            host_id: HostId::new("local"),
             working_directory: None,
             status: SessionStatus::Running,
             buddy_id: BuddyId::new(1),
@@ -308,8 +308,8 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
         },
         Session {
             id: SessionId::new(2),
-            title: "claude-mini-1".into(),
-            host_id: HostId::new("mini"),
+            title: "claude-devbox-1".into(),
+            host_id: HostId::new("devbox"),
             working_directory: None,
             status: SessionStatus::Running,
             buddy_id: BuddyId::new(2),
@@ -320,8 +320,8 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
         },
         Session {
             id: SessionId::new(3),
-            title: "stopped-mini".into(),
-            host_id: HostId::new("mini"),
+            title: "stopped-devbox".into(),
+            host_id: HostId::new("devbox"),
             working_directory: None,
             status: SessionStatus::Stopped,
             buddy_id: BuddyId::new(3),
@@ -332,8 +332,8 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
         },
         Session {
             id: SessionId::new(4),
-            title: "errored-mini".into(),
-            host_id: HostId::new("mini"),
+            title: "errored-devbox".into(),
+            host_id: HostId::new("devbox"),
             working_directory: None,
             status: SessionStatus::Error,
             buddy_id: BuddyId::new(4),
@@ -354,17 +354,17 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
 
     let singular = controller.summary(&hosts, &one_live_plus_stopped);
     assert_eq!(singular.remote_lid_safe_sessions, 1);
-    assert_eq!(singular.remote_lid_safe_hosts, vec!["mini".to_string()]);
+    assert_eq!(singular.remote_lid_safe_hosts, vec!["devbox".to_string()]);
     assert_eq!(
         singular.remote_persistence_note,
-        "1 active remote Session on mini stays alive even when the MacBook Pro lid closes."
+        "1 active remote Session on devbox stays alive even when the laptop lid closes."
     );
 
     let mut two_live = one_live_plus_stopped;
     two_live.push(Session {
         id: SessionId::new(5),
-        title: "codex-mini-2".into(),
-        host_id: HostId::new("mini"),
+        title: "codex-devbox-2".into(),
+        host_id: HostId::new("devbox"),
         working_directory: None,
         status: SessionStatus::NeedsAttention,
         buddy_id: BuddyId::new(5),
@@ -376,10 +376,20 @@ fn remote_host_lid_safe_badges_trim_names_and_count_only_live_sessions() -> Resu
 
     let plural = controller.summary(&hosts, &two_live);
     assert_eq!(plural.remote_lid_safe_sessions, 2);
-    assert_eq!(plural.remote_lid_safe_hosts, vec!["mini".to_string()]);
+    assert_eq!(plural.remote_lid_safe_hosts, vec!["devbox".to_string()]);
     assert_eq!(
         plural.remote_persistence_note,
-        "2 active remote Sessions on mini stay alive even when the MacBook Pro lid closes."
+        "2 active remote Sessions on devbox stay alive even when the laptop lid closes."
+    );
+
+    let zero_remote_summary = controller.summary(&[], &[]);
+    assert_eq!(
+        zero_remote_summary.lid_warning,
+        "Prevents idle sleep while the lid stays open. Closing the laptop lid still sleeps local Sessions without an external display — dispatch long-running work to a remote SSH Host for lid-safe persistence."
+    );
+    assert_eq!(
+        zero_remote_summary.remote_persistence_note,
+        "Remote SSH Host Sessions display a Lid-safe badge and persist independently when the laptop lid closes."
     );
 
     Ok(())

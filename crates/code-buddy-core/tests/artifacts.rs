@@ -396,7 +396,7 @@ fn navigation_allowlist_and_mime_types_match_spec() {
     assert!(is_allowed_navigation_url("about:blank"));
     assert!(!is_allowed_navigation_url("file:///etc/passwd"));
     assert!(!is_allowed_navigation_url("javascript:alert(1)"));
-    assert!(!is_allowed_navigation_url("ssh://mini"));
+    assert!(!is_allowed_navigation_url("ssh://devbox"));
     assert!(!is_allowed_navigation_url("data:text/html,hi"));
 
     assert_eq!(

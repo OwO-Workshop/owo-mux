@@ -56,8 +56,8 @@ fn sample_palette_items() -> Vec<PaletteItem> {
             id: "session:1".into(),
             category: PaletteCategory::Session,
             title: "code-buddy main".into(),
-            subtitle: "mbp · working · /Volumes/Tabletop/Office/code-buddy".into(),
-            keywords: "mbp local".into(),
+            subtitle: "local · working · /workspace/code-buddy".into(),
+            keywords: "local workstation".into(),
             shortcut: None,
             default_priority: 0,
             kind: PaletteItemKind::Session {
@@ -69,9 +69,9 @@ fn sample_palette_items() -> Vec<PaletteItem> {
         PaletteItem {
             id: "session:2".into(),
             category: PaletteCategory::Session,
-            title: "mini worker".into(),
-            subtitle: "mini · /Users/mini/code-buddy".into(),
-            keywords: "mini remote ssh".into(),
+            title: "devbox worker".into(),
+            subtitle: "devbox · /home/devbox/code-buddy".into(),
+            keywords: "devbox remote ssh".into(),
             shortcut: None,
             default_priority: 1,
             kind: PaletteItemKind::Session {
@@ -84,13 +84,13 @@ fn sample_palette_items() -> Vec<PaletteItem> {
             id: "file:palette".into(),
             category: PaletteCategory::File,
             title: "crates/code-buddy-core/src/palette.rs".into(),
-            subtitle: "mbp · code-buddy".into(),
+            subtitle: "local · code-buddy".into(),
             keywords: "file".into(),
             shortcut: None,
             default_priority: 10,
             kind: PaletteItemKind::File {
-                host_id: HostId::new("mbp"),
-                root_dir: "/Volumes/Tabletop/Office/code-buddy".into(),
+                host_id: HostId::new("local"),
+                root_dir: "/workspace/code-buddy".into(),
                 relative_path: "crates/code-buddy-core/src/palette.rs".into(),
                 is_remote: false,
             },
@@ -99,13 +99,13 @@ fn sample_palette_items() -> Vec<PaletteItem> {
             id: "file:sidebar".into(),
             category: PaletteCategory::File,
             title: "crates/code-buddy-app/src/panels/sidebar.rs".into(),
-            subtitle: "mini · code-buddy".into(),
+            subtitle: "devbox · code-buddy".into(),
             keywords: "remote file".into(),
             shortcut: None,
             default_priority: 11,
             kind: PaletteItemKind::File {
-                host_id: HostId::new("mini"),
-                root_dir: "/Users/mini/code-buddy".into(),
+                host_id: HostId::new("devbox"),
+                root_dir: "/home/devbox/code-buddy".into(),
                 relative_path: "crates/code-buddy-app/src/panels/sidebar.rs".into(),
                 is_remote: true,
             },
@@ -307,9 +307,9 @@ fn parse_palette_query_recognizes_all_prefix_filters() {
     assert_eq!(tickets.filter, PalettePrefixFilter::Tickets);
     assert_eq!(tickets.terms, "102");
 
-    let sessions = parse_palette_query("@ mini");
+    let sessions = parse_palette_query("@ devbox");
     assert_eq!(sessions.filter, PalettePrefixFilter::Sessions);
-    assert_eq!(sessions.terms, "mini");
+    assert_eq!(sessions.terms, "devbox");
 
     let files = parse_palette_query("/ palette.rs");
     assert_eq!(files.filter, PalettePrefixFilter::Files);
@@ -352,7 +352,7 @@ fn rank_palette_items_handles_empty_query_prefix_filters_and_multi_field_search(
     assert_eq!(tickets_only.len(), 1);
     assert_eq!(tickets_only[0].item.id, "ticket:102");
 
-    let sessions_only = rank_palette_items("@mini", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    let sessions_only = rank_palette_items("@devbox", &items, DEFAULT_MAX_PALETTE_RESULTS);
     assert!(!sessions_only.is_empty());
     assert!(
         sessions_only
@@ -369,7 +369,7 @@ fn rank_palette_items_handles_empty_query_prefix_filters_and_multi_field_search(
     assert_eq!(actions_only.len(), 1);
     assert_eq!(actions_only[0].item.id, "action:theme-nord");
 
-    let cross_field = rank_palette_items("mini sidebar", &items, DEFAULT_MAX_PALETTE_RESULTS);
+    let cross_field = rank_palette_items("devbox sidebar", &items, DEFAULT_MAX_PALETTE_RESULTS);
     assert_eq!(cross_field.len(), 1);
     assert_eq!(cross_field[0].item.id, "file:sidebar");
     assert!(!cross_field[0].title_matched_indices.is_empty());

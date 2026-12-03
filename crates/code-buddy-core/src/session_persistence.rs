@@ -33,7 +33,7 @@ static NEXT_TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Serialized metadata for one open local or remote Session persisted across app restarts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedSession {
-    /// Owning Host identifier (`mbp`, `mini`, etc.) for this Session.
+    /// Owning Host identifier (`local`, `devbox`, etc.) for this Session.
     pub host_id: HostId,
     /// User-visible Session title preserved across restarts (immune to OSC auto-rename).
     pub title: String,

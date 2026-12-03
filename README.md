@@ -4,7 +4,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-Native macOS Rust desktop cockpit for organizing parallel AI coding agents (`agy`, `claude`, `codex`, etc.) across local and remote (`ssh mini`) Hosts — built as a zero-bloat, zero-prompt-injection, zero-telemetry alternative to Herdr.
+Native macOS Rust desktop cockpit for organizing parallel AI coding agents (`agy`, `claude`, `codex`, etc.) across local and remote SSH Hosts — built as a zero-bloat, zero-prompt-injection, zero-telemetry alternative to Herdr.
 
 ## Workspace Layout
 
@@ -18,20 +18,20 @@ Native macOS Rust desktop cockpit for organizing parallel AI coding agents (`agy
 cargo run -p code-buddy-app
 ```
 
-## Pull-Only Ship (`mini`) & Update (`mbp`)
+## Local Ship & Remote Pull Update
 
-Code Buddy follows the pull-only workflow (`mini` builds and publishes into gitignored `play-kit/`; `mbp` pulls into `~/Documents/Countertop/code-buddy/`):
+Build a local release into gitignored `play-kit/` (and `~/.cargo/bin/code-buddy`), or pull an existing build from a remote build host into `~/.local/share/owo-mux`:
 
-- **Build and publish on `mini`** (optional symlink at `~/.local/bin/code-buddy-ship`):
+- **Build and publish locally:**
 
 ```bash
 ./scripts/ship.sh
 ```
 
-- **Pull update and cleanly restart on `mbp`** (optional alias `code-buddy-update`):
+- **Pull update from a remote build host and cleanly restart:**
 
 ```bash
-./scripts/update-mbp.sh
+./scripts/update-from-remote.sh --source <ssh-host>:<path/to/play-kit/>
 ```
 
 - **Snapshot live sessions** (JSON to stdout, optional `--out <path>`):
@@ -52,7 +52,7 @@ Code Buddy follows the pull-only workflow (`mini` builds and publishes into giti
 ./scripts/test-ship-and-update.sh
 ```
 
-`./scripts/ship.sh` builds with `RUSTFLAGS="-C target-cpu=apple-m1"` by default (preserving any caller `RUSTFLAGS`) so `mini` M4 release builds run safely across all Apple Silicon Macs (`mbp` M1–M4). When Xcode's Metal Toolchain is installed (`xcodebuild -downloadComponent MetalToolchain`), `ship.sh` automatically passes `-p code-buddy-app --no-default-features` to precompile and embed GPUI's `.metallib` shaders; otherwise it warns and falls back to `runtime-shaders` (set `CODE_BUDDY_PRECOMPILED_SHADERS=1` to require precompiled shaders).
+`./scripts/ship.sh` builds with `RUSTFLAGS="-C target-cpu=apple-m1"` by default (preserving any caller `RUSTFLAGS`) so release builds run safely across all Apple Silicon Macs (M1–M4). When Xcode's Metal Toolchain is installed (`xcodebuild -downloadComponent MetalToolchain`), `ship.sh` automatically passes `-p code-buddy-app --no-default-features` to precompile and embed GPUI's `.metallib` shaders; otherwise it warns and falls back to `runtime-shaders` (set `CODE_BUDDY_PRECOMPILED_SHADERS=1` to require precompiled shaders).
 
 ## Download & Releases
 
@@ -97,7 +97,7 @@ Package an Apple Silicon `Code Buddy.app` (`dev.constdecimalserrno.code-buddy`),
 ./scripts/package-dmg.sh --no-build --bin play-kit/code-buddy --version 0.1.0 --out-dir dist
 
 # Regenerate docs/logo.png and AppIcon.iconset + Retina DMG backgrounds
-swift scripts/icon.swift --ad-hoc "${TMPDIR:-/Volumes/Tabletop/.tmp}/code-buddy-icon" docs/logo.png
+swift scripts/icon.swift --ad-hoc "${TMPDIR:-/tmp}/code-buddy-icon" docs/logo.png
 
 # Run the icon + DMG packaging test suite
 ./scripts/test-package-dmg.sh
@@ -167,7 +167,7 @@ code-buddy ctl wasm register --id <id> [--title <t>] --path <wasm_dir> [--no-ope
 code-buddy ctl tickets list | filter (all|current-repo|frontier|active|blocked) | refresh | focus <ticket_id> | dispatch <ticket_id> [--host <id>] [--agent <agent>] | launcher (open|select-host|select-agent|confirm|cancel)
 ```
 
-Outputs a single JSON object on stdout and returns nonzero exit + typed error JSON (`{"error":{"code":"...","message":"..."}}`) on failure. Uses the dedicated `ctl/call` channel over the user-only `0o600` socket (restricted to the 32-command CLI allowlist) so `3-key Claude`, local shell automation, and Tier 4 `/agent-fuzzing` work without weakening `code-buddy mcp`'s fail-closed `McpPolicy`. See [`docs/cli-control.md`](docs/cli-control.md) for the complete JSON schemas, exit codes, and `3-key Claude` Wooting UwU snippets for `mini` and `mbp`.
+Outputs a single JSON object on stdout and returns nonzero exit + typed error JSON (`{"error":{"code":"...","message":"..."}}`) on failure. Uses the dedicated `ctl/call` channel over the user-only `0o600` socket (restricted to the 32-command CLI allowlist) so `3-key Claude`, local shell automation, and Tier 4 `/agent-fuzzing` work without weakening `code-buddy mcp`'s fail-closed `McpPolicy`. See [`docs/cli-control.md`](docs/cli-control.md) for the complete JSON schemas, exit codes, and `3-key Claude` Wooting UwU snippets for local and remote Hosts.
 
 ### Health Probe CLI
 

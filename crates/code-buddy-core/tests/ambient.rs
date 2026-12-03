@@ -128,7 +128,7 @@ fn ambient_state_defaults_hidden_and_tracks_visibility_preset_and_animation_gati
 
 #[test]
 fn ambient_persistence_round_trips_and_handles_missing_and_corrupt_files() -> TestResult {
-    let home = Path::new("/Users/tester");
+    let home = Path::new("/home/user");
     assert_eq!(
         default_ambient_state_path(home),
         home.join(DEFAULT_AMBIENT_STATE_RELATIVE_PATH)

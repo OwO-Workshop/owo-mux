@@ -10,9 +10,9 @@ use crate::session_persistence::write_text_file_atomic;
 use crate::tmux_control::{DEFAULT_PAUSE_AFTER_SECS, quote_tmux_arg};
 
 /// Default local Host identifier when `[local]` is omitted from `config.toml`.
-pub const DEFAULT_LOCAL_HOST_ID: &str = "mbp";
+pub const DEFAULT_LOCAL_HOST_ID: &str = "local";
 /// Default local Host display label when `[local]` is omitted from `config.toml`.
-pub const DEFAULT_LOCAL_HOST_LABEL: &str = "MacBook Pro";
+pub const DEFAULT_LOCAL_HOST_LABEL: &str = "Local";
 /// Default isolated `tmux -L` socket name for persistent local Sessions (`PROG-051`).
 pub const DEFAULT_LOCAL_TMUX_SOCKET: &str = "code-buddy-local";
 /// Default `tmux` session name for persistent local Sessions (`PROG-051`).
@@ -96,7 +96,7 @@ impl From<HostConfigError> for CoreError {
 /// Configuration for the local Host running Code Buddy (`[local]` in `config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalHostConfig {
-    /// Stable identifier for the local Host (e.g., `"mbp"` or `"mini"`).
+    /// Stable identifier for the local Host (e.g., `"local"` or `"workstation"`).
     pub id: HostId,
     /// Human-readable label shown for the local Host in the Sidebar.
     pub label: String,
@@ -171,7 +171,7 @@ impl LocalHostConfig {
 /// Configuration for a single remote SSH Host reached via `tmux` Control Mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteHostConfig {
-    /// Stable identifier for this remote Host (e.g., `"mini"`).
+    /// Stable identifier for this remote Host (e.g., `"devbox"`).
     pub id: HostId,
     /// Human-readable label shown in the Sidebar and status UI.
     pub label: String,
@@ -306,7 +306,7 @@ impl CodeBuddyConfig {
     }
 
     /// Returns remote Host entries excluding any entry matching the resolved local Host ID
-    /// so a shared `config.toml` works on both `mbp` and `mini` without self-SSH errors (`RULE-027`).
+    /// so a shared `config.toml` works on both local and remote Hosts without self-SSH errors (`RULE-027`).
     pub fn effective_remote_hosts(&self) -> Vec<&RemoteHostConfig> {
         let local_id = self.resolved_local_host().id;
         self.hosts
@@ -457,7 +457,7 @@ impl CodeBuddyConfig {
 
 /// Computes a short, collision-resistant per-user OpenSSH `ControlPath` under `/tmp/cb-ssh-<user>/`.
 ///
-/// Hashes both `host.id` and `host.ssh_alias` so distinct hosts (`mini.1` vs `mini1`) or edited
+/// Hashes both `host.id` and `host.ssh_alias` so distinct hosts (`dev.1` vs `dev1`) or edited
 /// aliases never multiplex onto the wrong `ControlPersist` socket, while staying well under macOS's
 /// 104-byte `sun_path` ceiling.
 pub fn default_control_socket_path(host: &RemoteHostConfig) -> PathBuf {

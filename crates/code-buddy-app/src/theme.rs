@@ -30,9 +30,9 @@ pub const RIGHT_DRAWER_DIVIDER_WIDTH_PX: f32 = 6.0;
 pub const MIN_TERMINAL_WIDTH_PX: f32 = 320.0;
 /// Mouse click count threshold on the Right Drawer resize divider that resets the right drawer back to its default width (2 matches macOS standard double-click).
 const RIGHT_DRAWER_RESET_CLICK_COUNT: usize = 2;
-/// Default desktop window width in logical pixels (sized for 14-inch MacBook Pro displays).
+/// Default desktop window width in logical pixels (sized for 14-inch laptop displays).
 pub const DEFAULT_WINDOW_WIDTH_PX: f32 = 1360.0;
-/// Default desktop window height in logical pixels (sized for 14-inch MacBook Pro displays).
+/// Default desktop window height in logical pixels (sized for 14-inch laptop displays).
 pub const DEFAULT_WINDOW_HEIGHT_PX: f32 = 860.0;
 /// Outer diameter of color-coded live status rings inside the Sidebar Panel when inline Buddies are hidden (12 px aligns with `text_sm` row height).
 pub const SIDEBAR_STATUS_RING_PX: f32 = 12.0;

@@ -12,7 +12,7 @@ use crate::error::CoreError;
 use crate::selection::is_safe_openable_url;
 
 /// Default Host alias used by the 1-click worktree Dispatch launcher when config omits one.
-pub const DEFAULT_DISPATCH_HOST: &str = "mini";
+pub const DEFAULT_DISPATCH_HOST: &str = "local";
 
 /// Default coding agent CLI launched by 1-click worktree Dispatch when config omits one.
 pub const DEFAULT_DISPATCH_AGENT: &str = "agy";

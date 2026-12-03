@@ -339,7 +339,7 @@ fn build_keep_alive_summary(
     let (headline, lid_warning) = match (clamshell_behavior, environment.source) {
         (ClamshellBehavior::IdleSleepAllowed, _) => (
             "Inactive — macOS idle sleep is enabled",
-            "Local Sessions pause if macOS idles to sleep or you close the MacBook lid.",
+            "Local Sessions pause if macOS idles to sleep or you close the laptop lid.",
         ),
         (ClamshellBehavior::AppleClamshellSupported, _) => (
             "Active — Clamshell Mode supported (AC + external display)",
@@ -347,34 +347,34 @@ fn build_keep_alive_summary(
         ),
         (ClamshellBehavior::IdleOnlyAcNoExternalDisplay, _) => (
             "Active (idle only) — AC power, no external display",
-            "Prevents idle sleep while the lid stays open. Closing the MacBook lid still sleeps local Sessions without an external display — dispatch long-running work to a remote Host (such as mini) for lid-safe persistence.",
+            "Prevents idle sleep while the lid stays open. Closing the laptop lid still sleeps local Sessions without an external display — dispatch long-running work to a remote SSH Host for lid-safe persistence.",
         ),
         (ClamshellBehavior::IdleOnlyOnBattery, PowerSource::Ups) => (
             "Active (idle only) — running on UPS power",
-            "Prevents idle sleep while the lid stays open, but closing the MacBook lid sleeps local Sessions on UPS power. macOS requires AC power plus an external display for Clamshell Mode — dispatch long-running work to mini for lid-safe persistence.",
+            "Prevents idle sleep while the lid stays open, but closing the laptop lid sleeps local Sessions on UPS power. macOS requires AC power plus an external display for Clamshell Mode — dispatch long-running work to a remote SSH Host for lid-safe persistence.",
         ),
         (ClamshellBehavior::IdleOnlyOnBattery, _) => (
             "Active (idle only) — running on battery",
-            "Prevents idle sleep while the lid stays open, but closing the MacBook lid sleeps local Sessions on battery. macOS requires AC power plus an external display for Clamshell Mode — dispatch long-running work to mini for lid-safe persistence.",
+            "Prevents idle sleep while the lid stays open, but closing the laptop lid sleeps local Sessions on battery. macOS requires AC power plus an external display for Clamshell Mode — dispatch long-running work to a remote SSH Host for lid-safe persistence.",
         ),
         (ClamshellBehavior::IdleOnlyUnknownPower, _) => (
             "Active (idle only) — power source unavailable",
-            "Prevents idle sleep while the lid stays open. Power source could not be verified, so closing the MacBook lid may still sleep local Sessions.",
+            "Prevents idle sleep while the lid stays open. Power source could not be verified, so closing the laptop lid may still sleep local Sessions.",
         ),
     };
 
     let remote_persistence_note = if remote_lid_safe_sessions == 0 {
-        "Remote Host Sessions (for example ssh mini) display a Lid-safe badge and persist independently when the MacBook Pro lid closes."
+        "Remote SSH Host Sessions display a Lid-safe badge and persist independently when the laptop lid closes."
             .to_string()
     } else {
         let hosts_joined = remote_lid_safe_hosts.join(", ");
         if remote_lid_safe_sessions == 1 {
             format!(
-                "1 active remote Session on {hosts_joined} stays alive even when the MacBook Pro lid closes."
+                "1 active remote Session on {hosts_joined} stays alive even when the laptop lid closes."
             )
         } else {
             format!(
-                "{remote_lid_safe_sessions} active remote Sessions on {hosts_joined} stay alive even when the MacBook Pro lid closes."
+                "{remote_lid_safe_sessions} active remote Sessions on {hosts_joined} stay alive even when the laptop lid closes."
             )
         }
     };

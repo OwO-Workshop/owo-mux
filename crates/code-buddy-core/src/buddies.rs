@@ -243,7 +243,7 @@ pub struct BuddyViewState {
     pub pill_label: String,
     /// Compact optional status note rendered beneath or alongside the Buddy.
     pub note: Option<String>,
-    /// Remote lid-safe badge label (for example `mini`), or `None` for local Sessions.
+    /// Remote lid-safe badge label (for example `devbox`), or `None` for local Sessions.
     pub lid_safe_badge: Option<String>,
 }
 

@@ -290,7 +290,7 @@ fn load_tickets_config_from_path_returns_defaults_when_missing_and_errors_when_i
         .unwrap_or(0);
     let missing_path = std::env::temp_dir().join(format!("cb-missing-config-{unique}.toml"));
     let defaults = load_tickets_config_from_path(&missing_path)?;
-    assert_eq!(defaults.default_host, HostId::new("mini"));
+    assert_eq!(defaults.default_host, HostId::new("local"));
     assert_eq!(defaults.default_agent, "agy");
 
     let bad_path = std::env::temp_dir().join(format!("cb-bad-config-{unique}.toml"));
@@ -359,12 +359,12 @@ fn worktree_dispatch_handles_setup_hook_duplicate_rollback_osc7_and_spawn_comman
 -> Result<(), CoreError> {
     assert_eq!(shell_single_quote("it's safe"), "'it'\\''s safe'");
     assert_eq!(
-        decode_working_directory_path("file://macbook.local/Users/dev/my%20repo"),
-        Some("/Users/dev/my repo".to_string())
+        decode_working_directory_path("file://laptop.local/home/user/my%20repo"),
+        Some("/home/user/my repo".to_string())
     );
     assert_eq!(
-        decode_working_directory_path("/Volumes/Tabletop/Office/code-buddy"),
-        Some("/Volumes/Tabletop/Office/code-buddy".to_string())
+        decode_working_directory_path("/workspace/code-buddy"),
+        Some("/workspace/code-buddy".to_string())
     );
 
     let unique = SystemTime::now()
@@ -388,7 +388,7 @@ fn worktree_dispatch_handles_setup_hook_duplicate_rollback_osc7_and_spawn_comman
 
     let repo = RepoSlug::parse("constdecimalserrno/demo-repo")?;
     let tickets = parse_gh_issues_json(&repo, GH_SLURPED_ISSUES_FIXTURE)?;
-    let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+    let local_host = Host::local(HostId::new("local"), "Local");
     let plan = plan_worktree_dispatch(&DispatchRequest {
         ticket: tickets[0].clone(),
         repo_root: repo_dir_str.clone(),
@@ -460,7 +460,7 @@ fn worktree_dispatch_handles_setup_hook_duplicate_rollback_osc7_and_spawn_comman
     let bash_spawn = build_dispatch_spawn_command(&plain_plan, &local_host, "/bin/zsh");
     assert_eq!(bash_spawn.program.as_deref(), Some("bash"));
 
-    let remote_host = Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini");
+    let remote_host = Host::remote_ssh(HostId::new("devbox"), "Dev Box", "devbox");
     let remote_spawn = build_dispatch_spawn_command(&plan, &remote_host, "/bin/zsh");
     assert_eq!(remote_spawn.program.as_deref(), Some("/bin/zsh"));
     assert_eq!(remote_spawn.args[0], "-l");
@@ -483,19 +483,19 @@ fn worktree_dispatch_handles_setup_hook_duplicate_rollback_osc7_and_spawn_comman
 #[test]
 fn remote_git_probe_reuses_control_persist_socket_and_distinguishes_non_git_from_ssh_errors()
 -> Result<(), CoreError> {
-    let remote_cfg =
-        RemoteHostConfig::new(HostId::new("mini"), "Mac Mini", "mini").map_err(CoreError::from)?;
+    let remote_cfg = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")
+        .map_err(CoreError::from)?;
     let expected_control_path = default_control_socket_path(&remote_cfg)
         .to_string_lossy()
         .into_owned();
 
-    let dir_with_quote = "/Volumes/Tabletop/Office/it's a repo";
+    let dir_with_quote = "/workspace/it's a repo";
     let remote_cmd = build_remote_git_probe_command(dir_with_quote);
     assert!(remote_cmd.contains("git -C '"));
     assert!(remote_cmd.contains("'\\''"));
     assert!(remote_cmd.contains("remote get-url origin"));
 
-    let args = build_remote_git_probe_ssh_args("mini", Some(&remote_cfg), dir_with_quote);
+    let args = build_remote_git_probe_ssh_args("devbox", Some(&remote_cfg), dir_with_quote);
     assert!(args.contains(&"-T".to_string()));
     assert!(args.contains(&"BatchMode=yes".to_string()));
     assert!(args.contains(&"ControlMaster=no".to_string()));
@@ -506,10 +506,10 @@ fn remote_git_probe_reuses_control_persist_socket_and_distinguishes_non_git_from
     assert!(!args.contains(&"-L".to_string()));
     assert_eq!(
         args.get(args.len().saturating_sub(2)).map(String::as_str),
-        Some("mini")
+        Some("devbox")
     );
 
-    let fallback_args = build_remote_git_probe_ssh_args("mini", None, "/Volumes/Tabletop/Office");
+    let fallback_args = build_remote_git_probe_ssh_args("devbox", None, "/workspace");
     assert!(fallback_args.contains(&"-T".to_string()));
     assert!(fallback_args.contains(&"BatchMode=yes".to_string()));
     assert!(fallback_args.contains(&"ServerAliveInterval=15".to_string()));
@@ -544,7 +544,7 @@ fn remote_git_probe_reuses_control_persist_socket_and_distinguishes_non_git_from
         (Some(126), "permission denied"),
         (Some(127), "git: command not found"),
         (Some(137), "killed"),
-        (Some(255), "ssh: connect to host mini timed out"),
+        (Some(255), "ssh: connect to host devbox timed out"),
         (None, ""),
     ] {
         assert!(
@@ -569,7 +569,7 @@ fn gh_ticket_source_local_success_skips_remote_fallback() -> Result<(), CoreErro
     })]);
     let remote = FixtureGhRunner::with_outputs(Vec::new());
     let source =
-        GhTicketSource::with_runner_and_fallbacks(local, vec![("mini".to_string(), remote)]);
+        GhTicketSource::with_runner_and_fallbacks(local, vec![("devbox".to_string(), remote)]);
 
     let tickets = block_on_ready(source.list_open(&repo))?;
     assert_eq!(tickets.len(), 2);
@@ -627,7 +627,7 @@ fn gh_ticket_source_falls_back_to_remote_on_auth_404_and_spawn_errors_and_caches
             }),
         ]);
         let source =
-            GhTicketSource::with_runner_and_fallbacks(local, vec![("mini".to_string(), remote)]);
+            GhTicketSource::with_runner_and_fallbacks(local, vec![("devbox".to_string(), remote)]);
 
         let first = block_on_ready(source.list_open(&repo_a))?;
         assert_eq!(first.len(), 2);
@@ -635,14 +635,14 @@ fn gh_ticket_source_falls_back_to_remote_on_auth_404_and_spawn_errors_and_caches
         let second = block_on_ready(source.list_open(&repo_b))?;
         assert_eq!(second.len(), 2);
 
-        block_on_ready(source.comment(&repo_b, 15, "Dispatched via mini fallback"))?;
+        block_on_ready(source.comment(&repo_b, 15, "Dispatched via devbox fallback"))?;
 
         assert_eq!(source.runner().recorded_calls()?.len(), 1);
         let remote_calls = source.remote_runners()[0].1.recorded_calls()?;
         assert_eq!(remote_calls.len(), 3);
         assert_eq!(
             remote_calls[2].1.as_deref(),
-            Some("Dispatched via mini fallback")
+            Some("Dispatched via devbox fallback")
         );
     }
     Ok(())
@@ -663,7 +663,7 @@ fn gh_ticket_source_surfaces_clear_auth_error_and_preserves_real_404_and_500()
             stderr: "gh: Bad credentials (HTTP 401)".to_string(),
         })]),
         vec![(
-            "mini".to_string(),
+            "devbox".to_string(),
             FixtureGhRunner::with_outputs(vec![Ok(CommandOutput {
                 exit_code: Some(1),
                 stdout: String::new(),
@@ -690,7 +690,7 @@ fn gh_ticket_source_surfaces_clear_auth_error_and_preserves_real_404_and_500()
             }),
         ]),
         vec![(
-            "mini".to_string(),
+            "devbox".to_string(),
             FixtureGhRunner::with_outputs(vec![
                 Ok(CommandOutput {
                     exit_code: Some(1),
@@ -724,7 +724,7 @@ fn gh_ticket_source_surfaces_clear_auth_error_and_preserves_real_404_and_500()
                 .to_string(),
         })]),
         vec![(
-            "mini".to_string(),
+            "devbox".to_string(),
             FixtureGhRunner::with_outputs(Vec::new()),
         )],
     );
@@ -748,17 +748,17 @@ fn gh_ticket_source_surfaces_clear_auth_error_and_preserves_real_404_and_500()
             stderr: "gh: Bad credentials (HTTP 401)".to_string(),
         })]),
         vec![(
-            "mini".to_string(),
+            "devbox".to_string(),
             FixtureGhRunner::with_outputs(vec![Err(CoreError::backend(
-                "ssh mini gh",
-                "ssh: connect to host mini: Operation timed out",
+                "ssh devbox gh",
+                "ssh: connect to host devbox: Operation timed out",
             ))]),
         )],
     );
     assert!(matches!(
         block_on_ready(local_auth_remote_unreachable.list_open(&repo)),
         Err(CoreError::BackendFailure { message, .. })
-            if message.contains(expected_auth_hint) && message.contains("mini")
+            if message.contains(expected_auth_hint) && message.contains("devbox")
     ));
 
     let both_404 = GhTicketSource::with_runner_and_fallbacks(
@@ -775,7 +775,7 @@ fn gh_ticket_source_surfaces_clear_auth_error_and_preserves_real_404_and_500()
             }),
         ]),
         vec![(
-            "mini".to_string(),
+            "devbox".to_string(),
             FixtureGhRunner::with_outputs(vec![
                 Ok(CommandOutput {
                     exit_code: Some(1),
@@ -804,7 +804,7 @@ fn gh_ticket_source_surfaces_clear_auth_error_and_preserves_real_404_and_500()
             stderr: "gh: Internal Server Error (HTTP 500)".to_string(),
         })]),
         vec![(
-            "mini".to_string(),
+            "devbox".to_string(),
             FixtureGhRunner::with_outputs(Vec::new()),
         )],
     );
@@ -833,15 +833,15 @@ fn gh_ticket_source_evicts_failed_cached_remote_and_recovers_or_fails_over() -> 
             stderr: "gh: Bad credentials (HTTP 401)".to_string(),
         }),
     ]);
-    let mini = FixtureGhRunner::with_outputs(vec![
+    let devbox = FixtureGhRunner::with_outputs(vec![
         Ok(CommandOutput {
             exit_code: Some(0),
             stdout: GH_SLURPED_ISSUES_FIXTURE.to_string(),
             stderr: String::new(),
         }),
         Err(CoreError::backend(
-            "ssh mini gh",
-            "ssh: connect to host mini: Connection refused",
+            "ssh devbox gh",
+            "ssh: connect to host devbox: Connection refused",
         )),
     ]);
     let studio = FixtureGhRunner::with_outputs(vec![
@@ -859,7 +859,10 @@ fn gh_ticket_source_evicts_failed_cached_remote_and_recovers_or_fails_over() -> 
 
     let source = GhTicketSource::with_runner_and_fallbacks(
         local,
-        vec![("mini".to_string(), mini), ("studio".to_string(), studio)],
+        vec![
+            ("devbox".to_string(), devbox),
+            ("studio".to_string(), studio),
+        ],
     );
 
     assert_eq!(block_on_ready(source.list_open(&repo))?.len(), 2);
@@ -888,7 +891,7 @@ fn gh_ticket_source_evicts_failed_cached_remote_and_recovers_or_fails_over() -> 
             }),
         ]),
         vec![(
-            "mini".to_string(),
+            "devbox".to_string(),
             FixtureGhRunner::with_outputs(vec![
                 Ok(CommandOutput {
                     exit_code: Some(0),
@@ -918,8 +921,8 @@ fn gh_ticket_source_evicts_failed_cached_remote_and_recovers_or_fails_over() -> 
 #[test]
 fn system_gh_runner_builds_safe_remote_ssh_args_and_rejects_invalid_inputs() -> Result<(), CoreError>
 {
-    let remote_cfg =
-        RemoteHostConfig::new(HostId::new("mini"), "Mac Mini", "mini").map_err(CoreError::from)?;
+    let remote_cfg = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")
+        .map_err(CoreError::from)?;
     let expected_control_path = default_control_socket_path(&remote_cfg)
         .to_string_lossy()
         .into_owned();
@@ -940,7 +943,7 @@ fn system_gh_runner_builds_safe_remote_ssh_args_and_rejects_invalid_inputs() -> 
     assert!(remote_cmd.contains("'--paginate'"));
     assert!(remote_cmd.contains("'repos/owner/it'\\''s$(whoami);rm -rf /'"));
 
-    let ssh_args = SystemGhRunner::build_remote_ssh_args("mini", Some(&remote_cfg), &gh_args)?;
+    let ssh_args = SystemGhRunner::build_remote_ssh_args("devbox", Some(&remote_cfg), &gh_args)?;
     assert!(ssh_args.contains(&"-T".to_string()));
     assert!(ssh_args.contains(&"BatchMode=yes".to_string()));
     assert!(ssh_args.contains(&"ConnectTimeout=5".to_string()));
@@ -956,7 +959,7 @@ fn system_gh_runner_builds_safe_remote_ssh_args_and_rejects_invalid_inputs() -> 
         ssh_args
             .get(ssh_args.len().saturating_sub(2))
             .map(String::as_str),
-        Some("mini")
+        Some("devbox")
     );
     assert_eq!(
         ssh_args.last().map(String::as_str),
@@ -967,8 +970,8 @@ fn system_gh_runner_builds_safe_remote_ssh_args_and_rejects_invalid_inputs() -> 
         "",
         "   ",
         "-oProxyCommand=evil",
-        "mini;rm",
-        "mini\nfoo",
+        "devbox;rm",
+        "devbox\nfoo",
         "a b",
     ] {
         assert!(
@@ -991,11 +994,11 @@ fn system_gh_runner_builds_safe_remote_ssh_args_and_rejects_invalid_inputs() -> 
 
     let studio_cfg = RemoteHostConfig::new(HostId::new("studio"), "Mac Studio", "studio")
         .map_err(CoreError::from)?;
-    let dup_mini_cfg = RemoteHostConfig::new(HostId::new("mini-dup"), "Mini Dup", "mini")
+    let dup_devbox_cfg = RemoteHostConfig::new(HostId::new("devbox-dup"), "DevBox Dup", "devbox")
         .map_err(CoreError::from)?;
-    let preferred_id = HostId::new("mini");
+    let preferred_id = HostId::new("devbox");
     let prioritized = GhTicketSource::with_prioritized_remote_hosts(
-        &[studio_cfg, remote_cfg, dup_mini_cfg],
+        &[studio_cfg, remote_cfg, dup_devbox_cfg],
         Some(&preferred_id),
     );
     let ordered_aliases: Vec<&str> = prioritized
@@ -1003,7 +1006,7 @@ fn system_gh_runner_builds_safe_remote_ssh_args_and_rejects_invalid_inputs() -> 
         .iter()
         .map(|(alias, _)| alias.as_str())
         .collect();
-    assert_eq!(ordered_aliases, vec!["mini", "studio"]);
+    assert_eq!(ordered_aliases, vec!["devbox", "studio"]);
 
     for ok_code in [0, 1] {
         let output = CommandOutput {
@@ -1012,27 +1015,30 @@ fn system_gh_runner_builds_safe_remote_ssh_args_and_rejects_invalid_inputs() -> 
             stderr: String::new(),
         };
         assert_eq!(
-            SystemGhRunner::classify_remote_exit("mini", output.clone())?,
+            SystemGhRunner::classify_remote_exit("devbox", output.clone())?,
             output
         );
     }
     for (exit_code, stderr) in [
         (Some(126), "gh: permission denied"),
         (Some(127), "gh: command not found"),
-        (Some(255), "ssh: connect to host mini: Operation timed out"),
+        (
+            Some(255),
+            "ssh: connect to host devbox: Operation timed out",
+        ),
         (None, ""),
     ] {
         assert!(
             matches!(
                 SystemGhRunner::classify_remote_exit(
-                    "mini",
+                    "devbox",
                     CommandOutput {
                         exit_code,
                         stdout: String::new(),
                         stderr: stderr.to_string(),
                     },
                 ),
-                Err(CoreError::BackendFailure { context, .. }) if context == "ssh mini gh"
+                Err(CoreError::BackendFailure { context, .. }) if context == "ssh devbox gh"
             ),
             "expected SSH transport/exec error for exit code {exit_code:?}"
         );
@@ -1065,7 +1071,7 @@ fn gh_ticket_source_handles_no_remote_auth_and_cached_remote_404_boundaries()
             stderr: "gh: Bad credentials (HTTP 401)".to_string(),
         })]),
         vec![(
-            "mini".to_string(),
+            "devbox".to_string(),
             FixtureGhRunner::with_outputs(vec![
                 Ok(CommandOutput {
                     exit_code: Some(0),
@@ -1098,7 +1104,7 @@ fn gh_ticket_source_handles_no_remote_auth_and_cached_remote_404_boundaries()
             }),
         ]),
         vec![(
-            "mini".to_string(),
+            "devbox".to_string(),
             FixtureGhRunner::with_outputs(vec![
                 Ok(CommandOutput {
                     exit_code: Some(0),
@@ -1125,7 +1131,7 @@ fn gh_ticket_source_handles_no_remote_auth_and_cached_remote_404_boundaries()
                 .to_string(),
         })]),
         vec![(
-            "mini".to_string(),
+            "devbox".to_string(),
             FixtureGhRunner::with_outputs(vec![Ok(CommandOutput {
                 exit_code: Some(0),
                 stdout: String::new(),
@@ -1156,7 +1162,7 @@ fn gh_ticket_source_handles_no_remote_auth_and_cached_remote_404_boundaries()
             }),
         ]),
         vec![(
-            "mini".to_string(),
+            "devbox".to_string(),
             FixtureGhRunner::with_outputs(vec![Ok(CommandOutput {
                 exit_code: Some(0),
                 stdout: GH_SLURPED_ISSUES_FIXTURE.to_string(),

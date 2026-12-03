@@ -50,7 +50,7 @@ impl Drop for TempDir {
 
 #[test]
 fn defaults_paths_and_theme_preset_metadata_match_contract() {
-    let home = Path::new("/Users/tester");
+    let home = Path::new("/home/user");
     assert_eq!(
         DEFAULT_SETTINGS_RELATIVE_PATH,
         "Library/Application Support/code-buddy/settings.json"

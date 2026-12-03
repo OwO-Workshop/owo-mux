@@ -22,49 +22,52 @@ fn parses_named_host_table_with_sensible_defaults_and_ignores_sibling_sections()
         [tickets]
         repository = "constdecimalserrno/code-buddy"
 
-        # Primary Mac Mini build workstation
-        [hosts.mini]
-        label = "Mac Mini"
-        ssh_alias = "mini"
+        # Primary Dev Box build workstation
+        [hosts.devbox]
+        label = "Dev Box"
+        ssh_alias = "devbox"
         local_forwards = ["1455:localhost:1455",]
-        default_working_directory = "/Volumes/Tabletop/Office"
-        drop_staging_dir = "/Volumes/Tabletop/.tmp/custom-drops"
+        default_working_directory = "/workspace"
+        drop_staging_dir = "/workspace/.tmp/custom-drops"
     "#;
 
     let cfg = CodeBuddyConfig::parse_toml(toml)?;
     assert_eq!(cfg.hosts.len(), 1);
-    let mini = &cfg.hosts[0];
-    assert_eq!(mini.id, HostId::new("mini"));
-    assert_eq!(mini.label, "Mac Mini");
-    assert_eq!(mini.ssh_alias, "mini");
-    assert_eq!(mini.tmux_socket, None);
-    assert_eq!(mini.tmux_session, DEFAULT_TMUX_SESSION_NAME);
-    assert!(mini.adopt_existing_sessions);
-    assert!(!mini.compression);
-    assert_eq!(mini.control_persist_secs, DEFAULT_CONTROL_PERSIST_SECS);
+    let devbox = &cfg.hosts[0];
+    assert_eq!(devbox.id, HostId::new("devbox"));
+    assert_eq!(devbox.label, "Dev Box");
+    assert_eq!(devbox.ssh_alias, "devbox");
+    assert_eq!(devbox.tmux_socket, None);
+    assert_eq!(devbox.tmux_session, DEFAULT_TMUX_SESSION_NAME);
+    assert!(devbox.adopt_existing_sessions);
+    assert!(!devbox.compression);
+    assert_eq!(devbox.control_persist_secs, DEFAULT_CONTROL_PERSIST_SECS);
     assert_eq!(
-        mini.server_alive_interval_secs,
+        devbox.server_alive_interval_secs,
         DEFAULT_SERVER_ALIVE_INTERVAL_SECS
     );
-    assert_eq!(mini.server_alive_count_max, DEFAULT_SERVER_ALIVE_COUNT_MAX);
-    assert_eq!(mini.pause_after_secs, DEFAULT_PAUSE_AFTER_SECS);
-    assert_eq!(mini.local_forwards, vec!["1455:localhost:1455"]);
     assert_eq!(
-        mini.default_working_directory.as_deref(),
-        Some("/Volumes/Tabletop/Office")
+        devbox.server_alive_count_max,
+        DEFAULT_SERVER_ALIVE_COUNT_MAX
+    );
+    assert_eq!(devbox.pause_after_secs, DEFAULT_PAUSE_AFTER_SECS);
+    assert_eq!(devbox.local_forwards, vec!["1455:localhost:1455"]);
+    assert_eq!(
+        devbox.default_working_directory.as_deref(),
+        Some("/workspace")
     );
     assert_eq!(
-        mini.drop_staging_dir.as_deref(),
-        Some("/Volumes/Tabletop/.tmp/custom-drops")
+        devbox.drop_staging_dir.as_deref(),
+        Some("/workspace/.tmp/custom-drops")
     );
 
-    let host = mini.to_host();
-    assert_eq!(host.id, HostId::new("mini"));
-    assert_eq!(host.label, "Mac Mini");
+    let host = devbox.to_host();
+    assert_eq!(host.id, HostId::new("devbox"));
+    assert_eq!(host.label, "Dev Box");
     assert_eq!(
         host.kind,
         HostKind::RemoteSsh {
-            alias: "mini".into()
+            alias: "devbox".into()
         }
     );
     assert!(host.is_lid_safe);
@@ -75,8 +78,8 @@ fn parses_named_host_table_with_sensible_defaults_and_ignores_sibling_sections()
 fn parses_array_of_hosts_tables_and_explicit_overrides() -> Result<(), HostConfigError> {
     let toml = r#"
         [[hosts]]
-        id = "mini"
-        ssh_alias = "mini"
+        id = "devbox"
+        ssh_alias = "devbox"
         tmux_socket = "code-buddy"
         tmux_session = "work"
         adopt_existing_sessions = false
@@ -89,61 +92,61 @@ fn parses_array_of_hosts_tables_and_explicit_overrides() -> Result<(), HostConfi
 
     let cfg = CodeBuddyConfig::parse_toml(toml)?;
     assert_eq!(cfg.hosts.len(), 1);
-    let mini = &cfg.hosts[0];
-    assert_eq!(mini.label, "mini");
-    assert_eq!(mini.tmux_socket.as_deref(), Some("code-buddy"));
-    assert_eq!(mini.tmux_session, "work");
-    assert!(!mini.adopt_existing_sessions);
-    assert!(mini.compression);
-    assert_eq!(mini.control_persist_secs, 900);
-    assert_eq!(mini.server_alive_interval_secs, 20);
-    assert_eq!(mini.server_alive_count_max, 4);
-    assert_eq!(mini.pause_after_secs, 10);
-    assert_eq!(mini.drop_staging_dir, None);
+    let devbox = &cfg.hosts[0];
+    assert_eq!(devbox.label, "devbox");
+    assert_eq!(devbox.tmux_socket.as_deref(), Some("code-buddy"));
+    assert_eq!(devbox.tmux_session, "work");
+    assert!(!devbox.adopt_existing_sessions);
+    assert!(devbox.compression);
+    assert_eq!(devbox.control_persist_secs, 900);
+    assert_eq!(devbox.server_alive_interval_secs, 20);
+    assert_eq!(devbox.server_alive_count_max, 4);
+    assert_eq!(devbox.pause_after_secs, 10);
+    assert_eq!(devbox.drop_staging_dir, None);
     Ok(())
 }
 
 #[test]
 fn rejects_missing_fields_duplicates_unknown_keys_and_malformed_toml_values() {
     let missing_alias = r#"
-        [hosts.mini]
-        label = "Mac Mini"
+        [hosts.devbox]
+        label = "Dev Box"
     "#;
     assert_eq!(
         CodeBuddyConfig::parse_toml(missing_alias),
         Err(HostConfigError::MissingRequiredField {
-            host_id: "mini".into(),
+            host_id: "devbox".into(),
             field: "ssh_alias",
         })
     );
 
     let duplicate_ids = r#"
-        [hosts.mini]
-        ssh_alias = "mini"
-        [hosts.mini]
-        ssh_alias = "mini2"
+        [hosts.devbox]
+        ssh_alias = "devbox"
+        [hosts.devbox]
+        ssh_alias = "devbox2"
     "#;
     assert_eq!(
         CodeBuddyConfig::parse_toml(duplicate_ids),
-        Err(HostConfigError::DuplicateHostId("mini".into()))
+        Err(HostConfigError::DuplicateHostId("devbox".into()))
     );
 
     let unknown_field = r#"
-        [hosts.mini]
-        ssh_alias = "mini"
+        [hosts.devbox]
+        ssh_alias = "devbox"
         typo_key = true
     "#;
     assert_eq!(
         CodeBuddyConfig::parse_toml(unknown_field),
         Err(HostConfigError::UnknownField {
-            host_id: "mini".into(),
+            host_id: "devbox".into(),
             field: "typo_key".into(),
         })
     );
 
     let duplicate_key = r#"
-        [hosts.mini]
-        ssh_alias = "mini"
+        [hosts.devbox]
+        ssh_alias = "devbox"
         ssh_alias = "other"
     "#;
     assert!(matches!(
@@ -152,9 +155,9 @@ fn rejects_missing_fields_duplicates_unknown_keys_and_malformed_toml_values() {
     ));
 
     let id_override = r#"
-        [hosts.mini]
+        [hosts.devbox]
         id = "other"
-        ssh_alias = "mini"
+        ssh_alias = "devbox"
     "#;
     assert!(matches!(
         CodeBuddyConfig::parse_toml(id_override),
@@ -162,9 +165,9 @@ fn rejects_missing_fields_duplicates_unknown_keys_and_malformed_toml_values() {
     ));
 
     let bad_quotes = r#"
-        [hosts.mini]
-        label = "Mac" "Mini"
-        ssh_alias = "mini"
+        [hosts.devbox]
+        label = "Dev" "Box"
+        ssh_alias = "devbox"
     "#;
     assert!(matches!(
         CodeBuddyConfig::parse_toml(bad_quotes),
@@ -172,8 +175,8 @@ fn rejects_missing_fields_duplicates_unknown_keys_and_malformed_toml_values() {
     ));
 
     let bad_array = r#"
-        [hosts.mini]
-        ssh_alias = "mini"
+        [hosts.devbox]
+        ssh_alias = "devbox"
         local_forwards = ["1455:localhost:1455", , "8080:localhost:8080"]
     "#;
     assert!(matches!(
@@ -182,8 +185,8 @@ fn rejects_missing_fields_duplicates_unknown_keys_and_malformed_toml_values() {
     ));
 
     let zero_keepalive = r#"
-        [hosts.mini]
-        ssh_alias = "mini"
+        [hosts.devbox]
+        ssh_alias = "devbox"
         server_alive_interval_secs = 0
     "#;
     assert!(matches!(
@@ -195,8 +198,8 @@ fn rejects_missing_fields_duplicates_unknown_keys_and_malformed_toml_values() {
     ));
 
     let relative_staging_dir = r#"
-        [hosts.mini]
-        ssh_alias = "mini"
+        [hosts.devbox]
+        ssh_alias = "devbox"
         drop_staging_dir = "relative/drops"
     "#;
     assert!(matches!(
@@ -208,7 +211,7 @@ fn rejects_missing_fields_duplicates_unknown_keys_and_malformed_toml_values() {
     ));
 
     let control_char_staging_dir =
-        "[hosts.mini]\nssh_alias = \"mini\"\ndrop_staging_dir = \"/tmp/bad\\ndrop\"\n";
+        "[hosts.devbox]\nssh_alias = \"devbox\"\ndrop_staging_dir = \"/tmp/bad\\ndrop\"\n";
     assert!(matches!(
         CodeBuddyConfig::parse_toml(control_char_staging_dir),
         Err(HostConfigError::InvalidField {
@@ -218,7 +221,7 @@ fn rejects_missing_fields_duplicates_unknown_keys_and_malformed_toml_values() {
     ));
 
     let tab_staging_dir =
-        "[hosts.mini]\nssh_alias = \"mini\"\ndrop_staging_dir = \"/tmp/bad\\tdrop\"\n";
+        "[hosts.devbox]\nssh_alias = \"devbox\"\ndrop_staging_dir = \"/tmp/bad\\tdrop\"\n";
     assert!(matches!(
         CodeBuddyConfig::parse_toml(tab_staging_dir),
         Err(HostConfigError::InvalidField {
@@ -239,7 +242,7 @@ fn missing_config_file_returns_empty_config_not_error() -> Result<(), HostConfig
 #[test]
 fn builds_openssh_control_persist_args_prevents_socket_collisions_and_rejects_bad_paths()
 -> Result<(), HostConfigError> {
-    let mut host = RemoteHostConfig::new(HostId::new("mini"), "Mac Mini", "mini")?;
+    let mut host = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")?;
     host.local_forwards.push("1455:localhost:1455".into());
 
     let remote_cmd = build_remote_tmux_command(&host)?;
@@ -253,9 +256,9 @@ fn builds_openssh_control_persist_args_prevents_socket_collisions_and_rejects_ba
     let isolated_cmd = build_remote_tmux_command(&isolated)?;
     assert!(isolated_cmd.contains("exec tmux -L 'code-buddy' -C new-session -A -s 'code-buddy'"));
 
-    let dot_host = RemoteHostConfig::new(HostId::new("mini.1"), "Mini Dot", "mini")?;
-    let flat_host = RemoteHostConfig::new(HostId::new("mini1"), "Mini Flat", "mini")?;
-    let edited_alias = RemoteHostConfig::new(HostId::new("mini1"), "Mini Flat", "mini-alt")?;
+    let dot_host = RemoteHostConfig::new(HostId::new("devbox.1"), "DevBox Dot", "devbox")?;
+    let flat_host = RemoteHostConfig::new(HostId::new("devbox1"), "DevBox Flat", "devbox")?;
+    let edited_alias = RemoteHostConfig::new(HostId::new("devbox1"), "DevBox Flat", "devbox-alt")?;
     let dot_sock = default_control_socket_path(&dot_host);
     let flat_sock = default_control_socket_path(&flat_host);
     let edited_sock = default_control_socket_path(&edited_alias);
@@ -263,12 +266,12 @@ fn builds_openssh_control_persist_args_prevents_socket_collisions_and_rejects_ba
     assert_ne!(flat_sock, edited_sock);
     assert!(dot_sock.to_string_lossy().len() <= MAX_CONTROL_PATH_BYTES);
 
-    let args = build_ssh_control_args(&host, "/tmp/cb-mini.sock", &remote_cmd)?;
+    let args = build_ssh_control_args(&host, "/tmp/cb-devbox.sock", &remote_cmd)?;
     assert_eq!(args[0], "-T");
     assert!(args.windows(2).any(|w| w == ["-o", "ControlMaster=auto"]));
     assert!(
         args.windows(2)
-            .any(|w| w == ["-o", "ControlPath=/tmp/cb-mini.sock"])
+            .any(|w| w == ["-o", "ControlPath=/tmp/cb-devbox.sock"])
     );
     assert!(args.windows(2).any(|w| w == ["-o", "ControlPersist=600"]));
     assert!(args.windows(2).any(|w| {
@@ -315,26 +318,26 @@ fn parses_local_section_resolves_defaults_and_filters_self_remote_host()
 -> Result<(), HostConfigError> {
     let shared_toml = r#"
         [local]
-        id = "mini"
-        label = "Mac Mini"
+        id = "devbox"
+        label = "Dev Box"
 
-        [hosts.mini]
-        label = "Mac Mini"
-        ssh_alias = "mini"
+        [hosts.devbox]
+        label = "Dev Box"
+        ssh_alias = "devbox"
 
-        [hosts.mbp]
-        label = "MacBook Pro"
-        ssh_alias = "mbp"
+        [hosts.local]
+        label = "Local"
+        ssh_alias = "local"
     "#;
 
     let cfg = CodeBuddyConfig::parse_toml(shared_toml)?;
     assert_eq!(
         cfg.local,
-        Some(LocalHostConfig::new(HostId::new("mini"), "Mac Mini")?)
+        Some(LocalHostConfig::new(HostId::new("devbox"), "Dev Box")?)
     );
     let resolved = cfg.resolved_local_host();
-    assert_eq!(resolved.id, HostId::new("mini"));
-    assert_eq!(resolved.label, "Mac Mini");
+    assert_eq!(resolved.id, HostId::new("devbox"));
+    assert_eq!(resolved.label, "Dev Box");
     let local_host = resolved.to_host();
     assert_eq!(local_host.kind, HostKind::Local);
     assert!(!local_host.is_lid_safe);
@@ -345,26 +348,28 @@ fn parses_local_section_resolves_defaults_and_filters_self_remote_host()
         .into_iter()
         .map(|host| &host.id)
         .collect();
-    assert_eq!(effective, vec![&HostId::new("mbp")]);
+    assert_eq!(effective, vec![&HostId::new("local")]);
 
     let omitted = CodeBuddyConfig::parse_toml(
         r#"
-        [hosts.mbp]
-        ssh_alias = "mbp"
-        [hosts.mini]
-        ssh_alias = "mini"
+        [hosts.local]
+        ssh_alias = "local"
+        [hosts.devbox]
+        ssh_alias = "devbox"
         "#,
     )?;
     assert_eq!(omitted.local, None);
     let default_local = omitted.resolved_local_host();
-    assert_eq!(default_local.id, HostId::new(DEFAULT_LOCAL_HOST_ID));
-    assert_eq!(default_local.label, DEFAULT_LOCAL_HOST_LABEL);
+    assert_eq!(DEFAULT_LOCAL_HOST_ID, "local");
+    assert_eq!(DEFAULT_LOCAL_HOST_LABEL, "Local");
+    assert_eq!(default_local.id, HostId::new("local"));
+    assert_eq!(default_local.label, "Local");
     let effective_default: Vec<&HostId> = omitted
         .effective_remote_hosts()
         .into_iter()
         .map(|host| &host.id)
         .collect();
-    assert_eq!(effective_default, vec![&HostId::new("mini")]);
+    assert_eq!(effective_default, vec![&HostId::new("devbox")]);
 
     let id_only = CodeBuddyConfig::parse_toml("[local]\nid = \"studio\"\n")?;
     assert_eq!(
@@ -384,10 +389,10 @@ fn parses_local_section_resolves_defaults_and_filters_self_remote_host()
     let empty_local = CodeBuddyConfig::parse_toml("[local]\n")?;
     assert_eq!(empty_local.local, Some(LocalHostConfig::default()));
 
-    let quoted_local = CodeBuddyConfig::parse_toml("[\"local\"]\nid = \"mini\"\n")?;
+    let quoted_local = CodeBuddyConfig::parse_toml("[\"local\"]\nid = \"devbox\"\n")?;
     assert_eq!(
         quoted_local.local,
-        Some(LocalHostConfig::new(HostId::new("mini"), "mini")?)
+        Some(LocalHostConfig::new(HostId::new("devbox"), "devbox")?)
     );
     Ok(())
 }
@@ -396,9 +401,9 @@ fn parses_local_section_resolves_defaults_and_filters_self_remote_host()
 fn rejects_invalid_duplicate_or_unknown_local_section_entries() {
     let duplicate_section = r#"
         [local]
-        id = "mini"
+        id = "devbox"
         [local]
-        id = "mbp"
+        id = "local"
     "#;
     assert!(matches!(
         CodeBuddyConfig::parse_toml(duplicate_section),
@@ -407,7 +412,7 @@ fn rejects_invalid_duplicate_or_unknown_local_section_entries() {
 
     let array_local = r#"
         [[local]]
-        id = "mini"
+        id = "devbox"
     "#;
     assert!(matches!(
         CodeBuddyConfig::parse_toml(array_local),
@@ -416,8 +421,8 @@ fn rejects_invalid_duplicate_or_unknown_local_section_entries() {
 
     let unknown_key = r#"
         [local]
-        id = "mini"
-        ssh_alias = "mini"
+        id = "devbox"
+        ssh_alias = "devbox"
     "#;
     assert_eq!(
         CodeBuddyConfig::parse_toml(unknown_key),
@@ -429,8 +434,8 @@ fn rejects_invalid_duplicate_or_unknown_local_section_entries() {
 
     let duplicate_key = r#"
         [local]
-        id = "mini"
-        id = "mbp"
+        id = "devbox"
+        id = "local"
     "#;
     assert!(matches!(
         CodeBuddyConfig::parse_toml(duplicate_key),
@@ -448,7 +453,7 @@ fn rejects_invalid_duplicate_or_unknown_local_section_entries() {
 
     let empty_label = r#"
         [local]
-        id = "mini"
+        id = "devbox"
         label = "   "
     "#;
     assert!(matches!(
@@ -458,14 +463,14 @@ fn rejects_invalid_duplicate_or_unknown_local_section_entries() {
 
     let leading_dash_id = r#"
         [local]
-        id = "-mini"
+        id = "-devbox"
     "#;
     assert!(matches!(
         CodeBuddyConfig::parse_toml(leading_dash_id),
         Err(HostConfigError::InvalidField { field: "id", .. })
     ));
 
-    let control_char_label = "[local]\nid = \"mini\"\nlabel = \"Mac\\nMini\"\n";
+    let control_char_label = "[local]\nid = \"devbox\"\nlabel = \"Dev\\nBox\"\n";
     assert!(matches!(
         CodeBuddyConfig::parse_toml(control_char_label),
         Err(HostConfigError::InvalidField { field: "label", .. })
@@ -483,8 +488,8 @@ fn parses_local_persistent_tmux_defaults_overrides_and_rejects_invalid_values()
     let configured = CodeBuddyConfig::parse_toml(
         r#"
         [local]
-        id = "mbp"
-        label = "MacBook Pro"
+        id = "local"
+        label = "Local"
         persistent_tmux = false
         tmux_socket = "custom-local-sock"
         tmux_session = "custom-local-sess"
@@ -581,31 +586,31 @@ fn add_and_remove_remote_host_preserves_other_config_sections_and_validates_stri
 -> Result<(), Box<dyn std::error::Error>> {
     let original = r#"# User Code Buddy config
 [local]
-id = "mbp"
+id = "local"
 label = "MacBook Pro"
 
 [tickets]
 watched_repos = ["OwO-Workshop/owo-mux"]
 
 [dispatch]
-default_host = "mini"
+default_host = "devbox"
 default_agent = "agy"
 
 [repos]
-"OwO-Workshop/owo-mux" = "/Volumes/Tabletop/Office/code-buddy"
+"OwO-Workshop/owo-mux" = "/workspace/code-buddy"
 
 [mcp]
 allow_orchestrate = false
 
-[hosts.mini]
-label = "Mac Mini"
-ssh_alias = "mini"
-default_working_directory = "/Volumes/Tabletop/Office"
+[hosts.devbox]
+label = "Dev Box"
+ssh_alias = "devbox"
+default_working_directory = "/workspace"
 "#;
 
     let mut studio = RemoteHostConfig::new(HostId::new("studio.1"), "Mac Studio", "studio-ssh")?;
     studio.tmux_session = "dev-work".to_string();
-    studio.default_working_directory = Some("/Users/dev/src".to_string());
+    studio.default_working_directory = Some("/home/user/src".to_string());
 
     let added = add_remote_host_to_toml(original, &studio)?;
     assert!(added.contains("[hosts.\"studio.1\"]"));
@@ -613,18 +618,18 @@ default_working_directory = "/Volumes/Tabletop/Office"
     assert!(added.contains("[dispatch]"));
     assert!(added.contains("[repos]"));
     assert!(added.contains("[mcp]"));
-    assert!(added.contains("[hosts.mini]"));
+    assert!(added.contains("[hosts.devbox]"));
 
     let parsed_added = CodeBuddyConfig::parse_toml(&added)?;
     assert_eq!(parsed_added.hosts.len(), 2);
-    assert_eq!(parsed_added.hosts[0].id, HostId::new("mini"));
+    assert_eq!(parsed_added.hosts[0].id, HostId::new("devbox"));
     assert_eq!(parsed_added.hosts[1].id, HostId::new("studio.1"));
     assert_eq!(parsed_added.hosts[1].label, "Mac Studio");
     assert_eq!(parsed_added.hosts[1].ssh_alias, "studio-ssh");
     assert_eq!(parsed_added.hosts[1].tmux_session, "dev-work");
     assert_eq!(
         parsed_added.hosts[1].default_working_directory.as_deref(),
-        Some("/Users/dev/src")
+        Some("/home/user/src")
     );
     assert_eq!(
         parse_tickets_config(&added)?,
@@ -637,13 +642,14 @@ default_working_directory = "/Volumes/Tabletop/Office"
         Err(HostConfigError::DuplicateHostId("studio.1".into()))
     );
 
-    let local_collision = RemoteHostConfig::new(HostId::new("mbp"), "Duplicate Local", "mbp-ssh")?;
+    let local_collision =
+        RemoteHostConfig::new(HostId::new("local"), "Duplicate Local", "local-ssh")?;
     assert!(matches!(
         add_remote_host_to_toml(original, &local_collision),
         Err(HostConfigError::InvalidField { field: "id", .. })
     ));
 
-    let (after_remove, removed) = remove_remote_host_from_toml(&added, &HostId::new("mini"))?;
+    let (after_remove, removed) = remove_remote_host_from_toml(&added, &HostId::new("devbox"))?;
     assert!(removed);
     let parsed_after = CodeBuddyConfig::parse_toml(&after_remove)?;
     assert_eq!(parsed_after.hosts.len(), 1);
@@ -658,7 +664,7 @@ default_working_directory = "/Volumes/Tabletop/Office"
     );
 
     let (unchanged, removed_again) =
-        remove_remote_host_from_toml(&after_remove, &HostId::new("mini"))?;
+        remove_remote_host_from_toml(&after_remove, &HostId::new("devbox"))?;
     assert!(!removed_again);
     assert_eq!(unchanged, after_remove);
 
@@ -680,16 +686,16 @@ ssh_alias = "beta-box"
     assert_eq!(parsed_array.hosts.len(), 1);
     assert_eq!(parsed_array.hosts[0].id, HostId::new("beta"));
 
-    let with_following_header_comment = r#"[hosts.mini]
-label = "Mac Mini"
-ssh_alias = "mini"
+    let with_following_header_comment = r#"[hosts.devbox]
+label = "Dev Box"
+ssh_alias = "devbox"
 
 # Tickets configuration header
 [tickets]
 watched_repos = ["OwO-Workshop/owo-mux"]
 "#;
     let (after_comment_preserve, preserved_removed) =
-        remove_remote_host_from_toml(with_following_header_comment, &HostId::new("mini"))?;
+        remove_remote_host_from_toml(with_following_header_comment, &HostId::new("devbox"))?;
     assert!(preserved_removed);
     assert!(after_comment_preserve.contains("# Tickets configuration header"));
     assert!(after_comment_preserve.contains("[tickets]"));
@@ -713,11 +719,11 @@ watched_repos = ["OwO-Workshop/owo-mux"]
     let cfg_path = dir.path.join("code-buddy/config.toml");
     assert!(!remove_remote_host_from_config_path(
         &cfg_path,
-        &HostId::new("mini")
+        &HostId::new("devbox")
     )?);
 
-    let mini = RemoteHostConfig::new(HostId::new("mini"), "Mac Mini", "mini")?;
-    add_remote_host_to_config_path(&cfg_path, &mini)?;
+    let devbox = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox")?;
+    add_remote_host_to_config_path(&cfg_path, &devbox)?;
     #[cfg(unix)]
     {
         let mode = fs::metadata(&cfg_path)?.permissions().mode() & 0o777;
@@ -725,11 +731,11 @@ watched_repos = ["OwO-Workshop/owo-mux"]
     }
     let loaded = CodeBuddyConfig::load_from_path(&cfg_path)?;
     assert_eq!(loaded.hosts.len(), 1);
-    assert_eq!(loaded.hosts[0].id, HostId::new("mini"));
+    assert_eq!(loaded.hosts[0].id, HostId::new("devbox"));
 
     assert!(remove_remote_host_from_config_path(
         &cfg_path,
-        &HostId::new("mini")
+        &HostId::new("devbox")
     )?);
     let loaded_empty = CodeBuddyConfig::load_from_path(&cfg_path)?;
     assert!(loaded_empty.hosts.is_empty());

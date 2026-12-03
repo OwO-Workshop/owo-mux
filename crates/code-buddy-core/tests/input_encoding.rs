@@ -128,10 +128,10 @@ fn format_dropped_paths_quotes_metacharacters_preserves_safe_paths_and_rejects_n
     assert_eq!(shell_single_quote("it's safe"), "'it'\\''s safe'");
     assert_eq!(format_dropped_paths(&[])?, "");
 
-    let safe = PathBuf::from("/Volumes/Tabletop/Office/code-buddy/src/main.rs");
+    let safe = PathBuf::from("/workspace/code-buddy/src/main.rs");
     assert_eq!(
         format_dropped_paths(&[safe])?,
-        "/Volumes/Tabletop/Office/code-buddy/src/main.rs"
+        "/workspace/code-buddy/src/main.rs"
     );
 
     let all_safe_chars = PathBuf::from("/a_Z0-9.:@%+=,-/file");
@@ -140,11 +140,11 @@ fn format_dropped_paths_quotes_metacharacters_preserves_safe_paths_and_rejects_n
         "/a_Z0-9.:@%+=,-/file"
     );
 
-    let spaced = PathBuf::from("/Users/alice/My Documents/Bob's $(rm -rf) & file.txt");
+    let spaced = PathBuf::from("/home/user/My Documents/Bob's $(rm -rf) & file.txt");
     let plain = PathBuf::from("/tmp/ok-file.log");
     assert_eq!(
         format_dropped_paths(&[spaced, plain])?,
-        "'/Users/alice/My Documents/Bob'\\''s $(rm -rf) & file.txt' /tmp/ok-file.log"
+        "'/home/user/My Documents/Bob'\\''s $(rm -rf) & file.txt' /tmp/ok-file.log"
     );
 
     assert_eq!(format_shell_path("file*glob?.txt")?, "'file*glob?.txt'");

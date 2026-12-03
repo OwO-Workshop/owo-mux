@@ -151,18 +151,14 @@ is_ci_env() {
     esac
 }
 
-# Prefer Tabletop on local Mac mini (matching ship.sh), RUNNER_TEMP/TMPDIR in CI, and fail closed locally if Tabletop is unmounted.
 if [[ -n "${CODE_BUDDY_TMPDIR:-}" ]]; then
     TMP_ROOT="${CODE_BUDDY_TMPDIR}"
-elif [[ -d "/Volumes/Tabletop" ]]; then
-    TMP_ROOT="/Volumes/Tabletop/.tmp"
 elif [[ -n "${RUNNER_TEMP:-}" ]]; then
     TMP_ROOT="${RUNNER_TEMP}"
-elif is_ci_env && [[ -n "${TMPDIR:-}" ]]; then
+elif [[ -n "${TMPDIR:-}" ]]; then
     TMP_ROOT="${TMPDIR}"
 else
-    echo "error: /Volumes/Tabletop is not mounted and CODE_BUDDY_TMPDIR is unset (outside CI, refusing to spill build temp files onto internal disk)" >&2
-    exit 1
+    TMP_ROOT="/tmp"
 fi
 
 CODESIGN_BIN="${CODE_BUDDY_CODESIGN_BIN:-codesign}"

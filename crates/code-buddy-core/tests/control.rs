@@ -185,8 +185,8 @@ fn mcp_config_parses_opt_in_and_fails_loudly_on_typos() -> TestResult {
     assert_eq!(default_cfg.socket_path, None);
 
     let full_toml = r#"
-[hosts.mini]
-ssh_alias = "mini"
+[hosts.devbox]
+ssh_alias = "devbox"
 
 [tickets]
 watched_repos = ["constdecimalserrno/code-buddy"]
@@ -218,10 +218,10 @@ socket_path = "/tmp/cb-test.sock"
 
 #[test]
 fn unix_socket_path_defaults_and_enforces_macos_sun_path_boundary() -> TestResult {
-    let default_path = default_app_control_socket_path(Path::new("/Users/tester"));
+    let default_path = default_app_control_socket_path(Path::new("/home/user"));
     assert_eq!(
         default_path,
-        PathBuf::from("/Users/tester").join(DEFAULT_CONTROL_SOCKET_RELATIVE_PATH)
+        PathBuf::from("/home/user").join(DEFAULT_CONTROL_SOCKET_RELATIVE_PATH)
     );
 
     let exact_limit = PathBuf::from(format!("/{}", "a".repeat(MAX_UNIX_SOCKET_PATH_BYTES - 1)));
@@ -962,7 +962,7 @@ fn orchestrate_tools_succeed_when_explicitly_opted_in() -> TestResult {
         "ticket_id".into(),
         JsonValue::String("constdecimalserrno/code-buddy#18".into()),
     );
-    dispatch_args.insert("host_id".into(), JsonValue::String("mbp".into()));
+    dispatch_args.insert("host_id".into(), JsonValue::String("local".into()));
     dispatch_args.insert("agent".into(), JsonValue::String("claude".into()));
     let dispatched = extract_tool_payload(&call_tool(
         &mut server,
@@ -1026,7 +1026,7 @@ fn orchestrate_tools_succeed_when_explicitly_opted_in() -> TestResult {
     let mut list_args = BTreeMap::new();
     list_args.insert(
         "host_id".into(),
-        JsonValue::String(HostId::new("mbp").to_string()),
+        JsonValue::String(HostId::new("local").to_string()),
     );
     list_args.insert(
         "status".into(),
@@ -2503,7 +2503,7 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
             ticket_id: TicketId::new("constdecimalserrno/code-buddy#37"),
         },
         ControlCommand::SelectLauncherHost {
-            host_id: HostId::new("mini"),
+            host_id: HostId::new("devbox"),
         },
         ControlCommand::SelectLauncherAgent {
             agent: "claude".into(),
@@ -2545,10 +2545,13 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
     ));
 
     let mut sim = SimControlServer::new_with_local_session()?;
-    sim.runtime_mut()
-        .register_host(Host::remote_ssh(HostId::new("mini"), "Mac Mini", "mini"))?;
+    sim.runtime_mut().register_host(Host::remote_ssh(
+        HostId::new("devbox"),
+        "Dev Box",
+        "devbox",
+    ))?;
     sim.set_host_connection_status(
-        HostId::new("mini"),
+        HostId::new("devbox"),
         HostConnectionStatus::Reconnecting {
             attempt: 3,
             last_error: Some("ssh reset".into()),
@@ -2867,7 +2870,7 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
 
     for denied_req in [
         r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"open_ticket_launcher","arguments":{"ticket_id":"constdecimalserrno/code-buddy#37"}}}"#,
-        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"select_launcher_host","arguments":{"host_id":"mini"}}}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"select_launcher_host","arguments":{"host_id":"devbox"}}}"#,
         r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"select_launcher_agent","arguments":{"agent":"claude"}}}"#,
         r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"confirm_ticket_launcher","arguments":{}}}"#,
         r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"cancel_ticket_launcher","arguments":{}}}"#,
@@ -2885,9 +2888,9 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
 
     let mut sim_opt = SimControlServer::new_with_local_session()?;
     sim_opt.runtime_mut().register_host(Host::remote_ssh(
-        HostId::new("mini"),
-        "Mac Mini",
-        "mini",
+        HostId::new("devbox"),
+        "Dev Box",
+        "devbox",
     ))?;
     sim_opt.set_tickets(vec![sample_ticket(37, "Cockpit CLI parity")?]);
     let mut opt_in = McpServer::new(McpPolicy::with_orchestrate(true), sim_opt);
@@ -2913,7 +2916,7 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
     );
 
     let mut sel_host = BTreeMap::new();
-    sel_host.insert("host_id".into(), JsonValue::String("mini".into()));
+    sel_host.insert("host_id".into(), JsonValue::String("devbox".into()));
     let hosted = extract_tool_payload(&call_tool(
         &mut opt_in,
         18,
@@ -2922,7 +2925,7 @@ fn get_state_and_tier4_cockpit_commands_round_trip_and_execute_end_to_end() -> T
     )?)?;
     assert_eq!(
         hosted.get("host_id").and_then(JsonValue::as_str),
-        Some("mini")
+        Some("devbox")
     );
 
     let mut sel_agent = BTreeMap::new();
@@ -3180,7 +3183,7 @@ fn tier4_edge_cases_enforce_sidebar_popover_terminal_toggle_wasm_reload_closed_t
 
     assert!(matches!(
         sim.execute(ControlCommand::SelectLauncherHost {
-            host_id: HostId::new("mbp"),
+            host_id: HostId::new("local"),
         }),
         Err(ControlError::ExecutionFailed(_))
     ));

@@ -51,8 +51,8 @@ impl Drop for TempDirGuard {
 
 fn configured_hosts() -> Result<HashMap<HostId, RemoteHostConfig>, Box<dyn std::error::Error>> {
     let mut configs = HashMap::new();
-    let mini = RemoteHostConfig::new(HostId::new("mini"), "Mac mini", "mini-tailscale")?;
-    configs.insert(mini.id.clone(), mini);
+    let devbox = RemoteHostConfig::new(HostId::new("devbox"), "Dev Box", "devbox-ssh")?;
+    configs.insert(devbox.id.clone(), devbox);
     Ok(configs)
 }
 
@@ -90,7 +90,7 @@ fn make_discovered_artifact(
     DiscoveredArtifact {
         dedup_key: format!("key-{seq}"),
         session_id: SessionId::new(1),
-        host_id: HostId::new("mini"),
+        host_id: HostId::new("devbox"),
         is_remote_file,
         kind,
         source,
@@ -105,21 +105,21 @@ fn host_allowlist_resolves_configured_hosts_and_rejects_untrusted_hosts_without_
 -> Result<(), Box<dyn std::error::Error>> {
     let configs = configured_hosts()?;
 
-    let by_id = resolve_allowlisted_remote_host("mini", &configs)?;
-    assert_eq!(by_id.ssh_alias, "mini-tailscale");
+    let by_id = resolve_allowlisted_remote_host("devbox", &configs)?;
+    assert_eq!(by_id.ssh_alias, "devbox-ssh");
 
-    let by_alias = resolve_allowlisted_remote_host("mini-tailscale", &configs)?;
-    assert_eq!(by_alias.id, HostId::new("mini"));
+    let by_alias = resolve_allowlisted_remote_host("devbox-ssh", &configs)?;
+    assert_eq!(by_alias.id, HostId::new("devbox"));
 
-    let by_case = resolve_allowlisted_remote_host("MINI", &configs)?;
-    assert_eq!(by_case.ssh_alias, "mini-tailscale");
+    let by_case = resolve_allowlisted_remote_host("DEVBOX", &configs)?;
+    assert_eq!(by_case.ssh_alias, "devbox-ssh");
 
     let cache = RemoteArtifactCache::new()?;
     for untrusted in [
         "evil.example.com",
         "-oProxyCommand=id",
         "localhost",
-        "mbp",
+        "local",
         "",
     ] {
         let spawned = AtomicBool::new(false);
@@ -156,10 +156,10 @@ fn host_allowlist_resolves_configured_hosts_and_rejects_untrusted_hosts_without_
 fn ssh_args_and_path_quoting_use_control_persist_and_reject_unsafe_or_non_renderable_paths()
 -> Result<(), Box<dyn std::error::Error>> {
     let configs = configured_hosts()?;
-    let mini = resolve_allowlisted_remote_host("mini", &configs)?;
+    let devbox = resolve_allowlisted_remote_host("devbox", &configs)?;
 
     let plan = build_remote_artifact_fetch_command(&RemoteArtifactRequest::RemoteFile {
-        host: "mini".into(),
+        host: "devbox".into(),
         remote_path: "~/my docs/it's $(id) `uname`;report.html".into(),
     })?;
     assert!(plan.remote_command.contains("\"$HOME\"/"));
@@ -169,7 +169,7 @@ fn ssh_args_and_path_quoting_use_control_persist_and_reject_unsafe_or_non_render
     );
     assert!(plan.local_filename.ends_with(".html"));
 
-    let ssh_args = build_remote_artifact_ssh_args(mini, &plan.remote_command);
+    let ssh_args = build_remote_artifact_ssh_args(devbox, &plan.remote_command);
     assert!(ssh_args.contains(&"ControlMaster=no".to_string()));
     assert!(ssh_args.iter().any(|arg| arg.starts_with("ControlPath=")));
     assert!(ssh_args.contains(&"BatchMode=yes".to_string()));
@@ -179,7 +179,7 @@ fn ssh_args_and_path_quoting_use_control_persist_and_reject_unsafe_or_non_render
         .ok_or("missing -- separator in ssh args")?;
     assert_eq!(
         ssh_args.get(sep_idx + 1).map(String::as_str),
-        Some("mini-tailscale")
+        Some("devbox-ssh")
     );
     assert_eq!(
         ssh_args.get(sep_idx + 2).map(String::as_str),
@@ -194,7 +194,7 @@ fn ssh_args_and_path_quoting_use_control_persist_and_reject_unsafe_or_non_render
     assert_eq!(exact_max_path.len(), MAX_REMOTE_ARTIFACT_PATH_BYTES);
     assert!(
         build_remote_artifact_fetch_command(&RemoteArtifactRequest::RemoteFile {
-            host: "mini".into(),
+            host: "devbox".into(),
             remote_path: exact_max_path,
         })
         .is_ok()
@@ -206,7 +206,7 @@ fn ssh_args_and_path_quoting_use_control_persist_and_reject_unsafe_or_non_render
     assert_eq!(over_max_path.len(), MAX_REMOTE_ARTIFACT_PATH_BYTES + 1);
     assert!(matches!(
         build_remote_artifact_fetch_command(&RemoteArtifactRequest::RemoteFile {
-            host: "mini".into(),
+            host: "devbox".into(),
             remote_path: over_max_path,
         }),
         Err(RemoteArtifactError::InvalidRemotePath { .. })
@@ -218,13 +218,13 @@ fn ssh_args_and_path_quoting_use_control_persist_and_reject_unsafe_or_non_render
         "/tmp/dir.html/",
         "~otheruser/report.html",
         "~//etc/report.html",
-        "/Users/dev/.ssh/id_rsa",
+        "/home/user/.ssh/id_rsa",
         "/etc/passwd",
-        "/Volumes/Tabletop/src/main.rs",
-        "/Volumes/Tabletop/bad\nname.html",
+        "/workspace/src/main.rs",
+        "/workspace/bad\nname.html",
     ] {
         let err = build_remote_artifact_fetch_command(&RemoteArtifactRequest::RemoteFile {
-            host: "mini".into(),
+            host: "devbox".into(),
             remote_path: bad_path.to_string(),
         })
         .err();
@@ -257,7 +257,7 @@ fn artifact_pull_prefers_safe_name_falls_back_to_latest_and_handles_missing_and_
 
     let named = fetch_remote_artifact_with_executor(
         &RemoteArtifactRequest::ArtifactPull {
-            host: "mini".into(),
+            host: "devbox".into(),
             title: Some("Q4 Audit!".into()),
         },
         &configs,
@@ -273,7 +273,7 @@ fn artifact_pull_prefers_safe_name_falls_back_to_latest_and_handles_missing_and_
 
     let fallback = fetch_remote_artifact_with_executor(
         &RemoteArtifactRequest::ArtifactPull {
-            host: "mini".into(),
+            host: "devbox".into(),
             title: Some("Older Missing Title".into()),
         },
         &configs,
@@ -292,7 +292,7 @@ fn artifact_pull_prefers_safe_name_falls_back_to_latest_and_handles_missing_and_
     fs::remove_file(artifact_dir.join("latest.html"))?;
     let missing = fetch_remote_artifact_with_executor(
         &RemoteArtifactRequest::ArtifactPull {
-            host: "mini".into(),
+            host: "devbox".into(),
             title: Some("Still Missing".into()),
         },
         &configs,
@@ -303,15 +303,15 @@ fn artifact_pull_prefers_safe_name_falls_back_to_latest_and_handles_missing_and_
     assert_eq!(
         missing,
         Err(RemoteArtifactError::RemoteNotFound {
-            host: "mini".into(),
-            target: "mini:~/context/artifacts/still-missing.html".into(),
+            host: "devbox".into(),
+            target: "devbox:~/context/artifacts/still-missing.html".into(),
         })
     );
 
     fs::write(artifact_dir.join("empty.html"), b"")?;
     let empty_err = fetch_remote_artifact_with_executor(
         &RemoteArtifactRequest::ArtifactPull {
-            host: "mini".into(),
+            host: "devbox".into(),
             title: Some("Empty".into()),
         },
         &configs,
@@ -326,7 +326,7 @@ fn artifact_pull_prefers_safe_name_falls_back_to_latest_and_handles_missing_and_
 
     let ssh_fail = fetch_remote_artifact_with_executor(
         &RemoteArtifactRequest::ArtifactPull {
-            host: "mini".into(),
+            host: "devbox".into(),
             title: Some("Boom".into()),
         },
         &configs,
@@ -341,7 +341,7 @@ fn artifact_pull_prefers_safe_name_falls_back_to_latest_and_handles_missing_and_
     assert_eq!(
         ssh_fail,
         Err(RemoteArtifactError::SshFailed {
-            host: "mini".into(),
+            host: "devbox".into(),
             stderr: "Permission denied".into(),
         })
     );
@@ -388,7 +388,7 @@ fn remote_file_pull_enforces_size_cap_boundaries_0700_permissions_injection_safe
 
         let fetched_svg = fetch_remote_artifact_with_executor(
             &RemoteArtifactRequest::RemoteFile {
-                host: "mini".into(),
+                host: "devbox".into(),
                 remote_path: "~/dir with spaces/it's $(touch pwned).svg".into(),
             },
             &configs,
@@ -406,7 +406,7 @@ fn remote_file_pull_enforces_size_cap_boundaries_0700_permissions_injection_safe
 
         let fetched_exact = fetch_remote_artifact_with_executor(
             &RemoteArtifactRequest::RemoteFile {
-                host: "mini".into(),
+                host: "devbox".into(),
                 remote_path: exact_limit_pdf.to_string_lossy().into_owned(),
             },
             &configs,
@@ -420,7 +420,7 @@ fn remote_file_pull_enforces_size_cap_boundaries_0700_permissions_injection_safe
         let count_before_over = count_dir_entries(&cache_root)?;
         let over_err = fetch_remote_artifact_with_executor(
             &RemoteArtifactRequest::RemoteFile {
-                host: "mini".into(),
+                host: "devbox".into(),
                 remote_path: over_limit_pdf.to_string_lossy().into_owned(),
             },
             &configs,
@@ -431,7 +431,7 @@ fn remote_file_pull_enforces_size_cap_boundaries_0700_permissions_injection_safe
         assert_eq!(
             over_err,
             Err(RemoteArtifactError::TransferLimitExceeded {
-                host: "mini".into(),
+                host: "devbox".into(),
                 limit_bytes: test_limit,
             })
         );
@@ -459,24 +459,24 @@ fn fetch_tracker_suppresses_stale_completions_and_clears_loading_on_invalidate()
     let mut tracker = RemoteArtifactFetchTracker::new();
     assert_eq!(tracker.in_flight_label(), None);
 
-    let gen1 = tracker.begin_fetch("Pulling 'Audit' from mini…");
+    let gen1 = tracker.begin_fetch("Pulling 'Audit' from devbox…");
     assert_eq!(
         tracker.in_flight_label(),
-        Some("Pulling 'Audit' from mini…")
+        Some("Pulling 'Audit' from devbox…")
     );
 
-    let gen2 = tracker.begin_fetch("Pulling 'Diagram' from mini…");
+    let gen2 = tracker.begin_fetch("Pulling 'Diagram' from devbox…");
     assert!(gen2 > gen1);
     assert!(!tracker.finish_if_current(gen1));
     assert_eq!(
         tracker.in_flight_label(),
-        Some("Pulling 'Diagram' from mini…")
+        Some("Pulling 'Diagram' from devbox…")
     );
 
     assert!(tracker.finish_if_current(gen2));
     assert_eq!(tracker.in_flight_label(), None);
 
-    let gen3 = tracker.begin_fetch("Pulling 'Report' from mini…");
+    let gen3 = tracker.begin_fetch("Pulling 'Report' from devbox…");
     tracker.invalidate();
     assert_eq!(tracker.in_flight_label(), None);
     assert!(!tracker.finish_if_current(gen3));
@@ -489,7 +489,7 @@ fn auto_open_watermark_requires_enabled_visible_explicit_block_and_ignores_prior
         DiscoveredArtifactSource::ArtifactBlock,
         "Old Audit",
         DiscoveredArtifactTarget::RemotePull {
-            host: "mini".into(),
+            host: "devbox".into(),
         },
     );
     let plain_url = make_discovered_artifact(
@@ -503,7 +503,7 @@ fn auto_open_watermark_requires_enabled_visible_explicit_block_and_ignores_prior
         DiscoveredArtifactSource::ArtifactBlock,
         "Fresh Report",
         DiscoveredArtifactTarget::RemotePull {
-            host: "mini".into(),
+            host: "devbox".into(),
         },
     );
     let hidden_block = make_discovered_artifact(
@@ -511,7 +511,7 @@ fn auto_open_watermark_requires_enabled_visible_explicit_block_and_ignores_prior
         DiscoveredArtifactSource::ArtifactBlock,
         "Hidden Report",
         DiscoveredArtifactTarget::RemotePull {
-            host: "mini".into(),
+            host: "devbox".into(),
         },
     );
 
@@ -592,7 +592,7 @@ fn remote_file_normalizes_home_env_vars_and_artifact_pull_resolves_symlinks_and_
     std::os::unix::fs::symlink("second-plan.html", artifact_dir.join("latest.html"))?;
 
     let home_plan = build_remote_artifact_fetch_command(&RemoteArtifactRequest::RemoteFile {
-        host: "mini".into(),
+        host: "devbox".into(),
         remote_path: "$HOME/context/artifacts/first-audit.html".into(),
     })?;
     assert!(
@@ -602,11 +602,11 @@ fn remote_file_normalizes_home_env_vars_and_artifact_pull_resolves_symlinks_and_
     );
     assert_eq!(
         home_plan.display_target,
-        "mini:~/context/artifacts/first-audit.html"
+        "devbox:~/context/artifacts/first-audit.html"
     );
 
     let braced_plan = build_remote_artifact_fetch_command(&RemoteArtifactRequest::RemoteFile {
-        host: "mini".into(),
+        host: "devbox".into(),
         remote_path: "${HOME}/context/artifacts/second-plan.html".into(),
     })?;
     assert!(
@@ -620,7 +620,7 @@ fn remote_file_normalizes_home_env_vars_and_artifact_pull_resolves_symlinks_and_
 
     let first = fetch_remote_artifact_with_executor(
         &RemoteArtifactRequest::RemoteFile {
-            host: "mini".into(),
+            host: "devbox".into(),
             remote_path: "$HOME/context/artifacts/first-audit.html".into(),
         },
         &configs,
@@ -630,7 +630,7 @@ fn remote_file_normalizes_home_env_vars_and_artifact_pull_resolves_symlinks_and_
     )?;
     let second = fetch_remote_artifact_with_executor(
         &RemoteArtifactRequest::ArtifactPull {
-            host: "mini".into(),
+            host: "devbox".into(),
             title: Some("Unmatched Title Uses Symlink Latest".into()),
         },
         &configs,
@@ -654,7 +654,7 @@ fn remote_file_normalizes_home_env_vars_and_artifact_pull_resolves_symlinks_and_
     fs::remove_file(artifact_dir.join("second-plan.html"))?;
     let dangling = fetch_remote_artifact_with_executor(
         &RemoteArtifactRequest::ArtifactPull {
-            host: "mini".into(),
+            host: "devbox".into(),
             title: None,
         },
         &configs,
@@ -665,8 +665,8 @@ fn remote_file_normalizes_home_env_vars_and_artifact_pull_resolves_symlinks_and_
     assert_eq!(
         dangling,
         Err(RemoteArtifactError::RemoteNotFound {
-            host: "mini".into(),
-            target: "mini:~/context/artifacts/latest.html".into(),
+            host: "devbox".into(),
+            target: "devbox:~/context/artifacts/latest.html".into(),
         })
     );
 

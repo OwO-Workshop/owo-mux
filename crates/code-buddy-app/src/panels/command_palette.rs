@@ -88,7 +88,7 @@ pub(crate) struct CommandPaletteState {
     ranked_results: Vec<RankedPaletteItem>,
     /// Active `(HostId, root_dir)` workspace key expected by this open palette, if any.
     file_target_key: Option<(HostId, String)>,
-    /// Human-readable active workspace indicator shown in the palette footer (for example `"mini · code-buddy"`).
+    /// Human-readable active workspace indicator shown in the palette footer (for example `"devbox · code-buddy"`).
     file_target_label: Option<String>,
     /// `true` while an off-thread local or remote workspace file scan is still running.
     files_loading: bool,
@@ -770,8 +770,8 @@ mod tests {
         let mut state = CommandPaletteState::new(
             static_items,
             Vec::new(),
-            Some((HostId::new("mbp"), "/repo".into())),
-            Some("mbp · repo".into()),
+            Some((HostId::new("local"), "/repo".into())),
+            Some("local · repo".into()),
             true,
             false,
         );
@@ -785,12 +785,12 @@ mod tests {
             id: "file:a".into(),
             category: PaletteCategory::File,
             title: "src/lib.rs".into(),
-            subtitle: "mbp · repo".into(),
+            subtitle: "local · repo".into(),
             keywords: String::new(),
             shortcut: None,
             default_priority: 0,
             kind: PaletteItemKind::File {
-                host_id: HostId::new("mbp"),
+                host_id: HostId::new("local"),
                 root_dir: "/repo".into(),
                 relative_path: "src/lib.rs".into(),
                 is_remote: false,

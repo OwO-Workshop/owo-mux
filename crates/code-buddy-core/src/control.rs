@@ -1279,7 +1279,7 @@ pub enum ControlCommand {
         window: ScreenshotWindow,
         /// When `true` and targeting `Settings` while closed, opens Settings before capturing.
         open: bool,
-        /// Optional explicit output PNG path (defaults under `/Volumes/Tabletop/.tmp/code-buddy-screenshots/` when mounted).
+        /// Optional explicit output PNG path (defaults under `~/Library/Caches/code-buddy/screenshots/`).
         output: Option<String>,
     },
     /// Lists all 5 built-in Panel slots and any registered WASM Panels with visibility metadata.
@@ -5677,7 +5677,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "host_id",
                         SchemaType::Scalar("string"),
-                        "Optional Host id filter (e.g. mbp, mini)",
+                        "Optional Host id filter (e.g. local, devbox)",
                     ),
                     (
                         "status",
@@ -5895,7 +5895,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                 &[(
                     "host_id",
                     SchemaType::Scalar("string"),
-                    "Registered Host id (e.g. mbp, mini)",
+                    "Registered Host id (e.g. local, devbox)",
                 )],
                 &["host_id"],
             ),
@@ -6278,7 +6278,7 @@ pub struct SimControlServer {
 
 #[cfg(any(test, feature = "sim"))]
 impl SimControlServer {
-    /// Creates a `SimControlServer` initialized with local Host `mbp` and one active shell Session.
+    /// Creates a `SimControlServer` initialized with local Host `local` and one active shell Session.
     pub fn new_with_local_session() -> Result<Self, CoreError> {
         let size = TerminalSize::new(
             SIM_TERMINAL_COLS,
@@ -6286,7 +6286,10 @@ impl SimControlServer {
             SIM_CELL_WIDTH_PX,
             SIM_CELL_HEIGHT_PX,
         )?;
-        let local_host = Host::local(HostId::new("mbp"), "MacBook Pro");
+        let local_host = Host::local(
+            HostId::new(crate::host_config::DEFAULT_LOCAL_HOST_ID),
+            crate::host_config::DEFAULT_LOCAL_HOST_LABEL,
+        );
         let mut runtime = CockpitRuntime::new(
             local_host,
             SimSessionBackend::new(),
@@ -6941,7 +6944,7 @@ impl ControlServer for SimControlServer {
                 };
                 let resolved_path = output.unwrap_or_else(|| {
                     format!(
-                        "/Volumes/Tabletop/.tmp/code-buddy-screenshots/code-buddy-{}-sim.png",
+                        "/home/user/Library/Caches/code-buddy/screenshots/code-buddy-{}-sim.png",
                         window.as_str()
                     )
                 });
@@ -7398,7 +7401,8 @@ impl ControlServer for SimControlServer {
                 args,
                 activate,
             } => {
-                let target_host = host_id.unwrap_or_else(|| HostId::new("mbp"));
+                let target_host = host_id
+                    .unwrap_or_else(|| HostId::new(crate::host_config::DEFAULT_LOCAL_HOST_ID));
                 let session_title = title.unwrap_or_else(|| format!("{target_host} session"));
                 let effective_args = match program.as_deref() {
                     Some(cmd) => crate::tickets::apply_skip_permissions_flag(

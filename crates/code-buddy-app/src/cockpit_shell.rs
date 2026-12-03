@@ -10227,7 +10227,7 @@ mod tests {
     fn build_sim_runtime() -> Result<SimRuntime, CoreError> {
         let initial_size = TerminalSize::new(80, 24, 8, 16)?;
         Ok(CockpitRuntime::new(
-            Host::local(HostId::new("mbp"), "MacBook Pro"),
+            Host::local(HostId::new("local"), "Local"),
             SimSessionBackend::new(),
             initial_size,
             |size| Ok(SimTerminalBackend::new(size)),
@@ -10534,13 +10534,13 @@ mod tests {
 
     #[test]
     fn sort_discovered_panes_and_titles_preserve_persisted_order_and_clean_local_names() {
-        let mbp = HostId::new("mbp");
-        let mini = HostId::new("mini");
+        let local = HostId::new("local");
+        let devbox = HostId::new("devbox");
         let persisted = vec![
             (
                 2usize,
                 PersistedSession {
-                    host_id: mbp.clone(),
+                    host_id: local.clone(),
                     title: "Frontend".into(),
                     working_directory: None,
                     linked_ticket_id: None,
@@ -10554,7 +10554,7 @@ mod tests {
             (
                 0usize,
                 PersistedSession {
-                    host_id: mbp.clone(),
+                    host_id: local.clone(),
                     title: "Backend".into(),
                     working_directory: None,
                     linked_ticket_id: None,
@@ -10588,9 +10588,9 @@ mod tests {
         };
 
         let mut discovered = vec![
-            make_pane(&mbp, "code-buddy-local", "zsh", "%0"),
-            make_pane(&mbp, "code-buddy-local", "zsh", "%9"),
-            make_pane(&mbp, "code-buddy-local", "zsh", "%5"),
+            make_pane(&local, "code-buddy-local", "zsh", "%0"),
+            make_pane(&local, "code-buddy-local", "zsh", "%9"),
+            make_pane(&local, "code-buddy-local", "zsh", "%5"),
         ];
         sort_discovered_panes_by_persisted_order(&mut discovered, &persisted);
         let ordered_ids: Vec<&str> = discovered
@@ -10600,16 +10600,16 @@ mod tests {
         assert_eq!(ordered_ids, vec!["%5", "%0", "%9"]);
 
         assert_eq!(
-            resolve_adopted_pane_title(&discovered[0], &mbp, Some(&persisted[1].1)),
+            resolve_adopted_pane_title(&discovered[0], &local, Some(&persisted[1].1)),
             "Backend"
         );
         assert_eq!(
-            resolve_adopted_pane_title(&discovered[2], &mbp, None),
+            resolve_adopted_pane_title(&discovered[2], &local, None),
             "zsh"
         );
-        let remote_pane = make_pane(&mini, "work", "claude", "%3");
+        let remote_pane = make_pane(&devbox, "work", "claude", "%3");
         assert_eq!(
-            resolve_adopted_pane_title(&remote_pane, &mbp, None),
+            resolve_adopted_pane_title(&remote_pane, &local, None),
             "work:claude"
         );
     }
@@ -10660,20 +10660,20 @@ mod tests {
 
     #[test]
     fn are_all_tmux_hosts_synced_requires_every_configured_tmux_host() -> Result<(), CoreError> {
-        let mbp = HostId::new("mbp");
-        let mini = HostId::new("mini");
+        let local = HostId::new("local");
+        let devbox = HostId::new("devbox");
 
         let empty_adopted = HashSet::new();
         assert!(are_all_tmux_hosts_synced(&[], &empty_adopted));
 
-        let configured = vec![mbp.clone(), mini.clone()];
+        let configured = vec![local.clone(), devbox.clone()];
         assert!(!are_all_tmux_hosts_synced(&configured, &empty_adopted));
 
         let mut partial = HashSet::new();
-        partial.insert(mbp.clone());
+        partial.insert(local.clone());
         assert!(!are_all_tmux_hosts_synced(&configured, &partial));
 
-        partial.insert(mini.clone());
+        partial.insert(devbox.clone());
         assert!(are_all_tmux_hosts_synced(&configured, &partial));
 
         struct IdleTmuxTransport;
@@ -10686,12 +10686,12 @@ mod tests {
         }
 
         let pty_only = MultiHostSessionBackend::new(
-            mbp.clone(),
+            local.clone(),
             crate::local_pty::LocalPtySessionBackend::new(),
         );
         assert!(pty_only.configured_tmux_host_ids().is_empty());
 
-        let local_cfg = code_buddy_core::LocalHostConfig::new(mbp.clone(), "MacBook Pro")
+        let local_cfg = code_buddy_core::LocalHostConfig::new(local.clone(), "Local")
             .map_err(CoreError::from)?;
         let local_tmux = RemoteTmuxSessionBackend::with_local_transport(
             &local_cfg,
@@ -10699,8 +10699,9 @@ mod tests {
             Duration::from_secs(30),
             Duration::from_secs(30),
         )?;
-        let remote_cfg = code_buddy_core::RemoteHostConfig::new(mini.clone(), "Mac Mini", "mini")
-            .map_err(CoreError::from)?;
+        let remote_cfg =
+            code_buddy_core::RemoteHostConfig::new(devbox.clone(), "Dev Box", "devbox")
+                .map_err(CoreError::from)?;
         let remote_tmux = RemoteTmuxSessionBackend::with_transport(
             remote_cfg,
             IdleTmuxTransport,
@@ -10708,11 +10709,11 @@ mod tests {
             Duration::from_secs(30),
         )?;
         let mut with_both = MultiHostSessionBackend::with_local_backend(
-            mbp.clone(),
+            local.clone(),
             LocalSessionBackend::Tmux(local_tmux),
         );
-        with_both.add_remote_host(mini.clone(), remote_tmux);
-        assert_eq!(with_both.configured_tmux_host_ids(), vec![mbp, mini]);
+        with_both.add_remote_host(devbox.clone(), remote_tmux);
+        assert_eq!(with_both.configured_tmux_host_ids(), vec![local, devbox]);
         Ok(())
     }
 
@@ -10735,7 +10736,7 @@ mod tests {
             }
         }
 
-        let local_cfg = code_buddy_core::LocalHostConfig::new(HostId::new("mbp"), "MacBook Pro")
+        let local_cfg = code_buddy_core::LocalHostConfig::new(HostId::new("local"), "Local")
             .map_err(CoreError::from)?;
         let local_tmux = RemoteTmuxSessionBackend::with_local_transport(
             &local_cfg,
@@ -10765,7 +10766,7 @@ mod tests {
         let saved_state = code_buddy_core::PersistedSessionsState {
             sessions: vec![
                 PersistedSession {
-                    host_id: HostId::new("mbp"),
+                    host_id: HostId::new("local"),
                     title: "zsh #4".into(),
                     working_directory: Some("/tmp".into()),
                     linked_ticket_id: None,
@@ -10776,7 +10777,7 @@ mod tests {
                     tmux_pane_id: Some("%0".into()),
                 },
                 PersistedSession {
-                    host_id: HostId::new("mbp"),
+                    host_id: HostId::new("local"),
                     title: "Legacy PTY".into(),
                     working_directory: Some("/tmp".into()),
                     linked_ticket_id: None,
@@ -10816,7 +10817,7 @@ mod tests {
         assert_eq!(pending[0].1.tmux_pane_id.as_deref(), Some("%0"));
         assert_eq!(pending[1].0, 1);
         assert_eq!(pending[1].1.tmux_pane_id, None);
-        let legacy = take_first_legacy_local_persisted(&mut pending, &HostId::new("mbp"));
+        let legacy = take_first_legacy_local_persisted(&mut pending, &HostId::new("local"));
         assert_eq!(
             legacy
                 .as_ref()
@@ -11132,10 +11133,10 @@ mod tests {
     #[test]
     fn build_file_palette_items_projects_host_metadata_and_root_paths() {
         let target = FileIndexTarget {
-            host_id: HostId::new("mini"),
-            root_dir: "/Volumes/Tabletop/Office/code-buddy".into(),
+            host_id: HostId::new("devbox"),
+            root_dir: "/workspace/code-buddy".into(),
             remote_ssh: Some(RemoteFileIndexTarget {
-                ssh_alias: "mini".into(),
+                ssh_alias: "devbox".into(),
                 host_config: None,
             }),
         };
@@ -11143,18 +11144,21 @@ mod tests {
             files: vec!["crates/code-buddy-core/src/palette.rs".into()],
             truncated: false,
         };
-        assert_eq!(format_workspace_target_label(&target), "mini · code-buddy");
+        assert_eq!(
+            format_workspace_target_label(&target),
+            "devbox · code-buddy"
+        );
 
         let items = build_file_palette_items(&target, &index);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].category, PaletteCategory::File);
         assert_eq!(items[0].title, "crates/code-buddy-core/src/palette.rs");
-        assert_eq!(items[0].subtitle, "mini · code-buddy");
+        assert_eq!(items[0].subtitle, "devbox · code-buddy");
         assert_eq!(
             items[0].kind,
             PaletteItemKind::File {
-                host_id: HostId::new("mini"),
-                root_dir: "/Volumes/Tabletop/Office/code-buddy".into(),
+                host_id: HostId::new("devbox"),
+                root_dir: "/workspace/code-buddy".into(),
                 relative_path: "crates/code-buddy-core/src/palette.rs".into(),
                 is_remote: true,
             }
@@ -11447,33 +11451,30 @@ mod tests {
     #[test]
     fn command_palette_session_meta_omits_needs_input_text_and_keeps_other_statuses() {
         let (attn_sub, attn_kw) = format_command_palette_session_meta(
-            "mini",
+            "devbox",
             SessionStatus::NeedsAttention,
-            Some("/Users/mini/code-buddy"),
+            Some("/home/devbox/code-buddy"),
         );
-        assert_eq!(attn_sub, "mini · /Users/mini/code-buddy");
+        assert_eq!(attn_sub, "devbox · /home/devbox/code-buddy");
         assert!(!attn_sub.to_ascii_lowercase().contains("needs input"));
         assert!(!attn_kw.to_ascii_lowercase().contains("needs input"));
 
         let (attn_no_cwd, _) =
-            format_command_palette_session_meta("mbp", SessionStatus::NeedsAttention, None);
-        assert_eq!(attn_no_cwd, "mbp");
+            format_command_palette_session_meta("local", SessionStatus::NeedsAttention, None);
+        assert_eq!(attn_no_cwd, "local");
 
         let (running_sub, running_kw) = format_command_palette_session_meta(
-            "mbp",
+            "local",
             SessionStatus::Running,
-            Some("/Volumes/Tabletop/Office/code-buddy"),
+            Some("/workspace/code-buddy"),
         );
-        assert_eq!(
-            running_sub,
-            "mbp · working · /Volumes/Tabletop/Office/code-buddy"
-        );
-        assert_eq!(running_kw, "session mbp working");
+        assert_eq!(running_sub, "local · working · /workspace/code-buddy");
+        assert_eq!(running_kw, "session local working");
 
         let (error_sub, error_kw) =
-            format_command_palette_session_meta("mini", SessionStatus::Error, None);
-        assert_eq!(error_sub, "mini · error");
-        assert_eq!(error_kw, "session mini error");
+            format_command_palette_session_meta("devbox", SessionStatus::Error, None);
+        assert_eq!(error_sub, "devbox · error");
+        assert_eq!(error_kw, "session devbox error");
     }
 
     #[test]
@@ -11596,10 +11597,10 @@ mod tests {
     #[test]
     fn apply_icon_pack_to_all_state_clears_pinned_custom_and_pending_overrides_and_preserves_notes()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
-        let s1 = controller.create_session(&HostId::new("mbp"), "one".into(), None)?;
-        let s2 = controller.create_session(&HostId::new("mbp"), "two".into(), None)?;
-        let s3 = controller.create_session(&HostId::new("mbp"), "three".into(), None)?;
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let s1 = controller.create_session(&HostId::new("local"), "one".into(), None)?;
+        let s2 = controller.create_session(&HostId::new("local"), "two".into(), None)?;
+        let s3 = controller.create_session(&HostId::new("local"), "three".into(), None)?;
 
         let mut buddies = code_buddy_core::BuddyStateController::new();
         buddies.set_species_override(s1, code_buddy_core::BuddySpecies::Diamond);
@@ -11619,7 +11620,7 @@ mod tests {
         let mut pending_remote = vec![(
             0usize,
             PersistedSession {
-                host_id: HostId::new("mini"),
+                host_id: HostId::new("devbox"),
                 title: "Remote".into(),
                 working_directory: None,
                 linked_ticket_id: None,
@@ -11830,12 +11831,12 @@ mod tests {
 
     #[test]
     fn take_matching_indexed_persisted_remote_preserves_saved_slot_index() {
-        let mini = HostId::new("mini");
+        let devbox = HostId::new("devbox");
         let mut pending = vec![
             (
                 0usize,
                 PersistedSession {
-                    host_id: mini.clone(),
+                    host_id: devbox.clone(),
                     title: "Top".into(),
                     working_directory: None,
                     linked_ticket_id: None,
@@ -11849,7 +11850,7 @@ mod tests {
             (
                 3usize,
                 PersistedSession {
-                    host_id: mini.clone(),
+                    host_id: devbox.clone(),
                     title: "Bottom".into(),
                     working_directory: None,
                     linked_ticket_id: None,
@@ -11862,7 +11863,7 @@ mod tests {
             ),
         ];
 
-        let matched = take_matching_indexed_persisted_remote(&mut pending, &mini, "%4");
+        let matched = take_matching_indexed_persisted_remote(&mut pending, &devbox, "%4");
         assert_eq!(
             matched
                 .as_ref()
@@ -11872,7 +11873,7 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].0, 0);
         assert_eq!(
-            take_matching_indexed_persisted_remote(&mut pending, &mini, "%4"),
+            take_matching_indexed_persisted_remote(&mut pending, &devbox, "%4"),
             None
         );
     }
