@@ -4,6 +4,10 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use crate::assets::{
+    AmbientEventKind, AmbientGradientStop, AmbientLayerKind, AmbientParticleMotion,
+    CustomAmbientSpec, validate_custom_ambient_id,
+};
 use crate::json::{JsonValue, parse_json};
 use crate::session_persistence::write_text_file_atomic;
 
@@ -170,18 +174,30 @@ impl AmbientPreset {
 }
 
 /// Pure-Rust visibility and preset selection state for the top-middle ambient visualization sliver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AmbientSliverState {
     /// Whether the top-middle ambient sliver is currently visible (defaults `false` for zero startup WebKit cost).
     visible: bool,
-    /// Currently selected slow ambient preset persisted across restarts.
+    /// Currently selected built-in slow ambient preset persisted across restarts (also serves as fallback if a custom ambient is deleted).
     preset: AmbientPreset,
+    /// Optional active saved custom ambient slug persisted in `ambient.json`, overriding `preset` while present in `AssetRegistry`.
+    custom_ambient_id: Option<String>,
 }
 
 impl AmbientSliverState {
-    /// Constructs an `AmbientSliverState` with explicit visibility and preset.
+    /// Constructs an `AmbientSliverState` with explicit visibility and built-in preset.
     pub const fn new(visible: bool, preset: AmbientPreset) -> Self {
-        Self { visible, preset }
+        Self {
+            visible,
+            preset,
+            custom_ambient_id: None,
+        }
+    }
+
+    /// Attaches an optional saved custom ambient slug to `self` for fluent builder chaining.
+    pub fn with_custom_ambient_id(mut self, custom_ambient_id: Option<String>) -> Self {
+        self.custom_ambient_id = custom_ambient_id;
+        self
     }
 
     /// Returns `true` when the top-middle ambient sliver is shown.
@@ -189,9 +205,14 @@ impl AmbientSliverState {
         self.visible
     }
 
-    /// Returns the currently selected ambient visualization preset.
+    /// Returns the currently selected built-in ambient visualization preset.
     pub const fn preset(&self) -> AmbientPreset {
         self.preset
+    }
+
+    /// Returns the active saved custom ambient slug, or `None` when a built-in preset is active.
+    pub fn custom_ambient_id(&self) -> Option<&str> {
+        self.custom_ambient_id.as_deref()
     }
 
     /// Toggles sliver visibility and returns the new visibility state.
@@ -205,20 +226,28 @@ impl AmbientSliverState {
         self.visible = visible;
     }
 
-    /// Selects a specific ambient visualization preset.
+    /// Selects a specific built-in ambient visualization preset and clears any custom ambient override.
     pub fn set_preset(&mut self, preset: AmbientPreset) {
         self.preset = preset;
+        self.custom_ambient_id = None;
     }
 
-    /// Advances to the next preset and returns it.
+    /// Selects or clears a saved custom ambient slug (`None` reverts to the built-in `preset`).
+    pub fn set_custom_ambient_id(&mut self, custom_ambient_id: Option<String>) {
+        self.custom_ambient_id = custom_ambient_id;
+    }
+
+    /// Advances to the next built-in preset and returns it.
     pub fn next_preset(&mut self) -> AmbientPreset {
         self.preset = self.preset.next();
+        self.custom_ambient_id = None;
         self.preset
     }
 
-    /// Steps back to the previous preset and returns it.
+    /// Steps back to the previous built-in preset and returns it.
     pub fn prev_preset(&mut self) -> AmbientPreset {
         self.preset = self.preset.prev();
+        self.custom_ambient_id = None;
         self.preset
     }
 
@@ -287,6 +316,12 @@ pub fn serialize_ambient_state(state: &AmbientSliverState) -> String {
         "preset".into(),
         JsonValue::String(state.preset().slug().to_string()),
     );
+    if let Some(custom_id) = state.custom_ambient_id() {
+        root.insert(
+            "custom_ambient_id".into(),
+            JsonValue::String(custom_id.to_string()),
+        );
+    }
     let mut serialized = JsonValue::Object(root).to_json_string();
     serialized.push('\n');
     serialized
@@ -331,7 +366,20 @@ pub fn parse_ambient_state(input: &str) -> Result<AmbientSliverState, AmbientPer
         AmbientPersistenceError::Parse(format!("unknown ambient preset `{preset_slug}`"))
     })?;
 
-    Ok(AmbientSliverState::new(visible, preset))
+    let custom_ambient_id = match root.get("custom_ambient_id") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(raw)) => Some(
+            validate_custom_ambient_id(raw)
+                .map_err(|err| AmbientPersistenceError::Parse(err.to_string()))?,
+        ),
+        Some(_) => {
+            return Err(AmbientPersistenceError::Parse(
+                "`custom_ambient_id` must be a string or null".into(),
+            ));
+        }
+    };
+
+    Ok(AmbientSliverState::new(visible, preset).with_custom_ambient_id(custom_ambient_id))
 }
 
 /// Loads and parses `ambient.json`, returning `Ok(None)` when the file does not exist (`PROG-074`).
@@ -3113,6 +3161,409 @@ fn synthesize_space_row(
             row.b[x] = rgb.2;
         }
     }
+}
+
+/// Converts a 24-bit `0xRRGGBB` color integer into normalized `(r, g, b)` floats in `[0.0, 1.0]`.
+#[inline]
+fn rgb_u32_to_f32(rgb: u32) -> (f32, f32, f32) {
+    let r = ((rgb >> 16) & 0xFF) as f32 / MAX_CHANNEL_F32;
+    let g = ((rgb >> 8) & 0xFF) as f32 / MAX_CHANNEL_F32;
+    let b = (rgb & 0xFF) as f32 / MAX_CHANNEL_F32;
+    (r, g, b)
+}
+
+/// Deterministic splitmix64 step returning a unit float in `[0.0, 1.0)` for custom ambient particle layout.
+#[inline]
+fn deterministic_unit_f32(seed: u64, salt: u64) -> f32 {
+    let mut z = seed
+        .wrapping_add(salt.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let mantissa = (z >> 40) as u32;
+    (mantissa as f32) / 16_777_216.0
+}
+
+/// Evaluates the sorted vertical background gradient stops at normalized vertical coordinate `v`.
+#[inline]
+fn eval_custom_gradient(stops: &[AmbientGradientStop], v: f32) -> (f32, f32, f32) {
+    let Some(first) = stops.first() else {
+        return (0.04, 0.06, 0.11);
+    };
+    if stops.len() == 1 || v <= first.pos {
+        return rgb_u32_to_f32(first.color);
+    }
+    for window in stops.windows(2) {
+        let a = window[0];
+        let b = window[1];
+        if v <= b.pos {
+            let span = (b.pos - a.pos).max(f32::EPSILON);
+            let t = ((v - a.pos) / span).clamp(0.0, 1.0);
+            return lerp_rgb(rgb_u32_to_f32(a.color), rgb_u32_to_f32(b.color), t);
+        }
+    }
+    stops
+        .last()
+        .map_or((0.04, 0.06, 0.11), |stop| rgb_u32_to_f32(stop.color))
+}
+
+/// Evaluates one pixel of a declarative `CustomAmbientSpec` at normalized `(u, v)` and `phase_ms`.
+fn eval_custom_ambient_rgb(
+    spec: &CustomAmbientSpec,
+    u: f32,
+    v: f32,
+    aspect: f32,
+    phase_ms: u64,
+) -> (f32, f32, f32) {
+    let wrapped_ms = phase_ms % PHASE_WRAP_MS;
+    let secs = (wrapped_ms as f32) * MS_TO_SECS * spec.speed;
+    let t = (wrapped_ms as f32) * AMBIENT_PHASE_SPEED * spec.speed;
+    let ax = u * aspect;
+    let mut rgb = eval_custom_gradient(&spec.gradient, v);
+
+    for layer in &spec.layers {
+        let color = rgb_u32_to_f32(layer.color);
+        let energy = match layer.kind {
+            AmbientLayerKind::Wave => {
+                let wave_y = layer.y_center
+                    + layer.amplitude * fast_sin(u * layer.frequency + t * layer.speed + layer.phase)
+                    + 0.45
+                        * layer.amplitude
+                        * fast_cos(u * (layer.frequency * 1.7) - t * (layer.speed * 0.65) + layer.phase);
+                let dy = v - wave_y;
+                let glow = 1.0 / (1.0 + layer.sharpness * dy * dy);
+                glow * layer.opacity
+            }
+            AmbientLayerKind::Nebula => {
+                let n1 = fast_sin(ax * (layer.frequency * 0.45) + t * layer.speed + layer.phase);
+                let n2 = fast_cos(
+                    v * (layer.frequency * 1.3) - t * (layer.speed * 0.7)
+                        + 0.7 * fast_sin(ax * 0.35 + layer.phase),
+                );
+                let cloud = (0.5 + 0.25 * (n1 + n2)).clamp(0.0, 1.0);
+                let band = 1.0 - smoothstep(0.0, 0.85, (v - layer.y_center).abs());
+                cloud * cloud * (0.35 + 0.65 * band) * layer.opacity
+            }
+            AmbientLayerKind::Caustic => {
+                let c1 = fast_sin(ax * layer.frequency + secs * layer.speed + layer.phase);
+                let c2 = fast_cos(
+                    ax * (layer.frequency * 0.72) - v * 4.2 - secs * (layer.speed * 0.8) + layer.phase,
+                );
+                let shimmer = ((0.5 + 0.5 * c1 * c2).max(0.0)).powf(layer.sharpness.clamp(1.0, 6.0));
+                let depth_fade = (1.0 - v * (0.75 - 0.35 * layer.y_center)).clamp(0.15, 1.0);
+                shimmer * depth_fade * layer.opacity
+            }
+        };
+        rgb = add_rgb(rgb, color, energy);
+    }
+
+    for (group_idx, group) in spec.particles.iter().enumerate() {
+        let color = rgb_u32_to_f32(group.color);
+        let dir = if group.direction < 0.0 { -1.0 } else { 1.0 };
+        let wrap_margin = group.size * 2.5 + 0.15;
+        let span_x = aspect + wrap_margin * 2.0;
+
+        for idx in 0..group.count {
+            let salt = ((group_idx as u64) << 16) ^ (idx as u64);
+            let r0 = deterministic_unit_f32(group.seed, salt.wrapping_mul(3).wrapping_add(1));
+            let r1 = deterministic_unit_f32(group.seed, salt.wrapping_mul(3).wrapping_add(2));
+            let r2 = deterministic_unit_f32(group.seed, salt.wrapping_mul(3).wrapping_add(3));
+            let size = group.size * (0.7 + 0.6 * r2);
+
+            match group.motion {
+                AmbientParticleMotion::Drift => {
+                    let cx = wrap_positive(
+                        r0 * span_x + dir * secs * group.speed * (0.6 + 0.8 * r2),
+                        span_x,
+                    ) - wrap_margin;
+                    let cy = 0.12 + 0.76 * r1 + 0.04 * fast_sin(secs * 0.7 + r0 * TAU);
+                    let dx = ax - cx;
+                    let dy = v - cy;
+                    let d2 = dx * dx + dy * dy;
+                    let cutoff = size * 2.5;
+                    if d2 < cutoff * cutoff {
+                        let norm = d2 / (size * size).max(1e-5);
+                        let twinkle = 0.65 + 0.35 * fast_sin(secs * (1.8 + r1 * 2.5) + r0 * TAU);
+                        let glow = 1.0 / (1.0 + 3.6 * norm);
+                        let core = 1.0 - smoothstep(0.0, 0.8, norm);
+                        rgb = add_rgb(rgb, color, (0.45 * glow + 0.65 * core) * twinkle * group.opacity);
+                    }
+                }
+                AmbientParticleMotion::Swim => {
+                    let cx = wrap_positive(
+                        r0 * span_x + dir * secs * group.speed * (0.75 + 0.5 * r2),
+                        span_x,
+                    ) - wrap_margin;
+                    let cy = 0.18 + 0.64 * r1 + 0.06 * fast_sin(secs * 1.4 + r0 * TAU);
+                    let rx = size * 1.85;
+                    let ry = size * 0.85;
+                    let dx = (ax - cx) * dir;
+                    let dy = v - cy;
+                    if dx.abs() < rx * 2.2 && dy.abs() < ry * 1.8 {
+                        let body = (dx / rx) * (dx / rx) + (dy / ry) * (dy / ry);
+                        if body < 1.15 {
+                            let mask = 1.0 - smoothstep(0.7, 1.15, body);
+                            rgb = lerp_rgb(rgb, color, mask * group.opacity.min(1.0));
+                        } else if dx < -rx * 0.65 && dx > -rx * 1.75 {
+                            let wag = 0.18 * ry * fast_sin(secs * 7.0 + r0 * TAU);
+                            let tail_t = ((-dx) - rx * 0.65) / (rx * 1.1);
+                            let tail_half = ry * (0.25 + 0.75 * tail_t);
+                            if (dy - wag).abs() < tail_half {
+                                let mask = 1.0 - smoothstep(tail_half * 0.4, tail_half, (dy - wag).abs());
+                                rgb = lerp_rgb(rgb, color, mask * group.opacity.min(1.0) * 0.85);
+                            }
+                        }
+                    }
+                }
+                AmbientParticleMotion::Float => {
+                    let base_x = (0.06 + 0.88 * r0) * aspect;
+                    let cy = 1.12 - wrap_positive(r1 + secs * group.speed * (0.22 + 0.25 * r2), 1.24);
+                    let cx = base_x + 0.08 * fast_sin(secs * 1.5 + r0 * TAU + cy * 4.0);
+                    let dx = ax - cx;
+                    let dy = v - cy;
+                    let d2 = dx * dx + dy * dy;
+                    let cutoff = size * 1.6;
+                    if d2 < cutoff * cutoff {
+                        let dist = d2.sqrt();
+                        let rim = smoothstep(size * 0.55, size * 0.95, dist)
+                            * (1.0 - smoothstep(size * 0.95, size * 1.35, dist));
+                        let fill = (1.0 - smoothstep(0.0, size * 1.0, dist)) * 0.28;
+                        rgb = add_rgb(rgb, color, (rim + fill) * group.opacity);
+                    }
+                }
+            }
+        }
+    }
+
+    for (event_idx, event) in spec.events.iter().enumerate() {
+        let shifted = phase_ms.wrapping_add(event.period_ms.saturating_sub(event.offset_ms % event.period_ms));
+        let cycle_index = shifted / event.period_ms;
+        let cycle_ms = shifted % event.period_ms;
+        if cycle_ms >= event.duration_ms {
+            continue;
+        }
+        let progress = (cycle_ms as f32) / (event.duration_ms as f32);
+        let fade = smoothstep(0.0, 0.15, progress) * (1.0 - smoothstep(0.75, 1.0, progress));
+        if fade <= 0.005 {
+            continue;
+        }
+        let color = rgb_u32_to_f32(event.color);
+        let anchor_rand = deterministic_unit_f32(cycle_index, (event_idx as u64).wrapping_add(11));
+
+        match event.kind {
+            AmbientEventKind::Streak => {
+                let start_x = (0.08 + 0.52 * anchor_rand) * aspect;
+                let travel_x = 0.42 * aspect;
+                let head_x = start_x + travel_x * progress;
+                let head_y = 0.14 + 0.62 * progress;
+                let dir_len = (travel_x * travel_x + 0.62 * 0.62).sqrt();
+                let dir_x = travel_x / dir_len;
+                let dir_y = 0.62 / dir_len;
+                let rel_x = ax - head_x;
+                let rel_y = v - head_y;
+                let along = -(rel_x * dir_x + rel_y * dir_y);
+                let perp = (-rel_x * dir_y + rel_y * dir_x).abs();
+                let head_d2 = rel_x * rel_x + rel_y * rel_y;
+                let head_cutoff = event.size * 3.5;
+                if head_d2 < head_cutoff * head_cutoff {
+                    let head_glow = 1.0 / (1.0 + 220.0 * head_d2);
+                    rgb = add_rgb(rgb, (1.0, 0.99, 0.97), head_glow * 1.2 * event.intensity * fade);
+                }
+                let tail_len = 0.85 + 0.45 * anchor_rand;
+                if along >= 0.0 && along <= tail_len {
+                    let tail_t = 1.0 - along / tail_len;
+                    let width_at_t = event.size * (0.4 + 1.4 * tail_t);
+                    if perp < width_at_t * 2.2 {
+                        let radial = 1.0 - smoothstep(0.0, width_at_t * 2.2, perp);
+                        rgb = add_rgb(rgb, color, radial * tail_t * tail_t * event.intensity * fade);
+                    }
+                }
+            }
+            AmbientEventKind::Burst => {
+                let vent_x = (0.15 + 0.70 * anchor_rand) * aspect;
+                for sub in 0..5usize {
+                    let sub_delay = (sub as f32) * 0.08;
+                    let local_p = ((progress - sub_delay) / (1.0 - sub_delay)).clamp(0.0, 1.0);
+                    if local_p <= 0.0 {
+                        continue;
+                    }
+                    let spread = ((sub as f32) - 2.0) * 0.14;
+                    let bx = vent_x + spread * local_p + 0.04 * fast_sin(local_p * TAU + sub as f32);
+                    let by = 0.92 - 0.82 * local_p;
+                    let dx = ax - bx;
+                    let dy = v - by;
+                    let d2 = dx * dx + dy * dy;
+                    let r = event.size * (0.75 + 0.35 * (1.0 - local_p));
+                    if d2 < r * r * 4.0 {
+                        let norm = d2 / (r * r).max(1e-5);
+                        let glow = 1.0 / (1.0 + 3.2 * norm);
+                        rgb = add_rgb(rgb, color, glow * event.intensity * fade);
+                    }
+                }
+            }
+        }
+    }
+
+    rgb
+}
+
+/// Synthesizes one horizontal float RGB row for a declarative `CustomAmbientSpec`.
+fn synthesize_custom_ambient_row(
+    spec: &CustomAmbientSpec,
+    v: f32,
+    width: usize,
+    aspect: f32,
+    phase_ms: u64,
+    row: &mut RgbRow,
+) {
+    let inv_w = 1.0 / (width as f32);
+    for x in 0..width {
+        let u = (x as f32 + 0.5) * inv_w;
+        let (r, g, b) = eval_custom_ambient_rgb(spec, u, v, aspect, phase_ms);
+        row.r[x] = r;
+        row.g[x] = g;
+        row.b[x] = b;
+    }
+}
+
+/// Renders one RGBA8 pixel for a declarative `CustomAmbientSpec` at `(x, y)` inside a `width x height` frame.
+pub fn render_custom_ambient_pixel(
+    spec: &CustomAmbientSpec,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    phase_ms: u64,
+) -> [u8; 4] {
+    if width == 0 || height == 0 {
+        return FALLBACK_PIXEL_RGBA;
+    }
+    let u = (x as f32 + 0.5) / (width as f32);
+    let v = (y as f32 + 0.5) / (height as f32);
+    let aspect = (width as f32) / (height as f32);
+    let (r, g, b) = eval_custom_ambient_rgb(spec, u, v, aspect, phase_ms);
+    [
+        channel_to_u8(r),
+        channel_to_u8(g),
+        channel_to_u8(b),
+        OPAQUE_ALPHA,
+    ]
+}
+
+/// Shared packed RGBA8/BGRA8 renderer for a declarative `CustomAmbientSpec`, reusing NEON row packing (`RULE-027`).
+fn render_custom_ambient_frame_packed(
+    spec: &CustomAmbientSpec,
+    width: usize,
+    height: usize,
+    phase_ms: u64,
+    out_pixels: &mut [u8],
+    bgra: bool,
+) -> Option<usize> {
+    if width == 0 || height == 0 || width > MAX_AMBIENT_WIDTH || height > MAX_AMBIENT_HEIGHT {
+        return None;
+    }
+    let pixel_count = width.checked_mul(height)?;
+    let byte_count = pixel_count.checked_mul(BYTES_PER_PIXEL)?;
+    if out_pixels.len() < byte_count {
+        return None;
+    }
+    let use_neon = cfg!(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ));
+    let mut row = RgbRow::zeroed();
+    let row_bytes = width * BYTES_PER_PIXEL;
+    let height_f32 = height as f32;
+    let aspect = (width as f32) / height_f32;
+    for y in 0..height {
+        let v = (y as f32 + 0.5) / height_f32;
+        synthesize_custom_ambient_row(spec, v, width, aspect, phase_ms, &mut row);
+        let row_out = &mut out_pixels[y * row_bytes..(y + 1) * row_bytes];
+        pack_rgb_row_u8(&row, width, row_out, bgra, use_neon);
+    }
+    Some(byte_count)
+}
+
+/// Renders a complete RGBA8 frame for a declarative `CustomAmbientSpec`, returning bytes written or `None` if invalid.
+pub fn render_custom_ambient_frame(
+    spec: &CustomAmbientSpec,
+    width: usize,
+    height: usize,
+    phase_ms: u64,
+    out_rgba: &mut [u8],
+) -> Option<usize> {
+    render_custom_ambient_frame_packed(spec, width, height, phase_ms, out_rgba, false)
+}
+
+/// Renders a complete BGRA8 frame for a declarative `CustomAmbientSpec`, returning bytes written or `None` if invalid.
+pub fn render_custom_ambient_frame_bgra(
+    spec: &CustomAmbientSpec,
+    width: usize,
+    height: usize,
+    phase_ms: u64,
+    out_bgra: &mut [u8],
+) -> Option<usize> {
+    render_custom_ambient_frame_packed(spec, width, height, phase_ms, out_bgra, true)
+}
+
+/// Renders a full-range `4:2:0` bi-planar NV12 (`420f`) frame for a declarative `CustomAmbientSpec` into strided Y/CbCr planes.
+#[allow(clippy::too_many_arguments)]
+pub fn render_custom_ambient_nv12_planes(
+    spec: &CustomAmbientSpec,
+    width: usize,
+    height: usize,
+    phase_ms: u64,
+    y_plane: &mut [u8],
+    y_stride: usize,
+    cbcr_plane: &mut [u8],
+    cbcr_stride: usize,
+) -> Option<()> {
+    if width == 0
+        || height == 0
+        || width > MAX_AMBIENT_WIDTH
+        || height > MAX_AMBIENT_HEIGHT
+        || !width.is_multiple_of(2)
+        || !height.is_multiple_of(2)
+    {
+        return None;
+    }
+    if y_stride < width || cbcr_stride < width {
+        return None;
+    }
+    let chroma_height = height / 2;
+    let required_y_bytes = y_stride.checked_mul(height)?;
+    let required_cbcr_bytes = cbcr_stride.checked_mul(chroma_height)?;
+    if y_plane.len() < required_y_bytes || cbcr_plane.len() < required_cbcr_bytes {
+        return None;
+    }
+    let use_neon = cfg!(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ));
+    let mut row0 = RgbRow::zeroed();
+    let mut row1 = RgbRow::zeroed();
+    let height_f32 = height as f32;
+    let aspect = (width as f32) / height_f32;
+    for cy in 0..chroma_height {
+        let y0 = cy * 2;
+        let y1 = y0 + 1;
+        let v0 = (y0 as f32 + 0.5) / height_f32;
+        let v1 = (y1 as f32 + 0.5) / height_f32;
+        synthesize_custom_ambient_row(spec, v0, width, aspect, phase_ms, &mut row0);
+        synthesize_custom_ambient_row(spec, v1, width, aspect, phase_ms, &mut row1);
+
+        let y0_start = y0 * y_stride;
+        let y1_start = y1 * y_stride;
+        let (head_y, tail_y) = y_plane.split_at_mut(y1_start);
+        let y0_row = &mut head_y[y0_start..y0_start + width];
+        let y1_row = &mut tail_y[..width];
+        let cbcr_row = &mut cbcr_plane[cy * cbcr_stride..cy * cbcr_stride + width];
+        pack_nv12_row_pair(&row0, &row1, width, y0_row, y1_row, cbcr_row, use_neon);
+    }
+    Some(())
 }
 
 /// Packs one float RGB row into RGBA8 (`bgra == false`) or BGRA8 (`bgra == true`) bytes.

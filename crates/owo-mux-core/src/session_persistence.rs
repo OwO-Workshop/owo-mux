@@ -397,10 +397,10 @@ fn ensure_private_parent_dir(parent: &Path) -> Result<(), (String, std::io::Erro
     }
 }
 
-/// Writes UTF-8 `payload` atomically to `path` via a same-directory temporary file (`0o600`), `sync_all`, and `rename`.
-pub fn write_text_file_atomic(
+/// Writes raw `payload` bytes atomically to `path` via a same-directory temporary file (`0o600`), `sync_all`, and `rename`.
+pub(crate) fn write_bytes_file_atomic(
     path: &Path,
-    payload: &str,
+    payload: &[u8],
 ) -> Result<(), (String, std::io::Error)> {
     let parent = path
         .parent()
@@ -437,7 +437,7 @@ pub fn write_text_file_atomic(
         .map_err(|err| (format!("create temp {}", tmp_path.display()), err))?;
 
     let write_result = (|| -> Result<(), (String, std::io::Error)> {
-        file.write_all(payload.as_bytes())
+        file.write_all(payload)
             .map_err(|err| (format!("write temp {}", tmp_path.display()), err))?;
         file.sync_all()
             .map_err(|err| (format!("sync temp {}", tmp_path.display()), err))?;
@@ -454,6 +454,14 @@ pub fn write_text_file_atomic(
         let _ = fs::remove_file(&tmp_path);
     }
     write_result
+}
+
+/// Writes UTF-8 `payload` atomically to `path` via a same-directory temporary file (`0o600`), `sync_all`, and `rename`.
+pub fn write_text_file_atomic(
+    path: &Path,
+    payload: &str,
+) -> Result<(), (String, std::io::Error)> {
+    write_bytes_file_atomic(path, payload.as_bytes())
 }
 
 /// Writes `state` atomically to `path` via a same-directory temporary file (`0o600`), `sync_all`, and `rename`.

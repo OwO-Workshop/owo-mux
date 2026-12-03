@@ -483,8 +483,12 @@ pub const fn settings_ambient_preset_button_id(preset: AmbientPreset) -> &'stati
 pub struct SettingsSnapshot {
     /// Active workspace-wide Buddy Icon Pack.
     pub icon_pack: IconPackId,
-    /// Active cockpit Theme Preset.
+    /// Active cockpit Theme Preset (fallback when `custom_palette_id` is `None`).
     pub theme_preset: ThemePreset,
+    /// Active saved custom palette slug overriding `theme_preset`, or `None`.
+    pub custom_palette_id: Option<String>,
+    /// Saved custom palettes `(id, label, ThemeColors)` rendered alongside built-in presets in Settings.
+    pub custom_palettes: Vec<(String, String, ThemeColors)>,
     /// Optional user-selected Needs-Attention highlight override (`None` = active palette default).
     pub attention_color: Option<u32>,
     /// Resolved live RGB palette applied to both cockpit and Settings windows.
@@ -499,6 +503,10 @@ pub struct SettingsSnapshot {
     pub ambient_visible: bool,
     /// Currently selected built-in ambient visualization preset.
     pub ambient_preset: AmbientPreset,
+    /// Active saved custom ambient slug overriding `ambient_preset`, or `None`.
+    pub custom_ambient_id: Option<String>,
+    /// Saved custom procedural ambients `(id, label)` rendered alongside built-in presets in Settings.
+    pub custom_ambients: Vec<(String, String)>,
     /// Whether supported coding agents launch with skip-permissions flags enabled (off by default).
     pub dangerously_skip_permissions: bool,
     /// Whether interactive UI close triggers open a confirmation dialog before closing a Session (on by default).
@@ -1182,19 +1190,40 @@ impl SettingsWindow {
             .child(cards)
     }
 
-    /// Renders the wrapping Theme Preset swatch cards (`ThemePreset::ALL`) and Needs-Attention highlight color picker.
+    /// Renders the wrapping Theme Preset swatch cards (`ThemePreset::ALL` + saved custom palettes) and Needs-Attention highlight color picker.
     fn render_theme_section(
         &self,
         snapshot: &SettingsSnapshot,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = snapshot.theme_colors;
-        let palette_default_attention =
-            ThemeColors::from_preset(snapshot.theme_preset).status_attention;
+        let palette_default_attention = snapshot
+            .custom_palette_id
+            .as_deref()
+            .and_then(|active_id| {
+                snapshot
+                    .custom_palettes
+                    .iter()
+                    .find(|(id, _, _)| id == active_id)
+                    .map(|(_, _, palette)| palette.status_attention)
+            })
+            .unwrap_or_else(|| ThemeColors::from_preset(snapshot.theme_preset).status_attention);
+        let active_palette_label = snapshot
+            .custom_palette_id
+            .as_deref()
+            .and_then(|active_id| {
+                snapshot
+                    .custom_palettes
+                    .iter()
+                    .find(|(id, _, _)| id == active_id)
+                    .map(|(_, label, _)| label.as_str())
+            })
+            .unwrap_or_else(|| snapshot.theme_preset.label());
         let mut swatches = div().w_full().flex().flex_wrap().gap_2();
 
         for preset in ThemePreset::ALL {
-            let is_active = preset == snapshot.theme_preset;
+            let is_active =
+                snapshot.custom_palette_id.is_none() && preset == snapshot.theme_preset;
             let palette = ThemeColors::from_preset(preset);
             swatches = swatches.child(
                 div()
@@ -1287,13 +1316,107 @@ impl SettingsWindow {
             );
         }
 
+        for (custom_id, custom_label, palette) in &snapshot.custom_palettes {
+            let is_active = snapshot.custom_palette_id.as_deref() == Some(custom_id.as_str());
+            let id_for_click = custom_id.clone();
+            let palette = *palette;
+            swatches = swatches.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "settings-theme-custom-{custom_id}"
+                    )))
+                    .w(px(SETTINGS_THEME_CARD_WIDTH_PX))
+                    .px_1p5()
+                    .py_2()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if is_active {
+                        rgb(colors.border_accent)
+                    } else {
+                        rgb(colors.border_subtle)
+                    })
+                    .bg(if is_active {
+                        rgb(colors.bg_surface_active)
+                    } else {
+                        rgb(colors.bg_surface)
+                    })
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1p5()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.set_custom_palette(&id_for_click, cx);
+                                });
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(SETTINGS_THEME_SWATCH_HEIGHT_PX))
+                            .rounded_sm()
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgb(palette.border_subtle))
+                            .bg(rgb(palette.terminal_bg))
+                            .flex()
+                            .flex_row()
+                            .child(
+                                div()
+                                    .w(px(SETTINGS_THEME_SWATCH_SIDEBAR_PX))
+                                    .h_full()
+                                    .bg(rgb(palette.bg_panel))
+                                    .border_r_1()
+                                    .border_color(rgb(palette.border_subtle)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .px_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1()
+                                    .child(swatch_dot(palette.border_accent))
+                                    .child(swatch_dot(palette.status_running))
+                                    .child(swatch_dot(palette.status_attention)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_active {
+                                rgb(colors.text_primary)
+                            } else {
+                                rgb(colors.text_secondary)
+                            })
+                            .child(custom_label.clone()),
+                    ),
+            );
+        }
+
         let mut attention_row = div().flex().flex_wrap().items_center().gap_1p5();
         for swatch in ATTENTION_COLOR_SWATCHES {
             let is_selected = snapshot.attention_color == swatch.color;
             let fill_color = swatch.color.unwrap_or(palette_default_attention);
             let tooltip_text = match swatch.color {
                 Some(_) => swatch.label.to_string(),
-                None => format!("{} ({})", swatch.label, snapshot.theme_preset.label()),
+                None => format!("{} ({})", swatch.label, active_palette_label),
             };
             attention_row = attention_row.child(
                 div()
@@ -1634,10 +1757,11 @@ impl SettingsWindow {
         let colors = snapshot.theme_colors;
         let ambient_visible = snapshot.ambient_visible;
         let active_preset = snapshot.ambient_preset;
+        let active_custom_ambient_id = snapshot.custom_ambient_id.as_deref();
 
         let mut preset_pills = div().w_full().flex().flex_wrap().gap_1p5();
         for preset in AmbientPreset::ALL {
-            let is_selected = preset == active_preset;
+            let is_selected = active_custom_ambient_id.is_none() && preset == active_preset;
             preset_pills = preset_pills.child(
                 div()
                     .id(settings_ambient_preset_button_id(preset))
@@ -1686,6 +1810,61 @@ impl SettingsWindow {
                         }),
                     )
                     .child(preset.label()),
+            );
+        }
+        for (custom_id, custom_label) in &snapshot.custom_ambients {
+            let is_selected = active_custom_ambient_id == Some(custom_id.as_str());
+            let id_for_click = custom_id.clone();
+            preset_pills = preset_pills.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "settings-ambient-custom-{custom_id}"
+                    )))
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if is_selected {
+                        rgb(colors.border_accent)
+                    } else {
+                        rgb(colors.border_subtle)
+                    })
+                    .bg(if is_selected {
+                        rgb(colors.bg_surface_active)
+                    } else {
+                        rgb(colors.bg_window)
+                    })
+                    .when(!is_selected, |el| {
+                        el.hover(|style| {
+                            style
+                                .bg(rgb(colors.bg_surface_hover))
+                                .text_color(rgb(colors.text_primary))
+                        })
+                    })
+                    .text_xs()
+                    .font_weight(if is_selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_selected {
+                        rgb(colors.text_primary)
+                    } else {
+                        rgb(colors.text_secondary)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _, _window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.set_custom_ambient(&id_for_click, cx);
+                                });
+                            }
+                        }),
+                    )
+                    .child(custom_label.clone()),
             );
         }
 

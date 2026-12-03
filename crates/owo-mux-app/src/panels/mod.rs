@@ -27,7 +27,8 @@ pub(crate) use artifact_webview::{
 pub(crate) use buddies_sliver::{
     BuddiesSliverState, BuddyCharacterPickerState, BuddyCharacterPickerViewport,
     active_builtin_icon_for_session, apply_buddy_picker_sprite, render_buddy_character_picker,
-    resolve_icon_sprite_source, select_buddy_picker_pack, toggle_buddy_character_picker,
+    resolve_icon_sprite_source, select_buddy_picker_custom_tab, select_buddy_picker_pack,
+    toggle_buddy_character_picker,
 };
 pub(crate) use command_palette::{CommandPaletteState, render_command_palette};
 pub(crate) use session_tracker::{SessionTrackerState, render_session_tracker};

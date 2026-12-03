@@ -16,23 +16,25 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use owo_mux_core::{
-    AmbientPreset, AttentionColorUpdate, ControlCommand, ControlError, ControlServer,
-    CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, DefaultSidebarMode, FocusTarget,
-    HealthReport, HealthStatus, HostId, IconPackId, JSONRPC_INTERNAL_ERROR, JSONRPC_PARSE_ERROR,
-    JsonValue, LayoutPreset, MAX_CONTROL_MESSAGE_BYTES, MAX_SEND_KEY_EVENTS, MAX_SEND_KEYS_BYTES,
-    McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate, PopoverAction, RepoSlug,
-    RightDrawerTab, ScreenshotWindow, SessionId, SessionStatus, SidebarMode,
-    StatusBarSettingsUpdate, ThemeOverrides,
-    ThemePreset, TicketId, TicketState, ToastActionRequest, ToastId, ToastKind, UiHeartbeat,
-    UiNavigationTarget, current_epoch_ms, decode_control_health_response,
+    AmbientPreset, AttentionColorUpdate, BuddySpriteCommand, ControlCommand, ControlError,
+    ControlServer, CycleDirection, DEFAULT_CONTROL_SOCKET_RELATIVE_PATH, DefaultSidebarMode,
+    FocusTarget, HealthReport, HealthStatus, HostId, IconPackId, JSONRPC_INTERNAL_ERROR,
+    JSONRPC_PARSE_ERROR, JsonValue, LayoutPreset, MAX_CONTROL_MESSAGE_BYTES, MAX_SEND_KEY_EVENTS,
+    MAX_SEND_KEYS_BYTES, McpConfig, McpPolicy, McpServer, NotificationSettingsUpdate,
+    PopoverAction, RepoSlug, RightDrawerTab, ScreenshotWindow, SessionId, SessionStatus,
+    SidebarMode, StatusBarSettingsUpdate, ThemeOverrides, ThemePreset, TicketId, TicketState,
+    ToastActionRequest, ToastId, ToastKind, UiHeartbeat, UiNavigationTarget, current_epoch_ms, decode_control_health_response,
     decode_control_socket_response, encode_control_ctl_request, encode_control_health_request,
     encode_control_socket_request, expand_tilde_path, handle_control_socket_line_with_health,
-    is_valid_agent_command, jsonrpc_error_line, parse_ambient_preset_arg,
-    parse_attention_color_spec, parse_default_sidebar_mode_arg, parse_one_based_index_str,
-    parse_panel_slot, parse_right_drawer_tab_arg, parse_session_id_str, parse_session_status,
+    is_valid_agent_command, jsonrpc_error_line, parse_ambient_or_custom_arg,
+    parse_attention_color_spec, parse_default_sidebar_mode_arg, parse_json,
+    parse_one_based_index_str, parse_panel_slot, parse_right_drawer_tab_arg, parse_session_id_str,
+    parse_session_status,
     parse_sidebar_mode_arg, parse_terminal_font_size_f64, parse_terminal_key_name,
-    parse_ticket_filter, parse_ticket_state, parse_toast_action_arg,
-    parse_toast_auto_dismiss_secs_f64, validate_unix_socket_path, validate_wasm_panel_id,
+    parse_theme_or_custom_palette_arg, parse_ticket_filter, parse_ticket_state,
+    parse_toast_action_arg, parse_toast_auto_dismiss_secs_f64, session_id_to_json,
+    validate_asset_id, validate_custom_ambient_id, validate_custom_palette_id,
+    validate_unix_socket_path, validate_wasm_panel_id,
 };
 
 use crate::macos_qos::{ThreadQosClass, apply_thread_qos};
@@ -160,7 +162,17 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl panels toggle <sidebar|buddies|terminal|tickets|artifact>
   owo-mux ctl panels set-layout [--preset <default|focus|review>] [--sidebar <bool>] [--buddies <bool>] [--tickets <bool>] [--artifact <bool>]
   owo-mux ctl panels reset-layout
-  owo-mux ctl theme set <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light>
+  owo-mux ctl theme set <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light|custom_id>
+  owo-mux ctl palettes list
+  owo-mux ctl palettes create (--file <json_path> | --json <json> | --id <id> [--label <l>] [--base <preset>] [--color <token=#RRGGBB>]...) [--activate]
+  owo-mux ctl palettes delete <id>
+  owo-mux ctl ambients list
+  owo-mux ctl ambients create (--file <json_path> | --json <json>) [--activate]
+  owo-mux ctl ambients delete <id>
+  owo-mux ctl buddies list
+  owo-mux ctl buddies create (--file <json_path> | --json <json>) [--session <id> | --apply-to-all]
+  owo-mux ctl buddies delete <id>
+  owo-mux ctl buddies use <id> (--session <id> | --all)
   owo-mux ctl keep-alive status
   owo-mux ctl keep-alive toggle
   owo-mux ctl keep-alive popover (open | close | toggle)
@@ -175,7 +187,7 @@ Control Subcommands (JSON on stdout, typed error JSON + nonzero exit on failure)
   owo-mux ctl tickets dispatch <ticket_id> [--host <id>] [--agent <agy|claude|codex>]
   owo-mux ctl tickets launcher (open <ticket_id> | select-host <id> | select-agent <agent> | confirm | cancel)
   owo-mux ctl settings get
-  owo-mux ctl settings set [--theme <preset>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <fitness_frenzy|standard|agent>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>] [--toast-enabled <bool>] [--bell-enabled <bool>] [--auto-dismiss <bool>] [--auto-dismiss-secs <2..=60>] [--notify-on-attention <bool>] [--notify-on-error <bool>] [--notify-on-info <bool>] [--toast-info-color <#RRGGBB|swatch|default>] [--toast-attention-color <#RRGGBB|swatch|default>] [--toast-error-color <#RRGGBB|swatch|default>] [--toast-success-color <#RRGGBB|swatch|default>] [--status-bar-visible <bool>] [--status-bar-show-context-window <bool>] [--status-bar-show-5h-quota <bool>] [--status-bar-show-7d-quota <bool>] [--status-bar-show-pace <bool>] [--status-bar-show-subagents <bool>] [--status-bar-show-system-summary <bool>]
+  owo-mux ctl settings set [--theme <preset|custom_id>] [--attention-color <#RRGGBB|swatch|default>] [--icon-pack <fitness_frenzy|standard|agent>] [--custom-buddy <id|none>] [--apply-to-all] [--show-inline-buddies <bool>] [--default-sidebar-mode <expanded|condensed>] [--terminal-font-size <9..=28>] [--ambient-visible <bool>] [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|custom_id>] [--dangerously-skip-permissions <bool>] [--confirm-close-session <bool>] [--keep-alive <bool>] [--toast-enabled <bool>] [--bell-enabled <bool>] [--auto-dismiss <bool>] [--auto-dismiss-secs <2..=60>] [--notify-on-attention <bool>] [--notify-on-error <bool>] [--notify-on-info <bool>] [--toast-info-color <#RRGGBB|swatch|default>] [--toast-attention-color <#RRGGBB|swatch|default>] [--toast-error-color <#RRGGBB|swatch|default>] [--toast-success-color <#RRGGBB|swatch|default>] [--status-bar-visible <bool>] [--status-bar-show-context-window <bool>] [--status-bar-show-5h-quota <bool>] [--status-bar-show-7d-quota <bool>] [--status-bar-show-pace <bool>] [--status-bar-show-subagents <bool>] [--status-bar-show-system-summary <bool>]
   owo-mux ctl toast send [--kind <info|attention|error|success>] --title <text> [--body <text>] [--session <id>] [--action <open_settings|configure>] [--action-label <text>]
   owo-mux ctl toast dismiss [<toast_id>]
   owo-mux ctl ui settings (open | close)
@@ -349,6 +361,9 @@ fn parse_ctl_args(args: Vec<String>) -> Result<CliCommand, CliError> {
         "read" => parse_ctl_read_args(cursor, socket_path),
         "panels" => parse_ctl_panels_args(cursor, socket_path),
         "theme" => parse_ctl_theme_args(cursor, socket_path),
+        "palettes" => parse_ctl_palettes_args(cursor, socket_path),
+        "ambients" => parse_ctl_ambients_args(cursor, socket_path),
+        "buddies" => parse_ctl_buddies_args(cursor, socket_path),
         "keep-alive" => parse_ctl_keep_alive_args(cursor, socket_path),
         "artifact" => parse_ctl_artifact_args(cursor, socket_path),
         "wasm" => parse_ctl_wasm_args(cursor, socket_path),
@@ -1052,7 +1067,7 @@ fn parse_ctl_panels_set_layout(
     })
 }
 
-/// Parses `owo-mux ctl theme set <name>`.
+/// Parses `owo-mux ctl theme set <preset|custom_palette_id>`.
 fn parse_ctl_theme_args(
     mut cursor: std::vec::IntoIter<String>,
     mut socket_path: Option<PathBuf>,
@@ -1077,17 +1092,590 @@ fn parse_ctl_theme_args(
         SinglePositionalScan::Help => return Ok(CliCommand::Help),
         SinglePositionalScan::Value(val) => val,
     };
-    let preset = ThemePreset::parse(&raw_name).map_err(|err| CliError::InvalidValue {
-        flag: "<name>",
-        message: err.to_string(),
-    })?;
+    let (preset, custom_palette_id) =
+        parse_theme_or_custom_palette_arg("set_theme", &raw_name).map_err(|err| {
+            CliError::InvalidValue {
+                flag: "<name>",
+                message: err.to_string(),
+            }
+        })?;
     Ok(CliCommand::Ctl {
         command: ControlCommand::SetTheme {
-            preset: Some(preset),
+            preset,
+            custom_palette_id,
             overrides: ThemeOverrides::default(),
         },
         socket_path,
     })
+}
+
+/// Reads a bounded UTF-8 JSON file from `raw_path`, rejecting oversized payloads before parsing (`RULE-025`).
+fn read_bounded_json_file(raw_path: &str, max_bytes: usize) -> Result<JsonValue, CliError> {
+    let expanded = expand_tilde_path(raw_path).map_err(|err| CliError::InvalidValue {
+        flag: "--file",
+        message: err.to_string(),
+    })?;
+    let file = fs::File::open(&expanded).map_err(|err| CliError::InvalidValue {
+        flag: "--file",
+        message: format!("failed to open `{}`: {err}", expanded.display()),
+    })?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|err| CliError::InvalidValue {
+            flag: "--file",
+            message: format!("failed to read `{}`: {err}", expanded.display()),
+        })?;
+    if bytes.len() > max_bytes {
+        return Err(CliError::InvalidValue {
+            flag: "--file",
+            message: format!(
+                "JSON file `{}` exceeds maximum size of {max_bytes} bytes",
+                expanded.display()
+            ),
+        });
+    }
+    let text = String::from_utf8(bytes).map_err(|err| CliError::InvalidValue {
+        flag: "--file",
+        message: format!("JSON file `{}` is not valid UTF-8: {err}", expanded.display()),
+    })?;
+    parse_json(&text).map_err(|err| CliError::InvalidValue {
+        flag: "--file",
+        message: format!("invalid JSON in `{}`: {err}", expanded.display()),
+    })
+}
+
+/// Parses an inline `--json <payload>` string with a strict byte ceiling (`RULE-025`).
+fn parse_bounded_inline_json(raw_json: &str, max_bytes: usize) -> Result<JsonValue, CliError> {
+    if raw_json.len() > max_bytes {
+        return Err(CliError::InvalidValue {
+            flag: "--json",
+            message: format!("JSON payload exceeds maximum size of {max_bytes} bytes"),
+        });
+    }
+    parse_json(raw_json).map_err(|err| CliError::InvalidValue {
+        flag: "--json",
+        message: format!("invalid JSON: {err}"),
+    })
+}
+
+/// Parses `owo-mux ctl palettes (list | create ... | delete <id>)`.
+fn parse_ctl_palettes_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let action =
+        match consume_subcommand_token("owo-mux ctl palettes", &mut cursor, &mut socket_path)? {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
+    match action.as_str() {
+        "list" => parse_ctl_no_arg_command(
+            "owo-mux ctl palettes list",
+            ControlCommand::ListPalettes,
+            cursor,
+            socket_path,
+        ),
+        "create" => parse_ctl_palettes_create(cursor, socket_path),
+        "delete" => {
+            let raw_id = match parse_single_positional_arg(
+                "owo-mux ctl palettes delete",
+                "<id>",
+                &mut cursor,
+                &mut socket_path,
+            )? {
+                SinglePositionalScan::Help => return Ok(CliCommand::Help),
+                SinglePositionalScan::Value(val) => val,
+            };
+            let id = validate_custom_palette_id(&raw_id).map_err(|err| CliError::InvalidValue {
+                flag: "<id>",
+                message: err.to_string(),
+            })?;
+            Ok(CliCommand::Ctl {
+                command: ControlCommand::DeletePalette { id },
+                socket_path,
+            })
+        }
+        _ => Err(CliError::UnknownArgument {
+            command: "owo-mux ctl palettes",
+            argument: action,
+        }),
+    }
+}
+
+/// Parses `owo-mux ctl palettes create (--file <path> | --json <json> | --id <id> [--label <l>] [--base <preset>] [--color <token=#RRGGBB>]...) [--activate]`.
+fn parse_ctl_palettes_create(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut file_path: Option<String> = None;
+    let mut inline_json: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut label: Option<String> = None;
+    let mut base_preset: Option<String> = None;
+    let mut colors: BTreeMap<String, JsonValue> = BTreeMap::new();
+    let mut activate_flag = false;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if arg == "--activate" {
+            activate_flag = true;
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--file", &mut cursor)? {
+            reject_duplicate_option(&file_path, "--file")?;
+            file_path = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--json", &mut cursor)? {
+            reject_duplicate_option(&inline_json, "--json")?;
+            inline_json = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--id", &mut cursor)? {
+            reject_duplicate_option(&id, "--id")?;
+            id = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--label", &mut cursor)? {
+            reject_duplicate_option(&label, "--label")?;
+            label = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--base", &mut cursor)? {
+            reject_duplicate_option(&base_preset, "--base")?;
+            base_preset = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--color", &mut cursor)? {
+            let Some((raw_token, raw_hex)) = value.split_once('=') else {
+                return Err(CliError::InvalidValue {
+                    flag: "--color",
+                    message: format!("expected `<token>=<#RRGGBB>`, got `{value}`"),
+                });
+            };
+            let token = raw_token.trim();
+            let hex = raw_hex.trim();
+            if token.is_empty() || hex.is_empty() {
+                return Err(CliError::InvalidValue {
+                    flag: "--color",
+                    message: format!("expected `<token>=<#RRGGBB>`, got `{value}`"),
+                });
+            }
+            colors.insert(token.to_string(), JsonValue::String(hex.to_string()));
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "owo-mux ctl palettes create",
+            argument: arg,
+        });
+    }
+
+    if file_path.is_some() && inline_json.is_some() {
+        return Err(CliError::InvalidValue {
+            flag: "--file",
+            message: "specify at most one of `--file` or `--json`".into(),
+        });
+    }
+
+    let has_field_flags =
+        id.is_some() || label.is_some() || base_preset.is_some() || !colors.is_empty();
+    let mut json_value = if let Some(path) = file_path {
+        if has_field_flags {
+            return Err(CliError::InvalidValue {
+                flag: "--file",
+                message: "cannot combine `--file` with `--id`, `--label`, `--base`, or `--color`"
+                    .into(),
+            });
+        }
+        read_bounded_json_file(&path, MAX_CONTROL_MESSAGE_BYTES)?
+    } else if let Some(raw_json) = inline_json {
+        if has_field_flags {
+            return Err(CliError::InvalidValue {
+                flag: "--json",
+                message: "cannot combine `--json` with `--id`, `--label`, `--base`, or `--color`"
+                    .into(),
+            });
+        }
+        parse_bounded_inline_json(&raw_json, MAX_CONTROL_MESSAGE_BYTES)?
+    } else {
+        let palette_id = id.ok_or(CliError::MissingValue("--id"))?;
+        let mut object = BTreeMap::new();
+        object.insert("id".into(), JsonValue::String(palette_id));
+        if let Some(palette_label) = label {
+            object.insert("label".into(), JsonValue::String(palette_label));
+        }
+        if let Some(base) = base_preset {
+            object.insert("base_preset".into(), JsonValue::String(base));
+        }
+        if !colors.is_empty() {
+            object.insert("colors".into(), JsonValue::Object(colors));
+        }
+        JsonValue::Object(object)
+    };
+
+    let JsonValue::Object(ref mut obj) = json_value else {
+        return Err(CliError::InvalidValue {
+            flag: "palettes create",
+            message: "palette payload must be a JSON object".into(),
+        });
+    };
+    if activate_flag {
+        obj.insert("activate".into(), JsonValue::Bool(true));
+    }
+
+    let command =
+        ControlCommand::from_tool_call("create_palette", &json_value).map_err(|err| {
+            CliError::InvalidValue {
+                flag: "palettes create",
+                message: err.to_string(),
+            }
+        })?;
+    Ok(CliCommand::Ctl {
+        command,
+        socket_path,
+    })
+}
+
+/// Parses `owo-mux ctl ambients (list | create ... | delete <id>)`.
+fn parse_ctl_ambients_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let action =
+        match consume_subcommand_token("owo-mux ctl ambients", &mut cursor, &mut socket_path)? {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
+    match action.as_str() {
+        "list" => parse_ctl_no_arg_command(
+            "owo-mux ctl ambients list",
+            ControlCommand::ListAmbients,
+            cursor,
+            socket_path,
+        ),
+        "create" => parse_ctl_ambients_create(cursor, socket_path),
+        "delete" => {
+            let raw_id = match parse_single_positional_arg(
+                "owo-mux ctl ambients delete",
+                "<id>",
+                &mut cursor,
+                &mut socket_path,
+            )? {
+                SinglePositionalScan::Help => return Ok(CliCommand::Help),
+                SinglePositionalScan::Value(val) => val,
+            };
+            let id = validate_custom_ambient_id(&raw_id).map_err(|err| CliError::InvalidValue {
+                flag: "<id>",
+                message: err.to_string(),
+            })?;
+            Ok(CliCommand::Ctl {
+                command: ControlCommand::DeleteAmbient { id },
+                socket_path,
+            })
+        }
+        _ => Err(CliError::UnknownArgument {
+            command: "owo-mux ctl ambients",
+            argument: action,
+        }),
+    }
+}
+
+/// Parses `owo-mux ctl ambients create (--file <path> | --json <json>) [--activate]`.
+fn parse_ctl_ambients_create(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut file_path: Option<String> = None;
+    let mut inline_json: Option<String> = None;
+    let mut activate_flag = false;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if arg == "--activate" {
+            activate_flag = true;
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--file", &mut cursor)? {
+            reject_duplicate_option(&file_path, "--file")?;
+            file_path = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--json", &mut cursor)? {
+            reject_duplicate_option(&inline_json, "--json")?;
+            inline_json = Some(value);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "owo-mux ctl ambients create",
+            argument: arg,
+        });
+    }
+
+    let mut json_value = match (file_path, inline_json) {
+        (Some(_), Some(_)) => {
+            return Err(CliError::InvalidValue {
+                flag: "--file",
+                message: "specify exactly one of `--file` or `--json`".into(),
+            });
+        }
+        (Some(path), None) => read_bounded_json_file(&path, MAX_CONTROL_MESSAGE_BYTES)?,
+        (None, Some(raw_json)) => parse_bounded_inline_json(&raw_json, MAX_CONTROL_MESSAGE_BYTES)?,
+        (None, None) => {
+            return Err(CliError::InvalidValue {
+                flag: "ambients create",
+                message: "specify `--file <json_path>` or `--json <json>`".into(),
+            });
+        }
+    };
+
+    let JsonValue::Object(ref mut obj) = json_value else {
+        return Err(CliError::InvalidValue {
+            flag: "ambients create",
+            message: "ambient payload must be a JSON object".into(),
+        });
+    };
+    if activate_flag {
+        obj.insert("activate".into(), JsonValue::Bool(true));
+    }
+
+    let command =
+        ControlCommand::from_tool_call("create_ambient", &json_value).map_err(|err| {
+            CliError::InvalidValue {
+                flag: "ambients create",
+                message: err.to_string(),
+            }
+        })?;
+    Ok(CliCommand::Ctl {
+        command,
+        socket_path,
+    })
+}
+
+/// Parses `owo-mux ctl buddies (list | create ... | delete <id> | use <id> ...)`.
+fn parse_ctl_buddies_args(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let action =
+        match consume_subcommand_token("owo-mux ctl buddies", &mut cursor, &mut socket_path)? {
+            SubcommandScan::Help => return Ok(CliCommand::Help),
+            SubcommandScan::Token(token) => token,
+        };
+    match action.as_str() {
+        "list" => parse_ctl_no_arg_command(
+            "owo-mux ctl buddies list",
+            ControlCommand::ListBuddySprites,
+            cursor,
+            socket_path,
+        ),
+        "create" => parse_ctl_buddies_create(cursor, socket_path),
+        "delete" => {
+            let raw_id = match parse_single_positional_arg(
+                "owo-mux ctl buddies delete",
+                "<id>",
+                &mut cursor,
+                &mut socket_path,
+            )? {
+                SinglePositionalScan::Help => return Ok(CliCommand::Help),
+                SinglePositionalScan::Value(val) => val,
+            };
+            let id = validate_asset_id(&raw_id).map_err(|err| CliError::InvalidValue {
+                flag: "<id>",
+                message: err.to_string(),
+            })?;
+            Ok(CliCommand::Ctl {
+                command: ControlCommand::DeleteBuddySprite { id },
+                socket_path,
+            })
+        }
+        "use" => parse_ctl_buddies_use(cursor, socket_path),
+        _ => Err(CliError::UnknownArgument {
+            command: "owo-mux ctl buddies",
+            argument: action,
+        }),
+    }
+}
+
+/// Parses `owo-mux ctl buddies create (--file <path> | --json <json>) [--session <id> | --apply-to-all]`.
+fn parse_ctl_buddies_create(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut file_path: Option<String> = None;
+    let mut inline_json: Option<String> = None;
+    let mut session_id: Option<SessionId> = None;
+    let mut apply_to_all = false;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if arg == "--apply-to-all" || arg == "--all" {
+            apply_to_all = true;
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--file", &mut cursor)? {
+            reject_duplicate_option(&file_path, "--file")?;
+            file_path = Some(value);
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--json", &mut cursor)? {
+            reject_duplicate_option(&inline_json, "--json")?;
+            inline_json = Some(value);
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--session", &mut cursor)? {
+            reject_duplicate_option(&session_id, "--session")?;
+            session_id = Some(parse_cli_session_id("--session", &value)?);
+            continue;
+        }
+        return Err(CliError::UnknownArgument {
+            command: "owo-mux ctl buddies create",
+            argument: arg,
+        });
+    }
+
+    let mut json_value = match (file_path, inline_json) {
+        (Some(_), Some(_)) => {
+            return Err(CliError::InvalidValue {
+                flag: "--file",
+                message: "specify exactly one of `--file` or `--json`".into(),
+            });
+        }
+        (Some(path), None) => read_bounded_json_file(&path, MAX_CONTROL_MESSAGE_BYTES)?,
+        (None, Some(raw_json)) => parse_bounded_inline_json(&raw_json, MAX_CONTROL_MESSAGE_BYTES)?,
+        (None, None) => {
+            return Err(CliError::InvalidValue {
+                flag: "buddies create",
+                message: "specify `--file <json_path>` or `--json <json>`".into(),
+            });
+        }
+    };
+
+    let JsonValue::Object(ref mut obj) = json_value else {
+        return Err(CliError::InvalidValue {
+            flag: "buddies create",
+            message: "buddy sprite payload must be a JSON object".into(),
+        });
+    };
+    if let Some(target_session) = session_id {
+        obj.insert("session_id".into(), session_id_to_json(target_session));
+    }
+    if apply_to_all {
+        obj.insert("apply_to_all".into(), JsonValue::Bool(true));
+    }
+
+    let command = ControlCommand::from_tool_call("create_buddy_sprite", &json_value).map_err(
+        |err| CliError::InvalidValue {
+            flag: "buddies create",
+            message: err.to_string(),
+        },
+    )?;
+    Ok(CliCommand::Ctl {
+        command,
+        socket_path,
+    })
+}
+
+/// Parses `owo-mux ctl buddies use <id> (--session <id> | --all)`.
+fn parse_ctl_buddies_use(
+    mut cursor: std::vec::IntoIter<String>,
+    mut socket_path: Option<PathBuf>,
+) -> Result<CliCommand, CliError> {
+    let mut buddy_id: Option<String> = None;
+    let mut session_id: Option<SessionId> = None;
+    let mut apply_to_all = false;
+
+    while let Some(arg) = cursor.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        }
+        if try_consume_socket_flag(&arg, &mut cursor, &mut socket_path, true)? {
+            continue;
+        }
+        if arg == "--all" || arg == "--apply-to-all" {
+            apply_to_all = true;
+            continue;
+        }
+        if let Some(value) = take_validated_option(&arg, "--session", &mut cursor)? {
+            reject_duplicate_option(&session_id, "--session")?;
+            session_id = Some(parse_cli_session_id("--session", &value)?);
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(CliError::UnknownArgument {
+                command: "owo-mux ctl buddies use",
+                argument: arg,
+            });
+        }
+        if buddy_id.is_some() {
+            return Err(CliError::UnknownArgument {
+                command: "owo-mux ctl buddies use",
+                argument: arg,
+            });
+        }
+        buddy_id = Some(arg);
+    }
+
+    let raw_id = buddy_id.ok_or(CliError::MissingValue("<id>"))?;
+    let id = validate_asset_id(&raw_id).map_err(|err| CliError::InvalidValue {
+        flag: "<id>",
+        message: err.to_string(),
+    })?;
+
+    match (session_id, apply_to_all) {
+        (Some(_), true) => Err(CliError::InvalidValue {
+            flag: "--all",
+            message: "cannot combine `--session` and `--all`".into(),
+        }),
+        (None, false) => Err(CliError::InvalidValue {
+            flag: "buddies use",
+            message: "specify either `--session <id>` or `--all`".into(),
+        }),
+        (Some(target_session), false) => Ok(CliCommand::Ctl {
+            command: ControlCommand::SetBuddySprite {
+                session_id: target_session,
+                sprite: BuddySpriteCommand::CustomBuddy { id },
+            },
+            socket_path,
+        }),
+        (None, true) => Ok(CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                theme_preset: None,
+                custom_palette_id: None,
+                attention_color: None,
+                icon_pack: None,
+                custom_buddy_id: Some(Some(id)),
+                apply_to_all: true,
+                show_inline_buddies: None,
+                default_sidebar_mode: None,
+                terminal_font_size_px: None,
+                ambient_visible: None,
+                ambient_preset: None,
+                custom_ambient_id: None,
+                dangerously_skip_permissions: None,
+                confirm_close_session: None,
+                keep_alive_enabled: None,
+                notifications: NotificationSettingsUpdate::default(),
+                status_bar: StatusBarSettingsUpdate::default(),
+            },
+            socket_path,
+        }),
+    }
 }
 
 /// Parses `owo-mux ctl keep-alive <status|toggle|popover> ...`.
@@ -1679,14 +2267,17 @@ fn parse_ctl_settings_set(
     mut socket_path: Option<PathBuf>,
 ) -> Result<CliCommand, CliError> {
     let mut theme_preset: Option<ThemePreset> = None;
+    let mut custom_palette_id: Option<String> = None;
     let mut attention_color: Option<AttentionColorUpdate> = None;
     let mut icon_pack: Option<IconPackId> = None;
+    let mut custom_buddy_id: Option<Option<String>> = None;
     let mut apply_to_all = false;
     let mut show_inline_buddies: Option<bool> = None;
     let mut default_sidebar_mode: Option<DefaultSidebarMode> = None;
     let mut terminal_font_size_px: Option<u8> = None;
     let mut ambient_visible: Option<bool> = None;
     let mut ambient_preset: Option<AmbientPreset> = None;
+    let mut custom_ambient_id: Option<String> = None;
     let mut dangerously_skip_permissions: Option<bool> = None;
     let mut confirm_close_session: Option<bool> = None;
     let mut keep_alive_enabled: Option<bool> = None;
@@ -1707,14 +2298,21 @@ fn parse_ctl_settings_set(
         if let Some(value) = take_validated_option(&arg, "--theme", &mut cursor)?
             .or(take_validated_option(&arg, "--theme-preset", &mut cursor)?)
         {
-            reject_duplicate_option(&theme_preset, "--theme")?;
-            theme_preset =
-                Some(
-                    ThemePreset::parse(&value).map_err(|err| CliError::InvalidValue {
+            if theme_preset.is_some() || custom_palette_id.is_some() {
+                return Err(CliError::InvalidValue {
+                    flag: "--theme",
+                    message: "option specified more than once".into(),
+                });
+            }
+            let (parsed_preset, parsed_custom) =
+                parse_theme_or_custom_palette_arg("update_settings", &value).map_err(|err| {
+                    CliError::InvalidValue {
                         flag: "--theme",
                         message: err.to_string(),
-                    })?,
-                );
+                    }
+                })?;
+            theme_preset = parsed_preset;
+            custom_palette_id = parsed_custom;
             continue;
         }
         if let Some(value) = take_non_empty_option(&arg, "--attention-color", &mut cursor)? {
@@ -1737,6 +2335,20 @@ fn parse_ctl_settings_set(
                     message: err.to_string(),
                 })?,
             );
+            continue;
+        }
+        if let Some(value) = take_non_empty_option(&arg, "--custom-buddy", &mut cursor)? {
+            reject_duplicate_option(&custom_buddy_id, "--custom-buddy")?;
+            let normalized = value.trim().to_ascii_lowercase();
+            if matches!(normalized.as_str(), "none" | "default" | "clear") {
+                custom_buddy_id = Some(None);
+            } else {
+                let id = validate_asset_id(&value).map_err(|err| CliError::InvalidValue {
+                    flag: "--custom-buddy",
+                    message: err.to_string(),
+                })?;
+                custom_buddy_id = Some(Some(id));
+            }
             continue;
         }
         if let Some(value) = take_validated_option(&arg, "--show-inline-buddies", &mut cursor)?.or(
@@ -1784,13 +2396,21 @@ fn parse_ctl_settings_set(
             continue;
         }
         if let Some(value) = take_non_empty_option(&arg, "--ambient-preset", &mut cursor)? {
-            reject_duplicate_option(&ambient_preset, "--ambient-preset")?;
-            ambient_preset = Some(parse_ambient_preset_arg("update_settings", &value).map_err(
-                |err| CliError::InvalidValue {
+            if ambient_preset.is_some() || custom_ambient_id.is_some() {
+                return Err(CliError::InvalidValue {
                     flag: "--ambient-preset",
-                    message: err.to_string(),
-                },
-            )?);
+                    message: "option specified more than once".into(),
+                });
+            }
+            let (parsed_preset, parsed_custom) =
+                parse_ambient_or_custom_arg("update_settings", &value).map_err(|err| {
+                    CliError::InvalidValue {
+                        flag: "--ambient-preset",
+                        message: err.to_string(),
+                    }
+                })?;
+            ambient_preset = parsed_preset;
+            custom_ambient_id = parsed_custom;
             continue;
         }
         if let Some(value) =
@@ -1975,14 +2595,17 @@ fn parse_ctl_settings_set(
     }
 
     if theme_preset.is_none()
+        && custom_palette_id.is_none()
         && attention_color.is_none()
         && icon_pack.is_none()
+        && custom_buddy_id.is_none()
         && !apply_to_all
         && show_inline_buddies.is_none()
         && default_sidebar_mode.is_none()
         && terminal_font_size_px.is_none()
         && ambient_visible.is_none()
         && ambient_preset.is_none()
+        && custom_ambient_id.is_none()
         && dangerously_skip_permissions.is_none()
         && confirm_close_session.is_none()
         && keep_alive_enabled.is_none()
@@ -1998,14 +2621,17 @@ fn parse_ctl_settings_set(
     Ok(CliCommand::Ctl {
         command: ControlCommand::UpdateSettings {
             theme_preset,
+            custom_palette_id,
             attention_color,
             icon_pack,
+            custom_buddy_id,
             apply_to_all,
             show_inline_buddies,
             default_sidebar_mode,
             terminal_font_size_px,
             ambient_visible,
             ambient_preset,
+            custom_ambient_id,
             dangerously_skip_permissions,
             confirm_close_session,
             keep_alive_enabled,
@@ -3789,6 +4415,7 @@ pub fn format_ctl_error_json(err: &ControlError) -> JsonValue {
         ControlError::ExecutionFailed(_)
         | ControlError::Core(_)
         | ControlError::Artifact(_)
+        | ControlError::Asset(_)
         | ControlError::Buddy(_) => "execution_failed",
     };
     build_cli_error_json(code, &err.to_string())

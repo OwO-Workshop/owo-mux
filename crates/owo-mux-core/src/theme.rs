@@ -341,7 +341,7 @@ impl ThemeColors {
     }
 
     /// Updates a single named color token, returning `false` if `token` is unrecognized.
-    fn set_token(&mut self, token: &str, color: u32) -> bool {
+    pub(crate) fn set_token(&mut self, token: &str, color: u32) -> bool {
         match token {
             "bg_window" => self.bg_window = color,
             "bg_panel" => self.bg_panel = color,

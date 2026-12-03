@@ -9,6 +9,11 @@ use crate::artifact_discovery::DiscoveredArtifact;
 #[cfg(any(test, feature = "sim"))]
 use crate::artifacts::ArtifactResolver;
 use crate::artifacts::{ArtifactError, ArtifactKind};
+use crate::assets::{
+    AssetError, AssetRegistry, CustomAmbientSpec, CustomBuddyAsset, CustomBuddyFrameInput,
+    CustomBuddyState, CustomPaletteAsset, validate_asset_id, validate_custom_ambient_id,
+    validate_custom_palette_id,
+};
 use crate::buddies::{
     BuddyError, BuddyStateController, BuddyViewState, CustomSpriteGrid, MAX_CUSTOM_NOTE_CHARS,
     parse_species_name,
@@ -162,6 +167,8 @@ pub enum ControlError {
     Artifact(ArtifactError),
     /// Wrapped Buddy validation error.
     Buddy(BuddyError),
+    /// Wrapped local custom Asset validation or persistence error.
+    Asset(AssetError),
     /// Underlying OS I/O error with context.
     Io { context: String, message: String },
 }
@@ -173,12 +180,26 @@ impl ControlError {
             Self::ParseError(_) => JSONRPC_PARSE_ERROR,
             Self::InvalidRequest(_) => JSONRPC_INVALID_REQUEST,
             Self::MethodNotFound(_) => JSONRPC_METHOD_NOT_FOUND,
-            Self::UnknownTool(_) | Self::InvalidParams { .. } => JSONRPC_INVALID_PARAMS,
+            Self::UnknownTool(_)
+            | Self::InvalidParams { .. }
+            | Self::Asset(
+                AssetError::InvalidId { .. }
+                | AssetError::ReservedId { .. }
+                | AssetError::PayloadTooLarge { .. }
+                | AssetError::Validation { .. },
+            ) => JSONRPC_INVALID_PARAMS,
             Self::CapabilityDenied { .. } => JSONRPC_CAPABILITY_DENIED,
             Self::ExecutionFailed(_)
             | Self::Core(_)
             | Self::Artifact(_)
             | Self::Buddy(_)
+            | Self::Asset(
+                AssetError::NotFound { .. }
+                | AssetError::LimitExceeded { .. }
+                | AssetError::UnsafePath { .. }
+                | AssetError::UnsupportedVersion { .. }
+                | AssetError::Io { .. },
+            )
             | Self::ServerUnavailable { .. } => JSONRPC_EXECUTION_ERROR,
             Self::SocketPathTooLong { .. }
             | Self::AlreadyListening { .. }
@@ -235,6 +256,7 @@ impl fmt::Display for ControlError {
             Self::Core(err) => write!(f, "{err}"),
             Self::Artifact(err) => write!(f, "{err}"),
             Self::Buddy(err) => write!(f, "{err}"),
+            Self::Asset(err) => write!(f, "{err}"),
             Self::Io { context, message } => write!(f, "{context}: {message}"),
         }
     }
@@ -257,6 +279,12 @@ impl From<ArtifactError> for ControlError {
 impl From<BuddyError> for ControlError {
     fn from(value: BuddyError) -> Self {
         Self::Buddy(value)
+    }
+}
+
+impl From<AssetError> for ControlError {
+    fn from(value: AssetError) -> Self {
+        Self::Asset(value)
     }
 }
 
@@ -321,7 +349,16 @@ pub fn tool_tier_by_name(tool_name: &str) -> Option<CapabilityTier> {
         | "set_ticket_filter"
         | "set_buddy_species"
         | "set_buddy_sprite"
-        | "set_buddy_note" => Some(CapabilityTier::Customize),
+        | "set_buddy_note"
+        | "create_palette"
+        | "list_palettes"
+        | "delete_palette"
+        | "create_ambient"
+        | "list_ambients"
+        | "delete_ambient"
+        | "create_buddy_sprite"
+        | "list_buddy_sprites"
+        | "delete_buddy_sprite" => Some(CapabilityTier::Customize),
         "create_session"
         | "close_session"
         | "dispatch_ticket"
@@ -733,6 +770,11 @@ pub enum BuddySpriteCommand {
     Species(crate::domain::BuddySpecies),
     /// Switches the Session's Buddy to any built-in icon across registered Icon Packs (`"<pack>:<slug>"`).
     Icon(BuddyIconId),
+    /// Switches the Session's Buddy to a saved multi-state custom Buddy character (`assets/buddies/<id>/`).
+    CustomBuddy {
+        /// Validated custom Buddy asset slug.
+        id: String,
+    },
     /// Replaces the Session's Buddy sprite with a validated custom RGBA bitmap.
     CustomRgba {
         /// Sprite width in pixels.
@@ -1297,6 +1339,57 @@ pub fn parse_ambient_preset_arg(tool: &str, raw: &str) -> Result<AmbientPreset, 
     })
 }
 
+/// Parses either a built-in `ThemePreset` or a validated custom palette slug (accepting optional `custom:` prefix) (`RULE-027`).
+pub fn parse_theme_or_custom_palette_arg(
+    tool: &str,
+    raw: &str,
+) -> Result<(Option<ThemePreset>, Option<String>), ControlError> {
+    let trimmed = raw.trim();
+    if let Some(custom_raw) = trimmed.strip_prefix("custom:") {
+        let id = validate_custom_palette_id(custom_raw).map_err(|err| ControlError::InvalidParams {
+            tool: tool.into(),
+            message: err.to_string(),
+        })?;
+        return Ok((None, Some(id)));
+    }
+    if let Ok(preset) = ThemePreset::parse(trimmed) {
+        return Ok((Some(preset), None));
+    }
+    let id = validate_custom_palette_id(trimmed).map_err(|_| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: format!(
+            "unknown theme preset `{raw}` (expected built-in preset or valid custom palette slug [a-z0-9][a-z0-9_-]{{0,47}})"
+        ),
+    })?;
+    Ok((None, Some(id)))
+}
+
+/// Parses either a built-in `AmbientPreset` or a validated custom ambient slug (accepting optional `custom:` prefix) (`RULE-027`).
+pub fn parse_ambient_or_custom_arg(
+    tool: &str,
+    raw: &str,
+) -> Result<(Option<AmbientPreset>, Option<String>), ControlError> {
+    let trimmed = raw.trim();
+    if let Some(custom_raw) = trimmed.strip_prefix("custom:") {
+        let id = validate_custom_ambient_id(custom_raw).map_err(|err| ControlError::InvalidParams {
+            tool: tool.into(),
+            message: err.to_string(),
+        })?;
+        return Ok((None, Some(id)));
+    }
+    let normalized = trimmed.to_ascii_lowercase().replace(['-', ' '], "_");
+    if let Some(preset) = AmbientPreset::from_slug(&normalized) {
+        return Ok((Some(preset), None));
+    }
+    let id = validate_custom_ambient_id(trimmed).map_err(|_| ControlError::InvalidParams {
+        tool: tool.into(),
+        message: format!(
+            "unknown ambient preset `{raw}` (expected built-in preset or valid custom ambient slug [a-z0-9][a-z0-9_-]{{0,47}})"
+        ),
+    })?;
+    Ok((None, Some(id)))
+}
+
 /// Parses a strict `DefaultSidebarMode` argument (`expanded` or `condensed`) (`RULE-027`).
 pub fn parse_default_sidebar_mode_arg(
     tool: &str,
@@ -1477,11 +1570,15 @@ pub enum ControlCommand {
     UpdateSettings {
         /// Optional Theme Preset update.
         theme_preset: Option<ThemePreset>,
+        /// Optional saved custom palette ID overriding `theme_preset`.
+        custom_palette_id: Option<String>,
         /// Optional custom Needs-Attention highlight color update (explicit RGB or reset to palette default).
         attention_color: Option<AttentionColorUpdate>,
         /// Optional workspace-wide Buddy Icon Pack update.
         icon_pack: Option<IconPackId>,
-        /// When `true`, clears all per-Session Buddy sprite overrides so every Session uses the active Icon Pack.
+        /// Optional workspace-wide saved custom Buddy character update (`Some(Some(id))` activates, `Some(None)` clears).
+        custom_buddy_id: Option<Option<String>>,
+        /// When `true`, clears all per-Session Buddy sprite overrides so every Session uses the active Icon Pack or custom Buddy.
         apply_to_all: bool,
         /// Optional inline Sidebar Buddy sprite visibility update.
         show_inline_buddies: Option<bool>,
@@ -1493,6 +1590,8 @@ pub enum ControlCommand {
         ambient_visible: Option<bool>,
         /// Optional ambient visualization preset selection.
         ambient_preset: Option<AmbientPreset>,
+        /// Optional saved custom ambient slug overriding `ambient_preset`.
+        custom_ambient_id: Option<String>,
         /// Optional opt-in flag passing skip-permissions flags to supported coding agents on launch.
         dangerously_skip_permissions: Option<bool>,
         /// Optional flag gating interactive UI Session closes behind a confirmation dialog.
@@ -1585,12 +1684,64 @@ pub enum ControlCommand {
         /// Optional explicit visibility override for the right-drawer Artifacts tab.
         artifact: Option<bool>,
     },
-    /// Switches the active color theme preset and/or applies hex color token overrides.
+    /// Switches the active color theme preset (built-in or saved custom palette) and/or applies hex color token overrides.
     SetTheme {
         /// Optional built-in theme preset applied before token overrides.
         preset: Option<ThemePreset>,
+        /// Optional saved custom palette ID applied before token overrides.
+        custom_palette_id: Option<String>,
         /// Optional per-token hex color overrides layered onto the resolved theme.
         overrides: ThemeOverrides,
+    },
+    /// Creates or updates a saved custom color palette under `assets/palettes/<id>.json`.
+    CreatePalette {
+        /// Validated custom palette definition to persist atomically.
+        palette: CustomPaletteAsset,
+        /// When `true`, immediately activates the newly created palette live across windows.
+        activate: bool,
+    },
+    /// Lists all built-in and saved custom color palettes alongside the active selection.
+    ListPalettes,
+    /// Deletes a saved custom color palette from `assets/palettes/<id>.json`.
+    DeletePalette {
+        /// Validated custom palette slug to delete.
+        id: String,
+    },
+    /// Creates or updates a declarative custom procedural ambient under `assets/ambients/<id>.json`.
+    CreateAmbient {
+        /// Validated declarative procedural ambient specification to persist atomically.
+        spec: CustomAmbientSpec,
+        /// When `true`, immediately activates the custom ambient and ensures the ambient bar is visible.
+        activate: bool,
+    },
+    /// Lists all built-in and saved custom ambients alongside the active selection.
+    ListAmbients,
+    /// Deletes a saved custom ambient from `assets/ambients/<id>.json`.
+    DeleteAmbient {
+        /// Validated custom ambient slug to delete.
+        id: String,
+    },
+    /// Creates or updates a multi-state custom Buddy character under `assets/buddies/<id>/`.
+    CreateBuddySprite {
+        /// Validated lowercase Buddy slug.
+        id: String,
+        /// Optional human-readable display label (defaults to title-cased `id`).
+        label: Option<String>,
+        /// Optional concise character description.
+        description: Option<String>,
+        /// Validated frame inputs keyed by state (`idle`, `working`, `attention`, `error`).
+        states: BTreeMap<CustomBuddyState, Vec<CustomBuddyFrameInput>>,
+        /// Optional target Session to immediately assign this Buddy character to.
+        session_id: Option<SessionId>,
+        /// When `true`, immediately applies this Buddy character workspace-wide to all Sessions.
+        apply_to_all: bool,
+    },
+    /// Lists all saved custom Buddy characters alongside the active workspace custom Buddy.
+    ListBuddySprites,
+    /// Deletes a saved custom Buddy character from `assets/buddies/<id>/`.
+    DeleteBuddySprite {
+        /// Validated custom Buddy slug to delete.
+        id: String,
     },
     /// Reads the live Keep Alive status, clamshell classification, lid-safe remote summary, popover state, and probe error.
     GetKeepAliveStatus,
@@ -1776,7 +1927,16 @@ impl ControlCommand {
             | Self::SetKeepAlivePopover { .. }
             | Self::SetTicketFilter { .. }
             | Self::SetBuddySprite { .. }
-            | Self::SetBuddyNote { .. } => CapabilityTier::Customize,
+            | Self::SetBuddyNote { .. }
+            | Self::CreatePalette { .. }
+            | Self::ListPalettes
+            | Self::DeletePalette { .. }
+            | Self::CreateAmbient { .. }
+            | Self::ListAmbients
+            | Self::DeleteAmbient { .. }
+            | Self::CreateBuddySprite { .. }
+            | Self::ListBuddySprites
+            | Self::DeleteBuddySprite { .. } => CapabilityTier::Customize,
             Self::CreateSession { .. }
             | Self::CloseSession { .. }
             | Self::DispatchTicket { .. }
@@ -1816,6 +1976,15 @@ impl ControlCommand {
             Self::SetKeepAlivePopover { .. } => "set_keep_alive_popover",
             Self::SetBuddySprite { .. } => "set_buddy_sprite",
             Self::SetBuddyNote { .. } => "set_buddy_note",
+            Self::CreatePalette { .. } => "create_palette",
+            Self::ListPalettes => "list_palettes",
+            Self::DeletePalette { .. } => "delete_palette",
+            Self::CreateAmbient { .. } => "create_ambient",
+            Self::ListAmbients => "list_ambients",
+            Self::DeleteAmbient { .. } => "delete_ambient",
+            Self::CreateBuddySprite { .. } => "create_buddy_sprite",
+            Self::ListBuddySprites => "list_buddy_sprites",
+            Self::DeleteBuddySprite { .. } => "delete_buddy_sprite",
             Self::ListSessions { .. } => "list_sessions",
             Self::GetSessionStatus { .. } => "get_session_status",
             Self::FocusSession { .. } => "focus_session",
@@ -1870,6 +2039,7 @@ impl ControlCommand {
                         "theme_preset",
                         "attention_color",
                         "icon_pack",
+                        "custom_buddy_id",
                         "apply_to_all",
                         "show_inline_buddies",
                         "default_sidebar_mode",
@@ -1900,14 +2070,11 @@ impl ControlCommand {
                         "status_bar_show_system_summary",
                     ],
                 )?;
-                let theme_preset = optional_non_empty_string(name, args, "theme_preset")?
-                    .map(|raw| {
-                        ThemePreset::parse(&raw).map_err(|err| ControlError::InvalidParams {
-                            tool: name.into(),
-                            message: err.to_string(),
-                        })
-                    })
-                    .transpose()?;
+                let (theme_preset, custom_palette_id) =
+                    match optional_non_empty_string(name, args, "theme_preset")? {
+                        None => (None, None),
+                        Some(raw) => parse_theme_or_custom_palette_arg(name, &raw)?,
+                    };
                 let attention_color = match args.get("attention_color") {
                     None => None,
                     Some(JsonValue::Null) => Some(AttentionColorUpdate::Default),
@@ -1929,6 +2096,34 @@ impl ControlCommand {
                         })
                     })
                     .transpose()?;
+                let custom_buddy_id = match args.get("custom_buddy_id") {
+                    None => None,
+                    Some(JsonValue::Null) => Some(None),
+                    Some(JsonValue::String(raw)) => {
+                        let trimmed = raw.trim();
+                        if trimmed.eq_ignore_ascii_case("none")
+                            || trimmed.eq_ignore_ascii_case("default")
+                            || trimmed.is_empty()
+                        {
+                            Some(None)
+                        } else {
+                            let stripped = trimmed.strip_prefix("custom:").unwrap_or(trimmed);
+                            let id = validate_asset_id(stripped).map_err(|err| {
+                                ControlError::InvalidParams {
+                                    tool: name.into(),
+                                    message: err.to_string(),
+                                }
+                            })?;
+                            Some(Some(id))
+                        }
+                    }
+                    Some(_) => {
+                        return Err(ControlError::InvalidParams {
+                            tool: name.into(),
+                            message: "`custom_buddy_id` must be a valid slug string or null".into(),
+                        });
+                    }
+                };
                 let apply_to_all = optional_bool(name, args, "apply_to_all")?.unwrap_or(false);
                 let show_inline_buddies = optional_bool(name, args, "show_inline_buddies")?;
                 let default_sidebar_mode =
@@ -1949,9 +2144,11 @@ impl ControlCommand {
                     }
                 };
                 let ambient_visible = optional_bool(name, args, "ambient_visible")?;
-                let ambient_preset = optional_non_empty_string(name, args, "ambient_preset")?
-                    .map(|raw| parse_ambient_preset_arg(name, &raw))
-                    .transpose()?;
+                let (ambient_preset, custom_ambient_id) =
+                    match optional_non_empty_string(name, args, "ambient_preset")? {
+                        None => (None, None),
+                        Some(raw) => parse_ambient_or_custom_arg(name, &raw)?,
+                    };
                 let dangerously_skip_permissions =
                     optional_bool(name, args, "dangerously_skip_permissions")?;
                 let confirm_close_session = optional_bool(name, args, "confirm_close_session")?;
@@ -1998,14 +2195,17 @@ impl ControlCommand {
                 let status_bar = parse_status_bar_settings_update(name, args)?;
 
                 if theme_preset.is_none()
+                    && custom_palette_id.is_none()
                     && attention_color.is_none()
                     && icon_pack.is_none()
+                    && custom_buddy_id.is_none()
                     && !apply_to_all
                     && show_inline_buddies.is_none()
                     && default_sidebar_mode.is_none()
                     && terminal_font_size_px.is_none()
                     && ambient_visible.is_none()
                     && ambient_preset.is_none()
+                    && custom_ambient_id.is_none()
                     && dangerously_skip_permissions.is_none()
                     && confirm_close_session.is_none()
                     && keep_alive_enabled.is_none()
@@ -2020,14 +2220,17 @@ impl ControlCommand {
 
                 Ok(Self::UpdateSettings {
                     theme_preset,
+                    custom_palette_id,
                     attention_color,
                     icon_pack,
+                    custom_buddy_id,
                     apply_to_all,
                     show_inline_buddies,
                     default_sidebar_mode,
                     terminal_font_size_px,
                     ambient_visible,
                     ambient_preset,
+                    custom_ambient_id,
                     dangerously_skip_permissions,
                     confirm_close_session,
                     keep_alive_enabled,
@@ -2404,9 +2607,11 @@ impl ControlCommand {
             }
             "set_theme" => {
                 reject_unknown_keys(name, args, &["preset", "overrides"])?;
-                let preset = optional_non_empty_string(name, args, "preset")?
-                    .map(|raw| ThemePreset::parse(&raw))
-                    .transpose()?;
+                let (preset, custom_palette_id) =
+                    match optional_non_empty_string(name, args, "preset")? {
+                        None => (None, None),
+                        Some(raw) => parse_theme_or_custom_palette_arg(name, &raw)?,
+                    };
                 let overrides = match args.get("overrides") {
                     None | Some(JsonValue::Null) => ThemeOverrides::default(),
                     Some(JsonValue::Object(map)) => ThemeOverrides::from_json_object(map)?,
@@ -2417,13 +2622,114 @@ impl ControlCommand {
                         });
                     }
                 };
-                if preset.is_none() && overrides.is_empty() {
+                if preset.is_none() && custom_palette_id.is_none() && overrides.is_empty() {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
                         message: "specify at least one of preset or overrides".into(),
                     });
                 }
-                Ok(Self::SetTheme { preset, overrides })
+                Ok(Self::SetTheme {
+                    preset,
+                    custom_palette_id,
+                    overrides,
+                })
+            }
+            "create_palette" => {
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &["id", "label", "base_preset", "colors", "activate"],
+                )?;
+                let activate = optional_bool(name, args, "activate")?.unwrap_or(false);
+                let palette = CustomPaletteAsset::from_create_json(arguments)?;
+                Ok(Self::CreatePalette { palette, activate })
+            }
+            "list_palettes" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ListPalettes)
+            }
+            "delete_palette" => {
+                reject_unknown_keys(name, args, &["id"])?;
+                let raw_id = require_non_empty_string(name, args, "id")?;
+                let id = validate_custom_palette_id(&raw_id)?;
+                Ok(Self::DeletePalette { id })
+            }
+            "create_ambient" => {
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &[
+                        "id",
+                        "label",
+                        "speed",
+                        "gradient",
+                        "layers",
+                        "particles",
+                        "events",
+                        "activate",
+                    ],
+                )?;
+                let activate = optional_bool(name, args, "activate")?.unwrap_or(false);
+                let spec = CustomAmbientSpec::from_create_json(arguments)?;
+                Ok(Self::CreateAmbient { spec, activate })
+            }
+            "list_ambients" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ListAmbients)
+            }
+            "delete_ambient" => {
+                reject_unknown_keys(name, args, &["id"])?;
+                let raw_id = require_non_empty_string(name, args, "id")?;
+                let id = validate_custom_ambient_id(&raw_id)?;
+                Ok(Self::DeleteAmbient { id })
+            }
+            "create_buddy_sprite" => {
+                reject_unknown_keys(
+                    name,
+                    args,
+                    &[
+                        "id",
+                        "label",
+                        "description",
+                        "frames",
+                        "session_id",
+                        "apply_to_all",
+                    ],
+                )?;
+                let raw_id = require_non_empty_string(name, args, "id")?;
+                let id = validate_asset_id(&raw_id)?;
+                let label = optional_non_empty_string(name, args, "label")?;
+                let description = optional_non_empty_string(name, args, "description")?;
+                let raw_frames = args.get("frames").ok_or_else(|| ControlError::InvalidParams {
+                    tool: name.into(),
+                    message: "missing required object `frames`".into(),
+                })?;
+                let states = CustomBuddyAsset::parse_frame_inputs_json(raw_frames)?;
+                for inputs in states.values() {
+                    for input in inputs {
+                        let _ = input.clone().into_validated_data()?;
+                    }
+                }
+                let session_id = optional_session_id(name, args)?;
+                let apply_to_all = optional_bool(name, args, "apply_to_all")?.unwrap_or(false);
+                Ok(Self::CreateBuddySprite {
+                    id,
+                    label,
+                    description,
+                    states,
+                    session_id,
+                    apply_to_all,
+                })
+            }
+            "list_buddy_sprites" => {
+                reject_unknown_keys(name, args, &[])?;
+                Ok(Self::ListBuddySprites)
+            }
+            "delete_buddy_sprite" => {
+                reject_unknown_keys(name, args, &["id"])?;
+                let raw_id = require_non_empty_string(name, args, "id")?;
+                let id = validate_asset_id(&raw_id)?;
+                Ok(Self::DeleteBuddySprite { id })
             }
             "get_keep_alive_status" => {
                 reject_unknown_keys(name, args, &[])?;
@@ -2452,24 +2758,34 @@ impl ControlCommand {
                 reject_unknown_keys(
                     name,
                     args,
-                    &["session_id", "species", "icon", "custom_rgba", "clear"],
+                    &[
+                        "session_id",
+                        "species",
+                        "icon",
+                        "custom_buddy_id",
+                        "custom_rgba",
+                        "clear",
+                    ],
                 )?;
                 let session_id = require_session_id(name, args)?;
                 let has_species =
                     matches!(args.get("species"), Some(v) if !matches!(v, JsonValue::Null));
                 let has_icon = matches!(args.get("icon"), Some(v) if !matches!(v, JsonValue::Null));
+                let has_custom_buddy =
+                    matches!(args.get("custom_buddy_id"), Some(v) if !matches!(v, JsonValue::Null));
                 let has_custom =
                     matches!(args.get("custom_rgba"), Some(v) if !matches!(v, JsonValue::Null));
                 let clear = optional_bool(name, args, "clear")?.unwrap_or(false);
                 let chosen = usize::from(has_species)
                     + usize::from(has_icon)
+                    + usize::from(has_custom_buddy)
                     + usize::from(has_custom)
                     + usize::from(clear);
                 if chosen != 1 {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
                         message:
-                            "specify exactly one of `species`, `icon`, `custom_rgba`, or `clear: true`"
+                            "specify exactly one of `species`, `icon`, `custom_buddy_id`, `custom_rgba`, or `clear: true`"
                                 .into(),
                     });
                 }
@@ -2477,8 +2793,24 @@ impl ControlCommand {
                     BuddySpriteCommand::Clear
                 } else if has_species {
                     BuddySpriteCommand::Species(require_buddy_species(name, args)?)
+                } else if has_custom_buddy {
+                    let raw_id = require_non_empty_string(name, args, "custom_buddy_id")?;
+                    let stripped = raw_id.strip_prefix("custom:").unwrap_or(&raw_id);
+                    let id = validate_asset_id(stripped)?;
+                    BuddySpriteCommand::CustomBuddy { id }
                 } else if has_icon {
-                    BuddySpriteCommand::Icon(require_buddy_icon(name, args)?)
+                    let raw_icon = require_non_empty_string(name, args, "icon")?;
+                    if let Some(custom_id) = raw_icon.strip_prefix("custom:") {
+                        let id = validate_asset_id(custom_id)?;
+                        BuddySpriteCommand::CustomBuddy { id }
+                    } else {
+                        BuddySpriteCommand::Icon(BuddyIconId::parse_wire_id(&raw_icon).map_err(
+                            |err| ControlError::InvalidParams {
+                                tool: name.into(),
+                                message: err.to_string(),
+                            },
+                        )?)
+                    }
                 } else {
                     let Some(custom_map) = args.get("custom_rgba").and_then(JsonValue::as_object)
                     else {
@@ -2494,7 +2826,6 @@ impl ControlCommand {
                     let height = require_u32(name, custom_map, "height")?;
                     let rgba_base64 = require_non_empty_string(name, custom_map, "rgba_base64")?;
                     let rgba = decode_base64(&rgba_base64)?;
-                    // Validate dimensions and exact RGBA byte count before execution (`PROG-064`).
                     let grid = CustomSpriteGrid::new(width, height, rgba).map_err(|err| {
                         ControlError::InvalidParams {
                             tool: name.into(),
@@ -2808,24 +3139,35 @@ impl ControlCommand {
             | Self::GetKeepAliveStatus
             | Self::ToggleKeepAlive
             | Self::ConfirmTicketLauncher
-            | Self::CancelTicketLauncher => {}
+            | Self::CancelTicketLauncher
+            | Self::ListPalettes
+            | Self::ListAmbients
+            | Self::ListBuddySprites => {}
             Self::UpdateSettings {
                 theme_preset,
+                custom_palette_id,
                 attention_color,
                 icon_pack,
+                custom_buddy_id,
                 apply_to_all,
                 show_inline_buddies,
                 default_sidebar_mode,
                 terminal_font_size_px,
                 ambient_visible,
                 ambient_preset,
+                custom_ambient_id,
                 dangerously_skip_permissions,
                 confirm_close_session,
                 keep_alive_enabled,
                 notifications,
                 status_bar,
             } => {
-                if let Some(preset) = theme_preset {
+                if let Some(custom_id) = custom_palette_id {
+                    map.insert(
+                        "theme_preset".into(),
+                        JsonValue::String(custom_id.clone()),
+                    );
+                } else if let Some(preset) = theme_preset {
                     map.insert(
                         "theme_preset".into(),
                         JsonValue::String(preset.as_str().into()),
@@ -2839,6 +3181,15 @@ impl ControlCommand {
                 }
                 if let Some(pack) = icon_pack {
                     map.insert("icon_pack".into(), JsonValue::String(pack.slug().into()));
+                }
+                if let Some(custom_buddy) = custom_buddy_id {
+                    map.insert(
+                        "custom_buddy_id".into(),
+                        match custom_buddy {
+                            Some(id) => JsonValue::String(id.clone()),
+                            None => JsonValue::Null,
+                        },
+                    );
                 }
                 if *apply_to_all {
                     map.insert("apply_to_all".into(), JsonValue::Bool(true));
@@ -2861,7 +3212,12 @@ impl ControlCommand {
                 if let Some(visible) = ambient_visible {
                     map.insert("ambient_visible".into(), JsonValue::Bool(*visible));
                 }
-                if let Some(preset) = ambient_preset {
+                if let Some(custom_id) = custom_ambient_id {
+                    map.insert(
+                        "ambient_preset".into(),
+                        JsonValue::String(custom_id.clone()),
+                    );
+                } else if let Some(preset) = ambient_preset {
                     map.insert(
                         "ambient_preset".into(),
                         JsonValue::String(preset.slug().into()),
@@ -3112,8 +3468,14 @@ impl ControlCommand {
                     map.insert("artifact".into(), JsonValue::Bool(*val));
                 }
             }
-            Self::SetTheme { preset, overrides } => {
-                if let Some(preset) = preset {
+            Self::SetTheme {
+                preset,
+                custom_palette_id,
+                overrides,
+            } => {
+                if let Some(custom_id) = custom_palette_id {
+                    map.insert("preset".into(), JsonValue::String(custom_id.clone()));
+                } else if let Some(preset) = preset {
                     map.insert("preset".into(), JsonValue::String(preset.as_str().into()));
                 }
                 if !overrides.is_empty() {
@@ -3121,6 +3483,58 @@ impl ControlCommand {
                         "overrides".into(),
                         JsonValue::Object(overrides.to_json_object()),
                     );
+                }
+            }
+            Self::CreatePalette { palette, activate } => {
+                map.insert("id".into(), JsonValue::String(palette.id.clone()));
+                map.insert("label".into(), JsonValue::String(palette.label.clone()));
+                map.insert("colors".into(), palette.colors.to_json());
+                if *activate {
+                    map.insert("activate".into(), JsonValue::Bool(true));
+                }
+            }
+            Self::DeletePalette { id }
+            | Self::DeleteAmbient { id }
+            | Self::DeleteBuddySprite { id } => {
+                map.insert("id".into(), JsonValue::String(id.clone()));
+            }
+            Self::CreateAmbient { spec, activate } => {
+                if let JsonValue::Object(mut obj) = spec.to_json() {
+                    obj.remove("version");
+                    map.extend(obj);
+                }
+                if *activate {
+                    map.insert("activate".into(), JsonValue::Bool(true));
+                }
+            }
+            Self::CreateBuddySprite {
+                id,
+                label,
+                description,
+                states,
+                session_id,
+                apply_to_all,
+            } => {
+                map.insert("id".into(), JsonValue::String(id.clone()));
+                if let Some(lbl) = label {
+                    map.insert("label".into(), JsonValue::String(lbl.clone()));
+                }
+                if let Some(desc) = description {
+                    map.insert("description".into(), JsonValue::String(desc.clone()));
+                }
+                let mut frames_obj = BTreeMap::new();
+                for (state, inputs) in states {
+                    frames_obj.insert(
+                        state.as_str().into(),
+                        JsonValue::Array(inputs.iter().map(CustomBuddyFrameInput::to_json).collect()),
+                    );
+                }
+                map.insert("frames".into(), JsonValue::Object(frames_obj));
+                if let Some(sid) = session_id {
+                    map.insert("session_id".into(), session_id_to_json(*sid));
+                }
+                if *apply_to_all {
+                    map.insert("apply_to_all".into(), JsonValue::Bool(true));
                 }
             }
             Self::SetBuddySprite { session_id, sprite } => {
@@ -3131,6 +3545,9 @@ impl ControlCommand {
                     }
                     BuddySpriteCommand::Icon(icon) => {
                         map.insert("icon".into(), JsonValue::String(icon.wire_id()));
+                    }
+                    BuddySpriteCommand::CustomBuddy { id } => {
+                        map.insert("custom_buddy_id".into(), JsonValue::String(id.clone()));
                     }
                     BuddySpriteCommand::CustomRgba {
                         width,
@@ -3948,16 +4365,20 @@ pub struct TicketsStateSnapshot {
 }
 
 /// Pure-Rust snapshot of all live `AppSettings` and ambient bar preferences serialized by `get_settings`, `update_settings`, and `get_state`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsStateSnapshot {
-    /// Active cockpit Theme Preset.
+    /// Active cockpit Theme Preset (fallback when `custom_palette_id` is `None`).
     pub theme_preset: ThemePreset,
+    /// Active saved custom palette ID when a custom palette is selected, or `None`.
+    pub custom_palette_id: Option<String>,
     /// Optional explicit Needs-Attention `0xRRGGBB` override (`None` = active palette default).
     pub attention_color: Option<u32>,
     /// Effective resolved `status_attention` RGB color (`attention_color` or active preset default).
     pub effective_attention_color: u32,
     /// Active workspace-wide Buddy Icon Pack.
     pub icon_pack: IconPackId,
+    /// Active workspace-wide saved custom Buddy character ID applied across Sessions, or `None`.
+    pub active_custom_buddy_id: Option<String>,
     /// Whether inline Sidebar Buddy sprites are currently visible.
     pub show_inline_buddies: bool,
     /// Persisted preferred Left Sessions Sidebar mode (`Expanded` or `Condensed`).
@@ -3966,8 +4387,10 @@ pub struct SettingsStateSnapshot {
     pub terminal_font_size_px: u8,
     /// Whether the top-middle ambient visualization bar is currently visible.
     pub ambient_visible: bool,
-    /// Currently selected slow ambient visualization preset.
+    /// Currently selected built-in slow ambient visualization preset.
     pub ambient_preset: AmbientPreset,
+    /// Active saved custom ambient slug when a custom procedural ambient is selected, or `None`.
+    pub custom_ambient_id: Option<String>,
     /// Whether supported coding agents launch with skip-permissions flags enabled (off by default).
     pub dangerously_skip_permissions: bool,
     /// Whether interactive UI close triggers prompt for confirmation before closing a Session (on by default).
@@ -3988,14 +4411,17 @@ impl Default for SettingsStateSnapshot {
         let colors = ThemeColors::resolve(defaults.theme_preset, defaults.attention_color);
         Self {
             theme_preset: defaults.theme_preset,
+            custom_palette_id: None,
             attention_color: defaults.attention_color,
             effective_attention_color: colors.status_attention,
             icon_pack: defaults.icon_pack,
+            active_custom_buddy_id: None,
             show_inline_buddies: defaults.show_inline_buddies,
             default_sidebar_mode: defaults.default_sidebar_mode,
             terminal_font_size_px: defaults.terminal_font_size_px,
             ambient_visible: false,
             ambient_preset: AmbientPreset::default(),
+            custom_ambient_id: None,
             dangerously_skip_permissions: defaults.dangerously_skip_permissions,
             confirm_close_session: defaults.confirm_close_session,
             keep_alive_enabled: defaults.keep_alive_enabled,
@@ -4043,7 +4469,19 @@ pub fn serialize_settings_state_payload(settings: &SettingsStateSnapshot) -> Jso
     let mut out = BTreeMap::new();
     out.insert(
         "theme_preset".into(),
-        JsonValue::String(settings.theme_preset.as_str().into()),
+        JsonValue::String(
+            settings
+                .custom_palette_id
+                .clone()
+                .unwrap_or_else(|| settings.theme_preset.as_str().into()),
+        ),
+    );
+    out.insert(
+        "custom_palette_id".into(),
+        match &settings.custom_palette_id {
+            Some(id) => JsonValue::String(id.clone()),
+            None => JsonValue::Null,
+        },
     );
     out.insert(
         "attention_color".into(),
@@ -4059,6 +4497,13 @@ pub fn serialize_settings_state_payload(settings: &SettingsStateSnapshot) -> Jso
     out.insert(
         "icon_pack".into(),
         JsonValue::String(settings.icon_pack.slug().into()),
+    );
+    out.insert(
+        "active_custom_buddy_id".into(),
+        match &settings.active_custom_buddy_id {
+            Some(id) => JsonValue::String(id.clone()),
+            None => JsonValue::Null,
+        },
     );
     out.insert(
         "show_inline_buddies".into(),
@@ -4080,7 +4525,19 @@ pub fn serialize_settings_state_payload(settings: &SettingsStateSnapshot) -> Jso
     );
     out.insert(
         "ambient_preset".into(),
-        JsonValue::String(settings.ambient_preset.slug().into()),
+        JsonValue::String(
+            settings
+                .custom_ambient_id
+                .clone()
+                .unwrap_or_else(|| settings.ambient_preset.slug().into()),
+        ),
+    );
+    out.insert(
+        "custom_ambient_id".into(),
+        match &settings.custom_ambient_id {
+            Some(id) => JsonValue::String(id.clone()),
+            None => JsonValue::Null,
+        },
     );
     out.insert(
         "dangerously_skip_permissions".into(),
@@ -5143,8 +5600,163 @@ pub fn serialize_session_payload(
             "has_custom_sprite".into(),
             JsonValue::Bool(view.custom_sprite.is_some()),
         );
+        obj.insert(
+            "custom_buddy_id".into(),
+            match &view.custom_buddy_id {
+                Some(id) => JsonValue::String(id.clone()),
+                None => JsonValue::Null,
+            },
+        );
     }
     JsonValue::Object(obj)
+}
+
+/// Shared serializer for `list_palettes` responses (`RULE-027`).
+pub fn serialize_palettes_list_payload(
+    registry: &AssetRegistry,
+    active_builtin: ThemePreset,
+    active_custom_id: Option<&str>,
+) -> JsonValue {
+    let built_in: Vec<JsonValue> = ThemePreset::ALL
+        .iter()
+        .map(|preset| {
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), JsonValue::String(preset.as_str().into()));
+            m.insert("label".into(), JsonValue::String(preset.label().into()));
+            m.insert("built_in".into(), JsonValue::Bool(true));
+            m.insert(
+                "active".into(),
+                JsonValue::Bool(active_custom_id.is_none() && *preset == active_builtin),
+            );
+            JsonValue::Object(m)
+        })
+        .collect();
+    let custom: Vec<JsonValue> = registry
+        .palettes()
+        .values()
+        .map(|palette| {
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), JsonValue::String(palette.id.clone()));
+            m.insert("label".into(), JsonValue::String(palette.label.clone()));
+            m.insert("built_in".into(), JsonValue::Bool(false));
+            m.insert(
+                "active".into(),
+                JsonValue::Bool(active_custom_id == Some(palette.id.as_str())),
+            );
+            m.insert("colors".into(), palette.colors.to_json());
+            JsonValue::Object(m)
+        })
+        .collect();
+    let mut root = BTreeMap::new();
+    root.insert(
+        "active_palette".into(),
+        JsonValue::String(
+            active_custom_id
+                .map(str::to_string)
+                .unwrap_or_else(|| active_builtin.as_str().into()),
+        ),
+    );
+    root.insert(
+        "active_is_custom".into(),
+        JsonValue::Bool(active_custom_id.is_some()),
+    );
+    root.insert("built_in".into(), JsonValue::Array(built_in));
+    root.insert("custom".into(), JsonValue::Array(custom));
+    JsonValue::Object(root)
+}
+
+/// Shared serializer for `list_ambients` responses (`RULE-027`).
+pub fn serialize_ambients_list_payload(
+    registry: &AssetRegistry,
+    active_builtin: AmbientPreset,
+    active_custom_id: Option<&str>,
+) -> JsonValue {
+    let built_in: Vec<JsonValue> = AmbientPreset::ALL
+        .iter()
+        .map(|preset| {
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), JsonValue::String(preset.slug().into()));
+            m.insert("label".into(), JsonValue::String(preset.label().into()));
+            m.insert("built_in".into(), JsonValue::Bool(true));
+            m.insert(
+                "active".into(),
+                JsonValue::Bool(active_custom_id.is_none() && *preset == active_builtin),
+            );
+            JsonValue::Object(m)
+        })
+        .collect();
+    let custom: Vec<JsonValue> = registry
+        .ambients()
+        .values()
+        .map(|spec| {
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), JsonValue::String(spec.id.clone()));
+            m.insert("label".into(), JsonValue::String(spec.label.clone()));
+            m.insert("built_in".into(), JsonValue::Bool(false));
+            m.insert(
+                "active".into(),
+                JsonValue::Bool(active_custom_id == Some(spec.id.as_str())),
+            );
+            m.insert(
+                "gradient_stops".into(),
+                JsonValue::Integer(spec.gradient.len() as i64),
+            );
+            m.insert("layers".into(), JsonValue::Integer(spec.layers.len() as i64));
+            m.insert(
+                "particle_groups".into(),
+                JsonValue::Integer(spec.particles.len() as i64),
+            );
+            m.insert("events".into(), JsonValue::Integer(spec.events.len() as i64));
+            JsonValue::Object(m)
+        })
+        .collect();
+    let mut root = BTreeMap::new();
+    root.insert(
+        "active_ambient".into(),
+        JsonValue::String(
+            active_custom_id
+                .map(str::to_string)
+                .unwrap_or_else(|| active_builtin.slug().into()),
+        ),
+    );
+    root.insert(
+        "active_is_custom".into(),
+        JsonValue::Bool(active_custom_id.is_some()),
+    );
+    root.insert("built_in".into(), JsonValue::Array(built_in));
+    root.insert("custom".into(), JsonValue::Array(custom));
+    JsonValue::Object(root)
+}
+
+/// Shared serializer for `list_buddy_sprites` responses (`RULE-027`).
+pub fn serialize_buddy_sprites_list_payload(
+    registry: &AssetRegistry,
+    active_workspace_buddy_id: Option<&str>,
+) -> JsonValue {
+    let custom: Vec<JsonValue> = registry
+        .buddies()
+        .values()
+        .map(|buddy| {
+            let mut value = buddy.summary_to_json();
+            if let JsonValue::Object(ref mut m) = value {
+                m.insert(
+                    "active_for_all".into(),
+                    JsonValue::Bool(active_workspace_buddy_id == Some(buddy.id.as_str())),
+                );
+            }
+            value
+        })
+        .collect();
+    let mut root = BTreeMap::new();
+    root.insert(
+        "active_workspace_buddy_id".into(),
+        match active_workspace_buddy_id {
+            Some(id) => JsonValue::String(id.to_string()),
+            None => JsonValue::Null,
+        },
+    );
+    root.insert("buddies".into(), JsonValue::Array(custom));
+    JsonValue::Object(root)
 }
 
 /// Shared serializer for `list_tickets` responses (`RULE-027`).
@@ -5190,6 +5802,11 @@ pub fn apply_buddy_sprite_command(
             out.insert("mode".into(), JsonValue::String("icon".into()));
             out.insert("icon".into(), JsonValue::String(icon.wire_id()));
             out.insert("pack".into(), JsonValue::String(icon.pack().slug().into()));
+        }
+        BuddySpriteCommand::CustomBuddy { id } => {
+            return Err(ControlError::ExecutionFailed(format!(
+                "custom buddy `{id}` requires AssetRegistry resolution"
+            )));
         }
         BuddySpriteCommand::CustomRgba {
             width,
@@ -5337,6 +5954,16 @@ fn is_ctl_tool_name(tool_name: &str) -> bool {
             | "set_layout"
             | "reset_layout"
             | "set_theme"
+            | "create_palette"
+            | "list_palettes"
+            | "delete_palette"
+            | "create_ambient"
+            | "list_ambients"
+            | "delete_ambient"
+            | "create_buddy_sprite"
+            | "list_buddy_sprites"
+            | "delete_buddy_sprite"
+            | "set_buddy_sprite"
             | "get_keep_alive_status"
             | "toggle_keep_alive"
             | "set_keep_alive_popover"
@@ -5460,7 +6087,10 @@ impl<S: ControlServer> McpServer<S> {
                         response_id,
                         wrap_mcp_tool_success(payload),
                     )),
-                    Err(err @ ControlError::CapabilityDenied { .. }) => Some(jsonrpc_error_line(
+                    Err(
+                        err @ (ControlError::CapabilityDenied { .. }
+                        | ControlError::InvalidParams { .. }),
+                    ) => Some(jsonrpc_error_line(
                         response_id,
                         err.jsonrpc_code(),
                         &err.to_string(),
@@ -6109,7 +6739,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "theme_preset",
                         SchemaType::Scalar("string"),
-                        "Theme preset: owo-brass, midnight, nord, gruvbox, catppuccin, tokyo_night, monochrome_dark, slate-light, or monochrome_light",
+                        "Built-in theme preset (owo-brass, midnight, nord, gruvbox, catppuccin, tokyo_night, monochrome_dark, slate-light, monochrome_light) or saved custom palette id",
                     ),
                     (
                         "attention_color",
@@ -6122,9 +6752,14 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "Buddy Icon Pack: fitness_frenzy, standard (code_buddy_standard), or agent",
                     ),
                     (
+                        "custom_buddy_id",
+                        SchemaType::NullableString,
+                        "Saved custom Buddy character id applied workspace-wide to Sessions, or null/'none' to clear",
+                    ),
+                    (
                         "apply_to_all",
                         SchemaType::Scalar("boolean"),
-                        "When true, clears all per-Session Buddy sprite overrides immediately so every Session uses the active Icon Pack",
+                        "When true, clears all per-Session Buddy sprite overrides immediately so every Session uses the active Icon Pack or custom Buddy",
                     ),
                     (
                         "show_inline_buddies",
@@ -6149,7 +6784,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     (
                         "ambient_preset",
                         SchemaType::Scalar("string"),
-                        "Ambient visualization preset: aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, or space",
+                        "Built-in ambient preset (aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, space) or saved custom ambient id",
                     ),
                     (
                         "dangerously_skip_permissions",
@@ -6548,6 +7183,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         BUILTIN_ICON_SCHEMA_HELP,
                     ),
                     (
+                        "custom_buddy_id",
+                        SchemaType::Scalar("string"),
+                        "Saved multi-state custom Buddy character id from assets/buddies/<id>/",
+                    ),
+                    (
                         "custom_rgba",
                         SchemaType::Scalar("object"),
                         "Custom RGBA sprite {width, height, rgba_base64}",
@@ -6559,6 +7199,179 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                     ),
                 ],
                 &["session_id"],
+            ),
+        ),
+        tool_descriptor(
+            "create_palette",
+            "Create or update a saved custom color palette persisted atomically in assets/palettes/<id>.json (customize tier).",
+            json_object_schema(
+                &[
+                    (
+                        "id",
+                        SchemaType::Scalar("string"),
+                        "Unique lowercase slug matching ^[a-z0-9][a-z0-9_-]{0,47}$ (cannot shadow built-in presets)",
+                    ),
+                    (
+                        "label",
+                        SchemaType::Scalar("string"),
+                        "Optional display label shown in Settings (defaults to title-cased id)",
+                    ),
+                    (
+                        "base_preset",
+                        SchemaType::Scalar("string"),
+                        "Optional built-in ThemePreset to inherit unspecified tokens from (default: midnight)",
+                    ),
+                    (
+                        "colors",
+                        SchemaType::Scalar("object"),
+                        "Map of ThemeColors token names to #RRGGBB hex strings (at least one token required)",
+                    ),
+                    (
+                        "activate",
+                        SchemaType::Scalar("boolean"),
+                        "Immediately activate this palette live across windows (default: false)",
+                    ),
+                ],
+                &["id", "colors"],
+            ),
+        ),
+        tool_descriptor(
+            "list_palettes",
+            "List all built-in and saved custom color palettes along with the active palette selection.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "delete_palette",
+            "Delete a saved custom color palette from assets/palettes/<id>.json (falling back cleanly if active).",
+            json_object_schema(
+                &[(
+                    "id",
+                    SchemaType::Scalar("string"),
+                    "Saved custom palette slug id to delete",
+                )],
+                &["id"],
+            ),
+        ),
+        tool_descriptor(
+            "create_ambient",
+            "Create or update a declarative procedural custom ambient persisted in assets/ambients/<id>.json and rendered natively by the ambient engine (customize tier).",
+            json_object_schema(
+                &[
+                    (
+                        "id",
+                        SchemaType::Scalar("string"),
+                        "Unique lowercase slug matching ^[a-z0-9][a-z0-9_-]{0,47}$ (cannot shadow built-in ambients)",
+                    ),
+                    (
+                        "label",
+                        SchemaType::Scalar("string"),
+                        "Optional display label shown in Ambient popover and Settings",
+                    ),
+                    (
+                        "speed",
+                        SchemaType::Scalar("number"),
+                        "Optional global animation speed multiplier (0.1..=4.0, default 1.0)",
+                    ),
+                    (
+                        "gradient",
+                        SchemaType::Scalar("array"),
+                        "Required array of 1..=8 vertical background gradient stops [{pos, color}]",
+                    ),
+                    (
+                        "layers",
+                        SchemaType::Scalar("array"),
+                        "Optional array of 0..=8 procedural layers (wave, nebula, caustic)",
+                    ),
+                    (
+                        "particles",
+                        SchemaType::Scalar("array"),
+                        "Optional array of 0..=8 particle/sprite groups (drift, swim, float)",
+                    ),
+                    (
+                        "events",
+                        SchemaType::Scalar("array"),
+                        "Optional array of 0..=4 periodic highlight events (streak, burst)",
+                    ),
+                    (
+                        "activate",
+                        SchemaType::Scalar("boolean"),
+                        "Immediately activate this custom ambient and show the ambient bar (default: false)",
+                    ),
+                ],
+                &["id", "gradient"],
+            ),
+        ),
+        tool_descriptor(
+            "list_ambients",
+            "List all built-in and saved custom procedural ambients along with the active ambient selection.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "delete_ambient",
+            "Delete a saved custom procedural ambient from assets/ambients/<id>.json (falling back cleanly if active).",
+            json_object_schema(
+                &[(
+                    "id",
+                    SchemaType::Scalar("string"),
+                    "Saved custom ambient slug id to delete",
+                )],
+                &["id"],
+            ),
+        ),
+        tool_descriptor(
+            "create_buddy_sprite",
+            "Create or update a multi-state custom Buddy character (idle/working/attention/error frames in pixel_grid, rgba, or png format) persisted in assets/buddies/<id>/ (customize tier).",
+            json_object_schema(
+                &[
+                    (
+                        "id",
+                        SchemaType::Scalar("string"),
+                        "Unique lowercase slug matching ^[a-z0-9][a-z0-9_-]{0,47}$",
+                    ),
+                    (
+                        "label",
+                        SchemaType::Scalar("string"),
+                        "Optional display label shown in the Choose Character picker",
+                    ),
+                    (
+                        "description",
+                        SchemaType::Scalar("string"),
+                        "Optional short description stored in manifest.json",
+                    ),
+                    (
+                        "frames",
+                        SchemaType::Scalar("object"),
+                        "Map of state names (idle, working, attention, error) to a frame object or array of 1..=8 frame objects (pixel_grid, rgba, or png)",
+                    ),
+                    (
+                        "session_id",
+                        SchemaType::Scalar("integer"),
+                        "Optional Session id to immediately assign this custom Buddy to",
+                    ),
+                    (
+                        "apply_to_all",
+                        SchemaType::Scalar("boolean"),
+                        "Immediately apply this custom Buddy workspace-wide across all Sessions (default: false)",
+                    ),
+                ],
+                &["id", "frames"],
+            ),
+        ),
+        tool_descriptor(
+            "list_buddy_sprites",
+            "List all saved custom Buddy characters stored in assets/buddies/ along with the active workspace custom Buddy.",
+            json_object_schema(&[], &[]),
+        ),
+        tool_descriptor(
+            "delete_buddy_sprite",
+            "Delete a saved custom Buddy character from assets/buddies/<id>/ and clear any live references.",
+            json_object_schema(
+                &[(
+                    "id",
+                    SchemaType::Scalar("string"),
+                    "Saved custom Buddy slug id to delete",
+                )],
+                &["id"],
             ),
         ),
         tool_descriptor(
@@ -6948,18 +7761,6 @@ fn require_buddy_species(
     })
 }
 
-/// Extracts and validates the required `icon` field (`"<pack>:<slug>"`) against registered Buddy icon packs.
-fn require_buddy_icon(
-    tool: &str,
-    args: &BTreeMap<String, JsonValue>,
-) -> Result<BuddyIconId, ControlError> {
-    let raw_icon = require_non_empty_string(tool, args, "icon")?;
-    BuddyIconId::parse_wire_id(&raw_icon).map_err(|err| ControlError::InvalidParams {
-        tool: tool.into(),
-        message: err.to_string(),
-    })
-}
-
 /// Builds a single MCP `tools/list` tool descriptor object with `name`, `description`, and `inputSchema`.
 fn tool_descriptor(name: &str, description: &str, input_schema: JsonValue) -> JsonValue {
     let mut tool = BTreeMap::new();
@@ -7129,8 +7930,12 @@ pub struct SimControlServer {
     tmux_hosts_synced: bool,
     /// Currently active simulated color theme preset.
     theme_preset: ThemePreset,
+    /// Currently active simulated custom palette slug, or `None` when a built-in preset is active.
+    custom_palette_id: Option<String>,
     /// Resolved theme color tokens after applying any `set_theme` overrides.
     theme_colors: ThemeColors,
+    /// Simulated in-memory modular local asset registry backing palette/ambient/buddy CRUD.
+    assets: AssetRegistry,
     /// Persisted application preferences mirrored by `get_settings` and `update_settings`.
     app_settings: AppSettings,
     /// Simulated ambient bar visibility and preset state.
@@ -7228,7 +8033,9 @@ impl SimControlServer {
             host_connection_statuses: BTreeMap::new(),
             tmux_hosts_synced: true,
             theme_preset: ThemePreset::Midnight,
+            custom_palette_id: None,
             theme_colors: ThemeColors::default(),
+            assets: AssetRegistry::in_memory(),
             app_settings: AppSettings::default(),
             ambient: AmbientSliverState::default(),
             sidebar_mode: SidebarMode::Expanded,
@@ -7354,9 +8161,11 @@ impl SimControlServer {
             .count();
         SettingsStateSnapshot {
             theme_preset: self.theme_preset,
+            custom_palette_id: self.custom_palette_id.clone(),
             attention_color: self.app_settings.attention_color,
             effective_attention_color: self.theme_colors.status_attention,
             icon_pack: self.buddies.active_pack(),
+            active_custom_buddy_id: self.buddies.active_custom_buddy_id().map(str::to_string),
             show_inline_buddies: controller.is_panel_visible(PanelSlot::BuddiesSliver),
             default_sidebar_mode: self.app_settings.default_sidebar_mode,
             terminal_font_size_px: clamp_terminal_font_size_px(
@@ -7364,6 +8173,7 @@ impl SimControlServer {
             ),
             ambient_visible: self.ambient.is_visible(),
             ambient_preset: self.ambient.preset(),
+            custom_ambient_id: self.ambient.custom_ambient_id().map(str::to_string),
             dangerously_skip_permissions: self.app_settings.dangerously_skip_permissions,
             confirm_close_session: self.app_settings.confirm_close_session,
             keep_alive_enabled: self.app_settings.keep_alive_enabled,
@@ -7686,20 +8496,56 @@ impl ControlServer for SimControlServer {
             )),
             ControlCommand::UpdateSettings {
                 theme_preset,
+                custom_palette_id,
                 attention_color,
                 icon_pack,
+                custom_buddy_id,
                 apply_to_all,
                 show_inline_buddies,
                 default_sidebar_mode,
                 terminal_font_size_px,
                 ambient_visible,
                 ambient_preset,
+                custom_ambient_id,
                 dangerously_skip_permissions,
                 confirm_close_session,
                 keep_alive_enabled,
                 notifications,
                 status_bar,
             } => {
+                if let Some(ref custom_id) = custom_palette_id
+                    && self.assets.palette(custom_id).is_none()
+                {
+                    return Err(ControlError::InvalidParams {
+                        tool: "update_settings".into(),
+                        message: format!(
+                            "unknown theme preset `{custom_id}` (expected owo-brass, midnight, nord, gruvbox, catppuccin, tokyo_night, monochrome_dark, slate-light, monochrome_light, or a saved custom palette id)"
+                        ),
+                    });
+                }
+                if let Some(ref custom_id) = custom_ambient_id
+                    && self.assets.ambient(custom_id).is_none()
+                {
+                    return Err(ControlError::InvalidParams {
+                        tool: "update_settings".into(),
+                        message: format!(
+                            "unknown ambient preset `{custom_id}` (expected aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, space, or a saved custom ambient id)"
+                        ),
+                    });
+                }
+                let resolved_custom_buddy = match custom_buddy_id {
+                    Some(Some(ref buddy_id)) => {
+                        let asset = self.assets.buddy(buddy_id).ok_or_else(|| {
+                            ControlError::Asset(AssetError::NotFound {
+                                category: crate::assets::AssetCategory::Buddy,
+                                id: buddy_id.clone(),
+                            })
+                        })?;
+                        Some(Some(asset.to_character(sim_decode_png_placeholder)?))
+                    }
+                    Some(None) => Some(None),
+                    None => None,
+                };
                 if let Some(keep_alive) = keep_alive_enabled {
                     if keep_alive {
                         self.keep_alive.enable()?;
@@ -7714,20 +8560,38 @@ impl ControlServer for SimControlServer {
                     }
                     self.app_settings.keep_alive_enabled = keep_alive;
                 }
-                if let Some(next_preset) = theme_preset {
-                    self.theme_preset = next_preset;
-                    self.app_settings.theme_preset = next_preset;
-                }
                 if let Some(next_attention) = attention_color {
                     self.app_settings.attention_color = next_attention.to_option();
                 }
-                if theme_preset.is_some() || attention_color.is_some() {
+                if let Some(custom_id) = custom_palette_id {
+                    if let Some(palette) = self.assets.palette(&custom_id) {
+                        self.custom_palette_id = Some(custom_id);
+                        self.theme_colors =
+                            palette.colors.with_attention_color(self.app_settings.attention_color);
+                    }
+                } else if let Some(next_preset) = theme_preset {
+                    self.theme_preset = next_preset;
+                    self.app_settings.theme_preset = next_preset;
+                    self.custom_palette_id = None;
                     self.theme_colors =
                         ThemeColors::resolve(self.theme_preset, self.app_settings.attention_color);
+                } else if attention_color.is_some() {
+                    let base = self
+                        .custom_palette_id
+                        .as_deref()
+                        .and_then(|id| self.assets.palette(id))
+                        .map_or_else(
+                            || ThemeColors::from_preset(self.theme_preset),
+                            |palette| palette.colors,
+                        );
+                    self.theme_colors = base.with_attention_color(self.app_settings.attention_color);
                 }
                 if let Some(pack) = icon_pack {
                     self.buddies.set_active_pack(pack);
                     self.app_settings.icon_pack = pack;
+                }
+                if let Some(maybe_character) = resolved_custom_buddy {
+                    self.buddies.set_active_custom_buddy(maybe_character);
                 }
                 if apply_to_all {
                     self.buddies.clear_all_sprite_overrides();
@@ -7753,7 +8617,9 @@ impl ControlServer for SimControlServer {
                         self.ambient_picker_open = false;
                     }
                 }
-                if let Some(preset) = ambient_preset {
+                if let Some(custom_id) = custom_ambient_id {
+                    self.ambient.set_custom_ambient_id(Some(custom_id));
+                } else if let Some(preset) = ambient_preset {
                     self.ambient.set_preset(preset);
                 }
                 if let Some(skip_permissions) = dangerously_skip_permissions {
@@ -8156,12 +9022,152 @@ impl ControlServer for SimControlServer {
                 self.sync_sim_drawer_side_effects();
                 Ok(payload)
             }
-            ControlCommand::SetTheme { preset, overrides } => Ok(execute_set_theme(
-                &mut self.theme_preset,
-                &mut self.theme_colors,
+            ControlCommand::SetTheme {
                 preset,
-                &overrides,
+                custom_palette_id,
+                overrides,
+            } => {
+                if let Some(custom_id) = custom_palette_id {
+                    let palette = self.assets.palette(&custom_id).cloned().ok_or_else(|| {
+                        ControlError::InvalidParams {
+                            tool: "set_theme".into(),
+                            message: format!(
+                                "unknown theme preset `{custom_id}` (expected owo-brass, midnight, nord, gruvbox, catppuccin, tokyo_night, monochrome_dark, slate-light, monochrome_light, or a saved custom palette id)"
+                            ),
+                        }
+                    })?;
+                    self.custom_palette_id = Some(custom_id.clone());
+                    self.theme_colors = palette
+                        .colors
+                        .with_attention_color(self.app_settings.attention_color)
+                        .with_overrides(&overrides);
+                    let mut out = BTreeMap::new();
+                    out.insert("preset".into(), JsonValue::String(custom_id));
+                    out.insert("is_custom".into(), JsonValue::Bool(true));
+                    out.insert("colors".into(), self.theme_colors.to_json());
+                    Ok(JsonValue::Object(out))
+                } else {
+                    if preset.is_some() {
+                        self.custom_palette_id = None;
+                    }
+                    Ok(execute_set_theme(
+                        &mut self.theme_preset,
+                        &mut self.theme_colors,
+                        preset,
+                        &overrides,
+                    ))
+                }
+            }
+            ControlCommand::CreatePalette { palette, activate } => {
+                let saved = self.assets.save_palette(palette)?;
+                if activate {
+                    self.custom_palette_id = Some(saved.id.clone());
+                    self.theme_colors = saved
+                        .colors
+                        .with_attention_color(self.app_settings.attention_color);
+                }
+                let mut out = BTreeMap::new();
+                out.insert("palette".into(), saved.to_json());
+                out.insert("activated".into(), JsonValue::Bool(activate));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::ListPalettes => Ok(serialize_palettes_list_payload(
+                &self.assets,
+                self.theme_preset,
+                self.custom_palette_id.as_deref(),
             )),
+            ControlCommand::DeletePalette { id } => {
+                let removed = self.assets.delete_palette(&id)?;
+                let mut reset_to_builtin = false;
+                if self.custom_palette_id.as_deref() == Some(id.as_str()) {
+                    self.custom_palette_id = None;
+                    self.theme_colors =
+                        ThemeColors::resolve(self.theme_preset, self.app_settings.attention_color);
+                    reset_to_builtin = true;
+                }
+                let mut out = BTreeMap::new();
+                out.insert("deleted".into(), JsonValue::String(removed.id));
+                out.insert(
+                    "reset_to_builtin".into(),
+                    JsonValue::Bool(reset_to_builtin),
+                );
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::CreateAmbient { spec, activate } => {
+                let saved = self.assets.save_ambient(spec)?;
+                if activate {
+                    self.ambient.set_visible(true);
+                    self.ambient.set_custom_ambient_id(Some(saved.id.clone()));
+                }
+                let mut out = BTreeMap::new();
+                out.insert("ambient".into(), saved.to_json());
+                out.insert("activated".into(), JsonValue::Bool(activate));
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::ListAmbients => Ok(serialize_ambients_list_payload(
+                &self.assets,
+                self.ambient.preset(),
+                self.ambient.custom_ambient_id(),
+            )),
+            ControlCommand::DeleteAmbient { id } => {
+                let removed = self.assets.delete_ambient(&id)?;
+                let mut reset_to_builtin = false;
+                if self.ambient.custom_ambient_id() == Some(id.as_str()) {
+                    self.ambient.set_custom_ambient_id(None);
+                    reset_to_builtin = true;
+                }
+                let mut out = BTreeMap::new();
+                out.insert("deleted".into(), JsonValue::String(removed.id));
+                out.insert(
+                    "reset_to_builtin".into(),
+                    JsonValue::Bool(reset_to_builtin),
+                );
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::CreateBuddySprite {
+                id,
+                label,
+                description,
+                states,
+                session_id,
+                apply_to_all,
+            } => {
+                if let Some(sid) = session_id
+                    && self.runtime.controller().session(sid).is_none()
+                {
+                    return Err(ControlError::Core(CoreError::UnknownSession(sid)));
+                }
+                let saved = self
+                    .assets
+                    .create_buddy_sprite(&id, label, description, states)?;
+                let character = saved.to_character(sim_decode_png_placeholder)?;
+                self.buddies.refresh_custom_buddy(character.clone());
+                if apply_to_all {
+                    self.buddies.clear_all_sprite_overrides();
+                    self.buddies.set_active_custom_buddy(Some(character.clone()));
+                } else if let Some(sid) = session_id {
+                    self.buddies.set_custom_character_override(sid, character);
+                }
+                let mut out = BTreeMap::new();
+                out.insert("buddy".into(), saved.summary_to_json());
+                out.insert("applied_to_all".into(), JsonValue::Bool(apply_to_all));
+                if let Some(sid) = session_id {
+                    out.insert("session_id".into(), session_id_to_json(sid));
+                }
+                Ok(JsonValue::Object(out))
+            }
+            ControlCommand::ListBuddySprites => Ok(serialize_buddy_sprites_list_payload(
+                &self.assets,
+                self.buddies.active_custom_buddy_id(),
+            )),
+            ControlCommand::DeleteBuddySprite { id } => {
+                let removed = self.assets.delete_buddy_sprite(&id)?;
+                let cleared_active = self.buddies.clear_custom_buddy_by_id(&id);
+                let mut out = BTreeMap::new();
+                out.insert("deleted".into(), JsonValue::String(removed.id));
+                out.insert("cleared_references".into(), JsonValue::Bool(cleared_active));
+                Ok(JsonValue::Object(out))
+            }
             ControlCommand::GetKeepAliveStatus => {
                 let controller = self.runtime.controller();
                 let summary = self
@@ -8206,12 +9212,33 @@ impl ControlServer for SimControlServer {
                     self.keep_alive_error.as_deref(),
                 )
             }
-            ControlCommand::SetBuddySprite { session_id, sprite } => apply_buddy_sprite_command(
-                self.runtime.controller(),
-                &mut self.buddies,
-                session_id,
-                sprite,
-            ),
+            ControlCommand::SetBuddySprite { session_id, sprite } => match sprite {
+                BuddySpriteCommand::CustomBuddy { id } => {
+                    if self.runtime.controller().session(session_id).is_none() {
+                        return Err(ControlError::Core(CoreError::UnknownSession(session_id)));
+                    }
+                    let asset = self.assets.buddy(&id).ok_or_else(|| {
+                        ControlError::Asset(AssetError::NotFound {
+                            category: crate::assets::AssetCategory::Buddy,
+                            id: id.clone(),
+                        })
+                    })?;
+                    let character = asset.to_character(sim_decode_png_placeholder)?;
+                    self.buddies
+                        .set_custom_character_override(session_id, character);
+                    let mut out = BTreeMap::new();
+                    out.insert("session_id".into(), session_id_to_json(session_id));
+                    out.insert("mode".into(), JsonValue::String("custom_buddy".into()));
+                    out.insert("custom_buddy_id".into(), JsonValue::String(id));
+                    Ok(JsonValue::Object(out))
+                }
+                other => apply_buddy_sprite_command(
+                    self.runtime.controller(),
+                    &mut self.buddies,
+                    session_id,
+                    other,
+                ),
+            },
             ControlCommand::SetBuddyNote { session_id, note } => apply_buddy_note_command(
                 self.runtime.controller(),
                 &mut self.buddies,
@@ -8539,4 +9566,20 @@ impl ControlServer for SimControlServer {
             }
         }
     }
+}
+
+/// Pure-Rust simulated PNG decoder extracting validated `IHDR` dimensions for `SimControlServer` (`PROG-039`, `PROG-045`).
+#[cfg(any(test, feature = "sim"))]
+fn sim_decode_png_placeholder(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.len() < 24 {
+        return Err("truncated PNG bytes".into());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let len = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "PNG dimension overflow".to_string())?;
+    Ok((width, height, vec![255u8; len]))
 }

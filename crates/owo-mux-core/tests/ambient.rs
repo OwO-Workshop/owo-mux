@@ -153,7 +153,7 @@ fn ambient_persistence_round_trips_and_handles_missing_and_corrupt_files() -> Te
             let state = AmbientSliverState::new(visible, preset);
             save_ambient_state_atomic(&path, &state)?;
             let loaded = load_ambient_state(&path)?;
-            assert_eq!(loaded, Some(state));
+            assert_eq!(loaded, Some(state.clone()));
 
             let serialized = serialize_ambient_state(&state);
             assert_eq!(parse_ambient_state(&serialized)?, state);

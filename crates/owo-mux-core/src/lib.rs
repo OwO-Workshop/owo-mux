@@ -4,6 +4,7 @@ mod agent_detect;
 mod ambient;
 mod artifact_discovery;
 mod artifacts;
+mod assets;
 mod buddies;
 mod control;
 mod controller;
@@ -42,8 +43,9 @@ pub use ambient::{
     AmbientSliverState, DEFAULT_AMBIENT_STATE_RELATIVE_PATH, MAX_AMBIENT_HEIGHT, MAX_AMBIENT_WIDTH,
     default_ambient_state_path, fast_sin, load_ambient_state, parse_ambient_state,
     render_ambient_frame, render_ambient_frame_bgra, render_ambient_frame_scalar_reference,
-    render_ambient_nv12_planes, render_ambient_pixel, save_ambient_state_atomic,
-    serialize_ambient_state,
+    render_ambient_nv12_planes, render_ambient_pixel, render_custom_ambient_frame,
+    render_custom_ambient_frame_bgra, render_custom_ambient_nv12_planes,
+    render_custom_ambient_pixel, save_ambient_state_atomic, serialize_ambient_state,
 };
 pub use artifact_discovery::{
     ArtifactStreamScanner, DiscoveredArtifact, DiscoveredArtifactKind, DiscoveredArtifactSource,
@@ -61,10 +63,23 @@ pub use artifacts::{
     is_allowed_navigation_url, is_renderable_artifact_file, is_renderable_file_extension,
     mime_type_for_path,
 };
+pub use assets::{
+    ASSET_SCHEMA_VERSION, ActiveAssetSelections, AmbientEventKind, AmbientGradientStop,
+    AmbientLayerKind, AmbientLayerSpec, AmbientParticleGroupSpec, AmbientParticleMotion,
+    AmbientPeriodicEventSpec, AssetCategory, AssetError, AssetRegistry, CustomAmbientSpec,
+    CustomBuddyAsset, CustomBuddyFrameData, CustomBuddyFrameInput, CustomBuddyState,
+    CustomPaletteAsset, DEFAULT_ASSETS_DIR_RELATIVE_PATH, MAX_AMBIENT_GRADIENT_STOPS,
+    MAX_AMBIENT_JSON_BYTES, MAX_AMBIENT_PARTICLE_GROUPS, MAX_AMBIENT_PARTICLES_PER_GROUP,
+    MAX_AMBIENT_PERIODIC_EVENTS, MAX_AMBIENT_WAVE_LAYERS, MAX_ASSET_DESCRIPTION_CHARS,
+    MAX_ASSET_ID_LEN, MAX_ASSET_LABEL_CHARS, MAX_ASSETS_PER_CATEGORY, MAX_BUDDY_FRAME_FILE_BYTES,
+    MAX_BUDDY_FRAMES_PER_STATE, MAX_BUDDY_MANIFEST_JSON_BYTES, MAX_PALETTE_JSON_BYTES,
+    MAX_PIXEL_GRID_DIM, MAX_SELECTIONS_JSON_BYTES, default_assets_dir, default_label_from_slug,
+    resolve_asset_label, validate_asset_id, validate_custom_ambient_id, validate_custom_palette_id,
+};
 pub use buddies::{
     ALARMED_FRAME_DURATION_MS, BUDDY_ANIMATION_FRAME_COUNT, BUDDY_SPRITE_GRID_SIZE, BuddyError,
-    BuddyPose, BuddySpriteOverride, BuddyStateController, BuddyViewState, CustomSpriteGrid,
-    MAX_BUDDY_NOTE_DISPLAY_CHARS, MAX_CUSTOM_NOTE_CHARS, MAX_CUSTOM_SPRITE_DIM,
+    BuddyPose, BuddySpriteOverride, BuddyStateController, BuddyViewState, CustomBuddyCharacter,
+    CustomSpriteGrid, MAX_BUDDY_NOTE_DISPLAY_CHARS, MAX_CUSTOM_NOTE_CHARS, MAX_CUSTOM_SPRITE_DIM,
     MAX_PILL_LABEL_CHARS, SNOOZING_FRAME_DURATION_MS, TYPING_FRAME_DURATION_MS,
     WAVING_FRAME_DURATION_MS, compact_pill_label, frame_index_at, frame_index_for_icon_at,
     frame_index_for_icon_session, frame_index_for_session, parse_species_name, pose_for_status,
@@ -92,17 +107,19 @@ pub use control::{
     encode_control_health_request, encode_control_socket_request, evaluate_ui_heartbeat,
     execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
     execute_set_theme, handle_control_socket_line, handle_control_socket_line_with_health,
-    handle_removed_keep_alive_popover, jsonrpc_error_line, parse_ambient_preset_arg,
-    parse_attention_color_spec, parse_default_sidebar_mode_arg, parse_mcp_config,
-    parse_one_based_index_str, parse_panel_slot, parse_right_drawer_tab_arg, parse_session_id_str,
-    parse_session_status, parse_sidebar_mode_arg, parse_terminal_font_size_f64,
-    parse_terminal_key_name, parse_ticket_filter, parse_ticket_state, parse_toast_action_arg,
-    parse_toast_auto_dismiss_secs_f64, resolve_target_session_id, serialize_artifact_state_payload,
-    serialize_attention_result, serialize_close_result, serialize_cockpit_state,
+    handle_removed_keep_alive_popover, jsonrpc_error_line, parse_ambient_or_custom_arg,
+    parse_ambient_preset_arg, parse_attention_color_spec, parse_default_sidebar_mode_arg,
+    parse_mcp_config, parse_one_based_index_str, parse_panel_slot, parse_right_drawer_tab_arg,
+    parse_session_id_str, parse_session_status, parse_sidebar_mode_arg,
+    parse_terminal_font_size_f64, parse_terminal_key_name, parse_theme_or_custom_palette_arg,
+    parse_ticket_filter, parse_ticket_state, parse_toast_action_arg,
+    parse_toast_auto_dismiss_secs_f64, resolve_target_session_id, serialize_ambients_list_payload,
+    serialize_artifact_state_payload, serialize_attention_result,
+    serialize_buddy_sprites_list_payload, serialize_close_result, serialize_cockpit_state,
     serialize_cycle_result, serialize_dismiss_toasts_payload, serialize_dispatch_launcher_payload,
     serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
-    serialize_navigate_ui_payload, serialize_panels_payload, serialize_send_toast_payload,
-    serialize_session_payload, serialize_settings_state_payload, serialize_tickets_payload,
+    serialize_navigate_ui_payload, serialize_palettes_list_payload, serialize_panels_payload,
+    serialize_send_toast_payload, serialize_session_payload, serialize_settings_state_payload, serialize_tickets_payload,
     serialize_tickets_state_payload, serialize_ui_state_payload, serialize_windows_state_payload,
     session_id_to_json, tool_tier_by_name, validate_unix_socket_path, validate_wasm_panel_id,
 };
@@ -140,7 +157,8 @@ pub use input::{
     plan_click_to_cursor_bytes, shell_single_quote,
 };
 pub use json::{
-    JsonValue, MAX_CUSTOM_SPRITE_RGBA_BYTES, MAX_JSON_DEPTH, decode_base64, parse_json,
+    JsonValue, MAX_CUSTOM_SPRITE_RGBA_BYTES, MAX_JSON_DEPTH, decode_base64, encode_base64,
+    parse_json,
 };
 #[cfg(any(test, feature = "sim"))]
 pub use notifications::SimBellPlayer;

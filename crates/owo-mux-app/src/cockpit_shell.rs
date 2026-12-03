@@ -17,10 +17,11 @@ use gpui::{
     Task, Window, WindowHandle, canvas, div, prelude::*, px, rgb, rgba,
 };
 use owo_mux_core::{
-    ActiveRepoResolution, AmbientPreset, AmbientSliverState, AppSettings, ArtifactResolver,
-    ArtifactStateSnapshot, ArtifactTarget, AttentionColorUpdate, BuddyIconId, BuddySpriteCommand,
-    ClickCursorTrigger, CockpitController, CockpitRuntime, CockpitStateSnapshot, ControlCommand,
-    ControlError, CoreError, CycleDirection, DEFAULT_TERMINAL_FONT_SIZE_PX,
+    ActiveAssetSelections, ActiveRepoResolution, AmbientPreset, AmbientSliverState, AppSettings,
+    ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetRegistry, AttentionColorUpdate,
+    BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
+    CockpitStateSnapshot, ControlCommand, ControlError, CoreError, CustomBuddyCharacter,
+    CycleDirection, DEFAULT_TERMINAL_FONT_SIZE_PX,
     DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode, DiscoveredArtifact,
     DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget,
     Host, HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
@@ -45,30 +46,32 @@ use owo_mux_core::{
     build_reopen_session_palette_item, build_ticket_dispatch_prompt,
     capture_closed_session_history_entry, capture_persisted_sessions_preserving_order,
     clamp_terminal_font_size_px, clear_dismissed_remote_pane, current_epoch_ms,
-    decode_working_directory_path, default_ambient_state_path, default_session_history_path,
-    default_sessions_state_path, default_settings_path, encode_primary_screen_cmd_shortcut,
-    execute_get_session_status, execute_list_sessions, execute_read_terminal, execute_send_keys,
-    expand_tilde_path, extract_logical_line_at, extract_word_at, file_url_to_html_path,
-    format_dropped_paths, format_shell_path, group_tickets, handle_removed_keep_alive_popover,
-    is_safe_openable_url, is_ticket_sync_stale, is_valid_agent_command, load_ambient_state,
-    load_app_settings_or_default, load_session_history, load_sessions_state,
-    match_configured_repo_for_dir, merge_repo_ticket_records, normalize_html_artifact_path,
-    persisted_adoption_target_index, plan_worktree_dispatch, project_status_bar,
-    record_dismissed_remote_pane,
-    remove_remote_host_from_config_path, remove_remote_host_from_config_path_with_legacy,
-    resolve_active_session_repo, resolve_relative_artifact_path,
-    resolve_restored_working_directory, resolve_smart_copy_target, resolve_target_session_id,
-    serialize_ambient_state, serialize_app_settings, serialize_attention_result,
+    decode_working_directory_path, default_ambient_state_path, default_assets_dir,
+    default_session_history_path, default_sessions_state_path, default_settings_path,
+    encode_primary_screen_cmd_shortcut, execute_get_session_status, execute_list_sessions,
+    execute_read_terminal, execute_send_keys, expand_tilde_path, extract_logical_line_at,
+    extract_word_at, file_url_to_html_path, format_dropped_paths, format_shell_path, group_tickets,
+    handle_removed_keep_alive_popover, is_safe_openable_url, is_ticket_sync_stale,
+    is_valid_agent_command, load_ambient_state, load_app_settings_or_default, load_session_history,
+    load_sessions_state, match_configured_repo_for_dir, merge_repo_ticket_records,
+    normalize_html_artifact_path, persisted_adoption_target_index, plan_worktree_dispatch,
+    project_status_bar, record_dismissed_remote_pane, remove_remote_host_from_config_path,
+    remove_remote_host_from_config_path_with_legacy, resolve_active_session_repo,
+    resolve_relative_artifact_path, resolve_restored_working_directory, resolve_smart_copy_target,
+    resolve_target_session_id, serialize_ambient_state, serialize_ambients_list_payload,
+    serialize_app_settings, serialize_attention_result, serialize_buddy_sprites_list_payload,
     serialize_close_result, serialize_cockpit_state, serialize_cycle_result,
     serialize_dismiss_toasts_payload, serialize_dispatch_launcher_payload,
     serialize_dispatch_result, serialize_keep_alive_payload, serialize_layout_payload,
-    serialize_navigate_ui_payload, serialize_panels_payload, serialize_send_toast_payload,
-    serialize_session_history, serialize_sessions_state, serialize_settings_state_payload,
+    serialize_navigate_ui_payload, serialize_palettes_list_payload, serialize_panels_payload,
+    serialize_send_toast_payload, serialize_session_history, serialize_sessions_state,
+    serialize_settings_state_payload,
     serialize_tickets_payload, serialize_tickets_state_payload, session_id_to_json,
     should_auto_adopt_discovered_remote_pane, should_auto_refresh_visible_tickets,
     step_toast_auto_dismiss_secs, terminal_line_height_for_font_size, tickets_next_deadline_ms,
 };
 
+use crate::buddy_sprites::decode_rgba_png;
 use crate::control_socket::UnixControlListener;
 use crate::file_drop::{format_staging_status_banner, next_drop_id, stage_dropped_paths_to_remote};
 use crate::file_index::{
@@ -93,7 +96,7 @@ use crate::panels::{
     render_runbook_step_popover, render_session_tracker, render_sidebar_panel, render_status_bar,
     render_system_monitor_modal,
     render_ticket_detail_modal, render_tickets_kanban_modal, render_toast_overlay,
-    select_buddy_picker_pack, toggle_buddy_character_picker,
+    select_buddy_picker_custom_tab, select_buddy_picker_pack, toggle_buddy_character_picker,
 };
 use crate::persistence_worker::PersistenceWorker;
 use crate::remote_artifact::{
@@ -422,6 +425,12 @@ pub struct CockpitShell {
     host_config_path: Option<PathBuf>,
     /// User-configured application preferences persisted atomically to `settings.json`.
     app_settings: AppSettings,
+    /// Modular local custom asset registry (`~/Library/Application Support/owo-mux/assets/`).
+    assets: AssetRegistry,
+    /// Active saved custom palette slug overriding `theme_preset`, persisted in `assets/selections.json`.
+    custom_palette_id: Option<String>,
+    /// Pre-decoded animated multi-state custom Buddy characters keyed by asset slug.
+    custom_buddy_characters: BTreeMap<String, Arc<CustomBuddyCharacter>>,
     /// Lazily initialized `0o700` temp cache retaining remote SSH-pulled HTML files until app quit (`Drop`/`cleanup`).
     remote_artifact_cache: Option<Arc<RemoteArtifactCache>>,
     /// Monotonic generation tracker suppressing stale async remote SSH Artifact pulls.
@@ -675,7 +684,7 @@ impl CockpitShell {
             .as_deref()
             .map(|home| default_settings_path(Path::new(home)));
         let app_settings = restore_startup_settings(settings_path.as_deref());
-        let (theme_preset, theme_colors) = match apply_startup_app_settings(
+        let (theme_preset, mut theme_colors) = match apply_startup_app_settings(
             &mut runtime,
             &mut buddies.controller,
             &app_settings,
@@ -688,7 +697,73 @@ impl CockpitShell {
                 (ThemePreset::default(), ThemeColors::default())
             }
         };
-        let initial_ambient_state = restore_startup_ambient_state(ambient_state_path.as_deref());
+        let (assets, startup_selections) = match home_dir
+            .as_deref()
+            .map(|home| default_assets_dir(Path::new(home)))
+        {
+            Some(dir) => {
+                let registry = match AssetRegistry::load_from_dir(&dir) {
+                    Ok(reg) => reg,
+                    Err(err) => {
+                        eprintln!(
+                            "owo-mux failed to load local assets registry ({}): {err}",
+                            dir.display()
+                        );
+                        AssetRegistry::in_memory()
+                    }
+                };
+                let selections = match AssetRegistry::load_selections(&dir) {
+                    Ok(sel) => sel,
+                    Err(err) => {
+                        eprintln!(
+                            "owo-mux failed to load asset selections ({}): {err}",
+                            dir.display()
+                        );
+                        ActiveAssetSelections::default()
+                    }
+                };
+                (registry, selections)
+            }
+            None => (AssetRegistry::in_memory(), ActiveAssetSelections::default()),
+        };
+        let mut custom_buddy_characters: BTreeMap<String, Arc<CustomBuddyCharacter>> =
+            BTreeMap::new();
+        for (id, asset) in assets.buddies() {
+            match asset.to_character(decode_custom_buddy_png) {
+                Ok(character) => {
+                    custom_buddy_characters.insert(id.clone(), character);
+                }
+                Err(err) => {
+                    eprintln!("owo-mux failed to decode custom buddy `{id}`: {err}");
+                }
+            }
+        }
+        let custom_palette_id = startup_selections
+            .palette_id
+            .filter(|id| assets.palette(id).is_some());
+        if let Some(ref palette_id) = custom_palette_id
+            && let Some(palette) = assets.palette(palette_id)
+        {
+            theme_colors = palette
+                .colors
+                .with_attention_color(app_settings.attention_color);
+        }
+        if let Some(ref buddy_id) = startup_selections.workspace_buddy_id
+            && let Some(character) = custom_buddy_characters.get(buddy_id)
+        {
+            buddies
+                .controller
+                .set_active_custom_buddy(Some(Arc::clone(character)));
+        }
+        let mut initial_ambient_state = restore_startup_ambient_state(ambient_state_path.as_deref());
+        let startup_custom_ambient = initial_ambient_state
+            .custom_ambient_id()
+            .and_then(|id| assets.ambient(id))
+            .cloned()
+            .map(Arc::new);
+        if initial_ambient_state.custom_ambient_id().is_some() && startup_custom_ambient.is_none() {
+            initial_ambient_state.set_custom_ambient_id(None);
+        }
         let RestoredStartupSessions {
             pending_remote_sessions,
             live_saved_session_slots,
@@ -851,7 +926,10 @@ impl CockpitShell {
         let mut artifact_panel = ArtifactPanelHost::new();
         artifact_panel.set_visible(runtime.controller().is_panel_visible(PanelSlot::Artifact));
         let tickets_was_visible = runtime.controller().is_panel_visible(PanelSlot::Tickets);
-        let ambient_sliver = AmbientSliverHost::new(initial_ambient_state, window_is_active);
+        let mut ambient_sliver = AmbientSliverHost::new(initial_ambient_state, window_is_active);
+        if let Some(spec) = startup_custom_ambient {
+            ambient_sliver.set_custom_ambient(spec);
+        }
 
         let mut shell = Self {
             runtime,
@@ -899,6 +977,9 @@ impl CockpitShell {
             settings_path,
             host_config_path,
             app_settings,
+            assets,
+            custom_palette_id,
+            custom_buddy_characters,
             remote_artifact_cache: None,
             remote_artifact_fetch: RemoteArtifactFetchTracker::new(),
             right_drawer_resize: RightPanelResizeState::new(),
@@ -1705,20 +1786,68 @@ impl CockpitShell {
             ),
             ControlCommand::UpdateSettings {
                 theme_preset,
+                custom_palette_id,
                 attention_color,
                 icon_pack,
+                custom_buddy_id,
                 apply_to_all,
                 show_inline_buddies,
                 default_sidebar_mode,
                 terminal_font_size_px,
                 ambient_visible,
                 ambient_preset,
+                custom_ambient_id,
                 dangerously_skip_permissions,
                 confirm_close_session,
                 keep_alive_enabled,
                 notifications,
                 status_bar,
             } => {
+                if let Some(ref custom_id) = custom_palette_id
+                    && self.assets.palette(custom_id).is_none()
+                {
+                    return (
+                        Err(ControlError::InvalidParams {
+                            tool: "update_settings".into(),
+                            message: format!(
+                                "unknown theme preset `{custom_id}` (expected owo-brass, midnight, nord, gruvbox, catppuccin, tokyo_night, monochrome_dark, slate-light, monochrome_light, or a saved custom palette id)"
+                            ),
+                        }),
+                        false,
+                    );
+                }
+                if let Some(ref custom_id) = custom_ambient_id
+                    && self.assets.ambient(custom_id).is_none()
+                {
+                    return (
+                        Err(ControlError::InvalidParams {
+                            tool: "update_settings".into(),
+                            message: format!(
+                                "unknown ambient preset `{custom_id}` (expected aurora_drift, liquid_plasma, breathing_moire, lava_flow, aquarium, space, or a saved custom ambient id)"
+                            ),
+                        }),
+                        false,
+                    );
+                }
+                let resolved_custom_buddy = match custom_buddy_id {
+                    Some(Some(ref buddy_id)) => {
+                        let Some(character) = self.custom_buddy_characters.get(buddy_id).cloned()
+                        else {
+                            return (
+                                Err(ControlError::Asset(
+                                    owo_mux_core::AssetError::NotFound {
+                                        category: owo_mux_core::AssetCategory::Buddy,
+                                        id: buddy_id.clone(),
+                                    },
+                                )),
+                                false,
+                            );
+                        };
+                        Some(Some(character))
+                    }
+                    Some(None) => Some(None),
+                    None => None,
+                };
                 if let Some(enabled) = keep_alive_enabled
                     && let Err(err) = self.set_keep_alive_enabled(enabled, cx)
                 {
@@ -1729,7 +1858,13 @@ impl CockpitShell {
                 {
                     return (Err(ControlError::Core(err)), false);
                 }
-                if theme_preset.is_some() || attention_color.is_some() {
+                if let Some(custom_id) = custom_palette_id {
+                    if let Some(next_attention) = attention_color {
+                        self.app_settings.attention_color = next_attention.to_option();
+                        self.persist_settings_now();
+                    }
+                    self.set_custom_palette(&custom_id, cx);
+                } else if theme_preset.is_some() || attention_color.is_some() {
                     let _ = self.apply_theme_update(
                         theme_preset,
                         attention_color.map(AttentionColorUpdate::to_option),
@@ -1737,7 +1872,17 @@ impl CockpitShell {
                         cx,
                     );
                 }
-                if apply_to_all {
+                if let Some(maybe_character) = resolved_custom_buddy {
+                    if apply_to_all {
+                        self.buddies.controller.clear_all_sprite_overrides();
+                    }
+                    self.buddies
+                        .controller
+                        .set_active_custom_buddy(maybe_character);
+                    self.persist_asset_selections_now();
+                    self.persist_sessions_now();
+                    self.reschedule_deadline_timer_if_sooner(cx);
+                } else if apply_to_all {
                     let target_pack =
                         icon_pack.unwrap_or_else(|| self.buddies.controller.active_pack());
                     self.apply_icon_pack_to_all(target_pack, cx);
@@ -1753,7 +1898,9 @@ impl CockpitShell {
                 if let Some(font_px) = terminal_font_size_px {
                     self.set_terminal_font_size_px(font_px, None, cx);
                 }
-                if let Some(preset) = ambient_preset {
+                if let Some(custom_id) = custom_ambient_id {
+                    self.set_custom_ambient(&custom_id, cx);
+                } else if let Some(preset) = ambient_preset {
                     self.set_ambient_preset(preset, cx);
                 }
                 if let Some(enabled) = dangerously_skip_permissions {
@@ -2050,15 +2197,250 @@ impl CockpitShell {
                 let changed = result.is_ok();
                 (result, changed)
             }
-            ControlCommand::SetTheme { preset, overrides } => {
-                let changed = self.apply_theme_update(preset, None, Some(&overrides), cx);
-                let mut out = BTreeMap::new();
-                out.insert(
-                    "preset".into(),
-                    JsonValue::String(self.theme_preset.as_str().into()),
-                );
-                out.insert("colors".into(), self.theme_colors.to_json());
-                (Ok(JsonValue::Object(out)), changed)
+            ControlCommand::SetTheme {
+                preset,
+                custom_palette_id,
+                overrides,
+            } => {
+                if let Some(custom_id) = custom_palette_id {
+                    let Some(palette) = self.assets.palette(&custom_id).cloned() else {
+                        return (
+                            Err(ControlError::InvalidParams {
+                                tool: "set_theme".into(),
+                                message: format!(
+                                    "unknown theme preset `{custom_id}` (expected owo-brass, midnight, nord, gruvbox, catppuccin, tokyo_night, monochrome_dark, slate-light, monochrome_light, or a saved custom palette id)"
+                                ),
+                            }),
+                            false,
+                        );
+                    };
+                    self.custom_palette_id = Some(custom_id.clone());
+                    self.theme_colors = palette
+                        .colors
+                        .with_attention_color(self.app_settings.attention_color)
+                        .with_overrides(&overrides);
+                    *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+                    self.persist_asset_selections_now();
+                    cx.notify();
+                    let mut out = BTreeMap::new();
+                    out.insert("preset".into(), JsonValue::String(custom_id));
+                    out.insert("is_custom".into(), JsonValue::Bool(true));
+                    out.insert("colors".into(), self.theme_colors.to_json());
+                    (Ok(JsonValue::Object(out)), true)
+                } else {
+                    let changed = self.apply_theme_update(preset, None, Some(&overrides), cx);
+                    let mut out = BTreeMap::new();
+                    out.insert(
+                        "preset".into(),
+                        JsonValue::String(
+                            self.custom_palette_id
+                                .clone()
+                                .unwrap_or_else(|| self.theme_preset.as_str().into()),
+                        ),
+                    );
+                    out.insert(
+                        "is_custom".into(),
+                        JsonValue::Bool(self.custom_palette_id.is_some()),
+                    );
+                    out.insert("colors".into(), self.theme_colors.to_json());
+                    (Ok(JsonValue::Object(out)), changed)
+                }
+            }
+            ControlCommand::CreatePalette { palette, activate } => {
+                match self.assets.save_palette(palette) {
+                    Ok(saved) => {
+                        if activate || self.custom_palette_id.as_deref() == Some(saved.id.as_str())
+                        {
+                            self.set_custom_palette(&saved.id, cx);
+                        } else {
+                            cx.notify();
+                        }
+                        let mut out = BTreeMap::new();
+                        out.insert("palette".into(), saved.to_json());
+                        out.insert("activated".into(), JsonValue::Bool(activate));
+                        (Ok(JsonValue::Object(out)), true)
+                    }
+                    Err(err) => (Err(ControlError::Asset(err)), false),
+                }
+            }
+            ControlCommand::ListPalettes => (
+                Ok(serialize_palettes_list_payload(
+                    &self.assets,
+                    self.theme_preset,
+                    self.custom_palette_id.as_deref(),
+                )),
+                false,
+            ),
+            ControlCommand::DeletePalette { id } => match self.assets.delete_palette(&id) {
+                Ok(removed) => {
+                    let mut reset_to_builtin = false;
+                    if self.custom_palette_id.as_deref() == Some(id.as_str()) {
+                        self.custom_palette_id = None;
+                        self.theme_colors = ThemeColors::resolve(
+                            self.theme_preset,
+                            self.app_settings.attention_color,
+                        );
+                        *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+                        self.persist_asset_selections_now();
+                        reset_to_builtin = true;
+                    }
+                    cx.notify();
+                    let mut out = BTreeMap::new();
+                    out.insert("deleted".into(), JsonValue::String(removed.id));
+                    out.insert(
+                        "reset_to_builtin".into(),
+                        JsonValue::Bool(reset_to_builtin),
+                    );
+                    (Ok(JsonValue::Object(out)), true)
+                }
+                Err(err) => (Err(ControlError::Asset(err)), false),
+            },
+            ControlCommand::CreateAmbient { spec, activate } => {
+                match self.assets.save_ambient(spec) {
+                    Ok(saved) => {
+                        if activate {
+                            let _ = self.set_ambient_visible(true, cx);
+                            self.set_custom_ambient(&saved.id, cx);
+                        } else if self.ambient_sliver.custom_ambient_id() == Some(saved.id.as_str())
+                        {
+                            self.ambient_sliver
+                                .set_custom_ambient(Arc::new(saved.clone()));
+                            cx.notify();
+                        } else {
+                            cx.notify();
+                        }
+                        let mut out = BTreeMap::new();
+                        out.insert("ambient".into(), saved.to_json());
+                        out.insert("activated".into(), JsonValue::Bool(activate));
+                        (Ok(JsonValue::Object(out)), true)
+                    }
+                    Err(err) => (Err(ControlError::Asset(err)), false),
+                }
+            }
+            ControlCommand::ListAmbients => (
+                Ok(serialize_ambients_list_payload(
+                    &self.assets,
+                    self.ambient_sliver.preset(),
+                    self.ambient_sliver.custom_ambient_id(),
+                )),
+                false,
+            ),
+            ControlCommand::DeleteAmbient { id } => match self.assets.delete_ambient(&id) {
+                Ok(removed) => {
+                    let mut reset_to_builtin = false;
+                    if self.ambient_sliver.custom_ambient_id() == Some(id.as_str()) {
+                        self.ambient_sliver.clear_custom_ambient();
+                        self.persist_ambient_state_now();
+                        reset_to_builtin = true;
+                    }
+                    cx.notify();
+                    let mut out = BTreeMap::new();
+                    out.insert("deleted".into(), JsonValue::String(removed.id));
+                    out.insert(
+                        "reset_to_builtin".into(),
+                        JsonValue::Bool(reset_to_builtin),
+                    );
+                    (Ok(JsonValue::Object(out)), true)
+                }
+                Err(err) => (Err(ControlError::Asset(err)), false),
+            },
+            ControlCommand::CreateBuddySprite {
+                id,
+                label,
+                description,
+                states,
+                session_id,
+                apply_to_all,
+            } => {
+                if let Some(sid) = session_id
+                    && self.runtime.controller().session(sid).is_none()
+                {
+                    return (
+                        Err(ControlError::Core(CoreError::UnknownSession(sid))),
+                        false,
+                    );
+                }
+                for inputs in states.values() {
+                    for input in inputs {
+                        if let owo_mux_core::CustomBuddyFrameInput::Png { bytes } = input
+                            && let Err(reason) = decode_custom_buddy_png(bytes)
+                        {
+                            return (
+                                Err(ControlError::Asset(
+                                    owo_mux_core::AssetError::Validation {
+                                        category: owo_mux_core::AssetCategory::Buddy,
+                                        message: format!("invalid PNG frame: {reason}"),
+                                    },
+                                )),
+                                false,
+                            );
+                        }
+                    }
+                }
+                match self
+                    .assets
+                    .create_buddy_sprite(&id, label, description, states)
+                {
+                    Ok(saved) => match saved.to_character(decode_custom_buddy_png) {
+                        Ok(character) => {
+                            self.custom_buddy_characters
+                                .insert(saved.id.clone(), Arc::clone(&character));
+                            self.buddies
+                                .controller
+                                .refresh_custom_buddy(Arc::clone(&character));
+                            if apply_to_all {
+                                self.buddies.controller.clear_all_sprite_overrides();
+                                self.buddies
+                                    .controller
+                                    .set_active_custom_buddy(Some(Arc::clone(&character)));
+                                self.persist_asset_selections_now();
+                                self.persist_sessions_now();
+                            } else if let Some(sid) = session_id {
+                                self.buddies
+                                    .controller
+                                    .set_custom_character_override(sid, character);
+                                self.persist_sessions_now();
+                            }
+                            self.reschedule_deadline_timer_if_sooner(cx);
+                            cx.notify();
+                            let mut out = BTreeMap::new();
+                            out.insert("buddy".into(), saved.summary_to_json());
+                            out.insert("applied_to_all".into(), JsonValue::Bool(apply_to_all));
+                            if let Some(sid) = session_id {
+                                out.insert("session_id".into(), session_id_to_json(sid));
+                            }
+                            (Ok(JsonValue::Object(out)), true)
+                        }
+                        Err(err) => (Err(ControlError::Asset(err)), false),
+                    },
+                    Err(err) => (Err(ControlError::Asset(err)), false),
+                }
+            }
+            ControlCommand::ListBuddySprites => (
+                Ok(serialize_buddy_sprites_list_payload(
+                    &self.assets,
+                    self.buddies.controller.active_custom_buddy_id(),
+                )),
+                false,
+            ),
+            ControlCommand::DeleteBuddySprite { id } => {
+                match self.assets.delete_buddy_sprite(&id) {
+                    Ok(removed) => {
+                        self.custom_buddy_characters.remove(&id);
+                        let cleared = self.buddies.controller.clear_custom_buddy_by_id(&id);
+                        if cleared {
+                            self.persist_asset_selections_now();
+                            self.persist_sessions_now();
+                        }
+                        self.reschedule_deadline_timer_if_sooner(cx);
+                        cx.notify();
+                        let mut out = BTreeMap::new();
+                        out.insert("deleted".into(), JsonValue::String(removed.id));
+                        out.insert("cleared_references".into(), JsonValue::Bool(cleared));
+                        (Ok(JsonValue::Object(out)), true)
+                    }
+                    Err(err) => (Err(ControlError::Asset(err)), false),
+                }
             }
             ControlCommand::GetKeepAliveStatus => {
                 let controller = self.runtime.controller();
@@ -2089,19 +2471,50 @@ impl CockpitShell {
                     false,
                 )
             }
-            ControlCommand::SetBuddySprite { session_id, sprite } => {
-                let result = apply_buddy_sprite_command(
-                    self.runtime.controller(),
-                    &mut self.buddies.controller,
-                    session_id,
-                    sprite,
-                );
-                let changed = result.is_ok();
-                if changed {
+            ControlCommand::SetBuddySprite { session_id, sprite } => match sprite {
+                BuddySpriteCommand::CustomBuddy { id } => {
+                    if self.runtime.controller().session(session_id).is_none() {
+                        return (
+                            Err(ControlError::Core(CoreError::UnknownSession(session_id))),
+                            false,
+                        );
+                    }
+                    let Some(character) = self.custom_buddy_characters.get(&id).cloned() else {
+                        return (
+                            Err(ControlError::Asset(
+                                owo_mux_core::AssetError::NotFound {
+                                    category: owo_mux_core::AssetCategory::Buddy,
+                                    id,
+                                },
+                            )),
+                            false,
+                        );
+                    };
+                    self.buddies
+                        .controller
+                        .set_custom_character_override(session_id, character);
                     self.persist_sessions_now();
+                    self.reschedule_deadline_timer_if_sooner(cx);
+                    let mut out = BTreeMap::new();
+                    out.insert("session_id".into(), session_id_to_json(session_id));
+                    out.insert("mode".into(), JsonValue::String("custom_buddy".into()));
+                    out.insert("custom_buddy_id".into(), JsonValue::String(id));
+                    (Ok(JsonValue::Object(out)), true)
                 }
-                (result, changed)
-            }
+                other => {
+                    let result = apply_buddy_sprite_command(
+                        self.runtime.controller(),
+                        &mut self.buddies.controller,
+                        session_id,
+                        other,
+                    );
+                    let changed = result.is_ok();
+                    if changed {
+                        self.persist_sessions_now();
+                    }
+                    (result, changed)
+                }
+            },
             ControlCommand::SetBuddyNote { session_id, note } => {
                 let result = apply_buddy_note_command(
                     self.runtime.controller(),
@@ -3577,17 +3990,54 @@ impl CockpitShell {
         }
     }
 
+    /// Switches the open Buddy character picker to the saved Custom Buddy tab without closing it.
+    pub(crate) fn select_buddy_picker_custom_tab(&mut self, cx: &mut Context<Self>) {
+        if select_buddy_picker_custom_tab(&mut self.buddy_picker) {
+            self.reschedule_deadline_timer_if_sooner(cx);
+            cx.notify();
+        }
+    }
+
+    /// Applies a saved custom Buddy character workspace-wide to all Sessions, closes the picker, and persists selection.
+    pub(crate) fn apply_custom_buddy_to_all(
+        &mut self,
+        buddy_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(character) = self.custom_buddy_characters.get(buddy_id).cloned() {
+            self.buddies.controller.clear_all_sprite_overrides();
+            self.buddies
+                .controller
+                .set_active_custom_buddy(Some(character));
+            self.buddy_picker = None;
+            self.last_error = None;
+            self.persist_asset_selections_now();
+            self.persist_sessions_now();
+            self.reschedule_deadline_timer_if_sooner(cx);
+        } else {
+            self.last_error = Some(format!("custom buddy `{buddy_id}` not found"));
+        }
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
     /// Switches the workspace-wide active Icon Pack live, immediately re-skinning all non-overridden Sessions.
     pub(crate) fn set_active_icon_pack(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
-        if self.buddies.controller.active_pack() == pack && self.app_settings.icon_pack == pack {
+        if self.buddies.controller.active_pack() == pack
+            && self.app_settings.icon_pack == pack
+            && self.buddies.controller.active_custom_buddy().is_none()
+        {
             return;
         }
         self.buddies.controller.set_active_pack(pack);
         self.app_settings.icon_pack = pack;
         if let Some(picker) = self.buddy_picker.as_mut() {
             picker.selected_pack = pack;
+            picker.custom_tab_selected = false;
         }
         self.persist_settings_now();
+        self.persist_asset_selections_now();
         self.persist_sessions_now();
         self.reschedule_deadline_timer_if_sooner(cx);
         cx.notify();
@@ -3596,16 +4046,23 @@ impl CockpitShell {
     /// Switches the workspace-wide active Icon Pack and clears every per-Session sprite override
     /// so all open Sessions immediately display `pack` while preserving custom Buddy notes.
     pub(crate) fn apply_icon_pack_to_all(&mut self, pack: IconPackId, cx: &mut Context<Self>) {
+        let had_custom_workspace = self.buddies.controller.active_custom_buddy().is_some();
         if !apply_icon_pack_to_all_state(
             &mut self.buddies.controller,
             &mut self.app_settings,
             &mut self.buddy_picker,
             &mut self.pending_remote_sessions,
             pack,
-        ) {
+        ) && !had_custom_workspace
+        {
             return;
         }
+        if had_custom_workspace {
+            self.buddies.controller.set_active_pack(pack);
+            self.buddies.controller.clear_all_sprite_overrides();
+        }
         self.persist_settings_now();
+        self.persist_asset_selections_now();
         self.persist_sessions_now();
         self.reschedule_deadline_timer_if_sooner(cx);
         cx.notify();
@@ -3632,14 +4089,21 @@ impl CockpitShell {
         let snapshot = self.settings_snapshot();
         SettingsStateSnapshot {
             theme_preset: snapshot.theme_preset,
+            custom_palette_id: snapshot.custom_palette_id,
             attention_color: snapshot.attention_color,
             effective_attention_color: snapshot.theme_colors.status_attention,
             icon_pack: snapshot.icon_pack,
+            active_custom_buddy_id: self
+                .buddies
+                .controller
+                .active_custom_buddy_id()
+                .map(str::to_string),
             show_inline_buddies: snapshot.show_inline_buddies,
             default_sidebar_mode: snapshot.default_sidebar_mode,
             terminal_font_size_px: snapshot.terminal_font_size_px,
             ambient_visible: snapshot.ambient_visible,
             ambient_preset: snapshot.ambient_preset,
+            custom_ambient_id: snapshot.custom_ambient_id,
             dangerously_skip_permissions: snapshot.dangerously_skip_permissions,
             confirm_close_session: snapshot.confirm_close_session,
             keep_alive_enabled: snapshot.keep_alive_enabled,
@@ -3818,6 +4282,7 @@ impl CockpitShell {
                         session_id: target_id,
                         anchor_y_px,
                         selected_pack: initial_pack,
+                        custom_tab_selected: false,
                     });
                     self.reschedule_deadline_timer_if_sooner(cx);
                 } else {
@@ -3990,9 +4455,23 @@ impl CockpitShell {
         let keep_alive_summary = self
             .keep_alive
             .summary(controller.hosts(), controller.sessions());
+        let custom_palettes = self
+            .assets
+            .palettes()
+            .values()
+            .map(|p| (p.id.clone(), p.label.clone(), p.colors))
+            .collect();
+        let custom_ambients = self
+            .assets
+            .ambients()
+            .values()
+            .map(|a| (a.id.clone(), a.label.clone()))
+            .collect();
         SettingsSnapshot {
             icon_pack: self.buddies.controller.active_pack(),
             theme_preset: self.theme_preset,
+            custom_palette_id: self.custom_palette_id.clone(),
+            custom_palettes,
             attention_color: self.app_settings.attention_color,
             theme_colors: self.theme_colors,
             show_inline_buddies: controller.is_panel_visible(PanelSlot::BuddiesSliver),
@@ -4002,6 +4481,8 @@ impl CockpitShell {
             ),
             ambient_visible: self.ambient_sliver.is_visible(),
             ambient_preset: self.ambient_sliver.preset(),
+            custom_ambient_id: self.ambient_sliver.custom_ambient_id().map(str::to_string),
+            custom_ambients,
             dangerously_skip_permissions: self.app_settings.dangerously_skip_permissions,
             confirm_close_session: self.app_settings.confirm_close_session,
             keep_alive_enabled: self.keep_alive.is_enabled(),
@@ -4129,6 +4610,32 @@ impl CockpitShell {
         overrides: Option<&ThemeOverrides>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if next_preset.is_none()
+            && let Some(custom_id) = self.custom_palette_id.clone()
+            && let Some(palette) = self.assets.palette(&custom_id)
+        {
+            let target_attention = next_attention_color.unwrap_or(self.app_settings.attention_color);
+            let mut next_colors = palette.colors.with_attention_color(target_attention);
+            if let Some(ov) = overrides {
+                next_colors = next_colors.with_overrides(ov);
+            }
+            let attention_changed = target_attention != self.app_settings.attention_color;
+            if !attention_changed && next_colors == self.theme_colors {
+                return false;
+            }
+            self.app_settings.attention_color = target_attention;
+            self.theme_colors = next_colors;
+            *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+            if attention_changed {
+                self.persist_settings_now();
+            }
+            cx.notify();
+            return true;
+        }
+        let had_custom = self.custom_palette_id.is_some();
+        if next_preset.is_some() {
+            self.custom_palette_id = None;
+        }
         let Some(transition) = resolve_next_theme_state(
             self.theme_preset,
             self.app_settings.attention_color,
@@ -4137,6 +4644,18 @@ impl CockpitShell {
             next_attention_color,
             overrides,
         ) else {
+            if had_custom && next_preset.is_some() {
+                let mut next_colors =
+                    ThemeColors::resolve(self.theme_preset, self.app_settings.attention_color);
+                if let Some(ov) = overrides {
+                    next_colors = next_colors.with_overrides(ov);
+                }
+                self.theme_colors = next_colors;
+                *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+                self.persist_asset_selections_now();
+                cx.notify();
+                return true;
+            }
             return false;
         };
         self.theme_preset = transition.preset;
@@ -4147,8 +4666,45 @@ impl CockpitShell {
         if transition.settings_changed {
             self.persist_settings_now();
         }
+        if had_custom && next_preset.is_some() {
+            self.persist_asset_selections_now();
+        }
         cx.notify();
         true
+    }
+
+    /// Activates a saved custom color palette live across windows and persists `assets/selections.json`.
+    pub(crate) fn set_custom_palette(&mut self, palette_id: &str, cx: &mut Context<Self>) {
+        let Some(palette) = self.assets.palette(palette_id) else {
+            return;
+        };
+        let next_colors = palette
+            .colors
+            .with_attention_color(self.app_settings.attention_color);
+        if self.custom_palette_id.as_deref() == Some(palette_id) && self.theme_colors == next_colors
+        {
+            return;
+        }
+        self.custom_palette_id = Some(palette_id.to_string());
+        self.theme_colors = next_colors;
+        *self.shaped_row_cache.borrow_mut() = ShapedRowCache::new();
+        self.persist_asset_selections_now();
+        cx.notify();
+    }
+
+    /// Atomically persists active custom palette and workspace custom Buddy selections to `assets/selections.json`.
+    fn persist_asset_selections_now(&self) {
+        let selections = ActiveAssetSelections {
+            palette_id: self.custom_palette_id.clone(),
+            workspace_buddy_id: self
+                .buddies
+                .controller
+                .active_custom_buddy_id()
+                .map(str::to_string),
+        };
+        if let Err(err) = self.assets.save_selections(&selections) {
+            eprintln!("owo-mux failed to persist asset selections: {err}");
+        }
     }
 
     /// Switches the cockpit Theme Preset live across both windows and persists `settings.json` atomically.
@@ -4952,13 +5508,34 @@ impl CockpitShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match apply_buddy_picker_sprite(
-            self.runtime.controller(),
-            &mut self.buddies.controller,
-            &mut self.buddy_picker,
-            session_id,
-            sprite,
-        ) {
+        let outcome = match sprite {
+            BuddySpriteCommand::CustomBuddy { id } => {
+                self.buddy_picker = None;
+                if self.runtime.controller().session(session_id).is_none() {
+                    Err(ControlError::Core(CoreError::UnknownSession(session_id)))
+                } else if let Some(character) = self.custom_buddy_characters.get(&id).cloned() {
+                    self.buddies
+                        .controller
+                        .set_custom_character_override(session_id, character);
+                    Ok(())
+                } else {
+                    Err(ControlError::Asset(
+                        owo_mux_core::AssetError::NotFound {
+                            category: owo_mux_core::AssetCategory::Buddy,
+                            id,
+                        },
+                    ))
+                }
+            }
+            other => apply_buddy_picker_sprite(
+                self.runtime.controller(),
+                &mut self.buddies.controller,
+                &mut self.buddy_picker,
+                session_id,
+                other,
+            ),
+        };
+        match outcome {
             Ok(()) => {
                 self.last_error = None;
                 self.persist_sessions_now();
@@ -6481,12 +7058,34 @@ impl CockpitShell {
 
     /// Switches the active ambient visualization preset, persists `ambient.json`, and notifies observers (`RULE-027`).
     pub(crate) fn set_ambient_preset(&mut self, preset: AmbientPreset, cx: &mut Context<Self>) {
-        let changed = self.ambient_sliver.preset() != preset;
+        let changed = self.ambient_sliver.preset() != preset
+            || self.ambient_sliver.custom_ambient_id().is_some();
         self.ambient_sliver.set_preset(preset);
         if changed {
             self.persist_ambient_state_now();
             cx.notify();
         }
+    }
+
+    /// Switches the active ambient bar to a saved custom procedural ambient and persists `ambient.json` (`RULE-027`).
+    pub(crate) fn set_custom_ambient(&mut self, ambient_id: &str, cx: &mut Context<Self>) {
+        let Some(spec) = self.assets.ambient(ambient_id).cloned() else {
+            return;
+        };
+        self.ambient_sliver.set_custom_ambient(Arc::new(spec));
+        self.persist_ambient_state_now();
+        cx.notify();
+    }
+
+    /// Immediately switches the ambient visualization to a saved custom ambient from the main cockpit popover and persists `ambient.json`.
+    pub(crate) fn select_custom_ambient(
+        &mut self,
+        ambient_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_custom_ambient(ambient_id, cx);
+        self.focus_handle.focus(window);
     }
 
     /// Toggles the optional top-middle native ambient visualization bar (`Cmd+Shift+V`),
@@ -10874,10 +11473,13 @@ impl Render for CockpitShell {
             viewport_width_px,
             sidebar_width_px,
         );
+        let custom_buddy_list: Vec<Arc<CustomBuddyCharacter>> =
+            self.custom_buddy_characters.values().cloned().collect();
         let buddy_picker_overlay = active_buddy_picker.map(|picker| {
             render_buddy_character_picker(
                 controller,
                 &mut self.buddies,
+                &custom_buddy_list,
                 picker,
                 now_ms,
                 BuddyCharacterPickerViewport {
@@ -11093,7 +11695,18 @@ impl Render for CockpitShell {
                             })
                             .child(self.render_terminal_panel(is_focused, cx))
                             .when(ambient_visible, |el| {
-                                el.child(render_ambient_sliver(&self.ambient_sliver, colors, cx))
+                                let custom_ambients: Vec<(&str, &str)> = self
+                                    .assets
+                                    .ambients()
+                                    .values()
+                                    .map(|spec| (spec.id.as_str(), spec.label.as_str()))
+                                    .collect();
+                                el.child(render_ambient_sliver(
+                                    &self.ambient_sliver,
+                                    &custom_ambients,
+                                    colors,
+                                    cx,
+                                ))
                             }),
                     )
                     .when_some(
@@ -11957,6 +12570,12 @@ fn default_shell_label() -> String {
         .filter(|segment| !segment.is_empty())
         .unwrap_or("shell")
         .to_string()
+}
+
+/// Decodes a validated custom Buddy PNG frame into tightly packed RGBA8 bytes via `buddy_sprites::decode_rgba_png` (`RULE-027`).
+fn decode_custom_buddy_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let buf = decode_rgba_png(bytes).map_err(|err| err.to_string())?;
+    Ok((buf.width, buf.height, buf.rgba))
 }
 
 /// Owned snapshot of one local or remote directory passed into background git repository discovery.
@@ -13178,6 +13797,7 @@ mod tests {
             session_id: SessionId::new(1),
             anchor_y_px: 120.0,
             selected_pack: IconPackId::FitnessFrenzy,
+            custom_tab_selected: false,
         });
 
         assert_eq!(
@@ -14893,6 +15513,7 @@ mod tests {
             session_id: s1,
             anchor_y_px: 120.0,
             selected_pack: IconPackId::FitnessFrenzy,
+            custom_tab_selected: false,
         });
         let mut pending_remote = vec![(
             0usize,

@@ -200,13 +200,103 @@ impl CustomSpriteGrid {
     }
 }
 
+/// Multi-state animated custom Buddy character holding validated `CustomSpriteGrid` frames per pose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomBuddyCharacter {
+    /// Validated lowercase asset slug matching `assets/buddies/<id>/`.
+    id: String,
+    /// Human-readable display label shown in the Choose Character picker.
+    label: String,
+    /// Frames played for `BuddyPose::Snoozing` (`SessionStatus::Stopped`).
+    idle: Vec<CustomSpriteGrid>,
+    /// Frames played for `BuddyPose::Typing` (`SessionStatus::Running`).
+    working: Vec<CustomSpriteGrid>,
+    /// Frames played for `BuddyPose::Waving` (`SessionStatus::NeedsAttention`).
+    attention: Vec<CustomSpriteGrid>,
+    /// Frames played for `BuddyPose::Alarmed` (`SessionStatus::Error`).
+    error: Vec<CustomSpriteGrid>,
+}
+
+impl CustomBuddyCharacter {
+    /// Constructs an animated custom Buddy character from non-empty per-pose frame slices.
+    pub fn new(
+        id: String,
+        label: String,
+        idle: Vec<CustomSpriteGrid>,
+        working: Vec<CustomSpriteGrid>,
+        attention: Vec<CustomSpriteGrid>,
+        error: Vec<CustomSpriteGrid>,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            idle,
+            working,
+            attention,
+            error,
+        }
+    }
+
+    /// Returns the validated lowercase asset slug for this custom Buddy character.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns the human-readable display label for this custom Buddy character.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Returns the ordered animation frames associated with `pose`.
+    pub fn frames_for_pose(&self, pose: BuddyPose) -> &[CustomSpriteGrid] {
+        match pose {
+            BuddyPose::Snoozing => &self.idle,
+            BuddyPose::Typing => &self.working,
+            BuddyPose::Waving => &self.attention,
+            BuddyPose::Alarmed => &self.error,
+        }
+    }
+
+    /// Returns the deterministic frame for `(session_id, pose, now_ms)` with whole-frame session stagger.
+    pub fn frame_for_session(
+        &self,
+        session_id: SessionId,
+        pose: BuddyPose,
+        now_ms: u64,
+    ) -> Option<&CustomSpriteGrid> {
+        let frames = self.frames_for_pose(pose);
+        let frame_count = frames.len() as u64;
+        if frame_count == 0 {
+            return None;
+        }
+        let stagger_slot = session_id.raw().saturating_sub(1) % frame_count;
+        let step = now_ms / pose.frame_duration_ms();
+        let idx = (step.wrapping_add(stagger_slot) % frame_count) as usize;
+        frames.get(idx)
+    }
+
+    /// Returns the deterministic preview frame at `(pose, now_ms)` without session stagger.
+    pub fn preview_frame_at(&self, pose: BuddyPose, now_ms: u64) -> Option<&CustomSpriteGrid> {
+        let frames = self.frames_for_pose(pose);
+        let frame_count = frames.len() as u64;
+        if frame_count == 0 {
+            return None;
+        }
+        let step = now_ms / pose.frame_duration_ms();
+        let idx = (step % frame_count) as usize;
+        frames.get(idx)
+    }
+}
+
 /// Optional sprite override stored per Session for MCP or Character Picker customization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuddySpriteOverride {
     /// Render a specific built-in icon from any registered Icon Pack instead of the active pack default.
     Icon(BuddyIconId),
-    /// Render a validated custom RGBA pixel-art grid instead of any built-in pack icon.
+    /// Render a validated single-frame custom RGBA pixel-art grid instead of any built-in pack icon.
     CustomGrid(CustomSpriteGrid),
+    /// Render a persisted multi-state animated custom Buddy character from `assets/buddies/<id>/`.
+    CustomCharacter(Arc<CustomBuddyCharacter>),
 }
 
 /// Per-Session sprite and note overrides set via MCP, picker, or restored from `sessions.json`.
@@ -227,8 +317,10 @@ pub struct BuddyViewState {
     pub species: BuddySpecies,
     /// Effective built-in icon across all registered Icon Packs used when `custom_sprite` is `None`.
     pub icon: BuddyIconId,
-    /// Validated custom RGBA pixel grid when an agent overrode the Buddy sprite via MCP.
+    /// Validated custom RGBA pixel grid when an agent or custom character overrode the Buddy sprite.
     pub custom_sprite: Option<CustomSpriteGrid>,
+    /// Saved custom Buddy asset slug when rendered from `assets/buddies/<id>/`, or `None`.
+    pub custom_buddy_id: Option<String>,
     /// Live lifecycle status of the owning Session.
     pub status: SessionStatus,
     /// Animation pose derived from `status`.
@@ -255,6 +347,8 @@ pub struct BuddyViewState {
 pub struct BuddyStateController {
     /// Workspace-wide active Icon Pack applied live to all Sessions without an explicit sprite override.
     active_pack: IconPackId,
+    /// Optional workspace-wide saved custom Buddy character applied to all non-overridden Sessions.
+    active_custom_buddy: Option<Arc<CustomBuddyCharacter>>,
     /// Active sprite and note overrides keyed by `SessionId` and pruned when Sessions close.
     customizations: BTreeMap<SessionId, BuddyCustomization>,
 }
@@ -270,9 +364,93 @@ impl BuddyStateController {
         self.active_pack
     }
 
-    /// Switches the workspace Icon Pack live, immediately re-skinning all non-overridden Sessions.
+    /// Switches the workspace Icon Pack live, immediately re-skinning all non-overridden Sessions and clearing any workspace custom Buddy.
     pub fn set_active_pack(&mut self, pack: IconPackId) {
         self.active_pack = pack;
+        self.active_custom_buddy = None;
+    }
+
+    /// Returns the currently active workspace-wide custom Buddy character, if any.
+    pub fn active_custom_buddy(&self) -> Option<&Arc<CustomBuddyCharacter>> {
+        self.active_custom_buddy.as_ref()
+    }
+
+    /// Returns the asset slug of the workspace-wide custom Buddy character, if any.
+    pub fn active_custom_buddy_id(&self) -> Option<&str> {
+        self.active_custom_buddy
+            .as_deref()
+            .map(CustomBuddyCharacter::id)
+    }
+
+    /// Sets or clears a workspace-wide saved custom Buddy character applied to all non-overridden Sessions.
+    pub fn set_active_custom_buddy(&mut self, character: Option<Arc<CustomBuddyCharacter>>) {
+        self.active_custom_buddy = character;
+    }
+
+    /// Overrides a single Session's Buddy with a multi-state saved custom Buddy character.
+    pub fn set_custom_character_override(
+        &mut self,
+        session_id: SessionId,
+        character: Arc<CustomBuddyCharacter>,
+    ) {
+        let entry = self.customizations.entry(session_id).or_default();
+        entry.sprite_override = Some(BuddySpriteOverride::CustomCharacter(character));
+    }
+
+    /// Returns the saved custom Buddy slug overriding `session_id`, if any.
+    pub fn custom_character_override_id(&self, session_id: SessionId) -> Option<&str> {
+        match self
+            .customizations
+            .get(&session_id)
+            .and_then(|entry| entry.sprite_override.as_ref())
+        {
+            Some(BuddySpriteOverride::CustomCharacter(character)) => Some(character.id()),
+            _ => None,
+        }
+    }
+
+    /// Clears any workspace or per-Session references to a deleted custom Buddy slug `buddy_id`.
+    pub fn clear_custom_buddy_by_id(&mut self, buddy_id: &str) -> bool {
+        let mut changed = false;
+        if self
+            .active_custom_buddy
+            .as_deref()
+            .is_some_and(|ch| ch.id() == buddy_id)
+        {
+            self.active_custom_buddy = None;
+            changed = true;
+        }
+        self.customizations.retain(|_, entry| {
+            let matches_deleted = matches!(
+                entry.sprite_override.as_ref(),
+                Some(BuddySpriteOverride::CustomCharacter(ch)) if ch.id() == buddy_id
+            );
+            if matches_deleted {
+                entry.sprite_override = None;
+                changed = true;
+            }
+            entry.sprite_override.is_some() || entry.note_override.is_some()
+        });
+        changed
+    }
+
+    /// Replaces any live references to `character.id()` with the updated `character` definition.
+    pub fn refresh_custom_buddy(&mut self, character: Arc<CustomBuddyCharacter>) {
+        if self
+            .active_custom_buddy
+            .as_deref()
+            .is_some_and(|ch| ch.id() == character.id())
+        {
+            self.active_custom_buddy = Some(character.clone());
+        }
+        for entry in self.customizations.values_mut() {
+            if matches!(
+                entry.sprite_override.as_ref(),
+                Some(BuddySpriteOverride::CustomCharacter(ch)) if ch.id() == character.id()
+            ) {
+                entry.sprite_override = Some(BuddySpriteOverride::CustomCharacter(character.clone()));
+            }
+        }
     }
 
     /// Overrides the built-in icon displayed for a Session's Buddy with any registered pack icon.
@@ -426,8 +604,9 @@ impl BuddyStateController {
         let mut hash = fnv1a_u64(FNV1A_OFFSET_BASIS, controller.sessions().len() as u64);
         for session in controller.sessions() {
             let buddy = controller.buddy_for_session(session.id);
-            let (icon, _species, custom_grid) = self.resolve_icon_and_custom_grid(session, buddy);
             let pose = pose_for_status(session.status);
+            let (icon, _species, custom_grid, custom_buddy_id) =
+                self.resolve_icon_and_custom_grid(session, buddy, pose, now_ms);
             let effective_frame = if custom_grid.is_some() {
                 0
             } else {
@@ -454,6 +633,9 @@ impl BuddyStateController {
                     hash = fnv1a_u64(hash, grid.content_hash());
                 }
             }
+            if let Some(custom_id) = custom_buddy_id {
+                hash = fnv1a_bytes(hash, custom_id.as_bytes());
+            }
             hash = fnv1a_u64(hash, u64::from(active_id == Some(session.id)));
             hash = fnv1a_u64(hash, u64::from(session.unread_attention));
             hash = fnv1a_truncated_str(hash, pill_source, MAX_PILL_LABEL_CHARS);
@@ -463,29 +645,42 @@ impl BuddyStateController {
         hash
     }
 
-    /// Resolves effective built-in icon, backward-compatible species, and optional custom sprite grid
-    /// under priority `CustomGrid > BuddyIconId override > active_pack.resolve_default_icon(...)`.
+    /// Resolves effective built-in icon, backward-compatible species, optional custom sprite grid,
+    /// and optional saved custom Buddy slug under priority:
+    /// `Per-Session Override > Workspace Custom Buddy > active_pack.resolve_default_icon(...)`.
     ///
     /// Clamps raw `SessionId(0)` via `saturating_sub(1)` to slot `0` so synthetic zero IDs never underflow (`PROG-072`).
-    fn resolve_icon_and_custom_grid(
-        &self,
+    fn resolve_icon_and_custom_grid<'a>(
+        &'a self,
         session: &Session,
         buddy: Option<&crate::domain::Buddy>,
-    ) -> (BuddyIconId, BuddySpecies, Option<&CustomSpriteGrid>) {
+        pose: BuddyPose,
+        now_ms: u64,
+    ) -> (
+        BuddyIconId,
+        BuddySpecies,
+        Option<&'a CustomSpriteGrid>,
+        Option<&'a str>,
+    ) {
         let assigned_species = buddy.map_or(BuddySpecies::Mumbo, |b| b.species);
         let slot_index = usize::try_from(session.id.raw().saturating_sub(1)).unwrap_or(0);
         let context = SessionIconContext::from_session(session);
         let default_icon = self.active_pack.resolve_default_icon(slot_index, &context);
+        let default_species = default_icon.as_fitness_frenzy().unwrap_or(assigned_species);
 
         match self
             .customizations
             .get(&session.id)
             .and_then(|c| c.sprite_override.as_ref())
         {
-            Some(BuddySpriteOverride::CustomGrid(grid)) => (
+            Some(BuddySpriteOverride::CustomGrid(grid)) => {
+                (default_icon, default_species, Some(grid), None)
+            }
+            Some(BuddySpriteOverride::CustomCharacter(character)) => (
                 default_icon,
-                default_icon.as_fitness_frenzy().unwrap_or(assigned_species),
-                Some(grid),
+                default_species,
+                character.frame_for_session(session.id, pose, now_ms),
+                Some(character.id()),
             ),
             Some(BuddySpriteOverride::Icon(override_icon)) => (
                 *override_icon,
@@ -493,12 +688,20 @@ impl BuddyStateController {
                     .as_fitness_frenzy()
                     .unwrap_or(assigned_species),
                 None,
-            ),
-            None => (
-                default_icon,
-                default_icon.as_fitness_frenzy().unwrap_or(assigned_species),
                 None,
             ),
+            None => {
+                if let Some(character) = self.active_custom_buddy.as_deref() {
+                    (
+                        default_icon,
+                        default_species,
+                        character.frame_for_session(session.id, pose, now_ms),
+                        Some(character.id()),
+                    )
+                } else {
+                    (default_icon, default_species, None, None)
+                }
+            }
         }
     }
 
@@ -531,16 +734,26 @@ impl BuddyStateController {
     ) -> Option<u64> {
         let mut earliest: Option<u64> = None;
         for session in controller.sessions() {
-            let is_static_custom = matches!(
-                self.customizations
-                    .get(&session.id)
-                    .and_then(|c| c.sprite_override.as_ref()),
-                Some(BuddySpriteOverride::CustomGrid(_))
-            );
+            let pose = pose_for_status(session.status);
+            let is_static_custom = match self
+                .customizations
+                .get(&session.id)
+                .and_then(|c| c.sprite_override.as_ref())
+            {
+                Some(BuddySpriteOverride::CustomGrid(_)) => true,
+                Some(BuddySpriteOverride::CustomCharacter(ch)) => {
+                    ch.frames_for_pose(pose).len() <= 1
+                }
+                Some(BuddySpriteOverride::Icon(_)) => false,
+                None => self
+                    .active_custom_buddy
+                    .as_deref()
+                    .is_some_and(|ch| ch.frames_for_pose(pose).len() <= 1),
+            };
             if is_static_custom {
                 continue;
             }
-            let duration_ms = pose_for_status(session.status).frame_duration_ms();
+            let duration_ms = pose.frame_duration_ms();
             let next_boundary = (now_ms / duration_ms)
                 .saturating_add(1)
                 .saturating_mul(duration_ms);
@@ -561,8 +774,11 @@ impl BuddyStateController {
         now_ms: u64,
     ) -> BuddyViewState {
         let buddy = controller.buddy_for_session(session.id);
-        let (icon, species, custom_grid) = self.resolve_icon_and_custom_grid(session, buddy);
+        let pose = pose_for_status(session.status);
+        let (icon, species, custom_grid, custom_buddy_id) =
+            self.resolve_icon_and_custom_grid(session, buddy, pose, now_ms);
         let custom_sprite = custom_grid.cloned();
+        let custom_buddy_id = custom_buddy_id.map(str::to_string);
 
         let pill_source = resolve_pill_label_source(session);
         let pill_label = truncate_with_ellipsis(pill_source, MAX_PILL_LABEL_CHARS);
@@ -570,7 +786,6 @@ impl BuddyStateController {
             .resolve_note_source(buddy, session.id, pill_source)
             .map(|src| truncate_with_ellipsis(src, MAX_BUDDY_NOTE_DISPLAY_CHARS));
 
-        let pose = pose_for_status(session.status);
         let frame_index = frame_index_for_icon_session(icon, session.id, pose, now_ms);
         let lid_safe_badge = controller
             .hosts()
@@ -583,6 +798,7 @@ impl BuddyStateController {
             species,
             icon,
             custom_sprite,
+            custom_buddy_id,
             status: session.status,
             pose,
             frame_index,

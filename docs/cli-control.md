@@ -33,9 +33,9 @@ allow_orchestrate = false
 OwO Mux separates local CLI automation from untrusted agent MCP sessions on the same `0o600` socket:
 
 - **`owo-mux health`** sends JSON-RPC `"health"`, answered directly from a lock-free `UiHeartbeat` (plus a dedicated 4-slot overflow pool) without touching or blocking on the GPUI main thread (`PROG-013`).
-- **`owo-mux ctl`** sends JSON-RPC `"ctl/call"`, restricted to an explicit 37-command CLI allowlist with full parameter validation before any mutation (`PROG-064`), plus client-side `owo-mux ctl screenshot` backed by `get_state` / `navigate_ui` and macOS `/usr/sbin/screencapture`. It does not require `--allow-orchestrate`, so local tools like `3-key Claude` work out of the box without exposing `orchestrate` tools to agents.
+- **`owo-mux ctl`** sends JSON-RPC `"ctl/call"`, restricted to an explicit 47-command CLI allowlist with full parameter validation before any mutation (`PROG-064`), plus client-side `owo-mux ctl screenshot` backed by `get_state` / `navigate_ui` and macOS `/usr/sbin/screencapture`. It does not require `--allow-orchestrate`, so local tools like `3-key Claude` work out of the box without exposing `orchestrate` tools to agents.
 - **`owo-mux mcp`** sends JSON-RPC `"tools/call"`, strictly enforcing `McpPolicy` fail-closed:
-  - **Default (`read` + `customize`, 30 tools):** `get_state`, `get_settings`, `update_settings`, `send_toast`, `dismiss_toasts`, `navigate_ui`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`.
+  - **Default (`read` + `customize`, 39 tools):** `get_state`, `get_settings`, `update_settings`, `send_toast`, `dismiss_toasts`, `navigate_ui`, `list_panels`, `toggle_panel`, `reset_layout`, `open_artifact`, `close_artifact`, `register_wasm_panel`, `reload_panel`, `set_layout`, `set_theme`, `create_palette`, `list_palettes`, `delete_palette`, `create_ambient`, `list_ambients`, `delete_ambient`, `create_buddy_sprite`, `list_buddy_sprites`, `delete_buddy_sprite`, `get_keep_alive_status`, `toggle_keep_alive`, `set_keep_alive_popover`, `set_buddy_species`, `set_buddy_sprite`, `set_buddy_note`, `list_sessions`, `get_session_status`, `focus_session`, `cycle_session`, `focus_next_attention`, `activate`, `list_tickets`, `set_ticket_filter`, `focus_ticket`.
   - **Opt-in (`orchestrate`, 12 tools — disabled by default):** `create_session`, `close_session`, `dispatch_ticket`, `open_ticket_launcher`, `select_launcher_host`, `select_launcher_agent`, `confirm_ticket_launcher`, `cancel_ticket_launcher`, `send_keys`, `read_terminal`, `capture_screenshot`, `quit`. Enabling requires `[mcp] allow_orchestrate = true` (or `--allow-orchestrate` on both `owo-mux` and `owo-mux mcp`).
 
 ## Exit Codes & Error Envelope
@@ -327,14 +327,51 @@ owo-mux ctl panels list
 owo-mux ctl panels toggle <sidebar|buddies|terminal|tickets|artifact>
 owo-mux ctl panels set-layout [--preset <default|focus|review>] [--sidebar <bool>] [--buddies <bool>] [--tickets <bool>] [--artifact <bool>]
 owo-mux ctl panels reset-layout
-owo-mux ctl theme set <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light>
+owo-mux ctl theme set <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light|custom_id>
 ```
 
 - `panels list` -> `{"panels": [...], "wasm_panels": [...]}`
 - `panels toggle <slot>` -> `{"layout": {...}, "slot": "tickets", "visible": false}` (`sidebar` and `terminal` return `execution_failed` because neither the Left Sessions Sidebar nor the center Terminal can be hidden).
 - `panels set-layout ...` -> `{"artifact": true, "buddies_sliver": true, "last_right_drawer_tab": "artifact", "preset": "review", "right_drawer_tab": "artifact", "sidebar": true, "terminal": true, "tickets": false}` (at least one flag required; `tickets` and `artifact` are mutually exclusive right-drawer tabs; `--sidebar false` returns `execution_failed`, and `--preset focus` condenses the Left Sessions Sidebar to `60 px` while hiding the Right Drawer).
 - `panels reset-layout` -> restores `default` preset (`Cmd+Shift+0`), expands the Left Sessions Sidebar to `264 px`, clears `last_error`, and returns the layout object.
-- `theme set <name>` -> `{"colors": {...}, "preset": "nord"}`
+- `theme set <name>` -> `{"colors": {...}, "preset": "nord"}` (accepts any built-in preset or saved custom palette ID; when a custom palette is active, also includes `"custom_palette": "<id>"`).
+
+### 4b. Modular Local Custom Assets (`customize` tier)
+
+Custom palettes, declarative procedural ambients, and multi-state Buddy sprites are persisted atomically under `~/Library/Application Support/owo-mux/assets/`:
+
+- `assets/palettes/<id>.json` — Saved 20-token custom color palettes
+- `assets/ambients/<id>.json` — Declarative procedural ambient specs (gradient stops, `wave`/`nebula`/`caustic` layers, `drift`/`swim`/`float` particle groups, periodic `streak`/`burst` events)
+- `assets/buddies/<id>/manifest.json` + frame files — Multi-state (`idle`, `working`, `attention`, `error`) Buddy sprites (`pixel_grid`, `rgba`, or `png`)
+- `assets/selections.json` — Persisted active custom palette and workspace-wide custom Buddy selection
+
+All custom IDs must match `^[a-z0-9][a-z0-9_-]{0,47}$` and cannot collide with built-in preset names. All 9 MCP tools (`create_palette`, `list_palettes`, `delete_palette`, `create_ambient`, `list_ambients`, `delete_ambient`, `create_buddy_sprite`, `list_buddy_sprites`, `delete_buddy_sprite`) belong to `CapabilityTier::Customize` (enabled by default).
+
+```bash
+owo-mux ctl palettes list
+owo-mux ctl palettes create (--file <json_path> | --json <json> | --id <id> [--label <l>] [--base <preset>] [--color <token=#RRGGBB>]...) [--activate]
+owo-mux ctl palettes delete <id>
+
+owo-mux ctl ambients list
+owo-mux ctl ambients create (--file <json_path> | --json <json>) [--activate]
+owo-mux ctl ambients delete <id>
+
+owo-mux ctl buddies list
+owo-mux ctl buddies create (--file <json_path> | --json <json>) [--session <id> | --apply-to-all]
+owo-mux ctl buddies delete <id>
+owo-mux ctl buddies use <id> (--session <id> | --all)
+```
+
+- `palettes list` -> `{"active_is_custom": false, "active_palette": "owo-brass", "built_in": [...], "custom": [...]}`
+- `palettes create` -> `{"activated": true, "palette": {"colors": {...}, "id": "<id>", "label": "...", "version": 1}}` (appears immediately in Settings and selectable via `theme set <id>` or `settings set --theme <id>`)
+- `palettes delete <id>` -> `{"deleted": "<id>", "reset_to_builtin": false}` (falls back cleanly to the built-in theme preset if active)
+- `ambients list` -> `{"active_ambient": "aurora_drift", "active_is_custom": false, "built_in": [...], "custom": [...]}`
+- `ambients create` -> `{"activated": true, "ambient": {"gradient": [...], "id": "<id>", "label": "...", "version": 1, ...}}` (renders natively via the ambient engine including NV12 `CVPixelBuffer` & BGRA8, and appears immediately in the ambient picker popover and Settings)
+- `ambients delete <id>` -> `{"deleted": "<id>", "reset_to_builtin": false}`
+- `buddies list` -> `{"active_workspace_buddy_id": "<id>" | null, "buddies": [...]}`
+- `buddies create` -> `{"applied_to_all": false, "buddy": {"id": "<id>", "label": "...", "states": {...}, "version": 1}}` (appears immediately under the `Custom` tab in the Choose Character picker)
+- `buddies use <id> (--session <id> | --all)` -> assigns a saved custom Buddy to one Session (via `set_buddy_sprite`) or workspace-wide to all Sessions (via `update_settings`)
+- `buddies delete <id>` -> `{"cleared_active": false, "deleted": "<id>"}`
 
 ### 5. Keep Alive
 
@@ -389,14 +426,14 @@ owo-mux ctl tickets launcher cancel
 ```bash
 owo-mux ctl settings get
 owo-mux ctl settings set \
-  [--theme <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light>] \
+  [--theme <owo-brass|midnight|nord|gruvbox|catppuccin|tokyo_night|monochrome_dark|slate-light|monochrome_light|custom_id>] \
   [--attention-color <#RRGGBB|amber|cyan|violet|emerald|coral|crisp-white|crisp-ink|default>] \
-  [--icon-pack <fitness_frenzy|standard|agent>] [--apply-to-all] \
+  [--icon-pack <fitness_frenzy|standard|agent>] [--custom-buddy <id|none>] [--apply-to-all] \
   [--show-inline-buddies <true|false>] \
   [--default-sidebar-mode <expanded|condensed>] \
   [--terminal-font-size <9..=28>] \
   [--ambient-visible <true|false>] \
-  [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space>] \
+  [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow|aquarium|space|custom_id>] \
   [--dangerously-skip-permissions <true|false>] \
   [--confirm-close-session <true|false>] \
   [--keep-alive <true|false>] \
