@@ -1480,12 +1480,68 @@ fn render_dispatch_notice_banner(
 /// Ticket grouping bucket rendered in the Tickets Panel, controlling row click behavior and badges.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SectionKind {
-    /// Unblocked, unassigned Tickets with a coordinated active-session `Dispatch` action.
+    /// Unblocked, unassigned Tickets ready for pickup.
     Frontier,
     /// Tickets linked to a live Session with a `Focus` action.
     Active,
-    /// Tickets waiting on open blockers, rendered dimmed and non-dispatchable.
+    /// Tickets waiting on open blockers.
     Blocked,
+}
+
+/// Ticket UI surface hosting card or modal footer action buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TicketUiSurface {
+    /// Ticket row inside the collapsible Right Drawer Tickets tab.
+    DrawerRow,
+    /// Ticket card inside the 4-column Tickets Kanban board modal.
+    KanbanCard,
+    /// Footer bar of the Ticket Detail zoom modal.
+    DetailModalFooter,
+}
+
+/// Action buttons rendered on a Ticket card or modal footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TicketActionButton {
+    /// Open the Ticket's validated `https://` GitHub URL in the browser.
+    GitHub,
+    /// Dismiss the Ticket Detail zoom modal.
+    Close,
+    /// Focus the live Session linked to the Ticket.
+    Focus,
+}
+
+/// Resolves the ordered action buttons rendered for a Ticket surface (`RULE-027`).
+fn resolve_ticket_action_buttons(
+    surface: TicketUiSurface,
+    has_linked_session: bool,
+    has_safe_url: bool,
+) -> Vec<TicketActionButton> {
+    let mut actions = Vec::with_capacity(3);
+    match surface {
+        TicketUiSurface::DrawerRow => {
+            if has_linked_session {
+                actions.push(TicketActionButton::Focus);
+            }
+        }
+        TicketUiSurface::KanbanCard => {
+            if has_safe_url {
+                actions.push(TicketActionButton::GitHub);
+            }
+            if has_linked_session {
+                actions.push(TicketActionButton::Focus);
+            }
+        }
+        TicketUiSurface::DetailModalFooter => {
+            if has_safe_url {
+                actions.push(TicketActionButton::GitHub);
+            }
+            actions.push(TicketActionButton::Close);
+            if has_linked_session {
+                actions.push(TicketActionButton::Focus);
+            }
+        }
+    }
+    actions
 }
 
 /// Visual configuration passed into `render_section` for one Tickets Panel bucket.
@@ -1569,7 +1625,7 @@ fn render_section(
     section
 }
 
-/// Renders one Ticket card with issue number, badges, title, click-to-open Ticket Detail modal, and independent `Focus`/`Dispatch` buttons.
+/// Renders one Ticket card with issue number, badges, title, click-to-open Ticket Detail modal, and linked-Session `Focus` button.
 fn render_ticket_row(
     ticket: &GroupedTicket,
     controller: &CockpitController,
@@ -1687,7 +1743,11 @@ fn render_ticket_row(
                 .child(record.display_title()),
         );
 
-    if let Some(session) = linked_session {
+    let row_actions =
+        resolve_ticket_action_buttons(TicketUiSurface::DrawerRow, linked_session.is_some(), false);
+    if row_actions.contains(&TicketActionButton::Focus)
+        && let Some(session) = linked_session
+    {
         let focus_ticket_id = ticket_id.clone();
         row = row.child(
             div()
@@ -1740,42 +1800,6 @@ fn render_ticket_row(
                                 .child(format!("Focus {}", session.title)),
                         ),
                 ),
-        );
-    } else if kind == SectionKind::Frontier {
-        let dispatch_record = record.clone();
-        row = row.child(
-            div().pt_0p5().flex().justify_end().child(
-                div()
-                    .id(SharedString::from(format!(
-                        "dispatch-ticket-{}",
-                        ticket_id.as_str()
-                    )))
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(rgb(colors.accent_primary))
-                    .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
-                    .tooltip(simple_tooltip_builder(
-                        "Send coordinated /ticket-runbook prompt to active Session",
-                        colors,
-                    ))
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(colors.text_primary))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, _, window, cx| {
-                            cx.stop_propagation();
-                            shell.dispatch_ticket_to_active_session(
-                                dispatch_record.clone(),
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .child("Dispatch"),
-            ),
         );
     }
 
@@ -2046,8 +2070,6 @@ struct KanbanColumnDisplay<'a> {
     empty_copy: &'static str,
     /// Accent RGB hex color for the leading column indicator dot.
     accent_color: u32,
-    /// Whether unlinked, unblocked Tickets in this column expose the coordinated `Dispatch` button.
-    allow_dispatch: bool,
     /// Whether the board is interactive (`Opening | Open`); suppresses stray clicks while `Closing`.
     interactive: bool,
     /// Whether each Ticket should display its repository badge.
@@ -2072,7 +2094,7 @@ fn human_triage_badge_label(record: &TicketRecord) -> Option<&'static str> {
 }
 
 /// Renders the smooth zooming 4-column Tickets Kanban board modal overlay with active-repo scope,
-/// live Buddy sprites and session telemetry, coordinated Dispatch, clickable Ticket Detail, and safe `GitHub ↗` links.
+/// live Buddy sprites and session telemetry, clickable Ticket Detail, linked-Session `Focus`, and safe `GitHub ↗` links.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_tickets_kanban_modal(
     controller: &CockpitController,
@@ -2317,7 +2339,6 @@ pub(crate) fn render_tickets_kanban_modal(
                 title: "FRONTIER",
                 empty_copy: "No unblocked frontier tickets",
                 accent_color: colors.status_running,
-                allow_dispatch: true,
                 interactive,
                 show_repo_badge,
                 colors,
@@ -2333,7 +2354,6 @@ pub(crate) fn render_tickets_kanban_modal(
                 title: "ACTIVE",
                 empty_copy: "No active linked sessions",
                 accent_color: colors.border_accent,
-                allow_dispatch: false,
                 interactive,
                 show_repo_badge,
                 colors,
@@ -2349,7 +2369,6 @@ pub(crate) fn render_tickets_kanban_modal(
                 title: "NEEDS HUMAN",
                 empty_copy: "Nothing waiting on human review",
                 accent_color: colors.status_attention,
-                allow_dispatch: true,
                 interactive,
                 show_repo_badge,
                 colors,
@@ -2365,7 +2384,6 @@ pub(crate) fn render_tickets_kanban_modal(
                 title: "BLOCKED",
                 empty_copy: "No blocked tickets",
                 accent_color: colors.status_error,
-                allow_dispatch: false,
                 interactive,
                 show_repo_badge,
                 colors,
@@ -2488,7 +2506,6 @@ fn render_kanban_column(
                 ticket,
                 linked_session,
                 sprite,
-                display.allow_dispatch,
                 display.interactive,
                 display.show_repo_badge,
                 colors,
@@ -2649,13 +2666,11 @@ fn render_linked_session_summary(
 }
 
 /// Renders one Kanban Ticket tile with metadata badges, live linked-Session Buddy/telemetry row,
-/// upstream `#n` blocker chips, and `Focus` / `Dispatch` / safe `GitHub ↗` action buttons.
-#[allow(clippy::too_many_arguments)]
+/// upstream `#n` blocker chips, and `Focus` / safe `GitHub ↗` action buttons.
 fn render_kanban_ticket(
     ticket: &KanbanTicket,
     linked_session: Option<&Session>,
     buddy_sprite: Option<ImageSource>,
-    allow_dispatch: bool,
     interactive: bool,
     show_repo_badge: bool,
     colors: ThemeColors,
@@ -2839,6 +2854,11 @@ fn render_kanban_ticket(
     }
 
     let safe_url = is_safe_openable_url(&record.url).then(|| record.url.clone());
+    let card_actions = resolve_ticket_action_buttons(
+        TicketUiSurface::KanbanCard,
+        linked_session.is_some(),
+        safe_url.is_some(),
+    );
     let mut actions_row = div()
         .pt_1()
         .flex()
@@ -2846,7 +2866,9 @@ fn render_kanban_ticket(
         .justify_between()
         .gap_1p5();
 
-    if let Some(url) = safe_url {
+    if card_actions.contains(&TicketActionButton::GitHub)
+        && let Some(url) = safe_url
+    {
         actions_row = actions_row.child(
             div()
                 .id(SharedString::from(format!(
@@ -2879,7 +2901,7 @@ fn render_kanban_ticket(
         actions_row = actions_row.child(div());
     }
 
-    if linked_session.is_some() {
+    if card_actions.contains(&TicketActionButton::Focus) {
         let focus_button_id = ticket_id.clone();
         actions_row = actions_row.child(
             div()
@@ -2909,42 +2931,6 @@ fn render_kanban_ticket(
                 })
                 .child("Focus"),
         );
-    } else if allow_dispatch && ticket.grouped.active_blocker_count == 0 {
-        let dispatch_record = record.clone();
-        actions_row = actions_row.child(
-            div()
-                .id(SharedString::from(format!(
-                    "kanban-dispatch-{}",
-                    ticket_id.as_str()
-                )))
-                .px_2()
-                .py_0p5()
-                .rounded_sm()
-                .cursor_pointer()
-                .bg(rgb(colors.accent_primary))
-                .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
-                .tooltip(simple_tooltip_builder(
-                    "Send coordinated /ticket-runbook prompt to active Session",
-                    colors,
-                ))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors.text_primary))
-                .when(interactive, |button| {
-                    button.on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, _, window, cx| {
-                            cx.stop_propagation();
-                            shell.dispatch_ticket_to_active_session(
-                                dispatch_record.clone(),
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                })
-                .child("Dispatch"),
-        );
     }
 
     ticket_element.child(actions_row)
@@ -2964,7 +2950,7 @@ const fn ticket_stage_tone_color(tone: TicketStageTone, colors: ThemeColors) -> 
 
 /// Renders the smooth zooming Ticket Detail pop-up modal above Kanban (and below Command Palette),
 /// displaying metadata, structured runbook/triage status bar, labels, blockers, linked Session card,
-/// scrollable description, and coordinated `Dispatch` / `Focus` / safe `GitHub ↗` / `Close` actions.
+/// scrollable description, and `Focus` / safe `GitHub ↗` / `Close` actions.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_ticket_detail_modal(
     controller: &CockpitController,
@@ -3422,32 +3408,40 @@ pub(crate) fn render_ticket_detail_modal(
     );
 
     let safe_url = is_safe_openable_url(&record.url).then(|| record.url.clone());
-    let mut footer_right = div().flex().items_center().gap_2().child(
-        div()
-            .id("ticket-detail-footer-close-button")
-            .px_2p5()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .bg(rgb(colors.bg_surface))
-            .border_1()
-            .border_color(rgb(colors.border_subtle))
-            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-            .text_xs()
-            .text_color(rgb(colors.text_secondary))
-            .when(interactive, |button| {
-                button.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, _, window, cx| {
-                        cx.stop_propagation();
-                        shell.close_ticket_detail(window, cx);
-                    }),
-                )
-            })
-            .child("Close"),
+    let detail_actions = resolve_ticket_action_buttons(
+        TicketUiSurface::DetailModalFooter,
+        linked_session.is_some(),
+        safe_url.is_some(),
     );
+    let mut footer_right = div().flex().items_center().gap_2();
+    if detail_actions.contains(&TicketActionButton::Close) {
+        footer_right = footer_right.child(
+            div()
+                .id("ticket-detail-footer-close-button")
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(rgb(colors.bg_surface))
+                .border_1()
+                .border_color(rgb(colors.border_subtle))
+                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                .text_xs()
+                .text_color(rgb(colors.text_secondary))
+                .when(interactive, |button| {
+                    button.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, _, window, cx| {
+                            cx.stop_propagation();
+                            shell.close_ticket_detail(window, cx);
+                        }),
+                    )
+                })
+                .child("Close"),
+        );
+    }
 
-    if linked_session.is_some() {
+    if detail_actions.contains(&TicketActionButton::Focus) {
         let focus_footer_ticket_id = ticket_id.clone();
         footer_right = footer_right.child(
             div()
@@ -3474,39 +3468,6 @@ pub(crate) fn render_ticket_detail_modal(
                 })
                 .child("Focus"),
         );
-    } else if record.is_open && status_bar.active_blocker_count == 0 {
-        let dispatch_record = record.clone();
-        footer_right = footer_right.child(
-            div()
-                .id("ticket-detail-footer-dispatch-button")
-                .px_3()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .bg(rgb(colors.accent_primary))
-                .hover(|style| style.bg(rgb(colors.accent_primary_hover)))
-                .tooltip(simple_tooltip_builder(
-                    "Send coordinated /ticket-runbook prompt to active Session",
-                    colors,
-                ))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(colors.text_primary))
-                .when(interactive, |button| {
-                    button.on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, _, window, cx| {
-                            cx.stop_propagation();
-                            shell.dispatch_ticket_to_active_session(
-                                dispatch_record.clone(),
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                })
-                .child("Dispatch"),
-        );
     }
 
     let footer = div()
@@ -3520,34 +3481,38 @@ pub(crate) fn render_ticket_detail_modal(
         .items_center()
         .justify_between()
         .gap_2()
-        .child(if let Some(url) = safe_url {
-            div()
-                .id("ticket-detail-footer-github-button")
-                .px_2p5()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .bg(rgb(colors.bg_surface))
-                .border_1()
-                .border_color(rgb(colors.border_subtle))
-                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-                .tooltip(simple_tooltip_builder("Open issue on GitHub", colors))
-                .text_xs()
-                .text_color(rgb(colors.text_secondary))
-                .when(interactive, |button| {
-                    button.on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, _, _window, cx| {
-                            cx.stop_propagation();
-                            shell.open_safe_ticket_url(&url, cx);
-                        }),
-                    )
-                })
-                .child("GitHub ↗")
-                .into_any_element()
-        } else {
-            div().into_any_element()
-        })
+        .child(
+            if detail_actions.contains(&TicketActionButton::GitHub)
+                && let Some(url) = safe_url
+            {
+                div()
+                    .id("ticket-detail-footer-github-button")
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(rgb(colors.bg_surface))
+                    .border_1()
+                    .border_color(rgb(colors.border_subtle))
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .tooltip(simple_tooltip_builder("Open issue on GitHub", colors))
+                    .text_xs()
+                    .text_color(rgb(colors.text_secondary))
+                    .when(interactive, |button| {
+                        button.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |shell, _, _window, cx| {
+                                cx.stop_propagation();
+                                shell.open_safe_ticket_url(&url, cx);
+                            }),
+                        )
+                    })
+                    .child("GitHub ↗")
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            },
+        )
         .child(footer_right);
 
     let sheet = div()
@@ -4022,6 +3987,97 @@ mod tests {
             assert!(columns.active.is_empty());
             assert_eq!(columns.needs_human.len(), 1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_ui_surfaces_omit_dispatch_button_while_preserving_focus_github_and_close() {
+        use super::{TicketActionButton, TicketUiSurface, resolve_ticket_action_buttons};
+
+        assert_eq!(
+            resolve_ticket_action_buttons(TicketUiSurface::DrawerRow, false, true),
+            Vec::<TicketActionButton>::new()
+        );
+        assert_eq!(
+            resolve_ticket_action_buttons(TicketUiSurface::DrawerRow, false, false),
+            Vec::<TicketActionButton>::new()
+        );
+        assert_eq!(
+            resolve_ticket_action_buttons(TicketUiSurface::DrawerRow, true, true),
+            vec![TicketActionButton::Focus]
+        );
+
+        assert_eq!(
+            resolve_ticket_action_buttons(TicketUiSurface::KanbanCard, false, true),
+            vec![TicketActionButton::GitHub]
+        );
+        assert_eq!(
+            resolve_ticket_action_buttons(TicketUiSurface::KanbanCard, false, false),
+            Vec::<TicketActionButton>::new()
+        );
+        assert_eq!(
+            resolve_ticket_action_buttons(TicketUiSurface::KanbanCard, true, true),
+            vec![TicketActionButton::GitHub, TicketActionButton::Focus]
+        );
+
+        assert_eq!(
+            resolve_ticket_action_buttons(TicketUiSurface::DetailModalFooter, false, true),
+            vec![TicketActionButton::GitHub, TicketActionButton::Close]
+        );
+        assert_eq!(
+            resolve_ticket_action_buttons(TicketUiSurface::DetailModalFooter, false, false),
+            vec![TicketActionButton::Close]
+        );
+        assert_eq!(
+            resolve_ticket_action_buttons(TicketUiSurface::DetailModalFooter, true, true),
+            vec![
+                TicketActionButton::GitHub,
+                TicketActionButton::Close,
+                TicketActionButton::Focus,
+            ]
+        );
+    }
+
+    #[test]
+    fn dispatch_launcher_backend_state_remains_intact_without_ticket_card_dispatch_buttons()
+    -> Result<(), CoreError> {
+        use code_buddy_core::{CockpitController, Host, TicketRecord};
+
+        let controller = CockpitController::new(Host::local(HostId::new("mbp"), "MacBook Pro"));
+        let repo = RepoSlug::parse("OwO-Workshop/owo-mux")?;
+        let record = TicketRecord {
+            id: repo.ticket_id(174),
+            repository: repo.clone(),
+            number: 174,
+            title: "Remove Dispatch button from Tickets UI".into(),
+            url: "https://github.com/OwO-Workshop/owo-mux/issues/174".into(),
+            body: String::new(),
+            labels: vec!["ready-for-agent".into()],
+            assignees: Vec::new(),
+            is_open: true,
+            parent_number: None,
+            sub_issue_total: 0,
+            sub_issue_completed: 0,
+            open_blocker_count: 0,
+            blocked_by_numbers: Vec::new(),
+            updated_at: None,
+            author: None,
+            comment_count: 0,
+        };
+
+        let mut state = TicketsPanelState::new(TicketsConfig::default(), None);
+        assert!(!state.has_open_dispatch_launcher());
+        state.open_dispatch_launcher(record, &controller);
+        assert!(state.has_open_dispatch_launcher());
+        assert_eq!(
+            state
+                .dispatch_launcher
+                .as_ref()
+                .map(|launcher| launcher.ticket.number),
+            Some(174)
+        );
+        state.cancel_dispatch();
+        assert!(!state.has_open_dispatch_launcher());
         Ok(())
     }
 }
