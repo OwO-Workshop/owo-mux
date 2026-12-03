@@ -28,7 +28,7 @@ use gpui::{
     Size, TextRun, UnderlineStyle, px,
 };
 use terminal_canvas::{
-    ASCII_PROBE_LEN, AsciiGlyphTable, ShapedRowCache, ShapedSegmentLine, TERMINAL_FONT_SIZE_PX,
+    ASCII_DIRECT_GLYPH_COUNT, ShapedRowCache, ShapedSegmentLine, TERMINAL_FONT_SIZE_PX,
     TERMINAL_LINE_HEIGHT_PX, TerminalCanvasMetrics, TerminalPaintSurface,
     paint_terminal_snapshot_to_surface,
 };
@@ -69,10 +69,32 @@ const P50: usize = 50;
 const P95: usize = 95;
 /// 99th percentile rank reported for frame latency.
 const P99: usize = 99;
-/// Printable ASCII alphabet span (`'!'..='~'`) cycled when generating synthetic glyphs.
+/// Printable ASCII alphabet base byte (`'!'`) cycled when generating synthetic glyphs.
 const PRINTABLE_ASCII_BASE: u8 = b'!';
-/// Printable ASCII alphabet length (`94` characters).
-const PRINTABLE_ASCII_SPAN: usize = 94;
+/// Column stride for synthetic blank word gaps in sparse rows.
+const SPARSE_WORD_GAP_STRIDE: usize = 9;
+/// Column stride for synthetic blank word gaps in dense rows.
+const DENSE_WORD_GAP_STRIDE: usize = 11;
+/// Row stride for bold rows in the sparse ASCII scenario.
+const SPARSE_BOLD_ROW_STRIDE: usize = 8;
+/// Column span for synthetic underlined runs in dense rows.
+const DENSE_UNDERLINE_COL_RANGE: std::ops::Range<usize> = 10..60;
+/// Synthetic RGB channel bases, strides, and moduli for varied 24-bit syntax colors in dense rows.
+const DENSE_FG_RED_BASE: usize = 80;
+/// Red channel row stride.
+const DENSE_FG_RED_STRIDE: usize = 13;
+/// Red channel modulus keeping RGB components within `u8`.
+const DENSE_FG_RED_MOD: usize = 160;
+/// Green channel base value.
+const DENSE_FG_GREEN_BASE: usize = 110;
+/// Green channel column stride.
+const DENSE_FG_GREEN_STRIDE: usize = 3;
+/// Green channel modulus keeping RGB components within `u8`.
+const DENSE_FG_GREEN_MOD: usize = 120;
+/// Blue channel base value.
+const DENSE_FG_BLUE_BASE: usize = 150;
+/// Blue channel modulus keeping RGB components within `u8`.
+const DENSE_FG_BLUE_MOD: usize = 90;
 
 /// Counting gate restricting heap allocation stats strictly to the dedicated counting pass.
 static COUNTING_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -159,19 +181,29 @@ impl Drop for CountingGuard {
 
 /// Positioned glyph stored inside `BenchShapedLine`.
 struct BenchGlyph {
+    /// Resolved font identifier for this glyph.
     font_id: FontId,
+    /// Synthetic glyph identifier (Unicode scalar value).
     id: u32,
+    /// Horizontal/vertical offset relative to segment origin.
     position: Point<Pixels>,
+    /// UTF-8 byte index inside `BenchShapedLine::text`.
     index: usize,
+    /// Whether this glyph paints via `paint_emoji`.
     is_emoji: bool,
 }
 
 /// Lightweight deterministic `ShapedSegmentLine` simulating GPUI's `ShapedLine` allocation profile.
 struct BenchShapedLine {
+    /// Shaped UTF-8 segment text.
     text: SharedString,
+    /// Logical font size used to shape this segment.
     font_size: Pixels,
+    /// Synthetic font ascent in logical pixels.
     ascent: Pixels,
+    /// Synthetic font descent in logical pixels.
     descent: Pixels,
+    /// Positioned glyphs produced by `BenchSurface::shape_line`.
     glyphs: Vec<BenchGlyph>,
 }
 
@@ -209,13 +241,19 @@ impl ShapedSegmentLine for BenchShapedLine {
 
 /// Counting `TerminalPaintSurface` recording exact Metal layer, shaping, glyph, quad, and underline counts.
 struct BenchSurface {
+    /// Total `paint_layer` calls executed during the current frame.
     layers: usize,
+    /// Total `shape_line` calls executed during the current frame.
     shape_calls: Cell<usize>,
-    shaped_chars: Cell<usize>,
+    /// Total `paint_quad` calls executed during the current frame.
     quads: usize,
+    /// Total `paint_glyph` calls executed during the current frame.
     glyphs: usize,
+    /// Total `paint_emoji` calls executed during the current frame.
     emojis: usize,
+    /// Total `paint_underline` calls executed during the current frame.
     underlines: usize,
+    /// Anti-DCE accumulator folded from emitted primitive coordinates and IDs.
     sink: u64,
 }
 
@@ -225,7 +263,6 @@ impl BenchSurface {
         Self {
             layers: 0,
             shape_calls: Cell::new(0),
-            shaped_chars: Cell::new(0),
             quads: 0,
             glyphs: 0,
             emojis: 0,
@@ -238,7 +275,6 @@ impl BenchSurface {
     fn reset_counters(&mut self) {
         self.layers = 0;
         self.shape_calls.set(0);
-        self.shaped_chars.set(0);
         self.quads = 0;
         self.glyphs = 0;
         self.emojis = 0;
@@ -256,7 +292,7 @@ impl TerminalPaintSurface for BenchSurface {
     fn resolve_font(&self, font: &Font) -> FontId {
         let bold = font.weight == FontWeight::BOLD;
         let italic = font.style == FontStyle::Italic;
-        FontId(1 + AsciiGlyphTable::<u32>::style_index(bold, italic))
+        FontId(1 + (((bold as usize) << 1) | (italic as usize)))
     }
 
     fn shape_line(
@@ -272,9 +308,7 @@ impl TerminalPaintSurface for BenchSurface {
             .map_or(FontId(1), |run| self.resolve_font(&run.font));
         let advance = force_width.unwrap_or(px(BENCH_CELL_WIDTH_PX));
         let mut glyphs = Vec::with_capacity(text.len());
-        let mut char_count = 0usize;
         for (col_idx, (byte_idx, ch)) in text.char_indices().enumerate() {
-            char_count += 1;
             glyphs.push(BenchGlyph {
                 font_id,
                 id: ch as u32,
@@ -282,9 +316,6 @@ impl TerminalPaintSurface for BenchSurface {
                 index: byte_idx,
                 is_emoji: ch == '🚀',
             });
-        }
-        if text.len() != ASCII_PROBE_LEN {
-            self.shaped_chars.set(self.shaped_chars.get() + char_count);
         }
         BenchShapedLine {
             text,
@@ -350,26 +381,30 @@ fn build_sparse_ascii_snapshot() -> TerminalSnapshot {
     let rows = usize::from(BENCH_ROWS);
     let mut cells = vec![TerminalCell::blank(); cols * rows];
     let mut row_meta = Vec::with_capacity(rows);
-    for r in 0..rows {
-        let base = r * cols;
-        for c in 0..SPARSE_OCCUPIED_COLS {
-            if c % 9 == 8 {
+    for row_index in 0..rows {
+        let base = row_index * cols;
+        for col_index in 0..SPARSE_OCCUPIED_COLS {
+            if col_index % SPARSE_WORD_GAP_STRIDE == SPARSE_WORD_GAP_STRIDE - 1 {
                 continue;
             }
-            let ch = char::from(PRINTABLE_ASCII_BASE + ((r + c) % PRINTABLE_ASCII_SPAN) as u8);
+            let ch = char::from(
+                PRINTABLE_ASCII_BASE + ((row_index + col_index) % ASCII_DIRECT_GLYPH_COUNT) as u8,
+            );
             let style = TerminalCellStyle {
                 fg: Some(TerminalRgb {
                     r: 0xC0,
                     g: 0xD0,
                     b: 0xE0,
                 }),
-                bold: r.is_multiple_of(8),
+                bold: row_index.is_multiple_of(SPARSE_BOLD_ROW_STRIDE),
                 ..TerminalCellStyle::default()
             };
-            cells[base + c] = TerminalCell::from_char(ch, style, 1);
+            if let Some(cell) = cells.get_mut(base + col_index) {
+                *cell = TerminalCell::from_char(ch, style, 1);
+            }
         }
         row_meta.push(TerminalRowMeta {
-            row_id: [1, (r + 1) as u64],
+            row_id: [1, (row_index + 1) as u64],
             row_generation: 1,
             wrapped: false,
             has_bg_or_inverse: false,
@@ -397,18 +432,21 @@ fn build_dense_ascii_snapshot() -> TerminalSnapshot {
     let rows = usize::from(BENCH_ROWS);
     let mut cells = vec![TerminalCell::blank(); cols * rows];
     let mut row_meta = Vec::with_capacity(rows);
-    for r in 0..rows {
-        let base = r * cols;
-        let has_bg = r.is_multiple_of(DENSE_BG_ROW_STRIDE);
-        let has_ul = r.is_multiple_of(DENSE_UNDERLINE_ROW_STRIDE);
+    for row_index in 0..rows {
+        let base = row_index * cols;
+        let has_bg = row_index.is_multiple_of(DENSE_BG_ROW_STRIDE);
+        let has_underline = row_index.is_multiple_of(DENSE_UNDERLINE_ROW_STRIDE);
         let bg = has_bg.then_some(TerminalRgb {
             r: 0x1E,
             g: 0x24,
             b: 0x32,
         });
-        for c in 0..cols {
-            if c % 11 == 10 {
-                cells[base + c] = TerminalCell {
+        for col_index in 0..cols {
+            let Some(cell) = cells.get_mut(base + col_index) else {
+                continue;
+            };
+            if col_index % DENSE_WORD_GAP_STRIDE == DENSE_WORD_GAP_STRIDE - 1 {
+                *cell = TerminalCell {
                     glyph: CellGlyph::EMPTY,
                     style: TerminalCellStyle {
                         bg,
@@ -419,23 +457,29 @@ fn build_dense_ascii_snapshot() -> TerminalSnapshot {
                 };
                 continue;
             }
-            let ch = char::from(PRINTABLE_ASCII_BASE + ((r * 7 + c) % PRINTABLE_ASCII_SPAN) as u8);
+            let ch = char::from(
+                PRINTABLE_ASCII_BASE
+                    + ((row_index * 7 + col_index) % ASCII_DIRECT_GLYPH_COUNT) as u8,
+            );
             let style = TerminalCellStyle {
                 fg: Some(TerminalRgb {
-                    r: 80 + ((r * 13) % 160) as u8,
-                    g: 110 + ((c * 3) % 120) as u8,
-                    b: 150 + ((r + c) % 90) as u8,
+                    r: (DENSE_FG_RED_BASE + ((row_index * DENSE_FG_RED_STRIDE) % DENSE_FG_RED_MOD))
+                        as u8,
+                    g: (DENSE_FG_GREEN_BASE
+                        + ((col_index * DENSE_FG_GREEN_STRIDE) % DENSE_FG_GREEN_MOD))
+                        as u8,
+                    b: (DENSE_FG_BLUE_BASE + ((row_index + col_index) % DENSE_FG_BLUE_MOD)) as u8,
                 }),
                 bg,
-                bold: (c / 20).is_multiple_of(2),
-                italic: (c / 40).is_multiple_of(3),
-                underline: has_ul && (10..60).contains(&c),
+                bold: (col_index / 20).is_multiple_of(2),
+                italic: (col_index / 40).is_multiple_of(3),
+                underline: has_underline && DENSE_UNDERLINE_COL_RANGE.contains(&col_index),
                 ..TerminalCellStyle::default()
             };
-            cells[base + c] = TerminalCell::from_char(ch, style, 1);
+            *cell = TerminalCell::from_char(ch, style, 1);
         }
         row_meta.push(TerminalRowMeta {
-            row_id: [2, (r + 1) as u64],
+            row_id: [2, (row_index + 1) as u64],
             row_generation: 1,
             wrapped: false,
             has_bg_or_inverse: has_bg,
@@ -470,25 +514,35 @@ fn build_mixed_unicode_snapshot() -> TerminalSnapshot {
         }),
         ..TerminalCellStyle::default()
     };
-    for r in (0..rows).step_by(MIXED_FALLBACK_ROW_STRIDE) {
-        let base = r * cols;
-        snapshot.cells[base] = TerminalCell::from_char('❯', style, 1);
-        snapshot.cells[base + 2] = TerminalCell::from_char('世', style, 2);
-        snapshot.cells[base + 3] = TerminalCell {
-            glyph: CellGlyph::EMPTY,
-            style,
-            display_width: 0,
-            semantic_content: CellSemanticContent::Output,
-        };
-        snapshot.cells[base + 5] = TerminalCell::from_char('🚀', style, 2);
-        snapshot.cells[base + 6] = TerminalCell {
-            glyph: CellGlyph::EMPTY,
-            style,
-            display_width: 0,
-            semantic_content: CellSemanticContent::Output,
-        };
-        if let Some(meta) = snapshot.row_meta.get_mut(r) {
-            meta.row_id = [3, (r + 1) as u64];
+    for row_index in (0..rows).step_by(MIXED_FALLBACK_ROW_STRIDE) {
+        let base = row_index * cols;
+        if let Some(cell) = snapshot.cells.get_mut(base) {
+            *cell = TerminalCell::from_char('❯', style, 1);
+        }
+        if let Some(cell) = snapshot.cells.get_mut(base + 2) {
+            *cell = TerminalCell::from_char('世', style, 2);
+        }
+        if let Some(cell) = snapshot.cells.get_mut(base + 3) {
+            *cell = TerminalCell {
+                glyph: CellGlyph::EMPTY,
+                style,
+                display_width: 0,
+                semantic_content: CellSemanticContent::Output,
+            };
+        }
+        if let Some(cell) = snapshot.cells.get_mut(base + 5) {
+            *cell = TerminalCell::from_char('🚀', style, 2);
+        }
+        if let Some(cell) = snapshot.cells.get_mut(base + 6) {
+            *cell = TerminalCell {
+                glyph: CellGlyph::EMPTY,
+                style,
+                display_width: 0,
+                semantic_content: CellSemanticContent::Output,
+            };
+        }
+        if let Some(meta) = snapshot.row_meta.get_mut(row_index) {
+            meta.row_id = [3, (row_index + 1) as u64];
         }
     }
     snapshot
