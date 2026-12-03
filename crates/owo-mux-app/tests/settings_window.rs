@@ -1,16 +1,21 @@
+use std::sync::Arc;
+
 use gpui::{MenuItem, SystemMenuType};
 use owo_mux_app::settings_window::{
     ATTENTION_COLOR_SWATCHES, AddRemoteHostField, AddRemoteHostFormState,
-    SETTINGS_PREVIEW_MAX_ICONS, SETTINGS_WINDOW_HEIGHT_PX, SETTINGS_WINDOW_WIDTH_PX,
-    SettingsSnapshot, SettingsWindowKeyAction, ToastColorHexEditor, apply_startup_app_settings,
-    pack_preview_strip, resolve_settings_window_key, settings_ambient_preset_button_id,
+    SETTINGS_AMBIENT_PREVIEW_HEIGHT_PX, SETTINGS_PREVIEW_MAX_ICONS, SETTINGS_WINDOW_HEIGHT_PX,
+    SETTINGS_WINDOW_WIDTH_PX, SettingsAmbientPreviewCache, SettingsAmbientPreviewSelection,
+    SettingsSnapshot, SettingsWindowKeyAction, ToastColorHexEditor, ambient_preview_cache_key,
+    apply_startup_app_settings, clear_hovered_ambient_preview_if_matches, pack_preview_strip,
+    resolve_settings_ambient_preview_display, resolve_settings_window_key,
+    settings_ambient_preset_button_id,
 };
 use owo_mux_app::{APP_DISPLAY_NAME, SETTINGS_WINDOW_TITLE, build_app_menus};
 use owo_mux_core::{
     AmbientPreset, AppSettings, BuddyIconId, BuddyStateController, CockpitRuntime,
-    DEFAULT_TMUX_SESSION_NAME, DefaultSidebarMode, Host, HostId, IconPackId, KeyModifiers,
-    NotificationSettings, PanelSlot, SimSessionBackend, SimTerminalBackend, StandardBuddy,
-    TerminalSize, ThemeColors, ThemePreset, ToastKind,
+    CustomAmbientSpec, DEFAULT_TMUX_SESSION_NAME, DefaultSidebarMode, Host, HostId, IconPackId,
+    KeyModifiers, NotificationSettings, PanelSlot, SimSessionBackend, SimTerminalBackend,
+    StandardBuddy, TerminalSize, ThemeColors, ThemePreset, ToastKind,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -415,4 +420,134 @@ fn toast_color_hex_editor_filters_input_validates_hex_and_clears_to_theme_defaul
     assert!(fresh.insert_text("ef4444"));
     assert_eq!(fresh.buffer, "EF4444");
     assert_eq!(fresh.parse_override(), Ok(Some(0xEF4444)));
+}
+
+#[test]
+fn settings_ambient_preview_cache_generates_frames_for_all_builtins_and_custom_specs_and_retires_safely()
+-> TestResult {
+    assert!((36.0..=48.0).contains(&SETTINGS_AMBIENT_PREVIEW_HEIGHT_PX));
+    let mut cache = SettingsAmbientPreviewCache::new();
+
+    for preset in AmbientPreset::ALL {
+        let first = cache
+            .resolve_frame(preset, None)
+            .ok_or("expected preview image for built-in ambient preset")?;
+        let second = cache
+            .resolve_frame(preset, None)
+            .ok_or("expected cached preview image on repeat lookup")?;
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "expected cache hit without reallocation for {preset:?}"
+        );
+        cache.mark_presented();
+        drop(first);
+        drop(second);
+    }
+
+    let retired_after_builtins = cache.drain_droppable();
+    assert_eq!(retired_after_builtins.len(), AmbientPreset::ALL.len() - 1);
+    assert!(cache.drain_droppable().is_empty());
+
+    let custom_v1 = CustomAmbientSpec::parse_json(
+        r##"{"version":1,"id":"reef_glow","label":"Reef Glow","speed":1.0,"gradient":[{"pos":0.0,"color":"#061522"},{"pos":1.0,"color":"#0B3D4F"}],"layers":[{"kind":"wave","color":"#22D3EE","amplitude":0.35,"frequency":1.5,"speed":0.7,"opacity":0.5}],"particles":[],"events":[]}"##,
+    )?;
+    let custom_v2 = CustomAmbientSpec::parse_json(
+        r##"{"version":1,"id":"reef_glow","label":"Reef Glow","speed":1.0,"gradient":[{"pos":0.0,"color":"#220615"},{"pos":1.0,"color":"#4F0B3D"}],"layers":[{"kind":"wave","color":"#F43F5E","amplitude":0.45,"frequency":1.8,"speed":0.9,"opacity":0.6}],"particles":[],"events":[]}"##,
+    )?;
+    assert_ne!(
+        ambient_preview_cache_key(AmbientPreset::AuroraDrift, Some(&custom_v1)),
+        ambient_preview_cache_key(AmbientPreset::AuroraDrift, Some(&custom_v2))
+    );
+
+    let img_v1 = cache
+        .resolve_frame(AmbientPreset::AuroraDrift, Some(&custom_v1))
+        .ok_or("expected preview image for custom ambient v1")?;
+    let img_v1_cached = cache
+        .resolve_frame(AmbientPreset::AuroraDrift, Some(&custom_v1))
+        .ok_or("expected cached preview image for custom ambient v1")?;
+    assert!(Arc::ptr_eq(&img_v1, &img_v1_cached));
+    cache.mark_presented();
+
+    let img_v2 = cache
+        .resolve_frame(AmbientPreset::AuroraDrift, Some(&custom_v2))
+        .ok_or("expected rebuilt preview image after custom spec update")?;
+    assert!(!Arc::ptr_eq(&img_v1, &img_v2));
+    drop(img_v1_cached);
+    assert_eq!(cache.drain_droppable().len(), 1);
+    drop(img_v1);
+    assert_eq!(cache.drain_droppable().len(), 1);
+    drop(img_v2);
+    Ok(())
+}
+
+#[test]
+fn settings_ambient_preview_display_resolves_hover_override_and_guards_leave_race() {
+    let custom_ambients = vec![("reef_glow".to_string(), "Reef Glow".to_string())];
+
+    let committed = resolve_settings_ambient_preview_display(
+        AmbientPreset::AuroraDrift,
+        None,
+        None,
+        &custom_ambients,
+    );
+    assert_eq!(committed.effective_preset, AmbientPreset::AuroraDrift);
+    assert_eq!(committed.effective_custom_id, None);
+    assert_eq!(committed.label, "Aurora Drift");
+    assert!(!committed.is_previewing);
+
+    let mut hovered = Some(SettingsAmbientPreviewSelection::Builtin(
+        AmbientPreset::Space,
+    ));
+    let preview_space = resolve_settings_ambient_preview_display(
+        AmbientPreset::AuroraDrift,
+        None,
+        hovered.as_ref(),
+        &custom_ambients,
+    );
+    assert_eq!(preview_space.effective_preset, AmbientPreset::Space);
+    assert_eq!(preview_space.effective_custom_id, None);
+    assert_eq!(preview_space.label, "Space");
+    assert!(preview_space.is_previewing);
+
+    hovered = Some(SettingsAmbientPreviewSelection::Custom(
+        "reef_glow".to_string(),
+    ));
+    assert!(!clear_hovered_ambient_preview_if_matches(
+        &mut hovered,
+        &SettingsAmbientPreviewSelection::Builtin(AmbientPreset::Space),
+    ));
+    assert_eq!(
+        hovered,
+        Some(SettingsAmbientPreviewSelection::Custom(
+            "reef_glow".to_string()
+        ))
+    );
+
+    let preview_custom = resolve_settings_ambient_preview_display(
+        AmbientPreset::AuroraDrift,
+        None,
+        hovered.as_ref(),
+        &custom_ambients,
+    );
+    assert_eq!(preview_custom.effective_custom_id, Some("reef_glow"));
+    assert_eq!(preview_custom.label, "Reef Glow");
+    assert!(preview_custom.is_previewing);
+
+    assert!(clear_hovered_ambient_preview_if_matches(
+        &mut hovered,
+        &SettingsAmbientPreviewSelection::Custom("reef_glow".to_string()),
+    ));
+    assert_eq!(hovered, None);
+
+    let deleted_hover = SettingsAmbientPreviewSelection::Custom("deleted_style".to_string());
+    let fallback = resolve_settings_ambient_preview_display(
+        AmbientPreset::AuroraDrift,
+        None,
+        Some(&deleted_hover),
+        &custom_ambients,
+    );
+    assert_eq!(fallback.effective_preset, AmbientPreset::AuroraDrift);
+    assert_eq!(fallback.effective_custom_id, None);
+    assert_eq!(fallback.label, "Aurora Drift");
+    assert!(!fallback.is_previewing);
 }

@@ -1,28 +1,29 @@
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Render,
-    SharedString, Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowBounds,
-    WindowHandle, WindowOptions, div, img, prelude::*, px, rgb, size,
+    App, Bounds, Context, Entity, FocusHandle, FontWeight, ImageSource, KeyDownEvent, MouseButton,
+    ObjectFit, Render, RenderImage, SharedString, Subscription, Task, TitlebarOptions, WeakEntity,
+    Window, WindowBounds, WindowHandle, WindowOptions, div, img, prelude::*, px, rgb, rgba, size,
 };
 use owo_mux_core::{
     AmbientPreset, AppSettings, BuddyIconId, BuddyPose, BuddyStateController, CockpitRuntime,
-    CoreError, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TMUX_SESSION_NAME,
+    CoreError, CustomAmbientSpec, DEFAULT_TERMINAL_FONT_SIZE_PX, DEFAULT_TMUX_SESSION_NAME,
     DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode, HostConfigError, HostConnectionStatus,
     HostId, IconPackId, KeyModifiers, MAX_TERMINAL_FONT_SIZE_PX, MAX_TOAST_AUTO_DISMISS_SECS,
     MIN_TERMINAL_FONT_SIZE_PX, MIN_TOAST_AUTO_DISMISS_SECS, NotificationSettings, PanelSlot,
     RemoteHostConfig, SessionBackend, StatusBarSettings, StatusBarSettingsUpdate,
-    TYPING_FRAME_DURATION_MS, TerminalBackend, ThemeColors,
-    ThemePreset, ToastKind, format_hex_rgb_color, frame_index_for_icon_at, parse_hex_rgb_color,
+    TYPING_FRAME_DURATION_MS, TerminalBackend, ThemeColors, ThemePreset, ToastKind,
+    format_hex_rgb_color, frame_index_for_icon_at, parse_hex_rgb_color,
     resolve_toast_accent_color,
 };
 
 use crate::buddy_sprites::BuddySpriteAtlas;
 use crate::cockpit_shell::{CockpitShell, to_key_modifiers};
 use crate::macos_window;
-use crate::panels::{resolve_icon_sprite_source, simple_tooltip_builder};
+use crate::panels::{build_ambient_frame_image, resolve_icon_sprite_source, simple_tooltip_builder};
 
 /// Default width in logical pixels of the native macOS Settings window (520 px fits 8 preview sprites and 4 wrapping theme swatches per row cleanly).
 pub const SETTINGS_WINDOW_WIDTH_PX: f32 = 520.0;
@@ -117,6 +118,18 @@ const MAX_TOAST_HEX_INPUT_CHARS: usize = 7;
 const SETTINGS_TOAST_SWATCH_PX: f32 = 16.0;
 /// Logical width in pixels of the inline `#RRGGBB` hex input pill per toast category.
 const SETTINGS_TOAST_HEX_INPUT_WIDTH_PX: f32 = 84.0;
+/// Logical height in pixels of the inline visual Ambient preview banner inside Settings' `AMBIENT BAR` card.
+pub const SETTINGS_AMBIENT_PREVIEW_HEIGHT_PX: f32 = 42.0;
+/// Representative animation phase in milliseconds rendered in Settings' static Ambient preview banner so motion features are clearly visible.
+const SETTINGS_AMBIENT_PREVIEW_PHASE_MS: u64 = 4_200;
+/// Semi-opaque dark frosted badge fill behind the Settings Ambient preview caption (`#090C12` at 80% opacity) ensuring contrast across light and dark scenes.
+const SETTINGS_AMBIENT_PREVIEW_BADGE_BG_RGBA: u32 = 0x090C_12CC;
+/// Crisp near-white caption text color rendered inside the Settings Ambient preview badge.
+const SETTINGS_AMBIENT_PREVIEW_BADGE_TEXT_RGB: u32 = 0xF8FAFC;
+/// 64-bit FNV-1a offset basis used to hash canonical custom ambient JSON specs deterministically (`PROG-051`).
+const FNV1A_OFFSET_BASIS_64: u64 = 0xcbf2_9ce4_8422_2325;
+/// 64-bit FNV-1a prime multiplier used to hash canonical custom ambient JSON specs deterministically (`PROG-051`).
+const FNV1A_PRIME_64: u64 = 0x0000_0100_0000_01b3;
 
 /// Pure-Rust inline `#RRGGBB` hex color input state for one toast category inside `SettingsWindow`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -478,6 +491,259 @@ pub const fn settings_ambient_preset_button_id(preset: AmbientPreset) -> &'stati
     }
 }
 
+/// Non-persisted hover-preview target tracked inside `SettingsWindow`'s `AMBIENT BAR` section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsAmbientPreviewSelection {
+    /// Hovering a built-in ambient preset pill.
+    Builtin(AmbientPreset),
+    /// Hovering a saved custom ambient pill identified by slug.
+    Custom(String),
+}
+
+/// Resolved display state for the Settings `AMBIENT BAR` inline preview banner (`RULE-024`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsAmbientPreviewDisplay<'a> {
+    /// Built-in preset rendered when `effective_custom_id` is `None`.
+    pub effective_preset: AmbientPreset,
+    /// Active or hovered custom ambient slug overriding `effective_preset`, if any.
+    pub effective_custom_id: Option<&'a str>,
+    /// Human-readable style label rendered inside the preview banner caption.
+    pub label: &'a str,
+    /// `true` when the displayed style comes from a live hover preview rather than the committed selection.
+    pub is_previewing: bool,
+}
+
+/// Clears `slot` only when it still matches `target`, preventing stale hover-leave events from cancelling a newly hovered pill.
+pub fn clear_hovered_ambient_preview_if_matches(
+    slot: &mut Option<SettingsAmbientPreviewSelection>,
+    target: &SettingsAmbientPreviewSelection,
+) -> bool {
+    if slot.as_ref() == Some(target) {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Purely resolves the effective ambient style, display label, and preview badge flag for Settings' inline preview banner (`RULE-024`).
+///
+/// Falls back to the committed selection if a hovered custom ambient slug has been deleted.
+pub fn resolve_settings_ambient_preview_display<'a>(
+    committed_preset: AmbientPreset,
+    committed_custom_id: Option<&'a str>,
+    hovered: Option<&'a SettingsAmbientPreviewSelection>,
+    custom_ambients: &'a [(String, String)],
+) -> SettingsAmbientPreviewDisplay<'a> {
+    let find_custom_label = |id: &str| -> Option<&'a str> {
+        custom_ambients
+            .iter()
+            .find(|(saved_id, _)| saved_id == id)
+            .map(|(_, label)| label.as_str())
+    };
+    let committed_display = || match committed_custom_id {
+        Some(id) => SettingsAmbientPreviewDisplay {
+            effective_preset: committed_preset,
+            effective_custom_id: Some(id),
+            label: find_custom_label(id).unwrap_or(id),
+            is_previewing: false,
+        },
+        None => SettingsAmbientPreviewDisplay {
+            effective_preset: committed_preset,
+            effective_custom_id: None,
+            label: committed_preset.label(),
+            is_previewing: false,
+        },
+    };
+
+    match hovered {
+        Some(SettingsAmbientPreviewSelection::Builtin(preset)) => SettingsAmbientPreviewDisplay {
+            effective_preset: *preset,
+            effective_custom_id: None,
+            label: preset.label(),
+            is_previewing: committed_custom_id.is_some() || *preset != committed_preset,
+        },
+        Some(SettingsAmbientPreviewSelection::Custom(id)) => match find_custom_label(id.as_str()) {
+            Some(label) => SettingsAmbientPreviewDisplay {
+                effective_preset: committed_preset,
+                effective_custom_id: Some(id.as_str()),
+                label,
+                is_previewing: committed_custom_id != Some(id.as_str()),
+            },
+            None => committed_display(),
+        },
+        None => committed_display(),
+    }
+}
+
+/// Deterministic cache key identifying one rendered Settings Ambient preview frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmbientPreviewCacheKey {
+    /// Built-in preset key when `custom_id` is `None`.
+    pub preset: AmbientPreset,
+    /// Saved custom ambient slug when rendering a declarative custom spec.
+    pub custom_id: Option<String>,
+    /// Deterministic FNV-1a content hash of the active custom spec fields (`0` for built-in presets).
+    pub custom_spec_hash: u64,
+}
+
+/// Folds `bytes` into an FNV-1a 64-bit accumulator with zero heap allocations (`PROG-027`).
+fn fnv1a_fold_bytes(mut acc: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        acc = (acc ^ u64::from(byte)).wrapping_mul(FNV1A_PRIME_64);
+    }
+    acc
+}
+
+/// Folds canonical `f32` bits (normalizing `-0.0` to `+0.0`) into an FNV-1a accumulator (`RULE-027`).
+fn fnv1a_fold_f32(acc: u64, value: f32) -> u64 {
+    let canonical = if value == 0.0 { 0.0_f32 } else { value };
+    fnv1a_fold_bytes(acc, &canonical.to_bits().to_le_bytes())
+}
+
+/// Hashes every field of `spec` deterministically with zero heap allocations for 8 FPS render-path cache lookups.
+fn hash_custom_ambient_spec(spec: &CustomAmbientSpec) -> u64 {
+    let mut h = fnv1a_fold_bytes(FNV1A_OFFSET_BASIS_64, spec.id.as_bytes());
+    h = fnv1a_fold_bytes(h, &[0xff]);
+    h = fnv1a_fold_bytes(h, spec.label.as_bytes());
+    h = fnv1a_fold_f32(h, spec.speed);
+    h = fnv1a_fold_bytes(h, &(spec.gradient.len() as u64).to_le_bytes());
+    for stop in &spec.gradient {
+        h = fnv1a_fold_f32(h, stop.pos);
+        h = fnv1a_fold_bytes(h, &stop.color.to_le_bytes());
+    }
+    h = fnv1a_fold_bytes(h, &(spec.layers.len() as u64).to_le_bytes());
+    for layer in &spec.layers {
+        h = fnv1a_fold_bytes(h, layer.kind.as_str().as_bytes());
+        h = fnv1a_fold_bytes(h, &layer.color.to_le_bytes());
+        h = fnv1a_fold_f32(h, layer.opacity);
+        h = fnv1a_fold_f32(h, layer.frequency);
+        h = fnv1a_fold_f32(h, layer.amplitude);
+        h = fnv1a_fold_f32(h, layer.speed);
+        h = fnv1a_fold_f32(h, layer.y_center);
+        h = fnv1a_fold_f32(h, layer.sharpness);
+        h = fnv1a_fold_f32(h, layer.phase);
+    }
+    h = fnv1a_fold_bytes(h, &(spec.particles.len() as u64).to_le_bytes());
+    for group in &spec.particles {
+        h = fnv1a_fold_bytes(h, group.motion.as_str().as_bytes());
+        h = fnv1a_fold_bytes(h, &group.color.to_le_bytes());
+        h = fnv1a_fold_bytes(h, &(group.count as u64).to_le_bytes());
+        h = fnv1a_fold_f32(h, group.size);
+        h = fnv1a_fold_f32(h, group.speed);
+        h = fnv1a_fold_f32(h, group.opacity);
+        h = fnv1a_fold_f32(h, group.direction);
+        h = fnv1a_fold_bytes(h, &group.seed.to_le_bytes());
+    }
+    h = fnv1a_fold_bytes(h, &(spec.events.len() as u64).to_le_bytes());
+    for event in &spec.events {
+        h = fnv1a_fold_bytes(h, event.kind.as_str().as_bytes());
+        h = fnv1a_fold_bytes(h, &event.color.to_le_bytes());
+        h = fnv1a_fold_bytes(h, &event.period_ms.to_le_bytes());
+        h = fnv1a_fold_bytes(h, &event.duration_ms.to_le_bytes());
+        h = fnv1a_fold_bytes(h, &event.offset_ms.to_le_bytes());
+        h = fnv1a_fold_f32(h, event.intensity);
+        h = fnv1a_fold_f32(h, event.size);
+    }
+    h
+}
+
+/// Builds the deterministic `AmbientPreviewCacheKey` for `(preset, custom_spec)`.
+pub fn ambient_preview_cache_key(
+    preset: AmbientPreset,
+    custom_spec: Option<&CustomAmbientSpec>,
+) -> AmbientPreviewCacheKey {
+    match custom_spec {
+        Some(spec) => AmbientPreviewCacheKey {
+            preset,
+            custom_id: Some(spec.id.clone()),
+            custom_spec_hash: hash_custom_ambient_spec(spec),
+        },
+        None => AmbientPreviewCacheKey {
+            preset,
+            custom_id: None,
+            custom_spec_hash: 0,
+        },
+    }
+}
+
+/// Single-slot cached GPUI `RenderImage` holder for Settings' inline Ambient preview banner with safe atlas retirement.
+pub struct SettingsAmbientPreviewCache {
+    /// Cache key matching the currently stored `image`.
+    active_key: Option<AmbientPreviewCacheKey>,
+    /// Cached BGRA8 `RenderImage` for `active_key`.
+    image: Option<Arc<RenderImage>>,
+    /// Tracks whether `image` was presented to GPUI so superseded presented images are dropped via `cx.drop_image`.
+    image_presented: bool,
+    /// Superseded presented `RenderImage`s waiting for GPUI to release its previous scene-graph clone.
+    retired: Vec<Arc<RenderImage>>,
+}
+
+impl Default for SettingsAmbientPreviewCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SettingsAmbientPreviewCache {
+    /// Creates an empty Settings Ambient preview cache with zero allocated images.
+    pub fn new() -> Self {
+        Self {
+            active_key: None,
+            image: None,
+            image_presented: false,
+            retired: Vec::new(),
+        }
+    }
+
+    /// Returns a cached `RenderImage` for `(preset, custom_spec)` or renders and caches one on key change.
+    pub fn resolve_frame(
+        &mut self,
+        preset: AmbientPreset,
+        custom_spec: Option<&CustomAmbientSpec>,
+    ) -> Option<Arc<RenderImage>> {
+        let next_key = ambient_preview_cache_key(preset, custom_spec);
+        if self.active_key.as_ref() == Some(&next_key)
+            && let Some(existing) = self.image.as_ref()
+        {
+            return Some(Arc::clone(existing));
+        }
+
+        let built =
+            build_ambient_frame_image(preset, custom_spec, SETTINGS_AMBIENT_PREVIEW_PHASE_MS)?;
+        if let Some(previous) = self.image.replace(Arc::clone(&built))
+            && self.image_presented
+        {
+            self.retired.push(previous);
+        }
+        self.active_key = Some(next_key);
+        self.image_presented = false;
+        Some(built)
+    }
+
+    /// Marks the currently cached preview image as presented to GPUI so future replacements retire it cleanly.
+    pub fn mark_presented(&mut self) {
+        if self.image.is_some() {
+            self.image_presented = true;
+        }
+    }
+
+    /// Drains retired preview images with no remaining GPUI holders (`Arc::strong_count == 1`) for safe `cx.drop_image`.
+    pub fn drain_droppable(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut droppable = Vec::new();
+        let mut retained = Vec::new();
+        for image in self.retired.drain(..) {
+            if Arc::strong_count(&image) == 1 {
+                droppable.push(image);
+            } else {
+                retained.push(image);
+            }
+        }
+        self.retired = retained;
+        droppable
+    }
+}
+
 /// Live snapshot of cockpit settings read by `SettingsWindow` on every render.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsSnapshot {
@@ -628,7 +894,8 @@ pub(crate) fn close_settings_window_if_open(
 ) {
     settings_window_id.set(None);
     if let Some(handle) = slot.take() {
-        let _ = handle.update(cx, |_view, window, _cx| {
+        let _ = handle.update(cx, |view, window, cx| {
+            view.clear_ambient_preview_on_cockpit(cx);
             window.remove_window();
         });
     }
@@ -664,6 +931,10 @@ pub struct SettingsWindow {
     host_action_error: Option<String>,
     /// Active inline `#RRGGBB` hex color editor for one toast category, if focused.
     toast_color_editor: Option<ToastColorHexEditor>,
+    /// Transient hovered ambient preset pill inside Settings driving live top-bar and inline preview.
+    hovered_ambient_preview: Option<SettingsAmbientPreviewSelection>,
+    /// Cached BGRA8 `RenderImage` for Settings' inline Ambient preview banner.
+    ambient_preview_cache: SettingsAmbientPreviewCache,
 }
 
 impl Drop for SettingsWindow {
@@ -700,9 +971,20 @@ impl SettingsWindow {
             view.window_is_active = window.is_window_active();
             if view.window_is_active {
                 view.focus_handle.focus(window);
+            } else {
+                view.clear_ambient_preview_on_cockpit(cx);
             }
             view.sync_animation_task(cx);
             cx.notify();
+        });
+        let cockpit_for_close = cockpit.downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            if let Some(cockpit) = cockpit_for_close.upgrade() {
+                cockpit.update(cx, |shell, cx| {
+                    shell.clear_ambient_preview(cx);
+                });
+            }
+            true
         });
 
         let mut view = Self {
@@ -720,6 +1002,8 @@ impl SettingsWindow {
             add_host_form: None,
             host_action_error: None,
             toast_color_editor: None,
+            hovered_ambient_preview: None,
+            ambient_preview_cache: SettingsAmbientPreviewCache::new(),
         };
         view.sync_animation_task(cx);
         view
@@ -759,6 +1043,17 @@ impl SettingsWindow {
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
+    /// Clears any local Settings Ambient hover preview and restores the committed style on `CockpitShell`.
+    fn clear_ambient_preview_on_cockpit(&mut self, cx: &mut Context<Self>) {
+        if self.hovered_ambient_preview.take().is_some()
+            && let Some(cockpit) = self.cockpit.upgrade()
+        {
+            cockpit.update(cx, |shell, cx| {
+                shell.clear_ambient_preview(cx);
+            });
+        }
+    }
+
     /// Closes the Settings window cleanly on `Esc` or `Cmd+W`, or routes keyboard input to the active inline Add Remote Host form.
     fn handle_key_down(
         &mut self,
@@ -770,6 +1065,7 @@ impl SettingsWindow {
         let key = event.keystroke.key.as_str();
         if is_cmd_w_shortcut(key, modifiers) {
             cx.stop_propagation();
+            self.clear_ambient_preview_on_cockpit(cx);
             window.remove_window();
             return;
         }
@@ -924,6 +1220,7 @@ impl SettingsWindow {
 
         if resolve_settings_window_key(key, modifiers) == SettingsWindowKeyAction::Close {
             cx.stop_propagation();
+            self.clear_ambient_preview_on_cockpit(cx);
             window.remove_window();
         }
     }
@@ -1748,16 +2045,60 @@ impl SettingsWindow {
             )
     }
 
-    /// Renders the Ambient Bar section with the `Show Ambient Bar` toggle and preset selector covering `AmbientPreset::ALL`.
+    /// Renders the Ambient Bar section with the `Show Ambient Bar` toggle, inline visual preview banner, and hover-previewable preset selector covering `AmbientPreset::ALL` and saved custom ambients.
     fn render_ambient_bar_section(
         &self,
         snapshot: &SettingsSnapshot,
+        preview_label: &str,
+        is_previewing: bool,
+        preview_frame: Option<Arc<RenderImage>>,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let colors = snapshot.theme_colors;
         let ambient_visible = snapshot.ambient_visible;
         let active_preset = snapshot.ambient_preset;
         let active_custom_ambient_id = snapshot.custom_ambient_id.as_deref();
+
+        let preview_caption = if is_previewing {
+            format!("Preview · {preview_label}")
+        } else {
+            preview_label.to_string()
+        };
+        let preview_banner = div()
+            .id("settings-ambient-preview-banner")
+            .relative()
+            .w_full()
+            .h(px(SETTINGS_AMBIENT_PREVIEW_HEIGHT_PX))
+            .rounded_md()
+            .overflow_hidden()
+            .border_1()
+            .border_color(if is_previewing {
+                rgb(colors.border_accent)
+            } else {
+                rgb(colors.border_subtle)
+            })
+            .bg(rgb(colors.bg_window))
+            .when_some(preview_frame, |el, frame| {
+                el.child(
+                    img(ImageSource::Render(frame))
+                        .size_full()
+                        .object_fit(ObjectFit::Fill),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .bottom_1()
+                    .right_1p5()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(rgba(SETTINGS_AMBIENT_PREVIEW_BADGE_BG_RGBA))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(SETTINGS_AMBIENT_PREVIEW_BADGE_TEXT_RGB))
+                    .child(preview_caption),
+            );
 
         let mut preset_pills = div().w_full().flex().flex_wrap().gap_1p5();
         for preset in AmbientPreset::ALL {
@@ -1798,15 +2139,39 @@ impl SettingsWindow {
                     } else {
                         rgb(colors.text_secondary)
                     })
+                    .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
+                        let target = SettingsAmbientPreviewSelection::Builtin(preset);
+                        if *hovered {
+                            view.hovered_ambient_preview = Some(target);
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.preview_ambient_preset(preset, cx);
+                                });
+                            }
+                            cx.notify();
+                        } else if clear_hovered_ambient_preview_if_matches(
+                            &mut view.hovered_ambient_preview,
+                            &target,
+                        ) {
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.clear_ambient_preset_preview(preset, cx);
+                                });
+                            }
+                            cx.notify();
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, _, _window, cx| {
                             cx.stop_propagation();
+                            view.hovered_ambient_preview = None;
                             if let Some(cockpit) = view.cockpit.upgrade() {
                                 cockpit.update(cx, |shell, cx| {
                                     shell.set_ambient_preset(preset, cx);
                                 });
                             }
+                            cx.notify();
                         }),
                     )
                     .child(preset.label()),
@@ -1814,6 +2179,7 @@ impl SettingsWindow {
         }
         for (custom_id, custom_label) in &snapshot.custom_ambients {
             let is_selected = active_custom_ambient_id == Some(custom_id.as_str());
+            let id_for_hover = custom_id.clone();
             let id_for_click = custom_id.clone();
             preset_pills = preset_pills.child(
                 div()
@@ -1853,15 +2219,39 @@ impl SettingsWindow {
                     } else {
                         rgb(colors.text_secondary)
                     })
+                    .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
+                        let target = SettingsAmbientPreviewSelection::Custom(id_for_hover.clone());
+                        if *hovered {
+                            view.hovered_ambient_preview = Some(target);
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.preview_custom_ambient(&id_for_hover, cx);
+                                });
+                            }
+                            cx.notify();
+                        } else if clear_hovered_ambient_preview_if_matches(
+                            &mut view.hovered_ambient_preview,
+                            &target,
+                        ) {
+                            if let Some(cockpit) = view.cockpit.upgrade() {
+                                cockpit.update(cx, |shell, cx| {
+                                    shell.clear_custom_ambient_preview(&id_for_hover, cx);
+                                });
+                            }
+                            cx.notify();
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, _, _window, cx| {
                             cx.stop_propagation();
+                            view.hovered_ambient_preview = None;
                             if let Some(cockpit) = view.cockpit.upgrade() {
                                 cockpit.update(cx, |shell, cx| {
                                     shell.set_custom_ambient(&id_for_click, cx);
                                 });
                             }
+                            cx.notify();
                         }),
                     )
                     .child(custom_label.clone()),
@@ -1943,10 +2333,11 @@ impl SettingsWindow {
                                     )
                                     .child(
                                         div().text_xs().text_color(rgb(colors.text_muted)).child(
-                                            "Choose the procedural scene rendered in the top bar",
+                                            "Hover any style to preview live; click to apply",
                                         ),
                                     ),
                             )
+                            .child(preview_banner)
                             .child(preset_pills),
                     ),
             )
@@ -3479,6 +3870,30 @@ impl Render for SettingsWindow {
         self.last_snapshot = snapshot.clone();
         let colors = snapshot.theme_colors;
         let now_ms = self.elapsed_ms();
+        let (ambient_preview_label, ambient_preview_active, ambient_preview_frame) = {
+            let display = resolve_settings_ambient_preview_display(
+                snapshot.ambient_preset,
+                snapshot.custom_ambient_id.as_deref(),
+                self.hovered_ambient_preview.as_ref(),
+                &snapshot.custom_ambients,
+            );
+            let cockpit_ref = cockpit.read(cx);
+            let custom_spec = display
+                .effective_custom_id
+                .and_then(|id| cockpit_ref.custom_ambient_spec(id));
+            let label = display.label.to_string();
+            let is_previewing = display.is_previewing;
+            let frame = self
+                .ambient_preview_cache
+                .resolve_frame(display.effective_preset, custom_spec);
+            (label, is_previewing, frame)
+        };
+        if ambient_preview_frame.is_some() {
+            self.ambient_preview_cache.mark_presented();
+        }
+        for retired in self.ambient_preview_cache.drain_droppable() {
+            cx.drop_image(retired, Some(window));
+        }
 
         div()
             .id("owo-mux-settings-root")
@@ -3504,7 +3919,13 @@ impl Render for SettingsWindow {
                     .child(self.render_interface_section(&snapshot, cx))
                     .child(self.render_status_bar_section(&snapshot, cx))
                     .child(self.render_notifications_section(&snapshot, cx))
-                    .child(self.render_ambient_bar_section(&snapshot, cx))
+                    .child(self.render_ambient_bar_section(
+                        &snapshot,
+                        &ambient_preview_label,
+                        ambient_preview_active,
+                        ambient_preview_frame,
+                        cx,
+                    ))
                     .child(self.render_agents_section(&snapshot, cx))
                     .child(self.render_keep_alive_section(&snapshot, cx))
                     .child(self.render_hosts_section(&snapshot, cx)),

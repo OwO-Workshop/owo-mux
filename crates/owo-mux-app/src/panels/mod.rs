@@ -20,7 +20,10 @@ use owo_mux_core::{
 use crate::cockpit_shell::CockpitShell;
 use crate::theme;
 
-pub(crate) use ambient_sliver::{AmbientSliverHost, render_ambient_sliver};
+pub(crate) use ambient_sliver::{
+    AmbientSliverHost, build_ambient_frame_image, render_ambient_sliver,
+    render_ambient_style_popover_overlay,
+};
 pub(crate) use artifact_webview::{
     ArtifactListProps, ArtifactPanelHost, render_artifact_tab_content,
 };

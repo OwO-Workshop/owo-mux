@@ -21,8 +21,8 @@ use owo_mux_core::{
     ActiveAssetSelections, ActiveRepoResolution, AmbientPreset, AmbientSliverState, AppSettings,
     ArtifactResolver, ArtifactStateSnapshot, ArtifactTarget, AssetRegistry, AttentionColorUpdate,
     BuddyIconId, BuddySpriteCommand, ClickCursorTrigger, CockpitController, CockpitRuntime,
-    CockpitStateSnapshot, ControlCommand, ControlError, CoreError, CustomBuddyCharacter,
-    CycleDirection, DEFAULT_TERMINAL_FONT_SIZE_PX,
+    CockpitStateSnapshot, ControlCommand, ControlError, CoreError, CustomAmbientSpec,
+    CustomBuddyCharacter, CycleDirection, DEFAULT_TERMINAL_FONT_SIZE_PX,
     DEFAULT_TOAST_AUTO_DISMISS_SECS, DefaultSidebarMode, DiscoveredArtifact,
     DiscoveredArtifactTarget, DispatchLauncherSnapshot, DispatchPlan, DispatchRequest, FocusTarget,
     Host, HostConnectionStatus, HostId, HostKind, IconPackId, JsonValue, KeepAliveController,
@@ -95,7 +95,8 @@ use crate::panels::{
     SystemMonitorState, TicketDetailModalState, TicketsPanelState, ZoomModalState,
     ZoomModalViewport, active_builtin_icon_for_session, apply_buddy_picker_sprite,
     detect_completed_tickets, error_should_offer_configure_hosts, render_ambient_sliver,
-    render_buddy_character_picker, render_command_palette, render_right_drawer,
+    render_ambient_style_popover_overlay, render_buddy_character_picker, render_command_palette,
+    render_right_drawer,
     render_runbook_step_popover, render_session_tracker, render_sidebar_panel, render_status_bar,
     render_system_monitor_modal, render_ticket_detail_modal, render_tickets_kanban_modal,
     render_toast_overlay, select_buddy_picker_custom_tab, select_buddy_picker_pack,
@@ -2722,6 +2723,7 @@ impl CockpitShell {
             ControlCommand::DeleteAmbient { id } => match self.assets.delete_ambient(&id) {
                 Ok(removed) => {
                     let mut reset_to_builtin = false;
+                    let _ = self.ambient_sliver.clear_preview_if_custom(&id);
                     if self.ambient_sliver.custom_ambient_id() == Some(id.as_str()) {
                         self.ambient_sliver.clear_custom_ambient();
                         self.persist_ambient_state_now();
@@ -4807,6 +4809,11 @@ impl CockpitShell {
         if had_modal {
             self.reschedule_deadline_timer(cx);
         }
+    }
+
+    /// Returns the loaded declarative `CustomAmbientSpec` for `ambient_id`, if present.
+    pub(crate) fn custom_ambient_spec(&self, ambient_id: &str) -> Option<&CustomAmbientSpec> {
+        self.assets.ambient(ambient_id)
     }
 
     /// Returns a live snapshot of cockpit preferences, Hosts, and Session override counts for `SettingsWindow`.
@@ -7482,13 +7489,62 @@ impl CockpitShell {
         }
     }
 
-    /// Switches the active ambient visualization preset, persists `ambient.json`, and notifies observers (`RULE-027`).
+    /// Applies a non-persisted hover preview of built-in `preset` to the top Ambient bar without writing `ambient.json`.
+    pub(crate) fn preview_ambient_preset(&mut self, preset: AmbientPreset, cx: &mut Context<Self>) {
+        if self.ambient_sliver.set_preview_preset(preset) {
+            self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+        }
+    }
+
+    /// Clears an active built-in hover preview only if it still targets `preset` (hover-leave race guard).
+    pub(crate) fn clear_ambient_preset_preview(
+        &mut self,
+        preset: AmbientPreset,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ambient_sliver.clear_preview_if_preset(preset) {
+            self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+        }
+    }
+
+    /// Applies a non-persisted hover preview of custom ambient `ambient_id` to the top Ambient bar without writing `ambient.json`.
+    pub(crate) fn preview_custom_ambient(&mut self, ambient_id: &str, cx: &mut Context<Self>) {
+        let Some(spec) = self.assets.ambient(ambient_id).cloned() else {
+            return;
+        };
+        if self.ambient_sliver.set_preview_custom_ambient(Arc::new(spec)) {
+            self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+        }
+    }
+
+    /// Clears an active custom ambient hover preview only if it still targets `ambient_id` (hover-leave race guard).
+    pub(crate) fn clear_custom_ambient_preview(
+        &mut self,
+        ambient_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ambient_sliver.clear_preview_if_custom(ambient_id) {
+            self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+        }
+    }
+
+    /// Clears any active hover preview on the top Ambient bar and repaints it if the rendered style changed.
+    pub(crate) fn clear_ambient_preview(&mut self, cx: &mut Context<Self>) {
+        if self.ambient_sliver.clear_preview() {
+            self.notify_panels(PanelDirtyMask::AMBIENT, cx);
+        }
+    }
+
+    /// Switches the active ambient visualization preset, clears any hover preview, persists `ambient.json`, and notifies observers (`RULE-027`).
     pub(crate) fn set_ambient_preset(&mut self, preset: AmbientPreset, cx: &mut Context<Self>) {
         let changed = self.ambient_sliver.preset() != preset
             || self.ambient_sliver.custom_ambient_id().is_some();
+        let had_preview = self.ambient_sliver.is_previewing();
         self.ambient_sliver.set_preset(preset);
         if changed {
             self.persist_ambient_state_now();
+        }
+        if changed || had_preview {
             cx.notify();
         }
     }
@@ -11687,19 +11743,7 @@ impl CockpitShell {
         for retired in self.ambient_sliver.drain_droppable_frames() {
             cx.drop_image(retired, Some(window));
         }
-        let custom_ambients: Vec<(&str, &str)> = self
-            .assets
-            .ambients()
-            .values()
-            .map(|spec| (spec.id.as_str(), spec.label.as_str()))
-            .collect();
-        render_ambient_sliver(
-            &self.ambient_sliver,
-            &custom_ambients,
-            self.theme_colors,
-            cx,
-        )
-        .into_any_element()
+        render_ambient_sliver(&self.ambient_sliver, self.theme_colors, cx).into_any_element()
     }
 
     /// Renders the collapsible Unified Right Drawer inside `RightDrawerPanelView` for `AnyView::cached` isolation.
@@ -12044,6 +12088,20 @@ impl Render for CockpitShell {
                 .h(px(crate::theme::AMBIENT_SLIVER_HEIGHT_PX));
             AnyView::from(self.ambient_view.clone()).cached(ambient_cached_style)
         });
+        let ambient_popover_overlay = self.ambient_sliver.is_picker_open().then(|| {
+            let custom_ambients: Vec<(&str, &str)> = self
+                .assets
+                .ambients()
+                .values()
+                .map(|spec| (spec.id.as_str(), spec.label.as_str()))
+                .collect();
+            render_ambient_style_popover_overlay(
+                &self.ambient_sliver,
+                &custom_ambients,
+                colors,
+                cx,
+            )
+        });
         let (right_drawer_width_px, artifact_right_inset_px) = resolve_right_drawer_layout_widths(
             &self.right_drawer_resize,
             active_right_tab,
@@ -12259,7 +12317,8 @@ impl Render for CockpitShell {
                             })
                             .child(terminal_panel)
                             .when_some(status_bar_element, |el, bar| el.child(bar))
-                            .when_some(ambient_panel, |el, sliver| el.child(sliver)),
+                            .when_some(ambient_panel, |el, sliver| el.child(sliver))
+                            .when_some(ambient_popover_overlay, |el, popover| el.child(popover)),
                     )
                     .when_some(right_drawer_panel, |el, drawer| el.child(drawer)),
             )

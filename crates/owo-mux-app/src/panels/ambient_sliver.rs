@@ -44,6 +44,15 @@ const AMBIENT_SHADOW_DIFFUSE_OFFSET_Y_PX: f32 = 8.0;
 /// Blur radius in logical pixels of the diffuse downward ambient shadow beneath `#ambient-wasm-sliver`.
 const AMBIENT_SHADOW_DIFFUSE_BLUR_PX: f32 = 20.0;
 
+/// Non-persisted hover-preview override applied to the top Ambient bar without mutating `ambient.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AmbientPreviewTarget {
+    /// Previewing a built-in procedural ambient preset.
+    Builtin(AmbientPreset),
+    /// Previewing a declarative custom procedural ambient specification.
+    Custom(Arc<CustomAmbientSpec>),
+}
+
 /// Native GPUI frame cache, 24 FPS deadline scheduler, and popover state for the top-middle ambient bar.
 ///
 /// On macOS, renders directly in pure Rust via `owo_mux_core::render_ambient_nv12_planes` into a
@@ -56,6 +65,8 @@ pub struct AmbientSliverHost {
     state: AmbientSliverState,
     /// Optional active declarative custom ambient specification overriding `state.preset()`.
     custom_spec: Option<Arc<CustomAmbientSpec>>,
+    /// Optional transient hover-preview target rendered live without mutating `state` or `ambient.json`.
+    preview_target: Option<AmbientPreviewTarget>,
     /// Mirrors whether the parent GPUI window is active so animation freezes at 0 Hz on blur.
     window_is_active: bool,
     /// Explicit pause flag freezing frame advancement while keeping the last frame visible.
@@ -88,6 +99,7 @@ impl AmbientSliverHost {
         Self {
             state: initial_state,
             custom_spec: None,
+            preview_target: None,
             window_is_active,
             paused: false,
             occluded: false,
@@ -135,9 +147,118 @@ impl AmbientSliverHost {
         self.state.is_visible() && !self.occluded && self.picker_open
     }
 
-    /// Returns the currently selected ambient preset.
+    /// Returns the currently selected persisted ambient preset.
     pub const fn preset(&self) -> AmbientPreset {
         self.state.preset()
+    }
+
+    /// Returns `true` when a transient hover-preview override is currently active.
+    pub const fn is_previewing(&self) -> bool {
+        self.preview_target.is_some()
+    }
+
+    /// Returns the effective built-in ambient preset currently rendered (preview override or persisted preset).
+    pub fn effective_preset(&self) -> AmbientPreset {
+        match self.preview_target.as_ref() {
+            Some(AmbientPreviewTarget::Builtin(preset)) => *preset,
+            Some(AmbientPreviewTarget::Custom(_)) | None => self.state.preset(),
+        }
+    }
+
+    /// Returns the effective custom ambient spec currently rendered, returning `None` while previewing a built-in preset.
+    pub fn effective_custom_spec(&self) -> Option<&CustomAmbientSpec> {
+        match self.preview_target.as_ref() {
+            Some(AmbientPreviewTarget::Builtin(_)) => None,
+            Some(AmbientPreviewTarget::Custom(spec)) => Some(spec.as_ref()),
+            None => self.custom_spec.as_deref(),
+        }
+    }
+
+    /// Returns a cheap `Arc` clone of the effective custom ambient spec for zero-allocation 24 FPS rendering.
+    fn effective_custom_spec_arc(&self) -> Option<Arc<CustomAmbientSpec>> {
+        match self.preview_target.as_ref() {
+            Some(AmbientPreviewTarget::Builtin(_)) => None,
+            Some(AmbientPreviewTarget::Custom(spec)) => Some(Arc::clone(spec)),
+            None => self.custom_spec.clone(),
+        }
+    }
+
+    /// Returns `true` when the currently effective rendered output already matches `(preset, custom_spec)`.
+    fn effective_matches(
+        &self,
+        preset: AmbientPreset,
+        custom_spec: Option<&CustomAmbientSpec>,
+    ) -> bool {
+        match (self.effective_custom_spec(), custom_spec) {
+            (Some(current), Some(target)) => current == target,
+            (None, None) => self.effective_preset() == preset,
+            _ => false,
+        }
+    }
+
+    /// Applies a transient built-in preset hover preview without mutating persisted state, immediately refreshing the frame while visible.
+    ///
+    /// Returns `true` when the effective rendered style changed and callers should repaint `AmbientPanelView`.
+    pub fn set_preview_preset(&mut self, preset: AmbientPreset) -> bool {
+        let visual_changed = !self.effective_matches(preset, None);
+        self.preview_target = Some(AmbientPreviewTarget::Builtin(preset));
+        if visual_changed && self.state.is_visible() {
+            self.render_and_store_frame();
+        }
+        visual_changed
+    }
+
+    /// Applies a transient custom ambient hover preview without mutating persisted state, immediately refreshing the frame while visible.
+    ///
+    /// Returns `true` when the effective rendered style changed and callers should repaint `AmbientPanelView`.
+    pub fn set_preview_custom_ambient(&mut self, spec: Arc<CustomAmbientSpec>) -> bool {
+        let visual_changed = !self.effective_matches(self.state.preset(), Some(spec.as_ref()));
+        self.preview_target = Some(AmbientPreviewTarget::Custom(spec));
+        if visual_changed && self.state.is_visible() {
+            self.render_and_store_frame();
+        }
+        visual_changed
+    }
+
+    /// Clears the active hover preview only if it still targets `preset`, guarding against hover-leave races when moving directly between pills.
+    pub fn clear_preview_if_preset(&mut self, preset: AmbientPreset) -> bool {
+        if matches!(
+            self.preview_target,
+            Some(AmbientPreviewTarget::Builtin(active)) if active == preset
+        ) {
+            self.clear_preview()
+        } else {
+            false
+        }
+    }
+
+    /// Clears the active hover preview only if it still targets custom ambient `ambient_id`, guarding against hover-leave races.
+    pub fn clear_preview_if_custom(&mut self, ambient_id: &str) -> bool {
+        if matches!(
+            self.preview_target.as_ref(),
+            Some(AmbientPreviewTarget::Custom(spec)) if spec.id == ambient_id
+        ) {
+            self.clear_preview()
+        } else {
+            false
+        }
+    }
+
+    /// Clears any active hover preview and restores the committed ambient style without touching persisted state.
+    ///
+    /// Returns `true` when the effective rendered style changed and callers should repaint `AmbientPanelView`.
+    pub fn clear_preview(&mut self) -> bool {
+        if self.preview_target.is_none() {
+            return false;
+        }
+        let committed_preset = self.state.preset();
+        let committed_custom = self.custom_spec.clone();
+        let visual_changed = !self.effective_matches(committed_preset, committed_custom.as_deref());
+        self.preview_target = None;
+        if visual_changed && self.state.is_visible() {
+            self.render_and_store_frame();
+        }
+        visual_changed
     }
 
     /// Returns `true` strictly when visible, unpaused, unoccluded, and the window is active.
@@ -185,25 +306,24 @@ impl AmbientSliverHost {
         Ok(())
     }
 
-    /// Switches to a built-in preset, clears any custom ambient override, and refreshes the cached frame while visible.
+    /// Switches to a built-in preset, clears any custom or hover-preview override, and refreshes the cached frame while visible.
     pub fn set_preset(&mut self, preset: AmbientPreset) {
-        let changed = self.state.preset() != preset || self.custom_spec.is_some();
+        let visual_changed = !self.effective_matches(preset, None);
+        self.preview_target = None;
         self.custom_spec = None;
         self.state.set_preset(preset);
-        if self.state.is_visible() && (changed || !self.has_ready_frame()) {
+        if self.state.is_visible() && (visual_changed || !self.has_ready_frame()) {
             self.render_and_store_frame();
         }
     }
 
-    /// Activates a declarative custom procedural ambient spec and refreshes the cached frame while visible.
+    /// Activates a declarative custom procedural ambient spec, clears any hover preview, and refreshes the cached frame while visible.
     pub fn set_custom_ambient(&mut self, spec: Arc<CustomAmbientSpec>) {
-        let changed = self
-            .custom_spec
-            .as_deref()
-            .is_none_or(|current| current != spec.as_ref());
+        let visual_changed = !self.effective_matches(self.state.preset(), Some(spec.as_ref()));
+        self.preview_target = None;
         self.state.set_custom_ambient_id(Some(spec.id.clone()));
         self.custom_spec = Some(spec);
-        if self.state.is_visible() && (changed || !self.has_ready_frame()) {
+        if self.state.is_visible() && (visual_changed || !self.has_ready_frame()) {
             self.render_and_store_frame();
         }
     }
@@ -228,6 +348,7 @@ impl AmbientSliverHost {
         self.window_is_active = active;
         if !active {
             self.picker_open = false;
+            let _ = self.clear_preview();
         }
         self.last_frame_at_ms = None;
     }
@@ -244,7 +365,7 @@ impl AmbientSliverHost {
 
     /// Non-destructively pauses or resumes ambient animation while a full-window modal overlay is open.
     ///
-    /// Preserves `state.visible`, `preset`, and `phase_ms` while dismissing any open style popover.
+    /// Preserves `state.visible`, `preset`, and `phase_ms` while dismissing any open style popover and hover preview.
     pub fn set_occluded(&mut self, occluded: bool) {
         if self.occluded == occluded {
             return;
@@ -252,12 +373,14 @@ impl AmbientSliverHost {
         self.occluded = occluded;
         if occluded {
             self.picker_open = false;
+            let _ = self.clear_preview();
         }
         self.last_frame_at_ms = None;
     }
 
     /// Opens or closes the floating style/hide popover, refusing to open while hidden or occluded.
     ///
+    /// Closing the popover clears any active hover preview so the committed style is restored.
     /// Returns `true` when the effective open state changed.
     pub fn set_picker_open(&mut self, open: bool) -> bool {
         let next_open = open && self.state.is_visible() && !self.occluded;
@@ -265,6 +388,9 @@ impl AmbientSliverHost {
             return false;
         }
         self.picker_open = next_open;
+        if !next_open {
+            let _ = self.clear_preview();
+        }
         true
     }
 
@@ -277,6 +403,7 @@ impl AmbientSliverHost {
         self.retire_cached_frame(None);
         self.last_frame_at_ms = None;
         self.picker_open = false;
+        self.preview_target = None;
     }
 
     /// Computes the next monotonic millisecond deadline for a 24 FPS frame update, or `None` for 0 Hz idle CPU.
@@ -393,10 +520,10 @@ impl AmbientSliverHost {
         }
     }
 
-    /// Renders the active preset or custom spec into the macOS zero-copy NV12 `CVPixelBuffer` ring, falling back to BGRA8 `RenderImage` on error or non-macOS.
+    /// Renders the effective preset or custom spec into the macOS zero-copy NV12 `CVPixelBuffer` ring, falling back to BGRA8 `RenderImage` on error or non-macOS.
     fn render_and_store_frame(&mut self) {
-        let preset = self.state.preset();
-        let custom_spec = self.custom_spec.clone();
+        let preset = self.effective_preset();
+        let custom_spec = self.effective_custom_spec_arc();
         #[cfg(target_os = "macos")]
         if !self.surface_fallback_active {
             let result =
@@ -892,8 +1019,8 @@ mod macos_surface {
     }
 }
 
-/// Wraps a rendered BGRA8 ambient frame into a single-frame GPUI `RenderImage`.
-fn build_ambient_frame_image(
+/// Wraps a rendered BGRA8 ambient frame into a single-frame GPUI `RenderImage` (`RULE-027`).
+pub(crate) fn build_ambient_frame_image(
     preset: AmbientPreset,
     custom_spec: Option<&CustomAmbientSpec>,
     phase_ms: u64,
@@ -903,6 +1030,11 @@ fn build_ambient_frame_image(
     let height = u32::try_from(AMBIENT_FRAME_HEIGHT).ok()?;
     let image = RgbaImage::from_raw(width, height, bgra)?;
     Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
+}
+
+/// Returns the vertical offset in logical pixels anchoring `#ambient-style-popover` below the `56 px` Ambient bar.
+pub(crate) const fn ambient_popover_overlay_top_px() -> f32 {
+    theme::AMBIENT_SLIVER_HEIGHT_PX + AMBIENT_POPOVER_TOP_GAP_PX
 }
 
 /// Returns the stable GPUI element identifier for a preset option row inside `#ambient-style-popover`.
@@ -935,24 +1067,21 @@ fn ambient_bar_drop_shadows() -> Vec<BoxShadow> {
     ]
 }
 
-/// Renders the full-width `56 px` native GPUI ambient top bar, its downward drop shadow over
-/// `#center-terminal-panel`, and the click-to-pick style/hide popover.
+/// Renders the full-width `56 px` native GPUI ambient top bar inside `AmbientPanelView`'s
+/// `AnyView::cached` bounds.
 ///
-/// Mounted after `#center-terminal-panel` inside `.relative().overflow_hidden()` `#center-column`
-/// so the downward `BoxShadow` and anchored popover layer cleanly over the terminal top edge
-/// without bleeding horizontally into neighboring panels.
+/// The root `#ambient-sliver-layer` stays `.relative().size_full()` (never `.absolute()`) so
+/// GPUI's `AnyView::cached` `layout_as_root(bounds.size)` fills the full cached width and height.
+/// The floating `#ambient-style-popover` is rendered separately via
+/// `render_ambient_style_popover_overlay` so it is never clipped to the `56 px` bar bounds.
 pub(crate) fn render_ambient_sliver(
     host: &AmbientSliverHost,
-    custom_ambients: &[(&str, &str)],
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
-    let active_preset = host.preset();
-    let active_custom_id = host.custom_ambient_id();
+) -> impl IntoElement + use<> {
     #[cfg(target_os = "macos")]
     let surface_frame = host.current_surface();
     let frame_source = host.current_frame().map(ImageSource::Render);
-    let picker_open = host.is_picker_open();
 
     let mut canvas_slot = div()
         .id("ambient-wasm-canvas-slot")
@@ -978,8 +1107,7 @@ pub(crate) fn render_ambient_sliver(
     let bar = div()
         .id("ambient-wasm-sliver")
         .relative()
-        .w_full()
-        .h(px(theme::AMBIENT_SLIVER_HEIGHT_PX))
+        .size_full()
         .bg(rgb(colors.bg_window))
         .border_b_1()
         .border_color(rgb(colors.border_subtle))
@@ -996,34 +1124,36 @@ pub(crate) fn render_ambient_sliver(
         )
         .child(canvas_slot);
 
-    let popover = picker_open.then(|| {
-        render_ambient_style_popover(active_preset, active_custom_id, custom_ambients, colors, cx)
-    });
-
     div()
         .id("ambient-sliver-layer")
+        .relative()
+        .size_full()
+        .child(bar)
+}
+
+/// Renders the floating `#ambient-style-popover` anchored directly below the `56 px` Ambient bar
+/// inside `#center-column` (outside `AmbientPanelView`'s `AnyView::cached` bounds so it is never clipped).
+pub(crate) fn render_ambient_style_popover_overlay(
+    host: &AmbientSliverHost,
+    custom_ambients: &[(&str, &str)],
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement + use<> {
+    let active_preset = host.preset();
+    let active_custom_id = host.custom_ambient_id();
+    let card =
+        render_ambient_style_popover(active_preset, active_custom_id, custom_ambients, colors, cx);
+
+    div()
+        .id("ambient-style-popover-layer")
         .absolute()
-        .top_0()
+        .top(px(ambient_popover_overlay_top_px()))
         .left_0()
         .right_0()
+        .px_2()
         .flex()
-        .flex_col()
-        .child(bar)
-        .when_some(popover, |el, card| {
-            el.child(
-                div()
-                    .absolute()
-                    .top(px(
-                        theme::AMBIENT_SLIVER_HEIGHT_PX + AMBIENT_POPOVER_TOP_GAP_PX
-                    ))
-                    .left_0()
-                    .right_0()
-                    .px_2()
-                    .flex()
-                    .justify_center()
-                    .child(card),
-            )
-        })
+        .justify_center()
+        .child(card)
 }
 
 /// Renders the compact floating GPUI popover anchored beneath `#ambient-wasm-sliver` listing all
@@ -1034,7 +1164,7 @@ fn render_ambient_style_popover(
     custom_ambients: &[(&str, &str)],
     colors: ThemeColors,
     cx: &mut Context<CockpitShell>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let mut card = div()
         .id("ambient-style-popover")
         .occlude()
@@ -1091,6 +1221,13 @@ fn render_ambient_style_popover(
                             .text_color(rgb(colors.text_primary))
                     })
                 })
+                .on_hover(cx.listener(move |shell, hovered: &bool, _window, cx| {
+                    if *hovered {
+                        shell.preview_ambient_preset(preset, cx);
+                    } else {
+                        shell.clear_ambient_preset_preview(preset, cx);
+                    }
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |shell, _, window, cx| {
@@ -1124,6 +1261,7 @@ fn render_ambient_style_popover(
             );
         for &(id, label) in custom_ambients {
             let is_selected = active_custom_id == Some(id);
+            let id_for_hover = id.to_string();
             let id_owned = id.to_string();
             let label_owned = label.to_string();
             card = card.child(
@@ -1150,6 +1288,13 @@ fn render_ambient_style_popover(
                                 .text_color(rgb(colors.text_primary))
                         })
                     })
+                    .on_hover(cx.listener(move |shell, hovered: &bool, _window, cx| {
+                        if *hovered {
+                            shell.preview_custom_ambient(&id_for_hover, cx);
+                        } else {
+                            shell.clear_custom_ambient_preview(&id_for_hover, cx);
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |shell, _, window, cx| {
@@ -1545,5 +1690,129 @@ mod tests {
         assert_eq!(host.custom_ambient_id(), None);
         assert_eq!(host.preset(), AmbientPreset::Space);
         Ok(())
+    }
+
+    #[test]
+    fn hover_preview_lifecycle_preserves_persisted_state_guards_leave_race_and_clears_on_commit_or_dismiss()
+    -> TestResult {
+        let custom_spec = Arc::new(CustomAmbientSpec::parse_json(
+            r##"{"version":1,"id":"sunset_waves","label":"Sunset Waves","speed":1.0,"gradient":[{"pos":0.0,"color":"#12091E"},{"pos":1.0,"color":"#3B1740"}],"layers":[{"kind":"wave","color":"#F97316","amplitude":0.4,"frequency":1.6,"speed":0.8,"opacity":0.55}],"particles":[],"events":[]}"##,
+        )?);
+        let committed_state = AmbientSliverState::new(true, AmbientPreset::AuroraDrift);
+        let mut host = AmbientSliverHost::new(committed_state.clone(), true);
+
+        assert!(!host.is_previewing());
+        assert_eq!(host.effective_preset(), AmbientPreset::AuroraDrift);
+        assert!(host.effective_custom_spec().is_none());
+
+        assert!(host.set_preview_preset(AmbientPreset::Space));
+        assert!(host.is_previewing());
+        assert_eq!(host.effective_preset(), AmbientPreset::Space);
+        assert_eq!(host.preset(), AmbientPreset::AuroraDrift);
+        assert_eq!(host.state(), committed_state);
+
+        assert!(host.set_preview_preset(AmbientPreset::Aquarium));
+        assert!(!host.clear_preview_if_preset(AmbientPreset::Space));
+        assert!(host.is_previewing());
+        assert_eq!(host.effective_preset(), AmbientPreset::Aquarium);
+
+        assert!(host.clear_preview_if_preset(AmbientPreset::Aquarium));
+        assert!(!host.is_previewing());
+        assert_eq!(host.effective_preset(), AmbientPreset::AuroraDrift);
+        assert_eq!(host.state(), committed_state);
+
+        assert!(host.set_preview_custom_ambient(Arc::clone(&custom_spec)));
+        assert!(host.is_previewing());
+        assert_eq!(host.effective_custom_spec(), Some(custom_spec.as_ref()));
+        assert_eq!(host.custom_ambient_id(), None);
+        assert_eq!(host.state(), committed_state);
+
+        assert!(!host.clear_preview_if_custom("other_custom"));
+        assert_eq!(host.effective_custom_spec(), Some(custom_spec.as_ref()));
+        assert!(host.clear_preview_if_custom("sunset_waves"));
+        assert!(!host.is_previewing());
+        assert!(host.effective_custom_spec().is_none());
+        assert_eq!(host.effective_preset(), AmbientPreset::AuroraDrift);
+
+        host.set_custom_ambient(Arc::clone(&custom_spec));
+        assert_eq!(host.custom_ambient_id(), Some("sunset_waves"));
+        assert!(host.set_preview_preset(AmbientPreset::LavaFlow));
+        assert!(host.effective_custom_spec().is_none());
+        assert_eq!(host.effective_preset(), AmbientPreset::LavaFlow);
+        assert_eq!(host.custom_ambient_id(), Some("sunset_waves"));
+
+        host.set_preset(AmbientPreset::LavaFlow);
+        assert!(!host.is_previewing());
+        assert_eq!(host.preset(), AmbientPreset::LavaFlow);
+        assert_eq!(host.custom_ambient_id(), None);
+        assert!(host.effective_custom_spec().is_none());
+
+        assert!(host.set_picker_open(true));
+        assert!(host.set_preview_preset(AmbientPreset::Space));
+        assert!(host.set_picker_open(false));
+        assert!(!host.is_previewing());
+        assert_eq!(host.effective_preset(), AmbientPreset::LavaFlow);
+
+        assert!(host.set_preview_preset(AmbientPreset::Aquarium));
+        host.set_occluded(true);
+        assert!(!host.is_previewing());
+        assert_eq!(host.effective_preset(), AmbientPreset::LavaFlow);
+        host.set_occluded(false);
+
+        assert!(host.set_preview_preset(AmbientPreset::Space));
+        host.set_window_active(false);
+        assert!(!host.is_previewing());
+        assert_eq!(host.effective_preset(), AmbientPreset::LavaFlow);
+        Ok(())
+    }
+
+    #[test]
+    fn unfocused_visible_host_renders_live_preview_frame_immediately_without_mutating_state()
+    -> TestResult {
+        let initial = AmbientSliverState::new(true, AmbientPreset::AuroraDrift);
+        let mut host = AmbientSliverHost::new(initial.clone(), false);
+        #[cfg(target_os = "macos")]
+        {
+            host.surface_fallback_active = true;
+        }
+
+        host.prepare_frame_for_render(100);
+        let committed_frame = host
+            .current_frame()
+            .ok_or("expected initial fallback frame while unfocused")?;
+
+        assert!(host.set_preview_preset(AmbientPreset::LavaFlow));
+        let preview_frame = host
+            .current_frame()
+            .ok_or("expected preview fallback frame while unfocused")?;
+        assert!(!Arc::ptr_eq(&committed_frame, &preview_frame));
+        assert_eq!(host.state(), initial);
+
+        assert!(host.clear_preview());
+        let restored_frame = host
+            .current_frame()
+            .ok_or("expected restored fallback frame after clearing preview")?;
+        assert!(!Arc::ptr_eq(&preview_frame, &restored_frame));
+        assert_eq!(host.effective_preset(), AmbientPreset::AuroraDrift);
+        assert_eq!(host.state(), initial);
+        Ok(())
+    }
+
+    #[test]
+    fn ambient_bar_and_popover_separation_invariants_hold() {
+        const {
+            assert!(AMBIENT_POPOVER_WIDTH_PX > 0.0);
+            assert!(ambient_popover_overlay_top_px() > theme::AMBIENT_SLIVER_HEIGHT_PX);
+        }
+        assert_eq!(
+            ambient_popover_overlay_top_px(),
+            theme::AMBIENT_SLIVER_HEIGHT_PX + AMBIENT_POPOVER_TOP_GAP_PX
+        );
+        for preset in AmbientPreset::ALL {
+            assert!(
+                build_ambient_frame_image(preset, None, 4_200).is_some(),
+                "expected valid RenderImage frame for {preset:?}"
+            );
+        }
     }
 }
