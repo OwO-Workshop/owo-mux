@@ -845,7 +845,10 @@ impl ActiveConnection {
             [] => Ok(()),
             [single] => self.write_command(single, PendingCommand::Ignore),
             many => {
-                let total_len: usize = many.iter().map(String::len).sum();
+                let total_len = many
+                    .iter()
+                    .try_fold(0usize, |acc, cmd| acc.checked_add(cmd.len()))
+                    .ok_or(CoreError::ArithmeticOverflow)?;
                 let mut combined = String::with_capacity(total_len);
                 for cmd in many {
                     combined.push_str(cmd);
@@ -871,19 +874,12 @@ impl Drop for ActiveConnection {
 
 /// Atomically reserves one command slot up to `cap` via CAS without risking integer overflow (`RULE-025`, `PROG-072`).
 fn try_reserve_command_slot(counter: &AtomicUsize, cap: usize) -> Result<(), ()> {
-    let mut current = counter.load(Ordering::Acquire);
-    loop {
-        if current >= cap {
-            return Err(());
-        }
-        let Some(next) = current.checked_add(1) else {
-            return Err(());
-        };
-        match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Ok(()),
-            Err(observed) => current = observed,
-        }
-    }
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current < cap).then(|| current.checked_add(1)).flatten()
+        })
+        .map(|_| ())
+        .map_err(|_| ())
 }
 
 /// Releases one previously reserved command slot without underflowing below zero (`RULE-025`).
@@ -1868,7 +1864,7 @@ impl<T: TmuxTransport> RemoteWorker<T> {
                     if needs_wakeup {
                         self.signal_wakeup();
                     }
-                    if should_shutdown {
+                    if should_shutdown || self.shutdown_flag.load(Ordering::SeqCst) {
                         break;
                     }
                     self.advance_pending_redraws();
@@ -2572,7 +2568,10 @@ impl<T: TmuxTransport> RemoteWorker<T> {
     ) {
         if let Some(pos) = pending_outputs.iter().position(|(id, _)| *id == session_id) {
             let existing_len = pending_outputs[pos].1.len();
-            if existing_len.saturating_add(clean_bytes.len()) > MAX_COALESCED_WORKER_OUTPUT_BYTES {
+            if existing_len
+                .checked_add(clean_bytes.len())
+                .is_none_or(|sum| sum > MAX_COALESCED_WORKER_OUTPUT_BYTES)
+            {
                 let flushed = std::mem::take(&mut pending_outputs[pos].1);
                 if !flushed.is_empty() && self.try_send_output_chunk(session_id, flushed) {
                     *needs_wakeup = true;
@@ -3823,6 +3822,7 @@ mod tests {
     use std::io::{self, Read, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -3834,6 +3834,9 @@ mod tests {
         MAX_COALESCED_WORKER_OUTPUT_BYTES, MAX_QUEUED_WORKER_COMMANDS, RemoteTmuxSessionBackend,
         TmuxTransport, TmuxTransportConnection, release_command_slot, try_reserve_command_slot,
     };
+
+    /// Channel pair used to deterministically pause and release `UnitChannelWriter`.
+    type WriteGateSlot = Arc<Mutex<Option<(Sender<()>, Receiver<()>)>>>;
 
     /// Minimal channel-backed `Read` stream for unit-testing `RemoteTmuxSessionBackend` internals.
     struct UnitChannelReader {
@@ -3863,14 +3866,27 @@ mod tests {
         }
     }
 
-    /// Minimal channel-backed `Write` stream splitting stdin commands on `\n`.
+    /// Instrumented channel-backed `Write` stream splitting stdin commands on `\n` and counting `write`/`flush` calls.
     struct UnitChannelWriter {
         tx: Sender<String>,
         pending: Vec<u8>,
+        write_calls: Arc<AtomicUsize>,
+        flush_calls: Arc<AtomicUsize>,
+        gate: WriteGateSlot,
     }
 
     impl Write for UnitChannelWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let maybe_gate = self
+                .gate
+                .lock()
+                .map_err(|_| io::Error::other("write gate mutex poisoned"))?
+                .take();
+            if let Some((entered_tx, release_rx)) = maybe_gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
             self.pending.extend_from_slice(buf);
             while let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = self.pending.drain(..=nl).collect();
@@ -3889,6 +3905,7 @@ mod tests {
         }
 
         fn flush(&mut self) -> io::Result<()> {
+            self.flush_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -3910,23 +3927,32 @@ mod tests {
             .map_err(|err| CoreError::backend("unit test send wire", err.to_string()))
     }
 
-    /// Adopted single-pane test fixture exposing backend and direct wire handles.
+    /// Adopted test fixture exposing backend, wire channels, and writer instrumentation.
     struct UnitBackendHarness {
         backend: RemoteTmuxSessionBackend,
         server_out_tx: Sender<Vec<u8>>,
         client_in_rx: Receiver<String>,
-        session_id: SessionId,
+        session_ids: Vec<SessionId>,
+        write_calls: Arc<AtomicUsize>,
+        flush_calls: Arc<AtomicUsize>,
+        gate: WriteGateSlot,
     }
 
-    /// Builds an adopted single-pane `RemoteTmuxSessionBackend` with direct wire handles for unit tests.
-    fn setup_unit_backend() -> Result<UnitBackendHarness, CoreError> {
+    /// Builds a connected `RemoteTmuxSessionBackend` with `pane_count` adopted panes (`%0`, `%1`, ...) and instrumented stdin.
+    fn setup_unit_backend_with_panes(pane_count: usize) -> Result<UnitBackendHarness, CoreError> {
         let (server_out_tx, server_out_rx) = mpsc::channel();
         let (client_in_tx, client_in_rx) = mpsc::channel();
         let shutdown_tx = server_out_tx.clone();
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let flush_calls = Arc::new(AtomicUsize::new(0));
+        let gate: WriteGateSlot = Arc::new(Mutex::new(None));
         let transport = UnitOneShotTransport(Some(TmuxTransportConnection {
             stdin: Box::new(UnitChannelWriter {
                 tx: client_in_tx,
                 pending: Vec::new(),
+                write_calls: Arc::clone(&write_calls),
+                flush_calls: Arc::clone(&flush_calls),
+                gate: Arc::clone(&gate),
             }),
             stdout: Box::new(UnitChannelReader {
                 rx: server_out_rx,
@@ -3954,38 +3980,54 @@ mod tests {
         let _ = client_in_rx
             .recv_timeout(Duration::from_secs(2))
             .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
-        send_unit_wire(
-            &server_out_tx,
-            b"%begin 1 3 1\n$0\twork\t@0\tzsh\t%0\t/workspace\t0\t\t\t100\tzsh\n%end 1 3 1\n",
-        )?;
+
+        let mut list_reply = String::from("%begin 1 3 1\n");
+        for idx in 0..pane_count {
+            list_reply.push_str(&format!(
+                "$0\twork\t@{idx}\tzsh\t%{idx}\t/workspace\t0\t\t\t{}\tzsh\n",
+                100 + idx
+            ));
+        }
+        list_reply.push_str("%end 1 3 1\n");
+        send_unit_wire(&server_out_tx, list_reply.as_bytes())?;
 
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut discovered = Vec::new();
-        while Instant::now() < deadline && discovered.is_empty() {
+        while Instant::now() < deadline && discovered.len() < pane_count {
             discovered.extend(backend.drain_discovered_panes());
-            if discovered.is_empty() {
+            if discovered.len() < pane_count {
                 thread::sleep(Duration::from_millis(10));
             }
         }
-        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered.len(), pane_count);
 
-        let session_id = SessionId::new(1);
         let size = TerminalSize::new(80, 24, 8, 16)?;
-        backend.adopt_pane(session_id, &discovered[0], size)?;
-        let _ = client_in_rx
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
-        send_unit_wire(&server_out_tx, b"%begin 1 4 1\n%end 1 4 1\n")?;
-        let _ = client_in_rx
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
-        send_unit_wire(&server_out_tx, b"%begin 1 5 1\n%end 1 5 1\n")?;
+        let mut session_ids = Vec::with_capacity(pane_count);
+        let mut seq = 4_u64;
+        for (idx, pane) in discovered.iter().enumerate() {
+            let sid = SessionId::new((idx + 1) as u64);
+            backend.adopt_pane(sid, pane, size)?;
+            for _ in 0..2 {
+                let _ = client_in_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+                send_unit_wire(
+                    &server_out_tx,
+                    format!("%begin 1 {seq} 1\n%end 1 {seq} 1\n").as_bytes(),
+                )?;
+                seq += 1;
+            }
+            session_ids.push(sid);
+        }
 
         Ok(UnitBackendHarness {
             backend,
             server_out_tx,
             client_in_rx,
-            session_id,
+            session_ids,
+            write_calls,
+            flush_calls,
+            gate,
         })
     }
 
@@ -4022,10 +4064,11 @@ mod tests {
     fn write_input_and_resize_session_promote_host_is_active_flag() -> Result<(), CoreError> {
         let UnitBackendHarness {
             mut backend,
-            server_out_tx: _server_out_tx,
             client_in_rx,
-            session_id,
-        } = setup_unit_backend()?;
+            session_ids,
+            ..
+        } = setup_unit_backend_with_panes(1)?;
+        let session_id = session_ids[0];
 
         let _ = backend.poll_events_prioritized(None);
         assert!(!backend.host_is_active.load(Ordering::Relaxed));
@@ -4055,8 +4098,10 @@ mod tests {
             backend,
             server_out_tx,
             client_in_rx,
-            session_id,
-        } = setup_unit_backend()?;
+            session_ids,
+            ..
+        } = setup_unit_backend_with_panes(1)?;
+        let session_id = session_ids[0];
 
         let mut wire = String::with_capacity(500 * 32);
         let mut expected = String::with_capacity(500 * 18);
@@ -4100,6 +4145,197 @@ mod tests {
         }
         let combined: Vec<u8> = raw_chunks.into_iter().flatten().collect();
         assert_eq!(String::from_utf8_lossy(&combined), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn output_coalescer_splits_over_64kib_and_preserves_order_across_interleaved_panes()
+    -> Result<(), CoreError> {
+        let UnitBackendHarness {
+            backend,
+            server_out_tx,
+            client_in_rx,
+            session_ids,
+            ..
+        } = setup_unit_backend_with_panes(2)?;
+        let session0 = session_ids[0];
+        let session1 = session_ids[1];
+
+        let mut wire = String::new();
+        let mut expected0 = Vec::new();
+        let mut expected1 = Vec::new();
+        let payload_len = 4096usize;
+        for block in 0..24_usize {
+            let fill0 = b'A' + (block % 26) as u8;
+            let fill1 = b'a' + (block % 26) as u8;
+            let chunk0 = vec![fill0; payload_len];
+            let chunk1 = vec![fill1; payload_len];
+            wire.push_str("%output %0 ");
+            wire.push_str(&String::from_utf8_lossy(&chunk0));
+            wire.push('\n');
+            wire.push_str("%output %1 ");
+            wire.push_str(&String::from_utf8_lossy(&chunk1));
+            wire.push('\n');
+            expected0.extend_from_slice(&chunk0);
+            expected1.extend_from_slice(&chunk1);
+        }
+        send_unit_wire(&server_out_tx, wire.as_bytes())?;
+        send_unit_wire(&server_out_tx, b"%window-renamed @0 split-done\n")?;
+
+        let list_cmd = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+        assert!(list_cmd.starts_with("list-panes "));
+        send_unit_wire(
+            &server_out_tx,
+            concat!(
+                "%begin 3 20 1\n",
+                "$0\twork\t@0\tsplit-done\t%0\t/workspace\t0\t\t\t100\tzsh\n",
+                "$0\twork\t@1\tzsh\t%1\t/workspace\t0\t\t\t101\tzsh\n",
+                "%end 3 20 1\n",
+            )
+            .as_bytes(),
+        )?;
+        assert!(
+            client_in_rx
+                .recv_timeout(Duration::from_millis(120))
+                .is_err(),
+            "96 KiB interleaved burst must not schedule capture-pane resync"
+        );
+
+        for (sid, expected) in [(session0, expected0), (session1, expected1)] {
+            let rx = backend
+                .output_rxs
+                .get(&sid)
+                .ok_or_else(|| CoreError::backend("unit test", "missing output channel"))?;
+            let mut chunks = Vec::new();
+            while let Ok(chunk) = rx.try_recv() {
+                assert!(
+                    chunk.len() <= MAX_COALESCED_WORKER_OUTPUT_BYTES,
+                    "chunk exceeded 64 KiB cap: {}",
+                    chunk.len()
+                );
+                chunks.push(chunk);
+            }
+            assert!(
+                chunks.len() >= 2 && chunks.len() <= 4,
+                "expected 96 KiB burst to split into 2..=4 bounded chunks, got {}",
+                chunks.len()
+            );
+            let reassembled: Vec<u8> = chunks.into_iter().flatten().collect();
+            assert_eq!(reassembled, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_chunk_send_keys_coalesces_into_single_write_and_flush() -> Result<(), CoreError> {
+        let UnitBackendHarness {
+            mut backend,
+            server_out_tx,
+            client_in_rx,
+            session_ids,
+            write_calls,
+            flush_calls,
+            ..
+        } = setup_unit_backend_with_panes(1)?;
+        let session_id = session_ids[0];
+
+        write_calls.store(0, Ordering::SeqCst);
+        flush_calls.store(0, Ordering::SeqCst);
+
+        let paste = vec![b'a'; 700];
+        backend.write_input(session_id, &paste)?;
+
+        for seq in 10..13_u64 {
+            let cmd = client_in_rx
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|err| CoreError::backend("unit test", err.to_string()))?;
+            assert!(
+                cmd.starts_with("send-keys -t %0 -H "),
+                "expected send-keys -H command, got {cmd:?}"
+            );
+            send_unit_wire(
+                &server_out_tx,
+                format!("%begin 4 {seq} 1\n%end 4 {seq} 1\n").as_bytes(),
+            )?;
+        }
+        assert_eq!(
+            write_calls.load(Ordering::SeqCst),
+            1,
+            "expected 3 send-keys -H chunks to coalesce into 1 write_all call"
+        );
+        assert_eq!(
+            flush_calls.load(Ordering::SeqCst),
+            1,
+            "expected 3 send-keys -H chunks to coalesce into 1 flush call"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_command_cas_cap_rejects_257th_command_and_recovers_after_drain()
+    -> Result<(), CoreError> {
+        let UnitBackendHarness {
+            mut backend,
+            server_out_tx,
+            client_in_rx,
+            session_ids,
+            gate,
+            ..
+        } = setup_unit_backend_with_panes(1)?;
+        let session_id = session_ids[0];
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        {
+            let mut guard = gate
+                .lock()
+                .map_err(|_| CoreError::backend("unit test", "gate mutex poisoned"))?;
+            *guard = Some((entered_tx, release_rx));
+        }
+
+        backend.write_input(session_id, b"hold")?;
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("wait for blocked write", err.to_string()))?;
+
+        for _ in 0..MAX_QUEUED_WORKER_COMMANDS {
+            backend.write_input(session_id, b"x")?;
+        }
+        let overflow = backend.write_input(session_id, b"overflow");
+        assert_eq!(
+            overflow,
+            Err(CoreError::backend(
+                "write remote tmux input",
+                format!(
+                    "remote host devbox command queue is full (cap {MAX_QUEUED_WORKER_COMMANDS})"
+                ),
+            ))
+        );
+
+        release_tx
+            .send(())
+            .map_err(|err| CoreError::backend("release write gate", err.to_string()))?;
+        for seq in 20..(20 + MAX_QUEUED_WORKER_COMMANDS as u64 + 1) {
+            let cmd = client_in_rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|err| CoreError::backend("drain queued send-keys", err.to_string()))?;
+            assert!(cmd.starts_with("send-keys -t %0 -H "));
+            send_unit_wire(
+                &server_out_tx,
+                format!("%begin 5 {seq} 1\n%end 5 {seq} 1\n").as_bytes(),
+            )?;
+        }
+
+        backend.write_input(session_id, b"recovered")?;
+        let recovered_cmd = client_in_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|err| CoreError::backend("recv recovered send-keys", err.to_string()))?;
+        assert_eq!(
+            recovered_cmd,
+            "send-keys -t %0 -H 72 65 63 6f 76 65 72 65 64\n"
+        );
         Ok(())
     }
 }

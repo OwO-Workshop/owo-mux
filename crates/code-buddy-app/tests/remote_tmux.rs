@@ -2501,97 +2501,11 @@ fn local_tmux_probe_with_bootstrap_false_skips_empty_session_and_attaches_existi
     Ok(())
 }
 
-/// Channel pair used to deterministically pause and release the instrumented stdin writer.
-type WriteGateSlot = Arc<Mutex<Option<(Sender<()>, Receiver<()>)>>>;
-
-/// Adopted single-pane test harness backed by `InstrumentedChannelWriter`.
-struct InstrumentedBackendHarness {
-    backend: RemoteTmuxSessionBackend,
-    conn: FakeConnectionHandle,
-    session_id: SessionId,
-    write_calls: Arc<std::sync::atomic::AtomicUsize>,
-    flush_calls: Arc<std::sync::atomic::AtomicUsize>,
-    gate: WriteGateSlot,
-}
-
-/// Instrumented `Write` wrapper tracking `write`/`flush` counts and optionally pausing writes for deterministic backpressure tests.
-struct InstrumentedChannelWriter {
-    inner: ChannelWriter,
-    write_calls: Arc<std::sync::atomic::AtomicUsize>,
-    flush_calls: Arc<std::sync::atomic::AtomicUsize>,
-    gate: WriteGateSlot,
-}
-
-impl Write for InstrumentedChannelWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let maybe_gate = self
-            .gate
-            .lock()
-            .map_err(|_| io::Error::other("write gate mutex poisoned"))?
-            .take();
-        if let Some((entered_tx, release_rx)) = maybe_gate {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv();
-        }
-        self.write_calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.flush_calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.flush()
-    }
-}
-
-/// Single-connection `TmuxTransport` returning one pre-built `TmuxTransportConnection`.
-struct OneShotTransport {
-    connection: Option<TmuxTransportConnection>,
-}
-
-impl TmuxTransport for OneShotTransport {
-    fn connect(&mut self) -> Result<TmuxTransportConnection, CoreError> {
-        self.connection
-            .take()
-            .ok_or_else(|| CoreError::backend("one-shot transport", "connection exhausted"))
-    }
-}
-
-/// Builds a connected `RemoteTmuxSessionBackend` with one adopted pane `%0` and an instrumented stdin writer.
-fn setup_adopted_pane_with_instrumented_writer() -> Result<InstrumentedBackendHarness, CoreError> {
-    let (server_out_tx, server_out_rx) = mpsc::channel();
-    let (client_in_tx, client_in_rx) = mpsc::channel();
-    let shutdown_tx = server_out_tx.clone();
-    let write_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let flush_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gate: WriteGateSlot = Arc::new(Mutex::new(None));
-
-    let transport = OneShotTransport {
-        connection: Some(TmuxTransportConnection {
-            stdin: Box::new(InstrumentedChannelWriter {
-                inner: ChannelWriter {
-                    tx: client_in_tx,
-                    pending: Vec::new(),
-                },
-                write_calls: Arc::clone(&write_calls),
-                flush_calls: Arc::clone(&flush_calls),
-                gate: Arc::clone(&gate),
-            }),
-            stdout: Box::new(ChannelReader {
-                rx: server_out_rx,
-                buffer: VecDeque::new(),
-            }),
-            shutdown: Box::new(move || {
-                let _ = shutdown_tx.send(Vec::new());
-            }),
-        }),
-    };
-    let conn = FakeConnectionHandle {
-        server_out_tx,
-        client_in_rx,
-    };
-
+#[test]
+fn remote_tmux_coalesces_500_line_single_read_burst_without_dropping_or_capture_pane_resync()
+-> Result<(), CoreError> {
+    let (transport, _) = ScriptedTransport::new();
+    let conn = transport.push_connection()?;
     let mut backend = RemoteTmuxSessionBackend::with_transport(
         make_test_host_config()?,
         transport,
@@ -2600,9 +2514,9 @@ fn setup_adopted_pane_with_instrumented_writer() -> Result<InstrumentedBackendHa
     )?;
 
     conn.send_wire("%begin 500 1 0\n%end 500 1 0\n");
-    let _pause = conn.recv_command(Duration::from_secs(2))?;
+    let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 500 2 1\n%end 500 2 1\n");
-    let _list = conn.recv_command(Duration::from_secs(2))?;
+    let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire(concat!(
         "%begin 500 3 1\n",
         "$0\twork\t@0\tzsh\t%0\t/workspace\t0\t\t\t4242\tzsh\n",
@@ -2622,38 +2536,10 @@ fn setup_adopted_pane_with_instrumented_writer() -> Result<InstrumentedBackendHa
     let session_id = SessionId::new(1);
     let size = TerminalSize::new(100, 30, 8, 16)?;
     backend.adopt_pane(session_id, &discovered[0], size)?;
-    let _resize = conn.recv_command(Duration::from_secs(2))?;
+    let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 500 4 1\n%end 500 4 1\n");
-    let _capture = conn.recv_command(Duration::from_secs(2))?;
+    let _ = conn.recv_command(Duration::from_secs(2))?;
     conn.send_wire("%begin 500 5 1\n%end 500 5 1\n");
-
-    let drain_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < drain_deadline {
-        let _ = backend.poll_events();
-        if conn.recv_command(Duration::from_millis(20)).is_err() {
-            break;
-        }
-    }
-
-    Ok(InstrumentedBackendHarness {
-        backend,
-        conn,
-        session_id,
-        write_calls,
-        flush_calls,
-        gate,
-    })
-}
-
-#[test]
-fn remote_tmux_coalesces_500_line_single_read_burst_without_dropping_or_capture_pane_resync()
--> Result<(), CoreError> {
-    let InstrumentedBackendHarness {
-        mut backend,
-        conn,
-        session_id,
-        ..
-    } = setup_adopted_pane_with_instrumented_writer()?;
 
     let mut burst_wire = String::with_capacity(500 * 32);
     let mut expected = String::with_capacity(500 * 18);
@@ -2662,13 +2548,10 @@ fn remote_tmux_coalesces_500_line_single_read_burst_without_dropping_or_capture_
         expected.push_str(&format!("burst_line_{idx:03}\r\n"));
     }
     conn.send_wire(&burst_wire);
-
     conn.send_wire("%window-renamed @0 synced\n");
+
     let list_cmd = conn.recv_command(Duration::from_secs(2))?;
-    assert!(
-        list_cmd.starts_with("list-panes "),
-        "expected liveness list-panes barrier command, got {list_cmd:?}"
-    );
+    assert!(list_cmd.starts_with("list-panes "));
     conn.send_wire(concat!(
         "%begin 501 6 1\n",
         "$0\twork\t@0\tsynced\t%0\t/workspace\t0\t\t\t4242\tzsh\n",
@@ -2678,141 +2561,27 @@ fn remote_tmux_coalesces_500_line_single_read_burst_without_dropping_or_capture_
     let resync_check = conn.recv_command(Duration::from_millis(150));
     assert!(
         resync_check.is_err(),
-        "500-line burst must not overflow channel or schedule capture-pane resync, got {resync_check:?}"
+        "500-line burst must not schedule capture-pane resync, got {resync_check:?}"
     );
 
-    let first_poll = backend.poll_events();
-    let mut output_chunks = Vec::new();
-    for event in first_poll {
-        if let SessionOutputEvent::Output {
-            session_id: evt_id,
-            bytes,
-        } = event
-            && evt_id == session_id
-        {
-            output_chunks.push(bytes);
-        }
-    }
-    assert_eq!(
-        output_chunks.len(),
-        1,
-        "expected all 500 lines to coalesce into a single polled output event"
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output_chunks[0]),
-        expected,
-        "expected every line 0..500 intact with zero drops"
-    );
-
-    let follow_up_output: Vec<SessionOutputEvent> = backend
+    let output_chunks: Vec<Vec<u8>> = backend
         .poll_events()
         .into_iter()
-        .filter(|evt| matches!(evt, SessionOutputEvent::Output { .. }))
+        .filter_map(|event| match event {
+            SessionOutputEvent::Output {
+                session_id: evt_id,
+                bytes,
+            } if evt_id == session_id => Some(bytes),
+            _ => None,
+        })
         .collect();
+    assert_eq!(output_chunks.len(), 1);
+    assert_eq!(String::from_utf8_lossy(&output_chunks[0]), expected);
     assert!(
-        follow_up_output.is_empty(),
-        "expected no leftover chunks after first poll, got {} events",
-        follow_up_output.len()
+        backend
+            .poll_events()
+            .into_iter()
+            .all(|evt| !matches!(evt, SessionOutputEvent::Output { .. }))
     );
-    Ok(())
-}
-
-#[test]
-fn remote_tmux_coalesces_multi_chunk_send_keys_into_single_write_and_flush() -> Result<(), CoreError>
-{
-    let InstrumentedBackendHarness {
-        mut backend,
-        conn,
-        session_id,
-        write_calls,
-        flush_calls,
-        ..
-    } = setup_adopted_pane_with_instrumented_writer()?;
-
-    write_calls.store(0, std::sync::atomic::Ordering::SeqCst);
-    flush_calls.store(0, std::sync::atomic::Ordering::SeqCst);
-
-    let paste = vec![b'a'; 700];
-    backend.write_input(session_id, &paste)?;
-
-    let mut received = Vec::new();
-    for seq in 10..13_u64 {
-        let cmd = conn.recv_command(Duration::from_secs(2))?;
-        assert!(
-            cmd.starts_with("send-keys -t %0 -H "),
-            "expected send-keys -H command, got {cmd:?}"
-        );
-        received.push(cmd);
-        conn.send_wire(&format!("%begin 502 {seq} 1\n%end 502 {seq} 1\n"));
-    }
-    assert_eq!(received.len(), 3);
-    assert_eq!(
-        write_calls.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "expected 3 send-keys -H chunks to coalesce into 1 write_all call"
-    );
-    assert_eq!(
-        flush_calls.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "expected 3 send-keys -H chunks to coalesce into 1 flush call"
-    );
-    Ok(())
-}
-
-#[test]
-fn remote_tmux_enforces_256_command_cap_and_recovers_after_worker_drains() -> Result<(), CoreError>
-{
-    let InstrumentedBackendHarness {
-        mut backend,
-        conn,
-        session_id,
-        gate,
-        ..
-    } = setup_adopted_pane_with_instrumented_writer()?;
-
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    {
-        let mut guard = gate
-            .lock()
-            .map_err(|_| CoreError::backend("test", "gate mutex poisoned"))?;
-        *guard = Some((entered_tx, release_rx));
-    }
-
-    backend.write_input(session_id, b"hold")?;
-    entered_rx
-        .recv_timeout(Duration::from_secs(2))
-        .map_err(|err| CoreError::backend("wait for blocked write", err.to_string()))?;
-
-    for _ in 0..256 {
-        backend.write_input(session_id, b"x")?;
-    }
-    let overflow = backend.write_input(session_id, b"overflow");
-    match overflow {
-        Err(CoreError::BackendFailure { context, message }) => {
-            assert_eq!(context, "write remote tmux input");
-            assert!(
-                message.contains("command queue is full"),
-                "expected command-queue-full diagnostic, got {message:?}"
-            );
-        }
-        other => {
-            return Err(CoreError::backend(
-                "test",
-                format!("expected BackendFailure on 257th queued command, got {other:?}"),
-            ));
-        }
-    }
-
-    let _ = release_tx.send(());
-    for seq in 20..(20 + 257_u64) {
-        let cmd = conn.recv_command(Duration::from_secs(3))?;
-        assert!(cmd.starts_with("send-keys -t %0 -H "));
-        conn.send_wire(&format!("%begin 503 {seq} 1\n%end 503 {seq} 1\n"));
-    }
-
-    backend.write_input(session_id, b"recovered")?;
-    let recovered_cmd = conn.recv_command(Duration::from_secs(2))?;
-    assert!(recovered_cmd.starts_with("send-keys -t %0 -H "));
     Ok(())
 }

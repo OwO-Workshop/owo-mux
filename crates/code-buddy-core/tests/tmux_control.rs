@@ -723,12 +723,14 @@ fn octal_decoder_handles_contiguous_all_256_octals_utf8_tui_chrome_and_invalid_l
         &b"%extended-output %0 0: payload\n"[..],
         &b"%extended-output %0 0 :payload\n"[..],
     ] {
-        assert!(
-            matches!(
-                parser.feed(malformed),
-                Err(TmuxProtocolError::MalformedNotification { .. })
-            ),
-            "expected MalformedNotification for {malformed:?}"
+        let expected_line = String::from_utf8_lossy(&malformed[..malformed.len() - 1]).into_owned();
+        assert_eq!(
+            parser.feed(malformed),
+            Err(TmuxProtocolError::MalformedNotification {
+                line: expected_line,
+                reason: "missing ' : ' payload separator".into(),
+            }),
+            "expected missing-separator MalformedNotification for {malformed:?}"
         );
     }
     Ok(())

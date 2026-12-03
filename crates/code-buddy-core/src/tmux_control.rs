@@ -441,7 +441,7 @@ pub fn decode_tmux_octal_bytes(input: &[u8]) -> Result<Vec<u8>, TmuxProtocolErro
         target_feature = "neon"
     ))]
     {
-        decode_tmux_octal_bytes_neon(input)
+        decode_tmux_octal_bytes_impl::<true>(input)
     }
     #[cfg(not(all(
         target_arch = "aarch64",
@@ -449,20 +449,21 @@ pub fn decode_tmux_octal_bytes(input: &[u8]) -> Result<Vec<u8>, TmuxProtocolErro
         target_feature = "neon"
     )))]
     {
-        decode_tmux_octal_bytes_scalar(input)
+        decode_tmux_octal_bytes_impl::<false>(input)
     }
 }
 
 /// Portable scalar reference decoder for tmux control-mode octal escapes (`PROG-095`).
-#[cfg(any(
-    test,
-    not(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon"
-    ))
-))]
+#[cfg(test)]
 fn decode_tmux_octal_bytes_scalar(input: &[u8]) -> Result<Vec<u8>, TmuxProtocolError> {
+    decode_tmux_octal_bytes_impl::<false>(input)
+}
+
+/// Shared outer octal-unescape driver parameterized by `USE_NEON` so literal jumping stays in one function (`RULE-027`).
+#[inline]
+fn decode_tmux_octal_bytes_impl<const USE_NEON: bool>(
+    input: &[u8],
+) -> Result<Vec<u8>, TmuxProtocolError> {
     let Some(first_slash) = simd::find_byte(input, b'\\') else {
         return Ok(input.to_vec());
     };
@@ -472,6 +473,18 @@ fn decode_tmux_octal_bytes_scalar(input: &[u8]) -> Result<Vec<u8>, TmuxProtocolE
     let mut index = first_slash;
 
     while index < input.len() {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        if USE_NEON
+            && input.len() - index >= NEON_OCTAL_INPUT_BYTES
+            && input[index + OCTAL_ESCAPE_BYTE_LEN] == b'\\'
+            && input[index + NEON_OCTAL_INPUT_BYTES - OCTAL_ESCAPE_BYTE_LEN] == b'\\'
+        {
+            decode_octal_runs_neon(input, &mut index, &mut output);
+        }
         decode_consecutive_octal_escapes_scalar(input, &mut index, &mut output)?;
         if index >= input.len() {
             break;
@@ -516,47 +529,6 @@ fn decode_consecutive_octal_escapes_scalar(
         *index += OCTAL_ESCAPE_BYTE_LEN;
     }
     Ok(())
-}
-
-/// ARM64 NEON `vld4q_u8` (`LD4`) accelerated octal unescaper decoding 64 input bytes into 16 raw bytes per vector step.
-#[cfg(all(
-    target_arch = "aarch64",
-    target_endian = "little",
-    target_feature = "neon"
-))]
-fn decode_tmux_octal_bytes_neon(input: &[u8]) -> Result<Vec<u8>, TmuxProtocolError> {
-    let Some(first_slash) = simd::find_byte(input, b'\\') else {
-        return Ok(input.to_vec());
-    };
-
-    let mut output = Vec::with_capacity(input.len());
-    output.extend_from_slice(&input[..first_slash]);
-    let mut index = first_slash;
-
-    while index < input.len() {
-        if input.len() - index >= NEON_OCTAL_INPUT_BYTES
-            && input[index + OCTAL_ESCAPE_BYTE_LEN] == b'\\'
-            && input[index + NEON_OCTAL_INPUT_BYTES - OCTAL_ESCAPE_BYTE_LEN] == b'\\'
-        {
-            decode_octal_runs_neon(input, &mut index, &mut output);
-        }
-        decode_consecutive_octal_escapes_scalar(input, &mut index, &mut output)?;
-        if index >= input.len() {
-            break;
-        }
-        match simd::find_byte(&input[index..], b'\\') {
-            Some(next_rel) => {
-                output.extend_from_slice(&input[index..index + next_rel]);
-                index += next_rel;
-            }
-            None => {
-                output.extend_from_slice(&input[index..]);
-                break;
-            }
-        }
-    }
-
-    Ok(output)
 }
 
 /// Decodes full 64-byte (`16 x \ooo`) consecutive octal blocks into `output`, stopping before any partial, literal, or invalid block.
