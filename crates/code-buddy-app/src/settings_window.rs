@@ -407,6 +407,8 @@ pub struct SettingsSnapshot {
     pub terminal_font_size_px: u8,
     /// Whether supported coding agents launch with skip-permissions flags enabled (off by default).
     pub dangerously_skip_permissions: bool,
+    /// Whether interactive UI close triggers open a confirmation dialog before closing a Session (on by default).
+    pub confirm_close_session: bool,
     /// Count of live Sessions currently carrying an explicit Buddy sprite override.
     pub session_override_count: usize,
     /// Ordered list of the local Host and configured remote SSH Hosts for the `HOSTS` section.
@@ -1231,7 +1233,7 @@ impl SettingsWindow {
             .child(attention_card)
     }
 
-    /// Renders the Interface preferences section (inline Sidebar Buddies toggle and default Sidebar mode selector).
+    /// Renders the Interface preferences section (inline Sidebar Buddies toggle, default Sidebar mode selector, terminal font size stepper, and Session close confirmation toggle).
     fn render_interface_section(
         &self,
         snapshot: &SettingsSnapshot,
@@ -1239,6 +1241,7 @@ impl SettingsWindow {
     ) -> impl IntoElement {
         let colors = snapshot.theme_colors;
         let inline_enabled = snapshot.show_inline_buddies;
+        let confirm_close_enabled = snapshot.confirm_close_session;
 
         let mut sidebar_mode_buttons = div()
             .flex()
@@ -1384,7 +1387,50 @@ impl SettingsWindow {
                         snapshot.terminal_font_size_px,
                         colors,
                         cx,
-                    )),
+                    ))
+                    .child(div().h_px().w_full().bg(rgb(colors.border_subtle)))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2p5()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(colors.text_primary))
+                                            .child("Confirm before closing a Session"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(colors.text_muted))
+                                            .child("Ask before closing via ×, ⌘W, or Close menu"),
+                                    ),
+                            )
+                            .child(render_toggle_switch(
+                                "settings-toggle-confirm-close-session",
+                                confirm_close_enabled,
+                                colors.border_accent,
+                                colors.accent_primary,
+                                colors,
+                                cx.listener(|view, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(cockpit) = view.cockpit.upgrade() {
+                                        cockpit.update(cx, |shell, cx| {
+                                            shell.toggle_confirm_close_session(cx);
+                                        });
+                                    }
+                                }),
+                            )),
+                    ),
             )
     }
 

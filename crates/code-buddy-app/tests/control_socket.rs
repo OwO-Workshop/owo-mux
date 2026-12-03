@@ -2752,6 +2752,8 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
             "lava_flow".into(),
             "--dangerously-skip-permissions".into(),
             "true".into(),
+            "--confirm-close-session".into(),
+            "false".into(),
         ])?,
         CliCommand::Ctl {
             command: ControlCommand::UpdateSettings {
@@ -2765,6 +2767,7 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 ambient_visible: Some(true),
                 ambient_preset: Some(AmbientPreset::LavaFlow),
                 dangerously_skip_permissions: Some(true),
+                confirm_close_session: Some(false),
             },
             socket_path: None,
         }
@@ -2791,10 +2794,70 @@ fn ctl_cli_parser_covers_settings_ui_and_screenshot_subcommands() -> TestResult 
                 ambient_visible: None,
                 ambient_preset: None,
                 dangerously_skip_permissions: Some(false),
+                confirm_close_session: None,
             },
             socket_path: None,
         }
     );
+
+    assert_eq!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "settings".into(),
+            "set".into(),
+            "--confirm-close-session".into(),
+            "true".into(),
+        ])?,
+        CliCommand::Ctl {
+            command: ControlCommand::UpdateSettings {
+                theme_preset: None,
+                attention_color: None,
+                icon_pack: None,
+                apply_to_all: false,
+                show_inline_buddies: None,
+                default_sidebar_mode: None,
+                terminal_font_size_px: None,
+                ambient_visible: None,
+                ambient_preset: None,
+                dangerously_skip_permissions: None,
+                confirm_close_session: Some(true),
+            },
+            socket_path: None,
+        }
+    );
+
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "settings".into(),
+            "set".into(),
+            "--confirm-close-session".into(),
+            "maybe".into(),
+        ]),
+        Err(CliError::InvalidValue {
+            flag: "--confirm-close-session",
+            ..
+        })
+    ));
+
+    assert!(matches!(
+        parse_cli_args([
+            "code-buddy".into(),
+            "ctl".into(),
+            "settings".into(),
+            "set".into(),
+            "--confirm-close-session".into(),
+            "true".into(),
+            "--confirm-close-session".into(),
+            "false".into(),
+        ]),
+        Err(CliError::InvalidValue {
+            flag: "--confirm-close-session",
+            ..
+        })
+    ));
 
     assert!(matches!(
         parse_cli_args([

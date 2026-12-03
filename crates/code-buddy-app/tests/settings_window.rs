@@ -181,6 +181,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         default_sidebar_mode: DefaultSidebarMode::Condensed,
         terminal_font_size_px: 16,
         dangerously_skip_permissions: false,
+        confirm_close_session: false,
     };
     let (preset, colors) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &custom_settings)?;
@@ -211,6 +212,7 @@ fn startup_app_settings_applies_pack_theme_inline_buddies_and_sidebar_mode() -> 
         default_sidebar_mode: DefaultSidebarMode::Expanded,
         terminal_font_size_px: 13,
         dangerously_skip_permissions: true,
+        confirm_close_session: true,
     };
     let (preset2, colors2) =
         apply_startup_app_settings(&mut runtime, &mut buddies, &expanded_settings)?;

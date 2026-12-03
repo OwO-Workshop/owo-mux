@@ -1267,6 +1267,8 @@ pub enum ControlCommand {
         ambient_preset: Option<AmbientPreset>,
         /// Optional opt-in flag passing skip-permissions flags to supported coding agents on launch.
         dangerously_skip_permissions: Option<bool>,
+        /// Optional flag gating interactive UI Session closes behind a confirmation dialog.
+        confirm_close_session: Option<bool>,
     },
     /// Navigates cockpit UI overlays, modals, popovers, Sidebar mode, right-drawer tab, or Settings window.
     NavigateUi {
@@ -1617,6 +1619,7 @@ impl ControlCommand {
                         "ambient_visible",
                         "ambient_preset",
                         "dangerously_skip_permissions",
+                        "confirm_close_session",
                     ],
                 )?;
                 let theme_preset = optional_non_empty_string(name, args, "theme_preset")?
@@ -1673,6 +1676,7 @@ impl ControlCommand {
                     .transpose()?;
                 let dangerously_skip_permissions =
                     optional_bool(name, args, "dangerously_skip_permissions")?;
+                let confirm_close_session = optional_bool(name, args, "confirm_close_session")?;
 
                 if theme_preset.is_none()
                     && attention_color.is_none()
@@ -1684,6 +1688,7 @@ impl ControlCommand {
                     && ambient_visible.is_none()
                     && ambient_preset.is_none()
                     && dangerously_skip_permissions.is_none()
+                    && confirm_close_session.is_none()
                 {
                     return Err(ControlError::InvalidParams {
                         tool: name.into(),
@@ -1702,6 +1707,7 @@ impl ControlCommand {
                     ambient_visible,
                     ambient_preset,
                     dangerously_skip_permissions,
+                    confirm_close_session,
                 })
             }
             "navigate_ui" => {
@@ -2397,6 +2403,7 @@ impl ControlCommand {
                 ambient_visible,
                 ambient_preset,
                 dangerously_skip_permissions,
+                confirm_close_session,
             } => {
                 if let Some(preset) = theme_preset {
                     map.insert(
@@ -2444,6 +2451,12 @@ impl ControlCommand {
                     map.insert(
                         "dangerously_skip_permissions".into(),
                         JsonValue::Bool(*skip_permissions),
+                    );
+                }
+                if let Some(confirm_close) = confirm_close_session {
+                    map.insert(
+                        "confirm_close_session".into(),
+                        JsonValue::Bool(*confirm_close),
                     );
                 }
             }
@@ -3305,6 +3318,8 @@ pub struct SettingsStateSnapshot {
     pub ambient_preset: AmbientPreset,
     /// Whether supported coding agents launch with skip-permissions flags enabled (off by default).
     pub dangerously_skip_permissions: bool,
+    /// Whether interactive UI close triggers prompt for confirmation before closing a Session (on by default).
+    pub confirm_close_session: bool,
     /// Count of live Sessions carrying a per-Session Buddy sprite override.
     pub session_override_count: usize,
 }
@@ -3324,6 +3339,7 @@ impl Default for SettingsStateSnapshot {
             ambient_visible: false,
             ambient_preset: AmbientPreset::default(),
             dangerously_skip_permissions: defaults.dangerously_skip_permissions,
+            confirm_close_session: defaults.confirm_close_session,
             session_override_count: 0,
         }
     }
@@ -3406,6 +3422,10 @@ pub fn serialize_settings_state_payload(settings: &SettingsStateSnapshot) -> Jso
     out.insert(
         "dangerously_skip_permissions".into(),
         JsonValue::Bool(settings.dangerously_skip_permissions),
+    );
+    out.insert(
+        "confirm_close_session".into(),
+        JsonValue::Bool(settings.confirm_close_session),
     );
     out.insert(
         "session_override_count".into(),
@@ -5343,7 +5363,7 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
         ),
         tool_descriptor(
             "get_settings",
-            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, ambient_visible, ambient_preset, dangerously_skip_permissions, and session_override_count).",
+            "Read all live application preferences (theme_preset, attention_color, icon_pack, show_inline_buddies, default_sidebar_mode, terminal_font_size_px, ambient_visible, ambient_preset, dangerously_skip_permissions, confirm_close_session, and session_override_count).",
             json_object_schema(&[], &[]),
         ),
         tool_descriptor(
@@ -5400,6 +5420,11 @@ fn build_tools_list_result(policy: McpPolicy) -> JsonValue {
                         "dangerously_skip_permissions",
                         SchemaType::Scalar("boolean"),
                         "Pass skip-permissions flags when launching coding agents (agy, claude, codex); off by default (requires orchestrate tier in MCP)",
+                    ),
+                    (
+                        "confirm_close_session",
+                        SchemaType::Scalar("boolean"),
+                        "Show a confirmation dialog before closing a Session from interactive UI triggers (on by default)",
                     ),
                 ],
                 &[],
@@ -6437,6 +6462,7 @@ impl SimControlServer {
             ambient_visible: self.ambient.is_visible(),
             ambient_preset: self.ambient.preset(),
             dangerously_skip_permissions: self.app_settings.dangerously_skip_permissions,
+            confirm_close_session: self.app_settings.confirm_close_session,
             session_override_count,
         }
     }
@@ -6762,6 +6788,7 @@ impl ControlServer for SimControlServer {
                 ambient_visible,
                 ambient_preset,
                 dangerously_skip_permissions,
+                confirm_close_session,
             } => {
                 if let Some(next_preset) = theme_preset {
                     self.theme_preset = next_preset;
@@ -6807,6 +6834,9 @@ impl ControlServer for SimControlServer {
                 }
                 if let Some(skip_permissions) = dangerously_skip_permissions {
                     self.app_settings.dangerously_skip_permissions = skip_permissions;
+                }
+                if let Some(confirm_close) = confirm_close_session {
+                    self.app_settings.confirm_close_session = confirm_close;
                 }
                 Ok(serialize_settings_state_payload(
                     &self.settings_state_snapshot(),

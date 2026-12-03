@@ -187,6 +187,8 @@ Maps to `get_state` (`CapabilityTier::Read`). Returns a complete snapshot of eve
     "ambient_preset": "aurora_drift",
     "ambient_visible": false,
     "attention_color": null,
+    "confirm_close_session": true,
+    "dangerously_skip_permissions": false,
     "default_sidebar_mode": "expanded",
     "effective_attention_color": "#FBBF24",
     "icon_pack": "fitness_frenzy",
@@ -365,7 +367,8 @@ code-buddy ctl settings set \
   [--terminal-font-size <9..=28>] \
   [--ambient-visible <true|false>] \
   [--ambient-preset <aurora_drift|liquid_plasma|breathing_moire|lava_flow>] \
-  [--dangerously-skip-permissions <true|false>]
+  [--dangerously-skip-permissions <true|false>] \
+  [--confirm-close-session <true|false>]
 ```
 
 - `settings get` (`get_settings`, `CapabilityTier::Read`) and `settings set` (`update_settings`, `CapabilityTier::Customize`) return the full persisted preferences object:
@@ -375,6 +378,7 @@ code-buddy ctl settings set \
   "ambient_preset": "lava_flow",
   "ambient_visible": true,
   "attention_color": "#22D3EE",
+  "confirm_close_session": true,
   "dangerously_skip_permissions": false,
   "default_sidebar_mode": "condensed",
   "effective_attention_color": "#22D3EE",

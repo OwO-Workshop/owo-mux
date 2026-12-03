@@ -52,9 +52,9 @@ use code_buddy_core::{
 };
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
-    ExternalPaths, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, Subscription, Task, Window,
-    WindowHandle, canvas, div, prelude::*, px, rgb,
+    ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, Subscription,
+    Task, Window, WindowHandle, canvas, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::control_socket::UnixControlListener;
@@ -134,6 +134,14 @@ const MAX_SCROLL_LINES_PER_EVENT: isize = 200;
 const MAX_MOUSE_WHEEL_STEPS_PER_EVENT: usize = 20;
 /// Starting counter for numbered Session labels spawned after the initial Session.
 const INITIAL_SESSION_LABEL_NUMBER: u64 = 2;
+/// Semi-transparent dark scrim behind the centered Session close confirmation modal (`~47%` alpha black, matching the Command Palette backdrop).
+const CLOSE_CONFIRM_BACKDROP_RGBA: u32 = 0x0000_0078;
+/// Maximum logical width in pixels of the centered Session close confirmation card (400 px comfortably fits a Session title, Host badge, and two action buttons on one row).
+const CLOSE_CONFIRM_MAX_WIDTH_PX: f32 = 400.0;
+/// Minimum horizontal viewport margin in logical pixels preserved on each side of the close confirmation card (24 px matches standard modal edge breathing room).
+const CLOSE_CONFIRM_EDGE_MARGIN_PX: f32 = 24.0;
+/// Floor width in logical pixels for the close confirmation card on narrow windows (240 px keeps the headline and wrapped footer controls readable without clipping).
+const CLOSE_CONFIRM_MIN_WIDTH_PX: f32 = 240.0;
 /// Starting monotonic sequence counter used to generate collision-free remote file-drop directory IDs.
 const INITIAL_FILE_DROP_SEQUENCE: u64 = 1;
 /// Background polling interval for checking local HTML / Rust → WASM hot-reload changes off the UI thread.
@@ -324,6 +332,8 @@ pub struct CockpitShell {
     kanban_modal: ZoomModalState,
     /// Lifecycle and zoom animation state for the clickable Ticket Detail pop-up modal layered above Kanban.
     ticket_detail_modal: TicketDetailModalState,
+    /// Pending interactive Session close confirmation dialog, present only while awaiting user Cancel/Confirm.
+    close_confirm_modal: Option<CloseSessionConfirmModal>,
     /// 30-second per-`(HostId, root_dir)` cache and generation tracker for off-thread workspace file indexing.
     file_index_cache: FileIndexCache,
     /// `(HostId, root_dir)` currently being scanned by `file_index_task` to deduplicate overlapping scans.
@@ -693,6 +703,7 @@ impl CockpitShell {
             command_palette: None,
             kanban_modal: ZoomModalState::Closed,
             ticket_detail_modal: TicketDetailModalState::default(),
+            close_confirm_modal: None,
             file_index_cache: FileIndexCache::new(),
             in_flight_file_index_key: None,
             file_index_task: None,
@@ -1476,6 +1487,7 @@ impl CockpitShell {
                 ambient_visible,
                 ambient_preset,
                 dangerously_skip_permissions,
+                confirm_close_session,
             } => {
                 if theme_preset.is_some() || attention_color.is_some() {
                     let _ = self.apply_theme_update(
@@ -1518,6 +1530,9 @@ impl CockpitShell {
                 }
                 if let Some(enabled) = dangerously_skip_permissions {
                     self.set_dangerously_skip_permissions(enabled, cx);
+                }
+                if let Some(enabled) = confirm_close_session {
+                    self.set_confirm_close_session(enabled, cx);
                 }
                 cx.notify();
                 (
@@ -2933,6 +2948,8 @@ impl CockpitShell {
         self.buddy_picker = None;
         self.sidebar_drag = None;
         self.ambient_sliver.set_picker_open(false);
+        let cleared_confirm =
+            clear_close_confirm_for_session(&mut self.close_confirm_modal, session_id);
         let was_active = self.runtime.controller().active_session_id() == Some(session_id);
         let close_result = self.runtime.close_session(session_id);
         let removed_from_controller = self.runtime.controller().session(session_id).is_none();
@@ -2950,6 +2967,10 @@ impl CockpitShell {
             self.persist_sessions_now();
             self.sync_active_session_repo(cx);
             self.sync_tickets_to_controller();
+        }
+        if cleared_confirm {
+            self.sync_modal_webview_occlusion();
+            self.reschedule_deadline_timer(cx);
         }
         match close_result {
             Ok(()) => {
@@ -2973,9 +2994,81 @@ impl CockpitShell {
         self.terminal_selection.dismiss_context_menu();
     }
 
-    /// Closes `session_id`, prunes orphaned Buddy overrides, and refreshes Tickets Panel links and active repo state.
+    /// Handles interactive UI requests to close `session_id` (Sidebar `×`, `⌘W`, or Sidebar context menu `Close`).
+    ///
+    /// Opens the centered confirmation modal when `app_settings.confirm_close_session` is enabled;
+    /// otherwise closes `session_id` immediately. Programmatic `ControlCommand::CloseSession` calls
+    /// `close_session_inner` directly and never blocks on this modal.
     pub(crate) fn close_session_by_id(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
-        let _ = self.close_session_inner(session_id, cx);
+        let decision = {
+            let session_info = self
+                .runtime
+                .controller()
+                .session(session_id)
+                .map(|session| (session.title.as_str(), session.host_id.as_str()));
+            resolve_interactive_close_decision(
+                self.app_settings.confirm_close_session,
+                session_id,
+                session_info,
+            )
+        };
+        match decision {
+            InteractiveCloseDecision::Prompt(modal) => {
+                self.open_close_session_confirm(modal, cx);
+            }
+            InteractiveCloseDecision::CloseImmediately(target_id) => {
+                let _ = self.close_session_inner(target_id, cx);
+                cx.notify();
+            }
+            InteractiveCloseDecision::IgnoreMissing => {}
+        }
+    }
+
+    /// Opens the centered confirmation modal, occluding native `WKWebView`s and dismissing transient popovers.
+    fn open_close_session_confirm(
+        &mut self,
+        modal: CloseSessionConfirmModal,
+        cx: &mut Context<Self>,
+    ) {
+        self.runtime.cancel_pending_prompt_edits();
+        self.dismiss_transient_overlays();
+        self.terminal_selection.end_interaction();
+        if self.right_drawer_resize.end_drag() {
+            self.artifact_panel.invalidate_bounds();
+        }
+        self.close_confirm_modal = Some(modal);
+        self.pending_terminal_focus = true;
+        self.sync_modal_webview_occlusion();
+        self.reschedule_deadline_timer(cx);
+        cx.notify();
+    }
+
+    /// Dismisses the active Session close confirmation modal without closing the target Session.
+    fn cancel_close_session_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_confirm_modal.take().is_some() {
+            self.sync_modal_webview_occlusion();
+            self.reschedule_deadline_timer(cx);
+            self.focus_handle.focus(window);
+            cx.notify();
+        }
+    }
+
+    /// Confirms the active Session close modal, closing the target Session and restoring modal occlusion and focus.
+    fn confirm_close_session_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.close_confirm_modal.take() else {
+            return;
+        };
+        self.sync_modal_webview_occlusion();
+        if self
+            .runtime
+            .controller()
+            .session(modal.session_id)
+            .is_some()
+        {
+            let _ = self.close_session_inner(modal.session_id, cx);
+        }
+        self.reschedule_deadline_timer(cx);
+        self.focus_handle.focus(window);
         cx.notify();
     }
 
@@ -3212,6 +3305,7 @@ impl CockpitShell {
             ambient_visible: self.ambient_sliver.is_visible(),
             ambient_preset: self.ambient_sliver.preset(),
             dangerously_skip_permissions: snapshot.dangerously_skip_permissions,
+            confirm_close_session: snapshot.confirm_close_session,
             session_override_count: snapshot.session_override_count,
         }
     }
@@ -3474,11 +3568,12 @@ impl CockpitShell {
         }
     }
 
-    /// Immediately closes any open full-window modal overlays (`command_palette`, `kanban_modal`, `ticket_detail_modal`)
+    /// Immediately closes any open full-window modal overlays (`command_palette`, `kanban_modal`, `ticket_detail_modal`, `close_confirm_modal`)
     /// and restores native `WKWebView`/ambient occlusion state (`RULE-027`).
     fn close_full_window_modals_immediately(&mut self, cx: &mut Context<Self>) {
         let had_modal = self.has_open_modal_overlay();
         self.command_palette = None;
+        self.close_confirm_modal = None;
         if self.kanban_modal.is_visible() {
             self.tickets.cancel_dispatch();
             self.kanban_modal = ZoomModalState::Closed;
@@ -3538,6 +3633,7 @@ impl CockpitShell {
                 self.app_settings.terminal_font_size_px,
             ),
             dangerously_skip_permissions: self.app_settings.dangerously_skip_permissions,
+            confirm_close_session: self.app_settings.confirm_close_session,
             session_override_count,
             hosts,
         }
@@ -3771,6 +3867,22 @@ impl CockpitShell {
             return;
         }
         self.app_settings.dangerously_skip_permissions = enabled;
+        self.persist_settings_now();
+        cx.notify();
+    }
+
+    /// Toggles the `confirm_close_session` setting and persists `settings.json` atomically.
+    pub(crate) fn toggle_confirm_close_session(&mut self, cx: &mut Context<Self>) {
+        let next = !self.app_settings.confirm_close_session;
+        self.set_confirm_close_session(next, cx);
+    }
+
+    /// Sets the `confirm_close_session` preference and persists `settings.json` atomically.
+    pub(crate) fn set_confirm_close_session(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.app_settings.confirm_close_session == enabled {
+            return;
+        }
+        self.app_settings.confirm_close_session = enabled;
         self.persist_settings_now();
         cx.notify();
     }
@@ -5687,9 +5799,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) -> bool {
         let closed_menu = self.terminal_selection.dismiss_context_menu();
-        if self.command_palette.is_some()
-            || self.kanban_modal.is_visible()
-            || self.ticket_detail_modal.is_visible()
+        if self.has_open_modal_overlay()
             || self.ambient_sliver.is_picker_open()
             || self.sidebar_context_menu.is_some()
             || self.buddy_picker.is_some()
@@ -6541,7 +6651,7 @@ impl CockpitShell {
         }
     }
 
-    /// Dispatches keyboard events to the open Command Palette modal, inline Session rename, the focused Artifacts URL input, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
+    /// Dispatches keyboard events to the Session close confirmation dialog, open Command Palette modal, Tickets modals, inline Session rename, `Cmd` shortcuts, the open Dispatch launcher (`Enter`/`Esc`), or raw active PTY input.
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -6549,6 +6659,10 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.runtime.cancel_pending_prompt_edits();
+        if self.close_confirm_modal.is_some() {
+            self.handle_close_session_confirm_key_down(event, window, cx);
+            return;
+        }
         if self.command_palette.is_some() {
             self.handle_command_palette_key_down(event, window, cx);
             return;
@@ -7626,11 +7740,47 @@ impl CockpitShell {
             )
     }
 
+    /// Routes keyboard input while the Session close confirmation dialog is open, blocking leaks to the terminal behind it.
+    fn handle_close_session_confirm_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.close_confirm_modal.as_ref()
+            && self
+                .runtime
+                .controller()
+                .session(modal.session_id)
+                .is_none()
+        {
+            self.cancel_close_session_confirm(window, cx);
+            return;
+        }
+        let modifiers = to_key_modifiers(event.keystroke.modifiers);
+        let action = resolve_close_session_confirm_key(event.keystroke.key.as_str(), modifiers);
+        match action {
+            CloseSessionConfirmKeyAction::PassThrough => {}
+            CloseSessionConfirmKeyAction::Consume => {
+                cx.stop_propagation();
+            }
+            CloseSessionConfirmKeyAction::Cancel => {
+                cx.stop_propagation();
+                self.cancel_close_session_confirm(window, cx);
+            }
+            CloseSessionConfirmKeyAction::Confirm => {
+                cx.stop_propagation();
+                self.confirm_close_session_modal(window, cx);
+            }
+        }
+    }
+
     /// Returns `true` while any full-window modal overlay is open and native `WKWebView`s must stay occluded.
     pub(crate) fn has_open_modal_overlay(&self) -> bool {
         self.command_palette.is_some()
             || self.kanban_modal.is_visible()
             || self.ticket_detail_modal.is_visible()
+            || self.close_confirm_modal.is_some()
     }
 
     /// Pauses the native ambient bar and hides/restores the docked Artifact `WKWebView`
@@ -7662,6 +7812,9 @@ impl CockpitShell {
 
     /// Toggles the Tickets Kanban board modal open or smoothly zooms it back down into the Tickets drawer.
     pub(crate) fn toggle_tickets_kanban(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_confirm_modal.is_some() {
+            return;
+        }
         if self.kanban_modal.is_interactive() {
             self.close_tickets_kanban(window, cx);
         } else {
@@ -7673,6 +7826,7 @@ impl CockpitShell {
     fn open_tickets_kanban_inner(&mut self, cx: &mut Context<Self>) {
         self.runtime.cancel_pending_prompt_edits();
         self.command_palette = None;
+        self.close_confirm_modal = None;
         self.ticket_detail_modal.close_immediately();
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
@@ -7723,6 +7877,7 @@ impl CockpitShell {
     fn open_ticket_detail_inner(&mut self, record: TicketRecord, cx: &mut Context<Self>) {
         self.runtime.cancel_pending_prompt_edits();
         self.command_palette = None;
+        self.close_confirm_modal = None;
         self.dismiss_transient_overlays();
         self.terminal_selection.end_interaction();
         if self.right_drawer_resize.end_drag() {
@@ -7871,6 +8026,9 @@ impl CockpitShell {
 
     /// Opens the Cmd+K Command Palette if closed, or dismisses it cleanly and restores terminal focus if open.
     pub(crate) fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_confirm_modal.is_some() {
+            return;
+        }
         if self.command_palette.is_some() {
             self.close_command_palette(window, cx);
         } else {
@@ -7885,6 +8043,7 @@ impl CockpitShell {
         cx: &mut Context<Self>,
     ) {
         self.runtime.cancel_pending_prompt_edits();
+        self.close_confirm_modal = None;
         let closed_kanban = self.kanban_modal.is_visible() || self.ticket_detail_modal.is_visible();
         if self.kanban_modal.is_visible() {
             self.kanban_modal = ZoomModalState::Closed;
@@ -8895,6 +9054,16 @@ impl Render for CockpitShell {
         {
             window.request_animation_frame();
         }
+        if let Some(modal) = self.close_confirm_modal.as_ref()
+            && self
+                .runtime
+                .controller()
+                .session(modal.session_id)
+                .is_none()
+        {
+            self.close_confirm_modal = None;
+            modal_finished_closing = true;
+        }
         self.sync_modal_webview_occlusion();
         if modal_finished_closing {
             self.reschedule_deadline_timer(cx);
@@ -9218,6 +9387,14 @@ impl Render for CockpitShell {
                     palette,
                     viewport_width_px,
                     f32::from(viewport_size.height),
+                    colors,
+                    cx,
+                ))
+            })
+            .when_some(self.close_confirm_modal.as_ref(), |el, modal| {
+                el.child(render_close_session_confirm_modal(
+                    modal,
+                    viewport_width_px,
                     colors,
                     cx,
                 ))
@@ -9627,6 +9804,263 @@ fn should_pass_through_kanban_platform_key(key: &str, modifiers: KeyModifiers) -
         && !modifiers.alt
         && !modifiers.shift
         && key.eq_ignore_ascii_case("q")
+}
+
+/// Pure-Rust state for the centered confirmation dialog shown before closing a Session interactively.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CloseSessionConfirmModal {
+    /// Target Session queued for close upon user confirmation.
+    session_id: SessionId,
+    /// Snapshot of the target Session title displayed in the confirmation prompt.
+    session_title: String,
+    /// Snapshot of the target Session's Host identifier displayed in parentheses.
+    host_id: String,
+}
+
+impl CloseSessionConfirmModal {
+    /// Constructs a new confirmation modal state for `session_id`, `session_title`, and `host_id`.
+    fn new(
+        session_id: SessionId,
+        session_title: impl Into<String>,
+        host_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_id,
+            session_title: session_title.into(),
+            host_id: host_id.into(),
+        }
+    }
+
+    /// Formats the modal headline (`Close Session "<title>" (<host>)?`).
+    fn prompt_title(&self) -> String {
+        format!(
+            r#"Close Session "{}" ({})?"#,
+            self.session_title, self.host_id
+        )
+    }
+}
+
+/// Outcome of an interactive UI close request (`×` button, `⌘W`, or Sidebar context menu `Close`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InteractiveCloseDecision {
+    /// Open the centered confirmation modal for the target Session.
+    Prompt(CloseSessionConfirmModal),
+    /// Close the target Session immediately without prompting.
+    CloseImmediately(SessionId),
+    /// Target Session no longer exists; ignore cleanly.
+    IgnoreMissing,
+}
+
+/// Decides whether an interactive close request opens a confirmation dialog or closes immediately (`RULE-027`).
+fn resolve_interactive_close_decision(
+    confirm_close_session: bool,
+    session_id: SessionId,
+    session_info: Option<(&str, &str)>,
+) -> InteractiveCloseDecision {
+    let Some((title, host_id)) = session_info else {
+        return InteractiveCloseDecision::IgnoreMissing;
+    };
+    if confirm_close_session {
+        InteractiveCloseDecision::Prompt(CloseSessionConfirmModal::new(session_id, title, host_id))
+    } else {
+        InteractiveCloseDecision::CloseImmediately(session_id)
+    }
+}
+
+/// Keyboard routing outcome while the Session close confirmation modal owns focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseSessionConfirmKeyAction {
+    /// Confirm and close the target Session (plain `Enter`).
+    Confirm,
+    /// Dismiss the confirmation modal without closing (plain `Esc`).
+    Cancel,
+    /// Absorb the keystroke so nothing leaks to the terminal or background shortcuts.
+    Consume,
+    /// Allow global macOS app quit (`Cmd+Q`) to pass through.
+    PassThrough,
+}
+
+/// Resolves keyboard input while the Session close confirmation modal is open (`RULE-027`).
+fn resolve_close_session_confirm_key(
+    key: &str,
+    modifiers: KeyModifiers,
+) -> CloseSessionConfirmKeyAction {
+    if should_pass_through_kanban_platform_key(key, modifiers) {
+        return CloseSessionConfirmKeyAction::PassThrough;
+    }
+    let unmodified =
+        !modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift;
+    if unmodified {
+        match key {
+            "escape" => return CloseSessionConfirmKeyAction::Cancel,
+            "enter" => return CloseSessionConfirmKeyAction::Confirm,
+            _ => {}
+        }
+    }
+    CloseSessionConfirmKeyAction::Consume
+}
+
+/// Clears `pending` if it targets `closed_session_id`, returning `true` when a modal was dismissed.
+fn clear_close_confirm_for_session(
+    pending: &mut Option<CloseSessionConfirmModal>,
+    closed_session_id: SessionId,
+) -> bool {
+    if pending
+        .as_ref()
+        .is_some_and(|modal| modal.session_id == closed_session_id)
+    {
+        *pending = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Renders the centered Session close confirmation modal card above a click-to-cancel backdrop.
+fn render_close_session_confirm_modal(
+    modal: &CloseSessionConfirmModal,
+    viewport_width_px: f32,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> impl IntoElement {
+    let card_width_px = (viewport_width_px - 2.0 * CLOSE_CONFIRM_EDGE_MARGIN_PX)
+        .clamp(CLOSE_CONFIRM_MIN_WIDTH_PX, CLOSE_CONFIRM_MAX_WIDTH_PX);
+    let modal_card = div()
+        .id("close-session-confirm-card")
+        .w(px(card_width_px))
+        .max_w_full()
+        .rounded_lg()
+        .bg(rgb(colors.bg_panel))
+        .border_1()
+        .border_color(rgb(colors.border_subtle))
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_primary))
+                        .child(modal.prompt_title()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(colors.text_muted))
+                        .child("This ends the Session process and removes it from the Sidebar."),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .pt_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(colors.text_muted))
+                        .child("Esc to cancel · Enter to close"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("close-session-confirm-cancel")
+                                .flex_shrink_0()
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(rgb(colors.bg_surface))
+                                .border_1()
+                                .border_color(rgb(colors.border_subtle))
+                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(colors.text_secondary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.cancel_close_session_confirm(window, cx);
+                                    }),
+                                )
+                                .child("Cancel"),
+                        )
+                        .child(
+                            div()
+                                .id("close-session-confirm-submit")
+                                .flex_shrink_0()
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(rgb(colors.bg_window))
+                                .border_1()
+                                .border_color(rgb(colors.status_error))
+                                .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(colors.status_error))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.confirm_close_session_modal(window, cx);
+                                    }),
+                                )
+                                .child("Close Session"),
+                        ),
+                ),
+        );
+
+    div()
+        .id("close-session-confirm-backdrop")
+        .occlude()
+        .absolute()
+        .inset_0()
+        .bg(rgba(CLOSE_CONFIRM_BACKDROP_RGBA))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.cancel_close_session_confirm(window, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.cancel_close_session_confirm(window, cx);
+            }),
+        )
+        .child(modal_card)
 }
 
 /// Returns `true` when `key` + `modifiers` matches `Cmd+Shift+K` (without Ctrl or Option) to toggle the Tickets Kanban board.
@@ -11987,5 +12421,86 @@ mod tests {
             (Some(crate::theme::TICKETS_PANEL_WIDTH_PX), 0.0)
         );
         Ok(())
+    }
+
+    #[test]
+    fn close_session_confirm_modal_transitions_key_routing_and_prompt_formatting() {
+        let target_id = SessionId::new(42);
+        let modal = CloseSessionConfirmModal::new(target_id, "Code Buddy", "mini");
+        assert_eq!(
+            modal.prompt_title(),
+            r#"Close Session "Code Buddy" (mini)?"#
+        );
+
+        assert_eq!(
+            resolve_interactive_close_decision(true, target_id, Some(("Code Buddy", "mini"))),
+            InteractiveCloseDecision::Prompt(modal.clone())
+        );
+        assert_eq!(
+            resolve_interactive_close_decision(false, target_id, Some(("Code Buddy", "mini"))),
+            InteractiveCloseDecision::CloseImmediately(target_id)
+        );
+        assert_eq!(
+            resolve_interactive_close_decision(true, target_id, None),
+            InteractiveCloseDecision::IgnoreMissing
+        );
+        assert_eq!(
+            resolve_interactive_close_decision(false, target_id, None),
+            InteractiveCloseDecision::IgnoreMissing
+        );
+
+        let plain = key_modifiers(false, false, false, false);
+        let cmd_only = key_modifiers(true, false, false, false);
+        let shift_only = key_modifiers(false, false, false, true);
+        let ctrl_only = key_modifiers(false, true, false, false);
+        let alt_only = key_modifiers(false, false, true, false);
+
+        assert_eq!(
+            resolve_close_session_confirm_key("escape", plain),
+            CloseSessionConfirmKeyAction::Cancel
+        );
+        assert_eq!(
+            resolve_close_session_confirm_key("enter", plain),
+            CloseSessionConfirmKeyAction::Confirm
+        );
+        assert_eq!(
+            resolve_close_session_confirm_key("q", cmd_only),
+            CloseSessionConfirmKeyAction::PassThrough
+        );
+        assert_eq!(
+            resolve_close_session_confirm_key("Q", cmd_only),
+            CloseSessionConfirmKeyAction::PassThrough
+        );
+        for (key, mods) in [
+            ("w", cmd_only),
+            ("k", cmd_only),
+            ("enter", shift_only),
+            ("enter", cmd_only),
+            ("escape", shift_only),
+            ("escape", ctrl_only),
+            ("escape", alt_only),
+            ("space", plain),
+            ("y", plain),
+            ("a", plain),
+            ("backspace", plain),
+        ] {
+            assert_eq!(
+                resolve_close_session_confirm_key(key, mods),
+                CloseSessionConfirmKeyAction::Consume,
+                "expected confirm modal to capture {key} {mods:?}"
+            );
+        }
+
+        let mut stale_pending = Some(modal);
+        assert!(!clear_close_confirm_for_session(
+            &mut stale_pending,
+            SessionId::new(99)
+        ));
+        assert!(stale_pending.is_some());
+        assert!(clear_close_confirm_for_session(
+            &mut stale_pending,
+            target_id
+        ));
+        assert!(stale_pending.is_none());
     }
 }

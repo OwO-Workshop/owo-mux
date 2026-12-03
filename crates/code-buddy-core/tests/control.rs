@@ -3547,6 +3547,86 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
             .and_then(JsonValue::as_bool),
         Some(false)
     );
+    assert_eq!(
+        updated
+            .get("confirm_close_session")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut toggle_confirm_args = BTreeMap::new();
+    toggle_confirm_args.insert("confirm_close_session".into(), JsonValue::Bool(false));
+    let confirm_disabled = extract_tool_payload(&call_tool(
+        &mut server,
+        118,
+        "update_settings",
+        JsonValue::Object(toggle_confirm_args),
+    )?)?;
+    assert_eq!(
+        confirm_disabled
+            .get("confirm_close_session")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let mut reenable_confirm_args = BTreeMap::new();
+    reenable_confirm_args.insert("confirm_close_session".into(), JsonValue::Bool(true));
+    let confirm_enabled = extract_tool_payload(&call_tool(
+        &mut server,
+        119,
+        "update_settings",
+        JsonValue::Object(reenable_confirm_args),
+    )?)?;
+    assert_eq!(
+        confirm_enabled
+            .get("confirm_close_session")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let read_back = extract_tool_payload(&call_tool(
+        &mut server,
+        1190,
+        "get_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        read_back
+            .get("confirm_close_session")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut bad_confirm_args = BTreeMap::new();
+    bad_confirm_args.insert(
+        "confirm_close_session".into(),
+        JsonValue::String("yes".into()),
+    );
+    let bad_confirm_resp = call_tool(
+        &mut server,
+        1191,
+        "update_settings",
+        JsonValue::Object(bad_confirm_args),
+    )?;
+    assert_eq!(
+        bad_confirm_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64),
+        Some(JSONRPC_INVALID_PARAMS)
+    );
+    let unchanged_after_bad = extract_tool_payload(&call_tool(
+        &mut server,
+        1192,
+        "get_settings",
+        JsonValue::Object(BTreeMap::new()),
+    )?)?;
+    assert_eq!(
+        unchanged_after_bad
+            .get("confirm_close_session")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
 
     let mut deny_skip_args = BTreeMap::new();
     deny_skip_args.insert("dangerously_skip_permissions".into(), JsonValue::Bool(true));
@@ -3629,6 +3709,28 @@ fn settings_tools_read_and_update_all_preferences_including_apply_to_all() -> Te
             .get("dangerously_skip_permissions")
             .and_then(JsonValue::as_bool),
         Some(false)
+    );
+    assert_eq!(
+        disabled_skip
+            .get("confirm_close_session")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut close_args = BTreeMap::new();
+    close_args.insert(
+        "session_id".into(),
+        JsonValue::Integer(i64::try_from(created_id.raw())?),
+    );
+    let closed_directly = extract_tool_payload(&call_tool(
+        &mut orchestrate_server,
+        124,
+        "close_session",
+        JsonValue::Object(close_args),
+    )?)?;
+    assert_eq!(
+        closed_directly.get("closed").and_then(JsonValue::as_bool),
+        Some(true)
     );
 
     let mut reset_attention = BTreeMap::new();
