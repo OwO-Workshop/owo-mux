@@ -400,3 +400,164 @@ fn unregister_host_removes_empty_remote_host_and_rejects_local_unknown_or_busy()
     assert_eq!(controller.hosts()[0].id, HostId::new("local"));
     Ok(())
 }
+
+#[test]
+fn folder_crud_validates_names_avoids_id_collisions_and_ungroups_without_closing_sessions()
+-> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    let local_id = HostId::new("local");
+    let s1 = controller.create_session(&local_id, "api".into(), None)?;
+    let s2 = controller.create_session(&local_id, "web".into(), None)?;
+
+    assert!(controller.folders().is_empty());
+    assert_eq!(
+        controller.create_folder("   "),
+        Err(CoreError::EmptyFolderName)
+    );
+
+    let f1 = controller.create_folder("  Backend  ")?;
+    assert_eq!(f1.id, "folder-1");
+    assert_eq!(f1.name, "Backend");
+    assert!(!f1.collapsed);
+
+    let f2 = controller.create_folder("Frontend")?;
+    assert_eq!(f2.id, "folder-2");
+
+    assert_eq!(
+        controller.rename_folder(&f1.id, "   "),
+        Err(CoreError::EmptyFolderName)
+    );
+    assert_eq!(
+        controller.rename_folder("folder-999", "Ops"),
+        Err(CoreError::UnknownFolder("folder-999".into()))
+    );
+    controller.rename_folder(&f1.id, "  Core Services  ")?;
+    assert_eq!(
+        controller.folder(&f1.id).map(|f| f.name.as_str()),
+        Some("Core Services")
+    );
+
+    assert!(controller.toggle_folder_collapsed(&f1.id)?);
+    assert!(controller.folder(&f1.id).is_some_and(|f| f.collapsed));
+    assert!(!controller.toggle_folder_collapsed(&f1.id)?);
+    assert!(!controller.set_folder_collapsed(&f1.id, false)?);
+    assert!(controller.set_folder_collapsed(&f1.id, true)?);
+    assert_eq!(
+        controller.set_folder_collapsed("folder-missing", false),
+        Err(CoreError::UnknownFolder("folder-missing".into()))
+    );
+
+    assert_eq!(
+        controller.set_session_folder(SessionId::new(999), Some(&f1.id)),
+        Err(CoreError::UnknownSession(SessionId::new(999)))
+    );
+    assert_eq!(
+        controller.set_session_folder(s1, Some("folder-missing")),
+        Err(CoreError::UnknownFolder("folder-missing".into()))
+    );
+    assert!(controller.set_session_folder(s1, Some(&f1.id))?);
+    assert!(!controller.set_session_folder(s1, Some(&f1.id))?);
+    assert!(controller.set_session_folder(s2, Some(&f1.id))?);
+    assert_eq!(
+        controller.session(s1).and_then(|s| s.folder_id.as_deref()),
+        Some(f1.id.as_str())
+    );
+    assert_eq!(
+        controller.session(s2).and_then(|s| s.folder_id.as_deref()),
+        Some(f1.id.as_str())
+    );
+
+    let ungrouped_count = controller.delete_folder(&f1.id)?;
+    assert_eq!(ungrouped_count, 2);
+    assert!(controller.folder(&f1.id).is_none());
+    assert_eq!(controller.sessions().len(), 2);
+    assert_eq!(controller.session(s1).and_then(|s| s.folder_id.as_deref()), None);
+    assert_eq!(controller.session(s2).and_then(|s| s.folder_id.as_deref()), None);
+    assert_eq!(
+        controller.delete_folder(&f1.id),
+        Err(CoreError::UnknownFolder(f1.id.clone()))
+    );
+
+    controller.restore_folders(vec![
+        owo_mux_core::SessionFolder {
+            id: "folder-5".into(),
+            name: "Restored".into(),
+            collapsed: true,
+        },
+        owo_mux_core::SessionFolder {
+            id: "custom-group".into(),
+            name: "Custom".into(),
+            collapsed: false,
+        },
+    ]);
+    let f_next = controller.create_folder("Next")?;
+    assert_eq!(f_next.id, "folder-6");
+    Ok(())
+}
+
+#[test]
+fn group_sessions_into_folder_creates_expanded_folder_groups_in_order_and_rejects_invalid_inputs()
+-> Result<(), CoreError> {
+    let mut controller = CockpitController::new(local_host());
+    let local_id = HostId::new("local");
+    let s1 = controller.create_session(&local_id, "one".into(), None)?;
+    let s2 = controller.create_session(&local_id, "two".into(), None)?;
+    let s3 = controller.create_session(&local_id, "three".into(), None)?;
+
+    assert_eq!(
+        controller.group_sessions_into_folder(s1, s1, "Self"),
+        Err(CoreError::CannotGroupSameSession(s1))
+    );
+    assert_eq!(
+        controller.group_sessions_into_folder(SessionId::new(99), s1, "Bad"),
+        Err(CoreError::UnknownSession(SessionId::new(99)))
+    );
+    assert_eq!(
+        controller.group_sessions_into_folder(s1, SessionId::new(99), "Bad"),
+        Err(CoreError::UnknownSession(SessionId::new(99)))
+    );
+    assert_eq!(
+        controller.group_sessions_into_folder(s3, s1, "   "),
+        Err(CoreError::EmptyFolderName)
+    );
+    assert!(controller.folders().is_empty());
+
+    let folder = controller.group_sessions_into_folder(s3, s1, "Agents")?;
+    assert_eq!(folder.name, "Agents");
+    assert!(!folder.collapsed);
+    assert_eq!(
+        controller.session(s1).and_then(|s| s.folder_id.as_deref()),
+        Some(folder.id.as_str())
+    );
+    assert_eq!(
+        controller.session(s3).and_then(|s| s.folder_id.as_deref()),
+        Some(folder.id.as_str())
+    );
+    assert_eq!(
+        controller.session(s2).and_then(|s| s.folder_id.as_deref()),
+        None
+    );
+    assert_eq!(
+        controller
+            .sessions()
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>(),
+        vec![s1, s3, s2]
+    );
+    assert_eq!(
+        controller
+            .buddies()
+            .iter()
+            .map(|b| b.session_id)
+            .collect::<Vec<_>>(),
+        vec![s1, s3, s2]
+    );
+
+    assert!(controller.set_session_folder(s3, None)?);
+    assert_eq!(
+        controller.session(s3).and_then(|s| s.folder_id.as_deref()),
+        None
+    );
+    Ok(())
+}

@@ -73,6 +73,7 @@ impl SessionHistoryEntry {
             buddy_note: None,
             active: false,
             tmux_pane_id: self.tmux_pane_id.clone(),
+            folder_id: None,
         }
     }
 }

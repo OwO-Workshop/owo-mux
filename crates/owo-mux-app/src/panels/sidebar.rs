@@ -7,7 +7,7 @@ use gpui::{
     SharedString, Window, canvas, div, img, prelude::*, pulsating_between, px, rgb, rgba,
 };
 use owo_mux_core::{
-    CockpitController, ContextUsageLevel, Host, HostId, HostKind, PanelSlot, SessionId,
+    CockpitController, ContextUsageLevel, Host, HostId, HostKind, PanelSlot, Session, SessionId,
     SessionStatus, SidebarMode, ThemeColors,
 };
 
@@ -20,7 +20,7 @@ use crate::panels::buddies_sliver::{
 use crate::panels::{
     BuddiesSliverState, context_usage_color, simple_tooltip_builder, status_color,
 };
-use crate::sidebar_rename::InlineSessionRename;
+use crate::sidebar_rename::{InlineSidebarRename, SidebarRenameTarget};
 use crate::theme::{self, session_status_label};
 
 /// Maximum width in logical pixels of the inline remote Host badge on a Sidebar Session row (56 px fits short aliases like `devbox` without starving the title column).
@@ -50,24 +50,82 @@ const DROP_INDICATOR_HEIGHT_PX: f32 = 2.0;
 const DROP_INDICATOR_OUTSET_PX: f32 = 3.0;
 /// Dimmed opacity applied to the dragged Session row or Condensed tile while drag-reordering is active.
 const DRAGGED_SESSION_OPACITY: f32 = 0.55;
+/// Default display name pre-populated when creating a new Sidebar Session folder via drag-grouping or context menu (`PROG-051`).
+pub(crate) const DEFAULT_NEW_FOLDER_NAME: &str = "New Folder";
+/// Fraction of a root Session row's height at the top and bottom edges that resolves to insertion reordering; the center 50% groups into a new folder (`PROG-051`).
+const DROP_EDGE_BAND_FRACTION: f32 = 0.25;
+/// Diameter in logical pixels of the aggregate status indicator dot shown on collapsed Sidebar folders.
+const FOLDER_STATUS_DOT_PX: f32 = 7.0;
+/// Logical height in pixels of a compact clickable folder tile in the Condensed icon rail.
+const CONDENSED_FOLDER_TILE_HEIGHT_PX: f32 = 30.0;
+/// Compact overlay badge copy shown on a root Session row while hovering its center drop zone to create a folder.
+const GROUP_INTO_FOLDER_BADGE_LABEL: &str = "Group into folder";
 
-/// Vertical window-coordinate span of one rendered Sidebar Session row or Condensed icon tile.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Entity clicked to open the floating Left Sessions Sidebar context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SidebarContextMenuTarget {
+    /// Empty background space inside the Sessions panel.
+    PanelBackground,
+    /// A specific Session row or Condensed tile.
+    Session(SessionId),
+    /// A specific Sidebar Session folder header or Condensed folder tile.
+    Folder(String),
+}
+
+/// Kind of rendered visual item tracked by `SidebarItemSpan` during pointer drag hit-testing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SidebarSpanKind {
+    /// A rendered Session row or Condensed Buddy tile mapped back to its `controller.sessions()` index and folder.
+    SessionRow {
+        /// Session displayed at this visual slot.
+        session_id: SessionId,
+        /// Zero-based index of `session_id` in `controller.sessions()`.
+        session_index: usize,
+        /// Owning folder identifier when rendered inside an expanded folder, or `None` for root rows.
+        folder_id: Option<String>,
+    },
+    /// A rendered collapsible folder header or Condensed folder tile.
+    FolderHeader {
+        /// Stable identifier of the folder represented by this header.
+        folder_id: String,
+    },
+}
+
+/// Vertical window-coordinate span of one rendered Sidebar item (folder header or Session row/tile).
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SidebarItemSpan {
-    /// Session displayed at this visual slot.
-    pub session_id: SessionId,
+    /// Semantic kind and identifier of the rendered item at this visual slot.
+    pub kind: SidebarSpanKind,
     /// Top edge of the rendered item in logical window pixels.
     pub top_y_px: f32,
     /// Bottom edge of the rendered item in logical window pixels.
     pub bottom_y_px: f32,
 }
 
-/// Pure drag-reorder state machine shared by both Expanded rows and Condensed icon tiles (`RULE-027`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Resolved drag-and-drop intent computed purely from pointer Y against rendered `SidebarItemSpan`s (`RULE-024`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SidebarDropTarget {
+    /// Insert the dragged Session before `display_slot` (rendered as a `2 px` accent bar), updating folder membership to `target_folder_id`.
+    InsertBefore {
+        /// Zero-based visual display boundary (`0..=display_item_count`) where the horizontal accent bar renders.
+        display_slot: usize,
+        /// Zero-based insertion boundary (`0..=session_count`) in `controller.sessions()`.
+        session_slot_index: usize,
+        /// Destination folder identifier (`None` moves a foldered Session back to root).
+        target_folder_id: Option<String>,
+    },
+    /// Group the dragged Session with another root Session (`[target, dragged]`) inside a newly created expanded folder.
+    GroupWithSession(SessionId),
+    /// Move the dragged Session directly into an existing folder and expand that folder.
+    IntoFolder(String),
+}
+
+/// Pure drag-reorder and drag-to-folder state machine shared by Expanded rows and Condensed tiles (`RULE-027`).
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SessionDragReorderState {
     /// Identifier of the Session being pressed or dragged.
     pub dragged_session_id: SessionId,
-    /// Zero-based index of `dragged_session_id` in `controller.sessions()` when the press began.
+    /// Zero-based index of `dragged_session_id` in `controller.sessions()` when the press began or refreshed.
     pub source_index: usize,
     /// Vertical window coordinate in logical pixels where the left mouse button was pressed.
     pub press_y_px: f32,
@@ -75,12 +133,12 @@ pub(crate) struct SessionDragReorderState {
     pub current_y_px: f32,
     /// `true` once vertical travel reaches `SESSION_DRAG_THRESHOLD_PX` (`>= 5.0 px`).
     pub is_dragging: bool,
-    /// Computed insertion boundary (`0..=session_count`) rendered as a `2 px` accent bar while dragging.
-    pub drop_slot_index: usize,
+    /// Computed drop target (`InsertBefore`, `GroupWithSession`, or `IntoFolder`) while dragging.
+    pub drop_target: Option<SidebarDropTarget>,
 }
 
 impl SessionDragReorderState {
-    /// Arms a potential Session drag-reorder interaction from a left mouse-down at `press_y_px`,
+    /// Arms a potential Session drag interaction from a left mouse-down at `press_y_px`,
     /// returning `None` if `press_y_px` is non-finite.
     pub fn begin(session_id: SessionId, source_index: usize, press_y_px: f32) -> Option<Self> {
         if !press_y_px.is_finite() {
@@ -92,13 +150,13 @@ impl SessionDragReorderState {
             press_y_px,
             current_y_px: press_y_px,
             is_dragging: false,
-            drop_slot_index: source_index,
+            drop_target: None,
         })
     }
 
     /// Updates pointer position and activates dragging once travel reaches `SESSION_DRAG_THRESHOLD_PX`.
     ///
-    /// Returns `true` only when visible drag state changed (activation or `drop_slot_index` change)
+    /// Returns `true` only when visible drag state changed (activation or `drop_target` change)
     /// so callers avoid redundant GPUI repaints.
     pub fn update_pointer(
         &mut self,
@@ -111,62 +169,172 @@ impl SessionDragReorderState {
         }
         self.current_y_px = pointer_y_px;
         let was_dragging = self.is_dragging;
-        let previous_slot = self.drop_slot_index;
+        let previous_target = self.drop_target.clone();
         if !self.is_dragging && (pointer_y_px - self.press_y_px).abs() >= SESSION_DRAG_THRESHOLD_PX
         {
             self.is_dragging = true;
         }
         if self.is_dragging {
-            self.drop_slot_index =
-                compute_drop_slot_index(pointer_y_px, spans, session_count, self.source_index);
+            self.drop_target = compute_sidebar_drop_target(
+                self.dragged_session_id,
+                pointer_y_px,
+                spans,
+                session_count,
+            );
         }
         (!was_dragging && self.is_dragging)
-            || (self.is_dragging && self.drop_slot_index != previous_slot)
+            || (self.is_dragging && self.drop_target != previous_target)
     }
 
-    /// Resolves the final `reorder_session` target index on mouse-up, returning `None` when dragging
-    /// never activated or the drop lands in a no-op slot adjacent to `current_source_index`.
-    pub fn target_index_for_drop(
-        &self,
-        current_source_index: usize,
-        session_count: usize,
-    ) -> Option<usize> {
-        if !self.is_dragging {
-            return None;
-        }
-        drop_slot_to_target_index(current_source_index, self.drop_slot_index, session_count)
+    /// Returns the active `SidebarDropTarget` when dragging is active, or `None` if threshold was never met.
+    pub fn active_drop_target(&self) -> Option<&SidebarDropTarget> {
+        self.is_dragging.then_some(self.drop_target.as_ref()).flatten()
     }
 }
 
-/// Computes the insertion boundary (`0..=session_count`) from vertical pointer position against rendered item midpoints.
-pub(crate) fn compute_drop_slot_index(
+/// Computes the pure `SidebarDropTarget` from vertical pointer position against rendered Sidebar spans.
+pub(crate) fn compute_sidebar_drop_target(
+    dragged_session_id: SessionId,
     pointer_y_px: f32,
     spans: &[SidebarItemSpan],
     session_count: usize,
-    fallback_slot: usize,
-) -> usize {
+) -> Option<SidebarDropTarget> {
     if session_count == 0 || !pointer_y_px.is_finite() {
-        return 0;
+        return None;
     }
-    let mut saw_valid_span = false;
-    for (index, span) in spans.iter().take(session_count).enumerate() {
-        if !span.top_y_px.is_finite()
-            || !span.bottom_y_px.is_finite()
-            || span.bottom_y_px <= span.top_y_px
+
+    let valid_spans: Vec<(usize, &SidebarItemSpan)> = spans
+        .iter()
+        .enumerate()
+        .filter(|(_, span)| {
+            span.top_y_px.is_finite()
+                && span.bottom_y_px.is_finite()
+                && span.bottom_y_px > span.top_y_px
+        })
+        .collect();
+    let &(first_index, first_span) = valid_spans.first()?;
+
+    if pointer_y_px < first_span.top_y_px {
+        return Some(match &first_span.kind {
+            SidebarSpanKind::SessionRow {
+                session_index,
+                folder_id,
+                ..
+            } => SidebarDropTarget::InsertBefore {
+                display_slot: first_index,
+                session_slot_index: *session_index,
+                target_folder_id: folder_id.clone(),
+            },
+            SidebarSpanKind::FolderHeader { .. } => SidebarDropTarget::InsertBefore {
+                display_slot: first_index,
+                session_slot_index: 0,
+                target_folder_id: None,
+            },
+        });
+    }
+
+    for window in valid_spans.iter().enumerate() {
+        let (valid_pos, &(display_index, span)) = window;
+        if pointer_y_px <= span.bottom_y_px {
+            return Some(match &span.kind {
+                SidebarSpanKind::FolderHeader { folder_id } => {
+                    SidebarDropTarget::IntoFolder(folder_id.clone())
+                }
+                SidebarSpanKind::SessionRow {
+                    session_id,
+                    session_index,
+                    folder_id,
+                } => {
+                    let height = span.bottom_y_px - span.top_y_px;
+                    let midpoint_y = (span.top_y_px + span.bottom_y_px) * 0.5;
+                    if *session_id != dragged_session_id && folder_id.is_none() {
+                        let edge_px = height * DROP_EDGE_BAND_FRACTION;
+                        if pointer_y_px < span.top_y_px + edge_px {
+                            SidebarDropTarget::InsertBefore {
+                                display_slot: display_index,
+                                session_slot_index: *session_index,
+                                target_folder_id: None,
+                            }
+                        } else if pointer_y_px <= span.bottom_y_px - edge_px {
+                            SidebarDropTarget::GroupWithSession(*session_id)
+                        } else {
+                            SidebarDropTarget::InsertBefore {
+                                display_slot: display_index.saturating_add(1),
+                                session_slot_index: session_index.saturating_add(1),
+                                target_folder_id: None,
+                            }
+                        }
+                    } else if pointer_y_px < midpoint_y {
+                        SidebarDropTarget::InsertBefore {
+                            display_slot: display_index,
+                            session_slot_index: *session_index,
+                            target_folder_id: folder_id.clone(),
+                        }
+                    } else {
+                        SidebarDropTarget::InsertBefore {
+                            display_slot: display_index.saturating_add(1),
+                            session_slot_index: session_index.saturating_add(1),
+                            target_folder_id: folder_id.clone(),
+                        }
+                    }
+                }
+            });
+        }
+
+        if let Some(&(next_display_index, next_span)) = valid_spans.get(valid_pos + 1)
+            && pointer_y_px < next_span.top_y_px
         {
-            continue;
-        }
-        saw_valid_span = true;
-        let midpoint_y = (span.top_y_px + span.bottom_y_px) * 0.5;
-        if pointer_y_px < midpoint_y {
-            return index;
+            return Some(match (&span.kind, &next_span.kind) {
+                (
+                    _,
+                    SidebarSpanKind::SessionRow {
+                        session_index,
+                        folder_id,
+                        ..
+                    },
+                ) => SidebarDropTarget::InsertBefore {
+                    display_slot: next_display_index,
+                    session_slot_index: *session_index,
+                    target_folder_id: folder_id.clone(),
+                },
+                (
+                    SidebarSpanKind::SessionRow {
+                        session_index,
+                        folder_id,
+                        ..
+                    },
+                    SidebarSpanKind::FolderHeader { .. },
+                ) => SidebarDropTarget::InsertBefore {
+                    display_slot: next_display_index,
+                    session_slot_index: session_index.saturating_add(1),
+                    target_folder_id: folder_id.clone(),
+                },
+                (
+                    SidebarSpanKind::FolderHeader {
+                        folder_id: prev_folder_id,
+                    },
+                    SidebarSpanKind::FolderHeader {
+                        folder_id: next_folder_id,
+                    },
+                ) => {
+                    let dist_prev = pointer_y_px - span.bottom_y_px;
+                    let dist_next = next_span.top_y_px - pointer_y_px;
+                    let chosen = if dist_prev <= dist_next {
+                        prev_folder_id
+                    } else {
+                        next_folder_id
+                    };
+                    SidebarDropTarget::IntoFolder(chosen.clone())
+                }
+            });
         }
     }
-    if saw_valid_span {
-        spans.len().min(session_count)
-    } else {
-        fallback_slot.min(session_count)
-    }
+
+    Some(SidebarDropTarget::InsertBefore {
+        display_slot: spans.len(),
+        session_slot_index: session_count,
+        target_folder_id: None,
+    })
 }
 
 /// Converts a visual boundary `drop_slot_index` (`0..=session_count`) into the post-removal `target_index`
@@ -189,6 +357,127 @@ pub(crate) fn drop_slot_to_target_index(
         clamped_slot
     };
     Some(target.min(session_count - 1))
+}
+
+/// Pure visual entry rendered inside the Left Sessions Sidebar list (shared by Expanded and Condensed modes, `RULE-027`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SidebarDisplayItem {
+    /// Collapsible folder header displaying its name, child count, and aggregate child status.
+    FolderHeader {
+        /// Stable folder identifier.
+        folder_id: String,
+        /// User-visible folder display name.
+        name: String,
+        /// Whether child Sessions under this folder are collapsed.
+        collapsed: bool,
+        /// Total count of live Sessions currently assigned to this folder.
+        child_count: usize,
+        /// Highest-priority status among member Sessions (`NeedsAttention` > `Error` > `Running` > `Stopped`).
+        aggregate_status: Option<SessionStatus>,
+        /// `true` when at least one member Session has unread attention or `NeedsAttention` status.
+        has_unread_attention: bool,
+    },
+    /// Visible Session row or Condensed tile rendered either inside an expanded folder or at root level.
+    SessionRow {
+        /// Session identifier rendered in this slot.
+        session_id: SessionId,
+        /// Zero-based index of `session_id` in `controller.sessions()`.
+        session_index: usize,
+        /// Owning folder identifier when rendered inside an expanded folder, or `None` at root.
+        folder_id: Option<String>,
+    },
+}
+
+/// Aggregates child count, highest-priority status (`NeedsAttention` > `Error` > `Running` > `Stopped`),
+/// and unread-attention flag across all Sessions belonging to `folder_id` (`RULE-024`).
+pub(crate) fn aggregate_folder_status(
+    sessions: &[Session],
+    folder_id: &str,
+) -> (usize, Option<SessionStatus>, bool) {
+    let mut count = 0usize;
+    let mut has_attention = false;
+    let mut has_error = false;
+    let mut has_running = false;
+    let mut has_stopped = false;
+    let mut has_unread_attention = false;
+
+    for session in sessions {
+        if session.folder_id.as_deref() != Some(folder_id) {
+            continue;
+        }
+        count = count.saturating_add(1);
+        if session.unread_attention || session.status == SessionStatus::NeedsAttention {
+            has_attention = true;
+            has_unread_attention = true;
+        }
+        match session.status {
+            SessionStatus::NeedsAttention => has_attention = true,
+            SessionStatus::Error => has_error = true,
+            SessionStatus::Running => has_running = true,
+            SessionStatus::Stopped => has_stopped = true,
+        }
+    }
+
+    let aggregate = if has_attention {
+        Some(SessionStatus::NeedsAttention)
+    } else if has_error {
+        Some(SessionStatus::Error)
+    } else if has_running {
+        Some(SessionStatus::Running)
+    } else if has_stopped {
+        Some(SessionStatus::Stopped)
+    } else {
+        None
+    };
+
+    (count, aggregate, has_unread_attention)
+}
+
+/// Projects folders (with expanded children) followed by unfoldered root Sessions in display order (`RULE-024`, `RULE-027`).
+pub(crate) fn build_sidebar_display_items(controller: &CockpitController) -> Vec<SidebarDisplayItem> {
+    let sessions = controller.sessions();
+    let folders = controller.folders();
+    let mut items = Vec::with_capacity(folders.len().saturating_add(sessions.len()));
+
+    for folder in folders {
+        let (child_count, aggregate_status, has_unread_attention) =
+            aggregate_folder_status(sessions, &folder.id);
+        items.push(SidebarDisplayItem::FolderHeader {
+            folder_id: folder.id.clone(),
+            name: folder.name.clone(),
+            collapsed: folder.collapsed,
+            child_count,
+            aggregate_status,
+            has_unread_attention,
+        });
+        if !folder.collapsed {
+            for (session_index, session) in sessions.iter().enumerate() {
+                if session.folder_id.as_deref() == Some(folder.id.as_str()) {
+                    items.push(SidebarDisplayItem::SessionRow {
+                        session_id: session.id,
+                        session_index,
+                        folder_id: Some(folder.id.clone()),
+                    });
+                }
+            }
+        }
+    }
+
+    for (session_index, session) in sessions.iter().enumerate() {
+        let in_known_folder = session
+            .folder_id
+            .as_deref()
+            .is_some_and(|folder_id| controller.folder(folder_id).is_some());
+        if !in_known_folder {
+            items.push(SidebarDisplayItem::SessionRow {
+                session_id: session.id,
+                session_index,
+                folder_id: None,
+            });
+        }
+    }
+
+    items
 }
 
 /// Edge of a Sidebar item where the `2 px` horizontal drop-insertion bar attaches without shifting layout.
@@ -217,19 +506,19 @@ fn render_drop_insertion_bar(edge: DropBarEdge, colors: ThemeColors) -> AnyEleme
     }
 }
 
-/// Records the exact window-coordinate vertical span of Sidebar item `index` during GPUI `prepaint`
+/// Records the exact window-coordinate vertical span of rendered Sidebar item `display_index` during GPUI `prepaint`
 /// without inserting a hitbox or blocking pointer/hover interactions.
 fn render_item_span_recorder(
-    index: usize,
-    session_id: SessionId,
+    display_index: usize,
+    kind: SidebarSpanKind,
     item_spans: Rc<RefCell<Vec<SidebarItemSpan>>>,
 ) -> AnyElement {
     canvas(
         move |bounds, _window, _cx| {
             let mut spans = item_spans.borrow_mut();
-            if let Some(slot) = spans.get_mut(index) {
+            if let Some(slot) = spans.get_mut(display_index) {
                 *slot = SidebarItemSpan {
-                    session_id,
+                    kind: kind.clone(),
                     top_y_px: f32::from(bounds.origin.y),
                     bottom_y_px: f32::from(bounds.bottom()),
                 };
@@ -240,6 +529,108 @@ fn render_item_span_recorder(
     .absolute()
     .inset_0()
     .into_any_element()
+}
+
+/// Renders the shared single-line inline rename editor used by both Sidebar Session rows and Folder headers (`RULE-027`).
+fn render_inline_rename_input(
+    element_id: String,
+    rename_state: &InlineSidebarRename,
+    colors: ThemeColors,
+    cx: &mut Context<CockpitShell>,
+) -> AnyElement {
+    let input_content: AnyElement = if rename_state.is_all_selected() {
+        div()
+            .px_0p5()
+            .rounded_sm()
+            .bg(rgb(colors.accent_primary))
+            .text_color(rgb(theme::contrasting_foreground_for_bg(
+                colors.accent_primary,
+            )))
+            .truncate()
+            .child(rename_state.draft().to_string())
+            .into_any_element()
+    } else {
+        let (before, after) = rename_state.split_at_cursor();
+        div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .child(before.to_string())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(INLINE_RENAME_CARET_WIDTH_PX))
+                    .h(px(INLINE_RENAME_CARET_HEIGHT_PX))
+                    .bg(rgb(colors.border_accent)),
+            )
+            .child(after.to_string())
+            .into_any_element()
+    };
+
+    div()
+        .id(SharedString::from(element_id))
+        .w_full()
+        .min_w_0()
+        .px_1()
+        .py_0p5()
+        .rounded_sm()
+        .bg(rgb(colors.bg_window))
+        .border_1()
+        .border_color(rgb(colors.border_accent))
+        .text_sm()
+        .text_color(rgb(colors.text_primary))
+        .cursor_text()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, _, window, cx| {
+                cx.stop_propagation();
+                shell.focus_inline_rename_input(window, cx);
+            }),
+        )
+        .child(input_content)
+        .into_any_element()
+}
+
+/// Renders a compact aggregate status indicator dot for a collapsed folder (`NeedsAttention` pulses like a Session dot).
+fn render_folder_status_dot(
+    folder_id: &str,
+    status: SessionStatus,
+    colors: ThemeColors,
+) -> AnyElement {
+    let dot_color = status_color(status, colors);
+    let base = div()
+        .flex_shrink_0()
+        .size(px(FOLDER_STATUS_DOT_PX))
+        .rounded_full();
+    if status == SessionStatus::Stopped {
+        return base
+            .border_1()
+            .border_color(rgb(dot_color))
+            .opacity(theme::STOPPED_RING_OPACITY)
+            .into_any_element();
+    }
+    apply_attention_pulse(
+        base.bg(rgb(dot_color)),
+        format!("folder-attention-dot-pulse-{folder_id}"),
+        status,
+    )
+}
+
+/// Formats the hover tooltip for a Condensed rail folder tile with name, child count, and expand/collapse hint.
+fn format_condensed_folder_tooltip(name: &str, child_count: usize, collapsed: bool) -> String {
+    let session_word = if child_count == 1 {
+        "session"
+    } else {
+        "sessions"
+    };
+    let action_hint = if collapsed {
+        "click to expand"
+    } else {
+        "click to collapse"
+    };
+    format!("{name}\n{child_count} {session_word} {SIDEBAR_META_SEPARATOR} {action_hint}")
 }
 
 /// Action triggered when clicking a single-action pill in the bottom-left Sidebar shortcut strip.
@@ -818,13 +1209,14 @@ fn render_shortcut_strip(
 }
 
 /// Renders the compact 60 px Condensed icon-only Sessions rail with a clean header expand toggle,
-/// dedicated blue `+` launch strip, centered 44×44 Buddy tiles with rich hover tooltips, and Reload footer.
+/// dedicated blue `+` launch strip, collapsible folder tiles, centered 44×44 Buddy tiles with rich hover tooltips, and Reload footer.
 #[allow(clippy::too_many_arguments)]
 fn render_condensed_sidebar_panel(
     controller: &CockpitController,
     buddies_state: &mut BuddiesSliverState,
+    display_items: &[SidebarDisplayItem],
     active_picker_session_id: Option<SessionId>,
-    active_drag: Option<SessionDragReorderState>,
+    active_drag: Option<&SessionDragReorderState>,
     item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
     now_ms: u64,
     colors: ThemeColors,
@@ -834,6 +1226,7 @@ fn render_condensed_sidebar_panel(
     let active_id = controller.active_session_id();
     let sessions = controller.sessions();
     let active_visual_drag = active_drag.filter(|drag| drag.is_dragging);
+    let active_drop_target = active_visual_drag.and_then(|drag| drag.drop_target.as_ref());
     let default_spawn_host = resolve_default_spawn_host(controller);
     let quick_new_tooltip = format_quick_new_session_tooltip(
         default_spawn_host.as_ref(),
@@ -857,122 +1250,286 @@ fn render_condensed_sidebar_panel(
         .px_1()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll();
-
-    for (index, session) in sessions.iter().enumerate() {
-        let is_active = active_id == Some(session.id);
-        let session_id = session.id;
-        let is_picker_target = active_picker_session_id == Some(session_id);
-        let is_dragged_item =
-            active_visual_drag.is_some_and(|drag| drag.dragged_session_id == session_id);
-        let show_drop_before = active_visual_drag.is_some_and(|drag| drag.drop_slot_index == index);
-        let show_drop_after = active_visual_drag.is_some_and(|drag| {
-            index + 1 == sessions.len() && drag.drop_slot_index >= sessions.len()
-        });
-        let palette = resolve_session_item_palette(
-            is_active,
-            session.unread_attention,
-            session.status,
-            is_picker_target,
-            colors,
+        .overflow_y_scroll()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                shell.open_sidebar_context_menu(
+                    SidebarContextMenuTarget::PanelBackground,
+                    event.position,
+                    window,
+                    cx,
+                );
+            }),
         );
 
-        let matching_buddy = projected_buddies
-            .get(index)
-            .filter(|buddy| buddy.session_id == session_id);
-
-        let tile_content: AnyElement = if let Some(buddy) = matching_buddy {
-            let sprite_source = resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites);
-            let sprite_element = match sprite_source {
-                Some(source) => img(source)
-                    .size(px(BUDDY_SPRITE_LOGICAL_PX))
-                    .into_any_element(),
-                None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
-            };
-            div()
-                .relative()
-                .size(px(BUDDY_SPRITE_LOGICAL_PX))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(sprite_element)
-                .child(render_buddy_status_dot(
-                    session_id,
-                    session.status,
-                    palette.bg_color,
-                    colors,
-                ))
-                .into_any_element()
-        } else {
-            render_status_ring(session_id, session.status, colors)
-        };
-
-        let tooltip = format_condensed_session_tooltip(
-            &session.title,
-            session.status,
-            session.host_id.as_str(),
-            session.telemetry.context_used_percent,
-            session.telemetry.active_subagents,
-            colors,
+    let total_display_items = display_items.len();
+    for (display_index, item) in display_items.iter().enumerate() {
+        let show_drop_before = matches!(
+            active_drop_target,
+            Some(SidebarDropTarget::InsertBefore { display_slot, .. })
+                if *display_slot == display_index
+        );
+        let show_drop_after = matches!(
+            active_drop_target,
+            Some(SidebarDropTarget::InsertBefore { display_slot, .. })
+                if display_index + 1 == total_display_items && *display_slot >= total_display_items
         );
 
-        let mut tile = div()
-            .id(SharedString::from(format!(
-                "sidebar-session-{}",
-                session_id.raw()
-            )))
-            .relative()
-            .flex_shrink_0()
-            .size(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
-            .rounded_md()
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .border_2()
-            .bg(rgb(palette.bg_color))
-            .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
-            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-            .tooltip(simple_tooltip_builder(tooltip, colors))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    shell.handle_sidebar_session_mouse_down(
-                        session_id,
-                        index,
-                        f32::from(event.position.y),
-                        window,
-                        cx,
-                    );
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    shell.open_sidebar_context_menu(session_id, event.position, window, cx);
-                }),
-            )
-            .child(render_item_span_recorder(
-                index,
+        match item {
+            SidebarDisplayItem::FolderHeader {
+                folder_id,
+                name,
+                collapsed,
+                child_count,
+                aggregate_status,
+                has_unread_attention,
+            } => {
+                let is_drop_into_folder = matches!(
+                    active_drop_target,
+                    Some(SidebarDropTarget::IntoFolder(target_id)) if target_id == folder_id
+                );
+                let border_color = if is_drop_into_folder {
+                    colors.border_accent
+                } else if *collapsed && *has_unread_attention {
+                    colors.status_attention
+                } else {
+                    colors.border_subtle
+                };
+                let bg_color = if is_drop_into_folder {
+                    colors.bg_surface_active
+                } else {
+                    colors.bg_surface
+                };
+                let chevron = if *collapsed { "▸" } else { "▾" };
+                let tooltip = format_condensed_folder_tooltip(name, *child_count, *collapsed);
+                let click_folder_id = folder_id.clone();
+                let menu_folder_id = folder_id.clone();
+
+                let folder_tile = div()
+                    .id(SharedString::from(format!(
+                        "sidebar-condensed-folder-{folder_id}"
+                    )))
+                    .relative()
+                    .flex_shrink_0()
+                    .w(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
+                    .h(px(CONDENSED_FOLDER_TILE_HEIGHT_PX))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .border_2()
+                    .border_color(rgb(border_color))
+                    .bg(rgb(bg_color))
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .tooltip(simple_tooltip_builder(tooltip, colors))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, _window, cx| {
+                            cx.stop_propagation();
+                            shell.toggle_folder_collapsed(&click_folder_id, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            shell.open_sidebar_context_menu(
+                                SidebarContextMenuTarget::Folder(menu_folder_id.clone()),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(render_item_span_recorder(
+                        display_index,
+                        SidebarSpanKind::FolderHeader {
+                            folder_id: folder_id.clone(),
+                        },
+                        Rc::clone(item_spans),
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(colors.text_secondary))
+                            .child(format!("{chevron}{child_count}")),
+                    )
+                    .when(*collapsed, |el| {
+                        el.when_some(*aggregate_status, |el, status| {
+                            el.child(render_folder_status_dot(folder_id, status, colors))
+                        })
+                    })
+                    .when(show_drop_before, |el| {
+                        el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
+                    })
+                    .when(show_drop_after, |el| {
+                        el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
+                    });
+
+                session_list = session_list.child(folder_tile);
+            }
+            SidebarDisplayItem::SessionRow {
                 session_id,
-                Rc::clone(item_spans),
-            ))
-            .child(tile_content)
-            .when(show_drop_before, |el| {
-                el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
-            })
-            .when(show_drop_after, |el| {
-                el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
-            });
+                session_index,
+                folder_id,
+            } => {
+                let Some(session) = sessions.get(*session_index) else {
+                    continue;
+                };
+                let session_id = *session_id;
+                let session_index = *session_index;
+                let is_active = active_id == Some(session_id);
+                let is_picker_target = active_picker_session_id == Some(session_id);
+                let is_dragged_item =
+                    active_visual_drag.is_some_and(|drag| drag.dragged_session_id == session_id);
+                let is_group_target = matches!(
+                    active_drop_target,
+                    Some(SidebarDropTarget::GroupWithSession(target_id))
+                        if *target_id == session_id
+                );
+                let palette = resolve_session_item_palette(
+                    is_active,
+                    session.unread_attention,
+                    session.status,
+                    is_picker_target,
+                    colors,
+                );
+                let effective_border = if is_group_target {
+                    Some(colors.border_accent)
+                } else {
+                    palette.border_color
+                };
+                let effective_bg = if is_group_target {
+                    colors.bg_surface_active
+                } else {
+                    palette.bg_color
+                };
 
-        tile = match palette.border_color {
-            Some(hex) => tile.border_color(rgb(hex)),
-            None => tile.border_color(rgba(TRANSPARENT_RGBA)),
-        };
+                let matching_buddy = projected_buddies
+                    .get(session_index)
+                    .filter(|buddy| buddy.session_id == session_id);
 
-        session_list = session_list.child(tile);
+                let tile_content: AnyElement = if let Some(buddy) = matching_buddy {
+                    let sprite_source =
+                        resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites);
+                    let sprite_element = match sprite_source {
+                        Some(source) => img(source)
+                            .size(px(BUDDY_SPRITE_LOGICAL_PX))
+                            .into_any_element(),
+                        None => div().size(px(BUDDY_SPRITE_LOGICAL_PX)).into_any_element(),
+                    };
+                    div()
+                        .relative()
+                        .size(px(BUDDY_SPRITE_LOGICAL_PX))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(sprite_element)
+                        .child(render_buddy_status_dot(
+                            session_id,
+                            session.status,
+                            effective_bg,
+                            colors,
+                        ))
+                        .into_any_element()
+                } else {
+                    render_status_ring(session_id, session.status, colors)
+                };
+
+                let tooltip = format_condensed_session_tooltip(
+                    &session.title,
+                    session.status,
+                    session.host_id.as_str(),
+                    session.telemetry.context_used_percent,
+                    session.telemetry.active_subagents,
+                    colors,
+                );
+
+                let mut tile = div()
+                    .id(SharedString::from(format!(
+                        "sidebar-session-{}",
+                        session_id.raw()
+                    )))
+                    .relative()
+                    .flex_shrink_0()
+                    .size(px(theme::SIDEBAR_CONDENSED_TILE_SIZE_PX))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_2()
+                    .bg(rgb(effective_bg))
+                    .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .tooltip(simple_tooltip_builder(tooltip, colors))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            shell.handle_sidebar_session_mouse_down(
+                                session_id,
+                                session_index,
+                                f32::from(event.position.y),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            shell.open_sidebar_context_menu(
+                                SidebarContextMenuTarget::Session(session_id),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(render_item_span_recorder(
+                        display_index,
+                        SidebarSpanKind::SessionRow {
+                            session_id,
+                            session_index,
+                            folder_id: folder_id.clone(),
+                        },
+                        Rc::clone(item_spans),
+                    ))
+                    .child(tile_content)
+                    .when(show_drop_before, |el| {
+                        el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
+                    })
+                    .when(show_drop_after, |el| {
+                        el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
+                    });
+
+                tile = match effective_border {
+                    Some(hex) => tile.border_color(rgb(hex)),
+                    None => tile.border_color(rgba(TRANSPARENT_RGBA)),
+                };
+
+                if folder_id.is_some() {
+                    session_list = session_list.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .border_l_2()
+                            .border_color(rgb(colors.border_subtle))
+                            .child(tile),
+                    );
+                } else {
+                    session_list = session_list.child(tile);
+                }
+            }
+        }
     }
 
     for evicted in buddies_state.sprites.drain_droppable_custom_images() {
@@ -1025,6 +1582,18 @@ fn render_condensed_sidebar_panel(
         .bg(rgb(colors.bg_panel))
         .border_r_1()
         .border_color(rgb(colors.border_subtle))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                shell.open_sidebar_context_menu(
+                    SidebarContextMenuTarget::PanelBackground,
+                    event.position,
+                    window,
+                    cx,
+                );
+            }),
+        )
         .child(
             div()
                 .flex_shrink_0()
@@ -1096,22 +1665,27 @@ pub(crate) fn render_sidebar_panel(
     controller: &CockpitController,
     buddies_state: &mut BuddiesSliverState,
     sidebar_mode: SidebarMode,
-    active_rename: Option<&InlineSessionRename>,
+    active_rename: Option<&InlineSidebarRename>,
     active_picker_session_id: Option<SessionId>,
-    active_drag: Option<SessionDragReorderState>,
+    active_drag: Option<&SessionDragReorderState>,
     item_spans: &Rc<RefCell<Vec<SidebarItemSpan>>>,
     now_ms: u64,
     colors: ThemeColors,
     window: &mut Window,
     cx: &mut Context<CockpitShell>,
 ) -> AnyElement {
+    let display_items = build_sidebar_display_items(controller);
     {
         let mut spans = item_spans.borrow_mut();
         spans.clear();
         spans.resize(
-            controller.sessions().len(),
+            display_items.len(),
             SidebarItemSpan {
-                session_id: SessionId::new(0),
+                kind: SidebarSpanKind::SessionRow {
+                    session_id: SessionId::new(0),
+                    session_index: 0,
+                    folder_id: None,
+                },
                 top_y_px: 0.0,
                 bottom_y_px: 0.0,
             },
@@ -1122,6 +1696,7 @@ pub(crate) fn render_sidebar_panel(
         return render_condensed_sidebar_panel(
             controller,
             buddies_state,
+            &display_items,
             active_picker_session_id,
             active_drag,
             item_spans,
@@ -1135,6 +1710,7 @@ pub(crate) fn render_sidebar_panel(
     let active_id = controller.active_session_id();
     let sessions = controller.sessions();
     let active_visual_drag = active_drag.filter(|drag| drag.is_dragging);
+    let active_drop_target = active_visual_drag.and_then(|drag| drag.drop_target.as_ref());
     let unread_count = controller.unread_attention_count();
     let buddies_visible = controller.is_panel_visible(PanelSlot::BuddiesSliver);
     let projected_buddies = if buddies_visible {
@@ -1162,259 +1738,445 @@ pub(crate) fn render_sidebar_panel(
         .p_2()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll();
-
-    for (index, session) in sessions.iter().enumerate() {
-        let is_active = active_id == Some(session.id);
-        let session_id = session.id;
-        let session_host = hosts.iter().find(|host| host.id == session.host_id);
-        let host_is_remote =
-            session_host.is_some_and(|host| matches!(host.kind, HostKind::RemoteSsh { .. }));
-        let host_badge = session.host_id.to_string();
-
-        let palette = resolve_session_item_palette(
-            is_active,
-            session.unread_attention,
-            session.status,
-            false,
-            colors,
+        .overflow_y_scroll()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                shell.open_sidebar_context_menu(
+                    SidebarContextMenuTarget::PanelBackground,
+                    event.position,
+                    window,
+                    cx,
+                );
+            }),
         );
-        let row_border_color = palette.border_color.unwrap_or(colors.bg_panel);
-        let row_bg_hex = palette.bg_color;
 
-        let title_color = if session.status == SessionStatus::Stopped {
-            colors.text_muted
-        } else {
-            colors.text_primary
-        };
-
-        let matching_buddy = projected_buddies
-            .get(index)
-            .filter(|buddy| buddy.session_id == session_id);
-
-        let leading_indicator = if let Some(buddy) = matching_buddy {
-            let sprite_source = resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites);
-            render_inline_buddy_sprite(
-                session_id,
-                session.status,
-                sprite_source,
-                row_bg_hex,
-                active_picker_session_id == Some(session_id),
-                colors,
-                cx,
-            )
-        } else {
-            render_status_ring(session_id, session.status, colors)
-        };
-
-        let buddy_note = matching_buddy.and_then(|buddy| buddy.note.as_deref());
-        let subtitle = build_sidebar_row_subtitle(
-            session.status,
-            session.telemetry.context_used_percent,
-            session.telemetry.active_subagents,
-            buddy_note,
-            colors,
+    let total_display_items = display_items.len();
+    for (display_index, item) in display_items.iter().enumerate() {
+        let show_drop_before = matches!(
+            active_drop_target,
+            Some(SidebarDropTarget::InsertBefore { display_slot, .. })
+                if *display_slot == display_index
         );
-        let row_rename = active_rename.filter(|state| state.session_id() == session_id);
+        let show_drop_after = matches!(
+            active_drop_target,
+            Some(SidebarDropTarget::InsertBefore { display_slot, .. })
+                if display_index + 1 == total_display_items && *display_slot >= total_display_items
+        );
 
-        let title_element: AnyElement = if let Some(rename_state) = row_rename {
-            let input_content: AnyElement = if rename_state.is_all_selected() {
-                div()
-                    .px_0p5()
-                    .rounded_sm()
-                    .bg(rgb(colors.accent_primary))
-                    .text_color(rgb(colors.text_primary))
-                    .truncate()
-                    .child(rename_state.draft().to_string())
-                    .into_any_element()
-            } else {
-                let (before, after) = rename_state.split_at_cursor();
-                div()
+        match item {
+            SidebarDisplayItem::FolderHeader {
+                folder_id,
+                name,
+                collapsed,
+                child_count,
+                aggregate_status,
+                has_unread_attention,
+            } => {
+                let is_drop_into_folder = matches!(
+                    active_drop_target,
+                    Some(SidebarDropTarget::IntoFolder(target_id)) if target_id == folder_id
+                );
+                let folder_rename = active_rename.filter(|state| {
+                    matches!(
+                        state.target(),
+                        SidebarRenameTarget::Folder(target_id) if target_id == folder_id
+                    )
+                });
+                let chevron = if *collapsed { "▸" } else { "▾" };
+                let header_border_color = if is_drop_into_folder {
+                    colors.border_accent
+                } else if *collapsed && *has_unread_attention {
+                    colors.status_attention
+                } else {
+                    colors.bg_panel
+                };
+                let header_bg_color = if is_drop_into_folder {
+                    colors.bg_surface_active
+                } else {
+                    colors.bg_surface
+                };
+                let click_folder_id = folder_id.clone();
+                let menu_folder_id = folder_id.clone();
+
+                let name_element: AnyElement = if let Some(rename_state) = folder_rename {
+                    render_inline_rename_input(
+                        format!("sidebar-folder-rename-input-{folder_id}"),
+                        rename_state,
+                        colors,
+                        cx,
+                    )
+                } else {
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.text_primary))
+                        .truncate()
+                        .child(name.clone())
+                        .into_any_element()
+                };
+
+                let folder_header = div()
+                    .id(SharedString::from(format!("sidebar-folder-{folder_id}")))
+                    .relative()
                     .flex()
                     .items_center()
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(before.to_string())
+                    .justify_between()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .border_2()
+                    .border_color(rgb(header_border_color))
+                    .bg(rgb(header_bg_color))
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if event.click_count >= DOUBLE_CLICK_COUNT {
+                                shell.start_folder_rename(&click_folder_id, window, cx);
+                            } else {
+                                shell.toggle_folder_collapsed(&click_folder_id, cx);
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            shell.open_sidebar_context_menu(
+                                SidebarContextMenuTarget::Folder(menu_folder_id.clone()),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(render_item_span_recorder(
+                        display_index,
+                        SidebarSpanKind::FolderHeader {
+                            folder_id: folder_id.clone(),
+                        },
+                        Rc::clone(item_spans),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(rgb(colors.text_secondary))
+                                    .child(chevron),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(rgb(colors.border_accent))
+                                    .child("▤"),
+                            )
+                            .child(div().flex_1().min_w_0().child(name_element)),
+                    )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .w(px(INLINE_RENAME_CARET_WIDTH_PX))
-                            .h(px(INLINE_RENAME_CARET_HEIGHT_PX))
-                            .bg(rgb(colors.border_accent)),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(*collapsed, |el| {
+                                el.when_some(*aggregate_status, |el, status| {
+                                    el.child(render_folder_status_dot(folder_id, status, colors))
+                                })
+                            })
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(rgb(colors.bg_window))
+                                    .text_xs()
+                                    .text_color(rgb(colors.text_secondary))
+                                    .child(format!("{child_count}")),
+                            ),
                     )
-                    .child(after.to_string())
-                    .into_any_element()
-            };
-            div()
-                .id(SharedString::from(format!(
-                    "sidebar-rename-input-{}",
-                    session_id.raw()
-                )))
-                .w_full()
-                .min_w_0()
-                .px_1()
-                .py_0p5()
-                .rounded_sm()
-                .bg(rgb(colors.bg_window))
-                .border_1()
-                .border_color(rgb(colors.border_accent))
-                .text_sm()
-                .text_color(rgb(colors.text_primary))
-                .cursor_text()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, _, window, cx| {
-                        cx.stop_propagation();
-                        shell.focus_inline_rename_input(window, cx);
-                    }),
-                )
-                .child(input_content)
-                .into_any_element()
-        } else {
-            div()
-                .text_sm()
-                .text_color(rgb(title_color))
-                .truncate()
-                .child(session.title.clone())
-                .into_any_element()
-        };
+                    .when(show_drop_before, |el| {
+                        el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
+                    })
+                    .when(show_drop_after, |el| {
+                        el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
+                    });
 
-        let title_column = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .child(title_element)
-            .child(render_sidebar_row_subtitle(subtitle, colors));
-
-        let is_dragged_item =
-            active_visual_drag.is_some_and(|drag| drag.dragged_session_id == session_id);
-        let show_drop_before = active_visual_drag.is_some_and(|drag| drag.drop_slot_index == index);
-        let show_drop_after = active_visual_drag.is_some_and(|drag| {
-            index + 1 == sessions.len() && drag.drop_slot_index >= sessions.len()
-        });
-
-        let row = div()
-            .id(SharedString::from(format!(
-                "sidebar-session-{}",
-                session_id.raw()
-            )))
-            .relative()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_1p5()
-            .px_2()
-            .when(matching_buddy.is_some(), |el| el.py_0p5())
-            .when(matching_buddy.is_none(), |el| el.py_1p5())
-            .rounded_md()
-            .cursor_pointer()
-            .border_2()
-            .border_color(rgb(row_border_color))
-            .bg(rgb(row_bg_hex))
-            .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
-            .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    if event.click_count >= DOUBLE_CLICK_COUNT {
-                        shell.start_session_rename(session_id, window, cx);
-                    } else {
-                        shell.handle_sidebar_session_mouse_down(
-                            session_id,
-                            index,
-                            f32::from(event.position.y),
-                            window,
-                            cx,
-                        );
-                    }
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    shell.open_sidebar_context_menu(session_id, event.position, window, cx);
-                }),
-            )
-            .child(render_item_span_recorder(
-                index,
+                session_list = session_list.child(folder_header);
+            }
+            SidebarDisplayItem::SessionRow {
                 session_id,
-                Rc::clone(item_spans),
-            ))
-            .child(
-                div()
+                session_index,
+                folder_id,
+            } => {
+                let Some(session) = sessions.get(*session_index) else {
+                    continue;
+                };
+                let session_id = *session_id;
+                let session_index = *session_index;
+                let is_active = active_id == Some(session_id);
+                let session_host = hosts.iter().find(|host| host.id == session.host_id);
+                let host_is_remote =
+                    session_host.is_some_and(|host| matches!(host.kind, HostKind::RemoteSsh { .. }));
+                let host_badge = session.host_id.to_string();
+                let is_group_target = matches!(
+                    active_drop_target,
+                    Some(SidebarDropTarget::GroupWithSession(target_id))
+                        if *target_id == session_id
+                );
+
+                let palette = resolve_session_item_palette(
+                    is_active,
+                    session.unread_attention,
+                    session.status,
+                    false,
+                    colors,
+                );
+                let row_border_color = if is_group_target {
+                    colors.border_accent
+                } else {
+                    palette.border_color.unwrap_or(colors.bg_panel)
+                };
+                let row_bg_hex = if is_group_target {
+                    colors.bg_surface_active
+                } else {
+                    palette.bg_color
+                };
+
+                let title_color = if session.status == SessionStatus::Stopped {
+                    colors.text_muted
+                } else {
+                    colors.text_primary
+                };
+
+                let matching_buddy = projected_buddies
+                    .get(session_index)
+                    .filter(|buddy| buddy.session_id == session_id);
+
+                let leading_indicator = if let Some(buddy) = matching_buddy {
+                    let sprite_source =
+                        resolve_buddy_sprite_source(buddy, &mut buddies_state.sprites);
+                    render_inline_buddy_sprite(
+                        session_id,
+                        session.status,
+                        sprite_source,
+                        row_bg_hex,
+                        active_picker_session_id == Some(session_id),
+                        colors,
+                        cx,
+                    )
+                } else {
+                    render_status_ring(session_id, session.status, colors)
+                };
+
+                let buddy_note = matching_buddy.and_then(|buddy| buddy.note.as_deref());
+                let subtitle = build_sidebar_row_subtitle(
+                    session.status,
+                    session.telemetry.context_used_percent,
+                    session.telemetry.active_subagents,
+                    buddy_note,
+                    colors,
+                );
+                let row_rename =
+                    active_rename.filter(|state| state.session_id() == Some(session_id));
+
+                let title_element: AnyElement = if let Some(rename_state) = row_rename {
+                    render_inline_rename_input(
+                        format!("sidebar-rename-input-{}", session_id.raw()),
+                        rename_state,
+                        colors,
+                        cx,
+                    )
+                } else {
+                    div()
+                        .text_sm()
+                        .text_color(rgb(title_color))
+                        .truncate()
+                        .child(session.title.clone())
+                        .into_any_element()
+                };
+
+                let title_column = div()
                     .flex()
-                    .items_center()
-                    .gap_1p5()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .child(leading_indicator)
-                    .child(title_column),
-            )
-            .child(
-                div()
+                    .child(title_element)
+                    .child(render_sidebar_row_subtitle(subtitle, colors));
+
+                let is_dragged_item =
+                    active_visual_drag.is_some_and(|drag| drag.dragged_session_id == session_id);
+
+                let row = div()
+                    .id(SharedString::from(format!(
+                        "sidebar-session-{}",
+                        session_id.raw()
+                    )))
+                    .relative()
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .flex_shrink_0()
-                    .when(has_remote_hosts, |el| {
+                    .justify_between()
+                    .gap_1p5()
+                    .px_2()
+                    .when(matching_buddy.is_some(), |el| el.py_0p5())
+                    .when(matching_buddy.is_none(), |el| el.py_1p5())
+                    .rounded_md()
+                    .cursor_pointer()
+                    .border_2()
+                    .border_color(rgb(row_border_color))
+                    .bg(rgb(row_bg_hex))
+                    .when(is_dragged_item, |el| el.opacity(DRAGGED_SESSION_OPACITY))
+                    .hover(|style| style.bg(rgb(colors.bg_surface_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if event.click_count >= DOUBLE_CLICK_COUNT {
+                                shell.start_session_rename(session_id, window, cx);
+                            } else {
+                                shell.handle_sidebar_session_mouse_down(
+                                    session_id,
+                                    session_index,
+                                    f32::from(event.position.y),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            shell.open_sidebar_context_menu(
+                                SidebarContextMenuTarget::Session(session_id),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(render_item_span_recorder(
+                        display_index,
+                        SidebarSpanKind::SessionRow {
+                            session_id,
+                            session_index,
+                            folder_id: folder_id.clone(),
+                        },
+                        Rc::clone(item_spans),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_1()
+                            .min_w_0()
+                            .child(leading_indicator)
+                            .child(title_column),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .when(has_remote_hosts, |el| {
+                                el.child(
+                                    div()
+                                        .max_w(px(HOST_BADGE_MAX_WIDTH_PX))
+                                        .truncate()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(if host_is_remote {
+                                            colors.bg_surface_active
+                                        } else {
+                                            colors.bg_surface
+                                        }))
+                                        .text_xs()
+                                        .text_color(rgb(if host_is_remote {
+                                            colors.border_accent
+                                        } else {
+                                            colors.text_secondary
+                                        }))
+                                        .child(host_badge),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "close-session-{}",
+                                        session_id.raw()
+                                    )))
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .text_color(rgb(colors.text_muted))
+                                    .hover(|style| {
+                                        style
+                                            .bg(rgb(colors.bg_surface))
+                                            .text_color(rgb(colors.text_primary))
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |shell, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            shell.close_session_by_id(session_id, cx);
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
+                    )
+                    .when(is_group_target, |el| {
                         el.child(
                             div()
-                                .max_w(px(HOST_BADGE_MAX_WIDTH_PX))
-                                .truncate()
+                                .absolute()
+                                .right_1p5()
+                                .top_0p5()
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
-                                .bg(rgb(if host_is_remote {
-                                    colors.bg_surface_active
-                                } else {
-                                    colors.bg_surface
-                                }))
-                                .text_xs()
-                                .text_color(rgb(if host_is_remote {
-                                    colors.border_accent
-                                } else {
-                                    colors.text_secondary
-                                }))
-                                .child(host_badge),
+                                .bg(rgb(colors.accent_primary))
+                                .text_size(px(theme::SIDEBAR_META_FONT_PX))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(accent_foreground))
+                                .child(GROUP_INTO_FOLDER_BADGE_LABEL),
                         )
                     })
-                    .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "close-session-{}",
-                                session_id.raw()
-                            )))
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgb(colors.text_muted))
-                            .hover(|style| {
-                                style
-                                    .bg(rgb(colors.bg_surface))
-                                    .text_color(rgb(colors.text_primary))
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |shell, _, _window, cx| {
-                                    cx.stop_propagation();
-                                    shell.close_session_by_id(session_id, cx);
-                                }),
-                            )
-                            .child("×"),
-                    ),
-            )
-            .when(show_drop_before, |el| {
-                el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
-            })
-            .when(show_drop_after, |el| {
-                el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
-            });
+                    .when(show_drop_before, |el| {
+                        el.child(render_drop_insertion_bar(DropBarEdge::Top, colors))
+                    })
+                    .when(show_drop_after, |el| {
+                        el.child(render_drop_insertion_bar(DropBarEdge::Bottom, colors))
+                    });
 
-        session_list = session_list.child(row);
+                if folder_id.is_some() {
+                    session_list = session_list.child(
+                        div()
+                            .ml_2()
+                            .pl_1p5()
+                            .border_l_1()
+                            .border_color(rgb(colors.border_subtle))
+                            .child(row),
+                    );
+                } else {
+                    session_list = session_list.child(row);
+                }
+            }
+        }
     }
 
     for evicted in buddies_state.sprites.drain_droppable_custom_images() {
@@ -1530,6 +2292,18 @@ pub(crate) fn render_sidebar_panel(
         .bg(rgb(colors.bg_panel))
         .border_r_1()
         .border_color(rgb(colors.border_subtle))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                shell.open_sidebar_context_menu(
+                    SidebarContextMenuTarget::PanelBackground,
+                    event.position,
+                    window,
+                    cx,
+                );
+            }),
+        )
         .child(
             div()
                 .flex_shrink_0()
@@ -1653,8 +2427,10 @@ mod tests {
     use super::{
         BUDDY_SPRITE_TOOLTIP, SESSION_DRAG_THRESHOLD_PX, SHORTCUT_STRIP_ITEMS,
         SIDEBAR_BUDDY_BUTTON_SIZE_PX, SessionDragReorderState, SessionItemPalette,
-        ShortcutStripAction, SidebarItemSpan, build_host_carousel_items,
-        build_sidebar_row_subtitle, compute_drop_slot_index, drop_slot_to_target_index,
+        ShortcutStripAction, SidebarDisplayItem, SidebarDropTarget, SidebarItemSpan,
+        SidebarSpanKind, aggregate_folder_status, build_host_carousel_items,
+        build_sidebar_display_items, build_sidebar_row_subtitle, compute_sidebar_drop_target,
+        drop_slot_to_target_index, format_condensed_folder_tooltip,
         format_condensed_session_tooltip, format_quick_new_session_tooltip,
         format_unread_attention_label, is_local_host_target, normalize_sidebar_note,
         resolve_default_spawn_host, resolve_session_item_palette,
@@ -2039,17 +2815,29 @@ mod tests {
 
         let spans = vec![
             SidebarItemSpan {
-                session_id: SessionId::new(1),
+                kind: SidebarSpanKind::SessionRow {
+                    session_id: SessionId::new(1),
+                    session_index: 0,
+                    folder_id: None,
+                },
                 top_y_px: 100.0,
                 bottom_y_px: 144.0,
             },
             SidebarItemSpan {
-                session_id: SessionId::new(2),
+                kind: SidebarSpanKind::SessionRow {
+                    session_id: SessionId::new(2),
+                    session_index: 1,
+                    folder_id: None,
+                },
                 top_y_px: 150.0,
                 bottom_y_px: 194.0,
             },
             SidebarItemSpan {
-                session_id: SessionId::new(3),
+                kind: SidebarSpanKind::SessionRow {
+                    session_id: SessionId::new(3),
+                    session_index: 2,
+                    folder_id: None,
+                },
                 top_y_px: 200.0,
                 bottom_y_px: 244.0,
             },
@@ -2060,11 +2848,11 @@ mod tests {
                 "expected finite press coordinate to initialize drag state".to_string()
             })?;
         assert!(!drag.is_dragging);
-        assert_eq!(drag.target_index_for_drop(0, 3), None);
+        assert_eq!(drag.active_drop_target(), None);
 
         assert!(!drag.update_pointer(124.9, &spans, 3));
         assert!(!drag.is_dragging);
-        assert_eq!(drag.target_index_for_drop(0, 3), None);
+        assert_eq!(drag.active_drop_target(), None);
 
         assert!(!drag.update_pointer(115.1, &spans, 3));
         assert!(!drag.is_dragging);
@@ -2074,88 +2862,241 @@ mod tests {
 
         assert!(drag.update_pointer(125.0, &spans, 3));
         assert!(drag.is_dragging);
-        assert_eq!(drag.drop_slot_index, 1);
+        assert_eq!(
+            drag.active_drop_target(),
+            Some(&SidebarDropTarget::InsertBefore {
+                display_slot: 1,
+                session_slot_index: 1,
+                target_folder_id: None,
+            })
+        );
 
         assert!(!drag.update_pointer(124.0, &spans, 3));
-        assert!(drag.is_dragging);
-        assert_eq!(drag.drop_slot_index, 1);
-
         assert!(drag.update_pointer(121.0, &spans, 3));
-        assert!(drag.is_dragging);
-        assert_eq!(drag.drop_slot_index, 0);
+        assert_eq!(
+            drag.active_drop_target(),
+            Some(&SidebarDropTarget::InsertBefore {
+                display_slot: 0,
+                session_slot_index: 0,
+                target_folder_id: None,
+            })
+        );
 
-        assert!(drag.update_pointer(230.0, &spans, 3));
-        assert_eq!(drag.drop_slot_index, 3);
-        assert_eq!(drag.target_index_for_drop(0, 3), Some(2));
+        assert!(drag.update_pointer(172.0, &spans, 3));
+        assert_eq!(
+            drag.active_drop_target(),
+            Some(&SidebarDropTarget::GroupWithSession(SessionId::new(2)))
+        );
+
+        assert!(drag.update_pointer(240.0, &spans, 3));
+        assert_eq!(
+            drag.active_drop_target(),
+            Some(&SidebarDropTarget::InsertBefore {
+                display_slot: 3,
+                session_slot_index: 3,
+                target_folder_id: None,
+            })
+        );
         Ok(())
     }
 
     #[test]
-    fn session_drag_drop_slot_and_target_index_handle_upward_downward_noop_and_variable_heights() {
-        let expanded_spans = vec![
+    fn sidebar_drop_target_resolves_edges_center_grouping_folder_headers_and_unfolding() {
+        let spans = vec![
             SidebarItemSpan {
-                session_id: SessionId::new(1),
-                top_y_px: 80.0,
-                bottom_y_px: 126.0,
+                kind: SidebarSpanKind::FolderHeader {
+                    folder_id: "folder-1".into(),
+                },
+                top_y_px: 40.0,
+                bottom_y_px: 70.0,
             },
             SidebarItemSpan {
-                session_id: SessionId::new(2),
-                top_y_px: 130.0,
-                bottom_y_px: 194.0,
+                kind: SidebarSpanKind::SessionRow {
+                    session_id: SessionId::new(1),
+                    session_index: 0,
+                    folder_id: Some("folder-1".into()),
+                },
+                top_y_px: 74.0,
+                bottom_y_px: 114.0,
             },
             SidebarItemSpan {
-                session_id: SessionId::new(3),
-                top_y_px: 198.0,
-                bottom_y_px: 244.0,
+                kind: SidebarSpanKind::SessionRow {
+                    session_id: SessionId::new(2),
+                    session_index: 1,
+                    folder_id: None,
+                },
+                top_y_px: 120.0,
+                bottom_y_px: 160.0,
             },
             SidebarItemSpan {
-                session_id: SessionId::new(4),
-                top_y_px: 248.0,
-                bottom_y_px: 298.0,
+                kind: SidebarSpanKind::SessionRow {
+                    session_id: SessionId::new(3),
+                    session_index: 2,
+                    folder_id: None,
+                },
+                top_y_px: 164.0,
+                bottom_y_px: 204.0,
             },
         ];
 
-        assert_eq!(compute_drop_slot_index(10.0, &expanded_spans, 4, 1), 0);
-        assert_eq!(compute_drop_slot_index(102.9, &expanded_spans, 4, 1), 0);
-        assert_eq!(compute_drop_slot_index(103.0, &expanded_spans, 4, 1), 1);
-        assert_eq!(compute_drop_slot_index(161.9, &expanded_spans, 4, 1), 1);
-        assert_eq!(compute_drop_slot_index(162.0, &expanded_spans, 4, 1), 2);
-        assert_eq!(compute_drop_slot_index(220.9, &expanded_spans, 4, 1), 2);
-        assert_eq!(compute_drop_slot_index(221.0, &expanded_spans, 4, 1), 3);
-        assert_eq!(compute_drop_slot_index(272.9, &expanded_spans, 4, 1), 3);
-        assert_eq!(compute_drop_slot_index(273.0, &expanded_spans, 4, 1), 4);
-        assert_eq!(compute_drop_slot_index(900.0, &expanded_spans, 4, 1), 4);
+        assert_eq!(
+            compute_sidebar_drop_target(SessionId::new(2), 55.0, &spans, 3),
+            Some(SidebarDropTarget::IntoFolder("folder-1".into()))
+        );
+        assert_eq!(
+            compute_sidebar_drop_target(SessionId::new(2), 90.0, &spans, 3),
+            Some(SidebarDropTarget::InsertBefore {
+                display_slot: 1,
+                session_slot_index: 0,
+                target_folder_id: Some("folder-1".into()),
+            })
+        );
+        assert_eq!(
+            compute_sidebar_drop_target(SessionId::new(2), 100.0, &spans, 3),
+            Some(SidebarDropTarget::InsertBefore {
+                display_slot: 2,
+                session_slot_index: 1,
+                target_folder_id: Some("folder-1".into()),
+            })
+        );
+        assert_eq!(
+            compute_sidebar_drop_target(SessionId::new(2), 170.0, &spans, 3),
+            Some(SidebarDropTarget::InsertBefore {
+                display_slot: 3,
+                session_slot_index: 2,
+                target_folder_id: None,
+            })
+        );
+        assert_eq!(
+            compute_sidebar_drop_target(SessionId::new(2), 184.0, &spans, 3),
+            Some(SidebarDropTarget::GroupWithSession(SessionId::new(3)))
+        );
+        assert_eq!(
+            compute_sidebar_drop_target(SessionId::new(2), 198.0, &spans, 3),
+            Some(SidebarDropTarget::InsertBefore {
+                display_slot: 4,
+                session_slot_index: 3,
+                target_folder_id: None,
+            })
+        );
+        assert_eq!(
+            compute_sidebar_drop_target(SessionId::new(1), 250.0, &spans, 3),
+            Some(SidebarDropTarget::InsertBefore {
+                display_slot: 4,
+                session_slot_index: 3,
+                target_folder_id: None,
+            })
+        );
+        assert_eq!(
+            compute_sidebar_drop_target(SessionId::new(2), 140.0, &spans, 3),
+            Some(SidebarDropTarget::InsertBefore {
+                display_slot: 3,
+                session_slot_index: 2,
+                target_folder_id: None,
+            })
+        );
 
         assert_eq!(drop_slot_to_target_index(1, 0, 4), Some(0));
         assert_eq!(drop_slot_to_target_index(1, 1, 4), None);
         assert_eq!(drop_slot_to_target_index(1, 2, 4), None);
         assert_eq!(drop_slot_to_target_index(1, 3, 4), Some(2));
         assert_eq!(drop_slot_to_target_index(1, 4, 4), Some(3));
-        assert_eq!(drop_slot_to_target_index(1, 99, 4), Some(3));
-
-        assert_eq!(drop_slot_to_target_index(0, 0, 4), None);
-        assert_eq!(drop_slot_to_target_index(0, 1, 4), None);
-        assert_eq!(drop_slot_to_target_index(0, 2, 4), Some(1));
-        assert_eq!(drop_slot_to_target_index(0, 3, 4), Some(2));
-        assert_eq!(drop_slot_to_target_index(0, 4, 4), Some(3));
-
-        assert_eq!(drop_slot_to_target_index(3, 0, 4), Some(0));
-        assert_eq!(drop_slot_to_target_index(3, 1, 4), Some(1));
-        assert_eq!(drop_slot_to_target_index(3, 2, 4), Some(2));
-        assert_eq!(drop_slot_to_target_index(3, 3, 4), None);
-        assert_eq!(drop_slot_to_target_index(3, 4, 4), None);
-
         assert_eq!(drop_slot_to_target_index(0, 0, 0), None);
-        assert_eq!(drop_slot_to_target_index(0, 1, 1), None);
         assert_eq!(drop_slot_to_target_index(5, 0, 4), None);
 
         let degenerate = vec![SidebarItemSpan {
-            session_id: SessionId::new(1),
+            kind: SidebarSpanKind::SessionRow {
+                session_id: SessionId::new(1),
+                session_index: 0,
+                folder_id: None,
+            },
             top_y_px: 0.0,
             bottom_y_px: 0.0,
         }];
-        assert_eq!(compute_drop_slot_index(200.0, &degenerate, 2, 1), 1);
-        assert_eq!(compute_drop_slot_index(200.0, &[], 2, 1), 1);
-        assert_eq!(compute_drop_slot_index(f32::NAN, &expanded_spans, 4, 2), 0);
+        assert_eq!(
+            compute_sidebar_drop_target(SessionId::new(1), 200.0, &degenerate, 2),
+            None
+        );
+        assert_eq!(
+            compute_sidebar_drop_target(SessionId::new(1), 200.0, &[], 2),
+            None
+        );
+        assert_eq!(
+            compute_sidebar_drop_target(SessionId::new(1), f32::NAN, &spans, 3),
+            None
+        );
+    }
+
+    #[test]
+    fn sidebar_display_projection_groups_folders_hides_collapsed_children_and_aggregates_status()
+    -> Result<(), owo_mux_core::CoreError> {
+        let mut controller = CockpitController::new(Host::local(HostId::new("local"), "Local"));
+        let local_id = HostId::new("local");
+        let s1 = controller.create_session(&local_id, "api".into(), None)?;
+        let s2 = controller.create_session(&local_id, "web".into(), None)?;
+        let s3 = controller.create_session(&local_id, "root".into(), None)?;
+
+        let folder = controller.create_folder("Agents")?;
+        controller.set_session_folder(s1, Some(&folder.id))?;
+        controller.set_session_folder(s2, Some(&folder.id))?;
+        controller.set_session_status(s1, SessionStatus::Running)?;
+        controller.set_session_status(s2, SessionStatus::Error)?;
+
+        assert_eq!(
+            aggregate_folder_status(controller.sessions(), &folder.id),
+            (2, Some(SessionStatus::Error), false)
+        );
+        controller.set_session_status_with_focus(s1, SessionStatus::NeedsAttention, false)?;
+        assert_eq!(
+            aggregate_folder_status(controller.sessions(), &folder.id),
+            (2, Some(SessionStatus::NeedsAttention), true)
+        );
+
+        let expanded = build_sidebar_display_items(&controller);
+        assert_eq!(expanded.len(), 4);
+        assert!(matches!(
+            &expanded[0],
+            SidebarDisplayItem::FolderHeader {
+                folder_id,
+                collapsed: false,
+                child_count: 2,
+                aggregate_status: Some(SessionStatus::NeedsAttention),
+                has_unread_attention: true,
+                ..
+            } if folder_id == &folder.id
+        ));
+        assert!(matches!(
+            &expanded[1],
+            SidebarDisplayItem::SessionRow { session_id, folder_id: Some(_), .. } if *session_id == s1
+        ));
+        assert!(matches!(
+            &expanded[2],
+            SidebarDisplayItem::SessionRow { session_id, folder_id: Some(_), .. } if *session_id == s2
+        ));
+        assert!(matches!(
+            &expanded[3],
+            SidebarDisplayItem::SessionRow { session_id, folder_id: None, .. } if *session_id == s3
+        ));
+
+        controller.set_folder_collapsed(&folder.id, true)?;
+        let collapsed = build_sidebar_display_items(&controller);
+        assert_eq!(collapsed.len(), 2);
+        assert!(matches!(
+            &collapsed[0],
+            SidebarDisplayItem::FolderHeader { collapsed: true, child_count: 2, .. }
+        ));
+        assert!(matches!(
+            &collapsed[1],
+            SidebarDisplayItem::SessionRow { session_id, folder_id: None, .. } if *session_id == s3
+        ));
+        assert_eq!(
+            format_condensed_folder_tooltip("Agents", 2, true),
+            "Agents\n2 sessions · click to expand"
+        );
+        assert_eq!(
+            format_condensed_folder_tooltip("Solo", 1, false),
+            "Solo\n1 session · click to collapse"
+        );
+        Ok(())
     }
 }

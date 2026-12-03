@@ -1,15 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::agent_detect::DetectedAgentKind;
 use crate::domain::{
-    Buddy, BuddyId, BuddySpecies, Host, HostId, KeepAliveState, Panel, PanelId, PanelSlot,
-    RightDrawerTab, Session, SessionId, SessionStatus, SessionTelemetry, Ticket, TicketId,
-    TicketState,
+    Buddy, BuddyId, BuddySpecies, Host, HostId, KeepAliveState, MAX_FOLDER_NAME_CHARS, Panel,
+    PanelId, PanelSlot, RightDrawerTab, Session, SessionFolder, SessionId, SessionStatus,
+    SessionTelemetry, Ticket, TicketId, TicketState,
 };
 use crate::error::CoreError;
 
 /// Starting value for monotonically assigned Session and Buddy identifiers.
 const INITIAL_ENTITY_ID: u64 = 1;
+/// Prefix used for deterministically generated Sidebar Session folder identifiers (`folder-1`, `folder-2`, ...).
+const FOLDER_ID_PREFIX: &str = "folder-";
 
 /// Direction for stepping active Session focus across the Sidebar list.
 #[derive(Debug, Clone, Copy)]
@@ -27,6 +29,8 @@ pub struct CockpitController {
     hosts: Vec<Host>,
     /// Open Sessions in Sidebar display order.
     sessions: Vec<Session>,
+    /// Collapsible Sidebar Session folders in display order.
+    folders: Vec<SessionFolder>,
     /// Animated pixel-art Buddies paired 1-to-1 with open Sessions.
     buddies: Vec<Buddy>,
     /// Canonical dockable Panels and their current visibility flags.
@@ -41,6 +45,8 @@ pub struct CockpitController {
     keep_alive: KeepAliveState,
     /// Next monotonically increasing raw identifier allocated to a new Session and its Buddy.
     next_entity_raw_id: u64,
+    /// Next numeric suffix considered when allocating a new deterministic `folder-<N>` identifier.
+    next_folder_seq: u64,
 }
 
 impl CockpitController {
@@ -82,6 +88,7 @@ impl CockpitController {
         Self {
             hosts: vec![local_host],
             sessions: Vec::new(),
+            folders: Vec::new(),
             buddies: Vec::new(),
             panels: default_panels,
             tickets: Vec::new(),
@@ -89,6 +96,7 @@ impl CockpitController {
             last_right_drawer_tab: RightDrawerTab::Tickets,
             keep_alive: KeepAliveState::default(),
             next_entity_raw_id: INITIAL_ENTITY_ID,
+            next_folder_seq: INITIAL_ENTITY_ID,
         }
     }
 
@@ -153,6 +161,202 @@ impl CockpitController {
         self.sessions
             .iter()
             .find(|session| session.id == session_id)
+    }
+
+    /// Returns all Sidebar Session folders in display order.
+    pub fn folders(&self) -> &[SessionFolder] {
+        &self.folders
+    }
+
+    /// Looks up a Sidebar Session folder by identifier.
+    pub fn folder(&self, folder_id: &str) -> Option<&SessionFolder> {
+        self.folders.iter().find(|folder| folder.id == folder_id)
+    }
+
+    /// Restores persisted Sidebar folders on startup, deduplicating IDs, advancing the ID counter past persisted suffixes, and clearing any dangling Session folder references.
+    pub fn restore_folders(&mut self, folders: Vec<SessionFolder>) {
+        let mut seen_ids = HashSet::new();
+        let mut restored = Vec::with_capacity(folders.len());
+        let mut max_seq = 0u64;
+        for folder in folders {
+            let trimmed_id = folder.id.trim();
+            if trimmed_id.is_empty() || !seen_ids.insert(trimmed_id.to_string()) {
+                continue;
+            }
+            let Ok(name) = normalize_folder_name(&folder.name) else {
+                seen_ids.remove(trimmed_id);
+                continue;
+            };
+            if let Some(seq) = parse_folder_id_seq(trimmed_id) {
+                max_seq = max_seq.max(seq);
+            }
+            restored.push(SessionFolder {
+                id: trimmed_id.to_string(),
+                name,
+                collapsed: folder.collapsed,
+            });
+        }
+        self.folders = restored;
+        self.next_folder_seq = max_seq
+            .checked_add(1)
+            .unwrap_or(max_seq)
+            .max(INITIAL_ENTITY_ID);
+        for session in &mut self.sessions {
+            if let Some(folder_id) = session.folder_id.as_deref()
+                && !seen_ids.contains(folder_id)
+            {
+                session.folder_id = None;
+            }
+        }
+    }
+
+    /// Creates a new expanded Sidebar folder with a validated name and deterministic collision-free identifier.
+    pub fn create_folder(&mut self, name: impl Into<String>) -> Result<SessionFolder, CoreError> {
+        let normalized_name = normalize_folder_name(&name.into())?;
+        let mut candidate_seq = self.next_folder_seq;
+        let folder_id = loop {
+            let candidate_id = format!("{FOLDER_ID_PREFIX}{candidate_seq}");
+            let next_seq = candidate_seq
+                .checked_add(1)
+                .ok_or(CoreError::ArithmeticOverflow)?;
+            if self.folders.iter().all(|existing| existing.id != candidate_id) {
+                self.next_folder_seq = next_seq;
+                break candidate_id;
+            }
+            candidate_seq = next_seq;
+        };
+        let folder = SessionFolder {
+            id: folder_id,
+            name: normalized_name,
+            collapsed: false,
+        };
+        self.folders.push(folder.clone());
+        Ok(folder)
+    }
+
+    /// Renames an existing Sidebar folder after trimming and validating a non-empty bounded name.
+    pub fn rename_folder(
+        &mut self,
+        folder_id: &str,
+        new_name: impl Into<String>,
+    ) -> Result<(), CoreError> {
+        let normalized_name = normalize_folder_name(&new_name.into())?;
+        let folder = self
+            .folders
+            .iter_mut()
+            .find(|candidate| candidate.id == folder_id)
+            .ok_or_else(|| CoreError::UnknownFolder(folder_id.to_string()))?;
+        folder.name = normalized_name;
+        Ok(())
+    }
+
+    /// Explicitly sets a folder's collapsed state, returning `Ok(true)` when the state changed.
+    pub fn set_folder_collapsed(
+        &mut self,
+        folder_id: &str,
+        collapsed: bool,
+    ) -> Result<bool, CoreError> {
+        let folder = self
+            .folders
+            .iter_mut()
+            .find(|candidate| candidate.id == folder_id)
+            .ok_or_else(|| CoreError::UnknownFolder(folder_id.to_string()))?;
+        if folder.collapsed == collapsed {
+            return Ok(false);
+        }
+        folder.collapsed = collapsed;
+        Ok(true)
+    }
+
+    /// Toggles a folder's collapsed state and returns the new `collapsed` boolean.
+    pub fn toggle_folder_collapsed(&mut self, folder_id: &str) -> Result<bool, CoreError> {
+        let folder = self
+            .folders
+            .iter_mut()
+            .find(|candidate| candidate.id == folder_id)
+            .ok_or_else(|| CoreError::UnknownFolder(folder_id.to_string()))?;
+        folder.collapsed = !folder.collapsed;
+        Ok(folder.collapsed)
+    }
+
+    /// Assigns `session_id` to an existing folder (`Some(folder_id)`) or moves it back to root (`None`), returning `Ok(true)` when membership changed.
+    pub fn set_session_folder(
+        &mut self,
+        session_id: SessionId,
+        folder_id: Option<&str>,
+    ) -> Result<bool, CoreError> {
+        let session_index = self
+            .sessions
+            .iter()
+            .position(|candidate| candidate.id == session_id)
+            .ok_or(CoreError::UnknownSession(session_id))?;
+        if let Some(target_folder_id) = folder_id
+            && !self
+                .folders
+                .iter()
+                .any(|folder| folder.id == target_folder_id)
+        {
+            return Err(CoreError::UnknownFolder(target_folder_id.to_string()));
+        }
+        let next_folder_id = folder_id.map(ToString::to_string);
+        if self.sessions[session_index].folder_id == next_folder_id {
+            return Ok(false);
+        }
+        self.sessions[session_index].folder_id = next_folder_id;
+        Ok(true)
+    }
+
+    /// Groups `target_id` and `dragged_id` into a newly created expanded folder in `[target_id, dragged_id]` order.
+    pub fn group_sessions_into_folder(
+        &mut self,
+        dragged_id: SessionId,
+        target_id: SessionId,
+        default_name: impl Into<String>,
+    ) -> Result<SessionFolder, CoreError> {
+        if dragged_id == target_id {
+            return Err(CoreError::CannotGroupSameSession(dragged_id));
+        }
+        let dragged_index = self
+            .sessions
+            .iter()
+            .position(|session| session.id == dragged_id)
+            .ok_or(CoreError::UnknownSession(dragged_id))?;
+        let target_index = self
+            .sessions
+            .iter()
+            .position(|session| session.id == target_id)
+            .ok_or(CoreError::UnknownSession(target_id))?;
+        let normalized_name = normalize_folder_name(&default_name.into())?;
+        let folder = self.create_folder(normalized_name)?;
+
+        self.sessions[target_index].folder_id = Some(folder.id.clone());
+        self.sessions[dragged_index].folder_id = Some(folder.id.clone());
+
+        let desired_index = if dragged_index < target_index {
+            target_index
+        } else {
+            target_index.saturating_add(1)
+        };
+        let _ = self.reorder_session(dragged_id, desired_index)?;
+        Ok(folder)
+    }
+
+    /// Removes `folder_id` and moves all its member Sessions back to root without closing any Session, returning the count of ungrouped Sessions.
+    pub fn delete_folder(&mut self, folder_id: &str) -> Result<usize, CoreError> {
+        let position = self
+            .folders
+            .iter()
+            .position(|folder| folder.id == folder_id)
+            .ok_or_else(|| CoreError::UnknownFolder(folder_id.to_string()))?;
+        self.folders.remove(position);
+        let mut ungrouped_count = 0usize;
+        for session in &mut self.sessions {
+            if session.folder_id.as_deref() == Some(folder_id) {
+                session.folder_id = None;
+                ungrouped_count = ungrouped_count.saturating_add(1);
+            }
+        }
+        Ok(ungrouped_count)
     }
 
     /// Returns all Buddies paired with active Sessions.
@@ -328,6 +532,7 @@ impl CockpitController {
             unread_attention: false,
             telemetry: SessionTelemetry::default(),
             detected_agent: DetectedAgentKind::Shell,
+            folder_id: None,
         });
         self.buddies.push(Buddy {
             id: buddy_id,
@@ -698,4 +903,23 @@ impl CockpitController {
         self.focus_session_at_index(next_index);
         Some(target_id)
     }
+}
+
+/// Validates and trims a Sidebar folder name, capping length at `MAX_FOLDER_NAME_CHARS` and rejecting blank strings.
+fn normalize_folder_name(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::EmptyFolderName);
+    }
+    let bounded: String = trimmed.chars().take(MAX_FOLDER_NAME_CHARS).collect();
+    let final_trimmed = bounded.trim();
+    if final_trimmed.is_empty() {
+        return Err(CoreError::EmptyFolderName);
+    }
+    Ok(final_trimmed.to_string())
+}
+
+/// Parses the trailing numeric suffix of a deterministic `folder-<N>` identifier when present.
+fn parse_folder_id_seq(folder_id: &str) -> Option<u64> {
+    folder_id.strip_prefix(FOLDER_ID_PREFIX)?.parse::<u64>().ok()
 }

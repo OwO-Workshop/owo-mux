@@ -126,9 +126,9 @@ pub use controller::CockpitController;
 pub use domain::{
     Artifact, ArtifactId, ArtifactTarget, Buddy, BuddyId, BuddySpecies,
     CONTEXT_USAGE_HIGH_THRESHOLD_PERCENT, CONTEXT_USAGE_MODERATE_THRESHOLD_PERCENT,
-    ContextUsageLevel, Host, HostId, HostKind, KeepAliveState, Panel, PanelId, PanelSlot,
-    RightDrawerTab, Session, SessionId, SessionStatus, SessionTelemetry, Ticket, TicketId,
-    TicketState,
+    ContextUsageLevel, Host, HostId, HostKind, KeepAliveState, MAX_FOLDER_NAME_CHARS, Panel,
+    PanelId, PanelSlot, RightDrawerTab, Session, SessionFolder, SessionId, SessionStatus,
+    SessionTelemetry, Ticket, TicketId, TicketState,
 };
 pub use error::CoreError;
 pub use host_config::{
